@@ -27,11 +27,12 @@ pytestmark = [needs_cordis, pytest.mark.asyncio]
 
 # #1020 adds the presets (cut over first; agent-loop's prerequisite) and guardian domains.
 # #1025 appends the scheduler lifecycle, then the dispatcher lifecycle (D3 order).
-# #1208 appends the interface domains: settings, HTTP, then WebSocket, each also proof-gated.
+# #1208's interface domains follow in the manifest but are operator-only: boot never moves them.
 MANIFEST = [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN, "seraph.delegation.v1", "seraph.board-workers.v1",
-            "seraph.scheduler.v1", "seraph.dispatch.v1", "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"]
+            "seraph.scheduler.v1", "seraph.dispatch.v1"]
+# What the operator API lists and can move: the boot manifest plus the interfaces.
+OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"]
 TURN_MANIFEST = MANIFEST[:5]
-# Every domain cut over only on this boot's proof: the lifecycle (#1025) and interface (#1208) domains.
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 
 
@@ -53,21 +54,18 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
     stopped = CordisHost()
     receipts = _by_domain(await run_boot_cutover(stopped))
     # #1025: the lifecycle domains move only on this boot's proof; without it the scheduler
-    # stays legacy/ready (deferred, unmarked) and dispatch waits for its prerequisite. #1208: so
-    # does the settings interface, and HTTP and WebSocket wait for theirs.
-    assert list(receipts) == TURN_MANIFEST + ["seraph.scheduler.v1", "seraph.settings.v1"]
+    # stays legacy/ready (deferred, unmarked) and dispatch waits for its prerequisite.
+    assert list(receipts) == TURN_MANIFEST + ["seraph.scheduler.v1"]
     assert all(receipts[domain]["action"] == "cut_over" and receipts[domain]["state"] == "blocked"
                for domain in TURN_MANIFEST)
     assert receipts["seraph.scheduler.v1"] == {"runtime_domain": "seraph.scheduler.v1", "action": "deferred",
                                                "reason": "cordis_boot_proof_missing"}
-    assert receipts["seraph.settings.v1"] == {"runtime_domain": "seraph.settings.v1", "action": "deferred",
-                                              "reason": "cordis_boot_proof_missing"}
     status = await chat_runtime_status(stopped)
     assert status["loop"] == "blocked" and status["owner_kind"] == "cordis"
     assert status["reason"].startswith("cordis_") and status["recovery"]
     # A restart while the host is still down changes nothing, so it audits nothing and never says "completed".
     again = _by_domain(await run_boot_cutover(stopped))
-    assert list(again) == TURN_MANIFEST + ["seraph.scheduler.v1", "seraph.settings.v1"]
+    assert list(again) == TURN_MANIFEST + ["seraph.scheduler.v1"]
     assert all(again[domain]["action"] == "still_blocked" for domain in TURN_MANIFEST)
     assert again["seraph.scheduler.v1"]["action"] == "deferred"
     assert await _events(BOOT_EVENT) == []
@@ -176,7 +174,7 @@ async def test_operator_api_requires_auth_confirmation_and_a_manifest_domain(acc
             moved = await client.post(path, json=body)
             assert moved.status_code == 200, moved.text
             domains = _by_domain(moved.json()["domains"])
-            assert list(domains) == MANIFEST
+            assert list(domains) == OPERATOR_MANIFEST
             assert domains[AGENT_LOOP_DOMAIN] == {"runtime_domain": AGENT_LOOP_DOMAIN,
                                                   "prerequisites": [PRESETS_DOMAIN], "owner_kind": "cordis",
                                                   "epoch": 2, "state": "ready"}

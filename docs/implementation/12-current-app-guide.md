@@ -1655,9 +1655,16 @@ the new rows, so the step is forward-only.
 | Domain | Bundle | Owner rule | Routes |
 | --- | --- | --- | --- |
 | `seraph.python-host.v1` | `seraph-trust` | pinned (`trust.TRUST_SERVICES`), never in the manifest | none: the provider-worker host |
-| `seraph.settings.v1` | `seraph-cockpit` | cut over on boot proof | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
-| `seraph.http.v1` | `seraph-cockpit` | cut over on boot proof, after settings | every other `create_app` route |
-| `seraph.websocket.v1` | `seraph-cockpit` | cut over on boot proof, after HTTP | `/ws/chat`, `/ws/work-board/events` |
+| `seraph.settings.v1` | `seraph-cockpit` | operator-only cutover; repair floor | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
+| `seraph.http.v1` | `seraph-cockpit` | operator-only cutover, after settings | every other `create_app` route |
+| `seraph.websocket.v1` | `seraph-cockpit` | operator-only cutover, after HTTP | `/ws/chat`, `/ws/work-board/events` |
+
+**Operator-only cutover.** The interfaces are in the #1019 manifest so the
+composition API can move them, but `run_boot_cutover` skips them
+(`cutover.OPERATOR_ONLY_DOMAINS`): a boot never cuts them over, completes or
+refreshes them. An automatic cutover would let a later boot with a crashed or
+stale Cordis child close the cockpit; that waits for the #1210 management-only
+fallback.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
 `node`) records where a domain's implementation runs. `init_db` adds it to an
@@ -1672,7 +1679,8 @@ binding digest, so no in-flight or Unknown job's predicate changes. Every row is
 timer, store or execution. They are required plugins in `profile.json`.
 
 **The gate.** `runtime_plugins.interfaces.InterfaceDomainMiddleware` sits
-inside authentication and CORS. The lifespan attaches `interface_gate` last,
+inside authentication (so it knows whether an operator was admitted) and CORS.
+The lifespan attaches `interface_gate` last,
 after the boot cutover and the lifecycle domains. A domain is active when the
 booted profile selects `seraph-cockpit`, its row is `ready` (an entirely
 unseeded inventory counts as its legacy owners, the rule chat and guardian
@@ -1687,8 +1695,19 @@ blocked HTTP route answers:
 
 This is the shared typed 503 (`auth.middleware.typed_unavailable_body`) the
 state gate also uses; a state-gate block keeps its three original fields. A
-blocked WebSocket handshake is closed before accept with 1013 and the reason
-code. Reasons: `interface_bundle_not_selected` (headless),
+request no operator was admitted for (a non-`/api` path, paired-edge ingress)
+gets the bare `{"code": "interface_unavailable", "automatic_retry": false,
+"recovery_action": "sign_in_for_details"}` with no domain, state or fix. A
+blocked WebSocket is accepted and then closed with 1013 and the generic reason
+`interface_blocked` (a close before accept reaches a browser as a bare HTTP
+403; the handshake is not yet authenticated, so the reason names no state).
+
+**The settings repair floor (D3).** Settings routes keep answering whatever the
+settings owner row says (draining, blocked, Cordis-owned and unproven, or an
+unreadable inventory); `interface_runtime` reports the domain `degraded` with
+the reason and fix. Only a profile without `seraph-cockpit` closes them.
+
+Reasons: `interface_bundle_not_selected` (headless),
 `interface_owner_draining`/`interface_owner_blocked`,
 `cordis_boot_proof_missing`, `composition_dependency_missing`,
 `composition_inventory_invalid` and `composition_inventory_unavailable`.
@@ -1699,13 +1718,21 @@ every route, as before.
 **Management stays reachable (D3).** `/health`, `/api/auth/*`,
 `/api/runtime/status`, `/api/runtime/composition/*` and
 `/api/runtime/maintenance*` are never gated, so status, sign-in, owner rollback
-and maintenance work without any interface domain or provider key.
+and maintenance work without any interface domain or provider key. Ownership
+enrolment and recovery stay under `/api/auth/` on purpose: owner rollback needs
+a stable ownership continuity. Only `/api/auth/ownership/recovery/<id>/fresh-work`,
+which creates new WorkBoard triage intent, is an HTTP-domain route.
 
-**Cockpit.** `apiFetch` reads a typed interface 503 and raises
-`seraph:interface-domain-blocked`. `InterfaceDomainBlockBanner` renders each
-blocked interface with the server's state, reason and fix until dismissed.
+**Cockpit.** `apiFetch` reads a typed interface 503, and `useWebSocket` reads a
+1013 `interface_blocked` close; both raise `seraph:interface-domain-blocked`.
+`InterfaceDomainBlockBanner` renders each blocked interface with the server's
+state, reason and fix until dismissed (the WebSocket reconnect keeps its
+bounded backoff). Settings, Diagnostics, Cordis runtime host offers "Roll
+interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
+settings order.
 
-**Not yet built:** Node does not spawn the worker (#1210); uvicorn still builds
+**Not yet built:** automatic interface cutover (after the #1210
+management-only fallback); Node does not spawn the worker (#1210); uvicorn still builds
 `create_app` and runs the lifespan, which still starts the home projection and
 loads profile settings whatever the profile (#1211); an open WebSocket is not
 closed when its domain deactivates; a live transition does not drain in-flight

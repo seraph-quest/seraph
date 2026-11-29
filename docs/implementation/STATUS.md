@@ -450,20 +450,28 @@ interfaces `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`.
 The inventory gains an additive `provider` column (decision D2: `owner_kind`,
 epochs, digests and job bindings are unchanged); every row is `python` today.
 Readiness-only Cordis plugins exist for all four. The three interfaces are in
-the cutover manifest after dispatch (settings, then HTTP, then WebSocket), cut
-over only on the running child's boot proof. Every `create_app` route is served
-only while its interface domain is active: the booted profile selects
-`seraph-cockpit`, the owner row is ready and, for a Cordis owner, the running
-child proves the plugin on that request. Otherwise the route answers the shared
-typed 503 (`code`, `automatic_retry`, `recovery_action`, plus `domain`,
-`state` and `recovery`) and a WebSocket handshake closes with 1013. The cockpit
-renders the block in a banner. `/health`, `/api/auth/*`, `/api/runtime/status`
-and the composition and maintenance routes are never gated. The `headless`
-profile now activates no cockpit interface. `/api/runtime/status` reports
-`interface_runtime`. Partial because:
+the cutover manifest after dispatch (settings, then HTTP, then WebSocket), but
+the boot cutover never moves them: they stay on the legacy Python owner unless
+an operator moves one explicitly. Every `create_app` route passes through its
+interface domain: the booted profile must select `seraph-cockpit`, the owner row
+must be ready and, for a Cordis owner, the running child must prove the plugin
+on that request. A blocked HTTP route answers the shared typed 503 (`code`,
+`automatic_retry`, `recovery_action`, plus `domain`, `state` and `recovery` for
+an authenticated request); a blocked WebSocket is accepted and closed with 1013
+`interface_blocked`. The cockpit renders both in a banner, and the Cordis
+runtime panel can roll Cordis-owned interfaces back. The settings interface is
+the repair floor: `/api/settings/*`, `/api/user/*` and `/api/vault/*` keep
+answering whatever its owner row says (reported `degraded`), and `/health`,
+`/api/auth/*` (except ownership `fresh-work`), `/api/runtime/status` and the
+composition and maintenance routes are never gated. The `headless` profile
+serves no cockpit route. `/api/runtime/status` reports `interface_runtime`.
+The existing API, WebSocket and settings suites run through the gate with the
+legacy owners active; the Cordis-owned path, its loss, the repair floor and
+rollback have their own tests. Partial because:
 - uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
   the passive worker from Node, and the `python-host` plugin only reports
   readiness (the Node entry is #1210, the pure factory #1211);
+- automatic interface cutover waits for the #1210 management-only fallback;
 - the lifespan still starts the home projection and loads the profile settings
   whatever bundles the profile selects;
 - an open WebSocket is not closed when its domain deactivates; only new

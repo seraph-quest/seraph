@@ -552,7 +552,8 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
     from tests.cordis_agent_loop import cutover_agent_loop
     manifest = cutover_manifest()
     # #1025 appends the scheduler, then the dispatcher lifecycle (no turn, so no presets prerequisite);
-    # #1208 then the settings, HTTP and WebSocket interfaces.
+    # #1208 then the settings, HTTP and WebSocket interfaces, which only an operator moves
+    # (boot never cuts them over, so the receipts below stop at dispatch).
     assert [entry.domain for entry in manifest] == [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN,
                                                      "seraph.delegation.v1", "seraph.board-workers.v1",
                                                      "seraph.scheduler.v1", "seraph.dispatch.v1",
@@ -570,9 +571,7 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
         receipts = await run_boot_cutover(host)
         assert [item["runtime_domain"] for item in receipts] == [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN,
                                                                  "seraph.delegation.v1", "seraph.board-workers.v1",
-                                                                 "seraph.scheduler.v1", "seraph.dispatch.v1",
-                                                                 "seraph.settings.v1", "seraph.http.v1",
-                                                                 "seraph.websocket.v1"]
+                                                                 "seraph.scheduler.v1", "seraph.dispatch.v1"]
         async with get_session() as db:
             rows = await inventory(db)
             introduced = (await db.execute(select(AuditEvent.details_json).where(

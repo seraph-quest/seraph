@@ -19,17 +19,33 @@ A route is served only while its domain is **activated**:
   every request. Losing the child blocks the routes at once; there is no
   cache of an older proof and no timer.
 
+The boot cutover never moves an interface domain (``cutover.OPERATOR_ONLY_DOMAINS``):
+they stay on the legacy Python owner unless an operator moves one explicitly.
+
+**The settings interface is the repair floor (D3).** Its routes are served
+whatever its owner row says (draining, blocked, Cordis-owned and unproven, or
+an unreadable inventory): ``interface_runtime`` reports it ``degraded`` with
+the reason and fix, but ``/api/settings/*``, ``/api/user/*`` and
+``/api/vault/*`` keep answering so the cockpit can always repair. Only a
+profile that does not select ``seraph-cockpit`` (``headless``) closes them.
+
 The legacy owner activates the same routers by the same code path with no
 Cordis precondition: "who decides" is the only difference. The routes, ports,
 auth, schemas and handlers are unchanged.
 
 A route whose domain is not active answers the shared typed 503
-(``auth.middleware.typed_unavailable_response``) with ``domain``, ``state``,
-``recovery`` added; ``code`` is the reason. A WebSocket handshake is closed
-before accept with 1013 and the reason code, as ``auth_storage_busy`` already
-is. Nothing is unmounted, so clients see a typed block, never a 404.
+(``auth.middleware.typed_unavailable_body``) with ``domain``, ``state`` and
+``recovery`` added; ``code`` is the reason. That detail goes only to an
+authenticated request (one ``OperatorAuthMiddleware`` gave an operator): a
+non-``/api`` path or paired-edge ingress reaches the gate unauthenticated and
+gets the same 503 without the domain, state, reason or fix. A WebSocket
+handshake is accepted and then closed with 1013 and the generic reason
+``interface_blocked`` (the endpoint authenticates later, so the reason names no
+composition state; a close before accept would reach the browser as a bare
+HTTP 403). Nothing is unmounted, so clients see a typed block, never a 404.
 
-**Management stays reachable (D3).** ``/health``, ``/api/auth/*``,
+**Management stays reachable (D3).** ``/health``, ``/api/auth/*`` (except the
+ownership-recovery ``fresh-work`` route, see ``route_domain``),
 ``/api/runtime/status`` and the composition and maintenance routes under
 ``/api/runtime/`` are never gated: status, sign-in, owner rollback and repair
 need no interface domain and no provider key.
@@ -63,11 +79,21 @@ WEBSOCKET_PREFIX = "/ws/"
 # WebSocket close code for a blocked interface: 1013 "try again later", the
 # code the handshake already uses for a retryable refusal.
 WEBSOCKET_BLOCKED_CODE = 1013
+WEBSOCKET_BLOCKED_REASON = "interface_blocked"
+# What an unauthenticated request learns: that the route is unavailable, nothing more.
+UNAUTHENTICATED_CODE = "interface_unavailable"
 
 
 def route_domain(path: str, *, websocket: bool = False) -> str | None:
     """The interface domain that serves ``path``, or ``None`` for a management route."""
+    if path.startswith("/api/auth/ownership/recovery/") and path.endswith("/fresh-work"):
+        # Ownership recovery creates new WorkBoard triage intent here: cockpit work, not repair.
+        return HTTP_DOMAIN
     if path in MANAGEMENT_PATHS or path.startswith(MANAGEMENT_PREFIXES):
+        # Intended: sign-in, session refresh and ownership enrolment/recovery/revocation stay
+        # reachable, because a stable ownership continuity is what the composition API requires
+        # before any owner rollback (``runtime_composition._operator``), so gating them could lock
+        # the operator out of the repair itself.
         return None
     if websocket or path.startswith(WEBSOCKET_PREFIX):
         return WEBSOCKET_DOMAIN
@@ -209,6 +235,14 @@ class InterfaceGate:
 
     def check(self, domain: str) -> InterfaceBlock | None:
         """``None`` when ``domain`` may serve this request now; else the typed block."""
+        block = self.evaluate(domain)
+        if block is not None and domain == SETTINGS_DOMAIN and block.reason != "interface_bundle_not_selected":
+            # The repair floor (D3): settings keep answering, reported degraded.
+            return None
+        return block
+
+    def evaluate(self, domain: str) -> InterfaceBlock | None:
+        """Why ``domain`` is not active now, or ``None``; before the settings repair floor."""
         if not self.attached:
             return None
         if domain in self.blocks:
@@ -227,13 +261,14 @@ class InterfaceGate:
         """Per interface domain: active (owner, epoch, provider) or blocked (state, reason, recovery)."""
         result = []
         for domain in INTERFACE_DOMAINS:
-            block = self.check(domain) if self.attached else None
+            block = self.evaluate(domain) if self.attached else None
             activation = self.activations.get(domain)
             if not self.attached:
                 result.append({"domain": domain, "state": "unmanaged", "reason": None, "recovery": None,
                                "owner_kind": None, "epoch": None, "provider": None})
             elif block is not None:
-                result.append({**block.payload(),
+                served = self.check(domain) is None
+                result.append({**block.payload(), **({"state": "degraded"} if served else {}),
                                "owner_kind": None if activation is None else activation.owner_kind,
                                "epoch": None if activation is None else activation.epoch,
                                "provider": None if activation is None else activation.provider})
@@ -263,10 +298,18 @@ async def interface_runtime_status() -> dict[str, Any]:
             "python_host": interface_gate.python_host, "domains": interface_gate.status()}
 
 
-def _block_body(block: InterfaceBlock) -> dict[str, Any]:
+def _block_body(block: InterfaceBlock, *, authenticated: bool) -> dict[str, Any]:
     from src.auth.middleware import typed_unavailable_body
+    if not authenticated:
+        return typed_unavailable_body(UNAUTHENTICATED_CODE, "sign_in_for_details")
     return typed_unavailable_body(block.reason, block.recovery_action, domain=block.domain, state=block.state,
                                   recovery=block.recovery)
+
+
+def _authenticated(scope) -> bool:
+    """Whether ``OperatorAuthMiddleware`` (outside this gate) admitted an operator for this request."""
+    state = scope.get("state")
+    return isinstance(state, dict) and state.get("operator") is not None
 
 
 class InterfaceDomainMiddleware:
@@ -286,12 +329,16 @@ class InterfaceDomainMiddleware:
         if block is None:
             return await self.app(scope, receive, send)
         if kind == "websocket":
-            # Closed before accept with the reason code only (no body reaches a browser).
+            # Accept, then close 1013 with the generic reason: the browser sees the code and
+            # reason (a close before accept reaches it as a bare HTTP 403), and an unauthenticated
+            # handshake learns no composition state. Nothing is read from or sent on the socket.
             message = await receive()
             if message.get("type") == "websocket.connect":
-                await send({"type": "websocket.close", "code": WEBSOCKET_BLOCKED_CODE, "reason": block.reason[:120]})
+                await send({"type": "websocket.accept"})
+                await send({"type": "websocket.close", "code": WEBSOCKET_BLOCKED_CODE,
+                            "reason": WEBSOCKET_BLOCKED_REASON})
             return None
-        body = json.dumps(_block_body(block), separators=(",", ":")).encode()
+        body = json.dumps(_block_body(block, authenticated=_authenticated(scope)), separators=(",", ":")).encode()
         await send({"type": "http.response.start", "status": 503,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
@@ -299,5 +346,6 @@ class InterfaceDomainMiddleware:
 
 
 __all__ = ["ACTIVATED_EVENT", "COCKPIT_BUNDLE", "InterfaceActivation", "InterfaceBlock", "InterfaceDomainMiddleware",
-           "InterfaceGate", "MANAGEMENT_PATHS", "MANAGEMENT_PREFIXES", "SETTINGS_PREFIXES", "WEBSOCKET_BLOCKED_CODE",
+           "InterfaceGate", "MANAGEMENT_PATHS", "MANAGEMENT_PREFIXES", "SETTINGS_PREFIXES", "UNAUTHENTICATED_CODE",
+           "WEBSOCKET_BLOCKED_CODE", "WEBSOCKET_BLOCKED_REASON",
            "interface_gate", "interface_recovery", "interface_runtime_status", "route_domain"]

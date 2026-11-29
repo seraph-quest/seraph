@@ -2,6 +2,7 @@ import { useEffect, useRef, useCallback } from "react";
 import { API_URL, WS_URL, WS_RECONNECT_DELAY_MS, WS_PING_INTERVAL_MS } from "../config/constants";
 import { apiFetch } from "../lib/api";
 import { signalAuthRequired } from "../lib/operatorAuthEvents";
+import { announceWebSocketClose } from "../lib/interfaceDomainBlock";
 import { useChatStore } from "../stores/chatStore";
 import { detectToolFromStep } from "../lib/toolParser";
 import { getIdleState, getThinkingState } from "../lib/animationStateMachine";
@@ -676,6 +677,9 @@ export function useWebSocket() {
         signalAuthRequired();
         return;
       }
+      // A blocked WebSocket interface (#1208) is shown in the cockpit banner; the
+      // reconnect keeps its bounded backoff, so it reopens once the interface is active.
+      announceWebSocketClose(event.code, event.reason);
       reconnectRef.current = setTimeout(connect, backoffRef.current);
       backoffRef.current = Math.min(backoffRef.current * 2, WS_BACKOFF_MAX_MS);
     };

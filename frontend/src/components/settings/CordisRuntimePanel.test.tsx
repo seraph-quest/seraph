@@ -258,3 +258,27 @@ it("shows a malformed lifecycle row as unavailable and lists no stale job blocks
   expect(list).toHaveTextContent("Work Board dispatch: unavailable · lifecycle_status_unreadable");
   expect(list).toHaveTextContent("fix: The runtime status for this domain is missing or unreadable");
 });
+it("rolls Cordis-owned interfaces back to legacy in dependency order (#1208)", async () => {
+  const domains = [
+    { domain: "seraph.settings.v1", owner_kind: "cordis", epoch: 2, state: "ready", reason: null, recovery: null },
+    { domain: "seraph.http.v1", owner_kind: "cordis", epoch: 3, state: "ready", reason: null, recovery: null },
+    { domain: "seraph.websocket.v1", owner_kind: "legacy", epoch: 1, state: "ready", reason: null, recovery: null }];
+  vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => String(input).endsWith("/api/runtime/status")
+    ? response({ cordis_runtime: snapshot, runtime_domains: domains }) : response({ transition: {}, domains: [] }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<CordisRuntimePanel />);
+  fireEvent.click(await screen.findByRole("button", { name: "Roll interfaces back to legacy" }));
+  await waitFor(() => expect(vi.mocked(apiFetch).mock.calls.filter(([url]) => String(url).includes("/owner")).length).toBe(2));
+  const moves = vi.mocked(apiFetch).mock.calls.filter(([url]) => String(url).includes("/owner"))
+    .map(([url, init]) => [String(url).split("/domains/")[1], JSON.parse(String((init as RequestInit).body))]);
+  // HTTP depends on settings, so it rolls back first; a legacy-owned WebSocket is not touched.
+  expect(moves).toEqual([
+    ["seraph.http.v1/owner", { target: "legacy", expected_epoch: 3, confirm_domain: "seraph.http.v1" }],
+    ["seraph.settings.v1/owner", { target: "legacy", expected_epoch: 2, confirm_domain: "seraph.settings.v1" }]]);
+});
+it("offers no interface rollback while every interface is legacy-owned", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, runtime_domains: [
+    { domain: "seraph.http.v1", owner_kind: "legacy", epoch: 1, state: "ready", reason: null, recovery: null }] }));
+  render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");
+  expect(screen.queryByRole("button", { name: "Roll interfaces back to legacy" })).toBeNull();
+});

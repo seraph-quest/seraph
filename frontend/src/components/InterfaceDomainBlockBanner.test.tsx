@@ -28,3 +28,11 @@ it("renders each blocked interface with the server's state, reason and fix (#120
   fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
   expect(screen.queryByRole("alert", { name: "Interface unavailable" })).toBeNull();
 });
+
+it("renders a blocked live chat connection from its WebSocket close (#1208)", async () => {
+  const { announceWebSocketClose } = await import("../lib/interfaceDomainBlock");
+  render(<InterfaceDomainBlockBanner />);
+  act(() => { announceWebSocketClose(1013, "interface_blocked"); });
+  expect(screen.getByRole("alert", { name: "Interface unavailable" })).toHaveTextContent(
+    "Live chat connection unavailable: blocked · interface_blocked · fix: Open Settings, Diagnostics, Cordis runtime host");
+});

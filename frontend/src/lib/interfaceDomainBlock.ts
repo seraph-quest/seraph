@@ -65,3 +65,29 @@ export function interfaceDomainBlockLabel(block: InterfaceDomainBlock): string {
   const name = block.domain === "seraph.settings.v1" ? "Settings" : block.domain === "seraph.http.v1" ? "Cockpit API" : "Live chat connection";
   return `${name} unavailable: ${block.state} · ${block.reason}`;
 }
+
+/** The WebSocket close the backend sends for a blocked interface: accepted, then 1013 `interface_blocked`. */
+export const WEBSOCKET_BLOCKED_CODE = 1013;
+export const WEBSOCKET_BLOCKED_REASON = "interface_blocked";
+
+/**
+ * The block a WebSocket close stands for, or `null`. The handshake is not
+ * authenticated when the gate closes it, so the backend names no reason; the
+ * operator finds it in Settings (Diagnostics, Cordis runtime host).
+ */
+export function websocketCloseBlock(code: number, reason: string): InterfaceDomainBlock | null {
+  if (code !== WEBSOCKET_BLOCKED_CODE || reason !== WEBSOCKET_BLOCKED_REASON) return null;
+  return {
+    domain: "seraph.websocket.v1", state: "blocked", reason: WEBSOCKET_BLOCKED_REASON, recoveryAction: null,
+    recovery: "Open Settings, Diagnostics, Cordis runtime host to see why, and roll the interfaces back to legacy there.",
+  };
+}
+
+/** Announce a blocked-interface WebSocket close to the banner; returns whether it was one. */
+export function announceWebSocketClose(code: number, reason: string): boolean {
+  const block = websocketCloseBlock(code, reason);
+  if (block && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<InterfaceDomainBlock>(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block }));
+  }
+  return block !== null;
+}

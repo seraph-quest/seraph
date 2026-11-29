@@ -12,7 +12,8 @@ from sqlmodel import SQLModel
 
 from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import interfaces
-from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest, register_cutover_domain, transition_domain
+from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+                                         register_cutover_domain, run_boot_cutover, transition_domain)
 from src.runtime_plugins.interfaces import InterfaceGate, interface_gate, route_domain
 from src.runtime_plugins.ownership import (DOMAIN_PROVIDERS, DOMAINS, HTTP_DOMAIN, INTERFACE_DOMAINS,
                                            PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, SETTINGS_DOMAIN,
@@ -34,13 +35,14 @@ def test_the_interface_rows_are_the_next_chained_step_and_python_host_is_pinned(
     assert set(DOMAIN_PROVIDERS) == set(DOMAINS) and set(DOMAIN_PROVIDERS.values()) == {"python"}
 
 
-def test_the_manifest_cuts_interfaces_over_last_on_boot_proof_and_never_the_host():
+def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_host():
     order = [entry.domain for entry in cutover_manifest()]
     assert order[-3:] == [SETTINGS_DOMAIN, HTTP_DOMAIN, WEBSOCKET_DOMAIN]
     assert order.index("seraph.dispatch.v1") < order.index(SETTINGS_DOMAIN)
     prerequisites = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert prerequisites[HTTP_DOMAIN] == (SETTINGS_DOMAIN,) and prerequisites[WEBSOCKET_DOMAIN] == (HTTP_DOMAIN,)
-    assert set(INTERFACE_DOMAINS) <= PROOF_GATED_DOMAINS
+    # Review B1 on #1351: boot never cuts an interface over; only an explicit operator transition does.
+    assert OPERATOR_ONLY_DOMAINS == set(INTERFACE_DOMAINS) and not OPERATOR_ONLY_DOMAINS & PROOF_GATED_DOMAINS
     assert PYTHON_HOST_DOMAIN not in order
     with pytest.raises(CompositionBindingError) as refused:
         register_cutover_domain(PYTHON_HOST_DOMAIN)
@@ -141,7 +143,10 @@ def test_a_row_naming_another_provider_fails_the_inventory_closed():
     ("/api/settings/artifact-storage", False, SETTINGS_DOMAIN), ("/api/vault/keys", False, SETTINGS_DOMAIN),
     ("/api/user/profile", False, SETTINGS_DOMAIN), ("/api/settings/model-fabric", False, SETTINGS_DOMAIN),
     ("/api/tools", False, HTTP_DOMAIN), ("/api/goals", False, HTTP_DOMAIN), ("/docs", False, HTTP_DOMAIN),
-    ("/ws/chat", True, WEBSOCKET_DOMAIN), ("/ws/work-board/events", True, WEBSOCKET_DOMAIN)])
+    ("/ws/chat", True, WEBSOCKET_DOMAIN), ("/ws/work-board/events", True, WEBSOCKET_DOMAIN),
+    # Ownership sign-in and recovery stay management; recovery's fresh-work creates cockpit work.
+    ("/api/auth/ownership/recovery", False, None), ("/api/auth/ownership/recovery/j-1/rollback", False, None),
+    ("/api/auth/ownership/recovery/j-1/fresh-work", False, HTTP_DOMAIN)])
 def test_every_route_has_one_interface_domain_or_is_management(path, websocket, domain):
     assert route_domain(path, websocket=websocket) == domain
 
@@ -211,14 +216,18 @@ async def test_a_blocked_interface_answers_the_shared_typed_503_and_management_s
     assert tools == {"code": "interface_owner_blocked", "automatic_retry": False,
                      "recovery_action": "finish_owner_transition", "domain": HTTP_DOMAIN, "state": "blocked",
                      "recovery": interfaces.interface_recovery("interface_owner_blocked")[1]}
-    assert _detail(await client.get("/api/settings/artifact-storage"))["domain"] == SETTINGS_DOMAIN
-    assert _detail(await client.post("/api/vault/keys", json={}))["domain"] == SETTINGS_DOMAIN
+    assert _detail(await client.get("/ws/chat"))["domain"] == WEBSOCKET_DOMAIN
+    # The settings repair floor (D3): settings and the vault keep answering, reported degraded.
+    assert (await client.get("/api/settings/artifact-storage")).status_code == 200
+    assert (await client.get("/api/settings/model-fabric")).status_code == 200
+    assert not _interface_block(await client.post("/api/vault/keys", json={}))
     # Management (D3): status, health, sign-in state and composition repair need no interface domain.
     assert (await client.get("/health")).status_code == 200
     status = await client.get("/api/runtime/status")
     assert status.status_code == 200
-    assert {item["domain"]: item["reason"] for item in status.json()["interface_runtime"]["domains"]} == {
-        domain: "interface_owner_blocked" for domain in INTERFACE_DOMAINS}
+    assert {item["domain"]: (item["state"], item["reason"]) for item in status.json()["interface_runtime"]["domains"]} == {
+        SETTINGS_DOMAIN: ("degraded", "interface_owner_blocked"), HTTP_DOMAIN: ("blocked", "interface_owner_blocked"),
+        WEBSOCKET_DOMAIN: ("blocked", "interface_owner_blocked")}
     # Sign-in and composition repair reach their own handlers (whatever those answer here), never the gate.
     for path in ("/api/auth/session", "/api/runtime/composition/domains"):
         assert not _interface_block(await client.get(path)), path
@@ -227,10 +236,16 @@ async def test_a_blocked_interface_answers_the_shared_typed_503_and_management_s
 @pytest.mark.asyncio
 async def test_each_interface_blocks_only_its_own_routes(client, db):
     await _seed(db)
+    await _set_row(WEBSOCKET_DOMAIN, state="draining")
+    await interface_gate.refresh()
+    assert _detail(await client.get("/ws/chat"))["state"] == "draining"
+    assert (await client.get("/api/tools")).status_code == 200
+    await _set_row(WEBSOCKET_DOMAIN, state="ready")
+    # A draining settings owner is reported, never closed (the repair floor).
     await _set_row(SETTINGS_DOMAIN, state="draining")
     await interface_gate.refresh()
-    assert _detail(await client.get("/api/settings/artifact-storage"))["state"] == "draining"
-    assert (await client.get("/api/tools")).status_code == 200
+    assert (await client.get("/api/settings/artifact-storage")).status_code == 200
+    assert {item["domain"]: item["state"] for item in interface_gate.status()}[SETTINGS_DOMAIN] == "degraded"
     await _set_row(SETTINGS_DOMAIN, state="ready")
     await _set_row(HTTP_DOMAIN, state="blocked", epoch=2)
     await interface_gate.refresh()
@@ -289,9 +304,10 @@ async def test_an_unreadable_inventory_blocks_the_interfaces_and_never_opens_the
     await interface_gate.refresh()
     assert _detail(await client.get("/api/tools"))["code"] == "composition_inventory_invalid"
     assert (await client.get("/health")).status_code == 200
+    assert (await client.get("/api/settings/artifact-storage")).status_code == 200
 
 
-def test_a_blocked_websocket_handshake_closes_1013_before_accept(db, monkeypatch):
+def test_a_blocked_websocket_is_accepted_then_closed_1013_with_a_generic_reason(db, monkeypatch):
     from starlette.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
     from src.app import create_app
@@ -301,10 +317,88 @@ def test_a_blocked_websocket_handshake_closes_1013_before_accept(db, monkeypatch
     monkeypatch.setattr(interfaces, "interface_gate", gate)
     client = TestClient(create_app())  # no lifespan: only the gate in front of the routes runs
     for path in ("/ws/chat", "/ws/work-board/events"):
-        with pytest.raises(WebSocketDisconnect) as closed:
-            with client.websocket_connect(path):
-                pass
-        assert (closed.value.code, closed.value.reason) == (1013, "cordis_boot_proof_missing")
+        # Accepted (a close before accept reaches a browser as a bare HTTP 403), then closed at once.
+        with client.websocket_connect(path) as socket:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_text()
+        # The handshake is not authenticated yet, so the reason names no composition state.
+        assert (closed.value.code, closed.value.reason) == (1013, "interface_blocked")
+
+
+@pytest.mark.asyncio
+async def test_an_unauthenticated_request_gets_the_503_without_composition_detail():
+    gate = InterfaceGate()
+    gate.attached = True
+    gate.blocks = {HTTP_DOMAIN: interfaces.InterfaceBlock(HTTP_DOMAIN, "blocked", "cordis_boot_proof_missing")}
+
+    async def app(scope, receive, send):  # never reached for a blocked route
+        raise AssertionError("blocked route reached its handler")
+
+    async def call(scope):
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+        await interfaces.InterfaceDomainMiddleware(app, gate)(scope, receive, send)
+        assert sent[0]["status"] == 503
+        return json.loads(sent[1]["body"])["detail"]
+
+    base = {"type": "http", "path": "/docs", "method": "GET", "headers": []}
+    # A non-/api path reaches the gate with no operator: only "unavailable".
+    assert await call(base) == {"code": "interface_unavailable", "automatic_retry": False,
+                                "recovery_action": "sign_in_for_details"}
+    assert await call({**base, "state": {}}) == await call(base)
+    # Admitted by OperatorAuthMiddleware: the full typed block.
+    full = await call({**base, "path": "/api/tools", "state": {"operator": object()}})
+    assert (full["code"], full["domain"], full["state"]) == ("cordis_boot_proof_missing", HTTP_DOMAIN, "blocked")
+    assert full["recovery"]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_cordis_child_never_takes_down_the_cockpit_repair_surface(client, db):
+    """Review B1 on #1351: a stale or crashed child after an interface cutover."""
+    from src.runtime_plugins.bridge import CordisHost
+    from tests.test_cordis_services_core import _boot_host
+    await _seed(db)
+    digests = {domain: f"{index}" * 64 for index, domain in enumerate(INTERFACE_DOMAINS, start=1)}
+    proving = _boot_host(digests)
+    # Boot, even with a child proving every interface plugin, never cuts an interface over.
+    receipts = await run_boot_cutover(proving)
+    assert not {item["runtime_domain"] for item in receipts} & set(INTERFACE_DOMAINS)
+    await interface_gate.attach(proving, bundles=None, audit=False)
+    assert {item["domain"]: (item["state"], item["owner_kind"]) for item in interface_gate.status()} == {
+        domain: ("active", "legacy") for domain in INTERFACE_DOMAINS}
+    # An operator moves all three to Cordis explicitly (settings, then HTTP, then WebSocket).
+    for domain in INTERFACE_DOMAINS:
+        moved = await transition_domain(domain, "cordis", host=proving, actor="operator:test")
+        assert (moved["owner_kind"], moved["state"]) == ("cordis", "ready")
+    await interface_gate.refresh()
+    assert (await client.get("/api/tools")).status_code == 200
+    # A later boot: the child is down (or Node/dist is stale). Boot moves nothing back or forth.
+    stopped = CordisHost()
+    assert not {item["runtime_domain"] for item in await run_boot_cutover(stopped)} & set(INTERFACE_DOMAINS)
+    await interface_gate.attach(stopped, bundles=None, audit=False)
+    # The cockpit API is blocked, typed; the repair surface stays up.
+    assert _detail(await client.get("/api/tools"))["code"] == "cordis_boot_proof_missing"
+    for path in ("/api/settings/artifact-storage", "/api/settings/model-fabric", "/api/runtime/status", "/health"):
+        response = await client.get(path)
+        assert response.status_code == 200 and not _interface_block(response), path
+    # The composition API reaches its own handler (which refuses this test-bypass operator with its own 401).
+    assert not _interface_block(await client.get("/api/runtime/composition/domains"))
+    assert not _interface_block(await client.post("/api/vault/keys", json={}))
+    runtime = (await client.get("/api/runtime/status")).json()["interface_runtime"]["domains"]
+    assert {item["domain"]: item["state"] for item in runtime} == {
+        SETTINGS_DOMAIN: "degraded", HTTP_DOMAIN: "blocked", WEBSOCKET_DOMAIN: "blocked"}
+    # The operator rolls back (WebSocket, HTTP, settings) and the cockpit is back on the legacy owner.
+    for domain in reversed(INTERFACE_DOMAINS):
+        rolled = await transition_domain(domain, "legacy", host=stopped, actor="operator:test")
+        assert (rolled["owner_kind"], rolled["state"]) == ("legacy", "ready")
+    await interface_gate.refresh()
+    assert (await client.get("/api/tools")).status_code == 200
+    assert {item["state"] for item in interface_gate.status()} == {"active"}
 
 
 @pytest.mark.asyncio

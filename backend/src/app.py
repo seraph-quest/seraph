@@ -995,10 +995,13 @@ def create_app() -> FastAPI:
         return state_provider_unavailable_response(error.reason_code)
     app.add_exception_handler(StateProviderUnavailable, state_provider_unavailable)
 
-    # Interface domains (#1208): a route whose settings, HTTP or WebSocket
-    # domain is not activated answers the shared typed 503 (WebSocket: close
-    # 1013). Inside authentication, so only an authenticated caller learns the
-    # composition state, and inside CORS, so the cockpit can read the body.
+    # Interface domains (#1208): a route whose HTTP or WebSocket domain is not
+    # activated answers the shared typed 503 (WebSocket: accept, then close
+    # 1013); settings stay served as the repair floor. Inside authentication, so
+    # the gate sees whether an operator was admitted: only then does the 503
+    # carry the domain, state, reason and fix (non-/api paths and paired-edge
+    # ingress reach it unauthenticated and get the bare 503). Inside CORS, so
+    # the cockpit can read the body.
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
     app.add_middleware(InterfaceDomainMiddleware)
 

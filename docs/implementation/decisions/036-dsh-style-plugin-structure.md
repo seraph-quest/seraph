@@ -77,6 +77,7 @@ Adding or moving a capability means designing all three. A provider swap must no
 | Execution guard | Part of `seraph.authority.v1` | **New in this ADR** as a named responsibility; adds no new identity (see below). |
 | Operator authentication | Part of `seraph.authority.v1` | **New in this ADR** as a pin (see below). |
 | Credential vault | No domain row today | **New in this ADR** as a pin (see below). |
+| Python provider-worker host (§1 bootstrap) | `seraph.python-host.v1` | Implementation note (#1208): its owner row is pinned in `trust.TRUST_SERVICES` so no cutover path can transfer it; it adds no trust service beyond §1. |
 
 **What each new part covers:**
 - **Execution guard:** the pre-execution check of authority, approval and consent that every capability consumer passes. Today `CapabilityExecutionHost` calls into it, together with the authority checks.

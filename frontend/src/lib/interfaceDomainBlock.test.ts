@@ -36,3 +36,20 @@ it("apiFetch announces a typed block and still returns the response to its calle
   } finally { window.removeEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, listener); }
   expect(seen.map(block => [block.domain, block.reason])).toEqual([["seraph.http.v1", "cordis_boot_proof_missing"]]);
 });
+
+it("turns only the blocked-interface WebSocket close into a banner block", async () => {
+  const { announceWebSocketClose, websocketCloseBlock } = await import("./interfaceDomainBlock");
+  expect(websocketCloseBlock(1013, "interface_blocked")).toMatchObject({ domain: "seraph.websocket.v1", state: "blocked", reason: "interface_blocked" });
+  // auth_storage_busy also uses 1013; an auth close and a normal close are not interface blocks.
+  expect(websocketCloseBlock(1013, "auth_storage_busy")).toBeNull();
+  expect(websocketCloseBlock(4401, "interface_blocked")).toBeNull();
+  expect(websocketCloseBlock(1000, "")).toBeNull();
+  const seen: InterfaceDomainBlock[] = [];
+  const listener = (event: Event) => seen.push((event as CustomEvent<InterfaceDomainBlock>).detail);
+  window.addEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, listener);
+  try {
+    expect(announceWebSocketClose(1013, "interface_blocked")).toBe(true);
+    expect(announceWebSocketClose(1013, "auth_storage_busy")).toBe(false);
+  } finally { window.removeEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, listener); }
+  expect(seen.map(block => block.domain)).toEqual(["seraph.websocket.v1"]);
+});

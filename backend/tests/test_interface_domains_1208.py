@@ -217,7 +217,7 @@ async def test_a_blocked_interface_answers_the_shared_typed_503_and_management_s
                      "recovery_action": "finish_owner_transition", "domain": HTTP_DOMAIN, "state": "blocked",
                      "recovery": interfaces.interface_recovery("interface_owner_blocked")[1]}
     assert _detail(await client.get("/ws/chat"))["domain"] == WEBSOCKET_DOMAIN
-    # The settings repair floor (D3): settings and the vault keep answering, reported degraded.
+    # Settings are never closed by their owner row (D3): settings and the vault keep answering, degraded.
     assert (await client.get("/api/settings/artifact-storage")).status_code == 200
     assert (await client.get("/api/settings/model-fabric")).status_code == 200
     assert not _interface_block(await client.post("/api/vault/keys", json={}))
@@ -241,7 +241,7 @@ async def test_each_interface_blocks_only_its_own_routes(client, db):
     assert _detail(await client.get("/ws/chat"))["state"] == "draining"
     assert (await client.get("/api/tools")).status_code == 200
     await _set_row(WEBSOCKET_DOMAIN, state="ready")
-    # A draining settings owner is reported, never closed (the repair floor).
+    # A draining settings owner is reported, never closed (D3).
     await _set_row(SETTINGS_DOMAIN, state="draining")
     await interface_gate.refresh()
     assert (await client.get("/api/settings/artifact-storage")).status_code == 200
@@ -418,3 +418,73 @@ async def test_an_unseeded_inventory_is_its_legacy_owners_but_a_missing_seeded_r
     await interface_gate.refresh()
     assert _detail(await client.get("/api/tools"))["code"] == "composition_dependency_missing"
     assert (await client.get("/api/settings/artifact-storage")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["invalid", "unavailable"])
+async def test_headless_wins_over_an_unreadable_inventory_so_settings_stay_closed(client, db, monkeypatch, fault):
+    """Re-review on #1351: the settings exception never serves a cockpit surface under headless."""
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.profiles import PROFILES
+    await _seed(db)
+    if fault == "invalid":
+        await _set_row("seraph.memory.v1", provider="node")
+    else:
+        from src.runtime_plugins import ownership
+
+        async def unreadable(_db):
+            raise RuntimeError("inventory storage unreadable")
+        monkeypatch.setattr(ownership, "inventory", unreadable)
+    await interface_gate.attach(cordis_host, bundles=PROFILES["headless"].bundles, audit=False)
+    for path in ("/api/settings/artifact-storage", "/api/vault/keys", "/api/tools"):
+        detail = _detail(await client.get(path))
+        assert detail["code"] == "interface_bundle_not_selected", path
+    assert {item["state"] for item in interface_gate.status()} == {"blocked"}
+    assert (await client.get("/health")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_an_authenticated_operator_rolls_a_lost_interface_back_through_the_composition_api(db, monkeypatch):
+    """Re-review on #1351: the rollback the panel drives, through the real API and real operator auth."""
+    import httpx
+    from config.settings import settings
+    from src.api.auth import _reset_login_throttle_for_tests
+    from src.app import create_app
+    from src.runtime_plugins import bridge
+    from src.runtime_plugins.bridge import CordisHost
+    from tests.test_cordis_services_core import _boot_host
+    _reset_login_throttle_for_tests()
+    for name, value in (("operator_auth_allow_unauthenticated_tests", False),
+                        ("operator_auth_secret", "interface-rollback-private-secret"),
+                        ("operator_auth_secret_hash", ""), ("operator_auth_allowed_hosts", "test"),
+                        ("operator_auth_allowed_origins", "http://localhost:3001"),
+                        ("operator_auth_cookie_secure", False)):
+        monkeypatch.setattr(settings, name, value)
+    await _seed(db)
+    digests = {domain: f"{index}" * 64 for index, domain in enumerate(INTERFACE_DOMAINS, start=1)}
+    proving = _boot_host(digests)
+    for domain in (SETTINGS_DOMAIN, HTTP_DOMAIN):
+        await transition_domain(domain, "cordis", host=proving, actor="operator:test")
+    # The child is lost; the API and the gate both see the stopped host.
+    stopped = CordisHost()
+    monkeypatch.setattr(bridge, "cordis_host", stopped)
+    await interface_gate.attach(stopped, bundles=None, audit=False)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test",
+                                     headers={"origin": "http://localhost:3001"}) as client:
+            assert (await client.post("/api/auth/login", json={"password": "interface-rollback-private-secret"})
+                    ).status_code == 200
+            assert _detail(await client.get("/api/tools"))["code"] == "cordis_boot_proof_missing"
+            listed = {item["runtime_domain"]: item for item in
+                      (await client.get("/api/runtime/composition/domains")).json()["domains"]}
+            # HTTP depends on settings, so it rolls back first, exactly as the panel orders it.
+            for domain in (HTTP_DOMAIN, SETTINGS_DOMAIN):
+                moved = await client.post(f"/api/runtime/composition/domains/{domain}/owner", json={
+                    "target": "legacy", "expected_epoch": listed[domain]["epoch"], "confirm_domain": domain})
+                assert moved.status_code == 200, moved.text
+                assert moved.json()["transition"]["owner_kind"] == "legacy"
+            # The API refreshed the gate: the cockpit is back without a restart.
+            assert (await client.get("/api/tools")).status_code == 200
+            assert {item["state"] for item in interface_gate.status()} == {"active"}
+    finally:
+        interface_gate.detach()

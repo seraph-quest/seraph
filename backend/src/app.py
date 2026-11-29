@@ -997,7 +997,7 @@ def create_app() -> FastAPI:
 
     # Interface domains (#1208): a route whose HTTP or WebSocket domain is not
     # activated answers the shared typed 503 (WebSocket: accept, then close
-    # 1013); settings stay served as the repair floor. Inside authentication, so
+    # 1013); settings routes are never closed by their owner row. Inside authentication, so
     # the gate sees whether an operator was admitted: only then does the 503
     # carry the domain, state, reason and fix (non-/api paths and paired-edge
     # ingress reach it unauthenticated and get the bare 503). Inside CORS, so

@@ -459,15 +459,19 @@ on that request. A blocked HTTP route answers the shared typed 503 (`code`,
 `automatic_retry`, `recovery_action`, plus `domain`, `state` and `recovery` for
 an authenticated request); a blocked WebSocket is accepted and closed with 1013
 `interface_blocked`. The cockpit renders both in a banner, and the Cordis
-runtime panel can roll Cordis-owned interfaces back. The settings interface is
-the repair floor: `/api/settings/*`, `/api/user/*` and `/api/vault/*` keep
-answering whatever its owner row says (reported `degraded`), and `/health`,
+runtime panel (also inside Settings, Diagnostics) can roll Cordis-owned
+interfaces back. The settings owner row never closes its routes: every
+`/api/settings/*`, `/api/user/*` and `/api/vault/*` route, including the ones
+that change settings, onboarding or vault keys, keeps answering whatever that
+row says (reported `degraded`); only the `headless` profile closes them, and
+that wins over any owner-row or inventory reason. `/health`,
 `/api/auth/*` (except ownership `fresh-work`), `/api/runtime/status` and the
 composition and maintenance routes are never gated. The `headless` profile
 serves no cockpit route. `/api/runtime/status` reports `interface_runtime`.
 The existing API, WebSocket and settings suites run through the gate with the
-legacy owners active; the Cordis-owned path, its loss, the repair floor and
-rollback have their own tests. Partial because:
+legacy owners active; the Cordis-owned path, its loss, the settings exception,
+headless over an unreadable inventory and rollback through the authenticated
+composition API have their own tests. Partial because:
 - uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
   the passive worker from Node, and the `python-host` plugin only reports
   readiness (the Node entry is #1210, the pure factory #1211);

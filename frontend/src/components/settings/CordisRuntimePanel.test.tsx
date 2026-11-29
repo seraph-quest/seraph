@@ -282,3 +282,17 @@ it("offers no interface rollback while every interface is legacy-owned", async (
   render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");
   expect(screen.queryByRole("button", { name: "Roll interfaces back to legacy" })).toBeNull();
 });
+it("offers the interface rollback in managed mode without a manual refresh (#1208)", async () => {
+  vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => String(input).endsWith("/api/runtime/status")
+    ? response({ runtime_domains: [
+      { domain: "seraph.http.v1", owner_kind: "cordis", epoch: 4, state: "ready", reason: null, recovery: null }] })
+    : response({ transition: {}, domains: [] }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<CordisRuntimePanel managed metadata={{ ...snapshot }} />);
+  // Host state comes from the parent's metadata; only the owner rows were read.
+  expect(await screen.findByText("blocked · node_unsupported")).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "Roll interfaces back to legacy" }));
+  await waitFor(() => expect(vi.mocked(apiFetch).mock.calls.some(([url]) => String(url).endsWith("/seraph.http.v1/owner"))).toBe(true));
+  const move = vi.mocked(apiFetch).mock.calls.find(([url]) => String(url).endsWith("/seraph.http.v1/owner"))!;
+  expect(JSON.parse(String((move[1] as RequestInit).body))).toEqual({ target: "legacy", expected_epoch: 4, confirm_domain: "seraph.http.v1" });
+});

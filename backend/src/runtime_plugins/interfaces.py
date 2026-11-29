@@ -22,12 +22,14 @@ A route is served only while its domain is **activated**:
 The boot cutover never moves an interface domain (``cutover.OPERATOR_ONLY_DOMAINS``):
 they stay on the legacy Python owner unless an operator moves one explicitly.
 
-**The settings interface is the repair floor (D3).** Its routes are served
-whatever its owner row says (draining, blocked, Cordis-owned and unproven, or
-an unreadable inventory): ``interface_runtime`` reports it ``degraded`` with
-the reason and fix, but ``/api/settings/*``, ``/api/user/*`` and
-``/api/vault/*`` keep answering so the cockpit can always repair. Only a
-profile that does not select ``seraph-cockpit`` (``headless``) closes them.
+**The settings interface is never closed by its owner row (D3).** Every
+``/api/settings/*``, ``/api/user/*`` and ``/api/vault/*`` route, the
+effectful ones included (settings writes, onboarding, vault key writes), is
+served whatever that row says (draining, blocked, Cordis-owned and unproven,
+or an unreadable inventory); ``interface_runtime`` reports it ``degraded``
+with the reason and fix. Only a profile that does not select
+``seraph-cockpit`` (``headless``) closes them, and that check wins over every
+owner-row reason.
 
 The legacy owner activates the same routers by the same code path with no
 Cordis precondition: "who decides" is the only difference. The routes, ports,
@@ -223,6 +225,12 @@ class InterfaceGate:
             activations = {}
             blocks = {domain: InterfaceBlock(domain, "blocked", "composition_inventory_unavailable")
                       for domain in INTERFACE_DOMAINS}
+        if not self.cockpit_selected:
+            # The profile's bundle choice wins over every owner-row reason, so the settings
+            # floor never serves a cockpit surface under headless, whatever the inventory says.
+            activations = {}
+            blocks = {domain: InterfaceBlock(domain, "blocked", "interface_bundle_not_selected")
+                      for domain in INTERFACE_DOMAINS}
         self.activations, self.blocks = activations, blocks
         return self.status()
 
@@ -237,12 +245,13 @@ class InterfaceGate:
         """``None`` when ``domain`` may serve this request now; else the typed block."""
         block = self.evaluate(domain)
         if block is not None and domain == SETTINGS_DOMAIN and block.reason != "interface_bundle_not_selected":
-            # The repair floor (D3): settings keep answering, reported degraded.
+            # Settings are never closed by their owner row (D3): every settings route, effectful ones
+            # included, keeps answering, reported degraded.
             return None
         return block
 
     def evaluate(self, domain: str) -> InterfaceBlock | None:
-        """Why ``domain`` is not active now, or ``None``; before the settings repair floor."""
+        """Why ``domain`` is not active now, or ``None``; before the settings exception."""
         if not self.attached:
             return None
         if domain in self.blocks:

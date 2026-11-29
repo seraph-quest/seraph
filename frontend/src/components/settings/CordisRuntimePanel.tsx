@@ -40,6 +40,23 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     finally { clearTimeout(timeout); if (version === generation.current) setBusy(false); }
   }
   useEffect(() => { if (!managed) void refresh(); return () => { ++generation.current; controller.current?.abort(); }; }, [managed]);
+  // Managed mode (Settings, Diagnostics) gets host metadata from its parent, but the owner rows
+  // the interface rollback (#1208) needs come only from runtime status: read them once on mount,
+  // so the rollback is offered without a manual refresh. Host state stays the parent's.
+  useEffect(() => {
+    if (!managed) return () => {};
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch(`${API_URL}/api/runtime/status`, { signal: abort.signal });
+        if (!response.ok) return;
+        const value: unknown = await response.json();
+        const rows = normalizeRuntimeDomains(value && typeof value === "object" && "runtime_domains" in value ? value.runtime_domains : null);
+        if (!abort.signal.aborted) setDomains(current => current.length > 0 ? current : rows);
+      } catch { /* the rows stay empty; "Refresh Cordis host" reads them again */ }
+    })();
+    return () => abort.abort();
+  }, [managed]);
   const [moving, setMoving] = useState(false), [moveError, setMoveError] = useState<string | null>(null);
   async function moveDomain(domain: string, target: "legacy" | "cordis", epoch: number): Promise<string | null> {
     const response = await apiFetch(`${API_URL}/api/runtime/composition/domains/${domain}/owner`, {

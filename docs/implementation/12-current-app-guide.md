@@ -1655,7 +1655,7 @@ the new rows, so the step is forward-only.
 | Domain | Bundle | Owner rule | Routes |
 | --- | --- | --- | --- |
 | `seraph.python-host.v1` | `seraph-trust` | pinned (`trust.TRUST_SERVICES`), never in the manifest | none: the provider-worker host |
-| `seraph.settings.v1` | `seraph-cockpit` | operator-only cutover; repair floor | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
+| `seraph.settings.v1` | `seraph-cockpit` | operator-only cutover; never closed by its owner row | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
 | `seraph.http.v1` | `seraph-cockpit` | operator-only cutover, after settings | every other `create_app` route |
 | `seraph.websocket.v1` | `seraph-cockpit` | operator-only cutover, after HTTP | `/ws/chat`, `/ws/work-board/events` |
 
@@ -1702,10 +1702,13 @@ blocked WebSocket is accepted and then closed with 1013 and the generic reason
 `interface_blocked` (a close before accept reaches a browser as a bare HTTP
 403; the handshake is not yet authenticated, so the reason names no state).
 
-**The settings repair floor (D3).** Settings routes keep answering whatever the
-settings owner row says (draining, blocked, Cordis-owned and unproven, or an
-unreadable inventory); `interface_runtime` reports the domain `degraded` with
-the reason and fix. Only a profile without `seraph-cockpit` closes them.
+**Settings are never closed by their owner row (D3).** Every `/api/settings/*`,
+`/api/user/*` and `/api/vault/*` route, the effectful ones included (settings
+writes, onboarding, vault key writes), keeps answering whatever the settings
+owner row says (draining, blocked, Cordis-owned and unproven, or an unreadable
+inventory); `interface_runtime` reports the domain `degraded` with the reason
+and fix. Only a profile without `seraph-cockpit` closes them, and that check
+wins over every owner-row and inventory reason.
 
 Reasons: `interface_bundle_not_selected` (headless),
 `interface_owner_draining`/`interface_owner_blocked`,
@@ -1729,7 +1732,8 @@ which creates new WorkBoard triage intent, is an HTTP-domain route.
 state, reason and fix until dismissed (the WebSocket reconnect keeps its
 bounded backoff). Settings, Diagnostics, Cordis runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
-settings order.
+settings order; in Settings, Diagnostics it reads the owner rows from
+`/api/runtime/status` once on mount, so the button needs no manual refresh.
 
 **Not yet built:** automatic interface cutover (after the #1210
 management-only fallback); Node does not spawn the worker (#1210); uvicorn still builds

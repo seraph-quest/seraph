@@ -649,7 +649,6 @@ export type ArtifactSettingsSource = "fallback" | "screen" | "full";
 export function useArtifactStorageSettings() {
   const mountedRef = useRef(true);
   const fetchGenerationRef = useRef(0);
-  const fallbackRetryRef = useRef(0);
   const [settings, setSettings] = useState<ArtifactStorageSettings | null>(
     () => settingsFromScreenAnalysis(FALLBACK_SCREEN_ANALYSIS_SETTINGS),
   );
@@ -669,7 +668,6 @@ export function useArtifactStorageSettings() {
         const artifactData = await fetchJsonWithTimeout("/api/settings/artifact-storage", ARTIFACT_METADATA_TIMEOUT_MS);
         if (isArtifactStorageSettings(artifactData)) {
           if (canPublish()) {
-            fallbackRetryRef.current = 0;
             setSettings(artifactData);
             setSource("full");
             setMetadataWarning(null);
@@ -694,25 +692,13 @@ export function useArtifactStorageSettings() {
         setSettings(screenSettings);
         setSource(isArtifactStorageSettings(screenData) ? "full" : "screen");
         setFailed(false);
-        setMetadataWarning("Folder metadata is still loading; analysis controls are live.");
-        if (fallbackRetryRef.current < 12) {
-          fallbackRetryRef.current += 1;
-          window.setTimeout(() => {
-            if (mountedRef.current && fetchGenerationRef.current === generation) void fetchSettings(() => !mountedRef.current);
-          }, 5_000);
-        }
+        setMetadataWarning("Folder metadata is unavailable; analysis controls are live.");
       }
     } catch {
       if (canPublish()) {
         setSettings((current) => current ?? settingsFromScreenAnalysis(FALLBACK_SCREEN_ANALYSIS_SETTINGS));
         setFailed(false);
-        setMetadataWarning("Settings metadata is temporarily unavailable; folder controls are disabled until real metadata returns.");
-        if (fallbackRetryRef.current < 12) {
-          fallbackRetryRef.current += 1;
-          window.setTimeout(() => {
-            if (mountedRef.current && fetchGenerationRef.current === generation) void fetchSettings(() => !mountedRef.current);
-          }, 5_000);
-        }
+        setMetadataWarning("Settings metadata is unavailable; folder controls are disabled.");
       }
     }
   }, []);

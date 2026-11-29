@@ -54,8 +54,9 @@ def _dump_domains(dump):
 
 
 async def test_pinned_set_is_the_adr_table_and_every_cutover_path_consults_it():
-    # #1199 adds the credential vault (ADR-036 slice 2).
-    assert PINNED_DOMAINS == {"seraph.state.v1", "seraph.authority.v1", "seraph.audit.v1", TASKS, "seraph.vault.v1"}
+    # #1199 adds the credential vault (ADR-036 slice 2); #1208 the Python provider host (ADR-036 §1 bootstrap).
+    assert PINNED_DOMAINS == {"seraph.state.v1", "seraph.authority.v1", "seraph.audit.v1", TASKS, "seraph.vault.v1",
+                              "seraph.python-host.v1"}
     assert PYTHON_HOSTED_DOMAINS is PINNED_DOMAINS
     assert all(is_pinned_domain(domain) for domain in PINNED_DOMAINS)
     assert not is_pinned_domain("seraph.inference.v1") and not is_pinned_domain("seraph.agent-loop.v1")

@@ -92,6 +92,14 @@ register_cutover_domain("seraph.board-workers.v1", prerequisites=(PRESETS_DOMAIN
 # Both are drained before any live flip (``runtime_plugins.lifecycle``).
 register_cutover_domain("seraph.scheduler.v1")
 register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v1",))
+# #1208 (design #1026 §2): the interface domains come last, settings and HTTP
+# first; the WebSocket interface needs HTTP. The pinned Python provider host is
+# never in the manifest. Each is cut over only on this boot's proof, like the
+# lifecycle domains, and a Cordis-owned interface serves its routes only while
+# the running child still proves its plugin (``runtime_plugins.interfaces``).
+register_cutover_domain("seraph.settings.v1")
+register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
+register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -168,7 +176,9 @@ def _host_digest(host, domain: str) -> str | None:
 
 # Lifecycle domains (#1025) are cut over at boot only on this boot's proof; otherwise
 # they stay on the legacy owner (the same Python mechanism) instead of turning blocked.
-PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1"})
+PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1",
+                                 # #1208: the legacy owner serves the identical routes.
+                                 "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

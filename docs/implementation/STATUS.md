@@ -352,9 +352,9 @@ not (the same boundary as `mcp-servers.json`, tracked in #1216).
 Partial because:
 - bundles select no code: the Cordis plugin set is still the one fixed reviewed
   `profile.json`;
-- `headless` excludes `seraph-cockpit` only in the validated tree, since HTTP/WS
-  and the web cockpit are not plugin-owned until
-  [#1208](https://github.com/seraph-quest/seraph/issues/1208);
+- `headless` drops `seraph-cockpit` routes since
+  [#1208](https://github.com/seraph-quest/seraph/issues/1208) (its interface
+  domains stay inactive), but the Cordis child still composes every plugin;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
   `patch_provider_unreviewed`);
 - the patch file is not a declared workspace state path, so backup and restore
@@ -404,8 +404,9 @@ owner contradicts the catalogues. Partial because:
   composition;
 - a call reached only dynamically (`getattr`, `importlib`, a stored callable) is
   not seen by the scan;
-- the gaps are still unowned. Every gap cites a tracked issue: a later A3.3
-  slice (#1208, #1209, #1211) or a capability seam issue (#1327 browser,
+- the remaining gaps are still unowned (#1208 moved the router, WebSocket and
+  request-scoped rows to the interface domains). Every gap cites a tracked
+  issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1327 browser,
   #1328 repository, #1329 sandbox, #1330 documents, #1331 MCP adapters,
   #1333 mail, #1334 calendar, #1335 GitHub).
 
@@ -434,10 +435,47 @@ mandatory-first abort (exit 78), closed-env refusals (exit 64) and clean
 shutdown on parent loss (exit 71). The `/proc` unreadability test runs only on
 Linux. Partial because no managed entry spawns it yet: `manage.sh`, compose and
 the uvicorn lifespan are unchanged, the Node `python-provider-host` plugin is
-#1208/#1210, and there are no host receipts yet.
+readiness-only since #1208 (spawning the worker is #1210), and there are no host
+receipts yet.
 
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
+
+**Interface domains** from
+[#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+Four owner rows are added once, audited, onto the exact post-#1199 inventory:
+the pinned `seraph.python-host.v1` (never transferable) and the `seraph-cockpit`
+interfaces `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`.
+The inventory gains an additive `provider` column (decision D2: `owner_kind`,
+epochs, digests and job bindings are unchanged); every row is `python` today.
+Readiness-only Cordis plugins exist for all four. The three interfaces are in
+the cutover manifest after dispatch (settings, then HTTP, then WebSocket), cut
+over only on the running child's boot proof. Every `create_app` route is served
+only while its interface domain is active: the booted profile selects
+`seraph-cockpit`, the owner row is ready and, for a Cordis owner, the running
+child proves the plugin on that request. Otherwise the route answers the shared
+typed 503 (`code`, `automatic_retry`, `recovery_action`, plus `domain`,
+`state` and `recovery`) and a WebSocket handshake closes with 1013. The cockpit
+renders the block in a banner. `/health`, `/api/auth/*`, `/api/runtime/status`
+and the composition and maintenance routes are never gated. The `headless`
+profile now activates no cockpit interface. `/api/runtime/status` reports
+`interface_runtime`. Partial because:
+- uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
+  the passive worker from Node, and the `python-host` plugin only reports
+  readiness (the Node entry is #1210, the pure factory #1211);
+- the lifespan still starts the home projection and loads the profile settings
+  whatever bundles the profile selects;
+- an open WebSocket is not closed when its domain deactivates; only new
+  handshakes are refused;
+- a live owner transition of an interface does not drain in-flight requests;
+  the gate switches on the next request;
+- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
+  still composes the interface plugins in the child (only their routes stay
+  inactive).
+
+See the
+[guide section](./12-current-app-guide.md#interface-domains-1208).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

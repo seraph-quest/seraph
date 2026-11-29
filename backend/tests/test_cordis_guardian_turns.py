@@ -551,13 +551,16 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
     from src.runtime_plugins.ownership import DOMAIN_INTRODUCTIONS, inventory
     from tests.cordis_agent_loop import cutover_agent_loop
     manifest = cutover_manifest()
-    # #1025 appends the scheduler, then the dispatcher lifecycle (no turn, so no presets prerequisite).
+    # #1025 appends the scheduler, then the dispatcher lifecycle (no turn, so no presets prerequisite);
+    # #1208 then the settings, HTTP and WebSocket interfaces.
     assert [entry.domain for entry in manifest] == [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN,
                                                      "seraph.delegation.v1", "seraph.board-workers.v1",
-                                                     "seraph.scheduler.v1", "seraph.dispatch.v1"]
+                                                     "seraph.scheduler.v1", "seraph.dispatch.v1",
+                                                     "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"]
     # Every turn binds the presets, so every later turn domain waits for them.
     assert all(PRESETS_DOMAIN in entry.prerequisites for entry in manifest[1:5])
-    assert [entry.prerequisites for entry in manifest[5:]] == [(), ("seraph.scheduler.v1",)]
+    assert [entry.prerequisites for entry in manifest[5:]] == [(), ("seraph.scheduler.v1",), (),
+                                                                ("seraph.settings.v1",), ("seraph.http.v1",)]
     async with research_host(durable_job_repository) as host:
         loop_epoch = await cutover_agent_loop(host)
         async with get_session() as db:
@@ -567,7 +570,9 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
         receipts = await run_boot_cutover(host)
         assert [item["runtime_domain"] for item in receipts] == [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN,
                                                                  "seraph.delegation.v1", "seraph.board-workers.v1",
-                                                                 "seraph.scheduler.v1", "seraph.dispatch.v1"]
+                                                                 "seraph.scheduler.v1", "seraph.dispatch.v1",
+                                                                 "seraph.settings.v1", "seraph.http.v1",
+                                                                 "seraph.websocket.v1"]
         async with get_session() as db:
             rows = await inventory(db)
             introduced = (await db.execute(select(AuditEvent.details_json).where(

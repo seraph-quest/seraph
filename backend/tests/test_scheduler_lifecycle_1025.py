@@ -98,7 +98,9 @@ def test_tasks_is_the_data_domain_and_dispatch_the_lifecycle_domain():
     assert all(DISPATCH_DOMAIN not in method_dependencies(method) for method in METHOD_DOMAINS)
     assert all("seraph.tasks.v1" in method_dependencies(method) for method in METHOD_DOMAINS)
     order = [entry.domain for entry in cutover_manifest()]
-    assert order[-2:] == [SCHEDULER_DOMAIN, DISPATCH_DOMAIN]
+    # Scheduler then dispatch; only the #1208 interface domains follow them.
+    assert order[order.index(SCHEDULER_DOMAIN):] == [SCHEDULER_DOMAIN, DISPATCH_DOMAIN, "seraph.settings.v1",
+                                                    "seraph.http.v1", "seraph.websocket.v1"]
     assert dict((entry.domain, entry.prerequisites) for entry in cutover_manifest())[DISPATCH_DOMAIN] == (
         SCHEDULER_DOMAIN,)
     assert "seraph.tasks.v1" not in order

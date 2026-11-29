@@ -122,7 +122,7 @@ test('scope disposal and expiry fence retained providers and late native respons
   await new Promise(resolve=>setImmediate(resolve));
   active = false; release?.(blocked);
   await assert.rejects(waiting,/unavailable/);
-  assert.equal(composition.resources.remaining,24); // host22 plugins + logger/lifecycle.
+  assert.equal(composition.resources.remaining,28); // host26 plugins + logger/lifecycle.
   await composition.dispose(); assert.equal(composition.resources.remaining,0);
 });
 test('concurrent scopes retain independent original request clients and register no ambient authority', async () => {
@@ -272,6 +272,29 @@ test('the dispatch facade is a readiness-only provider: no method, timer, store 
     const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
     assert.equal(order.indexOf('seraph.dispatch.v1'), order.indexOf('seraph.scheduler.v1') + 1);
     assert.equal(SERVICE_KEYS[order.indexOf('seraph.dispatch.v1')], 'seraphDispatch');
+  } finally { await composition.dispose(); }
+});
+
+test('the python-host and interface plugins are readiness-only providers in the reviewed profile (#1208)', async () => {
+  const facades = {'seraph.python-host.v1': 'seraphPythonHost', 'seraph.settings.v1': 'seraphSettings',
+    'seraph.http.v1': 'seraphHttp', 'seraph.websocket.v1': 'seraphWebsocket'} as const;
+  for (const prefix of ['python-host.', 'settings.', 'http.', 'websocket.']) {
+    assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith(prefix)), `${prefix} exposes no service method`);
+  }
+  const reviewed = profile();
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    for (const [domain, key] of Object.entries(facades)) {
+      assert.deepEqual((composition.context[key] as {describe(): unknown}).describe(),
+        {domain, timers: false, storage: false, executes: false});
+      assert.ok(composition.states().some(state => state.id === domain && state.state === 'ready'), domain);
+      assert.equal(SERVICE_KEYS[order.indexOf(domain)], key);
+      assert.ok(reviewed.plugins.some(spec => spec.id === domain && spec.required), `${domain} is a required reviewed plugin`);
+    }
+    // The interfaces follow the lifecycle plugins in the literal registry order; settings and HTTP first.
+    const ids = reviewed.plugins.map(spec => spec.id);
+    assert.deepEqual(ids.slice(-4), ['seraph.python-host.v1', 'seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1']);
   } finally { await composition.dispose(); }
 });
 

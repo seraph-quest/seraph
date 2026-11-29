@@ -61,8 +61,9 @@ def test_the_bundle_catalogue_is_the_adr_table_and_every_domain_has_one_bundle()
         "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless"]
     assert [bundle.kind for bundle in BUNDLES][:6] == ["trust", *["core"] * 5]
     assert {domain for bundle in BUNDLES for domain in bundle.domains} == set(DOMAINS) == set(DOMAIN_BUNDLES)
-    # App bundles carry no domain row yet; their interface domains are later A3.3 slices.
-    assert all(not bundle.domains for bundle in BUNDLES if bundle.kind == "app")
+    # Of the app bundles only seraph-cockpit carries domain rows: its interface domains (#1208).
+    assert {bundle.name: bundle.domains for bundle in BUNDLES if bundle.kind == "app" and bundle.domains} == {
+        "seraph-cockpit": ("seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1")}
     # Every catalogued patch row sits on a non-pinned domain.
     assert all(DOMAIN_BUNDLES[row.runtime_domain] != TRUST_BUNDLE for row in PATCH_ROWS.values())
     assert set(PROFILES) == {"local", "prod", "headless"} and "test" not in PROFILES

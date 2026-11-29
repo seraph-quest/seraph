@@ -1453,8 +1453,8 @@ into its keyless run.
 **Not yet built:**
 - Bundles select no code: the Cordis plugin set is still the one reviewed
   `runtime/cordis/profile.json`.
-- `headless` drops `seraph-cockpit` from the validated tree only. The HTTP/WS API
-  and the web cockpit still run until they become plugin-owned (#1208).
+- `headless` serves no cockpit route since #1208 (its interface domains stay
+  inactive), but the Cordis child still composes every plugin.
 - No env base layer is retired yet; each flag's removal is #1337 to #1341.
 - The offline dump cannot show a retired-flag refusal, because it never reads
   the environment.
@@ -1515,12 +1515,13 @@ them against the catalogues:
 - a gap's owner must be a tracked issue listed in `GAP_OWNERS`.
 
 The gaps, by planned owner:
-- `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`
-  (`seraph-cockpit`, #1208): every router and WebSocket endpoint, `create_app`,
-  the request-scoped threads and tasks of the API handlers, the REST and
-  WebSocket chat turn workers, the composition owner-transition API, the home
-  projection, the native folder dialog and the operator-report routes that spawn
-  the strategy-claim scan;
+- since #1208 every router and WebSocket endpoint, the request-scoped threads
+  and tasks of the API handlers, the REST and WebSocket chat turn workers, the
+  composition owner-transition API, the native folder dialog and the
+  operator-report routes that spawn the strategy-claim scan are `OWNERS` rows
+  of `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`;
+  `create_app` itself, the home projection and the lifespan's profile load stay
+  gaps owned by #1211, because the lifespan still starts them;
 - `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
   (`seraph-channels`), #1209: observer, capture-upload, screenshot and
   selected-context adapters, the screen retention job, the lifespan's observer
@@ -1640,6 +1641,75 @@ digest, with `provider_digest: null`. Not yet built: a `seraph.vault.v1`
 service seam. Consumers still call `src/vault` (`VaultRepository`, `crypto`)
 directly, and a vault provider that fails after startup does not block those
 calls.
+
+### Interface domains (#1208)
+
+Design #1026 §2 and §3 with decisions D2, D3 and D4. Four owner rows join the
+inventory through the next chained exact-prefix step
+(`ownership.introduce_interface_domains_sync`): it runs only on the exact
+post-#1199 set, inserts each row as its legacy owner (epoch 1, fixed legacy
+digest, `ready`) with one `runtime_composition_domain_introduced` audit event
+(`introduced_by: "1208"`), and changes no existing row. An older binary rejects
+the new rows, so the step is forward-only.
+
+| Domain | Bundle | Owner rule | Routes |
+| --- | --- | --- | --- |
+| `seraph.python-host.v1` | `seraph-trust` | pinned (`trust.TRUST_SERVICES`), never in the manifest | none: the provider-worker host |
+| `seraph.settings.v1` | `seraph-cockpit` | cut over on boot proof | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
+| `seraph.http.v1` | `seraph-cockpit` | cut over on boot proof, after settings | every other `create_app` route |
+| `seraph.websocket.v1` | `seraph-cockpit` | cut over on boot proof, after HTTP | `/ws/chat`, `/ws/work-board/events` |
+
+**Provider column (D2).** `runtime_composition_states.provider` (`python` or
+`node`) records where a domain's implementation runs. `init_db` adds it to an
+existing table with `DEFAULT 'python'` before any inventory step. It is checked
+against `ownership.DOMAIN_PROVIDERS` (a row naming another provider fails the
+inventory closed) but never enters `owner_kind`, the dependency vector or a
+binding digest, so no in-flight or Unknown job's predicate changes. Every row is
+`python` today; the composition dump and `interface_runtime` show it.
+
+**Cordis plugins.** `runtime/cordis/src/plugins/python_host`, `settings`,
+`http` and `websocket` are readiness-only facades, like dispatch: no method,
+timer, store or execution. They are required plugins in `profile.json`.
+
+**The gate.** `runtime_plugins.interfaces.InterfaceDomainMiddleware` sits
+inside authentication and CORS. The lifespan attaches `interface_gate` last,
+after the boot cutover and the lifecycle domains. A domain is active when the
+booted profile selects `seraph-cockpit`, its row is `ready` (an entirely
+unseeded inventory counts as its legacy owners, the rule chat and guardian
+status already use; a missing row in a seeded inventory blocks), and for a
+`cordis` owner the running child proves its plugin digest on that very request. A
+blocked HTTP route answers:
+
+```json
+{"detail": {"code": "<reason>", "automatic_retry": false, "recovery_action": "<action>",
+            "domain": "seraph.http.v1", "state": "blocked", "recovery": "<operator fix>"}}
+```
+
+This is the shared typed 503 (`auth.middleware.typed_unavailable_body`) the
+state gate also uses; a state-gate block keeps its three original fields. A
+blocked WebSocket handshake is closed before accept with 1013 and the reason
+code. Reasons: `interface_bundle_not_selected` (headless),
+`interface_owner_draining`/`interface_owner_blocked`,
+`cordis_boot_proof_missing`, `composition_dependency_missing`,
+`composition_inventory_invalid` and `composition_inventory_unavailable`.
+An operator owner transition of an interface domain refreshes the gate. A
+process that never attaches the gate (host CLIs, a bare `create_app()`) serves
+every route, as before.
+
+**Management stays reachable (D3).** `/health`, `/api/auth/*`,
+`/api/runtime/status`, `/api/runtime/composition/*` and
+`/api/runtime/maintenance*` are never gated, so status, sign-in, owner rollback
+and maintenance work without any interface domain or provider key.
+
+**Cockpit.** `apiFetch` reads a typed interface 503 and raises
+`seraph:interface-domain-blocked`. `InterfaceDomainBlockBanner` renders each
+blocked interface with the server's state, reason and fix until dismissed.
+
+**Not yet built:** Node does not spawn the worker (#1210); uvicorn still builds
+`create_app` and runs the lifespan, which still starts the home projection and
+loads profile settings whatever the profile (#1211); an open WebSocket is not
+closed when its domain deactivates; a live transition does not drain in-flight
+requests; and the Cordis child still composes every plugin under `headless`.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

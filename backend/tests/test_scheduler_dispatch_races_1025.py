@@ -562,7 +562,7 @@ async def test_dispatch_ticks_keep_priority_order_and_never_starve_lower_or_sche
 
 # ------------------------------------------------------------------ controlled clock: operator cancel frees capacity (#1348)
 
-from tests.test_first_result_setup import progress, setup_workspace  # noqa: E402,F401
+from tests.support.first_result import progress, setup_workspace  # noqa: E402,F401
 
 
 class _DeniedInference:
@@ -633,7 +633,8 @@ async def test_operator_cancel_frees_board_capacity_for_the_next_tick_in_priorit
     All three tasks share one executor, so one running task holds the board (one running per executor).
     ``low`` is created first (earlier FIFO position), ``high`` outranks it, and ``later`` outranks both but is
     scheduled a minute out. Tick 1 claims ``high`` and its real durable run is admitted; its GoalSnapshot
-    execution parks at a gate, so ``high`` holds the capacity, as an in-flight run does. The operator cancels it
+    execution parks at a gate, so ``high`` holds the capacity, as an in-flight run does: a tick that promotes
+    ``later`` (now due) and ``low`` to Ready and asks to claim them gets nothing. The operator cancels it
     through ``POST /tasks/{id}/actions`` → ``WorkBoardDispatcher.cancel_task``, which stops the inline worker
     (the parked tick) and cancels the durable tree. The next tick, once ``later`` is due, claims ``later``
     then ``low``: the freed capacity is reused, priority order holds and the low task is not starved.
@@ -688,6 +689,35 @@ async def test_operator_cancel_frees_board_capacity_for_the_next_tick_in_priorit
 
         fake_clock.advance(61)  # ``later`` is due now; ``high`` is still within its lease
 
+        # Held: while ``high`` runs, a tick that promotes ``later`` and ``low`` to Ready (the dispatcher's own
+        # readiness and promotion) and asks to claim them gets nothing, because the shared executor is busy.
+        repository = dispatcher.repository
+        held_claims: dict[str, object] = {}
+
+        async def probe():
+            observed = fake_clock.now(timezone.utc)
+            for waiting in (later, low):
+                async with db_engine.get_session() as session:
+                    row = await session.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == waiting["task_id"]))
+                readiness_error, readiness_reason = await dispatcher._readiness(row)
+                assert readiness_error is None, (readiness_error, readiness_reason)
+                async with db_engine.get_session() as session:
+                    promoted = await repository.promote_task_ready(
+                        session, row.task_id, expected_revision=row.task_revision,
+                        actor_principal_id=dispatcher.runner_id, actor_session_id=dispatcher.runner_session,
+                        now=observed)
+                assert promoted is not None and promoted.task.status is WorkBoardStatus.ready
+                async with db_engine.get_session() as session:
+                    held_claims[row.task_id] = await repository.claim_ready_task(
+                        session, row.task_id, expected_revision=promoted.task.task_revision,
+                        lease_owner=dispatcher.runner_id, now=observed)
+
+        await lifecycle.run_gated("work_board_dispatch", probe)
+        assert held_claims == {later["task_id"]: None, low["task_id"]: None}  # capacity, not state or schedule
+        for waiting in (later, low):
+            assert (await detail(waiting))["task"]["status"] == "ready"  # waiting, never skipped or blocked
+        assert await _count(WorkBoardAttempt, WorkBoardAttempt.task_id != high["task_id"]) == 0
+
         # The operator cancels ``high`` through the real action route, which calls ``cancel_task``.
         cancelled = await client.post(f"/api/work-board/tasks/{high['task_id']}/actions",
                                       json={"action": "cancel", "expected_revision": running["task"]["task_revision"]})
@@ -702,7 +732,7 @@ async def test_operator_cancel_frees_board_capacity_for_the_next_tick_in_priorit
     assert (await durable_job_repository.get_job(job_id))["status"] == "cancelled"
     assert entered == [high["task_id"]]  # the stopped run never resumed into its write
 
-    # Tick 2, the next tick: the freed capacity is claimed, ``later`` (99) before ``low`` (20).
+    # Tick 2, the next tick: the capacity the cancel freed is claimed, ``later`` (99) before ``low`` (20).
     receipt = await lifecycle.run_gated("work_board_dispatch", dispatcher.run_pass)
     assert receipt["claimed"] == 2, receipt
     assert entered == [high["task_id"], later["task_id"], low["task_id"]]

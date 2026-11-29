@@ -1,7 +1,5 @@
 """First-result journeys through real typed tasks and workspace storage."""
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-import shutil
 import asyncio
 import json
 from sqlalchemy import event
@@ -14,10 +12,9 @@ from sqlalchemy import select
 from config.settings import settings
 from src.db.models import AuditEvent, ScheduledJob, Goal, GuardianSourceWatch, WorkBoardTask
 from src.work_board.dispatcher import WorkBoardDispatcher
-from src.workflows.manager import workflow_manager
-from src.skills.manager import skill_manager
 from src.scheduler.scheduled_jobs import execute_scheduled_job
 from src.api.auth import _reset_login_throttle_for_tests
+from tests.support.first_result import progress, setup_workspace  # noqa: F401
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -31,26 +28,6 @@ async def authenticated_setup_operator(client, monkeypatch):
     client.headers["origin"] = "http://localhost:3001"
     login = await client.post("/api/auth/login", json={"password": "first-result-test-secret"})
     assert login.status_code == 200, login.text
-
-
-@pytest.fixture
-def setup_workspace(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
-    defaults = Path(__file__).parents[1] / "src/defaults/workflows/goal-snapshot-to-file.md"
-    workflows = tmp_path / "workflows"
-    workflows.mkdir()
-    shutil.copy(defaults, workflows)
-    skills = tmp_path / "skills"
-    skills.mkdir()
-    shutil.copy(Path(__file__).parents[1] / "src/defaults/skills/goal-reflection.md", skills)
-    skill_manager.init(str(tmp_path / "skills"))
-    workflow_manager.init(str(workflows))
-    yield tmp_path
-    workflow_manager.init(str(tmp_path / "empty"))
-
-
-def progress(**values):
-    return {"starter": "local_snapshot", "step": "preview", "journey_id": "test-first-result", "title": "Read my first goal", "source": "", **values}
 
 
 @pytest.mark.asyncio

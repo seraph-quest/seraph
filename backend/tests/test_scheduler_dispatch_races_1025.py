@@ -507,9 +507,9 @@ async def test_dispatch_ticks_keep_priority_order_and_never_starve_lower_or_sche
     """Under the lifecycle, a controlled clock drives the passes: priority first, lower work still runs,
     a scheduled task waits for its time, and board capacity (unchanged by #1025) is released on settle.
 
-    Capacity is freed by settling ``high`` (status ``done``), not by the operator cancel path: a real
-    ``cancel_task`` needs an admitted durable run, which this board fixture does not create. That gap is
-    named in STATUS (#1025 stays Partial until it is closed)."""
+    Capacity is freed here by settling ``high`` (status ``done``); the operator cancel path, which needs an
+    admitted durable run, is proven by
+    ``test_operator_cancel_frees_board_capacity_for_the_next_tick_in_priority_order`` (#1348)."""
     from unittest.mock import AsyncMock
     from src.work_board.repository import WorkBoardRepository
     monkeypatch.setattr(WorkBoardRepository, "_safe_text", AsyncMock(side_effect=lambda value, **kw: value))
@@ -558,3 +558,159 @@ async def test_dispatch_ticks_keep_priority_order_and_never_starve_lower_or_sche
             (await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == high))).status = WorkBoardStatus.done
     await lifecycle.run_gated("work_board_dispatch", tick)
     assert order == [high, low, later]
+
+
+# ------------------------------------------------------------------ controlled clock: operator cancel frees capacity (#1348)
+
+from tests.test_first_result_setup import progress, setup_workspace  # noqa: E402,F401
+
+
+class _DeniedInference:
+    """The remote-inference lane for the cancel test: any use of it fails the test."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"remote inference is denied in the cancel-capacity proof ({name})")
+
+
+@pytest.fixture
+async def admitted_board(client, db, setup_workspace, monkeypatch):  # noqa: F811
+    """Real operator session, goal, typed inputs and tasks, created through the API.
+
+    Durable runs are admitted by the real ``WorkBoardDispatcher.run_pass`` (``admit_job`` → attempt link →
+    ``queue_job`` / ``claim_job``) on the local GoalSnapshot capability, which makes no model call. No route is
+    configured; external HTTP transport and the remote-inference lane are both denied.
+    """
+    import httpx
+    from src.api.auth import _reset_login_throttle_for_tests
+    from tests.support.brokers import use_inference_broker
+
+    async def deny_async(*args, **kwargs):
+        raise AssertionError("external transport is denied in the cancel-capacity proof")
+
+    def deny_sync(*args, **kwargs):
+        raise AssertionError("external transport is denied in the cancel-capacity proof")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", deny_async)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deny_sync)
+    use_inference_broker(monkeypatch, _DeniedInference())
+    await seed_composition_inventory()
+    _reset_login_throttle_for_tests()
+    monkeypatch.setattr(settings, "operator_auth_secret", "cancel-capacity-test-secret")
+    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "test,localhost,127.0.0.1")
+    monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
+    client.headers["origin"] = "http://localhost:3001"
+    login = await client.post("/api/auth/login", json={"password": "cancel-capacity-test-secret"})
+    assert login.status_code == 200, login.text
+    prepared = await client.post("/api/user/onboarding/starter",
+                                 json=progress(journey_id="cancel-capacity", title="Cancel capacity goal"))
+    assert prepared.status_code == 200, prepared.text
+    goal = prepared.json()["goal"]
+
+    async def create(name: str, *, priority: int, scheduled_at=None) -> dict:
+        reserved = await client.post("/api/work-board/input-artifacts", json={
+            "schema_version": 1, "capability_id": "workflow.goal-snapshot-to-file", "goal_id": goal["id"],
+            "goal_revision": goal["revision"], "input": {"file_path": f"artifacts/cancel-capacity/{name}.md"},
+            "idempotency_key": f"cancel-capacity:{name}:input"})
+        assert reserved.status_code == 200, reserved.text
+        body = {"title": f"Snapshot {name}", "goal_id": goal["id"], "goal_revision": goal["revision"],
+                "status": "todo", "capability_id": "workflow.goal-snapshot-to-file",
+                "input_artifact_id": reserved.json()["artifact_id"], "priority": priority,
+                "idempotency_key": f"cancel-capacity:{name}:task"}
+        if scheduled_at is not None:
+            body["scheduled_at"] = scheduled_at.isoformat()
+        created = await client.post("/api/work-board/tasks", json=body)
+        assert created.status_code == 200, created.text
+        return created.json()["task"]
+
+    yield client, create, setup_workspace
+
+
+async def test_operator_cancel_frees_board_capacity_for_the_next_tick_in_priority_order(admitted_board, fake_clock,
+                                                                                       monkeypatch):
+    """#1348: cancel a running task through the operator path (``cancel_task``), and the next tick claims.
+
+    All three tasks share one executor, so one running task holds the board (one running per executor).
+    ``low`` is created first (earlier FIFO position), ``high`` outranks it, and ``later`` outranks both but is
+    scheduled a minute out. Tick 1 claims ``high`` and its real durable run is admitted; its GoalSnapshot
+    execution parks at a gate, so ``high`` holds the capacity, as an in-flight run does. The operator cancels it
+    through ``POST /tasks/{id}/actions`` → ``WorkBoardDispatcher.cancel_task``, which stops the inline worker
+    (the parked tick) and cancels the durable tree. The next tick, once ``later`` is due, claims ``later``
+    then ``low``: the freed capacity is reused, priority order holds and the low task is not starved.
+    """
+    from src.guardian.goal_snapshot_to_file import GoalSnapshotToFileService
+    from src.work_board.dispatcher import WorkBoardDispatcher
+    from src.workflows.job_runtime import durable_job_repository
+    from tests.support.sync import Gate
+
+    client, create, workspace = admitted_board
+    now = fake_clock.now(timezone.utc)
+    low = await create("low", priority=20)
+    high = await create("high", priority=90)
+    later = await create("later", priority=99, scheduled_at=now + timedelta(seconds=60))
+
+    held = Gate("high execution", bound=None)
+    entered: list[str] = []
+    original_run = GoalSnapshotToFileService.run
+
+    async def run(self, request, **kwargs):
+        entered.append(kwargs["work_board_task_id"])
+        if kwargs["work_board_task_id"] == high["task_id"]:
+            await held.arrive()  # in flight until the operator cancel stops this worker
+        return await original_run(self, request, **kwargs)
+
+    monkeypatch.setattr(GoalSnapshotToFileService, "run", run)
+    dispatcher = WorkBoardDispatcher(session_provider=db_engine.get_session, now=lambda: fake_clock.now(timezone.utc))
+    monkeypatch.setattr("src.api.work_board.dispatcher", dispatcher)
+    lifecycle = _lifecycle()
+    await lifecycle.activate(DISPATCH_DOMAIN)
+
+    async def detail(task: dict) -> dict:
+        response = await client.get(f"/api/work-board/tasks/{task['task_id']}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    # Tick 1: ``high`` is claimed first and admitted; its run is in flight and holds the executor.
+    first_tick = asyncio.create_task(lifecycle.run_gated("work_board_dispatch", dispatcher.run_pass))
+    try:
+        await held.wait_reached(task=first_tick)
+        assert entered == [high["task_id"]]
+        running = await detail(high)
+        assert running["task"]["status"] == "running", running
+        (attempt,) = running["attempts"]
+        job_id = attempt["workflow_run_id"]
+        assert job_id
+        root = await durable_job_repository.get_job(job_id)
+        assert root["status"] == "running" and root["lease"]["owner"]
+        for waiting in (low, later):
+            assert (await detail(waiting))["task"]["status"] == "todo"  # never reached by the held tick
+        assert await _count(WorkBoardAttempt, WorkBoardAttempt.task_id != high["task_id"]) == 0
+
+        fake_clock.advance(61)  # ``later`` is due now; ``high`` is still within its lease
+
+        # The operator cancels ``high`` through the real action route, which calls ``cancel_task``.
+        cancelled = await client.post(f"/api/work-board/tasks/{high['task_id']}/actions",
+                                      json={"action": "cancel", "expected_revision": running["task"]["task_revision"]})
+        assert cancelled.status_code == 200, cancelled.text
+    finally:
+        held.release()
+    # cancel_task stopped the inline worker: the held tick ended by cancellation, not by finishing high.
+    await asyncio.gather(first_tick, return_exceptions=True)
+    assert first_tick.cancelled()
+    stopped = await detail(high)
+    assert (stopped["task"]["status"], stopped["task"]["block_kind"]) == ("blocked", "cancelled"), stopped
+    assert (await durable_job_repository.get_job(job_id))["status"] == "cancelled"
+    assert entered == [high["task_id"]]  # the stopped run never resumed into its write
+
+    # Tick 2, the next tick: the freed capacity is claimed, ``later`` (99) before ``low`` (20).
+    receipt = await lifecycle.run_gated("work_board_dispatch", dispatcher.run_pass)
+    assert receipt["claimed"] == 2, receipt
+    assert entered == [high["task_id"], later["task_id"], low["task_id"]]
+    for finished in (later, low):
+        projected = await detail(finished)
+        assert projected["task"]["status"] == "done", projected
+        assert len(projected["attempts"]) == 1
+    assert (workspace / "artifacts/cancel-capacity/later.md").is_file()
+    assert (workspace / "artifacts/cancel-capacity/low.md").is_file()
+    assert not (workspace / "artifacts/cancel-capacity/high.md").exists()
+    assert await _count(WorkBoardAttempt) == 3  # one attempt per task: the cancel spent no retry

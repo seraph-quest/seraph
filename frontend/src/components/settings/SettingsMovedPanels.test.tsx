@@ -778,6 +778,10 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     renderDiagnostics();
 
     expect(await screen.findByText("Seraph analysis")).toBeInTheDocument();
+    // The Diagnostics tab reads artifact storage through its own hook instance. Until that
+    // response lands it renders the placeholder local_runtime (same "Local Gemma runtime"
+    // title, empty model), so wait for the real model row instead of racing it (#1336).
+    expect(await screen.findByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
     // The plain first line (#1280 PR 3); the counters moved under Details.
     expect(await screen.findByTestId("screenshot-folder-status")).toHaveTextContent(/^On\. 15 images, \d+ waiting for analysis\.$/);
     expect(screen.getByTestId("screenshot-folder-details")).not.toHaveAttribute("open");
@@ -1307,7 +1311,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     render(<ArtifactStorageScope>{(storage) => <ScreenshotFolderPanel storage={storage} />}</ArtifactStorageScope>);
 
     expect(await screen.findByText("Seraph analysis", undefined, { timeout: 1_000 })).toBeInTheDocument();
-    expect(await screen.findByText("Folder metadata is still loading; analysis controls are live.")).toBeInTheDocument();
+    expect(await screen.findByText("Folder metadata is unavailable; analysis controls are live.")).toBeInTheDocument();
     expect(await screen.findByDisplayValue("openrouter")).toBeInTheDocument();
     expect(screen.queryByDisplayValue("on_switch")).not.toBeInTheDocument();
     expect(screen.queryByText("Artifact storage settings unavailable.")).not.toBeInTheDocument();
@@ -1343,7 +1347,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
 
     expect(await screen.findByText("Seraph analysis", undefined, { timeout: 1_000 })).toBeInTheDocument();
     expect(
-      await screen.findByText("Folder metadata is still loading; analysis controls are live."),
+      await screen.findByText("Folder metadata is unavailable; analysis controls are live."),
     ).toBeInTheDocument();
     expect(screen.queryByText("Folder metadata loading; analysis controls are live.")).not.toBeInTheDocument();
     expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
@@ -1379,7 +1383,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
 
     expect(
       await screen.findByText(
-        "Folder metadata is still loading; analysis controls are live.",
+        "Folder metadata is unavailable; analysis controls are live.",
         undefined,
         { timeout: 5_000 },
       ),
@@ -1402,7 +1406,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.queryByText("Seraph workspace artifacts/screenshot-folder")).not.toBeInTheDocument();
     expect(screen.getAllByText("not set").length).toBeGreaterThanOrEqual(1);
     expect(
-      await screen.findByText("Settings metadata is temporarily unavailable; folder controls are disabled until real metadata returns."),
+      await screen.findByText("Settings metadata is unavailable; folder controls are disabled."),
     ).toBeInTheDocument();
     expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
   });

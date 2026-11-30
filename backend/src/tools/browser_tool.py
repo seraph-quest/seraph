@@ -182,6 +182,19 @@ def browse_webpage(url: str, action: str = "extract") -> str:
     if action not in ("extract", "html", "screenshot"):
         return f"Error: action must be 'extract', 'html', or 'screenshot', got '{action}'"
 
+    # #1327: browser capability runs only while its seam is active; losing it
+    # blocks this tool before any browser starts, and nothing else.
+    from src.runtime_plugins.browser_seam import browser_seam
+    block = browser_seam.evaluate()
+    if block is not None:
+        log_integration_event_sync(
+            integration_type="browser",
+            name="playwright",
+            outcome="blocked",
+            details={**_browser_details(url, action, decision), "error": block.reason},
+        )
+        return f"Error: browser capability is unavailable ({block.reason})."
+
     try:
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
     except Exception:  # pragma: no cover - playwright import failures are handled below

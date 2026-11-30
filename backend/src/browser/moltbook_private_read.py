@@ -198,6 +198,11 @@ class MoltbookPrivateBrowserReader:
     def require_available(self):
         if self.production_blocked:
             raise MoltbookError("moltbook_private_production_acceptance_required")
+        # #1327: checked at admission too, so no authenticated provider read runs while
+        # the browser seam is down.
+        from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
+        if browser_seam.evaluate() is not None:
+            raise MoltbookError(UNAVAILABLE_CODE, status_code=503)
 
     async def read(self, *, credential, expected_id, expected_name, deadline,
                    check_current, contact, observe, cleanup_observer):

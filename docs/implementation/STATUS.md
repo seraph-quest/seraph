@@ -407,9 +407,10 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1211) or a capability seam issue (#1327 browser,
-  #1328 repository, #1329 sandbox, #1330 documents, #1331 MCP adapters,
-  #1333 mail, #1334 calendar, #1335 GitHub).
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1328
+  repository, #1329 sandbox, #1330 documents, #1331 MCP adapters, #1333 mail,
+  #1334 calendar, #1335 GitHub). #1327 moved the browser rows to the
+  `seraph.browser.v1` capability seam.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -490,10 +491,66 @@ composition API have their own tests. Partial because:
 See the
 [guide section](./12-current-app-guide.md#interface-domains-1208).
 
+**Browser capability seam** from
+[#1327](https://github.com/seraph-quest/seraph/issues/1327) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+One optional owner row, `seraph.browser.v1` in `seraph-capabilities`, is added
+once, audited, by the additive optional-domain rule
+(`ownership.introduce_optional_domains_sync`). That rule adds every missing row
+of `OPTIONAL_DOMAIN_INTRODUCTIONS` to any inventory that holds the complete
+post-#1208 base and nothing unknown, so seams that land in any order each get
+their row. An optional-domain row an operator deletes is re-added (as its
+legacy owner, audited) at the next boot. Mandatory domains keep the exact-prefix
+chain. Downgrading after the
+row exists makes the older binary reject the whole inventory
+(`composition_inventory_invalid`). Its Cordis plugin is a readiness-only facade
+and `required: false` in `profile.json`. The domain is in the cutover
+manifest but operator-only: boot never moves it. The generic
+`runtime_plugins.capability_seams` gate has four phases: never attached (open,
+for CLIs and tests), attaching (closed, from the lifespan's start), attached (decided from the owner row,
+the booted bundles and, for a Cordis owner, the child's plugin proof with the
+activation's boot nonce) and detached (closed, `runtime_stopped`). It publishes
+the block before awaiting any provider hook, so an invalid row or a provider
+that fails to start or stop leaves the seam closed, never on its previous
+activation. The provider is the profiled-interaction session registry (formerly
+two lifespan steps); stopping it refuses new pages before its snapshot.
+Activation, deactivation and blocks each write their own audit event, bound to
+the owner epoch, digest and a boot-nonce digest. When the seam is not active:
+- `/api/browser/*`, `/api/capabilities/browser-interactions/*` and
+  `/api/operator/browser-computer-use-control*` answer the shared typed 503,
+  except reading or revoking a download and listing, reconciling or closing a
+  profiled interaction, which keep serving;
+- `browse_webpage` (and `browser_session` capture) returns a typed error and
+  audits an `integration_blocked` event;
+- Forgejo and Moltbook admission refuse with `browser_capability_unavailable`
+  before any authenticated provider read, and Forgejo reports that code instead
+  of `forgejo_sandboxed_browser_unavailable`;
+- every Chromium launch is refused with `browser_capability_unavailable` before
+  `launch_attempted`, a proven pre-child failure, never an unknown effect.
+
+Chat, settings and management keep answering. `/api/runtime/status` reports
+`capability_runtime`. With the default legacy owner nothing changes for the
+operator: the same provider runs, and consent, grants, the at-most-once job
+ledger and the audit trail are untouched. All 16 browser inventory rows are
+`OWNERS` of `seraph.browser.v1`; the pinned transport's blocking lane is an
+exclusion because research shares it. Partial because:
+- the Cordis plugin only reports readiness; the browser provider stays in Python;
+- a Cordis-owned seam whose child restarts stays blocked until an operator
+  transition or a restart re-activates it (the #1024 `provider.activate`
+  handshake is not extended to capability seams);
+- a live owner transition stops the provider, which closes open profiled
+  interactions as at shutdown (`runtime_stopped`); it does not wait for them;
+- the cockpit's interface banner does not render browser blocks; browser views
+  show the 503's code.
+
+See the
+[guide section](./12-current-app-guide.md#browser-capability-seam-1327).
+
 **Optional adapter interfaces** from
 [#1209](https://github.com/seraph-quest/seraph/issues/1209) (A3.3 slice 6 of
 [#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
-Two owner rows are added once, audited, onto the exact post-#1208 inventory:
+Two owner rows are added, audited, by the same additive optional-domain rule
+(`OPTIONAL_DOMAIN_INTRODUCTIONS`); they are adapters, not capability seams:
 `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
 (`seraph-channels`). Their Cordis plugins are readiness-only and
 `required: false`, and both domains are operator-only in the cutover manifest,

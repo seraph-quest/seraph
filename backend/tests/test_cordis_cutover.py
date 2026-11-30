@@ -32,6 +32,7 @@ MANIFEST = [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN, "seraph.delegati
             "seraph.scheduler.v1", "seraph.dispatch.v1"]
 # What the operator API lists and can move: the boot manifest plus the interfaces.
 OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
+                     "seraph.browser.v1",  # #1327 capability seam, operator-only too
                      # #1209: the optional observer and channel interfaces, operator-only too.
                      "seraph.observer.v1", "seraph.channels.v1"]
 TURN_MANIFEST = MANIFEST[:5]

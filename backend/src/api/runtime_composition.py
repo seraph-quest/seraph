@@ -121,6 +121,9 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     if domain in ADAPTER_DOMAINS and adapter_gate.attached:
         # #1209: the optional adapters run (or stay off) under the new owner and epoch at once.
         await adapter_gate.refresh()
+    from src.runtime_plugins.capability_seams import refresh_seam
+    # #1327: a capability seam starts or stops its provider under the new owner and epoch at once.
+    await refresh_seam(domain)
     return {"transition": receipt, "domains": await _domains()}
 
 

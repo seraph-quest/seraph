@@ -1,6 +1,6 @@
 """#1209 (A3.3-6): the optional observer and channel interface domains.
 
-Their rows are the next chained step after #1208; both are ``required: false``,
+Their rows are optional domains added by the shared additive rule (#1327); both are ``required: false``,
 operator-only and degrade only their own adapters. Each adapter runs only while
 its domain is active and its own durable consent is current, which survives a
 restart. External transports stay denied: the Telegram state is a database row,
@@ -20,16 +20,23 @@ from src.db.models import AuditEvent, RuntimeCompositionState, TelegramTransport
 from src.runtime_plugins import adapters
 from src.runtime_plugins.adapters import ADAPTER_IDS, AdapterGate, adapter_gate, route_adapter_domain
 from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
-from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, CHANNELS_DOMAIN, DOMAIN_PROVIDERS, DOMAINS,
-                                           OBSERVER_DOMAIN, PRE_ADAPTER_DOMAINS, introduce_adapter_domains_sync,
+from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAINS, CHANNELS_DOMAIN,
+                                           DOMAIN_PROVIDERS, DOMAINS, OBSERVER_DOMAIN, OPTIONAL_DOMAIN_INTRODUCTIONS,
+                                           OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
                                            legacy_composition_digest)
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 
 
 # ------------------------------------------------------------------ tables and migration
 
-def test_the_adapter_rows_are_the_next_chained_step_optional_and_operator_only():
-    assert DOMAINS[len(PRE_ADAPTER_DOMAINS):] == ADAPTER_DOMAINS == (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
+def test_the_adapter_rows_are_optional_domains_and_operator_only():
+    assert ADAPTER_DOMAINS == (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
+    # Added by the shared additive optional-domain rule, after the #1327 browser seam, under #1209.
+    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS) and DOMAINS[-2:] == ADAPTER_DOMAINS
+    assert {domain: OPTIONAL_DOMAIN_INTRODUCTIONS[domain] for domain in ADAPTER_DOMAINS} == {
+        OBSERVER_DOMAIN: "1209", CHANNELS_DOMAIN: "1209"}
+    # Adapters, not capability seams: the capability seam gate never manages them.
+    assert not set(ADAPTER_DOMAINS) & set(CAPABILITY_SEAM_DOMAINS)
     assert DOMAIN_BUNDLES[OBSERVER_DOMAIN] == "seraph-edge" and DOMAIN_BUNDLES[CHANNELS_DOMAIN] == "seraph-channels"
     assert adapters.DOMAIN_BUNDLES == {domain: DOMAIN_BUNDLES[domain] for domain in ADAPTER_DOMAINS}
     assert not any(is_pinned_domain(domain) for domain in ADAPTER_DOMAINS)
@@ -66,16 +73,17 @@ def _introduced(connection):
         "SELECT details_json FROM audit_events WHERE event_type = 'runtime_composition_domain_introduced'")).scalars()]
 
 
-def test_a_post_1208_install_gains_two_audited_legacy_rows_once(tmp_path):
-    engine = _sync_db(tmp_path / "post1208.db", PRE_ADAPTER_DOMAINS)
+def test_a_post_1327_install_gains_two_audited_legacy_rows_once(tmp_path):
+    # The inventory as #1327 left it: the complete post-#1208 base plus the browser seam row.
+    engine = _sync_db(tmp_path / "post1327.db", (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN))
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
         before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
     with engine.begin() as connection:
-        assert introduce_adapter_domains_sync(connection) == list(ADAPTER_DOMAINS)
+        assert introduce_optional_domains_sync(connection) == list(ADAPTER_DOMAINS)
     with engine.begin() as connection:
-        assert introduce_adapter_domains_sync(connection) == []  # idempotent: audited once
+        assert introduce_optional_domains_sync(connection) == []  # idempotent: audited once
         rows = {row[0]: tuple(row[1:]) for row in connection.execute(text(
             "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
             "FROM runtime_composition_states"))}
@@ -88,21 +96,62 @@ def test_a_post_1208_install_gains_two_audited_legacy_rows_once(tmp_path):
     for domain in ADAPTER_DOMAINS:
         assert rows[domain] == ("legacy", 1, legacy_composition_digest(domain), "ready", None, "python")
     assert after == before  # no existing owner, epoch or digest changed
+    assert [(item["runtime_domain"], item["introduced_by"], item["optional"]) for item in events] == [
+        (domain, "1209", True) for domain in ADAPTER_DOMAINS]
+
+
+def test_a_partial_optional_inventory_converges_without_touching_the_present_row(tmp_path):
+    # Order-independent: an install holding only the observer row gains the browser and channel rows.
+    engine = _sync_db(tmp_path / "partial.db", (*PRE_OPTIONAL_DOMAINS, OBSERVER_DOMAIN))
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE runtime_composition_states SET epoch = 3 WHERE runtime_domain = :o"),
+                           {"o": OBSERVER_DOMAIN})
+        assert introduce_optional_domains_sync(connection) == [BROWSER_DOMAIN, CHANNELS_DOMAIN]
+        epoch = connection.execute(text("SELECT epoch FROM runtime_composition_states WHERE runtime_domain = :o"),
+                                   {"o": OBSERVER_DOMAIN}).scalar_one()
+        events = _introduced(connection)
+    engine.dispose()
+    assert epoch == 3
     assert [(item["runtime_domain"], item["introduced_by"]) for item in events] == [
-        (domain, "1209") for domain in ADAPTER_DOMAINS]
+        (BROWSER_DOMAIN, "1327"), (CHANNELS_DOMAIN, "1209")]
 
 
 @pytest.mark.parametrize("domains", [
-    tuple(domain for domain in PRE_ADAPTER_DOMAINS if domain != "seraph.http.v1"),
-    (*PRE_ADAPTER_DOMAINS, OBSERVER_DOMAIN)], ids=["missing-interface", "partial-adapters"])
+    tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain != "seraph.http.v1"),
+    (*(domain for domain in PRE_OPTIONAL_DOMAINS if domain != "seraph.http.v1"), OBSERVER_DOMAIN),
+    # Same size as the base, different set: an adapter row in place of a base row.
+    (*(domain for domain in PRE_OPTIONAL_DOMAINS if domain != "seraph.memory.v1"), OBSERVER_DOMAIN)],
+    ids=["missing-interface", "missing-interface-with-adapter", "same-size-adapter-swap"])
 def test_any_other_inventory_never_gains_the_adapter_rows(tmp_path, domains):
-    engine = _sync_db(tmp_path / "partial.db", domains)
+    engine = _sync_db(tmp_path / "other.db", domains)
     with engine.begin() as connection:
-        assert introduce_adapter_domains_sync(connection) == []
+        assert introduce_optional_domains_sync(connection) == []
         names = {row[0] for row in connection.execute(text("SELECT runtime_domain FROM runtime_composition_states"))}
         events = _introduced(connection)
     engine.dispose()
     assert names == set(domains) and events == []
+
+
+@pytest.mark.asyncio
+async def test_init_db_re_adds_a_deleted_adapter_row_as_its_legacy_owner(db):
+    from src.db.engine import get_session
+    await _seed()
+    async with get_session() as session:
+        await session.execute(update(RuntimeCompositionState).where(
+            RuntimeCompositionState.runtime_domain == OBSERVER_DOMAIN).values(epoch=5))
+        await session.execute(RuntimeCompositionState.__table__.delete().where(
+            RuntimeCompositionState.runtime_domain == CHANNELS_DOMAIN))
+    await _seed()
+    async with get_session() as session:
+        rows = {row.runtime_domain: row for row in (await session.execute(select(RuntimeCompositionState))).scalars()}
+        events = [json.loads(item) for item in (await session.execute(select(AuditEvent.details_json).where(
+            AuditEvent.event_type == "runtime_composition_domain_introduced"))).scalars()]
+    assert set(rows) == set(DOMAINS)
+    channels = rows[CHANNELS_DOMAIN]
+    assert (channels.owner_kind, channels.epoch, channels.composition_digest, channels.state, channels.provider) == (
+        "legacy", 1, legacy_composition_digest(CHANNELS_DOMAIN), "ready", "python")
+    assert rows[OBSERVER_DOMAIN].epoch == 5  # the surviving adapter row is untouched
+    assert [(item["runtime_domain"], item["introduced_by"]) for item in events] == [(CHANNELS_DOMAIN, "1209")]
 
 
 # ------------------------------------------------------------------ routing

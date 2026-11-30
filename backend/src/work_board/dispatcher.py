@@ -1338,6 +1338,7 @@ _STABLE_REASON_CODES = frozenset(
         "browser_input_invalid",
         "browser_policy_blocked",
         "browser_runtime_unavailable",
+        "browser_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",

@@ -52,16 +52,35 @@ HTTP_DOMAIN = "seraph.http.v1"
 WEBSOCKET_DOMAIN = "seraph.websocket.v1"
 INTERFACE_DOMAINS = (SETTINGS_DOMAIN, HTTP_DOMAIN, WEBSOCKET_DOMAIN)
 PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
+# Optional domains (#1327): domains a profile or a lost plugin may leave
+# inactive without touching chat, settings or management, introduced after the
+# post-#1208 base by one additive, order-independent rule
+# (``introduce_optional_domains_sync``), never by an exact-prefix step, so
+# slices that land in any order each add their own row. A later optional
+# domain (a capability seam, the #1209 observer and channel domains) only
+# appends ``domain: issue`` here. Mandatory or ordered domains keep the
+# exact-prefix chain above.
+PRE_OPTIONAL_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
+BROWSER_DOMAIN = "seraph.browser.v1"
 # The optional adapter interfaces (#1209, design #1026 §2): the observer
 # (``seraph-edge``) and channel (``seraph-channels``) interfaces. Both are
 # ``required: false``: a failure degrades only their adapters, never the tree
-# (``runtime_plugins.adapters``). Introduced together, only onto exactly
-# ``PRE_ADAPTER_DOMAINS`` (the post-#1208 set), by ``introduce_adapter_domains_sync``.
+# (``runtime_plugins.adapters``). They are adapters, not capability seams, so
+# they are not in ``CAPABILITY_SEAM_DOMAINS``.
 OBSERVER_DOMAIN = "seraph.observer.v1"
 CHANNELS_DOMAIN = "seraph.channels.v1"
 ADAPTER_DOMAINS = (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
-PRE_ADAPTER_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
-DOMAINS = (*PRE_ADAPTER_DOMAINS, *ADAPTER_DOMAINS)
+OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
+    BROWSER_DOMAIN: "1327",
+    OBSERVER_DOMAIN: "1209",
+    CHANNELS_DOMAIN: "1209",
+})
+OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
+# The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
+# each owner row decides whether that capability serves, and losing it blocks
+# only that capability (``runtime_plugins.capability_seams``).
+CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN,)
+DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts
 # them: their rows are always the legacy owner with the fixed legacy digest,
@@ -770,28 +789,17 @@ def introduce_interface_domains_sync(connection) -> list[str]:
     return added
 
 
-def introduce_onto_exact_inventory_sync(connection, *, prior: tuple[str, ...], domains: tuple[str, ...],
-                                       introduced_by: str) -> list[str]:
-    """Generic chained exact-prefix step: add ``domains`` to an inventory that is exactly ``prior``.
-
-    The reusable form of the #1208 step (the same helper, by name and
-    signature, as the #1327 browser seam's, so the two slices merge onto one).
-    It runs only when the inventory is exactly ``prior`` and every row decodes;
-    it then inserts each of ``domains`` as a legacy row (epoch 1, the fixed
-    legacy digest, ``ready``, its reviewed provider) with one audit event
-    naming ``introduced_by``, and changes no existing row. A second run sees a
-    different set and adds nothing; any other partial or unknown inventory is
-    left alone and keeps failing closed. Forward-only: an older binary rejects
-    the extra rows with ``composition_inventory_invalid``.
-    """
+def _introduce_additive_sync(connection, *, base: tuple[str, ...], introductions) -> list[str]:
+    """Add each missing ``introductions`` domain to an inventory holding the complete ``base``."""
     from datetime import datetime, timezone
     from uuid import uuid4
     from types import SimpleNamespace
     rows = [SimpleNamespace(**row._mapping) for row in connection.execute(text(
         "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
         "FROM runtime_composition_states"))]
-    names = [row.runtime_domain for row in rows]
-    if len(names) != len(prior) or set(names) != set(prior):
+    names = {row.runtime_domain for row in rows}
+    if len(names) != len(rows) or not set(base) <= names or not names - set(base) <= set(introductions):
+        # A missing base row or any unknown row: left alone, and the inventory keeps failing closed.
         return []
     try:
         for row in rows:
@@ -799,7 +807,9 @@ def introduce_onto_exact_inventory_sync(connection, *, prior: tuple[str, ...], d
     except CompositionBindingError as exc:
         raise CompositionBindingError("composition_inventory_invalid") from exc
     added = []
-    for domain in domains:
+    for domain, issue in introductions.items():
+        if domain in names:
+            continue
         inserted = connection.execute(text(
             "INSERT INTO runtime_composition_states "
             "(runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider) "
@@ -815,22 +825,30 @@ def introduce_onto_exact_inventory_sync(connection, *, prior: tuple[str, ...], d
             "'runtime_composition_domain_introduced', NULL, 'low', 'full', :summary, :details, :at)"),
             {"id": str(uuid4()), "summary": f"Runtime domain {domain} introduced as its legacy owner",
              "details": _canonical({"runtime_domain": domain, "owner_kind": "legacy", "epoch": 1,
-                                    "provider": DOMAIN_PROVIDERS[domain], "introduced_by": introduced_by,
-                                    "prior_domains": len(prior)}),
+                                    "provider": DOMAIN_PROVIDERS[domain], "introduced_by": issue,
+                                    "optional": True, "prior_domains": len(names)}),
              "at": datetime.now(timezone.utc).replace(tzinfo=None)})
         added.append(domain)
     return added
 
 
-def introduce_adapter_domains_sync(connection) -> list[str]:
-    """Add the observer and channel interface rows to an exact post-#1208 inventory (#1209).
+def introduce_optional_domains_sync(connection) -> list[str]:
+    """Add every missing optional domain (#1327) to an inventory that holds the complete post-#1208 base.
 
-    The next chained exact-prefix step after ``introduce_interface_domains_sync``.
-    No consent, pairing or adapter state is read or written: a row only says
-    who decides activation.
+    Additive and order-independent, unlike the exact-prefix chain: it runs when
+    every row decodes, the row names include all of ``PRE_OPTIONAL_DOMAINS``,
+    and every other row is an optional domain. It then inserts each missing
+    optional domain (``NOT EXISTS``) as its legacy owner (epoch 1, the fixed
+    legacy digest, ``ready``, its reviewed provider) with one
+    ``runtime_composition_domain_introduced`` audit event whose
+    ``introduced_by`` comes from ``OPTIONAL_DOMAIN_INTRODUCTIONS``, and changes
+    no existing row. So any subset of optional rows (slices merged in any
+    order) converges to ``DOMAINS`` in one run, and a second run adds nothing.
+    A missing base row or an unknown row leaves the inventory untouched and
+    failing closed. Forward-only: an older binary rejects any added row, which
+    fails its whole inventory closed (``composition_inventory_invalid``).
     """
-    return introduce_onto_exact_inventory_sync(connection, prior=PRE_ADAPTER_DOMAINS, domains=ADAPTER_DOMAINS,
-                                               introduced_by="1209")
+    return _introduce_additive_sync(connection, base=PRE_OPTIONAL_DOMAINS, introductions=OPTIONAL_DOMAIN_INTRODUCTIONS)
 
 
 def ensure_provider_column_sync(connection) -> bool:

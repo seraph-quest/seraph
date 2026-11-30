@@ -595,7 +595,9 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
         assert _dispatcher.goal_discovery is not None and _dispatcher.goal_discovery.started
         assert _dispatcher.general_tasks.started and _dispatcher.general_tasks.registry.started
         observed_stop_owners.append(_dispatcher.general_tasks)
-        assert browser_service.started
+        # #1327: the browser seam attaches after the Cordis host starts, so a cancel during that start
+        # leaves the browser provider unstarted.
+        assert browser_service.started is (host_failure != "cancel")
         assert bool(browser_service.active) is (host_failure != "cancel")
         await actual_host_stop(*args, **kwargs)
         if host_failure == "stop":
@@ -880,8 +882,12 @@ async def test_early_lifespan_failure_releases_exact_source_owner(app, async_db,
         # is built, so a scheduler failure stops exactly what was started.
         host.start.assert_awaited_once()
         host.stop.assert_awaited_once()
-        browser.start.assert_awaited_once()
-        browser.stop.assert_awaited_once()
+        # #1327: the browser seam activates its provider after the interface domains,
+        # so a scheduler failure never started (and so never stops) the browser runtime.
+        browser.start.assert_not_awaited()
+        browser.stop.assert_not_awaited()
+        from src.runtime_plugins.browser_seam import browser_seam
+        assert browser_seam.attached is False and browser_seam.provider_active is False
     else:
         host.start.assert_not_awaited()
         host.stop.assert_not_awaited()

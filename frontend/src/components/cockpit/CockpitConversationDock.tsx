@@ -117,7 +117,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
     event.currentTarget.form?.requestSubmit();
   };
 
-  const useStarter = (prompt: string) => {
+  const fillComposer = (prompt: string) => {
     onComposerChange(prompt);
     inputRef.current?.focus();
   };
@@ -236,7 +236,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             <p>Ask in your own words, or start with one of these.</p>
             <div className="cockpit-dock-starters" role="group" aria-label="Suggested first messages">
               {STARTER_PROMPTS.map((prompt) => (
-                <button key={prompt} type="button" className="cockpit-dock-starter" onClick={() => useStarter(prompt)}>
+                <button key={prompt} type="button" className="cockpit-dock-starter" onClick={() => fillComposer(prompt)}>
                   {prompt}
                 </button>
               ))}

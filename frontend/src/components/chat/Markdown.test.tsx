@@ -96,6 +96,17 @@ describe("Markdown", () => {
     expect(root.querySelector("hr")).not.toBeNull();
   });
 
+  it("keeps a very long paragraph literal instead of scanning it for inline marks", () => {
+    const listing = Array.from({ length: 1500 }, (_, index) => `src/**/file-${index}.ts`).join("\n");
+    expect(listing.length).toBeGreaterThan(20_000);
+    const root = renderMarkdown(`Short **bold** line.\n\n${listing}`);
+    const paragraphs = root.querySelectorAll("p");
+    expect(paragraphs[0].querySelector("strong")).toHaveTextContent("bold");
+    expect(paragraphs[1].querySelector("strong, em")).toBeNull();
+    expect(paragraphs[1].querySelectorAll("br")).toHaveLength(1499);
+    expect(paragraphs[1].textContent).toContain("src/**/file-1499.ts");
+  });
+
   it("shows a very large reply as written", () => {
     const big = `**bold** ${"x".repeat(200_001)}`;
     const root = renderMarkdown(big);

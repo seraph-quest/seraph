@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
 
 /**
  * Small Markdown renderer for Seraph's replies (#1368).
@@ -16,6 +16,10 @@ import { Fragment, type ReactNode } from "react";
  */
 
 const MAX_MARKDOWN_CHARS = 200_000;
+// One paragraph, list item or cell longer than this keeps its line breaks but
+// is not scanned for inline marks: a long listing full of unmatched "**"
+// (glob patterns, say) would otherwise cost quadratic time.
+const MAX_INLINE_CHARS = 20_000;
 const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
 
 interface InlineRule {
@@ -68,6 +72,7 @@ const INLINE_RULES: InlineRule[] = [
 ];
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
+  if (text.length > MAX_INLINE_CHARS) return withBreaks(text, keyPrefix);
   const nodes: ReactNode[] = [];
   let rest = text;
   let index = 0;
@@ -280,8 +285,9 @@ function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
 export function Markdown({ children, className }: { children: string; className?: string }) {
   const classes = `seraph-markdown${className ? ` ${className}` : ""}`;
   // A very large reply is shown as written rather than parsed.
-  if (children.length > MAX_MARKDOWN_CHARS) {
-    return <div className={`${classes} seraph-markdown--plain`}>{children}</div>;
-  }
-  return <div className={classes}>{renderBlocks(children, "m")}</div>;
+  const plain = children.length > MAX_MARKDOWN_CHARS;
+  // A streaming reply re-renders its neighbours often; parse only when the text changes.
+  const blocks = useMemo(() => (plain ? null : renderBlocks(children, "m")), [children, plain]);
+  if (plain) return <div className={`${classes} seraph-markdown--plain`}>{children}</div>;
+  return <div className={classes}>{blocks}</div>;
 }

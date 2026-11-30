@@ -5550,6 +5550,10 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
 screens, and **Open Reports** on Home) lists the end-of-day goal reports that
 the scheduled job already stored, newest first, and shows one selected report.
 It is read-only: it cannot generate a report and starts no model call.
+The list loads again after a remount (#1368): under React StrictMode, which the
+dev server and the managed local stack use, the first request is aborted by
+the simulated unmount, and the section used to stay on "Loading stored
+reports…".
 
 - `GET /api/reports/end-of-day?limit=1..100` (default 30) lists each report's
   date, timezone, stored time, status, stored `analysis_provider` label, goal
@@ -5642,6 +5646,12 @@ preview with redacted fixtures, not in a live managed cockpit.
   notifications open Settings → Accounts → Native. A link leads to Home for next steps,
   Inbox decisions and blocked work. If approvals have not loaded, the rail says
   so ("Approvals not confirmed · check again") instead of showing zero.
+- **Narrow windows (#1368).** At 768 px and below the dock sits above the
+  section. An open dock keeps its own height (at most 55% of the window; its
+  message list shrinks first and the dock scrolls if it still cannot fit), so
+  the onboarding banner and composer are never drawn over the section below.
+- **Priority editor.** Escape closes the goal editor, like its backdrop and
+  close button (#1368).
 - **Status.** One trigger shows the chat model and an overall summary.
   Its popover lists the live link, chat model, tools and approvals, context
   signals, desktop presence, interruption budget and version. Each item names

@@ -20,6 +20,22 @@ describe("GoalForm", () => {
 
   afterEach(() => { vi.unstubAllGlobals(); });
 
+  it("closes on Escape without saving, and stops listening once closed", () => {
+    const onClose = vi.fn();
+    const view = render(<GoalForm onClose={onClose} />);
+    fireEvent.change(screen.getByPlaceholderText("Priority title"), { target: { value: "Half-typed" } });
+
+    fireEvent.keyDown(screen.getByPlaceholderText("Priority title"), { key: "Enter" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByPlaceholderText("Priority title"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(createGoal).not.toHaveBeenCalled();
+
+    view.unmount();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("submits the existing criterion and finite reviewed budget contract", async () => {
     const onClose = vi.fn();
     render(<GoalForm onClose={onClose} />);

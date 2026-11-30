@@ -215,9 +215,10 @@ class AuthorityTool(Tool):
 
     skip_forward_signature_validation = True
 
-    def __init__(self, wrapped_tool: Tool):
+    def __init__(self, wrapped_tool: Tool, *, is_mcp: bool = False):
         super().__init__()
         self.wrapped_tool = wrapped_tool
+        self.is_mcp = is_mcp
         self.name = str(getattr(wrapped_tool, "name", "wrapped_tool"))
         description = getattr(wrapped_tool, "description", "")
         self.description = description if isinstance(description, str) else ""
@@ -250,6 +251,11 @@ class AuthorityTool(Tool):
         # Revocation can change while the trust decision is being evaluated;
         # recheck immediately before crossing the wrapped execution boundary.
         assert_runtime_not_revoked()
+        if self.is_mcp:
+            # #1331 admission: no durable commit admits this call, so the MCP
+            # seam decides here, the last step before the call crosses the wrapper.
+            from src.runtime_plugins.external_adapters import require_call
+            require_call()
         return _invoke_adopted_tool(
             wrapped_tool=self.wrapped_tool,
             tool_name=self.name,
@@ -340,7 +346,13 @@ class ApprovalTool(Tool):
         assert_runtime_not_revoked()
 
         approval_behavior = "always" if self.force_approval else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
+        mcp_admission = None
+        if self.is_mcp:
+            from src.runtime_plugins.external_adapters import require_call as mcp_admission
         if approval_behavior != "always" and approval_mode != "high_risk":
+            if mcp_admission is not None:
+                # #1331 admission: no approval commit admits this call; decided here.
+                mcp_admission()
             return _invoke_adopted_tool(
                 wrapped_tool=self.wrapped_tool,
                 tool_name=self.name,
@@ -383,6 +395,9 @@ class ApprovalTool(Tool):
                     else None
                 ),
                 approval_binding=approval_context,
+                # #1331: an MCP call is admitted inside the consuming transaction,
+                # so a refusal leaves the approval approved and unconsumed.
+                admit=mcp_admission,
             )
         )
         if consumed_approval:
@@ -580,7 +595,7 @@ def wrap_tools_for_approval(
         if risk_level == "high" or approval_behavior == "always":
             wrapped.append(ApprovalTool(tool, is_mcp=is_mcp, risk_level_override=risk_level))
         elif _requires_authority_gate(tool, is_mcp=is_mcp):
-            wrapped.append(AuthorityTool(tool))
+            wrapped.append(AuthorityTool(tool, is_mcp=is_mcp))
         else:
             wrapped.append(tool)
     return wrapped

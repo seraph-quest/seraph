@@ -29,6 +29,7 @@ import { createPlugin as browser } from "./browser/index.js";
 import { createPlugin as observer } from "./observer/index.js";
 import { createPlugin as channels } from "./channels/index.js";
 import { createPlugin as documents } from "./documents/index.js";
+import { createPlugin as external_adapters } from "./external-adapters/index.js";
 import { createPlugin as goal_plan } from "../providers/goal-plan.js";
 import { createPlugin as guardian_research } from "./research/guardian.js";
 export const SERVICE_KEYS = [
@@ -62,6 +63,7 @@ export const SERVICE_KEYS = [
   "seraphObserver",
   "seraphChannels",
   "seraphDocuments",
+  "seraphExternalAdapters",
 ] as const;
 /** Literal registry order. ``digests`` are the reviewed per-plugin build digests. */
 export function servicePlugins(client: ScopedRequestClient, digests: Readonly<Record<string, string>> = {}) { return {
@@ -95,6 +97,7 @@ export function servicePlugins(client: ScopedRequestClient, digests: Readonly<Re
   "seraph.observer.v1": observer(client),
   "seraph.channels.v1": channels(client),
   "seraph.documents.v1": documents(client),
+  "seraph.external-adapters.v1": external_adapters(client),
 } as const; }
 const invokers: {[M in ServiceMethod]: (ctx: Context, input: Input<ServiceMethod>) => Promise<Result<ServiceMethod>>} = {
   "authority.resolve": (ctx, input) => ctx.seraphAuthority.resolve(input as Input<"authority.resolve">),

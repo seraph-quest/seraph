@@ -424,6 +424,9 @@ class MCPManager:
         self._connection_revisions: dict[str, int] = {}
         self._task_output_guards: dict[str, _TaskOutputGuard] = {}
         self._task_output_block_reasons: dict[str, str] = {}
+        # #1331: enabled servers whose connection the MCP external-adapter seam
+        # did not admit (insertion order); connected once the seam serves again.
+        self._seam_deferred: dict[str, None] = {}
         # Each: {"status": "connected"|"disconnected"|"auth_required"|"error", "error": str|None}
 
     # --- Config loading ---
@@ -795,6 +798,15 @@ class MCPManager:
         """Connect to a named MCP server via HTTP/SSE. Fails gracefully."""
         # Invalidate every accepted snapshot even if reconnection fails.
         self._connection_revisions[name] = self._connection_revisions.get(name, 0) + 1
+        # #1331 admission: the MCP external-adapter seam decides first, before
+        # endpoint policy, credential resolution or any contact. This method is
+        # synchronous, so no seam transition interleaves before the handshake.
+        from src.runtime_plugins.external_adapters import evaluate as seam_block
+        block = seam_block()
+        if block is not None:
+            self._defer_for_seam(name, url, block)
+            return
+        self._seam_deferred.pop(name, None)
         try:
             endpoint_issues = self.endpoint_policy_issues(url)
             if endpoint_issues:
@@ -931,9 +943,42 @@ class MCPManager:
                     },
                 )
 
+    def _defer_for_seam(self, name: str, url: str, block) -> None:
+        """No contact: remember the server and show the seam's recovery until it serves again."""
+        self._seam_deferred[name] = None
+        self._status[name] = {"status": "blocked", "error": block.recovery}
+        if block.reason == "capability_not_activated":
+            # Boot before the seam attaches (or a transition in flight): a deferral, not an outcome.
+            return
+        logger.warning("MCP server '%s' not connected: MCP capability unavailable (%s)", name, block.reason)
+        log_integration_event_sync(
+            integration_type="mcp_server",
+            name=name,
+            outcome="blocked",
+            details={"url": url, "status": "capability_unavailable", "reason": block.reason},
+        )
+
+    def connect_deferred(self) -> list[str]:
+        """Connect, in order, each still-enabled server the seam deferred; returns the names attempted."""
+        attempted: list[str] = []
+        for name in list(self._seam_deferred):
+            self._seam_deferred.pop(name, None)
+            server = self._config.get(name)
+            if not isinstance(server, dict) or not server.get("enabled", True) or name in self._clients:
+                continue
+            attempted.append(name)
+            self.connect(name, server["url"], headers=server.get("headers"))
+        return attempted
+
+    def seam_details(self) -> dict[str, int]:
+        """Counts for the seam's status block; never names, URLs or credentials."""
+        return {"configured": len(self._config), "connected": len(self._clients),
+                "deferred": len(self._seam_deferred)}
+
     def disconnect(self, name: str) -> None:
         """Disconnect a specific named MCP server."""
         self._connection_revisions[name] = self._connection_revisions.get(name, 0) + 1
+        self._seam_deferred.pop(name, None)
         self._task_output_guards.pop(name, None)
         self._task_output_block_reasons.pop(name, None)
         client = self._clients.pop(name, None)

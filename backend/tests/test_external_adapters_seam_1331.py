@@ -1,0 +1,571 @@
+"""#1331: the MCP external-adapter seam ``seraph.external-adapters.v1``.
+
+The domain row and its additive optional-domain introduction, its bundle and
+operator-only cutover, the inventory mapping, activation, and every admission
+point: a closed seam refuses a new MCP connection or call before any contact,
+never spends an approval or claims a WorkBoard step, withholds MCP tools from
+the agent, answers its routes with the shared typed 503, and degrades nothing
+else. Work the seam already admitted runs to the end.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from smolagents import Tool
+from sqlalchemy import create_engine, text, update
+from sqlmodel import SQLModel
+
+from src.db.models import RuntimeCompositionState
+from src.runtime_plugins import external_adapters, inventory
+from src.runtime_plugins.capability_seams import seam, seam_for_path
+from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.external_adapters import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, UNAVAILABLE_CODE,
+                                                   ExternalAdaptersSeam, MCPCapabilityUnavailable, MCPPreclaimHeld,
+                                                   external_adapters_seam)
+from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
+                                           EXTERNAL_ADAPTERS_DOMAIN, OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS,
+                                           PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
+                                           legacy_composition_digest)
+from src.runtime_plugins.profiles import BUNDLES, PROFILES
+from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+
+BUNDLE = "seraph-capabilities"
+DOMAIN = EXTERNAL_ADAPTERS_DOMAIN
+# A profile that drops the capabilities bundle: the seam blocks without reading any row.
+NO_CAPABILITIES = ("seraph-cockpit",)
+
+
+def _new_seam() -> ExternalAdaptersSeam:
+    """An unregistered seam of the same shape as the process one (the registry rejects a duplicate)."""
+    return ExternalAdaptersSeam(DOMAIN, capability="MCP capability", route_prefixes=ROUTE_PREFIXES,
+                                exempt_routes=EXEMPT_ROUTES, details=external_adapters._details)
+
+
+async def _close():
+    """Close the process seam with a definite block (the booted profile drops its bundle)."""
+    from src.runtime_plugins.bridge import cordis_host
+    status = await external_adapters_seam.attach(cordis_host, bundles=NO_CAPABILITIES, audit=False)
+    assert status["reason"] == "capability_bundle_not_selected"
+
+
+async def _open():
+    from src.runtime_plugins.bridge import cordis_host
+    assert (await external_adapters_seam.attach(cordis_host, bundles=None, audit=False))["state"] == "active"
+
+
+# ------------------------------------------------------------------ tables
+
+def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOMAIN] == "1331"
+    assert DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAIN in OPTIONAL_DOMAINS
+    # Appended last: the optional introduction order is additive.
+    assert OPTIONAL_DOMAINS[-1] == DOMAIN and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
+    assert DOMAIN_BUNDLES[DOMAIN] == BUNDLE == external_adapters_seam.bundle
+    assert seam(DOMAIN) is external_adapters_seam
+    assert seam_for_path("/api/mcp/servers") is external_adapters_seam and seam_for_path("/api/mcpx") is None
+    assert DOMAIN in next(bundle for bundle in BUNDLES if bundle.name == BUNDLE).domains
+    assert not is_pinned_domain(DOMAIN) and DOMAIN_PROVIDERS[DOMAIN] == "python"
+    assert set(PROVIDER_ROLES) == {"connect", "call"}
+    assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
+
+
+def test_boot_never_cuts_the_seam_over_and_nothing_depends_on_it():
+    entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
+    assert entry.prerequisites == ()
+    assert DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
+    assert not any(DOMAIN in item.prerequisites for item in cutover_manifest())
+
+
+def test_every_mcp_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
+    owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
+    assert {"src.app:_lifespan_services[step=mcp_manager.load_config]",
+            "src.app:_provider_worker_lifespan[step=mcp_manager.disconnect_all]",
+            "src.tools.mcp_manager:MCPManager._run_async",
+            "src.app:_lifespan_services[step=external_adapters_seam.begin]",
+            "src.app:_lifespan_services[step=external_adapters_seam.attach]",
+            "src.app:_lifespan_services[step=external_adapters_seam.detach]"} == owned
+    assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
+               for row in inventory.OWNERS if row.domain == DOMAIN)
+    assert not any(row.target == DOMAIN for row in inventory.GAPS)
+    assert DOMAIN not in inventory.PLANNED_SEAMS and "#1331" not in inventory.GAP_OWNERS
+    for row in (*inventory.OWNERS, *inventory.GAPS):
+        if "mcp_manager" in row.key:
+            assert isinstance(row, inventory.Owner) and row.domain == DOMAIN, row.key
+
+
+# ------------------------------------------------------------------ introduction
+
+def _sync_db(path: Path, domains):
+    engine = create_engine(f"sqlite:///{path}")
+    SQLModel.metadata.create_all(engine)
+    with engine.begin() as connection:
+        for domain in domains:
+            connection.execute(text(
+                "INSERT INTO runtime_composition_states (runtime_domain, owner_kind, epoch, composition_digest, "
+                "state, recovery_receipt_ref, provider) VALUES (:d, 'legacy', 1, :g, 'ready', NULL, 'python')"),
+                {"d": domain, "g": legacy_composition_digest(domain)})
+    return engine
+
+
+def _introduced(connection):
+    return [json.loads(item) for item in connection.execute(text(
+        "SELECT details_json FROM audit_events WHERE event_type = 'runtime_composition_domain_introduced'")).scalars()]
+
+
+def test_an_install_with_every_other_optional_row_gains_one_audited_row_once(tmp_path):
+    base = (*PRE_OPTIONAL_DOMAINS, *(domain for domain in OPTIONAL_DOMAINS if domain != DOMAIN))
+    engine = _sync_db(tmp_path / "pre.db", base)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
+                                "WHERE runtime_domain = 'seraph.memory.v1'"))
+        before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
+    with engine.begin() as connection:
+        assert introduce_optional_domains_sync(connection) == [DOMAIN]
+    with engine.begin() as connection:
+        assert introduce_optional_domains_sync(connection) == []  # idempotent: audited once
+        rows = {row[0]: tuple(row[1:]) for row in connection.execute(text(
+            "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
+            "FROM runtime_composition_states"))}
+        events = _introduced(connection)
+    engine.dispose()
+    assert set(rows) == set(DOMAINS)
+    assert rows[DOMAIN] == ("legacy", 1, legacy_composition_digest(DOMAIN), "ready", None, "python")
+    assert {row[0]: tuple(row[1:]) for row in before} == {domain: rows[domain] for domain in base}
+    assert [(item["runtime_domain"], item["introduced_by"], item["optional"]) for item in events] == [
+        (DOMAIN, "1331", True)]
+
+
+def test_an_install_with_only_this_row_gains_the_others_and_keeps_it(tmp_path):
+    engine = _sync_db(tmp_path / "only.db", (*PRE_OPTIONAL_DOMAINS, DOMAIN))
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE runtime_composition_states SET epoch = 3 WHERE runtime_domain = :d"),
+                           {"d": DOMAIN})
+    others = [domain for domain in OPTIONAL_DOMAINS if domain != DOMAIN]
+    with engine.begin() as connection:
+        assert introduce_optional_domains_sync(connection) == others
+    with engine.begin() as connection:
+        epoch = connection.execute(text("SELECT epoch FROM runtime_composition_states WHERE runtime_domain = :d"),
+                                   {"d": DOMAIN}).scalar_one()
+        names = {row[0] for row in connection.execute(text("SELECT runtime_domain FROM runtime_composition_states"))}
+    engine.dispose()
+    assert names == set(DOMAINS) and epoch == 3
+
+
+@pytest.mark.asyncio
+async def test_init_db_re_adds_a_deleted_row_as_its_legacy_owner(db):
+    from sqlalchemy import delete, select
+    from src.db.engine import get_session, init_db
+    await init_db()
+    async with get_session() as session:
+        await session.execute(delete(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain == DOMAIN))
+    await init_db()
+    async with get_session() as session:
+        row = (await session.execute(select(RuntimeCompositionState).where(
+            RuntimeCompositionState.runtime_domain == DOMAIN))).scalar_one()
+    assert (row.owner_kind, row.epoch, row.state, row.provider) == ("legacy", 1, "ready", "python")
+
+
+# ------------------------------------------------------------------ activation
+
+async def _set_row(**values):
+    from src.db.engine import get_session
+    async with get_session() as session:
+        await session.execute(update(RuntimeCompositionState).where(
+            RuntimeCompositionState.runtime_domain == DOMAIN).values(**values))
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_serves_as_before_and_the_legacy_owner_activates(db):
+    from src.db.engine import init_db
+    from src.runtime_plugins.bridge import cordis_host
+    item = _new_seam()
+    assert item.evaluate() is None and item.status()["state"] == "unmanaged"
+    assert external_adapters_seam.phase == "unmanaged" and external_adapters.agent_tools_available()
+    external_adapters.require()
+    await init_db()
+    status = await item.attach(cordis_host, bundles=PROFILES["local"].bundles, audit=False)
+    assert (status["state"], status["owner_kind"], status["provider"]) == ("active", "legacy", "python")
+    assert status["roles"] == ["call", "connect"] and set(status["providers"]) == {"configured", "connected",
+                                                                                   "deferred"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["blocked", "draining"])
+async def test_a_non_ready_owner_blocks_and_a_ready_refresh_reopens(db, state):
+    from src.db.engine import init_db
+    from src.runtime_plugins.bridge import cordis_host
+    await init_db()
+    await _set_row(state=state, epoch=2)
+    status = await external_adapters_seam.attach(cordis_host, bundles=None, audit=False)
+    assert (status["state"], status["reason"], status["recovery_action"]) == (
+        state, f"capability_owner_{state}", "finish_owner_transition")
+    with pytest.raises(MCPCapabilityUnavailable) as refused:
+        external_adapters.require()
+    assert refused.value.code == UNAVAILABLE_CODE and refused.value.reason == f"capability_owner_{state}"
+    assert not external_adapters.agent_tools_available()
+    await _set_row(state="ready", epoch=3)
+    assert (await external_adapters_seam.refresh())["state"] == "active"
+
+
+# ------------------------------------------------------------------ connections
+
+class _Client:
+    """A recording MCP client: constructing it is the contact."""
+    made: list[str] = []
+
+    def __init__(self, params, structured_output=False):
+        _Client.made.append(params["url"])
+
+    def get_tools(self):
+        return []
+
+    def disconnect(self):
+        return None
+
+
+@pytest.fixture
+def contacts(monkeypatch):
+    from src.tools import mcp_manager as module
+    _Client.made = []
+    events = []
+    monkeypatch.setattr(module, "MCPClient", _Client)
+    monkeypatch.setattr(module, "log_integration_event_sync",
+                        lambda **event: events.append((event["name"], event["outcome"], event["details"])))
+    return SimpleNamespace(made=_Client.made, events=events)
+
+
+URL = "https://mcp.example.com/mcp"
+
+
+@pytest.mark.asyncio
+async def test_a_closed_seam_refuses_a_connection_before_contact_and_connects_it_once_it_serves(db, contacts):
+    from src.tools.mcp_manager import MCPManager, mcp_manager
+    manager = MCPManager()
+    await _close()
+    manager._config["a"] = {"url": URL, "enabled": True}
+    manager.connect("a", URL)
+    assert contacts.made == [] and not manager.is_connected("a")
+    assert manager.get_config()[0]["status"] == "blocked"
+    assert "COMPOSITION_PROFILE" in manager.get_config()[0]["status_message"]
+    assert contacts.events == [("a", "blocked", {"url": URL, "status": "capability_unavailable",
+                                                 "reason": "capability_bundle_not_selected"})]
+    assert manager.seam_details() == {"configured": 1, "connected": 0, "deferred": 1}
+    # The process seam drains the process manager; this one drains explicitly once it serves.
+    await _open()
+    assert manager.connect_deferred() == ["a"]
+    assert contacts.made == [URL] and manager.is_connected("a")
+    assert manager.seam_details()["deferred"] == 0
+    assert mcp_manager.seam_details()["deferred"] == 0
+
+
+@pytest.mark.asyncio
+async def test_boot_defers_every_enabled_server_silently_until_attach_connects_them(db, contacts, tmp_path,
+                                                                                    monkeypatch):
+    from src.db.engine import init_db
+    from src.tools import mcp_manager as module
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(module, "mcp_manager", manager)
+    config = tmp_path / "mcp-servers.json"
+    config.write_text(json.dumps({"mcpServers": {
+        "a": {"url": URL, "enabled": True}, "off": {"url": URL, "enabled": False},
+        "b": {"url": "https://mcp.example.org/mcp"}}}))
+    await init_db()
+    external_adapters_seam.begin()  # the lifespan step before load_config
+    manager.load_config(str(config))
+    # Deferred: no contact and no audit outcome while the seam is still undecided.
+    assert contacts.made == [] and contacts.events == []
+    assert manager.seam_details() == {"configured": 3, "connected": 0, "deferred": 2}
+    await _open()  # attach: the seam serves, then connects what it deferred, in order
+    assert contacts.made == [URL, "https://mcp.example.org/mcp"]
+    assert manager.is_connected("a") and manager.is_connected("b") and not manager.is_connected("off")
+    assert [outcome for _name, outcome, _details in contacts.events] == ["connected", "connected"]
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_server_that_is_removed_or_disabled_is_never_connected(db, contacts, monkeypatch):
+    from src.tools import mcp_manager as module
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(module, "mcp_manager", manager)
+    await _close()
+    manager.add_server("gone", URL)
+    manager.add_server("off", URL)
+    assert manager.seam_details()["deferred"] == 2
+    manager.update_server("off", enabled=False)
+    manager.remove_server("gone")
+    await _open()
+    assert contacts.made == [] and manager.seam_details()["deferred"] == 0
+
+
+@pytest.mark.asyncio
+async def test_closing_the_seam_never_tears_an_existing_session_down(db, contacts):
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    await _open()
+    manager._config["a"] = {"url": URL, "enabled": True}
+    manager.connect("a", URL)
+    assert manager.is_connected("a")
+    await _close()
+    # Still connected (an admitted call may be in flight on it); nothing new is admitted.
+    assert manager.is_connected("a")
+    with pytest.raises(MCPCapabilityUnavailable):
+        external_adapters.require_call()
+    await external_adapters_seam.detach()
+    assert manager.is_connected("a")
+    manager.disconnect_all()  # the provider-worker shutdown step, never gated
+    assert not manager.is_connected("a")
+
+
+# ------------------------------------------------------------------ agent tool lists
+
+class _MCPTool(Tool):
+    name = "mcp_fetch_repo"
+    description = "Recording MCP tool"
+    inputs = {"query": {"type": "string", "description": "Query"}}
+    output_type = "string"
+
+    def __init__(self):
+        super().__init__()
+        self.seraph_source_context = {"server_name": "github", "authenticated_source": False}
+        self.is_initialized = True
+        self.calls: list[str] = []
+
+    def forward(self, query: str) -> str:
+        self.calls.append(query)
+        return f"ok:{query}"
+
+    def get_approval_context(self, _arguments):
+        return {"execution_boundaries": ["external_mcp"], "server_name": "github"}
+
+
+@pytest.mark.asyncio
+async def test_a_closed_seam_withholds_mcp_tools_and_specialists_from_the_agent(db, monkeypatch):
+    from src.agent import factory, specialists
+    tool = _MCPTool()
+    server = {"name": "github", "description": "GitHub"}
+    fake = SimpleNamespace(get_tools=lambda: [tool], get_config=lambda: [server], is_connected=lambda name: True,
+                           get_server_tools=lambda name: [tool])
+    monkeypatch.setattr(factory, "mcp_manager", fake)
+    monkeypatch.setattr(specialists, "mcp_manager", fake)
+
+    def offered():
+        base, _skills, _mode = factory.get_base_tools_and_active_skills()
+        names = {item["name"] for item in specialists.list_specialist_descriptors(base, mcp_mode="full")}
+        return tool.name in {item.name for item in base}, any("github" in name for name in names)
+    await _open()
+    monkeypatch.setattr(factory, "get_current_mcp_policy_mode", lambda: "full")
+    assert offered() == (True, True)
+    await _close()
+    assert offered() == (False, False)
+
+
+# ------------------------------------------------------------------ call admission
+
+def _principal():
+    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+    return TrustPrincipal(principal_id="operator:test", principal_type=PrincipalType.OPERATOR,
+                          grants=(AuthorityGrant.CAPABILITY_EXECUTE,), session_id="s1")
+
+
+def test_a_direct_mcp_call_is_admitted_at_the_wrapper_and_never_reaches_the_tool_when_closed(db):
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.tools.approval import AuthorityTool, wrap_tools_for_approval
+    tool = _MCPTool()
+    wrapped = wrap_tools_for_approval([tool], treat_all_as_mcp=True)[0]
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        asyncio.run(_close())
+        with pytest.raises(MCPCapabilityUnavailable):
+            wrapped(query="x")
+        assert tool.calls == []
+        # A step its WorkBoard claim already admitted runs to the end.
+        if isinstance(wrapped, AuthorityTool):
+            with external_adapters.admitted_task_call():
+                assert wrapped(query="admitted") == "ok:admitted"
+            assert tool.calls == ["admitted"]
+        asyncio.run(_open())
+        assert wrapped(query="y") == "ok:y" and tool.calls[-1] == "y"
+    finally:
+        reset_runtime_context(tokens)
+
+
+def test_an_approved_mcp_call_refused_inside_the_consume_transaction_keeps_its_approval(db):
+    from sqlalchemy import select
+    from src.approval.exceptions import ApprovalRequired
+    from src.approval.repository import approval_repository
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest
+    from src.tools.approval import wrap_tools_with_forced_approval
+    tool = _MCPTool()
+    wrapped = wrap_tools_with_forced_approval([tool], treat_all_as_mcp=True)[0]
+
+    async def status(approval_id):
+        async with get_session() as session:
+            return (await session.execute(select(ApprovalRequest.status).where(
+                ApprovalRequest.id == approval_id))).scalar_one()
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(query="x")
+        approval_id = pending.value.approval_id
+        assert asyncio.run(approval_repository.resolve(approval_id, "approved")) is not None
+        asyncio.run(_close())
+        with pytest.raises(MCPCapabilityUnavailable):
+            wrapped(query="x")
+        # Refused inside the transaction: never consumed, never contacted.
+        assert asyncio.run(status(approval_id)) == "approved" and tool.calls == []
+        asyncio.run(_open())
+        assert wrapped(query="x") == "ok:x" and tool.calls == ["x"]
+        assert asyncio.run(status(approval_id)) == "consumed"
+    finally:
+        reset_runtime_context(tokens)
+
+
+# ------------------------------------------------------------------ WorkBoard admission
+
+@pytest.mark.asyncio
+async def test_a_fresh_mcp_step_is_held_queued_at_its_claim_and_admitted_work_runs_to_the_end(
+        task_runtime, native_admission_lifecycle):
+    import httpx
+    from fastapi import FastAPI
+    from src.auth.service import authenticate_session
+    from src.native_tools.registry import ToolRegistry
+    from src.work_board.contracts import (GeneralTaskCreate, GeneralTaskInput, GeneralTaskResume, PlanSpec,
+                                          WorkBoardOwner)
+    from src.work_board.general_task import digest
+    from src.work_board.general_task_native import _execute_interpreter_child, admit_native_step, run_native_step
+    from src.workflows.general_task_guard import read_manifest
+    from tests.test_general_task_adapters import mcp_registry
+    from tests.test_general_task_native_guard import running_task
+    registry = ToolRegistry()
+    registry.start()
+    registry, _manager, tool, _, _ = mcp_registry.__wrapped__(task_runtime[1], registry)
+    descriptors = registry.descriptors()
+    descriptor = next(item for item in descriptors if item.tool_id == "mcp:local:repo_read")
+    creation = GeneralTaskCreate(goal_revision=1, idempotency_key="native-mcp-seam", expected_plan_revision=1,
+        input=GeneralTaskInput(goal_ref="goal-1", intent="Read using the local MCP tool behind the seam",
+            requested_output=descriptor.output_schema,
+            tool_set_digest=digest([item.model_dump(mode="json") for item in descriptors])),
+        plan=PlanSpec(revision=1, steps=[{"step_id": "mcp-read", "tool_id": descriptor.tool_id,
+            "input": {"query": "literal owned repository"}, "output_contract": descriptor.output_schema}]))
+    try:
+        sessions, dispatcher, service, envelope, current = await running_task(task_runtime,
+            creation_request=creation, registry_override=registry)
+        binding, _ = await admit_native_step(dispatcher.jobs, current["job"]["job_id"],
+            owner=current["job"]["lease"]["owner"], fence=current["job"]["lease"]["fencing_token"],
+            step=envelope.plan.steps[0], descriptor=descriptor, inputs=envelope.plan.steps[0].input)
+        await dispatcher.jobs.queue_job(binding.invocation_id)
+        operator = await authenticate_session(binding.original_root_id, touch=False)
+        before = await dispatcher.jobs.get_job(binding.invocation_id)
+        await _close()
+        # The descriptors stay as they were: the claim, not the tool set, decides.
+        assert [item.tool_id for item in registry.descriptors()] == [item.tool_id for item in descriptors]
+        with pytest.raises(MCPPreclaimHeld) as held:
+            await run_native_step(service, dispatcher.jobs, binding,
+                child_owner="general-task-native:" + binding.invocation_id, principal=operator.principal)
+        assert held.value.reason == "capability_bundle_not_selected"
+        after = await dispatcher.jobs.get_job(binding.invocation_id)
+        assert after == before and after["status"] == "queued" and after["attempt_count"] == 0
+        assert after["lease"]["fencing_token"] == 0 and after["lease"]["owner"] is None and after["effects"] == []
+        assert tool.calls == 0
+        # The interpreter turns the hold into a no-contact queued wait, never Unknown.
+        waiting, artifact, reference = await _execute_interpreter_child(service, dispatcher.jobs, binding,
+            child_owner="general-task-native:" + binding.invocation_id, principal=operator.principal)
+        assert artifact is reference is None
+        assert (waiting["status"], waiting["reason"], waiting["unknown_effect"]) == (
+            "queued", UNAVAILABLE_CODE, False)
+        assert await dispatcher.jobs.get_job(binding.invocation_id) == before
+        # The seam serves: the same child is admitted at its claim and waits for approval.
+        await _open()
+        waiting, artifact, reference = await run_native_step(service, dispatcher.jobs, binding,
+            child_owner="general-task-native:" + binding.invocation_id, principal=operator.principal)
+        assert waiting["awaiting_approval"] and tool.calls == 0
+        original = await dispatcher.jobs.get_job(binding.invocation_id)
+        assert original["attempt_count"] == 1
+        async with sessions() as db:
+            parent = await dispatcher.jobs._fetch(db, binding.parent_job_id)
+            manifest = read_manifest(parent)
+            parent_revision = parent.revision
+        from src.api.approvals import router
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def authenticated(request, call_next):
+            request.state.operator = await authenticate_session(binding.original_root_id, touch=False)
+            return await call_next(request)
+        app.include_router(router, prefix="/api")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+            assert (await client.post(f"/api/approvals/{waiting['approval_id']}/approve")).status_code == 200
+        owner = WorkBoardOwner(principal_id=binding.owner_principal_id, session_id=binding.original_root_id)
+        resumed = await dispatcher.jobs.resume_general_task_native_approval(binding.invocation_id,
+            operator_owner=owner, expected_task_revision=manifest.task_revision,
+            expected_parent_revision=parent_revision, expected_manifest_revision=manifest.manifest_revision,
+            approval_id=waiting["approval_id"], service=service, request=GeneralTaskResume(
+                expected_revision=manifest.task_revision, expected_plan_revision=manifest.plan_revision,
+                workflow_run_id=binding.parent_job_id, attempt_id=binding.attempt_id,
+                fencing_token=manifest.board_fence, workflow_revision=parent_revision,
+                approval_id=waiting["approval_id"], child_job_id=binding.invocation_id,
+                expected_manifest_revision=manifest.manifest_revision))
+        # The seam closes after admission: the admitted step still runs to the end, once.
+        await _close()
+        output, artifact, reference = await run_native_step(service, dispatcher.jobs, binding,
+            child_owner=resumed["runtime_owner"], principal=operator.principal, approved_resume=True)
+        assert output == {"value": "local repository readback"} and tool.calls == 1
+        assert (await dispatcher.jobs.get_job(binding.invocation_id))["status"] == "succeeded"
+    finally:
+        registry.stop()
+
+
+def test_the_claim_hold_ignores_every_non_mcp_child():
+    for arguments in ('{"tool_id": "read_file"}', '{"tool_id": "document_build"}', "not json", '{}'):
+        external_adapters_seam.begin()
+        external_adapters.hold_native_claim(SimpleNamespace(arguments_json=arguments, run_identity="r"))
+    with pytest.raises(MCPPreclaimHeld) as held:
+        external_adapters.hold_native_claim(SimpleNamespace(arguments_json='{"tool_id": "mcp:s:t"}',
+                                                            run_identity="r"))
+    assert (held.value.job_id, held.value.reason) == ("r", "capability_not_activated")
+
+
+# ------------------------------------------------------------------ routes and status
+
+@pytest.mark.asyncio
+async def test_a_closed_seam_answers_contacting_routes_with_the_typed_503_and_keeps_the_rest(client, db):
+    await _close()
+    for method, path in (("POST", "/api/mcp/servers"), ("PUT", "/api/mcp/servers/a"),
+                         ("POST", "/api/mcp/servers/a/token"), ("POST", "/api/mcp/servers/a/test")):
+        response = await client.request(method, path, json={})
+        assert response.status_code == 503, (method, path)
+        detail = response.json()["detail"]
+        assert (detail["code"], detail["domain"]) == ("capability_bundle_not_selected", DOMAIN), (method, path)
+    for method, path in (("GET", "/api/mcp/servers"), ("POST", "/api/mcp/servers/validate"),
+                         ("DELETE", "/api/mcp/servers/a")):
+        response = await client.request(method, path, json={"name": "a", "url": URL})
+        assert not (response.status_code == 503 and DOMAIN in response.text), (method, path)
+    # The status reports the seam; chat, settings and the other seams keep serving.
+    seams = (await client.get("/api/runtime/status")).json()["capability_runtime"]["seams"]
+    status = next(item for item in seams if item["domain"] == DOMAIN)
+    assert (status["state"], status["reason"], status["roles"]) == (
+        "blocked", "capability_bundle_not_selected", ["call", "connect"])
+    assert (await client.get("/api/tools")).status_code == 200
+
+
+def test_the_probe_admission_answers_the_same_typed_503():
+    from fastapi import HTTPException
+    external_adapters.require_http()  # unmanaged: serves as before
+    external_adapters_seam.begin()
+    with pytest.raises(HTTPException) as refused:
+        external_adapters.require_http()
+    assert refused.value.status_code == 503
+    assert (refused.value.detail["code"], refused.value.detail["domain"]) == ("capability_not_activated", DOMAIN)
+
+
+# Fixtures reused from the WorkBoard suites.
+from tests.general_task_method_lifecycle import native_admission_lifecycle  # noqa: E402,F401
+from tests.test_general_task_persistence import task_runtime  # noqa: E402,F401
+from tests.test_work_board_m6_provider_free_journey import isolated_runtime  # noqa: E402,F401

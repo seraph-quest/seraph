@@ -1530,10 +1530,10 @@ The gaps, by planned owner:
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
 - the `seraph-capabilities` seams: repository (#1328), sandbox, process and
-  tool packages (#1329), MCP adapters (#1331), mail (#1333), calendar (#1334)
-  and GitHub (#1335). Since #1327 the browser rows are `OWNERS` of the
-  `seraph.browser.v1` capability seam, and since #1330 the documents rows of
-  `seraph.documents.v1` (below).
+  tool packages (#1329), mail (#1333), calendar (#1334) and GitHub (#1335).
+  Since #1327 the browser rows are `OWNERS` of the `seraph.browser.v1`
+  capability seam, since #1330 the documents rows of `seraph.documents.v1`,
+  and since #1331 the MCP rows of `seraph.external-adapters.v1` (below).
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1987,6 +1987,66 @@ seam closed (`capability_not_activated`). The boot cutover never moves it
 plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
 timer, store or execution) and `required: false` in `profile.json`, so a
 composition without it still starts.
+
+### MCP external-adapter seam (#1331)
+
+ADR-036 §5. `seraph.external-adapters.v1` is the MCP capability seam on the
+shared #1327 pattern: an optional `seraph-capabilities` domain whose row is
+added by the additive optional-domain rule (`introduced_by: "1331"`) as its
+legacy owner, audited, changing no existing row. MCP servers stay in ADR-026's
+external-adapter trust tier: the seam decides only whether a new MCP connection
+or call is admitted now; consent, grants, approvals, the job ledger and audit
+stay with `seraph-trust` and the existing owners.
+
+**Provider** (`runtime_plugins/external_adapters.py`): the unchanged Python
+`MCPManager` in two roles, `connect` (endpoint policy, credential resolution,
+session handshake) and `call` (a tool call through the existing approval,
+audit and secret-ref wrappers). The lifespan still loads `mcp-servers.json` and
+the provider-worker shutdown still disconnects every client; the seam has no
+activate or deactivate hook.
+
+**Admission points.** The seam decides once, as the last step before the commit
+that admits the work, inside that transaction where there is one:
+
+| Work | Admission point | Refusal |
+| --- | --- | --- |
+| MCP call, no approval (chat, specialists, workflows) | `ApprovalTool`/`AuthorityTool` (`is_mcp`), right before the call crosses the wrapper | `MCPCapabilityUnavailable` (a `PermissionError`, code `mcp_capability_unavailable`); the tool is never called |
+| MCP call with an approval | inside `approval_repository.consume_approved` (`admit=`), after its last await and before the approved → consumed update | the approval stays approved and unconsumed |
+| WorkBoard general-task `mcp:` step | inside `claim_job`'s `BEGIN IMMEDIATE` writer, after its last await and before the claim update, fresh children only (`hold_native_claim`) | `MCPPreclaimHeld` rolls back; the child stays queued with no attempt, fence, lease or effect and the interpreter returns a no-contact queued wait, which the dispatcher continues later |
+| New MCP session (`MCPManager.connect`) | at its start, before endpoint policy or credential resolution; the method is synchronous, so no transition interleaves | status `blocked` with the fix, a `blocked` integration event (none while the seam is merely not yet activated at boot), and the server is deferred |
+| Connection tests (`POST /api/mcp/servers/{name}/test`, extension connector test) | right before the probe client is created | the shared typed 503 body |
+
+Work past its admitting commit runs to the end: a WorkBoard MCP step claimed
+while the seam served still waits for its approval, consumes it and calls the
+server after a later seam loss (`admitted_task_call` marks it so the wrappers do
+not decide again).
+
+**Sessions.** Closing the seam never disconnects an existing MCP session: an
+admitted call may be in flight on it, and cutting it would leave an unknown
+external effect. Nothing new is admitted on it while closed. Servers whose
+connection was refused are kept in a deferred list (removed when the server is
+disconnected, disabled or removed) and connected in order as soon as a refresh
+or attach leaves the seam active (`ExternalAdaptersSeam.refresh`). At boot the
+lifespan calls `external_adapters_seam.begin()` before `load_config`, so every
+enabled server is deferred without contact or audit and connected when the seam
+attaches (after the documents seam); detach runs first in the services'
+shutdown.
+
+**Tool lists.** While the seam is not active the agent (`agent.factory`) and
+specialist (`agent.specialists`) tool lists offer no MCP tool and no MCP
+specialist. The WorkBoard task descriptors are not withheld (withholding them
+after a claim would turn an admitted step into Unknown); the claim holds.
+
+**Routes.** `/api/mcp/*` answers the shared typed 503 through
+`CapabilitySeamMiddleware`, except `GET`, `POST /api/mcp/servers/validate` and
+`DELETE /api/mcp/servers/{name}` (`EXEMPT_ROUTES`), none of which contacts a
+server. `/api/runtime/status` lists the seam under `capability_runtime.seams`
+with `roles` and the configured, connected and deferred server counts.
+
+**Optional.** The boot cutover never moves the domain
+(`cutover.OPERATOR_ONLY_DOMAINS`); nothing else depends on it. The Cordis plugin
+(`runtime/cordis/src/plugins/external-adapters`) is readiness-only and
+`required: false` in `profile.json`.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

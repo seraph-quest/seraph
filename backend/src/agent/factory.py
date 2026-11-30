@@ -67,8 +67,10 @@ def get_base_tools_and_active_skills() -> tuple[list, list[str], str]:
     from src.runtime_plugins.profiles import delegation_enabled
     if not delegation_enabled(settings.use_delegation):
         native_tools = [tool for tool in native_tools if tool.name != "delegate_task"]
+    # #1331: while the MCP external-adapter seam is not active no MCP tool is offered.
+    from src.runtime_plugins.external_adapters import agent_tools_available
     filtered_mcp_tools = filter_tools(
-        mcp_manager.get_tools(),
+        mcp_manager.get_tools() if agent_tools_available() else [],
         tool_mode,
         is_mcp=True,
         mcp_mode=mcp_mode,

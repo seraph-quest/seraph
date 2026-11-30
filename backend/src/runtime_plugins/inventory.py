@@ -84,7 +84,6 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
     "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
-    "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
     None: None,
@@ -96,7 +95,6 @@ GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
     "#1328": "repository capability seam",
     "#1329": "sandbox, process and tool-package capability seam",
-    "#1331": "MCP external-adapter seam",
     "#1333": "mail capability seam",
     "#1334": "calendar capability seam",
     "#1335": "GitHub capability seam",
@@ -456,6 +454,18 @@ OWNERS = (*OWNERS,
         f"{_LS}documents_seam.begin]": "lifespan_step",
         f"{_LS}documents_seam.attach]": "lifespan_step",
         f"{_LS}documents_seam.detach]": "lifespan_step"}),
+    # #1331 (ADR-036 §5): the MCP external-adapter seam. A new MCP connection or
+    # tool call is admitted only while it is active (``runtime_plugins.external_adapters``).
+    # The lifespan still loads the config (connections are deferred until the seam
+    # attaches) and the provider-worker shutdown still disconnects every client:
+    # an existing session is never cut, so no admitted call is lost.
+    *_owned("seraph.external-adapters.v1", _CAP, {
+        f"{_LS}mcp_manager.load_config]": "lifespan_step",
+        f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",
+        "src.tools.mcp_manager:MCPManager._run_async": "thread",
+        f"{_LS}external_adapters_seam.begin]": "lifespan_step",
+        f"{_LS}external_adapters_seam.attach]": "lifespan_step",
+        f"{_LS}external_adapters_seam.detach]": "lifespan_step"}),
 )
 
 GAPS: tuple[Gap, ...] = (
@@ -520,10 +530,6 @@ GAPS: tuple[Gap, ...] = (
            "src.execution.tool_package_supervisor:run_isolated": "subprocess",
            "src.execution.tool_package_supervisor:main": "process_hook",
            "src.work_board.tool_package_native:execute": "background_task"}),
-    *_gap("seraph.external-adapters.v1", _CAP, "#1331",
-          "MCP adapters are loaded and disconnected by the lifespan; no external-adapter seam owns them",
-          {f"{_LS}mcp_manager.load_config]": "lifespan_step", f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",
-           "src.tools.mcp_manager:MCPManager._run_async": "thread"}),
     # ADR-036 §4 puts mail, calendar and GitHub in seraph-capabilities; these
     # owned executors are not the connections domain's credential references.
     *_gap("seraph.mail.v1", _CAP, "#1333", "mail read/reply execution has no seam or domain row yet",

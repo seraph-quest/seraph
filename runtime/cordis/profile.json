@@ -189,6 +189,18 @@
       "required": true,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.observer.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.channels.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

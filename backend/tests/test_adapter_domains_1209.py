@@ -1,0 +1,408 @@
+"""#1209 (A3.3-6): the optional observer and channel interface domains.
+
+Their rows are the next chained step after #1208; both are ``required: false``,
+operator-only and degrade only their own adapters. Each adapter runs only while
+its domain is active and its own durable consent is current, which survives a
+restart. External transports stay denied: the Telegram state is a database row,
+no provider is contacted and no daemon is started.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, select, text, update
+from sqlmodel import SQLModel
+
+from src.db.models import AuditEvent, RuntimeCompositionState, TelegramTransportState
+from src.runtime_plugins import adapters
+from src.runtime_plugins.adapters import ADAPTER_IDS, AdapterGate, adapter_gate, route_adapter_domain
+from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, CHANNELS_DOMAIN, DOMAIN_PROVIDERS, DOMAINS,
+                                           OBSERVER_DOMAIN, PRE_ADAPTER_DOMAINS, introduce_adapter_domains_sync,
+                                           legacy_composition_digest)
+from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+
+
+# ------------------------------------------------------------------ tables and migration
+
+def test_the_adapter_rows_are_the_next_chained_step_optional_and_operator_only():
+    assert DOMAINS[len(PRE_ADAPTER_DOMAINS):] == ADAPTER_DOMAINS == (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
+    assert DOMAIN_BUNDLES[OBSERVER_DOMAIN] == "seraph-edge" and DOMAIN_BUNDLES[CHANNELS_DOMAIN] == "seraph-channels"
+    assert adapters.DOMAIN_BUNDLES == {domain: DOMAIN_BUNDLES[domain] for domain in ADAPTER_DOMAINS}
+    assert not any(is_pinned_domain(domain) for domain in ADAPTER_DOMAINS)
+    assert {DOMAIN_PROVIDERS[domain] for domain in ADAPTER_DOMAINS} == {"python"}
+    # Review lesson on #1351: boot never moves an optional adapter domain, so a lost child can't take core down.
+    manifest = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
+    assert all(manifest[domain] == () for domain in ADAPTER_DOMAINS)
+    assert set(ADAPTER_DOMAINS) <= OPERATOR_ONLY_DOMAINS and not set(ADAPTER_DOMAINS) & PROOF_GATED_DOMAINS
+
+
+def test_the_reviewed_cordis_profile_lists_both_plugins_as_optional():
+    profile = json.loads((Path(__file__).resolve().parents[2] / "runtime/cordis/profile.json").read_text())
+    specs = {spec["id"]: spec for spec in profile["plugins"]}
+    for domain in ADAPTER_DOMAINS:
+        assert specs[domain] == {"id": domain, "required": False, "dependencies": [], "config": {}}
+    # Native capture, GPU/VLM, the sandbox and MCP are not plugins any core provider depends on.
+    assert not any(domain in spec["dependencies"] for spec in profile["plugins"] for domain in ADAPTER_DOMAINS)
+
+
+def _sync_db(path: Path, domains):
+    engine = create_engine(f"sqlite:///{path}")
+    SQLModel.metadata.create_all(engine)
+    with engine.begin() as connection:
+        for domain in domains:
+            connection.execute(text(
+                "INSERT INTO runtime_composition_states (runtime_domain, owner_kind, epoch, composition_digest, "
+                "state, recovery_receipt_ref, provider) VALUES (:d, 'legacy', 1, :g, 'ready', NULL, 'python')"),
+                {"d": domain, "g": legacy_composition_digest(domain)})
+    return engine
+
+
+def _introduced(connection):
+    return [json.loads(item) for item in connection.execute(text(
+        "SELECT details_json FROM audit_events WHERE event_type = 'runtime_composition_domain_introduced'")).scalars()]
+
+
+def test_a_post_1208_install_gains_two_audited_legacy_rows_once(tmp_path):
+    engine = _sync_db(tmp_path / "post1208.db", PRE_ADAPTER_DOMAINS)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
+                                "WHERE runtime_domain = 'seraph.http.v1'"))
+        before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
+    with engine.begin() as connection:
+        assert introduce_adapter_domains_sync(connection) == list(ADAPTER_DOMAINS)
+    with engine.begin() as connection:
+        assert introduce_adapter_domains_sync(connection) == []  # idempotent: audited once
+        rows = {row[0]: tuple(row[1:]) for row in connection.execute(text(
+            "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
+            "FROM runtime_composition_states"))}
+        after = connection.execute(text(
+            "SELECT * FROM runtime_composition_states WHERE runtime_domain NOT IN (:o, :c) ORDER BY runtime_domain"),
+            {"o": OBSERVER_DOMAIN, "c": CHANNELS_DOMAIN}).all()
+        events = _introduced(connection)
+    engine.dispose()
+    assert set(rows) == set(DOMAINS)
+    for domain in ADAPTER_DOMAINS:
+        assert rows[domain] == ("legacy", 1, legacy_composition_digest(domain), "ready", None, "python")
+    assert after == before  # no existing owner, epoch or digest changed
+    assert [(item["runtime_domain"], item["introduced_by"]) for item in events] == [
+        (domain, "1209") for domain in ADAPTER_DOMAINS]
+
+
+@pytest.mark.parametrize("domains", [
+    tuple(domain for domain in PRE_ADAPTER_DOMAINS if domain != "seraph.http.v1"),
+    (*PRE_ADAPTER_DOMAINS, OBSERVER_DOMAIN)], ids=["missing-interface", "partial-adapters"])
+def test_any_other_inventory_never_gains_the_adapter_rows(tmp_path, domains):
+    engine = _sync_db(tmp_path / "partial.db", domains)
+    with engine.begin() as connection:
+        assert introduce_adapter_domains_sync(connection) == []
+        names = {row[0] for row in connection.execute(text("SELECT runtime_domain FROM runtime_composition_states"))}
+        events = _introduced(connection)
+    engine.dispose()
+    assert names == set(domains) and events == []
+
+
+# ------------------------------------------------------------------ routing
+
+@pytest.mark.parametrize(("path", "domain"), [
+    ("/api/observer/context", OBSERVER_DOMAIN), ("/api/observer/captures", OBSERVER_DOMAIN),
+    ("/api/observer/state", OBSERVER_DOMAIN), ("/api/observer/screenshot-folder/scan", OBSERVER_DOMAIN),
+    ("/api/context/selected-text/pairings", OBSERVER_DOMAIN),
+    ("/api/telegram/updates", CHANNELS_DOMAIN), ("/api/telegram/outbox/o-1/deliver", CHANNELS_DOMAIN),
+    ("/api/telegram/consent", CHANNELS_DOMAIN), ("/api/telegram/pair", CHANNELS_DOMAIN),
+    # Withdrawing consent and reading status never depend on the plugin the consent governs.
+    ("/api/telegram/status", None), ("/api/telegram/revoke", None),
+    ("/api/telegram/consent/telegram_transit/revoke", None),
+    # Core surfaces are never adapter routes.
+    ("/api/goals", None), ("/api/settings/artifact-storage", None), ("/api/nodes", None), ("/ws/chat", None),
+    ("/api/runtime/status", None), ("/health", None)])
+def test_each_adapter_route_has_its_optional_domain(path, domain):
+    assert route_adapter_domain(path) == domain
+
+
+# ------------------------------------------------------------------ the gate
+
+async def _seed():
+    from src.db.engine import init_db
+    await init_db()
+
+
+async def _set_row(domain, **values):
+    from src.db.engine import get_session
+    async with get_session() as session:
+        await session.execute(update(RuntimeCompositionState).where(
+            RuntimeCompositionState.runtime_domain == domain).values(**values))
+
+
+def _detail(response):
+    assert response.status_code == 503, response.text
+    return response.json()["detail"]
+
+
+def _adapter_block(response) -> bool:
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        return False
+    return (response.status_code == 503 and isinstance(detail, dict)
+            and detail.get("domain") in ADAPTER_DOMAINS)
+
+
+def _states(status):
+    return {item.get("adapter") or item["domain"]: (item["state"], item["reason"])
+            for item in (*status["domains"], *status["adapters"])}
+
+
+async def _core_journeys_pass(client):
+    """Chat sessions, goals, tools and settings answer, whatever the optional adapters do."""
+    for path in ("/api/goals", "/api/tools", "/api/sessions", "/api/settings/artifact-storage", "/health"):
+        response = await client.get(path)
+        assert response.status_code == 200, (path, response.text)
+
+
+@pytest.mark.asyncio
+async def test_an_unattached_gate_admits_everything_as_before(db):
+    gate = AdapterGate()
+    assert all(gate.check(domain) is None for domain in ADAPTER_DOMAINS)
+    assert all([await gate.admit(adapter_id) is None for adapter_id in ADAPTER_IDS])
+    status = await gate.status()
+    assert status["managed"] is False and {item["state"] for item in status["adapters"]} == {"unmanaged"}
+
+
+@pytest.mark.asyncio
+async def test_legacy_owners_activate_only_the_consented_adapters_and_audit_it(client, db):
+    await _seed()
+    from src.runtime_plugins.bridge import cordis_host
+    status = await adapter_gate.attach(cordis_host, bundles=None)
+    # No daemon pairing and no Telegram pairing exist: those adapters stay inactive (a choice, not a fault).
+    assert _states(status) == {
+        OBSERVER_DOMAIN: ("active", None), CHANNELS_DOMAIN: ("active", None),
+        "daemon_ingest": ("inactive", "adapter_consent_missing"), "screenshot_folder": ("active", None),
+        "telegram": ("inactive", "adapter_consent_missing")}
+    assert status["degraded"] is False
+    assert all(item["required"] is False and item["owner_kind"] == "legacy" for item in status["domains"])
+    runtime = (await client.get("/api/runtime/status")).json()["adapter_runtime"]
+    assert _states(runtime) == _states(status)
+    assert (await client.get("/api/observer/state")).status_code == 200
+    async with db() as session:
+        audited = (await session.execute(select(AuditEvent.details_json).where(
+            AuditEvent.event_type == adapters.ACTIVATED_EVENT))).scalars().all()
+    assert len(audited) == 1
+    assert {item["adapter"]: item["state"] for item in json.loads(audited[0])["adapters"]} == {
+        "daemon_ingest": "inactive", "screenshot_folder": "active", "telegram": "inactive"}
+
+
+@pytest.mark.asyncio
+async def test_a_lost_cordis_child_degrades_only_the_observer_with_its_fix(client, db, monkeypatch):
+    from tests.test_cordis_services_core import _boot_host
+    await _seed()
+    digest = "d" * 64
+    await _set_row(OBSERVER_DOMAIN, owner_kind="cordis", epoch=2, composition_digest=digest)
+    host = _boot_host({OBSERVER_DOMAIN: digest})
+    await adapter_gate.attach(host, bundles=None, audit=False)
+    assert (await client.get("/api/observer/state")).status_code == 200
+    # The child stops admitting: the very next request and job see it, with no cached proof.
+    host.state = "blocked"
+    detail = _detail(await client.get("/api/observer/state"))
+    assert set(detail) == {"code", "automatic_retry", "recovery_action", "domain", "state", "recovery"}
+    assert (detail["code"], detail["recovery_action"], detail["domain"]) == (
+        "cordis_boot_proof_missing", "start_cordis_or_roll_back", OBSERVER_DOMAIN)
+    assert f"/api/runtime/composition/domains/{OBSERVER_DOMAIN}/owner" in detail["recovery"]
+    status = (await client.get("/api/runtime/status")).json()["adapter_runtime"]
+    states = _states(status)
+    assert status["degraded"] is True
+    assert states[OBSERVER_DOMAIN] == ("degraded", "cordis_boot_proof_missing")
+    assert states["daemon_ingest"] == states["screenshot_folder"] == ("degraded", "cordis_boot_proof_missing")
+    assert next(item for item in status["adapters"] if item["adapter"] == "screenshot_folder")["recovery"]
+    # The channel domain and every core journey are untouched; the interfaces stay active.
+    assert states[CHANNELS_DOMAIN] == ("active", None)
+    assert not _adapter_block(await client.get("/api/telegram/outbox"))
+    await _core_journeys_pass(client)
+    assert {item["state"] for item in
+            (await client.get("/api/runtime/status")).json()["interface_runtime"]["domains"]} == {"active"}
+    # The native daemon (no operator session) gets the bare 503 with no composition detail.
+    from src.runtime_plugins.adapters import AdapterDomainMiddleware
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    async def send(message):
+        sent.append(message)
+    await AdapterDomainMiddleware(None)({"type": "http", "path": "/api/observer/context", "state": {}},
+                                        receive, send)
+    assert sent[0]["status"] == 503
+    assert json.loads(sent[1]["body"]) == {"detail": {"code": "adapter_unavailable", "automatic_retry": False,
+                                                      "recovery_action": "sign_in_for_details"}}
+    # The screenshot-folder jobs skip with the reason instead of running.
+    events = []
+
+    async def record(**kwargs):
+        events.append(kwargs)
+    from src.scheduler.jobs import screenshot_folder_analysis, screenshot_folder_ingest
+    monkeypatch.setattr(screenshot_folder_ingest, "log_scheduler_job_event", record)
+    monkeypatch.setattr(screenshot_folder_analysis, "log_scheduler_job_event", record)
+    await screenshot_folder_ingest.run_screenshot_folder_ingest()
+    await screenshot_folder_analysis.run_screenshot_folder_analysis()
+    assert [(item["job_name"], item["outcome"], item["details"]["reason"]) for item in events] == [
+        ("screenshot_folder_ingest", "skipped", "cordis_boot_proof_missing"),
+        ("screenshot_folder_analysis", "skipped", "cordis_boot_proof_missing")]
+    # Rolling the domain back to legacy (here: the row) brings the adapters back on refresh.
+    await _set_row(OBSERVER_DOMAIN, owner_kind="legacy", epoch=3,
+                   composition_digest=legacy_composition_digest(OBSERVER_DOMAIN))
+    await adapter_gate.refresh()
+    assert (await client.get("/api/observer/state")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_channel_owner_keeps_revocation_reachable(client, db):
+    await _seed()
+    await _set_row(CHANNELS_DOMAIN, state="blocked", epoch=2)
+    await adapter_gate.refresh()
+    detail = _detail(await client.post("/api/telegram/outbox", json={"content": "x", "idempotency_key": "k"}))
+    assert (detail["code"], detail["domain"]) == ("adapter_owner_blocked", CHANNELS_DOMAIN)
+    # Status and withdrawing consent reach their own handlers (whatever they answer), never the gate.
+    for path in ("/api/telegram/revoke", "/api/telegram/consent/telegram_transit/revoke"):
+        assert not _adapter_block(await client.post(path)), path
+    assert not _adapter_block(await client.get("/api/telegram/status"))
+    assert (await client.get("/api/observer/state")).status_code == 200
+    await _core_journeys_pass(client)
+
+
+@pytest.mark.asyncio
+async def test_a_profile_without_the_edge_bundle_leaves_the_observer_inactive_not_degraded(client, db):
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.profiles import PROFILES
+    await _seed()
+    bundles = tuple(bundle for bundle in PROFILES["local"].bundles if bundle != "seraph-edge")
+    await adapter_gate.attach(cordis_host, bundles=bundles, audit=False)
+    detail = _detail(await client.get("/api/observer/state"))
+    assert (detail["code"], detail["recovery_action"]) == ("adapter_bundle_not_selected", "select_profile_with_bundle")
+    status = await adapter_gate.status()
+    assert _states(status)[OBSERVER_DOMAIN] == ("inactive", "adapter_bundle_not_selected")
+    assert status["degraded"] is False and _states(status)[CHANNELS_DOMAIN] == ("active", None)
+    # The headless profile selects channels but drops the edge bundle.
+    await adapter_gate.attach(cordis_host, bundles=PROFILES["headless"].bundles, audit=False)
+    assert {domain: adapter_gate.check(domain) is None for domain in ADAPTER_DOMAINS} == {
+        OBSERVER_DOMAIN: False, CHANNELS_DOMAIN: True}
+    # A refresh never widens what the profile selected.
+    await adapter_gate.refresh()
+    assert adapter_gate.check(OBSERVER_DOMAIN).reason == "adapter_bundle_not_selected"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_consent_store_degrades_only_that_adapter(client, db, monkeypatch):
+    await _seed()
+    from src.runtime_plugins.bridge import cordis_host
+    await adapter_gate.attach(cordis_host, bundles=None, audit=False)
+
+    async def broken():
+        raise RuntimeError("store unavailable")
+    monkeypatch.setitem(adapters.CONSENT_READERS, "telegram", broken)
+    status = await adapter_gate.status()
+    assert _states(status)["telegram"] == ("degraded", "adapter_consent_unreadable")
+    assert _states(status)["screenshot_folder"] == ("active", None) and status["degraded"] is True
+    assert await adapter_gate.admit("telegram") is not None
+    assert (await client.get("/api/runtime/status")).status_code == 200
+    await _core_journeys_pass(client)
+
+
+# ------------------------------------------------------------------ consent survives a restart
+
+async def _restart(bundles=None):
+    """What a restart does to the gate: detach, re-run init_db, attach from durable state."""
+    from src.runtime_plugins.bridge import cordis_host
+    adapter_gate.detach()
+    await _seed()
+    await adapter_gate.attach(cordis_host, bundles=bundles, audit=False)
+
+
+@pytest.mark.asyncio
+async def test_revoked_telegram_consent_keeps_the_channel_inactive_across_restart(client, db):
+    from src.db.engine import get_session
+    from src.extensions.telegram_transport import TELEGRAM_TRANSIT_CONSENT_SCOPE, default_telegram_transport
+    await _seed()
+    now = datetime.now(timezone.utc)
+    async with get_session() as session:
+        # An operator-granted pairing and transit consent as the transport stores them (no token, no provider).
+        session.add(TelegramTransportState(
+            id="telegram", owner_principal_id="principal-1", operator_session_id="session-1", operator_id=1,
+            chat_id=2, pairing_id="pairing-1", pairing_state="active", pairing_expires_at=now + timedelta(days=1),
+            transit_consent_reference="telegram-consent:telegram_transit:abc",
+            transit_consent_expires_at=now + timedelta(days=1)))
+    await _restart()
+    assert await adapter_gate.admit("telegram") is None
+    assert _states(await adapter_gate.status())["telegram"] == ("active", None)
+    # The operator withdraws the transit consent through the transport's own revocation.
+    await default_telegram_transport.revoke_consent(owner_principal_id="principal-1",
+                                                    operator_session_id="session-1",
+                                                    boundary=TELEGRAM_TRANSIT_CONSENT_SCOPE)
+    for _ in range(2):  # and it stays withdrawn through restarts: nothing re-grants it
+        await _restart()
+        assert _states(await adapter_gate.status())["telegram"] == ("inactive", "adapter_consent_missing")
+        reason, recovery = await adapter_gate.admit("telegram")
+        assert reason == "adapter_consent_missing" and "telegram_transit" in recovery
+    # Revoking the pairing itself reads as revoked after a restart too.
+    await default_telegram_transport.revoke(owner_principal_id="principal-1", operator_session_id="session-1")
+    await _restart()
+    assert _states(await adapter_gate.status())["telegram"] == ("inactive", "adapter_consent_revoked")
+    async with get_session() as session:
+        row = (await session.execute(select(TelegramTransportState))).scalar_one()
+    assert row.transit_consent_reference is None and row.pairing_state == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_a_turned_off_screenshot_folder_stays_inactive_across_restart(client, db, monkeypatch):
+    from config.settings import settings
+    await _seed()
+    monkeypatch.setattr(settings, "screenshot_folder_ingest_enabled", False)
+    for _ in range(2):
+        await _restart()
+        assert _states(await adapter_gate.status())["screenshot_folder"] == ("inactive", "adapter_consent_disabled")
+        assert (await adapter_gate.admit("screenshot_folder"))[0] == "adapter_consent_disabled"
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_daemon_pairing_reads_as_revoked(client, db, monkeypatch):
+    from types import SimpleNamespace
+    from src.api import nodes
+    from src.extensions import paired_edge
+    from src.extensions.node_pairing import PairingLifecycleState
+    await _seed()
+    adapter = SimpleNamespace(extension_id=paired_edge.DEFAULT_NODE_EXTENSION_ID,
+                              reference=paired_edge.DEFAULT_NODE_REFERENCE, name="device")
+    monkeypatch.setattr(nodes, "_node_inventory", lambda payload=None: [adapter])
+    monkeypatch.setattr(nodes, "_find_adapter", lambda inventory, **_: inventory[0])
+    lifecycle = {"value": PairingLifecycleState.PAIRED}
+    monkeypatch.setattr(paired_edge, "current_pairing", lambda payload, **_: (
+        {}, SimpleNamespace(lifecycle=lifecycle["value"], expires_at=None)))
+    await _restart()
+    assert _states(await adapter_gate.status())["daemon_ingest"] == ("active", None)
+    lifecycle["value"] = PairingLifecycleState.REVOKED
+    await _restart()
+    assert _states(await adapter_gate.status())["daemon_ingest"] == ("inactive", "adapter_consent_revoked")
+
+
+# ------------------------------------------------------------------ source inventory
+
+def test_the_adapter_entries_of_the_source_inventory_are_owned():
+    from src.runtime_plugins import inventory
+    rows = inventory.rows()
+    owned = {
+        "src.api.observer:router": OBSERVER_DOMAIN, "src.api.selected_context:router": OBSERVER_DOMAIN,
+        "src.observer.local_capture_upload:ingest_local_capture": OBSERVER_DOMAIN,
+        "src.observer.screenshot_folder_source:scan_screenshot_folder": OBSERVER_DOMAIN,
+        "src.scheduler.jobs.screenshot_folder_analysis:run_screenshot_folder_analysis": OBSERVER_DOMAIN,
+        "src.runtime_plugins.adapters:_daemon_ingest_consent": OBSERVER_DOMAIN,
+        "src.app:_lifespan_services[step=adapter_gate.attach]": OBSERVER_DOMAIN,
+        "src.api.telegram:router": CHANNELS_DOMAIN}
+    for key, domain in owned.items():
+        row = rows[key]
+        assert isinstance(row, inventory.Owner) and row.domain == domain and row.required is False, key
+    # No gap is left on either seam, and #1209 is no longer a gap owner.
+    assert not {row.key for row in inventory.GAPS if row.target in ADAPTER_DOMAINS}
+    assert "#1209" not in inventory.GAP_OWNERS
+    assert not set(ADAPTER_DOMAINS) & set(inventory.PLANNED_SEAMS)

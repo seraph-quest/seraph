@@ -81,6 +81,10 @@ DOMAIN_BUNDLES = {
     "seraph.python-host.v1": TRUST_BUNDLE,
     "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
     "seraph.websocket.v1": "seraph-cockpit",
+    # #1209 optional adapter interfaces (design #1026 §2): the consented-context
+    # edge (ADR-008) and paired channels; app bundles a profile may drop.
+    # Listed in ADR-036 §4 bundle order (channels before edge), as the dump groups them.
+    "seraph.channels.v1": "seraph-channels", "seraph.observer.v1": "seraph-edge",
 }
 
 

@@ -79,6 +79,20 @@ async def run_screenshot_folder_analysis() -> None:
             },
         )
         return
+    # #1209: only while the observer plugin runs the screenshot-folder adapter.
+    from src.runtime_plugins.adapters import adapter_gate
+    refused = await adapter_gate.admit("screenshot_folder")
+    if refused is not None:
+        logger.info("screenshot_folder_analysis: skipped; %s", refused[0])
+        await log_scheduler_job_event(
+            job_name="screenshot_folder_analysis",
+            outcome="skipped",
+            details={
+                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "reason": refused[0],
+            },
+        )
+        return
     timeout_seconds = 0.0
     try:
         async with _ANALYSIS_LOCK:

@@ -83,8 +83,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.observer.v1": "seraph-edge",
-    "seraph.channels.v1": "seraph-channels", "seraph.browser.v1": "seraph-capabilities",
+    "seraph.browser.v1": "seraph-capabilities",
     "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.documents.v1": "seraph-capabilities", "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
@@ -95,7 +94,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # or a capability seam slice (ADR-036 §5). Every gap cites one of these; a new
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
-    "#1209": "A3.3-6 observer and channel interface plugins",
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
     "#1327": "browser capability seam",
     "#1328": "repository capability seam",
@@ -374,25 +372,16 @@ OWNERS = (*OWNERS,
         "src.api.ws:_authorized_with_timeout": "background_task",
         "src.api.ws:_await_authorized": "background_task"}),
 )
-_CAP = "seraph-capabilities"
-
-GAPS: tuple[Gap, ...] = (
-    # #1208: create_app is still constructed by uvicorn and its lifespan; the
-    # http-interface plugin constructs it only with the Node entry (#1210) and
-    # the pure-factory retirement (#1211). Its routes are owned below.
-    *_gap(None, None, "#1211",
-          "uvicorn still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
-          {"src.app:create_app": "app_factory"}),
-    # Lifespan steps that run before interface activation and regardless of the
-    # profile's bundles; the lifespan retirement moves them under their plugins.
-    *_gap(None, None, "#1211",
-          "the lifespan starts these before interface activation, whatever bundles the profile selects",
-          {f"{_LS}get_or_create_profile]": "lifespan_step",
-           "src.operator.home_projection:HomeProjection": "lifecycle_method",
-           f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
-    *_gap("seraph.observer.v1", "seraph-edge", "#1209",
-          "observer and edge-context adapters run without a consent-scoped observer plugin",
-          {"src.api.observer:router": "router", "src.api.selected_context:router": "router",
+# #1209 optional adapter interfaces (``runtime_plugins.adapters``): required: false.
+# Their routes are served, and their adapter jobs run, only while the domain is
+# active; each adapter additionally runs only while its own consent is current.
+# The lifespan's context-manager steps are the observer's in-process context
+# state, run whatever the profile (a headless boot keeps them, inert).
+OWNERS = (*OWNERS,
+    *_owned("seraph.observer.v1", "seraph-edge", {
+           "src.api.observer:router": "router", "src.api.selected_context:router": "router",
+           # The daemon-pairing consent read, off the event loop (#1209).
+           "src.runtime_plugins.adapters:_daemon_ingest_consent": "thread",
            "src.observer.manager:ContextManager.refresh": "background_task",
            "src.observer.local_capture_upload:_enforce_store_cap": "thread",
            "src.observer.local_capture_upload:ingest_local_capture": "thread",
@@ -409,9 +398,26 @@ GAPS: tuple[Gap, ...] = (
            f"{_LS}context_manager.refresh]": "lifespan_step",
            **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
               for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")}}),
-    *_gap("seraph.channels.v1", "seraph-channels", "#1209",
-          "paired channels are plain routes; no channel-interface plugin activates them",
-          {"src.api.telegram:router": "router"}),
+    *_owned("seraph.channels.v1", "seraph-channels", {"src.api.telegram:router": "router"}),
+    *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}adapter_gate.attach]": "lifespan_step",
+                                                f"{_LS}adapter_gate.detach]": "lifespan_step"}),
+)
+_CAP = "seraph-capabilities"
+
+GAPS: tuple[Gap, ...] = (
+    # #1208: create_app is still constructed by uvicorn and its lifespan; the
+    # http-interface plugin constructs it only with the Node entry (#1210) and
+    # the pure-factory retirement (#1211). Its routes are owned below.
+    *_gap(None, None, "#1211",
+          "uvicorn still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
+          {"src.app:create_app": "app_factory"}),
+    # Lifespan steps that run before interface activation and regardless of the
+    # profile's bundles; the lifespan retirement moves them under their plugins.
+    *_gap(None, None, "#1211",
+          "the lifespan starts these before interface activation, whatever bundles the profile selects",
+          {f"{_LS}get_or_create_profile]": "lifespan_step",
+           "src.operator.home_projection:HomeProjection": "lifecycle_method",
+           f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
     *_gap(None, None, "#1211",
           "Python spawns the Cordis child from the lifespan; #1210 inverts the parent and #1211 removes this host",
           {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",

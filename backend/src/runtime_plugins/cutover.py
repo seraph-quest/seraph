@@ -104,6 +104,12 @@ register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v
 register_cutover_domain("seraph.settings.v1")
 register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
 register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
+# #1209 (design #1026 §2): the optional observer and channel interfaces, also
+# operator-only. They are ``required: false``: a Cordis owner whose child does
+# not prove the plugin only leaves that domain's adapters inactive, reported
+# degraded with the fix (``runtime_plugins.adapters``); nothing else is fenced.
+register_cutover_domain("seraph.observer.v1")
+register_cutover_domain("seraph.channels.v1")
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -184,7 +190,9 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1"})
 # #1208: manifest domains the boot cutover never moves, neither a first cutover
 # nor completing or refreshing an operator's; only an explicit operator
 # transition changes their owner.
-OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"})
+OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
+                                   # #1209: an optional adapter never moves at boot either.
+                                   "seraph.observer.v1", "seraph.channels.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

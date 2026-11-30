@@ -1522,10 +1522,11 @@ The gaps, by planned owner:
   of `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`;
   `create_app` itself, the home projection and the lifespan's profile load stay
   gaps owned by #1211, because the lifespan still starts them;
-- `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
-  (`seraph-channels`), #1209: observer, capture-upload, screenshot and
-  selected-context adapters, the screen retention job, the lifespan's observer
-  mode loading, and Telegram;
+- since #1209 the observer, capture-upload, screenshot and selected-context
+  adapters, the screen retention job, the lifespan's observer mode loading and
+  the daemon-pairing consent read are `OWNERS` rows of `seraph.observer.v1`
+  (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
+  both `required: false`;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
 - the `seraph-capabilities` seams: browser (#1327), repository (#1328),
@@ -1741,6 +1742,79 @@ management-only fallback); Node does not spawn the worker (#1210); uvicorn still
 loads profile settings whatever the profile (#1211); an open WebSocket is not
 closed when its domain deactivates; a live transition does not drain in-flight
 requests; and the Cordis child still composes every plugin under `headless`.
+
+### Optional adapter interfaces (#1209)
+
+A3.3 slice 6 (design #1026 §2 and §3). Two optional owner rows join the
+inventory through the next chained exact-prefix step
+(`ownership.introduce_adapter_domains_sync`): it runs only on the exact
+post-#1208 set, inserts each row as its legacy owner (epoch 1, fixed legacy
+digest, `ready`, provider `python`) with one `runtime_composition_domain_introduced`
+audit event (`introduced_by: "1209"`), and changes no existing row. Like the
+earlier steps it is forward-only.
+
+| Domain | Bundle | Adapters | Routes and entry points |
+| --- | --- | --- | --- |
+| `seraph.observer.v1` | `seraph-edge` | `daemon_ingest`, `screenshot_folder` | `/api/observer/*`, `/api/context/selected-text/*`; the screenshot-folder ingest and analysis jobs |
+| `seraph.channels.v1` | `seraph-channels` | `telegram` | `/api/telegram/*` except status and revocation |
+
+**Optional (`required: false`).** Both Cordis plugins
+(`runtime/cordis/src/plugins/observer`, `channels`) are readiness-only facades
+listed with `required: false` in `profile.json`: a child without them still
+composes and is ready, and no core plugin depends on them. Both domains are in
+the cutover manifest after the interfaces, with no prerequisites, and are
+operator-only (`cutover.OPERATOR_ONLY_DOMAINS`): the boot cutover never moves
+them, so a later boot with a lost Cordis child can never take a core surface
+down with them (the #1351 review lesson).
+
+**Domain activation.** `runtime_plugins.adapters.AdapterGate`, attached by the
+lifespan right after the interface gate, holds the same three conditions as
+#1208: the booted profile selects the bundle, the owner row is `ready` (an
+unseeded inventory counts as legacy), and a `cordis` owner's child proves the
+plugin digest on every request and job. `AdapterDomainMiddleware` sits inside
+the interface gate: an inactive domain answers the shared typed 503 on its own
+routes only (authenticated callers get `domain`, `state`, `reason` and
+`recovery`; the native daemon gets the bare `adapter_unavailable` body), and
+the screenshot-folder jobs skip with the reason. A profile without the bundle
+(`headless` drops `seraph-edge`) is `inactive`, a choice; an owner or proof
+failure is `degraded`, a fault with a fix (start Cordis, or roll the domain
+back to legacy through `/api/runtime/composition`). Chat, settings, the
+scheduler, the cockpit interfaces and every other route keep serving either
+way. `/api/telegram/status`, `/api/telegram/revoke` and
+`/api/telegram/consent/<boundary>/revoke` are never gated: withdrawing consent
+never depends on the plugin it governs.
+
+**Consent.** An adapter is `active` only while its domain is active and its own
+durable consent is current, read with the adapter's own rule and never
+written:
+
+| Adapter | Consent source | Inactive reasons |
+| --- | --- | --- |
+| `daemon_ingest` | the paired-edge pairing of the native daemon (extension state) | `adapter_consent_missing`, `_revoked`, `_expired` |
+| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (`SCREENSHOT_FOLDER_INGEST_ENABLED`, disable-only) | `adapter_consent_disabled` |
+| `telegram` | the Telegram pairing and its `telegram_transit` consent, as the transport reports them | `adapter_consent_missing`, `_revoked`, `_expired` |
+
+Every source is durable, so a revocation keeps the adapter inactive across a
+restart. A store that cannot be read makes only that adapter `degraded`
+(`adapter_consent_unreadable`). The per-request checks are unchanged: daemon
+ingest still authenticates each post against its pairing, and the Telegram
+transport still checks consent on every ingest and delivery.
+
+**Status.** `/api/runtime/status` reports `adapter_runtime`: `managed`,
+`degraded`, each domain (`required: false`, state, owner, epoch, provider,
+reason, fix) and each adapter. Boot writes one `runtime_adapters_activated`
+audit event. Settings, Diagnostics, Cordis runtime host lists the adapters that
+are not running with their fix; an optional adapter never raises the
+cockpit-wide interface banner.
+
+**Not yet built:** the Gmail and Calendar watchers (governed mail watches and
+the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
+executors stay on the #1333 and #1334 seams. The observer's context-manager
+lifespan steps, the calendar context source and the screen retention job are
+owned by `seraph.observer.v1` in the inventory but still run whatever the
+domain's state. A failure inside a running adapter (for example a scan error)
+is recorded by its job, not yet reported in `adapter_runtime`. Audio observer
+adapters do not exist yet.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

@@ -116,6 +116,11 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     if domain in INTERFACE_DOMAINS and interface_gate.attached:
         # #1208: the interface serves (or blocks) its routes under the new owner and epoch at once.
         await interface_gate.refresh()
+    from src.runtime_plugins.adapters import adapter_gate
+    from src.runtime_plugins.ownership import ADAPTER_DOMAINS
+    if domain in ADAPTER_DOMAINS and adapter_gate.attached:
+        # #1209: the optional adapters run (or stay off) under the new owner and epoch at once.
+        await adapter_gate.refresh()
     return {"transition": receipt, "domains": await _domains()}
 
 

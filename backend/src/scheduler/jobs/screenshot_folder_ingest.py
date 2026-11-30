@@ -50,6 +50,21 @@ async def run_screenshot_folder_ingest() -> None:
             },
         )
         return
+    # #1209: the observer plugin runs this adapter only while seraph.observer.v1 is active
+    # and its consent is current; otherwise the job skips with the reason (degraded, never fenced).
+    from src.runtime_plugins.adapters import adapter_gate
+    refused = await adapter_gate.admit("screenshot_folder")
+    if refused is not None:
+        await log_scheduler_job_event(
+            job_name="screenshot_folder_ingest",
+            outcome="skipped",
+            details={
+                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "reason": refused[0],
+                "screenshot_folder": str(root),
+            },
+        )
+        return
 
     if not root.exists() or not root.is_dir():
         await log_scheduler_job_event(

@@ -405,8 +405,9 @@ owner contradicts the catalogues. Partial because:
 - a call reached only dynamically (`getattr`, `importlib`, a stored callable) is
   not seen by the scan;
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
-  request-scoped rows to the interface domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1327 browser,
+  request-scoped rows to the interface domains, #1209 the observer and channel
+  rows to their optional domains). Every gap cites a tracked
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1327 browser,
   #1328 repository, #1329 sandbox, #1330 documents, #1331 MCP adapters,
   #1333 mail, #1334 calendar, #1335 GitHub).
 
@@ -488,6 +489,42 @@ composition API have their own tests. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#interface-domains-1208).
+
+**Optional adapter interfaces** from
+[#1209](https://github.com/seraph-quest/seraph/issues/1209) (A3.3 slice 6 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+Two owner rows are added once, audited, onto the exact post-#1208 inventory:
+`seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
+(`seraph-channels`). Their Cordis plugins are readiness-only and
+`required: false`, and both domains are operator-only in the cutover manifest,
+so boot never moves them. The observer domain fronts native daemon ingest, the
+screenshot-folder ingest and analysis jobs, `/api/observer/*` and the
+selected-text routes; the channel domain fronts `/api/telegram/*` (status and
+revocation are never gated). An adapter runs only while its domain is active
+(profile bundle, ready owner row, Cordis proof for a Cordis owner) and its own
+durable consent is current: the daemon's paired-edge pairing, the
+screenshot-folder ingest row, and Telegram's pairing and `telegram_transit`
+consent. Consent is only read, never granted, so a revocation keeps the
+adapter inactive across a restart. A lost Cordis child, a blocked owner row or
+an unreadable consent store degrades only that domain or adapter: its routes
+answer the shared typed 503 and its jobs skip, while chat, settings, the
+scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
+reports `adapter_runtime`, and Settings lists each adapter that is not running
+with its fix. The #1205 inventory rows for these adapters are owned. Partial
+because:
+- the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
+  are not yet adapters of `seraph.channels.v1`;
+- the observer's context-manager lifespan steps, the calendar context source
+  and the screen retention job are owned in the inventory but still run
+  whatever the domain's state;
+- a failure inside a running adapter is recorded by its job, not yet reported
+  in `adapter_runtime`;
+- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
+  still composes the observer plugin in the child (only its adapters stay
+  inactive).
+
+See the
+[guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

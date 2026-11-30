@@ -31,7 +31,9 @@ pytestmark = [needs_cordis, pytest.mark.asyncio]
 MANIFEST = [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN, "seraph.delegation.v1", "seraph.board-workers.v1",
             "seraph.scheduler.v1", "seraph.dispatch.v1"]
 # What the operator API lists and can move: the boot manifest plus the interfaces.
-OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"]
+OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
+                     # #1209: the optional observer and channel interfaces, operator-only too.
+                     "seraph.observer.v1", "seraph.channels.v1"]
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 

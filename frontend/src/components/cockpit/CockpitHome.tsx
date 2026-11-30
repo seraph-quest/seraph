@@ -186,6 +186,8 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
           </details>
         </div>)}
         {!section ? <p>Metadata unavailable. Existing cockpit controls remain available.</p> : section.items.length === 0 && section.state !== "empty" ? <p>Source metadata unavailable; absence of rows does not confirm empty work.</p> : null}
+        {/* Home shows programme metadata only; the digests and decisions are read in the Inbox. */}
+        {key === "programme_status" && section?.items.length ? <p className="cockpit-home-muted cockpit-home-card-onward">Programme digests and decisions are in the Inbox. <button type="button" onClick={() => onOpenSection("inbox")}>Open Inbox</button></p> : null}
       </article>;
     })}</div>}
     {cursor ? <button type="button" disabled={loading || restartRequired || Boolean(error)} onClick={() => void load(cursor)}>Next Home page</button> : null}

@@ -67,8 +67,24 @@ describe("Home first run and everyday copy", () => {
     expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
     // The section rail lists the sections; Home no longer repeats them when it loaded.
     expect(screen.queryByRole("navigation", { name: "Available cockpit controls" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Open Inbox" })).not.toBeInTheDocument();
+    for (const name of ["Open Work", "Open Goals", "Open Library", "Open Connections", "Open Reports"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    // One onward link stays where it carries information: programme digests are read in the Inbox.
+    const programmes = screen.getByRole("article", { name: "Programme progress" });
+    expect(screen.getAllByRole("button", { name: "Open Inbox" })).toHaveLength(1);
+    fireEvent.click(within(programmes).getByRole("button", { name: "Open Inbox" }));
+    expect(openSection).toHaveBeenCalledWith("inbox");
     expect(screen.getAllByRole("button", { name: "Get your first result" })).toHaveLength(1);
+  });
+
+  it("offers no Inbox link from an empty programme section", async () => {
+    const snapshot = homeFixture();
+    snapshot.programme_status = { items: [], state: "empty", source_as_of: null };
+    fetch.mockResolvedValue(response(snapshot));
+    render(<CockpitHome onOpenSection={vi.fn()} />);
+    await screen.findByText(/Task task-1 · todo/);
+    expect(screen.queryByRole("button", { name: "Open Inbox" })).not.toBeInTheDocument();
   });
 
   it("offers every section as a way onward when Home could not load at all", async () => {

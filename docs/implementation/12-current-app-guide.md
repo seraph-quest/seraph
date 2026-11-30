@@ -5682,7 +5682,9 @@ preview with redacted fixtures, not in a live managed cockpit.
   <state>" and "absence of rows does not confirm empty work". A confirmed-empty
   section among others is one short line, **Nothing waiting**. Home no longer
   repeats the section rail as a row of **Open …** buttons; those appear only
-  when Home could not load at all, next to the failure. This is **Partial**:
+  when Home could not load at all, next to the failure. One onward link
+  stays: a **Programme progress** card with rows says that digests and
+  decisions are in the Inbox and offers **Open Inbox**. This is **Partial**:
   component tests and the offline fixture preview cover it.
 - **Home rows.** Each Home row leads with a human headline, such as the Goal
   or Inbox title, "Review plan" or "Approval waiting". One state line follows,

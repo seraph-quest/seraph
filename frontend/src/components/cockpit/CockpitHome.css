@@ -28,3 +28,5 @@
 .cockpit-home .cockpit-home-card--empty { min-height: 0; align-self: start; }
 .cockpit-home .cockpit-home-card--empty h3 { color: var(--cockpit-muted); font-weight: 500; }
 .cockpit-home .cockpit-home-card--empty p { margin: 0; }
+.cockpit-home .cockpit-home-card-onward { margin: 8px 0 0; font-size: 12.5px; }
+.cockpit-home .cockpit-home-card-onward button { margin-left: 4px; padding: 2px 8px; border: 1px solid var(--cockpit-border); background: var(--cockpit-action-bg); color: var(--cockpit-text); font: inherit; cursor: pointer; }

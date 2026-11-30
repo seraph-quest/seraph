@@ -26,7 +26,7 @@ changes owner only through its fenced `RuntimeCompositionState` epoch. The
 Python/FastAPI backend remains the parent process and the owner of canonical
 state, authority, audit, scheduling and interfaces; A3 ownership of state,
 scheduling and interfaces (#1024–#1026) is not complete (#1025 moves the
-scheduler and dispatcher lifecycle decision to the owner rows, Partial). Without Node or a
+scheduler and dispatcher lifecycle decision to the owner rows, Shipped). Without Node or a
 built package only Cordis-dependent work blocks. Existing extension and
 capability-pack support is separate from this migration.
 
@@ -441,7 +441,7 @@ See the
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is
-**Partial**: the one Python scheduler and the WorkBoard
+**Shipped**: the one Python scheduler and the WorkBoard
 dispatcher run only while their owner rows (`seraph.scheduler.v1`, new
 `seraph.dispatch.v1`) are ready at an epoch and, once cut over to Cordis (at
 boot only on the running reviewed child's proof; otherwise they stay on the
@@ -461,12 +461,15 @@ dispatch domains. `seraph.dispatch.v1` is added once to the exact post-#1024
 inventory, forward-only. Verified with temporary state, races on a real
 governed occurrence and a real board claim, and the real reviewed child for
 cutover (including a pending approval); external transport and inference
-denied. Partial because one acceptance proof is missing: no controlled-clock
-test cancels a running attempt through the real operator cancel path
-(`WorkBoardDispatcher.cancel_task`) and then shows the freed capacity claimed
-on the next tick; the controlled-clock test frees capacity by settling the
-running task, and operator cancel is proven only by the existing dispatcher
-tests and the #1171 drain tests. Documented limits (not blockers): an older
+denied. Under a controlled clock, ready-job priority holds and nothing
+starves, both when capacity is freed by settling a running task and when the
+operator cancels it through the real cancel path (#1348): a GoalSnapshot run
+admitted by the real dispatcher pass is cancelled through
+`WorkBoardDispatcher.cancel_task`, which stops the in-flight tick and cancels
+the durable tree, and the next tick claims the waiting tasks in priority
+order. The proof uses the local GoalSnapshot capability only; operator cancel
+for other capabilities rests on their own cleanup tests and the #1171 drain
+tests. Documented limits (not blockers): an older
 binary rejects an inventory with `seraph.dispatch.v1` (downgrade needs the
 pre-upgrade backup), and the blocked notification is claimed in the status
 transaction and delivered after commit rather than written in the native

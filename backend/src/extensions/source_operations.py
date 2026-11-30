@@ -1314,9 +1314,11 @@ def execute_source_mutation_bundle(
     action_kind: str = "",
     target_reference: str = "",
     payload: dict[str, Any] | None = None,
+    plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Execute one mutation; ``plan`` is the plan its capability admission already resolved (#1331)."""
     normalized_payload = _normalize_payload_map(payload or {})
-    plan = build_source_mutation_plan(
+    plan = plan if plan is not None else build_source_mutation_plan(
         contract=contract,
         source=source,
         action_kind=action_kind,

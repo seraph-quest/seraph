@@ -148,7 +148,9 @@ class ExternalAdaptersSeam(CapabilitySeam):
     later ``evaluate`` that finds the seam open while servers are still deferred
     (a Cordis owner's proof that comes back without a refresh). The second
     schedules one drain on the event loop the seam attached on, so the
-    handshake never runs inside a caller's transaction or worker thread.
+    handshake never runs inside the evaluating caller's own frame, transaction
+    or worker thread; like any loop callback it may run while another
+    coroutine's transaction is open.
 
     The handshakes are synchronous and run on the event loop, as the lifespan's
     ``load_config`` and the ``/api/mcp`` add, update and token routes already
@@ -164,6 +166,8 @@ class ExternalAdaptersSeam(CapabilitySeam):
     async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True) -> dict[str, Any]:
         import asyncio
         self._loop = asyncio.get_running_loop()
+        # A drain scheduled on an earlier attach's loop never runs here; never let it block this one.
+        self._drain_scheduled = False
         return await super().attach(host, bundles=bundles, audit=audit)
 
     async def refresh(self, *, attaching: bool = False) -> dict[str, Any]:
@@ -178,6 +182,7 @@ class ExternalAdaptersSeam(CapabilitySeam):
     async def detach(self) -> None:
         await super().detach()
         self._loop = None
+        self._drain_scheduled = False
 
     def evaluate(self) -> SeamBlock | None:
         block = super().evaluate()

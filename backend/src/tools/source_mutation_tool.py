@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 import json
 from typing import Any
 
@@ -12,6 +14,31 @@ from src.extensions.source_operations import (
     build_source_report_plan,
     execute_source_mutation_bundle,
 )
+
+
+@dataclass
+class _ResolvedMutation:
+    """The plan the capability admission resolved for one exact call (#1331)."""
+    key: str
+    plan: dict[str, Any] = field(repr=False)
+    admitted: bool = False
+
+
+# Set by the admission hook in the caller's context; read once by the call it admitted.
+_resolved_mutation: ContextVar[_ResolvedMutation | None] = ContextVar("source_mutation_resolved", default=None)
+
+
+def _call_key(contract: str, action_kind: str, source: str, target_reference: str, payload_json: str) -> str:
+    return json.dumps([contract, action_kind, source, target_reference, payload_json], separators=(",", ":"))
+
+
+def _take_admitted_plan(key: str) -> dict[str, Any] | None:
+    """The plan an admission check admitted for exactly this call, consumed once; else ``None``."""
+    resolved = _resolved_mutation.get()
+    _resolved_mutation.set(None)
+    if resolved is None or not resolved.admitted or resolved.key != key:
+        return None
+    return resolved.plan
 
 
 def _parse_payload_json(payload_json: str) -> tuple[dict[str, Any], str | None]:
@@ -138,6 +165,7 @@ def execute_source_mutation(
     Returns:
         A short structured execution result.
     """
+    admitted_plan = _take_admitted_plan(_call_key(contract, action_kind, source, target_reference, payload_json))
     payload, payload_error = _parse_payload_json(payload_json)
     if payload_error:
         return f"Error: {payload_error}"
@@ -147,6 +175,9 @@ def execute_source_mutation(
         action_kind=action_kind,
         target_reference=target_reference,
         payload=payload,
+        # #1331: an admitted mutation runs to the end on the plan its admission
+        # resolved; it is never re-decided after the approval was consumed.
+        plan=admitted_plan,
     )
     adapter = result.get("adapter") or {}
     action = result.get("action") or {}
@@ -310,7 +341,10 @@ def _mutation_capability_admission(arguments: dict[str, Any]):
     ``ApprovalTool`` runs the returned check inside the approval's consuming
     transaction, so a closed seam refuses with the approval unconsumed and no
     mutation. It is decided from the plan's adapter kind, never from the
-    seam's own state, so a closed seam cannot make it skip the check.
+    seam's own state, so a closed seam cannot make it skip the check. The
+    plan it resolved is the one the admitted call executes
+    (``_take_admitted_plan``), so a seam that closes after the approval was
+    consumed cannot turn the admitted mutation into a no-op.
     """
     payload, payload_error = _parse_payload_json(str(arguments.get("payload_json") or ""))
     if payload_error:
@@ -326,7 +360,16 @@ def _mutation_capability_admission(arguments: dict[str, Any]):
     if str((plan.get("adapter") or {}).get("source_kind") or "") != "managed_connector":
         return None
     from src.runtime_plugins.external_adapters import require_call
-    return require_call
+    resolved = _ResolvedMutation(_call_key(*(str(arguments.get(name) or "") for name in (
+        "contract", "action_kind", "source", "target_reference", "payload_json"))), plan)
+    # Set here, in the caller's context; the check below may run in the consuming
+    # transaction's thread and only marks this exact resolution admitted.
+    _resolved_mutation.set(resolved)
+
+    def admit() -> None:
+        require_call()
+        resolved.admitted = True
+    return admit
 
 
 setattr(execute_source_mutation, "get_approval_context", _mutation_approval_context)

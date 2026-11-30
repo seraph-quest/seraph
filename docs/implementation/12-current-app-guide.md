@@ -2028,6 +2028,9 @@ overview (`_mcp_status_list`) reports enabled servers as `blocked` with
 its wrapper like a chat call, step by step: a seam that closes mid-run fails
 that step cleanly (no approval spent, no contact).
 
+An admitted source mutation executes the plan its admission resolved: a seam
+that closes after the approval was consumed never re-decides it into a no-op.
+
 Work past its admitting commit runs to the end: a WorkBoard MCP step claimed
 while the seam served still waits for its approval, consumes it and calls the
 server after a later seam loss (`admitted_task_call` marks it so the wrappers do
@@ -2041,8 +2044,9 @@ disconnected, disabled or removed) and connected in order as soon as a refresh
 or attach leaves the seam active (`ExternalAdaptersSeam.refresh`), or when a
 later `evaluate` finds the seam open with servers still deferred (for example a
 Cordis child that proves its plugin again without a refresh): that schedules
-one drain on the event loop the seam attached on, never inside the caller's
-transaction or thread, and never on a timer. The handshakes run synchronously on
+one drain on the event loop the seam attached on, never inside the evaluating
+caller's own frame, transaction or thread (like any loop callback it may run
+while another coroutine's transaction is open), and never on a timer. The handshakes run synchronously on
 the event loop, as `load_config` and the `/api/mcp` add, update and token routes
 already do (`MCPManager` state is loop-owned and unlocked). An extension
 lifecycle rollback while the seam is closed keeps every live session the

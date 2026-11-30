@@ -316,6 +316,47 @@ async def test_a_deferred_server_disabled_without_a_disconnect_is_never_connecte
 
 
 @pytest.mark.asyncio
+async def test_a_refresh_that_leaves_the_seam_active_connects_deferred_servers_before_it_returns(
+        db, contacts, monkeypatch):
+    from src.tools import mcp_manager as module
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(module, "mcp_manager", manager)
+    await _close()
+    manager._config["a"] = {"url": URL, "enabled": True}
+    manager.connect("a", URL)
+    assert contacts.made == []
+    # The evaluate drain cannot help here: no loop to schedule on. Only refresh connects.
+    external_adapters_seam._loop = None
+    from src.runtime_plugins.bridge import cordis_host
+    external_adapters_seam.host, external_adapters_seam.bundle_selected = cordis_host, True
+    assert (await external_adapters_seam.refresh())["state"] == "active"
+    assert contacts.made == [URL] and manager.is_connected("a")
+
+
+@pytest.mark.asyncio
+async def test_attach_and_detach_clear_a_stale_drain_flag(db, contacts, monkeypatch):
+    from src.tools import mcp_manager as module
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(module, "mcp_manager", manager)
+    for reset in ("attach", "detach"):
+        external_adapters_seam._drain_scheduled = True  # a drain that never ran (its loop closed)
+        if reset == "detach":
+            await external_adapters_seam.detach()
+        await _open()
+        manager._config["a"] = {"url": URL, "enabled": True}
+        manager._seam_deferred["a"] = None
+        assert external_adapters.evaluate() is None
+        loop = asyncio.get_running_loop()
+        drained = loop.create_future()
+        loop.call_soon(drained.set_result, None)
+        await drained
+        assert manager.is_connected("a"), reset
+        manager.disconnect("a")
+
+
+@pytest.mark.asyncio
 async def test_a_seam_that_opens_without_a_refresh_drains_on_its_next_open_evaluate(db, contacts, monkeypatch):
     from src.tools import mcp_manager as module
     from src.tools.mcp_manager import MCPManager
@@ -614,6 +655,14 @@ async def test_the_source_evidence_route_answers_the_seam_typed_503(client, db, 
     assert stale_github_inventory.search.calls == []
 
 
+def _production_wrapped(tool):
+    """The chain production builds for a native high-risk tool: approval(audit(secret-refs(tool)))."""
+    from src.tools.approval import wrap_tools_with_forced_approval
+    from src.tools.audit import wrap_tools_for_audit
+    from src.tools.secret_ref_tools import wrap_tools_for_secret_refs
+    return wrap_tools_with_forced_approval(wrap_tools_for_audit(wrap_tools_for_secret_refs([tool])))[0]
+
+
 def test_an_approved_source_mutation_is_refused_inside_the_consume_transaction(db, stale_github_inventory):
     from sqlalchemy import select
     from src.approval.exceptions import ApprovalRequired
@@ -621,11 +670,13 @@ def test_an_approved_source_mutation_is_refused_inside_the_consume_transaction(d
     from src.approval.runtime import reset_runtime_context, set_runtime_context
     from src.db.engine import get_session
     from src.db.models import ApprovalRequest
-    from src.tools.approval import wrap_tools_with_forced_approval
+    from src.tools.approval import ApprovalTool
     from src.tools.source_mutation_tool import execute_source_mutation
     # Not an MCP tool itself: it reaches MCP through its plan, so it declares its admission.
-    wrapped = wrap_tools_with_forced_approval([execute_source_mutation])[0]
-    assert wrapped.is_mcp is False
+    # Wrapped exactly as production wraps it, so the hook is found through the chain.
+    wrapped = _production_wrapped(execute_source_mutation)
+    assert isinstance(wrapped, ApprovalTool) and wrapped.is_mcp is False
+    assert not hasattr(wrapped.wrapped_tool, "get_capability_admission")  # only reachable by the walk
     arguments = dict(contract="work_items.write", action_kind="comment", source="github-managed",
                      target_reference="o/r#1", payload_json='{"body": "posted"}')
 
@@ -648,6 +699,61 @@ def test_an_approved_source_mutation_is_refused_inside_the_consume_transaction(d
         assert asyncio.run(status(approval_id)) == "consumed" and len(stale_github_inventory.comment.calls) == 1
     finally:
         reset_runtime_context(tokens)
+
+
+def test_an_admitted_source_mutation_runs_to_the_end_on_its_admitted_plan(db, monkeypatch, stale_github_inventory):
+    """The seam closes after the approval was consumed: the mutation still runs, once, on the admitted plan."""
+    from src.approval.exceptions import ApprovalRequired
+    from src.approval.repository import approval_repository
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.extensions import source_operations
+    from src.tools.source_mutation_tool import execute_source_mutation
+
+    def live_inventory(*_args, **_kwargs):
+        # The inventory follows the seam: closed, nothing is executable.
+        inventory = json.loads(json.dumps(_GITHUB_ADAPTERS))
+        if external_adapters.evaluate() is not None:
+            for operation in inventory["adapters"][0]["operations"]:
+                operation["executable"] = False
+                operation["reason"] = "capability_unavailable"
+                for action in operation.get("actions", []):
+                    action["executable"] = False
+        return inventory
+    monkeypatch.setattr(source_operations, "list_source_adapter_inventory", live_inventory)
+    original = approval_repository.consume_approved
+
+    async def consume_then_close(**kwargs):
+        consumed = await original(**kwargs)
+        external_adapters_seam.begin()  # closes right after the admitting commit
+        return consumed
+    wrapped = _production_wrapped(execute_source_mutation)
+    arguments = dict(contract="work_items.write", action_kind="comment", source="github-managed",
+                     target_reference="o/r#1", payload_json='{"body": "posted"}')
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(**arguments)
+        assert asyncio.run(approval_repository.resolve(pending.value.approval_id, "approved")) is not None
+        asyncio.run(_open())
+        monkeypatch.setattr(approval_repository, "consume_approved", consume_then_close)
+        assert "status: ok" in wrapped(**arguments)
+        assert external_adapters.evaluate() is not None  # it did close after admission
+        assert len(stale_github_inventory.comment.calls) == 1
+    finally:
+        reset_runtime_context(tokens)
+
+
+def test_a_resolved_plan_is_used_only_by_the_exact_admitted_call():
+    from src.tools import source_mutation_tool as module
+    resolved = module._ResolvedMutation(module._call_key("c", "k", "s", "t", "{}"), {"status": "approval_required"})
+    module._resolved_mutation.set(resolved)
+    assert module._take_admitted_plan(resolved.key) is None  # never admitted
+    resolved.admitted = True
+    module._resolved_mutation.set(resolved)
+    assert module._take_admitted_plan(module._call_key("c", "k", "s", "t", '{"x": 1}')) is None  # other call
+    module._resolved_mutation.set(resolved)
+    assert module._take_admitted_plan(resolved.key) == {"status": "approval_required"}
+    assert module._take_admitted_plan(resolved.key) is None  # consumed once
 
 
 @pytest.mark.asyncio

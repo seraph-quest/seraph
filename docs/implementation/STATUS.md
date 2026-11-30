@@ -689,7 +689,8 @@ Partial because:
   connections and calls are refused, and shutdown still disconnects every
   client;
 - deferred servers reconnect on a refresh or on the next open `evaluate`
-  (event-driven, scheduled on the event loop), not when nothing asks the seam;
+  (event-driven, scheduled on the event loop, where it may run while another
+  coroutine's transaction is open), not when nothing asks the seam;
   the handshakes run synchronously on the event loop, as the existing MCP routes
   and boot load already do;
 - admitted work runs to the end: a WorkBoard MCP step claimed before the seam

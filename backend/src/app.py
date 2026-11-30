@@ -594,6 +594,17 @@ async def _interface_runtime_or_unavailable() -> dict:
                 "reason": "interface_runtime_status_unavailable"}
 
 
+async def _adapter_runtime_or_unavailable() -> dict:
+    """Optional observer and channel adapter activation (#1209); never fails the status read."""
+    try:
+        from src.runtime_plugins.adapters import adapter_runtime_status
+        return await adapter_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Adapter runtime status unavailable", exc_info=True)
+        return {"managed": None, "degraded": None, "domains": [], "adapters": [],
+                "reason": "adapter_runtime_status_unavailable"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.runtime_plugins.profiles import CompositionProfileInvalid, boot_profile, recovery_text, release_profile
@@ -704,6 +715,10 @@ async def _reconcile_operator_auth_mode() -> None:
 @asynccontextmanager
 async def _lifespan_services(app: FastAPI):
     """Start and stop the services; their ``.stop()`` calls run with the gate open."""
+    # #1209: from here until the adapter gate is attached, an optional adapter's job is refused
+    # in this process (the boot window), never admitted by an undecided gate.
+    from src.runtime_plugins.adapters import adapter_gate as _boot_adapter_gate
+    _boot_adapter_gate.begin()
     # The provider worker's activation already ran init_db (#1024), so the
     # #1161 auth-mode reconcile runs here, against the open state gate.
     await _reconcile_operator_auth_mode()
@@ -910,6 +925,20 @@ async def _lifespan_services(app: FastAPI):
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
+                    # #1209: the optional observer and channel adapters are decided right after
+                    # the boot cutover and before any scheduler tick can run (the screenshot
+                    # jobs consult this gate), only where consented; a failure degrades them
+                    # and nothing else.
+                    from src.runtime_plugins.adapters import adapter_gate
+                    from src.runtime_plugins.profiles import booted_profile
+                    booted = booted_profile()
+                    adapter_status = await adapter_gate.attach(
+                        cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                    for status in (*adapter_status["domains"], *adapter_status["adapters"]):
+                        if status.get("state") == "degraded":
+                            logging.getLogger(__name__).warning(
+                                "Runtime adapter %s degraded (%s)", status.get("adapter") or status.get("domain"),
+                                status.get("reason"))
                     # #1025: the host started and the boot cutover ran first, so gated
                     # timers start only under the post-cutover epoch. The one scheduler
                     # instance runs retention jobs whatever the owner rows say; the
@@ -926,8 +955,6 @@ async def _lifespan_services(app: FastAPI):
                     # #1208: the interface domains activate last (design #1026 §3 step 7),
                     # after the boot cutover, under the booted profile's bundles.
                     from src.runtime_plugins.interfaces import interface_gate
-                    from src.runtime_plugins.profiles import booted_profile
-                    booted = booted_profile()
                     for status in await interface_gate.attach(
                             cordis_host, bundles=None if booted is None else booted.profile.bundles):
                         if status.get("state") != "active":
@@ -965,6 +992,9 @@ async def _lifespan_services(app: FastAPI):
                         await runtime_lifecycle.stop()
                     except Exception:
                         logging.getLogger(__name__).exception("Runtime lifecycle shutdown failed")
+                    # #1209: only after the lifecycle stopped, so no tick ever meets a detached gate.
+                    from src.runtime_plugins.adapters import adapter_gate
+                    adapter_gate.detach()
                     cordis_host.provider_reports_source = None
                     cordis_host.facade_activation_source = None
                     try:
@@ -1045,8 +1075,13 @@ def create_app() -> FastAPI:
     # carry the domain, state, reason and fix (non-/api paths and paired-edge
     # ingress reach it unauthenticated and get the bare 503). Inside CORS, so
     # the cockpit can read the body.
+    # Optional adapter domains (#1209): an inactive observer or channel domain
+    # answers the same typed 503 on its adapter routes; added first, so it sits
+    # inside the interface gate (and inside authentication, CORS).
+    from src.runtime_plugins.adapters import AdapterDomainMiddleware
+    app.add_middleware(AdapterDomainMiddleware)
     # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser)
-    # answers the same typed 503; added first, so it runs inside the interface gate.
+    # answers the same typed 503; added before the interface gate, so it runs inside it.
     from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
     from src.runtime_plugins.repository_seam import repository_seam as _repository_seam  # noqa: F401 - #1328
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
@@ -1140,6 +1175,8 @@ def create_app() -> FastAPI:
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
             # Which interface domains serve their routes, and why not (#1208).
             "interface_runtime": await _interface_runtime_or_unavailable(),
+            # Which optional observer and channel adapters run, and the fix when not (#1209).
+            "adapter_runtime": await _adapter_runtime_or_unavailable(),
             # Which capability seams (browser #1327, repository #1328) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).

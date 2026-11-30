@@ -405,11 +405,12 @@ owner contradicts the catalogues. Partial because:
 - a call reached only dynamically (`getattr`, `importlib`, a stored callable) is
   not seen by the scan;
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
-  request-scoped rows to the interface domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1329
+  request-scoped rows to the interface domains, #1209 the observer and channel
+  rows to their optional domains). Every gap cites a tracked
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1329
   sandbox, #1330 documents, #1331 MCP adapters, #1333 mail, #1334 calendar,
-  #1335 GitHub). #1327 moved the browser rows to the `seraph.browser.v1`
-  capability seam.
+  #1335 GitHub). #1327 moved the browser rows to the
+  `seraph.browser.v1` capability seam.
   #1328 moved the repository rows to the `seraph.repository.v1` capability seam.
 
 See the
@@ -504,7 +505,7 @@ legacy owner, audited) at the next boot. Mandatory domains keep the exact-prefix
 chain. Downgrading after the
 row exists makes the older binary reject the whole inventory
 (`composition_inventory_invalid`). Its Cordis plugin is a readiness-only facade
-and the one optional plugin in `profile.json`. The domain is in the cutover
+and `required: false` in `profile.json`. The domain is in the cutover
 manifest but operator-only: boot never moves it. The generic
 `runtime_plugins.capability_seams` gate has four phases: never attached (open,
 for CLIs and tests), attaching (closed, from the lifespan's start), attached (decided from the owner row,
@@ -545,6 +546,52 @@ exclusion because research shares it. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#browser-capability-seam-1327).
+
+**Optional adapter interfaces** from
+[#1209](https://github.com/seraph-quest/seraph/issues/1209) (A3.3 slice 6 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+Two owner rows are added, audited, by the same additive optional-domain rule
+(`OPTIONAL_DOMAIN_INTRODUCTIONS`); they are adapters, not capability seams:
+`seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
+(`seraph-channels`). Their Cordis plugins are readiness-only and
+`required: false`, and both domains are operator-only in the cutover manifest,
+so boot never moves them. The observer domain fronts native daemon ingest
+(including paired-edge capture ingest under `/api/nodes/edge/`), the
+screenshot-folder ingest and analysis jobs, `/api/observer/*` and the
+selected-text routes; the channel domain fronts `/api/telegram/*`. Status and
+every consent-withdrawal route (Telegram and paired-device revoke, clear and
+expire, `POST /api/settings/screen-analysis/disable`) are never gated, by this
+gate or the #1208 interface gate. An adapter runs only while its domain is active
+(profile bundle, ready owner row, Cordis proof for a Cordis owner) and its own
+durable consent is current: the daemon's paired-edge pairing, the
+screenshot-folder ingest row (on by default, so a default-on toggle), and
+Telegram's pairing and `telegram_transit` consent. Only the screenshot-folder
+jobs call `admit()`; Telegram and daemon consent stay enforced by their
+existing handlers. The gate is pending from the start of the lifespan and
+attached before the scheduler starts, so no tick in the boot window runs an
+undecided adapter; a refused tick is recorded once in the #1025 job status
+with its fix, not logged per tick. Consent is only read, never granted, so a revocation keeps the
+adapter inactive across a restart. A lost Cordis child, a blocked owner row or
+an unreadable consent store degrades only that domain or adapter: its routes
+answer the shared typed 503 and its jobs skip, while chat, settings, the
+scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
+reports `adapter_runtime`, and Settings lists each adapter that is not running
+with its fix. The #1205 inventory rows for these adapters are owned. Partial
+because:
+- the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
+  are not yet adapters of `seraph.channels.v1`;
+- owned in the inventory but **not yet gated** (#1360): the calendar context
+  source (`gather_calendar`), `ContextManager.refresh` and the lifespan's
+  context-manager steps, and the screen retention job (`screen_cleanup`); they
+  run whatever the domain's state;
+- a failure inside a running adapter is recorded by its job, not yet reported
+  in `adapter_runtime`;
+- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
+  still composes the observer plugin in the child (only its adapters stay
+  inactive).
+
+See the
+[guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).
 
 **Repository-work capability seam** from
 [#1328](https://github.com/seraph-quest/seraph/issues/1328) (ADR-036 §5, part

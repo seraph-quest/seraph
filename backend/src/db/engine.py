@@ -2400,7 +2400,7 @@ async def init_db() -> None:
         # the settings, HTTP and WebSocket interfaces, only onto the exact
         # post-#1199 inventory, each audited.
         await conn.run_sync(introduce_interface_domains_sync)
-        # Then the optional domains (#1327: capability seams, later #1209), by one
+        # Then the optional domains (#1327 capability seams, #1209 adapters), by one
         # additive order-independent rule onto the complete post-#1208 base.
         await conn.run_sync(introduce_optional_domains_sync)
 

@@ -14,7 +14,10 @@ owner stays the documents router lifespan, not this seam: stopping it would
 reap children that already run, and recovery, reap, cleanup, readback and stop
 must never depend on the seam. So the seam has no activate/deactivate hook;
 ``DocumentService`` registers itself while started (``provide``/``withdraw``),
-for status only.
+for status only. Its startup upload-profile probe
+(``document_pairs.probe_upload_profile``) belongs to that provider lifecycle and
+runs whatever the seam says: it reads no document and launches no document
+child, it only reports ``upload_profile`` readiness.
 
 Consumers, each gated on the seam (a never-attached seam serves as before):
 
@@ -24,14 +27,21 @@ Consumers, each gated on the seam (a never-attached seam serves as before):
 * ``DocumentService.parse``: a new read child (``require``, a 503
   ``BoardError``) before any capacity or child;
 * ``document_compare_native.execute``: a fresh compare child, before any
-  claim, capacity checkpoint or child; admission-only and already-succeeded
-  roots answer as before;
-* ``ToolRegistry``: the ``document_prepare``/``document_build`` task tools are
-  not offered (``available``), so no build child or Unknown effect starts.
+  claim, capacity checkpoint or child, and again synchronously immediately
+  before the spawn; admission-only and already-succeeded roots answer as
+  before;
+* ``document_compare_control.retry``: before any read or write, so a closed
+  seam never spends the single retry allowance;
+* the ``document_build`` render child: inside the claim writer
+  (``DocumentBuildClaim``), after its last await and before any reservation,
+  so a queued child stays queued as a no-contact wait
+  (``DocumentBuildPreclaimHeld``); and synchronously immediately before the
+  renderer spawn in ``document_build_native.invoke``.
 
-Every check sits before any admission side effect, so a blocked seam yields the
-existing not-launched/pre-contact outcome. The boot cutover never moves this
-domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+The task descriptors (``document_prepare``, ``document_build``) stay stable
+whatever the seam says, so the general tasks' tool-set digest never changes;
+``document_prepare`` is a private readback that launches nothing. The boot
+cutover never moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
 
 Authority still comes only from ``seraph-trust``: consent, grants, fencing and
 the audit trail stay with it and the existing document owners.
@@ -55,7 +65,7 @@ PROVIDER_ROLES = MappingProxyType({
     "compare": "src.work_board.document_compare_native:execute",
     "render": "src.work_board.document_build_native:invoke",
 })
-# The task tools whose invocation launches a document provider.
+# The document task tools; their descriptors stay stable whatever the seam says.
 TASK_TOOLS = frozenset({"document_prepare", "document_build"})
 
 ROUTE_PREFIXES = ("/api/documents/",)
@@ -102,7 +112,7 @@ register_seam(documents_seam)
 
 
 def available() -> bool:
-    """Whether a new document child may launch now."""
+    """Whether a new document child may launch now (synchronous, in memory)."""
     return documents_seam.evaluate() is None
 
 

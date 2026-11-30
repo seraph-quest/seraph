@@ -562,9 +562,16 @@ Python mechanism. When the seam is not active:
 - `DocumentService.parse` refuses a new read child, and
   `document_compare_native.execute` a fresh compare child, with a typed 503
   `documents_capability_unavailable` (its domain, state, reason and fix) before
-  any capacity, claim or child;
-- the `document_prepare`/`document_build` task tools are not offered, so a
-  render invocation is refused before contact.
+  any capacity, claim or child (compare also re-checks synchronously right
+  before its spawn);
+- a compare retry refuses before any read or write, so the single retry
+  allowance is never spent;
+- a queued `document_build` child is refused inside its claim writer and stays
+  queued as a no-contact wait (no claim, fence, capacity or effect); the
+  renderer launch re-checks synchronously right before its spawn.
+
+The `document_prepare`/`document_build` descriptors stay stable, so no general
+task's tool-set digest changes and the build preview keeps serving.
 
 Recovery, reap and cleanup never ask the seam, and at-most-once execution,
 consent and audit are unchanged. The boot cutover never moves the domain; the
@@ -576,6 +583,11 @@ readiness-only Cordis plugin is `required: false`. Partial because:
   a running child), and the upload-profile probe runs whatever the seam says;
 - a live owner transition does not drain a child that is already running (only
   new launches switch);
+- a seam that closes after a build or compare claim and before its spawn is
+  refused at the spawn (no child launches), but that refusal is not yet recorded
+  as proven pre-effect: the claimed child keeps its capacity marker and the
+  general-task step is retained as unknown, as for any other post-claim
+  pre-launch failure;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the

@@ -463,12 +463,12 @@ class ToolRegistry:
             from src.workflows.specialist_delegation import delegation_descriptor
             delegated = delegation_descriptor()
             entries[delegated.tool_id] = (delegated, None, False)
-        # #1330: the document task tools are offered only while the documents seam is active.
-        from src.runtime_plugins import documents as documents_capability
-        documents_available = documents_capability.available()
+        # #1330: the document descriptors stay stable whatever the documents seam
+        # says (withholding them would change every task's tool-set digest); the
+        # seam refuses at the build claim and immediately before the renderer launch.
         from src.work_board.document_preparation import descriptor as document_descriptor
         local_document = document_descriptor()
-        if documents_available and is_tool_allowed(local_document.tool_id, mode):
+        if is_tool_allowed(local_document.tool_id, mode):
             entries[local_document.tool_id] = (local_document, None, False)
         if self.communication_dispatcher is not None:
             from src.work_board.communication_preparation import descriptor as communication_descriptor
@@ -477,7 +477,7 @@ class ToolRegistry:
                 entries[communication.tool_id] = (communication, None, False)
         from src.work_board.document_build_native import descriptor as build_descriptor
         local_build = build_descriptor()
-        if documents_available and is_tool_allowed(local_build.tool_id, mode):
+        if is_tool_allowed(local_build.tool_id, mode):
             entries[local_build.tool_id] = (local_build, None, False)
         for tool in (read_file, write_file, web_search, browse_webpage):
             if not is_tool_allowed(tool.name, mode):

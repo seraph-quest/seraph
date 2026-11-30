@@ -329,7 +329,7 @@ class CapabilitySeam:
 
     def status(self) -> dict[str, Any]:
         base = {"domain": self.domain, "capability": self.capability, "bundle": self.bundle, "phase": self.phase,
-                **(self._details() if self._details is not None else {})}
+                **self._safe_details()}
         if self.phase == "unmanaged":
             return {**base, "state": "unmanaged", "reason": None, "recovery": None, "owner_kind": None,
                     "epoch": None, "provider": None}
@@ -341,6 +341,16 @@ class CapabilitySeam:
         if block is not None:
             return {**base, **block.payload(), **owner}
         return {**base, **owner, "state": "active", "reason": None, "recovery": None}
+
+    def _safe_details(self) -> dict[str, Any]:
+        """Seam-specific status fields; a failing ``details`` never breaks any seam's status."""
+        if self._details is None:
+            return {}
+        try:
+            return dict(self._details())
+        except Exception:  # noqa: BLE001 - status only; activation never reads it
+            logger.warning("Capability seam %s status details unavailable", self.domain, exc_info=True)
+            return {"details_unavailable": True}
 
     async def _record(self, event_type: str, details: dict[str, Any]) -> None:
         if not self._audit:

@@ -640,3 +640,101 @@ async def test_authentic_document_child_checkpoint_survives_generic_history(acco
             assert await native.held_capacity(db, actual) is False
     finally:
         service.stop(); registry.stop()
+
+
+async def _close_documents_seam():
+    """Close the process documents seam the way the lifespan does before it attaches."""
+    from src.runtime_plugins.documents import documents_seam
+    documents_seam.begin()
+    assert documents_seam.evaluate().reason == "capability_not_activated"
+
+
+async def test_a_queued_build_child_with_the_documents_seam_down_waits_and_never_becomes_unknown(
+        accounting_db, monkeypatch, forbid_external_inference, build_admission_lifecycle):
+    """#1330 B1: the seam refuses inside the claim writer, so the queued child
+    stays queued (a no-contact wait): no claim, fence, capacity, writer or
+    effect is consumed, and nothing reaches unknown_external_effect."""
+    import asyncio as aio
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.documents import UNAVAILABLE_CODE, documents_seam
+    from src.work_board.general_task_native import _execute_interpreter_child
+    _token, operator, owner, goal = await setup(accounting_db, monkeypatch)
+    await build_admission_lifecycle.start()
+    registry = ToolRegistry(); registry.start()
+    service = GeneralTaskService(registry); service.start()
+    dispatcher = WorkBoardDispatcher(session_provider=accounting_db[2].accounting_sessions, general_tasks=service)
+    jobs = dispatcher.jobs
+    spawned = []
+
+    async def no_spawn(*args, **kwargs):
+        spawned.append(args)
+        raise AssertionError("no renderer may launch while the documents seam is down")
+    monkeypatch.setattr(aio, "create_subprocess_exec", no_spawn)
+    try:
+        binding, identifier = await admitted_build(accounting_db, service, dispatcher, operator, owner, goal, "seam-down")
+        before = await jobs.get_job(binding.invocation_id)
+        parent_before = await jobs.get_job(binding.parent_job_id)
+        await _close_documents_seam()
+        result, _receipt, _closure = await _execute_interpreter_child(service, jobs, binding,
+            child_owner="seam-down-child", principal=operator.principal)
+        assert result == {"verified": False, "status": "queued", "reason": UNAVAILABLE_CODE,
+                          "unknown_effect": False, "no_learning": True, "native_execution": True}
+        after = await jobs.get_job(binding.invocation_id)
+        assert after == before and await jobs.get_job(binding.parent_job_id) == parent_before
+        assert after["status"] == "queued" and after["attempt_count"] == 0 and after["effects"] == []
+        assert after["lease"]["fencing_token"] == 0 and after["checkpoints"] == []
+        async with jobs._session() as db:
+            row, value = await storage.owned(db, owner, identifier)
+            assert value["live_writer"] is None and "renderer_binding" not in value
+        assert spawned == []
+        # The seam reopens: the very same child claims normally (nothing was spent).
+        await documents_seam.attach(cordis_host, bundles=None, audit=False)
+        claim = await native.stage_claim(service, jobs, binding)
+        won = await jobs.claim_job(binding.invocation_id, owner="seam-reopened", claim_authority_check=claim)
+        assert won["attempt_count"] == 1 and won["lease"]["fencing_token"] == 1
+    finally:
+        service.stop(); registry.stop()
+
+
+async def test_a_seam_closed_between_claim_and_launch_never_spawns_the_renderer(
+        accounting_db, monkeypatch, forbid_external_inference, build_admission_lifecycle):
+    """#1330 B1: a hook closes the seam after the claim, inside invoke and before
+    the spawn; the synchronous launcher check refuses with the typed code and
+    no renderer process is created."""
+    import asyncio as aio
+    from src.runtime_plugins.documents import UNAVAILABLE_CODE
+    from src.work_board.general_task_native import run_native_step
+    from src.work_board.repository import BoardError
+    from src.work_board import dispatcher as dispatch_module
+    _token, operator, owner, goal = await setup(accounting_db, monkeypatch)
+    await build_admission_lifecycle.start()
+    registry = ToolRegistry(); registry.start()
+    service = GeneralTaskService(registry); service.start()
+    dispatcher = WorkBoardDispatcher(session_provider=accounting_db[2].accounting_sessions, general_tasks=service)
+    monkeypatch.setattr(dispatch_module, "_dispatcher", dispatcher)
+    spawned, closed = [], []
+    real_scope = native.invocation_scope
+
+    async def closing_scope(*args, **kwargs):
+        scoped = await real_scope(*args, **kwargs)
+        if not closed:
+            closed.append(True)
+            await _close_documents_seam()
+        return scoped
+    monkeypatch.setattr(native, "invocation_scope", closing_scope)
+
+    async def no_spawn(*args, **kwargs):
+        spawned.append(args)
+        raise AssertionError("the renderer must not launch after the seam closed")
+    monkeypatch.setattr(aio, "create_subprocess_exec", no_spawn)
+    try:
+        binding, _identifier = await admitted_build(accounting_db, service, dispatcher, operator, owner, goal, "seam-race")
+        with pytest.raises(BoardError) as refused:
+            await run_native_step(service, dispatcher.jobs, binding, child_owner="seam-race-child",
+                                  principal=operator.principal)
+        assert refused.value.code == UNAVAILABLE_CODE and refused.value.status_code == 503
+        assert closed == [True] and spawned == []
+        child = await dispatcher.jobs.get_job(binding.invocation_id)
+        assert not any(item.get("checkpoint_id") == "document-child" for item in child["checkpoints"])
+    finally:
+        service.stop(); registry.stop()

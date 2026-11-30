@@ -44,6 +44,14 @@ def _new_seam() -> CapabilitySeam:
 
 # ------------------------------------------------------------------ tables
 
+def test_document_prepare_launches_nothing_so_only_build_compare_and_read_are_gated():
+    # document_prepare is a private readback (no child), so the seam never refuses it.
+    import inspect
+    from src.work_board import document_preparation
+    assert "create_subprocess_exec" not in inspect.getsource(document_preparation)
+    assert set(PROVIDER_ROLES) == {"read", "compare", "render"}
+
+
 def test_the_documents_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOCUMENTS_DOMAIN] == "1330"
     assert DOCUMENTS_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOCUMENTS_DOMAIN in OPTIONAL_DOMAINS
@@ -432,25 +440,20 @@ async def test_a_blocked_seam_stops_a_compare_before_any_claim_or_child(db, monk
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_seam_withholds_only_the_document_task_tools_precontact(db, monkeypatch):
+async def test_a_blocked_seam_keeps_every_task_descriptor_and_the_tool_set_digest_stable(db, monkeypatch):
+    # Withholding the document tools would change every general task's tool-set
+    # digest; the seam refuses at the build claim and before the launch instead.
     from src.native_tools.task_adapters import ToolRegistry
+    from src.work_board.general_task import GeneralTaskService
     registry = ToolRegistry(); registry.start()
+    service = GeneralTaskService(registry); service.start()
     try:
-        active = registry._entries()
-        assert TASK_TOOLS <= set(active)
+        active = service.snapshot()
+        assert TASK_TOOLS <= {item.tool_id for item in active[0]}
         await _blocked_seam(monkeypatch)
-        blocked = registry._entries()
-        # Only the document tools are withheld; every other tool keeps its exact descriptor.
-        assert set(active) - set(blocked) == TASK_TOOLS
-        assert {key: value[0] for key, value in blocked.items()} == {
-            key: value[0] for key, value in active.items() if key not in TASK_TOOLS}
-        # An already-bound document invocation is refused before any task, child or Unknown witness.
-        descriptor = active["document_build"][0]
-        principal = SimpleNamespace(authenticated=True, revoked=False, session_id="s", job_id="job-1", grants=())
-        with pytest.raises(PermissionError, match="unavailable"):
-            registry.begin_invocation(descriptor, {}, principal=principal, job_id="job-1", fencing_token=1)
+        assert service.snapshot() == active
     finally:
-        registry.stop()
+        service.stop(); registry.stop()
 
 
 @pytest.mark.asyncio
@@ -533,3 +536,53 @@ async def test_begin_closes_the_seam_until_attach_decides_and_detach_closes_it_a
     assert (await seam.attach(cordis_host, bundles=None, audit=False))["state"] == "active"
     await seam.detach()
     assert seam.evaluate().reason == "runtime_stopped"
+
+
+@pytest.mark.asyncio
+async def test_a_failing_details_hook_never_breaks_any_seam_status(db):
+    def broken():
+        raise RuntimeError("status provider failed")
+    item = CapabilitySeam(DOCUMENTS_DOMAIN, capability="Documents capability", details=broken)
+    status = item.status()
+    assert status["details_unavailable"] is True and status["state"] == "unmanaged"
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_seam_keeps_the_build_preview_serving(client, db, monkeypatch):
+    # The preview needs the stable document_build descriptor, so it never answers the
+    # misleading 503 document_build_unavailable while the seam is down.
+    from src.api import work_board as work_board_api
+    from src.native_tools.task_adapters import ToolRegistry
+    from src.work_board.general_task import GeneralTaskService
+    registry = ToolRegistry(); registry.start()
+    service = GeneralTaskService(registry); service.start()
+    monkeypatch.setattr(work_board_api.dispatcher, "general_tasks", service)
+    await _seed()
+    await _set_row(state="blocked", epoch=2)
+    await documents_seam.refresh()
+    try:
+        response = await client.get("/api/documents/builds/missing-build/preview")
+    finally:
+        service.stop(); registry.stop()
+    assert not (response.status_code == 503 and DOCUMENTS_DOMAIN in response.text), response.text
+    assert response.json()["detail"]["code"] != "document_build_unavailable", response.text
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_seam_refuses_a_compare_retry_before_spending_its_allowance(db, monkeypatch):
+    # POST /api/work-board/tasks/{id}/document-comparison/retry is not under
+    # /api/documents/: the retry itself refuses before reading or writing any row.
+    from src.work_board import dispatcher as dispatch_module
+    from src.work_board.document_compare_control import retry
+    from src.work_board.repository import BoardError
+    monkeypatch.setattr(dispatch_module, "require_dispatch_active", lambda: None)
+    await _blocked_seam(monkeypatch)
+
+    class Jobs:
+        def _session(self):
+            raise AssertionError("no row may be read or written while the seam is down")
+    dispatcher = SimpleNamespace(jobs=Jobs())
+    request = SimpleNamespace(idempotency_key="k", expected_revision=1)
+    with pytest.raises(BoardError) as refused:
+        await retry(dispatcher, SimpleNamespace(), "task-1", request)
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)

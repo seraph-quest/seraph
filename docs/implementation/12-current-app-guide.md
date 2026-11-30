@@ -1848,8 +1848,16 @@ row; an older binary rejects it (forward-only).
 | Role | Provider (unchanged Python mechanism) | Consumer check |
 | --- | --- | --- |
 | `read` | `DocumentService.parse` and the confined read child | `documents.require()` before the capacity lock or any child; `read()` records the existing `blocked`/`not_launched` outcome |
-| `compare` | `document_compare_native.execute`, its supervisor and compare child | `require()` after admission and before any claim, `document-capacity` checkpoint or child |
-| `render` | `document_build_native.invoke`, the build child under the same supervisor | the `document_prepare` and `document_build` task tools are not offered (`documents.available()`), so `begin_invocation` refuses before any task or Unknown witness |
+| `compare` | `document_compare_native.execute`, its supervisor and compare child; `document_compare_control.retry` | `require()` after admission and before any claim, `document-capacity` checkpoint or child, again synchronously right before the spawn; `retry` refuses before any read or write, so its single allowance is never spent |
+| `render` | `document_build_native.invoke`, the build child under the same supervisor | `DocumentBuildClaim` refuses inside the claim writer, after its last await and before any reservation (`DocumentBuildPreclaimHeld`: the child stays queued as a no-contact wait); `invoke` re-checks synchronously right before the renderer spawn |
+
+The `document_prepare` and `document_build` descriptors stay stable whatever the
+seam says, so no general task's tool-set digest changes and the build preview
+keeps serving; `document_prepare` is a private readback that launches nothing.
+A seam that closes after a build or compare claim and before the spawn is
+refused at the spawn (no child), but is not yet recorded as proven pre-effect:
+the claimed child keeps its capacity marker and the general-task step is
+retained as unknown, as for any other post-claim pre-launch failure.
 
 `documents.require()` maps the shared `CapabilityUnavailable` onto the existing
 `BoardError("documents_capability_unavailable", status_code=503)` with
@@ -1863,7 +1871,10 @@ The seam has **no provider hook**: `DocumentService` stays started by the
 never depend on the seam and losing it never strands or kills a child that
 already runs. `DocumentService` registers itself while started
 (`documents.provide`/`withdraw`) so the seam's `capability_runtime` entry
-reports `roles` and `providers` (`read`, `upload_profile`), status only.
+reports `roles` and `providers` (`read`, `upload_profile`), status only (a
+failing `details` hook never breaks any seam's status). The startup
+upload-profile probe belongs to that provider lifecycle and runs whatever the
+seam says: it reads no document and launches no document child.
 Authority stays with `seraph-trust` and the existing document owners: consent,
 grants, fencing, at-most-once execution and the audit trail are unchanged.
 

@@ -403,10 +403,11 @@ OWNERS = (*OWNERS,
         f"{_LS}browser_seam.attach]": "lifespan_step",
         f"{_LS}browser_seam.detach]": "lifespan_step"}),
     # #1330 (ADR-036 §5): the documents capability seam. Every new read, compare
-    # and render child launches only while it is active, and the document task
-    # tools are offered only then (``runtime_plugins.documents``). The read
-    # provider keeps its own router lifespan, so recovery, reap and cleanup
-    # never depend on the seam.
+    # and render child launches only while it is active (``runtime_plugins.documents``).
+    # The read provider keeps its own router lifespan, so recovery, reap and
+    # cleanup never depend on the seam; its startup upload-profile probe is part
+    # of that provider lifecycle (it reads no document and launches no document
+    # child), so the seam owns the row but does not gate it.
     *_owned("seraph.documents.v1", _CAP, {
         "src.work_board.documents:DocumentService": "lifecycle_method",
         "src.work_board.documents:DocumentService.parse": "subprocess",

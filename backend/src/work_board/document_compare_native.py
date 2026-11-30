@@ -386,6 +386,9 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
         child_binding={key:binding[key] for key in ("job_id","input_digest","generation","nonce")}
         await stage_current(jobs,task,attempt,inputs)
         require_launch_window(spec.deadline_at)
+        # #1330: a second, synchronous seam check with no await before the spawn;
+        # a refusal takes the same pre-child path as require_launch_window.
+        documents_capability.require()
         process=await asyncio.create_subprocess_exec(sys.executable,"-I",str(Path(__file__).with_name("document_compare_supervisor.py")),str(parent),canonical(child_binding).decode(),
             str(spec.deadline_at.timestamp()),
             pass_fds=(parent,),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,limit=512*1024+4096)

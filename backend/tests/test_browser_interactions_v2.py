@@ -813,3 +813,65 @@ def test_darwin_local_playwright_cache_preflight_without_launch(tmp_path, monkey
     assert task_runner._playwright_browser_executable_present() is True
     executable.chmod(0o600)
     assert task_runner._playwright_browser_executable_present() is False
+
+
+@pytest.mark.parametrize("raw", [
+    "183b7e23-0243-4ff7-b483-0ec2aa0da457",
+    "183B7E23-0243-4FF7-B483-0EC2AA0DA457",
+    "183B7e23-0243-4Ff7-b483-0eC2aa0DA457",
+])
+def test_boot_session_normalises_case_for_darwin_and_stored_witnesses(raw, monkeypatch):
+    import ctypes
+    from src.browser import task_lane
+    canonical = "183b7e23-0243-4ff7-b483-0ec2aa0da457"
+    assert task_lane.normalize_boot_session_id(raw) == canonical
+    class Query:
+        def __call__(self, name, buffer, size, new_value, new_size):
+            ctypes.memmove(buffer, raw.encode() + b"\0", 37)
+            size._obj.value = 37
+            return 0
+    class Library:
+        sysctlbyname = Query()
+    monkeypatch.setattr(task_lane.sys, "platform", "darwin")
+    monkeypatch.setattr(task_lane.ctypes, "CDLL", lambda *a, **k: Library())
+    assert task_lane.darwin_boot_session_id() == canonical
+    assert task_lane.native_boot_session() == ("darwin", canonical)
+
+
+@pytest.mark.parametrize("bad", [
+    None, 5, b"183b7e23-0243-4ff7-b483-0ec2aa0da457", "", "invalid-boot",
+    str(uuid.UUID(int=0)), "183b7e2302434ff7b4830ec2aa0da457",
+    "{183b7e23-0243-4ff7-b483-0ec2aa0da457}",
+    "urn:uuid:183b7e23-0243-4ff7-b483-0ec2aa0da457",
+    " 183b7e23-0243-4ff7-b483-0ec2aa0da457",
+])
+def test_boot_session_invalid_input_stays_none_and_blocked(bad, monkeypatch):
+    from src.browser import task_lane
+    assert task_lane.normalize_boot_session_id(bad) is None
+    monkeypatch.setattr(task_lane.sys, "platform", "linux")
+    monkeypatch.setattr(task_lane, "linux_boot_session_id", lambda: bad)
+    assert task_lane.native_boot_session() is None
+
+
+def test_upper_case_durable_witness_still_verifies_and_garbage_fails_closed(tmp_path, monkeypatch):
+    from src.browser import task_lane
+    old_boot = "183B7E23-0243-4FF7-B483-0EC2AA0DA457"
+    monkeypatch.setattr(task_lane.sys, "platform", "linux")
+    monkeypatch.setattr(task_lane, "linux_boot_session_id", lambda: old_boot.lower())
+    lane = task_lane.BrowserTaskLane(tmp_path).acquire()
+    witness = lane.require_positive_cleanup("case-job")
+    assert witness["boot_session_id"] == old_boot.lower()
+    # A row stored upper-case for the same boot is the same boot: not changed.
+    lane._marker_persisted = False  # compare stored boot ids, not the marker bytes
+    lane._cleanup_witness = {**witness, "boot_session_id": old_boot}
+    with pytest.raises(task_lane.BrowserTaskLaneBusy):
+        lane.cleanup_proof_from_witness(dict(lane._cleanup_witness))
+    # A different boot verifies as changed, whatever the stored case.
+    monkeypatch.setattr(task_lane, "linux_boot_session_id", lambda: str(uuid.uuid4()))
+    _, proof = lane.cleanup_proof_from_witness(dict(lane._cleanup_witness))
+    assert proof == "linux_boot_changed"
+    # An unparseable stored witness never verifies.
+    lane._cleanup_witness = {**witness, "boot_session_id": "not-a-uuid"}
+    with pytest.raises(task_lane.BrowserTaskLaneError):
+        lane.cleanup_proof_from_witness(dict(lane._cleanup_witness))
+    lane.release()

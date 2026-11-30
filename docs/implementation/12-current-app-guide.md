@@ -5636,6 +5636,19 @@ preview with redacted fixtures, not in a live managed cockpit.
   **Chat** tab, and the open/closed choice persists. Before this change,
   messages showed only in the optional **Conversation** window. The default
   section view had no visible chat, only a thin composer at the bottom.
+- **Talking to Seraph (#1368).** The composer is a multi-line field that grows
+  with the text: **Enter** sends, **Shift+Enter** adds a line, and Enter does
+  not send while an input method is composing. Seraph's replies render as
+  Markdown (headings, lists, tables, code, links); the renderer builds React
+  elements only, shows any HTML in a reply as text, and links only `http`,
+  `https` and `mailto` targets. The operator's own messages are shown as
+  typed. Seraph's unprompted messages are labelled **Seraph**, not by their
+  intervention type. An empty thread offers three starter messages; choosing
+  one fills the composer and sends nothing. A thread without a title is listed
+  by its date and last line. When Seraph is idle the activity line is the
+  single line **Seraph is ready**; working, waiting, offline and fault states
+  keep their label and explanation. This is **Partial**: component tests and
+  the offline fixture preview cover it; no live turn was sent.
 - **Needs you.** At the top of the navigation rail: pending approvals, from
   `/api/approvals/pending`, open the approvals pane. The shell reads one page of
   8, so a full page shows as **8+**. Queued native desktop
@@ -5679,8 +5692,11 @@ preview with redacted fixtures, not in a live managed cockpit.
   Home snapshot carries no Task titles, so Task rows name the next action
   instead.
 - **Onboarding.** While onboarding is active, a one-line banner at the top of
-  the dock offers **Skip onboarding** and can be dismissed. Skip onboarding
-  stays in the More menu.
+  the dock ("Seraph is asking a few questions to get to know you.") offers
+  **Skip onboarding** and can be dismissed. Skip onboarding stays in the More
+  menu. The welcome message says in plain words that Seraph will ask a few
+  short questions, that until then it can only work on the profile and
+  priorities, and that the operator can ask to skip them.
 - **More menu.** Holds Start fresh, Skip onboarding (while onboarding is
   active), Priorities overlay, Capability palette, Extension studio, Show or
   hide conversation, and **Workspace windows**. Workspace windows is the

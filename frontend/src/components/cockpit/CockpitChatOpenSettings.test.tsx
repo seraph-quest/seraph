@@ -18,7 +18,7 @@ function dock(messages: ChatMessage[]) {
   return render(<CockpitConversationDock open onToggle={() => {}} sessionTitle="t" sessions={[]} currentSessionId={null}
     onSwitchSession={() => {}} onNewSession={() => {}} messages={messages} isAgentBusy={false}
     activity={{ label: "idle", detail: "", tone: "neutral" }} roleLabel={(message) => message.role} ageLabel={() => "now"}
-    composerValue="" onComposerChange={() => {}} onSubmit={() => {}} inputRef={createRef<HTMLInputElement>()}
+    composerValue="" onComposerChange={() => {}} onSubmit={() => {}} inputRef={createRef<HTMLTextAreaElement>()}
     placeholder="" submitDisabled={false} />);
 }
 

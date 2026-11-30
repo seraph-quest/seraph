@@ -82,6 +82,25 @@ const PREVIEW_GUARD = `
     }
     return realFetch(input, init);
   };
+  // A Markdown-shaped canned reply, so the preview shows how replies render.
+  const PREVIEW_REPLY = [
+    "**[Preview mock]** Canned reply. No backend or model was contacted.",
+    "",
+    "### A plan for today",
+    "",
+    "1. Review the open approval",
+    "2. Draft the weekly checklist",
+    "   - keep it under ten items",
+    "3. Run \`npm test\` before you ship",
+    "",
+    "| Task | State |",
+    "| --- | --- |",
+    "| Cockpit redesign | *in review* |",
+    "",
+    "\`\`\`bash",
+    "./manage.sh -e dev local status",
+    "\`\`\`",
+  ].join("\\n");
   class PreviewSocket extends EventTarget {
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
     constructor(url) {
@@ -95,7 +114,7 @@ const PREVIEW_GUARD = `
       const reply = (payload) => setTimeout(() => this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(payload) })), 600);
       if (data.type === "ping") return reply({ type: "pong" });
       if (data.type === "message" || data.type === "resume_message") {
-        return reply({ type: "final", session_id: data.session_id ?? "preview-session", content: "[Preview mock] Canned reply. No backend or model was contacted." });
+        return reply({ type: "final", session_id: data.session_id ?? "preview-session", content: PREVIEW_REPLY });
       }
     }
     close() { this.readyState = 3; this.onclose?.({ code: 1000, reason: "" }); }

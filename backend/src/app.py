@@ -884,6 +884,8 @@ async def _lifespan_services(app: FastAPI):
                 # #1327: the browser runtime is the seraph.browser.v1 capability seam's
                 # provider; the seam activates it below, after the interface domains.
                 from src.runtime_plugins.browser_seam import browser_seam
+                # Closed from here until it attaches: nothing browser-shaped runs unmanaged.
+                browser_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:

@@ -400,6 +400,7 @@ OWNERS = (*OWNERS,
         "src.browser.moltbook_private_read:MoltbookPrivateBrowserReader.read.deny_page": "background_task",
         "src.tools.browser_tool:browse_webpage": "thread",
         "src.api.browser:_capture_or_raise": "thread",
+        f"{_LS}browser_seam.begin]": "lifespan_step",
         f"{_LS}browser_seam.attach]": "lifespan_step",
         f"{_LS}browser_seam.detach]": "lifespan_step"}),
 )

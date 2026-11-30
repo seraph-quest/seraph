@@ -421,15 +421,29 @@ async def test_a_blocked_seam_answers_the_typed_503_and_core_routes_keep_serving
                          ("POST", "/api/capabilities/browser-interactions/jobs/j1/close")):
         response = await client.request(method, path, json={})
         assert not (response.status_code == 503 and "domain" in response.text), (method, path)
-    # Exemption is per method and exact path: starting a download is still gated.
+    # Exemption is per method and exact path: starting a download is still gated, and so is any
+    # other method, a deeper path or a trailing-slash variant of an exempt route.
     assert _detail(await client.post("/api/browser/downloads", json={}))["domain"] == BROWSER_DOMAIN
+    for method, path in (("HEAD", "/api/browser/downloads/x"), ("POST", "/api/browser/downloads/x"),
+                         ("PUT", "/api/browser/downloads/x"), ("GET", "/api/browser/downloads/x/y"),
+                         ("DELETE", "/api/browser/downloads/x/y"), ("GET", "/api/browser/downloads/x/"),
+                         ("GET", "/api/capabilities/browser-interactions/jobs/cleanup-candidates/"),
+                         ("GET", "/api/capabilities/browser-interactions/jobs/j1/cleanup"),
+                         ("POST", "/api/capabilities/browser-interactions/jobs/j1/close/"),
+                         ("POST", "/api/capabilities/browser-interactions/jobs/j1/x/close")):
+        response = await client.request(method, path)
+        assert response.status_code == 503, (method, path)
+        if method != "HEAD":
+            assert response.json()["detail"]["domain"] == BROWSER_DOMAIN, (method, path)
     await browser_seam.detach()
     assert _detail(await client.get("/api/browser/providers"))["code"] == "runtime_stopped"
 
 
-def test_an_unmanaged_seam_serves_every_browser_route_as_before():
+def test_an_unmanaged_seam_serves_every_browser_route_as_before_and_a_lifespan_closes_it_first():
     seam = CapabilitySeam(BROWSER_DOMAIN, capability="Browser capability", route_prefixes=ROUTE_PREFIXES)
     assert seam.phase == "unmanaged" and seam.evaluate() is None
+    seam.begin()  # the lifespan's first browser step: closed until attach decides
+    assert (seam.phase, seam.evaluate().reason) == ("attaching", "capability_not_activated")
 
 
 @pytest.mark.asyncio

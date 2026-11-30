@@ -1759,7 +1759,9 @@ is an optional domain, it inserts each missing domain of
 `runtime_composition_domain_introduced` event (`introduced_by` from that map,
 `optional: true`). Any subset of optional rows converges to `DOMAINS` in one run,
 and a second run adds nothing. A missing base row or an unknown row leaves the
-inventory untouched and failing closed. A later optional domain (another seam,
+inventory untouched and failing closed. Because the rule is additive, an
+optional-domain row an operator deletes is re-added at the next boot as its
+legacy owner (epoch 1), with a new introduction audit event. A later optional domain (another seam,
 the #1209 observer and channel domains) only appends `domain: issue` to that
 map. Mandatory or ordered domains keep the exact-prefix chain. Forward-only: a
 downgrade after the row exists makes the older binary reject the whole
@@ -1775,7 +1777,8 @@ seam at once (`capability_seams.refresh_seam`).
 
 **State model.** A seam is `unmanaged` (never attached: open, for host CLIs, a
 bare `create_app()` and most tests), `attaching` (closed,
-`capability_not_activated`), `attached` (decided from the owner row) or
+`capability_not_activated`; the lifespan enters it at its start with
+`browser_seam.begin()`), `attached` (decided from the owner row) or
 `detached` (closed, `runtime_stopped`). Attached, it is active when the booted
 profile selects `seraph-capabilities`, the row is `ready` (an unseeded inventory
 counts as its legacy owner), the provider started and, for a `cordis` owner, the

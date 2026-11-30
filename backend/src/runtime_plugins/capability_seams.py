@@ -180,6 +180,16 @@ class CapabilitySeam:
 
     # ------------------------------------------------------------ lifecycle
 
+    def begin(self) -> None:
+        """Close the seam at the start of a managed lifespan, before anything can use it.
+
+        A process that runs the lifespan is managed from its first step: the
+        capability stays closed (``capability_not_activated``) until ``attach``
+        decides, instead of serving as unmanaged in between.
+        """
+        self.phase = "attaching"
+        self.activation, self.block = None, self._blocked("capability_not_activated")
+
     async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True) -> dict[str, Any]:
         """Activate the seam for this boot under the booted profile's ``bundles`` (None: all)."""
         self.host = host

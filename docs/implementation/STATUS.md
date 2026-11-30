@@ -498,13 +498,15 @@ once, audited, by the additive optional-domain rule
 (`ownership.introduce_optional_domains_sync`). That rule adds every missing row
 of `OPTIONAL_DOMAIN_INTRODUCTIONS` to any inventory that holds the complete
 post-#1208 base and nothing unknown, so seams that land in any order each get
-their row. Mandatory domains keep the exact-prefix chain. Downgrading after the
+their row. An optional-domain row an operator deletes is re-added (as its
+legacy owner, audited) at the next boot. Mandatory domains keep the exact-prefix
+chain. Downgrading after the
 row exists makes the older binary reject the whole inventory
 (`composition_inventory_invalid`). Its Cordis plugin is a readiness-only facade
 and the one optional plugin in `profile.json`. The domain is in the cutover
 manifest but operator-only: boot never moves it. The generic
 `runtime_plugins.capability_seams` gate has four phases: never attached (open,
-for CLIs and tests), attaching (closed), attached (decided from the owner row,
+for CLIs and tests), attaching (closed, from the lifespan's start), attached (decided from the owner row,
 the booted bundles and, for a Cordis owner, the child's plugin proof with the
 activation's boot nonce) and detached (closed, `runtime_stopped`). It publishes
 the block before awaiting any provider hook, so an invalid row or a provider

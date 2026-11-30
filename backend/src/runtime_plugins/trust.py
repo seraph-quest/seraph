@@ -88,6 +88,8 @@ DOMAIN_BUNDLES = {
     # edge (ADR-008) and paired channels; app bundles a profile may drop.
     # Listed in ADR-036 §4 bundle order (channels before edge), as the dump groups them.
     "seraph.channels.v1": "seraph-channels", "seraph.observer.v1": "seraph-edge",
+    # The sandbox, process and tool-package seam (#1329).
+    "seraph.sandbox.v1": "seraph-capabilities",
 }
 
 

@@ -122,9 +122,11 @@ _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not 
 def test_every_subset_of_optional_rows_converges_in_one_run_and_a_second_adds_nothing(tmp_path, config):
     from itertools import combinations
     if config == "real":
-        from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN
-        base = (*PRE_OPTIONAL_DOMAINS, DOCUMENTS_DOMAIN)
-        additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items() if domain != DOCUMENTS_DOMAIN}
+        # #1330 and #1329 test their introductions directly (each domain doubles the subsets here).
+        from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, SANDBOX_DOMAIN
+        base = (*PRE_OPTIONAL_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN)
+        additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items()
+                    if domain not in (DOCUMENTS_DOMAIN, SANDBOX_DOMAIN)}
     else:
         base, additive = _SYNTHETIC_BASE, _SYNTHETIC_ADDITIVE
     subsets = [combo for size in range(len(additive) + 1) for combo in combinations(additive, size)]

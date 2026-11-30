@@ -117,6 +117,7 @@ register_cutover_domain("seraph.browser.v1")
 register_cutover_domain("seraph.observer.v1")
 register_cutover_domain("seraph.channels.v1")
 register_cutover_domain("seraph.documents.v1")
+register_cutover_domain("seraph.sandbox.v1")  # #1329
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -203,7 +204,8 @@ OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "sera
                                    # #1209: an optional adapter never moves at boot either.
                                    "seraph.observer.v1", "seraph.channels.v1",
                                    # #1330 capability seam.
-                                   "seraph.documents.v1"})
+                                   "seraph.documents.v1",
+                                   "seraph.sandbox.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

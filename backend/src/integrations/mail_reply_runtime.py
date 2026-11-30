@@ -164,10 +164,11 @@ async def get_run(operator, ident, *, db=None):
     return run
 
 
-async def claim(operator, admitted, *, continuation=False):
+async def claim(operator, admitted, *, continuation=False, queue_check=None):
     ident = admitted["job_id"]
     queued = await durable_job_repository.queue_job(ident,
-        expected_state=admitted["status"], expected_revision=admitted["revision"])
+        expected_state=admitted["status"], expected_revision=admitted["revision"],
+        **({} if queue_check is None else {"queue_authority_check": queue_check}))
     owner = "mail-reply-worker:" + uuid.uuid4().hex
     claimed = await durable_job_repository.claim_job(ident, owner=owner, lease_seconds=120,
         expected_revision=queued["revision"], continue_existing_attempt=continuation)
@@ -651,10 +652,12 @@ async def execute(operator, ident, *, report=None, seam_admitted=False, **bounda
     """``report`` (optional) learns whether THIS call claimed the send-once intent and under
     which fence, so a caller never mistakes another caller's send for its own (#1092).
 
-    #1333: the mail seam decides at entry (before the lease, any contact or the
-    approval) and again inside the send-once intent writer, immediately before the
-    approval is consumed; never between that intent and the POST. A caller whose own
-    commit admitted the send under the seam (the Cordis governed intent) passes
+    #1333: the send attempt is admitted by its paused -> queued transition; the mail
+    seam decides inside that writer, after its last await. A refusal leaves the reply
+    paused, its approval unspent, no lease and no contact. Once queued, the pre-send
+    reads, the send-once intent and the POST run to the end whatever the seam says.
+    The entry check is only a fast-fail with no side effect. A caller whose own commit
+    admitted the send under the seam (the Cordis governed job) passes
     ``seam_admitted=True``."""
     original = await get_run(operator, ident)
     if original.status != "paused" or state(original).get("intent"):
@@ -666,12 +669,16 @@ async def execute(operator, ident, *, report=None, seam_admitted=False, **bounda
             fail("approval_required")
     if not seam_admitted:
         from src.runtime_plugins.mail_seam import require as require_mail_seam
-        require_mail_seam()  # the reply stays paused and its approval unspent
+        require_mail_seam()  # fast-fail only: nothing has been written yet
     # Stage the actual immutable encrypted preview before claiming any writer.
     ref = state(original)["private_artifacts"]["preview"]
     private = await asyncio.to_thread(read_private_draft, ref["path"], ref["digest"])
     validate_resource(private["frozen"])
-    lease = await claim(operator, _serialize(original), continuation=True)
+    if seam_admitted:
+        queue_check = None
+    else:
+        from src.runtime_plugins.mail_seam import admission_check as queue_check
+    lease = await claim(operator, _serialize(original), continuation=True, queue_check=queue_check)
     contacts = Contacts(operator, lease)
     try:
         run = await get_run(operator, ident)
@@ -698,8 +705,7 @@ async def execute(operator, ident, *, report=None, seam_admitted=False, **bounda
                 "account_digest": digest(account), "preview_artifact": ref}
             async with writer() as db:
                 run = await get_run(operator, ident, db=db)
-                claimed = await claim_intent(db, operator, run, lease=lease, intent=intent, approval_id=intent["approval_id"],
-                                             seam_admitted=seam_admitted)
+                claimed = await claim_intent(db, operator, run, lease=lease, intent=intent, approval_id=intent["approval_id"])
             if report is not None and claimed:
                 report.update(intent_claimed=True, fencing_token=lease.fencing_token, intent_digest=digest(intent))
             # Fresh pure canonical authority is checked in Contacts.before,

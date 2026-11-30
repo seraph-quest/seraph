@@ -23,26 +23,27 @@ inside that commit's transaction:
   durable job's admission insert (``admit_job``'s ``admission_authority_check``),
   so a refusal leaves no job, lease, intent or contact; an exact replay of an
   already admitted request is answered before the check, as before;
-* a send: inside the send-once intent writer (``claim_intent``), after its last
-  await and immediately before the exact approval is consumed and the sole send
-  effect is claimed. There is no separate mail outbox: that intent is the
-  at-most-once admission of the send, and the gate never sits between it and
-  the Gmail POST. ``execute`` also checks at entry, before it claims the lease
-  or contacts the provider, so a closed seam leaves the reply paused and its
-  approval unspent;
+* a send attempt: inside its paused -> queued transition (``transition_job``'s
+  ``queue_authority_check``, after the writer's last await), the commit that
+  starts ``execute``. A refusal leaves the reply paused with its approval
+  unspent, no lease and no contact. Once queued, the pre-send reads, the
+  send-once intent (``claim_intent``, which consumes the approval) and the Gmail
+  POST run to the end whatever the seam says. There is no separate mail outbox:
+  the send-once intent is the at-most-once record of the send, and nothing asks
+  the seam between it and the POST. ``execute`` also fast-fails at entry, before
+  it writes anything;
 * a Cordis bound adapter operation (``gmail.read_message``,
-  ``gmail.send_reviewed_reply``): at entry, before the governed job is
-  admitted, and inside the governed intent writer before the intent is
-  written. The inner owner then runs as admitted work
-  (``seam_admitted=True``) and never re-decides.
+  ``gmail.send_reviewed_reply``): inside the governed job's admission insert
+  (``admit_service_job`` -> ``admit_job``'s ``admission_authority_check``),
+  with a write-free fast-fail at entry. Past that insert the governed job is
+  admitted work: the inner owner runs with ``seam_admitted=True`` and is never
+  asked again.
 
 Work past its admitting commit runs to its own end even if the seam closes
 later. A refusal therefore never spends an approval, holds capacity,
-quarantines anything or leaves an unknown external effect. Partial: a send
-refused inside the intent writer after its pre-send reads (the seam closed
-during those seconds) ends ``blocked`` with its approval unconsumed; the
-operator prepares a fresh preview, because the reply's contact budget is
-spent.
+quarantines anything or leaves an unknown external effect. A read-only
+observation of an in-doubt send is new work too: it waits until the seam is
+active again, and the unknown effect stays recorded meanwhile.
 
 Consumers (a never-attached seam serves as before):
 
@@ -50,9 +51,11 @@ Consumers (a never-attached seam serves as before):
   shared typed 503), except the reads, setup, consent, approval decision,
   cancel and revocation routes, and the routes owned by other domains (draft
   tasks, watches, connection sync), listed in ``EXEMPT_ROUTES``;
-* the admission points above, through ``require``/``admission_check`` (a
-  503 ``GmailReadError`` with ``mail_capability_unavailable``) and
-  ``require_native`` (``NativeServiceBlocked``).
+* the admission points above, through ``admission_check`` (a 503
+  ``GmailReadError`` with ``mail_capability_unavailable``) and the
+  write-free fast-fails ``require`` and ``require_native``
+  (``NativeServiceBlocked``); the Cordis send route also fast-fails before it
+  records the approval decision.
 
 Not gated (owned elsewhere, unchanged): the WorkBoard reply-draft preparation
 (``seraph.dispatch.v1``), the governed Gmail metadata watch scan

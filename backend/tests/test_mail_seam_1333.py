@@ -389,28 +389,92 @@ async def test_a_closed_seam_refuses_the_send_at_entry_and_leaves_it_paused_and_
 
 @pytest.mark.asyncio
 @pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
-async def test_a_seam_closed_inside_the_send_once_intent_writer_spends_no_approval_and_sends_nothing(
+async def test_a_seam_closed_inside_the_admitting_queue_transition_leaves_the_reply_untouched(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
-    """The send's admission is the intent writer: a seam that closes after the entry
-    check (during the pre-send reads) is refused there, after the writer's last await
-    and before the approval is consumed. The reply ends blocked, never Unknown."""
+    """The send attempt's admission is its paused -> queued transition. A seam that
+    closes inside that writer (at its last await) refuses it: the reply stays
+    paused, its approval approved, with no lease, attempt or contact."""
+    from src.workflows import job_runtime
+    from tests.test_mail_reply_operator_vertical import prepared_flow
+    client, _post, google, _models, preview, _body, _owner = await prepared_flow(accounting_db, real_auth, monkeypatch)
+    factory = accounting_db[2]
+    async with factory.accounting_sessions() as session:
+        before = await session.scalar(select(WorkflowRunState).where(
+            WorkflowRunState.run_identity == preview["job_id"]))
+        before = (before.revision, before.attempt_count, before.fencing_token)
+    real = job_runtime._verify_native_child_sql_scope
+    inside = []
+
+    async def closing(db_session, run):
+        await real(db_session, run)
+        if run.run_identity == preview["job_id"]:
+            inside.append((db_session.in_transaction(), run.status))
+            mail_seam.begin()  # the seam closes while the admitting writer is open
+    monkeypatch.setattr(job_runtime, "_verify_native_child_sql_scope", closing)
+    try:
+        contacts = len(google.calls)
+        response = await client.post("/api/capabilities/mail/reply-sends/" + preview["job_id"] + "/execute", json={})
+        assert response.status_code == 503 and response.json()["detail"]["code"] == UNAVAILABLE_CODE, response.text
+        assert inside == [(True, "paused")]
+        assert await _reply_state(factory, preview["job_id"]) == ("paused", [], False, "approved")
+        async with factory.accounting_sessions() as session:
+            run = await session.scalar(select(WorkflowRunState).where(
+                WorkflowRunState.run_identity == preview["job_id"]))
+            assert (run.revision, run.attempt_count, run.fencing_token) == before
+            assert run.lease_owner is None and run.lease_expires_at is None
+        assert len(google.calls) == contacts and _sends(google) == []
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
+async def test_a_seam_closed_during_the_pre_send_reads_still_sends_exactly_once(
+        accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """Admitted work runs to the end: the seam closes after the queue transition (here
+    as the send-once intent writer opens, after every pre-send read), and the same
+    attempt still consumes the approval, sends once and verifies it."""
     from src.integrations import mail_reply_runtime
     from tests.test_mail_reply_operator_vertical import prepared_flow
     client, _post, google, _models, preview, _body, _owner = await prepared_flow(accounting_db, real_auth, monkeypatch)
     factory = accounting_db[2]
     real = mail_reply_runtime.claim_intent
+    closed = []
 
     async def closing(db_session, *args, **kwargs):
-        assert db_session.in_transaction()
-        mail_seam.begin()  # closes while the admitting writer is open
+        mail_seam.begin()
+        closed.append(seam_module.available())
         return await real(db_session, *args, **kwargs)
     monkeypatch.setattr(mail_reply_runtime, "claim_intent", closing)
     try:
         response = await client.post("/api/capabilities/mail/reply-sends/" + preview["job_id"] + "/execute", json={})
-        assert response.status_code == 503 and response.json()["detail"]["code"] == UNAVAILABLE_CODE, response.text
+        assert response.status_code == 200, response.text
+        assert response.json()["outcome"] == "verified_in_sender_sent_mailbox" and closed == [False]
         status, effects, intent, approval = await _reply_state(factory, preview["job_id"])
-        assert (status, effects, intent, approval) == ("blocked", [], False, "approved")
-        assert _sends(google) == [] and google.sent is None
+        assert (status, intent, approval) == ("succeeded", True, "consumed")
+        assert len(effects) == 1 and effects[0]["status"] == "succeeded"
+        assert len(_sends(google)) == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
+async def test_a_send_admitted_by_its_caller_runs_with_the_seam_closed(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """``seam_admitted=True`` (the Cordis governed job already admitted it) is never re-decided."""
+    from config.settings import settings
+    from src.auth.service import authenticate_token
+    from src.integrations import mail_reply_runtime as runtime
+    from tests.test_mail_reply_operator_vertical import prepared_flow
+    client, _post, google, _models, preview, _body, _owner = await prepared_flow(accounting_db, real_auth, monkeypatch)
+    try:
+        operator = await authenticate_token(client.cookies.get(settings.operator_auth_cookie_name))
+        mail_seam.begin()
+        with pytest.raises(GmailReadError):
+            await runtime.execute(operator, preview["job_id"])  # not admitted: refused, nothing written
+        assert _sends(google) == []
+        sent = await runtime.execute(operator, preview["job_id"], seam_admitted=True)
+        assert sent["outcome"] == "verified_in_sender_sent_mailbox" and len(_sends(google)) == 1
     finally:
         await client.aclose()
 
@@ -442,21 +506,81 @@ async def test_a_closed_seam_refuses_a_cordis_gmail_read_before_any_governed_job
 
 @_cordis()
 @pytest.mark.asyncio
-async def test_a_seam_closed_as_the_child_calls_back_is_refused_before_the_governed_intent(
+async def test_a_seam_closed_inside_the_governed_admission_insert_leaves_no_job(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
+    from src.memory import evidence_dependencies
     from src.runtime_plugins.dispatch import NativeServiceBlocked
     from src.runtime_plugins.governed_services import execute_native_connection_operation
     from tests.test_cordis_bound_adapters import _governed, _read_arguments, mail_env
+    async with mail_env(accounting_db, real_auth, monkeypatch, until="draft") as env:
+        before, jobs = len(env["google"].calls), len(await _governed(env["jobs"]))
+        real = evidence_dependencies.recheck_run_dependencies
 
-    async def close(_frame):
-        mail_seam.begin()
-    async with mail_env(accounting_db, real_auth, monkeypatch, hook=close, until="draft") as env:
-        before = len(env["google"].calls)
+        async def closing(db_session, run, dependencies):
+            await real(db_session, run, dependencies)
+            mail_seam.begin()  # closes while the governed admission insert is open
+        monkeypatch.setattr(evidence_dependencies, "recheck_run_dependencies", closing)
         with pytest.raises(NativeServiceBlocked) as refused:
             await execute_native_connection_operation(operator=env["operator"], operation="gmail.read_message",
-                                                      arguments=_read_arguments(env), idempotency_key="seam-callback")
+                                                      arguments=_read_arguments(env), idempotency_key="seam-insert")
         assert refused.value.reason_code == UNAVAILABLE_CODE
-        job = (await _governed(env["jobs"]))[-1]
-        # Refused inside the intent writer: no intent, no inner read job, no Gmail contact.
-        assert json.loads(job.effect_receipts_json) == [] and job.status == "blocked"
-        assert len(env["google"].calls) == before
+        assert len(env["google"].calls) == before and len(await _governed(env["jobs"])) == jobs
+        assert env["frames"] == []
+
+
+@_cordis()
+@pytest.mark.asyncio
+async def test_an_admitted_cordis_read_runs_to_the_end_after_the_seam_closes(
+        accounting_db, real_auth, monkeypatch):  # noqa: F811
+    from src.runtime_plugins.governed_services import execute_native_connection_operation
+    from tests.test_cordis_bound_adapters import _gmail_gets, _governed, _read_arguments, mail_env
+
+    async def close(_frame):
+        mail_seam.begin()  # the child calls back after the governed job was admitted
+    async with mail_env(accounting_db, real_auth, monkeypatch, hook=close, until="draft") as env:
+        before = len(_gmail_gets(env["google"]))
+        done = await execute_native_connection_operation(operator=env["operator"], operation="gmail.read_message",
+                                                         arguments=_read_arguments(env), idempotency_key="seam-late")
+        assert not seam_module.available()
+        assert done["job"]["status"] == "succeeded" and len(_gmail_gets(env["google"])) == before + 1
+        [run] = [item for item in await _governed(env["jobs"]) if item.run_identity == done["job"]["job_id"]]
+        assert json.loads(run.checkpoint_context_json)["result"]["outcome"]["item_count"] == 1
+
+
+@_cordis()
+@pytest.mark.asyncio
+async def test_an_admitted_cordis_send_runs_to_the_end_and_sends_once_after_the_seam_closes(
+        accounting_db, real_auth, monkeypatch):  # noqa: F811
+    from tests.test_cordis_bound_adapters import mail_env
+
+    async def close(_frame):
+        mail_seam.begin()  # after the governed admission, before the inner owner runs
+    async with mail_env(accounting_db, real_auth, monkeypatch, hook=close) as env:
+        client, google, preview = env["client"], env["google"], env["preview"]
+        response = await client.post("/api/capabilities/mail/reply-sends/" + preview["job_id"] + "/cordis-execute",
+                                     json={"decision": "approved",
+                                           "expected_digest": preview["preview"]["decision_digest"]})
+        assert response.status_code == 200, response.text
+        assert not seam_module.available()
+        sent = response.json()
+        assert sent["job"]["status"] == "succeeded" and sent["result"]["outcome"] == "verified_in_sender_sent_mailbox"
+        assert len(_sends(google)) == 1
+
+
+@_cordis()
+@pytest.mark.asyncio
+async def test_the_cordis_send_route_refuses_before_recording_any_decision(
+        accounting_db, real_auth, monkeypatch):  # noqa: F811
+    # The mail_env app mounts the route without the seam middleware, so this reaches
+    # the route's own fast-fail: nothing is approved, nothing is sent.
+    from tests.test_cordis_bound_adapters import mail_env
+    async with mail_env(accounting_db, real_auth, monkeypatch) as env:
+        client, google, preview = env["client"], env["google"], env["preview"]
+        mail_seam.begin()
+        response = await client.post("/api/capabilities/mail/reply-sends/" + preview["job_id"] + "/cordis-execute",
+                                     json={"decision": "approved",
+                                           "expected_digest": preview["preview"]["decision_digest"]})
+        assert response.status_code == 503 and response.json()["detail"]["code"] == UNAVAILABLE_CODE
+        reply = await client.get("/api/capabilities/mail/reply-sends/" + preview["job_id"])
+        assert reply.json()["status"] == "paused" and reply.json()["preview"]["approval_status"] == "pending"
+        assert _sends(google) == []

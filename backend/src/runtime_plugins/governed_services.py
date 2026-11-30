@@ -508,7 +508,7 @@ def assert_governed_echo(run, observed: dict) -> None:
 
 
 async def _execute_governed(*, operator, candidate: dict, idempotency_key: str, host=None, jobs=None,
-                            extra_authority: dict | None = None) -> dict:
+                            extra_authority: dict | None = None, admission_authority_check=None) -> dict:
     from .bridge import HostBlocked, cordis_host
     from .service_jobs import _block, _jobs, admit_service_job, claim_service_job, open_invocation
     host = host or cordis_host
@@ -520,7 +520,8 @@ async def _execute_governed(*, operator, candidate: dict, idempotency_key: str, 
     job, replayed = await admit_service_job(operator=operator, origin_method=method, native_branch="governed",
                                             candidate=candidate, idempotency_key=idempotency_key,
                                             reviewed_composition=host.reviewed, jobs=jobs,
-                                            extra_authority=extra_authority)
+                                            extra_authority=extra_authority,
+                                            admission_authority_check=admission_authority_check)
     if job["status"] != "accepted":
         # An exact retry reuses the original job; it never re-executes.
         return {"job": job, "replayed": True, "memory_status": "no_learning"}
@@ -585,8 +586,9 @@ async def execute_native_connection_operation(*, operator, operation: str, argum
         raise NativeServiceBlocked("native_adapter_send_route_required" if operation == SEND_OPERATION
                                    else "native_adapter_scope_changed")
     arguments = validate_adapter_arguments(operation, arguments)
-    # #1333: a closed capability seam refuses before any governed job is admitted.
-    from .bound_adapters import require_operation_seam
+    # #1333: the operation's capability seam decides inside the governed job's
+    # admission insert; the entry check is only a fast-fail that writes nothing.
+    from .bound_adapters import operation_admission_check, require_operation_seam
     require_operation_seam(operation)
     try:
         # Lazy retention sweep (bounded, this owner only); the scheduler sweeps periodically too.
@@ -599,7 +601,8 @@ async def execute_native_connection_operation(*, operator, operation: str, argum
                  "arguments": arguments, "arguments_digest": _digest(arguments)}
     return await _execute_governed(operator=operator, candidate=candidate, idempotency_key=idempotency_key, host=host,
                                    jobs=_jobs(jobs), extra_authority={"adapter_scope": {"operation": operation,
-                                                                                        "admitted_by": admitted_by}})
+                                                                                        "admitted_by": admitted_by}},
+                                   admission_authority_check=operation_admission_check(operation))
 
 
 async def execute_native_inference(*, operator, purpose: str, messages: list[dict], max_tokens: int, idempotency_key: str,

@@ -229,13 +229,8 @@ async def cas(db, run, values, *, current_goal=True):
         fail("writer_conflict")
 
 
-async def claim_intent(db, operator, run, *, lease, intent, approval_id, seam_admitted=False):
-    """Consume exact approved authority and install the sole send effect atomically.
-
-    #1333: this writer is the send's admission. Unless the caller's own commit
-    already admitted it (``seam_admitted``), the mail seam decides here, after the
-    last await and immediately before the approval is consumed, so a refusal rolls
-    back with the approval unspent and no effect claimed."""
+async def claim_intent(db, operator, run, *, lease, intent, approval_id):
+    """Consume exact approved authority and install the sole send effect atomically."""
     await authority(db, operator, run, lease=lease)
     checkpoint = state(run)
     if checkpoint.get("intent"):
@@ -276,9 +271,6 @@ async def claim_intent(db, operator, run, *, lease, intent, approval_id, seam_ad
         or details.get("scope_digest") != digest(scope)
         or row.fingerprint != fingerprint_tool_call("mail.reply.send", {"scope_digest": digest(scope)})):
         fail("approval_scope_changed")
-    if not seam_admitted:
-        from src.runtime_plugins.mail_seam import require as require_mail_seam
-        require_mail_seam()
     approved = await approval_repository._consume_approved_for_resume_in_session(db,
         quarantine_in_separate_session=False, approval_id=approval_id,
         owner_operator_session_id=operator.session_id, operator_principal_id=operator.principal.principal_id,

@@ -3665,6 +3665,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         approval_resume_receipt: Mapping[str, Any] | None = None,
         terminal_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
         cancellation_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
+        queue_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
         opportunity_preference_witness=None,
         near_text_witness=None,
         near_text_policy_scope=None,
@@ -3735,7 +3736,9 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             await db.rollback()
             near_writer_started = False
             general_writer_started = False
-            if (terminal_authority_check is not None and to_status in {"succeeded", "degraded"}) or dependency_guard or cancellation_authority_check is not None or guardian_queue_guard or preference_guard or near_queue_guard or general_resume_guard or native_writer or repository_publication_guard or _repository_uncertainty_witness is not None:
+            if queue_authority_check is not None and to_status != "queued":
+                raise DurableJobTransitionError("queue authority applies only to queueing")
+            if (terminal_authority_check is not None and to_status in {"succeeded", "degraded"}) or dependency_guard or cancellation_authority_check is not None or queue_authority_check is not None or guardian_queue_guard or preference_guard or near_queue_guard or general_resume_guard or native_writer or repository_publication_guard or _repository_uncertainty_witness is not None:
                 bind = db.get_bind()
                 dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
                 if dialect_name == "sqlite":
@@ -4099,6 +4102,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             if to_status not in {"failed", "cancelled"}:
                 await _verify_native_child_sql_scope(db, run)
                 _append_parent_fence_condition(conditions, run, now=now)
+            if queue_authority_check is not None and to_status == "queued":
+                # A capability's own admission of the queued attempt (#1333), in this
+                # serialized writer after its last await: a refusal rolls the
+                # transition back and leaves the job exactly as it was.
+                await queue_authority_check(db, run)
             result_update = await db.execute(
                 update(WorkflowRunState)
                 .execution_options(synchronize_session=False)

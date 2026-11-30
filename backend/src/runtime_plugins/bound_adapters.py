@@ -47,10 +47,30 @@ def require_operation_seam(operation: str) -> None:
     Each seam module lists the operations it admits in ``ADAPTER_OPERATIONS``;
     the calendar seam (#1334) adds its module to this tuple.
     """
+    module = _operation_seam(operation)
+    if module is not None:
+        module.require_native()
+
+
+def _operation_seam(operation: str):
     from . import mail_seam
-    for module in (mail_seam,):
-        if operation in module.ADAPTER_OPERATIONS:
-            module.require_native()
+    return next((module for module in (mail_seam,) if operation in module.ADAPTER_OPERATIONS), None)
+
+
+def operation_admission_check(operation: str):
+    """The governed job's in-insert admission check for an operation's seam (#1333), or None.
+
+    The seam decides once, inside the governed job's admission insert. Past it the
+    job is admitted work: the inner owner runs with ``seam_admitted=True`` and the
+    seam is never asked again.
+    """
+    module = _operation_seam(operation)
+    if module is None:
+        return None
+
+    async def check(_db, _run) -> None:
+        module.require_native()
+    return check
 
 
 _REF = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
@@ -396,9 +416,6 @@ async def dispatch_adapter(dispatcher, frame, payload, scope):
         context = read_context(run)
         if context["operations"] or context["result"] is not None:
             raise NativeServiceBlocked("native_governed_replay_denied")
-        # #1333: the capability seam decides here, after the last await and before
-        # the intent commits; past this commit the owner runs as admitted work.
-        require_operation_seam(candidate["operation"])
         context["operations"].append({"op": "intent", "method": method, "call_ref": frame["request_id"],
                                       "no_learning": True})
         intent = {"effect_id": "cordis-governed:" + run.run_identity, "receipt_kind": "effect",

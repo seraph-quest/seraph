@@ -652,12 +652,12 @@ exact-reply runtime) are owned by it; no mail gap remains. The `read` and
 `reply` providers stay the unchanged Python mechanism. The seam decides once, as
 the last step before the admitting commit and inside its transaction: the
 durable job's admission insert for source reads, pair verification, preview and
-observation; the send-once intent writer, immediately before the exact approval
-is consumed, for a send (with an extra entry check that leaves the reply paused
-and approved); and the governed intent writer for Cordis `gmail.*` operations.
-There is no separate mail outbox: the send-once intent is the at-most-once
-admission, and nothing is checked between it and the Gmail POST. When the seam
-is not active:
+observation; the send attempt's paused -> queued transition for a send (a
+refusal leaves the reply paused and approved, with no lease or contact); and the
+governed job's admission insert for Cordis `gmail.*` operations. There is no
+separate mail outbox: once queued, the pre-send reads, the send-once intent and
+the Gmail POST run to the end, and nothing is checked between them. When the
+seam is not active:
 - the Gmail-contacting `/api/capabilities/mail/*` routes answer the shared typed
   503; reads, setup, consent, approval decision, cancel, revocation and the
   routes other domains own keep serving;
@@ -671,12 +671,8 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
 - the providers still run in Python under either owner; the Cordis plugin only
   decides readiness;
 - admitted work is not interrupted by a later seam loss;
-- a send whose seam closes during its pre-send reads (after the entry check) is
-  refused inside the intent writer and ends `blocked` with its approval
-  unconsumed; its contact budget is spent, so the operator prepares a new
-  preview;
-- a read-only observation of an unknown send is also refused while the seam is
-  down (the unknown effect stays recorded for later recovery);
+- a read-only observation of an in-doubt send is new work, so it waits until
+  the seam is active again (the unknown effect stays recorded meanwhile);
 - the WorkBoard reply draft preparation, the governed Gmail metadata watch scan,
   connection sync and the end-of-day report email are owned by other domains
   and not gated by this seam;

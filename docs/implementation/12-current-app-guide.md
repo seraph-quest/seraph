@@ -1857,8 +1857,7 @@ it after the browser seam and detaches it after the browser seam at shutdown.
 
 **Admission, not interruption.** The seam decides whether new repository work
 is admitted. Each owner checks it at entry and again as the last step before
-the commit that admits the work, inside that commit's transaction where there
-is one. A refusal comes before any claim, reservation, approval use, provider
+the admitting commit, inside its transaction where it has one: the iteration's approval compare-and-set and the consent commit run it inside their own writer transaction; the repo-change and legacy repair resumes and publication `execute` run it immediately before an awaited `resume_approved_job` or `claim_job`, and WorkBoard recovery immediately before its awaited `queue_job`/`claim_job`, so those checks are not inside the commit's transaction. A refusal comes before any claim, reservation, approval use, provider
 contact, process or GitHub write, and the work stays resumable. Work past its
 admitting commit runs to its own end even if the seam closes later, so a lost
 seam never spends an approval, quarantines a lane, holds capacity or leaves
@@ -1888,8 +1887,11 @@ route block, so it replaces the route block where repository Tasks are run.
 **Not yet built:** the provider stays in Python; a Cordis-owned seam is not
 re-activated on a child restart; the seam gates admission only, so work past
 its admitting commit (a claimed WorkBoard root, a committed iteration intent, a
-claimed publication) is not interrupted by a later seam loss; the cockpit does
-not render repository blocks.
+claimed publication, and an already-running repair root whose lease expired,
+which recovery re-enters while the seam is down) is not interrupted by a later
+seam loss; a check just before an awaited commit rather than inside its
+transaction leaves a window of that one await; the cockpit does not render
+repository blocks.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

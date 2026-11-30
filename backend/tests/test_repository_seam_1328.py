@@ -486,3 +486,97 @@ async def test_planning_with_repository_work_is_refused_before_any_group_or_cont
     with pytest.raises(BoardError) as refused:
         await planner.propose(None, None, task_input, descriptors, 1, "k")
     assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+
+
+# ------------------------------------------------------------------ last-step admission checks (review N1)
+
+class _PublicationJobs:
+    """The durable ledger as seen by publication ``execute``: consumption and claim are recorded, never done."""
+
+    def __init__(self):
+        self.resume_approved_job = AsyncMock(side_effect=AssertionError("approval consumed"))
+        self.claim_job = AsyncMock(side_effect=AssertionError("job claimed"))
+
+
+def _publication(monkeypatch, *, status, source_bound, close_in):
+    """A publication service whose collaborators are inert; the seam closes inside ``close_in``."""
+    from datetime import datetime, timedelta, timezone
+    from src.workflows import repo_publication as module
+    jobs = _PublicationJobs()
+    monkeypatch.setattr(module, "jobs", jobs)
+    preview = {"request": {"repair_job_id": "repair-1"}, "repair_binding": {"repository_ref": "repo"},
+               "tested_input": {"base_files": {}}, "connection_id": "c1", "connection_revision": 1,
+               "repository": "o/r", "github_consent": {}, "base_commit": "b" * 40}
+    current = {"job_id": "pub-1", "status": status, "revision": 3, "declared_authority": {"approval_id": "a1"},
+               "authority_digest": "d" * 64, "goal_id": "g", "goal_revision": 1, "budget_digest": "e" * 64}
+
+    def closing(value):
+        async def call(*args, **kwargs):
+            _block()
+            return value
+        return call
+
+    service = object.__new__(module.RepoPublicationService)
+    service.owned = closing(current) if close_in == "owned" else AsyncMock(return_value=current)
+    service.preview = lambda _current: preview
+    service.view = AsyncMock(return_value={"status": status})
+    approval = SimpleNamespace(id="a1", status="approved", expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    monkeypatch.setattr(module.approval_repository, "get",
+                        closing(approval) if close_in == "approval" else AsyncMock(return_value=approval))
+    monkeypatch.setattr("src.workflows.repo_repair_source.repository_publication_source_present",
+                        AsyncMock(return_value=source_bound))
+    if source_bound:
+        service.refresh_project_source = AsyncMock()
+        service.repair = AsyncMock(return_value=(preview["repair_binding"], preview["tested_input"], None, object()))
+        service.tested_runtime_current = AsyncMock()
+        connection = SimpleNamespace(id="c1", mode="active", revision=1)
+        service.adapter = SimpleNamespace(_get_connection_row=AsyncMock(return_value=connection),
+                                          get_connection=AsyncMock(return_value={"credential_configured": True}))
+        monkeypatch.setattr(module, "require_consent", closing(None))
+        monkeypatch.setattr(module, "SourceGit", lambda root: SimpleNamespace(root=root, head=lambda: "b" * 40))
+        monkeypatch.setattr(module, "file_manifest", lambda root: {})
+        monkeypatch.setattr(module, "equivalent", lambda *args: None)
+        monkeypatch.setattr(module, "PrepareRequest", lambda **fields: SimpleNamespace(**fields))
+    return service, jobs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,status,source_bound,close_in", [
+    ("source_bound_consumption", "awaiting_approval", True, "consent"),
+    ("plain_consumption", "awaiting_approval", False, "approval"),
+    ("claim", "queued", False, "owned"),
+])
+async def test_publication_execute_decides_the_seam_last_before_consuming_or_claiming(
+        monkeypatch, path, status, source_bound, close_in):
+    from src.execution.repo_publication import PublicationError
+    service, jobs = _publication(monkeypatch, status=status, source_bound=source_bound, close_in=close_in)
+    with pytest.raises(PublicationError) as refused:
+        await service.execute("pub-1", "p", "s")
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+    # The approval is unconsumed and the job stays awaiting approval or queued.
+    jobs.resume_approved_job.assert_not_awaited()
+    jobs.claim_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_repo_change_resume_decides_the_seam_last_before_consuming_the_approval(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from src.api import workflows
+    job = {"job_id": "j", "status": "awaiting_approval", "revision": 2, "declared_authority": {},
+           "owner": {"kind": "user", "principal_id": "p"}, "authority_digest": "d" * 64}
+    monkeypatch.setattr(workflows.durable_job_repository, "get_job", AsyncMock(return_value=job))
+    resume = AsyncMock(side_effect=AssertionError("approval consumed"))
+    monkeypatch.setattr(workflows.durable_job_repository, "resume_approved_job", resume)
+    approval = SimpleNamespace(status="approved", details_json="{}",
+                               expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+
+    async def closing_get(_approval_id):
+        _block()  # after the entry check, before the consumption
+        return approval
+
+    monkeypatch.setattr(workflows.approval_repository, "get", closing_get)
+    operator = SimpleNamespace(principal=SimpleNamespace(principal_id="p"), session_id="s")
+    with pytest.raises(HTTPException) as refused:
+        await workflows._run_repo_change_after_approval(job=job, operator=operator, approval_id="a")
+    assert refused.value.status_code == 503 and refused.value.detail["code"] == UNAVAILABLE_CODE
+    resume.assert_not_awaited()

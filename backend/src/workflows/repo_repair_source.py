@@ -1191,9 +1191,10 @@ async def _assert_repository_lane_available(*, db_factory):
 def _require_repository_capability() -> None:
     """#1328: new repository work starts only while the repository seam is active.
 
-    Called at entry and again as the last step before each commit that admits
-    work (the iteration's lane reservation and its approval compare-and-set,
-    the consent commit), inside that commit's transaction where there is one.
+    Called at entry, before the child wait is woken, before the lane is
+    reserved (just before its awaited reservation, not inside it), and inside
+    the writer transactions of the approval compare-and-set and of the consent
+    commit.
     A refusal therefore comes before any claim, reservation, approval use or
     contact: a proven pre-effect failure, and the job stays as it was. Work
     past that commit is admitted (``repository_seam_admitted``) and launches.

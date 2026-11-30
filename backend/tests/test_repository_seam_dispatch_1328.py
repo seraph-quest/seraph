@@ -27,8 +27,12 @@ def _open():
     repository_seam.phase, repository_seam.block = "unmanaged", None
 
 
-async def _approved_native_repair(client, async_db, tmp_path, monkeypatch):
-    """A WorkBoard repair root whose proposal is approved and resumed (queued for the dispatcher)."""
+async def _approved_native_repair(client, async_db, tmp_path, monkeypatch, *, before_resume=None):
+    """A WorkBoard repair root whose proposal is approved and resumed (queued for the dispatcher).
+
+    ``before_resume`` runs after the approval and before the legacy resume request;
+    the resume response is then returned instead of being asserted.
+    """
     from tests.test_repo_repair_local_vertical import _prepare_native_flow
     flow = await _prepare_native_flow(client, async_db, tmp_path, monkeypatch)
     job_id, packet = flow["job_id"], flow["packet"]
@@ -44,10 +48,14 @@ async def _approved_native_repair(client, async_db, tmp_path, monkeypatch):
     approved = await client.post(f"/api/approvals/{proposal['approval_id']}/approve",
                                  headers={"Origin": "http://localhost:3001"})
     assert approved.status_code == 200, approved.text
+    if before_resume is not None:
+        before_resume()
     resume = await client.post(f"/api/workflows/repo-repair/{job_id}/resume", json={
         "expected_job_revision": int(pending["revision"]), "expected_proposal_revision": int(proposal["revision"]),
         "proposal_id": proposal["proposal_id"], "approval_id": proposal["approval_id"],
         "idempotency_key": "seam-resume"}, headers={"Origin": "http://localhost:3001"})
+    if before_resume is not None:
+        return flow, proposal, resume
     assert resume.status_code == 200, resume.text
     return flow, proposal
 
@@ -101,3 +109,90 @@ async def test_an_approved_repair_waits_untouched_while_the_seam_is_down_and_re_
     assert {"repo-repair-execution-reservation", "approved", "executor_dispatch_reserved"} <= phases
     assert final["status"] != "unknown_external_effect"
     assert final["failure_reason"] != "repository_capability_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_a_freshly_admitted_repair_is_deferred_at_its_first_link_and_claim(
+        client, async_db, tmp_path, monkeypatch):
+    """Gate: the link-and-claim step, after admission and the board link, before the first claim."""
+    from sqlmodel import select
+    from src.db.models import RepoRepairSourcePacket, WorkBoardAttempt
+    from src.work_board.repository import WorkBoardRepository
+    from src.workflows.job_runtime import durable_job_repository
+    from tests.test_repo_repair_local_vertical import _prepare_native_flow
+    real_link = WorkBoardRepository.link_attempt_workflow_run
+    queued_revisions = {}
+
+    async def link_then_close(self, *args, **kwargs):
+        # Admission already decided (seam open); the seam is lost right after the board link.
+        linked = await real_link(self, *args, **kwargs)
+        _block()
+        return linked
+
+    real_queue = durable_job_repository.queue_job
+
+    async def recording_queue(job_id, **kwargs):
+        queued = await real_queue(job_id, **kwargs)
+        queued_revisions[job_id] = queued["revision"]
+        return queued
+
+    from src.work_board.dispatcher import WorkBoardDispatcher
+    real_admit = WorkBoardDispatcher._admit_execute_direct
+    outcomes = []
+
+    async def recording_admit(self, *args, **kwargs):
+        outcome = await real_admit(self, *args, **kwargs)
+        outcomes.append(dict(outcome))
+        return outcome
+
+    monkeypatch.setattr(WorkBoardDispatcher, "_admit_execute_direct", recording_admit)
+    monkeypatch.setattr(WorkBoardRepository, "link_attempt_workflow_run", link_then_close)
+    monkeypatch.setattr(durable_job_repository, "queue_job", recording_queue)
+    flow = await _prepare_native_flow(client, async_db, tmp_path, monkeypatch, first_pass_only=True)
+    monkeypatch.setattr(durable_job_repository, "queue_job", real_queue)
+    monkeypatch.setattr(WorkBoardRepository, "link_attempt_workflow_run", real_link)
+    async with async_db() as db:
+        attempt = (await db.execute(select(WorkBoardAttempt).where(
+            WorkBoardAttempt.task_id == flow["high_task_id"]))).scalars().first()
+        packets = (await db.execute(select(RepoRepairSourcePacket).where(
+            RepoRepairSourcePacket.work_board_task_id == flow["high_task_id"]))).scalars().all()
+    job_id = str(attempt.workflow_run_id)
+    assert [item.get("deferred") for item in outcomes] == [True]
+    root = await durable_job_repository.get_job(job_id)
+    # Deferred: the linked root is queued at the revision queueing gave it, never claimed,
+    # inspected or contacted.
+    assert root["status"] == "queued" and root["revision"] == queued_revisions[job_id]
+    assert int(root.get("attempt_count") or 0) == 0 and not (root.get("lease") or {}).get("owner")
+    assert packets == [] and not flow["transport_calls"]
+    # Once the seam is active the same root is claimed and prepared for code-egress review.
+    _open()
+    await flow["dispatcher"].run_pass()
+    resumed = await durable_job_repository.get_job(job_id)
+    assert resumed["status"] == "paused" and resumed["revision"] > root["revision"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_the_legacy_repair_resume_decides_the_seam_last_before_consuming_the_approval(
+        client, async_db, tmp_path, monkeypatch):
+    """Gate: the legacy ``/repo-repair/{id}/resume`` handler, right before ``resume_approved_job``."""
+    from src.api import workflows
+    from src.approval.repository import approval_repository
+    from src.workflows.job_runtime import durable_job_repository
+    real_get = approval_repository.get
+
+    def install():
+        async def closing_get(approval_id):
+            # The route gate already passed (seam open); the seam is lost inside the handler.
+            _block()
+            return await real_get(approval_id)
+        monkeypatch.setattr(workflows.approval_repository, "get", closing_get)
+
+    flow, proposal, resume = await _approved_native_repair(client, async_db, tmp_path, monkeypatch,
+                                                            before_resume=install)
+    monkeypatch.setattr(workflows.approval_repository, "get", real_get)
+    assert resume.status_code == 503, resume.text
+    assert resume.json()["detail"]["code"] == "repository_capability_unavailable"
+    assert (await real_get(proposal["approval_id"])).status == "approved"
+    assert (await durable_job_repository.get_job(flow["job_id"]))["status"] == "awaiting_approval"

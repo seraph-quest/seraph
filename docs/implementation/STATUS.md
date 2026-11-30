@@ -561,9 +561,9 @@ execution, repair proposals, source publication and their recovery), which has
 no process-lifetime start or stop, so the seam has no provider hook.
 
 The seam decides **admission**. Each owner checks it at entry and again as the
-last step before the commit that admits the work (inside that commit's
-transaction where there is one), so a refusal comes before any claim,
-reservation, approval use, provider contact, process or GitHub write and the
+last step before the admitting commit, inside its transaction where it has one:
+the iteration's approval compare-and-set and the consent commit run it inside their own writer transaction; the repo-change and legacy repair resumes and publication `execute` run it immediately before an awaited `resume_approved_job` or `claim_job`, and WorkBoard recovery immediately before its awaited `queue_job`/`claim_job`, so those checks are not inside the commit's transaction. A refusal at any of these comes before any claim,
+reservation, approval use, provider contact, process or GitHub write, and the
 work stays resumable. Work past its admitting commit runs to its own end even
 if the seam closes later: a lost seam never spends an approval, quarantines a
 lane, holds capacity or leaves `unknown_external_effect`. When the seam is not
@@ -606,7 +606,11 @@ its three lifespan steps. Partial because:
   transition or a restart re-activates it;
 - the seam gates admission only: work past its admitting commit (a claimed
   WorkBoard root, a committed iteration intent, a claimed publication) is not
-  interrupted by a later seam loss;
+  interrupted by a later seam loss. That includes an already-running repair
+  root whose lease expired: recovery re-enters it while the seam is down, as
+  admitted work;
+- a check that runs just before an awaited commit rather than inside its
+  transaction leaves a window of that one await;
 - the cockpit does not render repository blocks beyond the 503's code.
 
 See the

@@ -15,9 +15,13 @@ hook: activation decides only whether new repository work may start.
 
 **Admission, not interruption.** The seam decides whether new repository
 work is admitted. Each owner decides it at entry and again as the last step
-before the commit that admits the work: the claim, the capacity reservation,
-the approval compare-and-set, the consent commit. Where that commit is a
-transaction, the check runs inside it. A refusal therefore comes before any
+before the admitting commit, inside its transaction where it has one: the
+iteration's approval compare-and-set and the consent commit check inside
+their writer; the resumes, publication ``execute`` and WorkBoard
+link-and-claim and recovery check immediately before an awaited
+``resume_approved_job``, ``queue_job`` or ``claim_job``, not inside it. An
+already-running repair root whose lease expired is re-entered by recovery as
+admitted work. A refusal therefore comes before any
 claim, reservation, approval use, provider contact, process or remote write:
 a proven pre-effect failure that leaves the work resumable. Work past its
 admitting commit is admitted (a sandbox job carries

@@ -189,6 +189,12 @@
       "required": true,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.browser.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

@@ -16,6 +16,7 @@ from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMA
                                          register_cutover_domain, run_boot_cutover, transition_domain)
 from src.runtime_plugins.interfaces import InterfaceGate, interface_gate, route_domain
 from src.runtime_plugins.ownership import (DOMAIN_PROVIDERS, DOMAINS, HTTP_DOMAIN, INTERFACE_DOMAINS,
+                                           PRE_OPTIONAL_DOMAINS,
                                            PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, SETTINGS_DOMAIN,
                                            WEBSOCKET_DOMAIN, CompositionBindingError, _checked_row,
                                            ensure_provider_column_sync, introduce_interface_domains_sync,
@@ -26,8 +27,10 @@ from src.runtime_plugins.trust import DOMAIN_BUNDLES, PIN_REFUSED_REASON, TRUST_
 # ------------------------------------------------------------------ tables
 
 def test_the_interface_rows_are_the_next_chained_step_and_python_host_is_pinned():
-    assert DOMAINS[-4:] == (PYTHON_HOST_DOMAIN, SETTINGS_DOMAIN, HTTP_DOMAIN, WEBSOCKET_DOMAIN)
-    assert DOMAINS[:-4] == PRE_INTERFACE_DOMAINS
+    # The #1208 step's result is the base the #1327 optional domains are added onto.
+    assert PRE_OPTIONAL_DOMAINS == (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, SETTINGS_DOMAIN, HTTP_DOMAIN,
+                                   WEBSOCKET_DOMAIN)
+    assert DOMAINS[:len(PRE_OPTIONAL_DOMAINS)] == PRE_OPTIONAL_DOMAINS
     assert is_pinned_domain(PYTHON_HOST_DOMAIN) and DOMAIN_BUNDLES[PYTHON_HOST_DOMAIN] == TRUST_BUNDLE
     assert {DOMAIN_BUNDLES[domain] for domain in INTERFACE_DOMAINS} == {"seraph-cockpit"}
     assert not any(is_pinned_domain(domain) for domain in INTERFACE_DOMAINS)
@@ -37,12 +40,16 @@ def test_the_interface_rows_are_the_next_chained_step_and_python_host_is_pinned(
 
 def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_host():
     order = [entry.domain for entry in cutover_manifest()]
-    assert order[-3:] == [SETTINGS_DOMAIN, HTTP_DOMAIN, WEBSOCKET_DOMAIN]
-    assert order.index("seraph.dispatch.v1") < order.index(SETTINGS_DOMAIN)
+    # Looked up by id, never by position: later slices append their domains after the interfaces.
+    assert order.index("seraph.dispatch.v1") < order.index(SETTINGS_DOMAIN) < order.index(HTTP_DOMAIN) < order.index(
+        WEBSOCKET_DOMAIN)
     prerequisites = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert prerequisites[HTTP_DOMAIN] == (SETTINGS_DOMAIN,) and prerequisites[WEBSOCKET_DOMAIN] == (HTTP_DOMAIN,)
     # Review B1 on #1351: boot never cuts an interface over; only an explicit operator transition does.
-    assert OPERATOR_ONLY_DOMAINS == set(INTERFACE_DOMAINS) and not OPERATOR_ONLY_DOMAINS & PROOF_GATED_DOMAINS
+    # Exactly the interfaces plus the optional capability seams (#1327); nothing else is operator-only.
+    from src.runtime_plugins.ownership import CAPABILITY_SEAM_DOMAINS
+    assert OPERATOR_ONLY_DOMAINS == {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS}
+    assert not OPERATOR_ONLY_DOMAINS & PROOF_GATED_DOMAINS
     assert PYTHON_HOST_DOMAIN not in order
     with pytest.raises(CompositionBindingError) as refused:
         register_cutover_domain(PYTHON_HOST_DOMAIN)
@@ -100,7 +107,7 @@ def test_a_pre_1208_install_gains_the_provider_column_and_four_audited_rows_once
             "FROM runtime_composition_states"))}
         events = _introduced(connection)
     engine.dispose()
-    assert set(rows) == set(DOMAINS)
+    assert set(rows) == set(PRE_OPTIONAL_DOMAINS)
     for domain in (PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS):
         assert rows[domain] == ("legacy", 1, legacy_composition_digest(domain), "ready", None, "python")
     # Existing owners keep owner, epoch, digest and state; they read as the reviewed python provider.

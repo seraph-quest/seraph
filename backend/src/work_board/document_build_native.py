@@ -590,9 +590,11 @@ class DocumentBuildClaim:
             if error.code == "document_build_metadata_headroom_full":
                 raise DocumentBuildPreclaimHeld(self, error.code) from None
             raise
-        # #1330: the documents seam decides in this claim writer, after its last
-        # await and before any reservation: a closed seam leaves the child queued
-        # (a no-contact wait) with no claim, fence, capacity or writer consumed.
+        # #1330 admission semantics: the documents seam decides once, here in the
+        # claim writer after its last await and before any reservation. A closed
+        # seam leaves the child queued (a no-contact wait) with no claim, fence,
+        # capacity or writer consumed; an admitted claim runs its renderer to the
+        # end even if the seam closes later.
         from src.runtime_plugins import documents as documents_capability
         if not documents_capability.available():
             raise DocumentBuildPreclaimHeld(self, documents_capability.UNAVAILABLE_CODE)
@@ -916,10 +918,6 @@ async def invoke(principal, job_id, fencing_token, inputs):
     producer = None
     try:
         wire = {key: capacity[key] for key in ("job_id", "input_digest", "generation", "nonce")}
-        # #1330: the last documents-seam check, synchronous and with no await
-        # before the spawn below, so a closed seam never launches a renderer.
-        from src.runtime_plugins import documents as documents_capability
-        documents_capability.require()
         process = await asyncio.create_subprocess_exec(sys.executable, "-I",
             str(Path(__file__).with_name("document_compare_supervisor.py")), str(parent_fd),
             sources.canonical(wire).decode(), str(deadline.timestamp()), "document-build",

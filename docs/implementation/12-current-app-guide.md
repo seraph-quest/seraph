@@ -1848,16 +1848,19 @@ row; an older binary rejects it (forward-only).
 | Role | Provider (unchanged Python mechanism) | Consumer check |
 | --- | --- | --- |
 | `read` | `DocumentService.parse` and the confined read child | `documents.require()` before the capacity lock or any child; `read()` records the existing `blocked`/`not_launched` outcome |
-| `compare` | `document_compare_native.execute`, its supervisor and compare child; `document_compare_control.retry` | `require()` after admission and before any claim, `document-capacity` checkpoint or child, again synchronously right before the spawn; `retry` refuses before any read or write, so its single allowance is never spent |
-| `render` | `document_build_native.invoke`, the build child under the same supervisor | `DocumentBuildClaim` refuses inside the claim writer, after its last await and before any reservation (`DocumentBuildPreclaimHeld`: the child stays queued as a no-contact wait); `invoke` re-checks synchronously right before the renderer spawn |
+| `compare` | `document_compare_native.execute`, its supervisor and compare child; `document_compare_control.retry` | `require()` before the job is queued and again inside the claim writer, before the `document-capacity` checkpoint; `retry` refuses before any read or write and again in its writer, so its single allowance is never spent |
+| `render` | `document_build_native.invoke`, the build child under the same supervisor | `DocumentBuildClaim` refuses inside the claim writer, after its last await and before any reservation (`DocumentBuildPreclaimHeld`: the child stays queued as a no-contact wait) |
+
+**Admission semantics** (as the repository seam): the seam decides once, as
+the last step before the commit that admits the work (a claim, a reservation, a
+retry allowance), inside that transaction where there is one. Every refusal
+comes before any spend and is never recorded as unknown; work past its
+admitting commit runs to the end even if the seam closes later (Partial: admitted
+work is not interrupted by a later seam loss).
 
 The `document_prepare` and `document_build` descriptors stay stable whatever the
 seam says, so no general task's tool-set digest changes and the build preview
 keeps serving; `document_prepare` is a private readback that launches nothing.
-A seam that closes after a build or compare claim and before the spawn is
-refused at the spawn (no child), but is not yet recorded as proven pre-effect:
-the claimed child keeps its capacity marker and the general-task step is
-retained as unknown, as for any other post-claim pre-launch failure.
 
 `documents.require()` maps the shared `CapabilityUnavailable` onto the existing
 `BoardError("documents_capability_unavailable", status_code=503)` with

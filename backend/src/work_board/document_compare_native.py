@@ -338,8 +338,8 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
             or projection["declared_authority"]!=spec.declared_authority):
             raise BoardError("document_admission_drift","The original native admission changed")
     if admission_only or projection["status"]=="succeeded":return {**projection,"admission_only":admission_only,"job_id":spec.identity.job_id}
-    # #1330: a fresh compare child launches only while the documents seam is
-    # active; raised before any claim, capacity checkpoint or child.
+    # #1330 admission semantics: refused before any queue, claim, capacity
+    # checkpoint or child; decided again inside the claim writer below.
     from src.runtime_plugins import documents as documents_capability
     documents_capability.require()
     # Existing child identity always requires exact actual witness before a
@@ -359,6 +359,9 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
     async def claim(db,run):
         await current(db,task,attempt,run,staged)
         await assert_capacity(db, snapshot=capacity_snapshot, run=run)
+        # The admitting decision: synchronous, after the writer's last await and
+        # before the capacity checkpoint. An admitted claim runs to the end.
+        documents_capability.require()
         history=json.loads(run.checkpoint_receipts_json)
         history.append({"checkpoint_id":"document-capacity","payload":binding,"safe":True})
         run.checkpoint_receipts_json=canonical(history).decode();await db.flush()
@@ -386,9 +389,6 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
         child_binding={key:binding[key] for key in ("job_id","input_digest","generation","nonce")}
         await stage_current(jobs,task,attempt,inputs)
         require_launch_window(spec.deadline_at)
-        # #1330: a second, synchronous seam check with no await before the spawn;
-        # a refusal takes the same pre-child path as require_launch_window.
-        documents_capability.require()
         process=await asyncio.create_subprocess_exec(sys.executable,"-I",str(Path(__file__).with_name("document_compare_supervisor.py")),str(parent),canonical(child_binding).decode(),
             str(spec.deadline_at.timestamp()),
             pass_fds=(parent,),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,limit=512*1024+4096)

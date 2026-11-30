@@ -555,20 +555,22 @@ the additive optional-domain rule, and one `CapabilitySeam` registered in
 audit events and `capability_runtime` status entry as the browser seam. Every
 documents row of the #1205 source inventory is owned by it (no documents gap
 remains). The `read`, `compare` and `render` provider roles stay the unchanged
-Python mechanism. When the seam is not active:
+Python mechanism. The seam uses admission semantics, as the repository seam
+does: it decides once, as the last step before the commit that admits the work
+(inside that transaction where there is one), so every refusal comes before any
+claim, reservation or allowance is spent and nothing is recorded as unknown.
+When the seam is not active:
 - `/api/documents/*` answers the shared typed 503, except every `GET`, retiring
   a build, deleting a source and reconciling a reader or upload, which keep
   serving;
 - `DocumentService.parse` refuses a new read child, and
   `document_compare_native.execute` a fresh compare child, with a typed 503
   `documents_capability_unavailable` (its domain, state, reason and fix) before
-  any capacity, claim or child (compare also re-checks synchronously right
-  before its spawn);
+  any capacity, claim or child (compare decides again inside its claim writer);
 - a compare retry refuses before any read or write, so the single retry
   allowance is never spent;
 - a queued `document_build` child is refused inside its claim writer and stays
-  queued as a no-contact wait (no claim, fence, capacity or effect); the
-  renderer launch re-checks synchronously right before its spawn.
+  queued as a no-contact wait (no claim, fence, capacity or effect).
 
 The `document_prepare`/`document_build` descriptors stay stable, so no general
 task's tool-set digest changes and the build preview keeps serving.
@@ -583,11 +585,8 @@ readiness-only Cordis plugin is `required: false`. Partial because:
   a running child), and the upload-profile probe runs whatever the seam says;
 - a live owner transition does not drain a child that is already running (only
   new launches switch);
-- a seam that closes after a build or compare claim and before its spawn is
-  refused at the spawn (no child launches), but that refusal is not yet recorded
-  as proven pre-effect: the claimed child keeps its capacity marker and the
-  general-task step is retained as unknown, as for any other post-claim
-  pre-launch failure;
+- admitted work is not interrupted by a later seam loss: a build or compare
+  claimed before the seam closed still launches its child and runs to the end;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the

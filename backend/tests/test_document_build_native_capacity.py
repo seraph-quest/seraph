@@ -696,16 +696,16 @@ async def test_a_queued_build_child_with_the_documents_seam_down_waits_and_never
         service.stop(); registry.stop()
 
 
-async def test_a_seam_closed_between_claim_and_launch_never_spawns_the_renderer(
+async def test_an_admitted_build_runs_to_the_end_when_the_seam_closes_after_its_claim(
         accounting_db, monkeypatch, forbid_external_inference, build_admission_lifecycle):
-    """#1330 B1: a hook closes the seam after the claim, inside invoke and before
-    the spawn; the synchronous launcher check refuses with the typed code and
-    no renderer process is created."""
+    """#1330 admission semantics: the seam decides once, inside the claim writer.
+    A hook closes the seam after the claim, inside invoke before the spawn; the
+    admitted renderer still launches and the run completes normally, never
+    unknown_external_effect (later seam loss does not interrupt admitted work)."""
     import asyncio as aio
-    from src.runtime_plugins.documents import UNAVAILABLE_CODE
     from src.work_board.general_task_native import run_native_step
-    from src.work_board.repository import BoardError
     from src.work_board import dispatcher as dispatch_module
+    from src.runtime_plugins.documents import documents_seam
     _token, operator, owner, goal = await setup(accounting_db, monkeypatch)
     await build_admission_lifecycle.start()
     registry = ToolRegistry(); registry.start()
@@ -722,19 +722,21 @@ async def test_a_seam_closed_between_claim_and_launch_never_spawns_the_renderer(
             await _close_documents_seam()
         return scoped
     monkeypatch.setattr(native, "invocation_scope", closing_scope)
+    real_spawn = aio.create_subprocess_exec
 
-    async def no_spawn(*args, **kwargs):
-        spawned.append(args)
-        raise AssertionError("the renderer must not launch after the seam closed")
-    monkeypatch.setattr(aio, "create_subprocess_exec", no_spawn)
+    async def recorded_spawn(*args, **kwargs):
+        spawned.append(documents_seam.evaluate() is not None)
+        return await real_spawn(*args, **kwargs)
+    monkeypatch.setattr(aio, "create_subprocess_exec", recorded_spawn)
     try:
         binding, _identifier = await admitted_build(accounting_db, service, dispatcher, operator, owner, goal, "seam-race")
-        with pytest.raises(BoardError) as refused:
-            await run_native_step(service, dispatcher.jobs, binding, child_owner="seam-race-child",
-                                  principal=operator.principal)
-        assert refused.value.code == UNAVAILABLE_CODE and refused.value.status_code == 503
-        assert closed == [True] and spawned == []
+        await run_native_step(service, dispatcher.jobs, binding, child_owner="seam-race-child",
+                              principal=operator.principal)
+        # The renderer launched while the seam was already closed: admitted work runs to the end.
+        assert closed == [True] and spawned == [True]
         child = await dispatcher.jobs.get_job(binding.invocation_id)
-        assert not any(item.get("checkpoint_id") == "document-child" for item in child["checkpoints"])
+        assert child["status"] in {"succeeded", "degraded"}, child["status"]
+        assert child["status"] != "unknown_external_effect"
+        assert not any(item.get("status") == "unknown" for item in child["effects"])
     finally:
         service.stop(); registry.stop()

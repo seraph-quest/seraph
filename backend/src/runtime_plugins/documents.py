@@ -19,6 +19,13 @@ for status only. Its startup upload-profile probe
 runs whatever the seam says: it reads no document and launches no document
 child, it only reports ``upload_profile`` readiness.
 
+**Admission semantics** (as the repository seam, #1328): the seam decides
+once, as the last step before the commit that admits the work (a claim, a
+reservation, a retry allowance); where that commit runs in a transaction the
+check is inside it, after its last await. Every refusal therefore comes before
+any spend and is never recorded as unknown. Work past its admitting commit runs
+to the end even if the seam closes later.
+
 Consumers, each gated on the seam (a never-attached seam serves as before):
 
 * the ``/api/documents/*`` routes (``CapabilitySeamMiddleware``: the shared
@@ -26,17 +33,16 @@ Consumers, each gated on the seam (a never-attached seam serves as before):
   ``EXEMPT_ROUTES``;
 * ``DocumentService.parse``: a new read child (``require``, a 503
   ``BoardError``) before any capacity or child;
-* ``document_compare_native.execute``: a fresh compare child, before any
-  claim, capacity checkpoint or child, and again synchronously immediately
-  before the spawn; admission-only and already-succeeded roots answer as
-  before;
-* ``document_compare_control.retry``: before any read or write, so a closed
-  seam never spends the single retry allowance;
+* ``document_compare_native.execute``: a fresh compare child, before it is
+  queued and again inside the claim writer before the capacity checkpoint;
+  admission-only and already-succeeded roots answer as before;
+* ``document_compare_control.retry``: before any read or write and again in its
+  writer before the update, so a closed seam never spends the single retry
+  allowance;
 * the ``document_build`` render child: inside the claim writer
   (``DocumentBuildClaim``), after its last await and before any reservation,
   so a queued child stays queued as a no-contact wait
-  (``DocumentBuildPreclaimHeld``); and synchronously immediately before the
-  renderer spawn in ``document_build_native.invoke``.
+  (``DocumentBuildPreclaimHeld``); an admitted claim launches its renderer.
 
 The task descriptors (``document_prepare``, ``document_build``) stay stable
 whatever the seam says, so the general tasks' tool-set digest never changes;

@@ -221,7 +221,7 @@ function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
       continue;
     }
 
-    if (RULE.test(line) && !LIST_ITEM.test(line)) {
+    if (RULE.test(line)) {
       flush();
       blocks.push(<hr key={key} />);
       cursor += 1;

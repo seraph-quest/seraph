@@ -91,9 +91,10 @@ describe("Markdown", () => {
   });
 
   it("renders block quotes and rules", () => {
-    const root = renderMarkdown("> quoted **text**\n> second line\n\n---\n\nend");
+    const root = renderMarkdown("> quoted **text**\n> second line\n\n---\n\nmiddle\n\n* * *\n\nend");
     expect(root.querySelector("blockquote strong")).toHaveTextContent("text");
-    expect(root.querySelector("hr")).not.toBeNull();
+    expect(root.querySelectorAll("hr")).toHaveLength(2);
+    expect(root.querySelector("ul")).toBeNull();
   });
 
   it("keeps a very long paragraph literal instead of scanning it for inline marks", () => {

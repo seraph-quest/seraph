@@ -79,19 +79,10 @@ async def run_screenshot_folder_analysis() -> None:
             },
         )
         return
-    # #1209: only while the observer plugin runs the screenshot-folder adapter.
+    # #1209: only while the observer plugin runs the screenshot-folder adapter; a refusal
+    # is recorded once in the job status with its fix, never logged per tick.
     from src.runtime_plugins.adapters import adapter_gate
-    refused = await adapter_gate.admit("screenshot_folder")
-    if refused is not None:
-        logger.info("screenshot_folder_analysis: skipped; %s", refused[0])
-        await log_scheduler_job_event(
-            job_name="screenshot_folder_analysis",
-            outcome="skipped",
-            details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
-                "reason": refused[0],
-            },
-        )
+    if await adapter_gate.refuse_job("screenshot_folder_analysis", "screenshot_folder") is not None:
         return
     timeout_seconds = 0.0
     try:

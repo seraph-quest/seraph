@@ -294,6 +294,21 @@ async def record_ok(job_id: str, *, only_source: str | None = None, clear_states
     return clears and not write.stale
 
 
+async def clear_source(job_id: str, source: str, *, states: tuple[str, ...] = ("blocked", "disabled")) -> bool:
+    """Clear a ``states`` record written by ``source`` (to ``ok``); touch nothing else. Return whether it cleared.
+
+    Unlike ``record_ok`` it never stamps a success: an optional adapter (#1209)
+    clears only its own block when its tick is admitted, before the job runs.
+    """
+    now = _iso(_now())
+    async with _Write(job_id, None) as write:
+        row = write.row
+        if row is None or row.state not in states or row.source != source:
+            return False
+        write.put(state="ok", reason_code="", recovery=None, since=now, notified_for=None)
+    return not write.stale
+
+
 async def record_missed(job_id: str) -> None:
     """APScheduler dropped a fire past its misfire grace; a block stays the more specific record."""
     now = _iso(_now())
@@ -306,13 +321,15 @@ async def record_missed(job_id: str) -> None:
                   since=row.since if same else now, last_attempt_at=now)
 
 
-async def record_disabled(job_id: str, reason: str, recovery: str, *, epoch: int | None = None) -> None:
-    """The operator disabled this work (``SCHEDULER_ENABLED=false``): visible, never blocked, never notified."""
+async def record_disabled(job_id: str, reason: str, recovery: str, *, epoch: int | None = None,
+                          source: str = SOURCE_LIFECYCLE) -> None:
+    """The operator disabled this work (``SCHEDULER_ENABLED=false``, or an optional adapter it did not
+    select or consent to, #1209): visible, never blocked, never notified."""
     now = _iso(_now())
     async with _Write(job_id, epoch) as write:
         row = write.row
         same = row is not None and row.state == "disabled" and row.reason_code == reason
-        write.put(state="disabled", reason_code=reason, recovery=recovery, source=SOURCE_LIFECYCLE,
+        write.put(state="disabled", reason_code=reason, recovery=recovery, source=source,
                   since=row.since if same else now, last_attempt_at=now, notified_for=None)
 
 
@@ -348,6 +365,7 @@ async def status_row(job_id: str) -> dict[str, Any] | None:
                                              "audited_at": row.audited_at, "activity_at": row.activity_at}
 
 
-__all__ = ["DOMAIN_KEY_PREFIX", "SOURCE_GUARDIAN", "SOURCE_INFERENCE", "SOURCE_LIFECYCLE", "STATES", "domain_key",
+__all__ = ["DOMAIN_KEY_PREFIX", "SOURCE_GUARDIAN", "SOURCE_INFERENCE", "SOURCE_LIFECYCLE", "STATES", "clear_source",
+           "domain_key",
            "legacy_status_path", "record_blocked", "record_disabled", "record_missed", "record_ok", "record_run",
            "record_skip", "status_row", "statuses"]

@@ -373,33 +373,40 @@ OWNERS = (*OWNERS,
         "src.api.ws:_await_authorized": "background_task"}),
 )
 # #1209 optional adapter interfaces (``runtime_plugins.adapters``): required: false.
-# Their routes are served, and their adapter jobs run, only while the domain is
-# active; each adapter additionally runs only while its own consent is current.
-# The lifespan's context-manager steps are the observer's in-process context
-# state, run whatever the profile (a headless boot keeps them, inert).
+# Gated: these rows are served (routes) or run (the screenshot-folder jobs) only
+# while their domain is active; each adapter additionally runs only while its own
+# consent is current.
 OWNERS = (*OWNERS,
     *_owned("seraph.observer.v1", "seraph-edge", {
            "src.api.observer:router": "router", "src.api.selected_context:router": "router",
            # The daemon-pairing consent read, off the event loop (#1209).
            "src.runtime_plugins.adapters:_daemon_ingest_consent": "thread",
-           "src.observer.manager:ContextManager.refresh": "background_task",
            "src.observer.local_capture_upload:_enforce_store_cap": "thread",
            "src.observer.local_capture_upload:ingest_local_capture": "thread",
            "src.observer.screenshot_folder_source:build_image_observation": "thread",
            "src.observer.screenshot_folder_source:scan_screenshot_folder": "thread",
            "src.observer.screenshot_semantic_analysis:_analyze_with_near_tee": "thread",
-           "src.observer.sources.calendar_source:gather_calendar": "thread",
            "src.scheduler.jobs.screenshot_folder_analysis:run_screenshot_folder_analysis": "background_task",
-           "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread",
            "src.workflows.selected_context_runtime:upload": "background_task thread",
            "src.workflows.selected_context_runtime:discard": "thread",
-           "src.workflows.selected_context_runtime:inspect": "thread",
-           f"{_JOB}screen_cleanup]": "scheduler_job",
+           "src.workflows.selected_context_runtime:inspect": "thread"}),
+    # Owned, NOT YET GATED (#1360): these run whatever seraph.observer.v1's state
+    # (a headless or degraded boot still runs them): the calendar context source
+    # (gather_calendar), ContextManager.refresh and the lifespan's context-manager
+    # refresh and mode-loading steps, and the screen retention job (screen_cleanup).
+    *_owned("seraph.observer.v1", "seraph-edge", {
+           "src.observer.sources.calendar_source:gather_calendar": "thread",
+           "src.observer.manager:ContextManager.refresh": "background_task",
            f"{_LS}context_manager.refresh]": "lifespan_step",
            **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
-              for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")}}),
+              for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")},
+           f"{_JOB}screen_cleanup]": "scheduler_job",
+           "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
     *_owned("seraph.channels.v1", "seraph-channels", {"src.api.telegram:router": "router"}),
-    *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}adapter_gate.attach]": "lifespan_step",
+    # The gate itself: begun first in the lifespan (the boot window refuses adapter jobs),
+    # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
+    *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",
+                                                f"{_LS}adapter_gate.attach]": "lifespan_step",
                                                 f"{_LS}adapter_gate.detach]": "lifespan_step"}),
 )
 _CAP = "seraph-capabilities"

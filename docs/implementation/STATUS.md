@@ -497,14 +497,22 @@ Two owner rows are added once, audited, onto the exact post-#1208 inventory:
 `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
 (`seraph-channels`). Their Cordis plugins are readiness-only and
 `required: false`, and both domains are operator-only in the cutover manifest,
-so boot never moves them. The observer domain fronts native daemon ingest, the
+so boot never moves them. The observer domain fronts native daemon ingest
+(including paired-edge capture ingest under `/api/nodes/edge/`), the
 screenshot-folder ingest and analysis jobs, `/api/observer/*` and the
-selected-text routes; the channel domain fronts `/api/telegram/*` (status and
-revocation are never gated). An adapter runs only while its domain is active
+selected-text routes; the channel domain fronts `/api/telegram/*`. Status and
+every consent-withdrawal route (Telegram and paired-device revoke, clear and
+expire, `POST /api/settings/screen-analysis/disable`) are never gated, by this
+gate or the #1208 interface gate. An adapter runs only while its domain is active
 (profile bundle, ready owner row, Cordis proof for a Cordis owner) and its own
 durable consent is current: the daemon's paired-edge pairing, the
-screenshot-folder ingest row, and Telegram's pairing and `telegram_transit`
-consent. Consent is only read, never granted, so a revocation keeps the
+screenshot-folder ingest row (on by default, so a default-on toggle), and
+Telegram's pairing and `telegram_transit` consent. Only the screenshot-folder
+jobs call `admit()`; Telegram and daemon consent stay enforced by their
+existing handlers. The gate is pending from the start of the lifespan and
+attached before the scheduler starts, so no tick in the boot window runs an
+undecided adapter; a refused tick is recorded once in the #1025 job status
+with its fix, not logged per tick. Consent is only read, never granted, so a revocation keeps the
 adapter inactive across a restart. A lost Cordis child, a blocked owner row or
 an unreadable consent store degrades only that domain or adapter: its routes
 answer the shared typed 503 and its jobs skip, while chat, settings, the
@@ -514,9 +522,10 @@ with its fix. The #1205 inventory rows for these adapters are owned. Partial
 because:
 - the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
   are not yet adapters of `seraph.channels.v1`;
-- the observer's context-manager lifespan steps, the calendar context source
-  and the screen retention job are owned in the inventory but still run
-  whatever the domain's state;
+- owned in the inventory but **not yet gated** (#1360): the calendar context
+  source (`gather_calendar`), `ContextManager.refresh` and the lifespan's
+  context-manager steps, and the screen retention job (`screen_cleanup`); they
+  run whatever the domain's state;
 - a failure inside a running adapter is recorded by its job, not yet reported
   in `adapter_runtime`;
 - the Cordis plugin set is still the one fixed `profile.json`, so `headless`

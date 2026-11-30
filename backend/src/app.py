@@ -703,6 +703,10 @@ async def _reconcile_operator_auth_mode() -> None:
 @asynccontextmanager
 async def _lifespan_services(app: FastAPI):
     """Start and stop the services; their ``.stop()`` calls run with the gate open."""
+    # #1209: from here until the adapter gate is attached, an optional adapter's job is refused
+    # in this process (the boot window), never admitted by an undecided gate.
+    from src.runtime_plugins.adapters import adapter_gate as _boot_adapter_gate
+    _boot_adapter_gate.begin()
     # The provider worker's activation already ran init_db (#1024), so the
     # #1161 auth-mode reconcile runs here, against the open state gate.
     await _reconcile_operator_auth_mode()
@@ -903,6 +907,20 @@ async def _lifespan_services(app: FastAPI):
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
+                    # #1209: the optional observer and channel adapters are decided right after
+                    # the boot cutover and before any scheduler tick can run (the screenshot
+                    # jobs consult this gate), only where consented; a failure degrades them
+                    # and nothing else.
+                    from src.runtime_plugins.adapters import adapter_gate
+                    from src.runtime_plugins.profiles import booted_profile
+                    booted = booted_profile()
+                    adapter_status = await adapter_gate.attach(
+                        cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                    for status in (*adapter_status["domains"], *adapter_status["adapters"]):
+                        if status.get("state") == "degraded":
+                            logging.getLogger(__name__).warning(
+                                "Runtime adapter %s degraded (%s)", status.get("adapter") or status.get("domain"),
+                                status.get("reason"))
                     # #1025: the host started and the boot cutover ran first, so gated
                     # timers start only under the post-cutover epoch. The one scheduler
                     # instance runs retention jobs whatever the owner rows say; the
@@ -919,27 +937,13 @@ async def _lifespan_services(app: FastAPI):
                     # #1208: the interface domains activate last (design #1026 §3 step 7),
                     # after the boot cutover, under the booted profile's bundles.
                     from src.runtime_plugins.interfaces import interface_gate
-                    from src.runtime_plugins.profiles import booted_profile
-                    booted = booted_profile()
                     for status in await interface_gate.attach(
                             cordis_host, bundles=None if booted is None else booted.profile.bundles):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
-                    # #1209: the optional observer and channel adapters activate after the
-                    # interfaces, only where consented; a failure degrades them and nothing else.
-                    from src.runtime_plugins.adapters import adapter_gate
-                    adapter_status = await adapter_gate.attach(
-                        cordis_host, bundles=None if booted is None else booted.profile.bundles)
-                    for status in (*adapter_status["domains"], *adapter_status["adapters"]):
-                        if status.get("state") == "degraded":
-                            logging.getLogger(__name__).warning(
-                                "Runtime adapter %s degraded (%s)", status.get("adapter") or status.get("domain"),
-                                status.get("reason"))
                     yield
                 finally:
-                    from src.runtime_plugins.adapters import adapter_gate
-                    adapter_gate.detach()
                     from src.runtime_plugins.interfaces import interface_gate
                     interface_gate.detach()
                     session_manager.bind_task_continuity(None)
@@ -948,6 +952,9 @@ async def _lifespan_services(app: FastAPI):
                         await runtime_lifecycle.stop()
                     except Exception:
                         logging.getLogger(__name__).exception("Runtime lifecycle shutdown failed")
+                    # #1209: only after the lifecycle stopped, so no tick ever meets a detached gate.
+                    from src.runtime_plugins.adapters import adapter_gate
+                    adapter_gate.detach()
                     cordis_host.provider_reports_source = None
                     cordis_host.facade_activation_source = None
                     try:

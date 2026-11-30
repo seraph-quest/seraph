@@ -1230,6 +1230,21 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
     return await get_screen_analysis_settings()
 
 
+@router.post("/settings/screen-analysis/disable")
+async def disable_screen_analysis():
+    """Withdraw screen-analysis consent: only ever turns it off (#1209).
+
+    Withdrawing consent never depends on a plugin, so this route is never gated
+    by an interface or adapter domain (``interfaces.is_consent_withdrawal``),
+    unlike ``PUT /settings/screen-analysis``, which can also turn it on.
+    """
+    payload = _read_screen_analysis_settings()
+    payload["enabled"] = False
+    _strip_derived_screen_fields(payload, explicit_provider=False)
+    _write_screen_analysis_settings(payload)
+    return await get_screen_analysis_settings()
+
+
 @router.post("/settings/screen-analysis/screenshot-folder/pick", response_model=ScreenshotFolderPickResponse)
 async def pick_screenshot_folder(request: Request):
     """Open a local native folder picker and persist the selected screenshot folder."""

@@ -235,26 +235,40 @@ async def test_a_lost_cordis_child_degrades_only_the_observer_with_its_fix(clien
     await AdapterDomainMiddleware(None)({"type": "http", "path": "/api/observer/context", "state": {}},
                                         receive, send)
     assert sent[0]["status"] == 503
-    assert json.loads(sent[1]["body"]) == {"detail": {"code": "adapter_unavailable", "automatic_retry": False,
+    # The same stripped code as the #1208 gate: an unauthenticated caller can't tell which gate answered.
+    assert json.loads(sent[1]["body"]) == {"detail": {"code": "interface_unavailable", "automatic_retry": False,
                                                       "recovery_action": "sign_in_for_details"}}
-    # The screenshot-folder jobs skip with the reason instead of running.
+    # The screenshot-folder jobs are refused; each block is recorded once in the #1025 job status with
+    # its fix, and only the transition into blocked writes an Activity entry (no per-tick log).
     events = []
 
     async def record(**kwargs):
         events.append(kwargs)
+    from src.audit import runtime as audit_runtime
+    from src.scheduler import job_status
     from src.scheduler.jobs import screenshot_folder_analysis, screenshot_folder_ingest
+    monkeypatch.setattr(audit_runtime, "log_scheduler_job_event", record)
     monkeypatch.setattr(screenshot_folder_ingest, "log_scheduler_job_event", record)
     monkeypatch.setattr(screenshot_folder_analysis, "log_scheduler_job_event", record)
-    await screenshot_folder_ingest.run_screenshot_folder_ingest()
-    await screenshot_folder_analysis.run_screenshot_folder_analysis()
+    for _ in range(3):
+        await screenshot_folder_ingest.run_screenshot_folder_ingest()
+        await screenshot_folder_analysis.run_screenshot_folder_analysis()
     assert [(item["job_name"], item["outcome"], item["details"]["reason"]) for item in events] == [
-        ("screenshot_folder_ingest", "skipped", "cordis_boot_proof_missing"),
-        ("screenshot_folder_analysis", "skipped", "cordis_boot_proof_missing")]
-    # Rolling the domain back to legacy (here: the row) brings the adapters back on refresh.
+        ("screenshot_folder_ingest", "blocked", "cordis_boot_proof_missing"),
+        ("screenshot_folder_analysis", "blocked", "cordis_boot_proof_missing")]
+    for job_id in ("screenshot_folder_ingest", "screenshot_folder_analysis"):
+        row = await job_status.status_row(job_id)
+        assert (row["state"], row["reason"], row["source"]) == ("blocked", "cordis_boot_proof_missing", "adapter")
+        assert "/api/runtime/composition/domains" in row["recovery"]
+    # Rolling the domain back to legacy (here: the row) brings the adapters back on refresh, and the
+    # first admitted tick clears only its own block, without stamping a success.
     await _set_row(OBSERVER_DOMAIN, owner_kind="legacy", epoch=3,
                    composition_digest=legacy_composition_digest(OBSERVER_DOMAIN))
     await adapter_gate.refresh()
     assert (await client.get("/api/observer/state")).status_code == 200
+    assert await adapter_gate.refuse_job("screenshot_folder_ingest", "screenshot_folder") is None
+    row = await job_status.status_row("screenshot_folder_ingest")
+    assert (row["state"], row["reason"], row["last_success_at"]) == ("ok", "", None)
 
 
 @pytest.mark.asyncio
@@ -343,8 +357,8 @@ async def test_revoked_telegram_consent_keeps_the_channel_inactive_across_restar
     for _ in range(2):  # and it stays withdrawn through restarts: nothing re-grants it
         await _restart()
         assert _states(await adapter_gate.status())["telegram"] == ("inactive", "adapter_consent_missing")
-        reason, recovery = await adapter_gate.admit("telegram")
-        assert reason == "adapter_consent_missing" and "telegram_transit" in recovery
+        reason, recovery, fault = await adapter_gate.admit("telegram")
+        assert reason == "adapter_consent_missing" and "telegram_transit" in recovery and fault is False
     # Revoking the pairing itself reads as revoked after a restart too.
     await default_telegram_transport.revoke(owner_principal_id="principal-1", operator_session_id="session-1")
     await _restart()
@@ -406,3 +420,117 @@ def test_the_adapter_entries_of_the_source_inventory_are_owned():
     assert not {row.key for row in inventory.GAPS if row.target in ADAPTER_DOMAINS}
     assert "#1209" not in inventory.GAP_OWNERS
     assert not set(ADAPTER_DOMAINS) & set(inventory.PLANNED_SEAMS)
+
+
+# ------------------------------------------------------------------ review notes on #1356
+
+@pytest.mark.asyncio
+async def test_the_boot_window_refuses_adapter_jobs_until_the_gate_is_attached(db, monkeypatch):
+    await _seed()
+    from src.runtime_plugins.bridge import cordis_host
+    from src.scheduler import job_status
+    gate = AdapterGate()
+    gate.begin()  # what the lifespan does first
+    refusal = await gate.admit("screenshot_folder")
+    assert (refusal.reason, refusal.fault) == ("adapter_gate_pending", False)
+    assert (await gate.status())["adapters"][0]["state"] == "pending"
+    # The boot window records nothing (it is not a block anyone has to fix).
+    assert (await gate.refuse_job("screenshot_folder_ingest", "screenshot_folder")).reason == "adapter_gate_pending"
+    assert await job_status.status_row("screenshot_folder_ingest") is None
+    await gate.attach(cordis_host, bundles=None, audit=False)
+    assert await gate.admit("screenshot_folder") is None
+    gate.detach()
+    assert await gate.admit("screenshot_folder") is None and gate.pending is False
+
+
+def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_and_detaches_it_last():
+    import inspect
+    from src import app as app_module
+    source = inspect.getsource(app_module._lifespan_services)
+    begin = source.index("_boot_adapter_gate.begin()")
+    attach = source.index("adapter_gate.attach(")
+    cutover = source.index("run_boot_cutover(cordis_host)")
+    # Begun before anything starts; attached after the boot cutover and before the scheduler starts.
+    assert begin < cutover < attach < source.index("init_scheduler()") < source.index("runtime_lifecycle.start(")
+    # Detached only after the lifecycle stopped, so no tick ever meets a detached gate.
+    assert source.index("await runtime_lifecycle.stop()") < source.index("adapter_gate.detach()")
+
+
+@pytest.mark.asyncio
+async def test_a_headless_boot_refuses_paired_edge_capture_ingest(client, db):
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.profiles import PROFILES
+    await _seed()
+    for path in ("/api/nodes/edge/heartbeat", "/api/nodes/edge/upload", "/api/nodes/edge/ingest"):
+        assert route_adapter_domain(path) == OBSERVER_DOMAIN
+    assert route_adapter_domain("/api/nodes/pairings") is None
+    # Only the adapter gate changes here: the cockpit stays selected so the #1208 gate serves /api/nodes.
+    bundles = tuple(bundle for bundle in PROFILES["local"].bundles if bundle != "seraph-edge")
+    await adapter_gate.attach(cordis_host, bundles=bundles, audit=False)
+    for path in ("/api/nodes/edge/heartbeat", "/api/nodes/edge/upload", "/api/nodes/edge/ingest"):
+        detail = _detail(await client.post(path, json={}))
+        assert (detail["code"], detail["domain"]) == ("adapter_bundle_not_selected", OBSERVER_DOMAIN), path
+    assert not _adapter_block(await client.get("/api/nodes/pairings"))
+    # The headless profile itself: the edge bundle is dropped, so the observer domain refuses ingest.
+    await adapter_gate.attach(cordis_host, bundles=PROFILES["headless"].bundles, audit=False)
+    assert adapter_gate.check(OBSERVER_DOMAIN).reason == "adapter_bundle_not_selected"
+
+
+_WITHDRAWALS = ("/api/telegram/revoke", "/api/telegram/consent/telegram_transit/revoke",
+                "/api/nodes/pairings/revoke", "/api/nodes/pairings/clear", "/api/nodes/pairings/expire",
+                "/api/settings/screen-analysis/disable")
+
+
+def test_withdrawal_routes_are_never_gated_by_any_interface_or_adapter_domain():
+    from src.runtime_plugins.interfaces import is_consent_withdrawal, route_domain
+    for path in _WITHDRAWALS:
+        assert is_consent_withdrawal(path) and route_domain(path) is None and route_adapter_domain(path) is None
+    # Granting consent is never exempt.
+    for path in ("/api/telegram/consent", "/api/telegram/pair", "/api/nodes/pairings/pair",
+                 "/api/settings/screen-analysis"):
+        assert not is_consent_withdrawal(path), path
+
+
+@pytest.mark.asyncio
+async def test_consent_can_be_withdrawn_while_the_http_and_channel_domains_are_blocked(client, db, tmp_path,
+                                                                                       monkeypatch):
+    from config.settings import settings
+    from src.observer.screen_analysis_settings import read_screen_analysis_settings
+    # The screen-analysis settings file lives in the workspace: keep this test's write in its own.
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path / "workspace"))
+    from src.runtime_plugins.interfaces import interface_gate
+    from src.runtime_plugins.ownership import HTTP_DOMAIN
+    await _seed()
+    await _set_row(HTTP_DOMAIN, state="blocked", epoch=2)
+    await _set_row(CHANNELS_DOMAIN, state="blocked", epoch=2)
+    await interface_gate.refresh()
+    await adapter_gate.refresh()
+    assert _detail(await client.get("/api/tools"))["domain"] == HTTP_DOMAIN
+    assert _detail(await client.post("/api/telegram/consent", json={"boundary": "telegram_transit"}))["domain"] in {
+        HTTP_DOMAIN, CHANNELS_DOMAIN}
+    for path in _WITHDRAWALS:
+        response = await client.post(path, json={})
+        detail = response.json().get("detail") if response.headers.get("content-type", "").startswith(
+            "application/json") else None
+        # Each reaches its own handler (whatever that answers here), never a domain gate.
+        assert not (response.status_code == 503 and isinstance(detail, dict) and "domain" in detail), path
+    disabled = await client.post("/api/settings/screen-analysis/disable")
+    assert disabled.status_code == 200 and disabled.json()["enabled"] is False
+    assert read_screen_analysis_settings()["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_screen_analysis_can_be_turned_off_under_headless(client, db, tmp_path, monkeypatch):
+    from config.settings import settings
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path / "workspace"))
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.interfaces import interface_gate
+    from src.runtime_plugins.profiles import PROFILES
+    await _seed()
+    await interface_gate.attach(cordis_host, bundles=PROFILES["headless"].bundles, audit=False)
+    # Headless closes every cockpit route, settings writes included...
+    assert _detail(await client.put("/api/settings/screen-analysis", json={"enabled": True}))["code"] == (
+        "interface_bundle_not_selected")
+    # ...but withdrawing consent stays reachable.
+    disabled = await client.post("/api/settings/screen-analysis/disable")
+    assert disabled.status_code == 200 and disabled.json()["enabled"] is False

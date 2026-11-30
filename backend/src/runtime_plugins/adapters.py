@@ -4,10 +4,11 @@ Design #1026 §2 and §3. Two optional interface domains decide which edge and
 channel adapters run:
 
 * ``seraph.observer.v1`` (bundle ``seraph-edge``): native daemon ingest
-  (``/api/observer/context`` from the paired daemon and
-  ``/api/observer/captures``) and the screenshot-folder ingest and analysis
-  jobs, with the rest of ``/api/observer/*`` and the selected-text companion
-  routes (``/api/context/selected-text/*``);
+  (``/api/observer/context`` from the paired daemon, ``/api/observer/captures``
+  and the paired-edge capture ingest ``/api/nodes/edge/{heartbeat,upload,ingest}``)
+  and the screenshot-folder ingest and analysis jobs, with the rest of
+  ``/api/observer/*`` and the selected-text companion routes
+  (``/api/context/selected-text/*``);
 * ``seraph.channels.v1`` (bundle ``seraph-channels``): the Telegram channel
   (``/api/telegram/*``).
 
@@ -42,7 +43,9 @@ rule, so nothing new decides it:
   (``extensions.paired_edge``); a revoked or expired pairing leaves it
   inactive. Each request is still authenticated against that pairing.
 * ``screenshot_folder``: the effective ``seraph.scheduler.v1#screenshot_folder_ingest``
-  row (``SCREENSHOT_FOLDER_INGEST_ENABLED``, disable-only, ADR-036 §6).
+  row (``SCREENSHOT_FOLDER_INGEST_ENABLED``, disable-only, ADR-036 §6). It is
+  **on by default**, so this adapter's "consent" is a default-on toggle: it is
+  inactive only once the operator turns it off.
 * ``telegram``: the Telegram pairing is ``active`` and its ``telegram_transit``
   consent is active, as the transport itself reports it. The transport still
   checks consent on every ingest and delivery.
@@ -51,16 +54,27 @@ Every consent lives in the database, the extension state file or the
 environment, so a revocation keeps its adapter inactive across a restart.
 A consent store that cannot be read makes only that adapter ``degraded``.
 
-**Always reachable.** ``/api/telegram/status`` and the revocation routes
-(``/api/telegram/revoke`` and ``/api/telegram/consent/<boundary>/revoke``)
-are never gated: withdrawing consent never depends on the plugin that the
-consent governs. Pairing revocation for the daemon lives under ``/api/nodes``
-(the HTTP interface).
+**Where consent is enforced.** In production only the screenshot-folder jobs
+call ``admit()`` (domain *and* consent). Telegram and daemon consent are
+enforced by the existing handlers on every request: daemon ingest
+authenticates each post against its pairing, and the Telegram transport checks
+its pairing and transit consent on every ingest and delivery. For those two,
+this module gates the domain on the routes and *reports* consent in
+``adapter_runtime``; it adds no second consent check.
 
-The gate is process-local, attached by the lifespan after the interface
-domains (``attach``), refreshed after an operator transition of either domain
-and detached at shutdown. A process that never attaches it (host CLIs, a bare
-``create_app()``) serves every route and runs every job as before.
+**Always reachable.** ``/api/telegram/status`` and every consent-withdrawal
+route (``interfaces.is_consent_withdrawal``: Telegram and paired-device
+revocation, expiry and clearing, turning screen analysis off) are never gated:
+withdrawing consent never depends on the plugin that the consent governs.
+
+The gate is process-local. The lifespan marks it ``pending`` first
+(``begin``): until it is attached, ``admit`` refuses, so a scheduler tick in
+the boot window can never run an adapter the gate has not yet decided. It is
+attached right after the boot cutover, before the scheduler and the lifecycle
+domains start (``attach``), refreshed after an operator transition of either
+domain, and detached after the lifecycle stops at shutdown. A process that
+never begins or attaches it (host CLIs, a bare ``create_app()``, most tests)
+serves every route and runs every job as before.
 
 Importing this module creates nothing: no task, timer, session or file.
 """
@@ -69,9 +83,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
-import re
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
+from .interfaces import UNAUTHENTICATED_CODE, is_consent_withdrawal
 from .ownership import ADAPTER_DOMAINS, CHANNELS_DOMAIN, OBSERVER_DOMAIN
 
 logger = logging.getLogger(__name__)
@@ -79,11 +93,13 @@ logger = logging.getLogger(__name__)
 ACTIVATED_EVENT = "runtime_adapters_activated"
 DOMAIN_BUNDLES = {OBSERVER_DOMAIN: "seraph-edge", CHANNELS_DOMAIN: "seraph-channels"}
 OBSERVER_PREFIXES = ("/api/observer/", "/api/context/selected-text/")
+# Paired-edge capture ingest (#1209 review): the observer's daemon_ingest, outside its prefixes.
+OBSERVER_PATHS = frozenset({"/api/nodes/edge/heartbeat", "/api/nodes/edge/upload", "/api/nodes/edge/ingest"})
 CHANNEL_PREFIXES = ("/api/telegram/",)
-# Never gated: status and withdrawing consent (the revocation never depends on the plugin it governs).
-ALWAYS_REACHABLE_PATHS = frozenset({"/api/telegram/status", "/api/telegram/revoke"})
-_CONSENT_REVOKE = re.compile(r"/api/telegram/consent/[^/]+/revoke\Z")
-UNAUTHENTICATED_CODE = "adapter_unavailable"
+# Never gated: status, plus every consent withdrawal (``interfaces.is_consent_withdrawal``).
+ALWAYS_REACHABLE_PATHS = frozenset({"/api/telegram/status"})
+# An unauthenticated caller gets the #1208 stripped code, so it cannot tell which gate answered.
+JOB_STATUS_SOURCE = "adapter"
 
 
 @dataclass(frozen=True)
@@ -113,9 +129,9 @@ _BY_ID = {adapter.adapter_id: adapter for adapter in ADAPTERS}
 
 def route_adapter_domain(path: str) -> str | None:
     """The optional adapter domain that serves ``path``, or ``None``."""
-    if path in ALWAYS_REACHABLE_PATHS or _CONSENT_REVOKE.fullmatch(path):
+    if path in ALWAYS_REACHABLE_PATHS or is_consent_withdrawal(path):
         return None
-    if path.startswith(OBSERVER_PREFIXES):
+    if path in OBSERVER_PATHS or path.startswith(OBSERVER_PREFIXES):
         return OBSERVER_DOMAIN
     if path.startswith(CHANNEL_PREFIXES):
         return CHANNELS_DOMAIN
@@ -170,6 +186,13 @@ class AdapterBlock:
     def payload(self) -> dict[str, Any]:
         return {"domain": self.domain, "state": self.state, "reason": self.reason,
                 "recovery_action": self.recovery_action, "recovery": self.recovery}
+
+
+class Refusal(NamedTuple):
+    """Why ``admit`` refused an adapter: the reason, the operator fix, and whether it is a fault."""
+    reason: str
+    recovery: str
+    fault: bool
 
 
 @dataclass(frozen=True)
@@ -270,6 +293,8 @@ class AdapterGate:
 
     def __init__(self) -> None:
         self.attached = False
+        # Begun by the lifespan and not yet attached: ``admit`` refuses (the boot window).
+        self.pending = False
         self.host: Any = None
         self.selected: dict[str, bool] = {domain: True for domain in ADAPTER_DOMAINS}
         self.activations: dict[str, DomainActivation] = {}
@@ -285,6 +310,7 @@ class AdapterGate:
         self.selected = {domain: bundles is None or DOMAIN_BUNDLES[domain] in bundles for domain in ADAPTER_DOMAINS}
         await self.refresh()
         self.attached = True
+        self.pending = False
         if not audit:
             return None
         status = await self.status()
@@ -331,8 +357,14 @@ class AdapterGate:
                 blocks[domain] = AdapterBlock(domain, "inactive", "adapter_bundle_not_selected")
         self.activations, self.blocks = activations, blocks
 
+    def begin(self) -> None:
+        """Mark the boot window: from now until ``attach``, ``admit`` refuses in this process."""
+        if not self.attached:
+            self.pending = True
+
     def detach(self) -> None:
         self.attached = False
+        self.pending = False
         self.host = None
         self.selected = {domain: True for domain in ADAPTER_DOMAINS}
         self.activations, self.blocks = {}, {}
@@ -352,32 +384,69 @@ class AdapterGate:
                 return AdapterBlock(domain, "blocked", "cordis_boot_proof_missing")
         return None
 
-    async def admit(self, adapter_id: str) -> tuple[str, str] | None:
-        """``None`` when the adapter may run now; else ``(reason, recovery)``. Unattached: always ``None``.
+    async def admit(self, adapter_id: str) -> Refusal | None:
+        """``None`` when the adapter may run now; else the ``Refusal``. Never begun nor attached: ``None``.
 
-        Used by the adapter's own background entry points (the screenshot-folder
-        jobs), which have no request for the route gate to answer.
+        In production only the screenshot-folder jobs call this; they have no
+        request for the route gate to answer. Pending (boot window): refused.
         """
+        adapter = _BY_ID[adapter_id]
+        if self.pending and not self.attached:
+            return Refusal("adapter_gate_pending", "Seraph is still starting; the adapter runs once its domain "
+                           "is activated.", False)
         if not self.attached:
             return None
-        adapter = _BY_ID[adapter_id]
         block = self.check(adapter.domain)
         if block is not None:
-            return block.reason, block.recovery
+            return Refusal(block.reason, block.recovery, block.fault)
         consent = await read_consent(adapter_id)
         if not consent.consented:
-            return consent.reason or "adapter_consent_missing", adapter.consent_fix
+            return Refusal(consent.reason or "adapter_consent_missing",
+                           "Seraph could not read this adapter's consent store; it stays off. Restart Seraph."
+                           if consent.fault else adapter.consent_fix, consent.fault)
         return None
+
+    async def refuse_job(self, job_id: str, adapter_id: str) -> Refusal | None:
+        """Admit one scheduler tick of an adapter job, or record the visible block once.
+
+        A refusal is persisted in the #1025 job status (``job_status``, source
+        ``adapter``): a fault as ``blocked`` (its one transition writes one
+        Activity entry; later ticks only refresh the time), a choice as
+        ``disabled``. An admitted tick clears this source's record. Nothing is
+        logged per tick. The boot window records nothing.
+        """
+        refusal = await self.admit(adapter_id)
+        try:
+            from src.scheduler import job_status
+            if refusal is None:
+                if self.attached:
+                    await job_status.clear_source(job_id, JOB_STATUS_SOURCE)
+                return None
+            if refusal.reason == "adapter_gate_pending":
+                return refusal
+            if refusal.fault:
+                state = await job_status.record_blocked(job_id, refusal.reason, refusal.recovery,
+                                                        source=JOB_STATUS_SOURCE)
+                if state["notify"]:
+                    from src.audit.runtime import log_scheduler_job_event
+                    await log_scheduler_job_event(job_name=job_id, outcome="blocked", details={
+                        "adapter": adapter_id, "reason": refusal.reason, "recovery": refusal.recovery})
+            else:
+                await job_status.record_disabled(job_id, refusal.reason, refusal.recovery, source=JOB_STATUS_SOURCE)
+        except Exception:  # noqa: BLE001 - the refusal stands; adapter_runtime still shows it with the fix
+            logger.warning("Could not record the %s adapter block for %s", adapter_id, job_id, exc_info=True)
+        return refusal
 
     async def status(self) -> dict[str, Any]:
         """Per domain and per adapter: active, inactive (a choice) or degraded (a fault), with the fix."""
         if not self.attached:
+            unattached = "pending" if self.pending else "unmanaged"
             return {"managed": False, "degraded": False,
-                    "domains": [{"domain": domain, "required": False, "state": "unmanaged", "reason": None,
+                    "domains": [{"domain": domain, "required": False, "state": unattached, "reason": None,
                                  "recovery": None, "owner_kind": None, "epoch": None, "provider": None}
                                 for domain in ADAPTER_DOMAINS],
                     "adapters": [{"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
-                                  "state": "unmanaged", "reason": None, "recovery": None} for adapter in ADAPTERS]}
+                                  "state": unattached, "reason": None, "recovery": None} for adapter in ADAPTERS]}
         domains, blocks = [], {}
         for domain in ADAPTER_DOMAINS:
             block = self.check(domain)
@@ -479,5 +548,5 @@ class AdapterDomainMiddleware:
 
 __all__ = ["ACTIVATED_EVENT", "ADAPTERS", "ADAPTER_IDS", "ALWAYS_REACHABLE_PATHS", "Adapter", "AdapterBlock",
            "AdapterDomainMiddleware", "AdapterGate", "CHANNEL_PREFIXES", "CONSENT_READERS", "Consent",
-           "DOMAIN_BUNDLES", "OBSERVER_PREFIXES", "UNAUTHENTICATED_CODE", "adapter_gate", "adapter_recovery",
+           "DOMAIN_BUNDLES", "JOB_STATUS_SOURCE", "OBSERVER_PATHS", "OBSERVER_PREFIXES", "Refusal", "UNAUTHENTICATED_CODE", "adapter_gate", "adapter_recovery",
            "adapter_runtime_status", "read_consent", "route_adapter_domain"]

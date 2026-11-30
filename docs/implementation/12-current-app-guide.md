@@ -1755,8 +1755,8 @@ earlier steps it is forward-only.
 
 | Domain | Bundle | Adapters | Routes and entry points |
 | --- | --- | --- | --- |
-| `seraph.observer.v1` | `seraph-edge` | `daemon_ingest`, `screenshot_folder` | `/api/observer/*`, `/api/context/selected-text/*`; the screenshot-folder ingest and analysis jobs |
-| `seraph.channels.v1` | `seraph-channels` | `telegram` | `/api/telegram/*` except status and revocation |
+| `seraph.observer.v1` | `seraph-edge` | `daemon_ingest`, `screenshot_folder` | `/api/observer/*`, `/api/context/selected-text/*`, paired-edge capture ingest `/api/nodes/edge/{heartbeat,upload,ingest}`; the screenshot-folder ingest and analysis jobs |
+| `seraph.channels.v1` | `seraph-channels` | `telegram` | `/api/telegram/*` except status and consent withdrawal |
 
 **Optional (`required: false`).** Both Cordis plugins
 (`runtime/cordis/src/plugins/observer`, `channels`) are readiness-only facades
@@ -1774,15 +1774,29 @@ unseeded inventory counts as legacy), and a `cordis` owner's child proves the
 plugin digest on every request and job. `AdapterDomainMiddleware` sits inside
 the interface gate: an inactive domain answers the shared typed 503 on its own
 routes only (authenticated callers get `domain`, `state`, `reason` and
-`recovery`; the native daemon gets the bare `adapter_unavailable` body), and
-the screenshot-folder jobs skip with the reason. A profile without the bundle
+`recovery`; the native daemon and every other unauthenticated caller get the
+same bare `interface_unavailable` body as the #1208 gate, so they cannot tell
+which gate answered), and the screenshot-folder jobs are refused. A refused
+tick is recorded in the #1025 job status (`background_job_status`, source
+`adapter`): a fault as `blocked` with its fix, whose one transition writes one
+Activity entry, and a choice as `disabled`; nothing is logged per tick, and the
+first admitted tick clears only that record. The lifespan marks the gate
+pending before anything starts and attaches it right after the boot cutover,
+before the scheduler and the lifecycle domains start; until then the
+screenshot jobs are refused in the app process, and it is detached only after
+the lifecycle stops. A profile without the bundle
 (`headless` drops `seraph-edge`) is `inactive`, a choice; an owner or proof
 failure is `degraded`, a fault with a fix (start Cordis, or roll the domain
 back to legacy through `/api/runtime/composition`). Chat, settings, the
 scheduler, the cockpit interfaces and every other route keep serving either
-way. `/api/telegram/status`, `/api/telegram/revoke` and
-`/api/telegram/consent/<boundary>/revoke` are never gated: withdrawing consent
-never depends on the plugin it governs.
+way. `/api/telegram/status` is never gated, and neither is any consent
+withdrawal (`interfaces.is_consent_withdrawal`): `/api/telegram/revoke`,
+`/api/telegram/consent/<boundary>/revoke`, `/api/nodes/pairings/revoke`,
+`/clear` and `/expire`, and `POST /api/settings/screen-analysis/disable` (a
+withdraw-only route; `PUT /api/settings/screen-analysis` can also turn it on, so
+it stays gated). They are exempt from the #1208 interface gate too, `headless`
+included: withdrawing consent never depends on a plugin. Granting consent is
+never exempt.
 
 **Consent.** An adapter is `active` only while its domain is active and its own
 durable consent is current, read with the adapter's own rule and never
@@ -1791,14 +1805,16 @@ written:
 | Adapter | Consent source | Inactive reasons |
 | --- | --- | --- |
 | `daemon_ingest` | the paired-edge pairing of the native daemon (extension state) | `adapter_consent_missing`, `_revoked`, `_expired` |
-| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (`SCREENSHOT_FOLDER_INGEST_ENABLED`, disable-only) | `adapter_consent_disabled` |
+| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (`SCREENSHOT_FOLDER_INGEST_ENABLED`, disable-only); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
 | `telegram` | the Telegram pairing and its `telegram_transit` consent, as the transport reports them | `adapter_consent_missing`, `_revoked`, `_expired` |
 
 Every source is durable, so a revocation keeps the adapter inactive across a
 restart. A store that cannot be read makes only that adapter `degraded`
-(`adapter_consent_unreadable`). The per-request checks are unchanged: daemon
-ingest still authenticates each post against its pairing, and the Telegram
-transport still checks consent on every ingest and delivery.
+(`adapter_consent_unreadable`). In production only the screenshot-folder jobs
+call `admit()` (domain and consent). Telegram and daemon consent are enforced
+by the existing handlers, unchanged: daemon ingest authenticates each post
+against its pairing, and the Telegram transport checks consent on every ingest
+and delivery; for those two the gate decides the domain and reports consent.
 
 **Status.** `/api/runtime/status` reports `adapter_runtime`: `managed`,
 `degraded`, each domain (`required: false`, state, owner, epoch, provider,
@@ -1809,10 +1825,11 @@ cockpit-wide interface banner.
 
 **Not yet built:** the Gmail and Calendar watchers (governed mail watches and
 the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
-executors stay on the #1333 and #1334 seams. The observer's context-manager
-lifespan steps, the calendar context source and the screen retention job are
-owned by `seraph.observer.v1` in the inventory but still run whatever the
-domain's state. A failure inside a running adapter (for example a scan error)
+executors stay on the #1333 and #1334 seams. Owned by `seraph.observer.v1` in
+the inventory but **not yet gated** (#1360): the calendar context source
+(`gather_calendar`), `ContextManager.refresh` and the lifespan's context-manager
+refresh and mode-loading steps, and the screen retention job (`screen_cleanup`);
+they run whatever the domain's state. A failure inside a running adapter (for example a scan error)
 is recorded by its job, not yet reported in `adapter_runtime`. Audio observer
 adapters do not exist yet.
 

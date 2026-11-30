@@ -379,7 +379,12 @@ def _native_physical_witness(kind: str, witness: Any, binding: NativePhysicalCle
     import uuid
     boot = witness["boot_id"] if kind == "connection_source_sync" else witness["boot_session_id"]
     try:
-        if not isinstance(boot, str) or str(uuid.UUID(boot)) != boot or uuid.UUID(boot).int == 0:
+        # Browser witnesses may carry the upper-case macOS form (#1358); accept
+        # any case but only a well-formed, non-zero UUID. Connection-source
+        # witnesses stay canonical lower-case as before.
+        if (not isinstance(boot, str) or len(boot) != 36 or uuid.UUID(boot).int == 0
+                or (kind == "connection_source_sync" and str(uuid.UUID(boot)) != boot)
+                or str(uuid.UUID(boot)) != boot.lower()):
             raise ValueError()
     except (ValueError, TypeError, AttributeError):
         raise DurableJobTransitionError("native physical boot identity is invalid") from None

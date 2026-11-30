@@ -65,7 +65,8 @@ def is_pinned_domain(runtime_domain: str) -> bool:
 
 
 # ADR-036 §5: the bundle each runtime domain ends up in (its 20, plus the
-# vault row #1199 added under §3 and the four #1208 interface rows).
+# vault row #1199 added under §3, the four #1208 interface rows and the
+# capability seam rows).
 DOMAIN_BUNDLES = {
     "seraph.state.v1": TRUST_BUNDLE, "seraph.authority.v1": TRUST_BUNDLE, "seraph.audit.v1": TRUST_BUNDLE,
     "seraph.tasks.v1": TRUST_BUNDLE, "seraph.inference.v1": TRUST_BUNDLE, "seraph.vault.v1": TRUST_BUNDLE,
@@ -81,8 +82,8 @@ DOMAIN_BUNDLES = {
     "seraph.python-host.v1": TRUST_BUNDLE,
     "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
     "seraph.websocket.v1": "seraph-cockpit",
-    # #1330: the optional documents capability seam (ADR-036 §4).
-    "seraph.documents.v1": "seraph-capabilities",
+    # ADR-036 §5 capability seams (one slice each): browser (#1327), documents (#1330).
+    "seraph.browser.v1": "seraph-capabilities", "seraph.documents.v1": "seraph-capabilities",
 }
 
 

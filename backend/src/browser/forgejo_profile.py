@@ -110,6 +110,11 @@ class ForgejoTitleBrowser:
 
     def require_available(self):
         if self.production_blocked: raise ForgejoError("forgejo_production_acceptance_required")
+        # #1327: checked at admission too, so no authenticated provider read runs while
+        # the browser seam is down.
+        from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
+        if browser_seam.evaluate() is not None:
+            raise ForgejoError(UNAVAILABLE_CODE, status_code=503)
 
     async def provision(self, *, username, password, deadline, check_current, contact, observe):
         self.require_available()
@@ -282,6 +287,9 @@ class ForgejoTitleBrowser:
                 except ForgejoError:
                     raise
                 except Exception as exc:
+                    if getattr(exc, "code", None) == "browser_capability_unavailable":
+                        # #1327: a lost browser seam is its own typed block, never a sandbox claim.
+                        raise ForgejoError("browser_capability_unavailable", status_code=503) from exc
                     # The authenticated profile requires Chromium's own sandbox; a host
                     # that cannot provide it blocks before any provider contact.
                     raise ForgejoError("forgejo_sandboxed_browser_unavailable") from exc

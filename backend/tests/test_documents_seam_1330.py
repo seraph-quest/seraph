@@ -1,9 +1,11 @@
 """#1330: the documents capability seam ``seraph.documents.v1``.
 
-The domain row and its chained migration, its bundle and operator-only
-cutover, the inventory mapping, the seam's activation rules and every
-consumer check: a blocked seam stops a new read, compare or render launch
-before any child, claim or Unknown effect, and degrades nothing else.
+The domain row and its additive optional-domain introduction, its bundle and
+operator-only cutover, the inventory mapping, the shared capability-seam
+activation rules (``capability_seams.CapabilitySeam``) and every consumer
+check: a blocked seam stops a new read, compare or render launch before any
+child, claim or Unknown effect, answers its routes with the shared typed 503,
+and degrades nothing else.
 """
 from __future__ import annotations
 
@@ -20,20 +22,36 @@ from sqlmodel import SQLModel
 from src.db.models import RuntimeCompositionState
 from src.runtime_plugins import inventory
 from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
-from src.runtime_plugins.documents import (BUNDLE, PROVIDER_ROLES, TASK_TOOLS, UNAVAILABLE_CODE, DocumentsSeam,
-                                           documents_seam)
-from src.runtime_plugins.ownership import (DOCUMENTS_DOMAIN, DOMAIN_PROVIDERS, DOMAINS, PRE_DOCUMENTS_DOMAINS,
-                                           CompositionBindingError, introduce_documents_domain_sync,
-                                           legacy_composition_digest)
+from src.runtime_plugins import documents
+from src.runtime_plugins.capability_seams import ACTIVATED_EVENT, CapabilitySeam, seam, seam_for_path
+from src.runtime_plugins.documents import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, TASK_TOOLS,
+                                           UNAVAILABLE_CODE, documents_seam)
+from src.runtime_plugins.ownership import (BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAINS, DOCUMENTS_DOMAIN,
+                                           DOMAIN_PROVIDERS, DOMAINS, OPTIONAL_DOMAIN_INTRODUCTIONS,
+                                           OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS, CompositionBindingError,
+                                           introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+
+BUNDLE = "seraph-capabilities"
+
+
+def _new_seam() -> CapabilitySeam:
+    """An unregistered seam of the same shape as the process one (the registry rejects a duplicate)."""
+    return CapabilitySeam(DOCUMENTS_DOMAIN, capability="Documents capability", route_prefixes=ROUTE_PREFIXES,
+                          exempt_routes=EXEMPT_ROUTES, details=documents._details)
 
 
 # ------------------------------------------------------------------ tables
 
-def test_the_documents_row_is_the_next_chained_step_in_the_capabilities_bundle():
-    assert DOMAINS == (*PRE_DOCUMENTS_DOMAINS, DOCUMENTS_DOMAIN)
-    assert DOMAIN_BUNDLES[DOCUMENTS_DOMAIN] == BUNDLE == "seraph-capabilities"
+def test_the_documents_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOCUMENTS_DOMAIN] == "1330"
+    assert DOCUMENTS_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOCUMENTS_DOMAIN in OPTIONAL_DOMAINS
+    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
+    assert DOMAIN_BUNDLES[DOCUMENTS_DOMAIN] == BUNDLE == documents_seam.bundle
+    # Registered once, found by domain and by its route prefix, never by position.
+    assert seam(DOCUMENTS_DOMAIN) is documents_seam
+    assert seam_for_path("/api/documents/read") is documents_seam and seam_for_path("/api/documentsx") is None
     assert DOCUMENTS_DOMAIN in next(bundle for bundle in BUNDLES if bundle.name == BUNDLE).domains
     assert not is_pinned_domain(DOCUMENTS_DOMAIN) and DOMAIN_PROVIDERS[DOCUMENTS_DOMAIN] == "python"
     assert set(PROVIDER_ROLES) == {"read", "compare", "render"}
@@ -86,16 +104,18 @@ def _introduced(connection):
         "SELECT details_json FROM audit_events WHERE event_type = 'runtime_composition_domain_introduced'")).scalars()]
 
 
-def test_an_exact_post_1208_install_gains_one_audited_documents_row_once(tmp_path):
-    engine = _sync_db(tmp_path / "pre.db", PRE_DOCUMENTS_DOMAINS)
+def test_an_install_with_the_browser_row_gains_one_audited_documents_row_once(tmp_path):
+    # Slices land in any order: an install that already has the #1327 browser row gains only documents.
+    base = (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN)
+    engine = _sync_db(tmp_path / "pre.db", base)
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
                                 "WHERE runtime_domain = 'seraph.memory.v1'"))
         before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
     with engine.begin() as connection:
-        assert introduce_documents_domain_sync(connection) is True
+        assert introduce_optional_domains_sync(connection) == [DOCUMENTS_DOMAIN]
     with engine.begin() as connection:
-        assert introduce_documents_domain_sync(connection) is False  # idempotent: audited once
+        assert introduce_optional_domains_sync(connection) == []  # idempotent: audited once
         rows = {row[0]: tuple(row[1:]) for row in connection.execute(text(
             "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
             "FROM runtime_composition_states"))}
@@ -106,32 +126,76 @@ def test_an_exact_post_1208_install_gains_one_audited_documents_row_once(tmp_pat
                                       "python")
     # No existing owner, epoch, digest or state changes.
     assert {row[0]: tuple(row[1:]) for row in before} == {
-        domain: rows[domain] for domain in PRE_DOCUMENTS_DOMAINS}
-    assert [(item["runtime_domain"], item["introduced_by"], item["provider"], item["prior_domains"])
-            for item in events] == [(DOCUMENTS_DOMAIN, "1330", "python", len(PRE_DOCUMENTS_DOMAINS))]
+        domain: rows[domain] for domain in base}
+    assert [(item["runtime_domain"], item["introduced_by"], item["provider"], item["prior_domains"],
+             item["optional"]) for item in events] == [(DOCUMENTS_DOMAIN, "1330", "python", len(base), True)]
+
+
+def test_an_install_with_only_the_documents_row_gains_the_other_optional_rows_and_keeps_it(tmp_path):
+    # The documents row present and every other optional row missing: each other one is
+    # added once, and the documents row is left exactly as it was.
+    base = (*PRE_OPTIONAL_DOMAINS, DOCUMENTS_DOMAIN)
+    engine = _sync_db(tmp_path / "only-documents.db", base)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE runtime_composition_states SET epoch = 3 WHERE runtime_domain = :d"),
+                           {"d": DOCUMENTS_DOMAIN})
+    others = [domain for domain in OPTIONAL_DOMAINS if domain != DOCUMENTS_DOMAIN]
+    with engine.begin() as connection:
+        assert introduce_optional_domains_sync(connection) == others
+    with engine.begin() as connection:
+        assert introduce_optional_domains_sync(connection) == []
+        epoch = connection.execute(text("SELECT epoch FROM runtime_composition_states WHERE runtime_domain = :d"),
+                                   {"d": DOCUMENTS_DOMAIN}).scalar_one()
+        names = {row[0] for row in connection.execute(text("SELECT runtime_domain FROM runtime_composition_states"))}
+        events = _introduced(connection)
+    engine.dispose()
+    assert names == set(DOMAINS) and epoch == 3
+    assert [item["runtime_domain"] for item in events] == others
+
+
+@pytest.mark.asyncio
+async def test_init_db_re_adds_a_deleted_documents_row_as_its_legacy_owner(db):
+    from sqlalchemy import delete, select
+    from src.db.engine import get_session, init_db
+    from src.db.models import AuditEvent
+    await _seed()
+    async with get_session() as session:
+        await session.execute(delete(RuntimeCompositionState).where(
+            RuntimeCompositionState.runtime_domain == DOCUMENTS_DOMAIN))
+    await init_db()
+    async with get_session() as session:
+        rows = {row.runtime_domain: row for row in (await session.execute(select(RuntimeCompositionState))).scalars()}
+        events = [json.loads(item) for item in (await session.execute(select(AuditEvent.details_json).where(
+            AuditEvent.event_type == "runtime_composition_domain_introduced"))).scalars()]
+    assert set(rows) == set(DOMAINS)
+    row = rows[DOCUMENTS_DOMAIN]
+    assert (row.owner_kind, row.epoch, row.composition_digest, row.state, row.provider) == (
+        "legacy", 1, legacy_composition_digest(DOCUMENTS_DOMAIN), "ready", "python")
+    assert [(item["introduced_by"], item["optional"]) for item in events
+            if item["runtime_domain"] == DOCUMENTS_DOMAIN][-1:] == [("1330", True)]
 
 
 @pytest.mark.parametrize("domains", [
-    tuple(domain for domain in PRE_DOCUMENTS_DOMAINS if domain != "seraph.http.v1"),
-    (*PRE_DOCUMENTS_DOMAINS, "seraph.unknown.v1")], ids=["missing-interface", "unknown-domain"])
+    tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain != "seraph.http.v1"),
+    (*PRE_OPTIONAL_DOMAINS, "seraph.unknown.v1")], ids=["missing-interface", "unknown-domain"])
 def test_any_other_inventory_never_gains_the_documents_row(tmp_path, domains):
     engine = _sync_db(tmp_path / "partial.db", domains)
     with engine.begin() as connection:
-        assert introduce_documents_domain_sync(connection) is False
+        assert introduce_optional_domains_sync(connection) == []
         names = {row[0] for row in connection.execute(text("SELECT runtime_domain FROM runtime_composition_states"))}
         events = _introduced(connection)
     engine.dispose()
     assert names == set(domains) and events == []
 
 
-def test_a_tampered_exact_prefix_inventory_fails_closed_and_adds_nothing(tmp_path):
-    engine = _sync_db(tmp_path / "tampered.db", PRE_DOCUMENTS_DOMAINS)
+def test_a_tampered_base_inventory_fails_closed_and_adds_nothing(tmp_path):
+    engine = _sync_db(tmp_path / "tampered.db", PRE_OPTIONAL_DOMAINS)
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET provider = 'node' "
                                 "WHERE runtime_domain = 'seraph.memory.v1'"))
     with pytest.raises(CompositionBindingError) as refused:
         with engine.begin() as connection:
-            introduce_documents_domain_sync(connection)
+            introduce_optional_domains_sync(connection)
     assert refused.value.reason_code == "composition_inventory_invalid"
     with engine.connect() as connection:
         names = {row[0] for row in connection.execute(text("SELECT runtime_domain FROM runtime_composition_states"))}
@@ -155,21 +219,24 @@ async def _set_row(**values):
 
 @pytest.mark.asyncio
 async def test_an_unattached_seam_lets_every_launch_through_as_before(db):
-    seam = DocumentsSeam()
-    assert seam.check() is None and seam.available()
-    seam.require()
-    assert seam.status()["state"] == "unmanaged"
+    item = _new_seam()
+    assert item.evaluate() is None
+    item.require()
+    assert item.status()["state"] == "unmanaged"
+    # The process seam, never attached in this test, lets every consumer through too.
+    assert documents_seam.phase == "unmanaged" and documents.available()
+    documents.require()
 
 
 @pytest.mark.asyncio
 async def test_the_legacy_owner_activates_the_seam_and_init_db_seeds_it(db):
     from src.runtime_plugins.bridge import cordis_host
     await _seed()
-    seam = DocumentsSeam()
+    seam = _new_seam()
     status = await seam.attach(cordis_host, bundles=PROFILES["local"].bundles, audit=False)
     assert (status["state"], status["owner_kind"], status["epoch"], status["provider"]) == (
         "active", "legacy", 1, "python")
-    assert seam.check() is None
+    assert seam.evaluate() is None
 
 
 @pytest.mark.asyncio
@@ -179,18 +246,21 @@ async def test_a_non_ready_owner_blocks_new_launches_with_the_typed_503(db, stat
     from src.work_board.repository import BoardError
     await _seed()
     await _set_row(state=state, epoch=2)
-    seam = DocumentsSeam()
+    seam = _new_seam()
     status = await seam.attach(cordis_host, bundles=None, audit=False)
     assert (status["state"], status["reason"], status["recovery_action"]) == (
         state, f"capability_owner_{state}", "finish_owner_transition")
+    # The process seam maps the shared block onto the existing BoardError 503 shape.
+    await documents_seam.attach(cordis_host, bundles=None, audit=False)
     with pytest.raises(BoardError) as blocked:
-        seam.require()
+        documents.require()
     assert (blocked.value.code, blocked.value.status_code) == (UNAVAILABLE_CODE, 503)
     assert blocked.value.extra == {"domain": DOCUMENTS_DOMAIN, "state": state, "reason": f"capability_owner_{state}",
                                    "recovery_action": "finish_owner_transition"}
+    assert not documents.available()
     # The owner comes back ready: a refresh (the operator-transition path) reopens it at once.
     await _set_row(state="ready", epoch=3)
-    assert (await seam.refresh())["state"] == "active" and seam.check() is None
+    assert (await seam.refresh())["state"] == "active" and seam.evaluate() is None
 
 
 @pytest.mark.asyncio
@@ -203,14 +273,14 @@ async def test_a_missing_row_or_unreadable_inventory_blocks_and_never_opens(db, 
     async with get_session() as session:
         await session.execute(delete(RuntimeCompositionState).where(
             RuntimeCompositionState.runtime_domain == DOCUMENTS_DOMAIN))
-    seam = DocumentsSeam()
+    seam = _new_seam()
     assert (await seam.attach(cordis_host, bundles=None, audit=False))["reason"] == "composition_dependency_missing"
 
     async def unreadable(_db):
         raise OSError("disk")
     monkeypatch.setattr(ownership, "inventory", unreadable)
     assert (await seam.refresh())["reason"] == "composition_inventory_unavailable"
-    assert not seam.available()
+    assert seam.evaluate() is not None
 
 
 @pytest.mark.asyncio
@@ -218,7 +288,7 @@ async def test_a_refresh_that_escapes_with_an_exception_leaves_the_seam_blocked(
     from src.runtime_plugins import ownership
     from src.runtime_plugins.bridge import cordis_host
     await _seed()
-    seam = DocumentsSeam()
+    seam = documents_seam
     assert (await seam.attach(cordis_host, bundles=None, audit=False))["state"] == "active"
 
     original = ownership.inventory
@@ -228,10 +298,11 @@ async def test_a_refresh_that_escapes_with_an_exception_leaves_the_seam_blocked(
     monkeypatch.setattr(ownership, "inventory", cancelled)
     with pytest.raises(asyncio.CancelledError):
         await seam.refresh()
-    # The prior activation never survives a refresh that did not finish.
-    assert seam.activation is None and seam.check().reason == "capability_refresh_pending"
+    # The prior activation never survives a refresh that did not finish: the shared seam
+    # publishes its block before it awaits anything.
+    assert seam.activation is None and seam.evaluate().reason == "capability_not_activated"
     with pytest.raises(Exception) as blocked:
-        seam.require()
+        documents.require()
     assert blocked.value.code == UNAVAILABLE_CODE
     monkeypatch.setattr(ownership, "inventory", original)
     assert (await seam.refresh())["state"] == "active"
@@ -244,29 +315,35 @@ async def test_a_cordis_owner_launches_only_while_the_child_proves_its_plugin(db
     digest = "d" * 64
     await _set_row(owner_kind="cordis", epoch=2, composition_digest=digest)
     host = _boot_host({DOCUMENTS_DOMAIN: digest})
-    seam = DocumentsSeam()
+    host.boot_nonce = "a" * 64
+    seam = _new_seam()
     assert (await seam.attach(host, bundles=None, audit=False))["state"] == "active"
-    assert seam.check() is None
+    assert seam.evaluate() is None
     # The child stops admitting: the very next launch is blocked, with no cached proof.
     host.state = "blocked"
-    block = seam.check()
+    block = seam.evaluate()
     assert (block.reason, block.recovery_action) == ("cordis_boot_proof_missing", "start_cordis_or_roll_back")
+    # A restarted child (new boot nonce) no longer binds this activation either.
+    host.state = "ready"
+    assert seam.evaluate() is None
+    host.boot_nonce = "b" * 64
+    assert seam.evaluate().reason == "cordis_boot_nonce_changed"
     # A child reporting another digest does not prove this owner either.
     await seam.attach(_boot_host({DOCUMENTS_DOMAIN: "e" * 64}), bundles=None, audit=False)
-    assert seam.check().reason == "cordis_boot_proof_missing"
+    assert seam.evaluate().reason == "cordis_boot_proof_missing"
 
 
 @pytest.mark.asyncio
 async def test_a_profile_without_the_capabilities_bundle_blocks_and_refresh_never_widens(db):
     from src.runtime_plugins.bridge import cordis_host
     await _seed()
-    seam = DocumentsSeam()
+    seam = _new_seam()
     status = await seam.attach(cordis_host, bundles=("seraph-trust", "seraph-domains"), audit=False)
     assert (status["state"], status["reason"]) == ("blocked", "capability_bundle_not_selected")
     assert (await seam.refresh())["reason"] == "capability_bundle_not_selected"
     for name in PROFILES:
         await seam.attach(cordis_host, bundles=PROFILES[name].bundles, audit=False)
-        assert seam.check() is None, name
+        assert seam.evaluate() is None, name
 
 
 @pytest.mark.asyncio
@@ -276,10 +353,11 @@ async def test_attach_audits_the_activation(db):
     from src.db.models import AuditEvent
     from src.runtime_plugins.bridge import cordis_host
     await _seed()
-    await DocumentsSeam().attach(cordis_host, bundles=None)
+    seam = _new_seam()
+    await seam.attach(cordis_host, bundles=None)
     async with get_session() as session:
         details = [json.loads(item) for item in (await session.execute(select(AuditEvent.details_json).where(
-            AuditEvent.event_type == "runtime_documents_activated"))).scalars()]
+            AuditEvent.event_type == ACTIVATED_EVENT))).scalars()]
     assert [(item["domain"], item["state"], item["owner_kind"]) for item in details] == [
         (DOCUMENTS_DOMAIN, "active", "legacy")]
 
@@ -292,7 +370,7 @@ async def _blocked_seam(monkeypatch):
     await _seed()
     await _set_row(state="blocked", epoch=2)
     await documents_seam.attach(cordis_host, bundles=None, audit=False)
-    assert not documents_seam.available()
+    assert not documents.available()
 
 
 @pytest.mark.asyncio
@@ -386,25 +464,72 @@ async def test_the_read_provider_registers_with_the_seam_while_started(db, monke
     service = DocumentService()
     await service.start()
     try:
-        assert documents_seam.read_provider is service
+        assert documents._read_provider is service
         assert documents_seam.status()["providers"] == {"read": "ready", "upload_profile": "unavailable"}
     finally:
         await service.stop()
-    assert documents_seam.read_provider is None
+    assert documents._read_provider is None
     assert documents_seam.status()["providers"]["read"] == "unavailable"
 
 
 @pytest.mark.asyncio
 async def test_status_reports_the_seam_and_a_blocked_seam_degrades_nothing_else(client, db):
     await _seed()
-    status = (await client.get("/api/runtime/status")).json()["documents_runtime"]
-    assert (status["managed"], status["state"], status["domain"]) == (True, "active", DOCUMENTS_DOMAIN)
+
+    async def documents_status():
+        seams = (await client.get("/api/runtime/status")).json()["capability_runtime"]["seams"]
+        return next(item for item in seams if item["domain"] == DOCUMENTS_DOMAIN)
+    status = await documents_status()
+    assert (status["phase"], status["state"], status["bundle"]) == ("attached", "active", BUNDLE)
     assert status["roles"] == ["compare", "read", "render"]
     await _set_row(state="blocked", epoch=2)
     await documents_seam.refresh()
-    status = (await client.get("/api/runtime/status")).json()["documents_runtime"]
+    status = await documents_status()
     assert (status["state"], status["reason"]) == ("blocked", "capability_owner_blocked")
     # Other capabilities and every interface keep serving: the seam is optional.
     assert (await client.get("/api/tools")).status_code == 200
     interfaces = (await client.get("/api/runtime/status")).json()["interface_runtime"]["domains"]
     assert {item["state"] for item in interfaces} == {"active"}
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_seam_answers_its_routes_with_the_typed_503_but_keeps_reads_and_recovery(client, db):
+    await _seed()
+    await _set_row(state="blocked", epoch=2)
+    await documents_seam.refresh()
+    # Launching or creating document work answers the shared typed 503 of the seam.
+    for method, path in (("POST", "/api/documents/read"), ("POST", "/api/documents/builds"),
+                         ("POST", "/api/documents/builds/b1/prepare"), ("POST", "/api/documents/preparations"),
+                         ("POST", "/api/documents/sources"), ("PUT", "/api/documents/sources/s1/content"),
+                         ("POST", "/api/documents/sources/s1/seal"),
+                         ("POST", "/api/documents/sources/s1/selection")):
+        response = await client.request(method, path, json={})
+        assert response.status_code == 503, (method, path)
+        detail = response.json()["detail"]
+        assert (detail["code"], detail["domain"], detail["recovery_action"]) == (
+            "capability_owner_blocked", DOCUMENTS_DOMAIN, "finish_owner_transition"), (method, path)
+    # Reads, retirements and reconcile keep serving (whatever their handlers answer).
+    for method, path in (("GET", "/api/documents/sources"), ("GET", "/api/documents/builds"),
+                         ("GET", "/api/documents/builds/b1/outputs/1"), ("GET", "/api/documents/preparations/t1"),
+                         ("DELETE", "/api/documents/builds/b1"), ("DELETE", "/api/documents/sources/s1"),
+                         ("POST", "/api/documents/sources/s1/reconcile"),
+                         ("POST", "/api/documents/sources/s1/reconcile-upload")):
+        response = await client.request(method, path)
+        assert not (response.status_code == 503 and DOCUMENTS_DOMAIN in response.text), (method, path)
+    # Exemption is per method and exact path.
+    for method, path in (("DELETE", "/api/documents/builds/b1/outputs"),
+                         ("POST", "/api/documents/sources/s1/reconcile/"), ("PUT", "/api/documents/sources/s1")):
+        response = await client.request(method, path)
+        assert response.status_code == 503 and response.json()["detail"]["domain"] == DOCUMENTS_DOMAIN, (method, path)
+
+
+@pytest.mark.asyncio
+async def test_begin_closes_the_seam_until_attach_decides_and_detach_closes_it_again(db):
+    from src.runtime_plugins.bridge import cordis_host
+    await _seed()
+    seam = _new_seam()
+    seam.begin()
+    assert seam.evaluate().reason == "capability_not_activated"
+    assert (await seam.attach(cordis_host, bundles=None, audit=False))["state"] == "active"
+    await seam.detach()
+    assert seam.evaluate().reason == "runtime_stopped"

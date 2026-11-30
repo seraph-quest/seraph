@@ -250,7 +250,7 @@ async def client(app, async_db, monkeypatch):
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
-        documents_seam.detach()
+        await documents_seam.detach()
         interface_gate.detach()
 
 

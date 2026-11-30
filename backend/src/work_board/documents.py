@@ -301,13 +301,13 @@ class DocumentService:
             self._upload_profile = None
         self._started = True
         # #1330: the read provider of the documents seam (status only).
-        from src.runtime_plugins.documents import documents_seam
-        documents_seam.provide(self)
+        from src.runtime_plugins import documents as documents_capability
+        documents_capability.provide(self)
 
     async def stop(self):
         self._started = False
-        from src.runtime_plugins.documents import documents_seam
-        documents_seam.withdraw(self)
+        from src.runtime_plugins import documents as documents_capability
+        documents_capability.withdraw(self)
         if self._upload_profile is not None: self._upload_profile["active"] = False
         self._upload_profile = None
         for process in tuple(self._processes):
@@ -322,8 +322,8 @@ class DocumentService:
         if not self._started:
             raise BoardError("document_service_inactive", "Start the managed document service", status_code=503)
         # #1330: a new read child launches only while the documents seam is active.
-        from src.runtime_plugins.documents import documents_seam
-        documents_seam.require()
+        from src.runtime_plugins import documents as documents_capability
+        documents_capability.require()
         if self._capacity.locked():
             raise BoardError("document_parser_capacity_held", "Another local parser holds capacity; retry after cleanup", status_code=409)
         async with self._capacity:

@@ -25,6 +25,7 @@ import { createPlugin as python_host } from "./python_host/index.js";
 import { createPlugin as settings } from "./settings/index.js";
 import { createPlugin as http } from "./http/index.js";
 import { createPlugin as websocket } from "./websocket/index.js";
+import { createPlugin as browser } from "./browser/index.js";
 import { createPlugin as documents } from "./documents/index.js";
 import { createPlugin as goal_plan } from "../providers/goal-plan.js";
 import { createPlugin as guardian_research } from "./research/guardian.js";
@@ -55,6 +56,7 @@ export const SERVICE_KEYS = [
   "seraphSettings",
   "seraphHttp",
   "seraphWebsocket",
+  "seraphBrowser",
   "seraphDocuments",
 ] as const;
 /** Literal registry order. ``digests`` are the reviewed per-plugin build digests. */
@@ -85,6 +87,7 @@ export function servicePlugins(client: ScopedRequestClient, digests: Readonly<Re
   "seraph.settings.v1": settings(client),
   "seraph.http.v1": http(client),
   "seraph.websocket.v1": websocket(client),
+  "seraph.browser.v1": browser(client),
   "seraph.documents.v1": documents(client),
 } as const; }
 const invokers: {[M in ServiceMethod]: (ctx: Context, input: Input<ServiceMethod>) => Promise<Result<ServiceMethod>>} = {

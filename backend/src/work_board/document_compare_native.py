@@ -340,8 +340,8 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
     if admission_only or projection["status"]=="succeeded":return {**projection,"admission_only":admission_only,"job_id":spec.identity.job_id}
     # #1330: a fresh compare child launches only while the documents seam is
     # active; raised before any claim, capacity checkpoint or child.
-    from src.runtime_plugins.documents import documents_seam
-    documents_seam.require()
+    from src.runtime_plugins import documents as documents_capability
+    documents_capability.require()
     # Existing child identity always requires exact actual witness before a
     # recovery can adopt output. A fresh execution never launches a second.
     prior=checkpoints(projection)

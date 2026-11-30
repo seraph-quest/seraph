@@ -84,7 +84,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
     "seraph.observer.v1": "seraph-edge",
-    "seraph.channels.v1": "seraph-channels", "seraph.browser.v1": "seraph-capabilities",
+    "seraph.channels.v1": "seraph-channels",
     "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
@@ -97,7 +97,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 GAP_OWNERS = MappingProxyType({
     "#1209": "A3.3-6 observer and channel interface plugins",
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1327": "browser capability seam",
     "#1328": "repository capability seam",
     "#1329": "sandbox, process and tool-package capability seam",
     "#1331": "MCP external-adapter seam",
@@ -372,11 +371,43 @@ OWNERS = (*OWNERS,
         "src.api.ws:websocket_work_board_events": "websocket background_task",
         "src.api.ws:_authorized_with_timeout": "background_task",
         "src.api.ws:_await_authorized": "background_task"}),
-    # #1330: the documents capability seam (``runtime_plugins.documents``). Every
-    # new read, compare and render child launches only while it is active; the
-    # seam is attached after the interfaces and detached before them.
-    *_owned("seraph.documents.v1", "seraph-capabilities", {
-        f"{_LS}documents_seam.attach]": "lifespan_step", f"{_LS}documents_seam.detach]": "lifespan_step",
+)
+_CAP = "seraph-capabilities"
+
+# ADR-036 §5 capability seams (``runtime_plugins.capability_seams``): each
+# optional seam owns its capability's lifecycle shapes. One block per seam.
+OWNERS = (*OWNERS,
+    # #1327 (ADR-036 §5): the browser capability seam. The seam activates its
+    # provider (the profiled-interaction session registry) in place of the
+    # former lifespan steps; every Chromium launch (task runner, downloads,
+    # Forgejo, Moltbook, profiled pages), the browse tool and the browser routes
+    # pass the seam (``runtime_plugins.browser_seam``). The pinned transport's
+    # blocking lane is shared with research, so it is an exclusion, not a row here.
+    *_owned("seraph.browser.v1", _CAP, {
+        "src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
+        "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",
+        "src.browser.task_runner:ProfiledInteractionPage": "lifecycle_method",
+        "src.browser.task_runner:ProfiledInteractionPage.start": "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._execute": "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._close_launch_resources_bounded": "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_download":
+            "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_popup": "background_task",
+        "src.browser.downloads:_settle_browser": "background_task",
+        "src.browser.forgejo_form_browser:ForgejoFormBrowser.transact": "background_task",
+        "src.browser.forgejo_profile:ForgejoTitleBrowser.submit": "background_task",
+        "src.browser.moltbook_private_read:MoltbookPrivateBrowserReader.read.deny_page": "background_task",
+        "src.tools.browser_tool:browse_webpage": "thread",
+        "src.api.browser:_capture_or_raise": "thread",
+        f"{_LS}browser_seam.begin]": "lifespan_step",
+        f"{_LS}browser_seam.attach]": "lifespan_step",
+        f"{_LS}browser_seam.detach]": "lifespan_step"}),
+    # #1330 (ADR-036 §5): the documents capability seam. Every new read, compare
+    # and render child launches only while it is active, and the document task
+    # tools are offered only then (``runtime_plugins.documents``). The read
+    # provider keeps its own router lifespan, so recovery, reap and cleanup
+    # never depend on the seam.
+    *_owned("seraph.documents.v1", _CAP, {
         "src.work_board.documents:DocumentService": "lifecycle_method",
         "src.work_board.documents:DocumentService.parse": "subprocess",
         "src.work_board.documents:shield_positive_cleanup": "background_task",
@@ -386,9 +417,11 @@ OWNERS = (*OWNERS,
         "src.work_board.document_compare_child:host_limits": "process_hook",
         "src.work_board.document_read_child:confine": "process_hook",
         "src.work_board.document_compare_control:retry": "background_task",
-        "src.work_board.document_pairs:probe_upload_profile": "subprocess"}),
+        "src.work_board.document_pairs:probe_upload_profile": "subprocess",
+        f"{_LS}documents_seam.begin]": "lifespan_step",
+        f"{_LS}documents_seam.attach]": "lifespan_step",
+        f"{_LS}documents_seam.detach]": "lifespan_step"}),
 )
-_CAP = "seraph-capabilities"
 
 GAPS: tuple[Gap, ...] = (
     # #1208: create_app is still constructed by uvicorn and its lifespan; the
@@ -432,25 +465,6 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    *_gap("seraph.browser.v1", _CAP, "#1327", "browser execution has no seam or domain row yet",
-          {"src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
-           "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",
-           "src.browser.task_runner:ProfiledInteractionPage": "lifecycle_method",
-           "src.browser.task_runner:ProfiledInteractionPage.start": "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._execute": "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._close_launch_resources_bounded": "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_download":
-               "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_popup": "background_task",
-           "src.browser.downloads:_settle_browser": "background_task",
-           "src.browser.forgejo_form_browser:ForgejoFormBrowser.transact": "background_task",
-           "src.browser.forgejo_profile:ForgejoTitleBrowser.submit": "background_task",
-           "src.browser.moltbook_private_read:MoltbookPrivateBrowserReader.read.deny_page": "background_task",
-           "src.browser.pinned_transport:<module>": "thread",
-           "src.tools.browser_tool:browse_webpage": "thread",
-           "src.api.browser:_capture_or_raise": "thread",
-           f"{_LS}profiled_interaction_sessions.start]": "lifespan_step",
-           f"{_LS}profiled_interaction_sessions.stop]": "lifespan_step"}),
     *_gap("seraph.repository.v1", _CAP, "#1328", "repository repair executors have no seam or domain row yet",
           {"src.execution.repo_isolation:_disable_userns_supported": "subprocess",
            "src.execution.repo_isolation:probe": "subprocess",
@@ -517,6 +531,11 @@ GAPS: tuple[Gap, ...] = (
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
 _BRIDGE = "per-call ThreadPoolExecutor(max_workers=1) bridge from a sync tool host to asyncio.run"
 EXCLUSIONS: tuple[Exclusion, ...] = (
+    # #1327: shared, not owned by the browser seam.
+    *_excluded("utility", {
+        "src.browser.pinned_transport:<module>": ("thread", "shared process-lifetime two-slot DNS/site-policy lane used "
+                                                   "by browser and research fetches; no seam owns or gates it"),
+    }),
     *_excluded("bootstrap", {
         "src.app:lifespan[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
         "src.app:lifespan[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),

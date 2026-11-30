@@ -116,11 +116,9 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     if domain in INTERFACE_DOMAINS and interface_gate.attached:
         # #1208: the interface serves (or blocks) its routes under the new owner and epoch at once.
         await interface_gate.refresh()
-    from src.runtime_plugins.documents import documents_seam
-    from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN
-    if domain == DOCUMENTS_DOMAIN and documents_seam.attached:
-        # #1330: new document launches run (or block) under the new owner and epoch at once.
-        await documents_seam.refresh()
+    from src.runtime_plugins.capability_seams import refresh_seam
+    # #1327: a capability seam starts or stops its provider under the new owner and epoch at once.
+    await refresh_seam(domain)
     return {"transition": receipt, "domains": await _domains()}
 
 

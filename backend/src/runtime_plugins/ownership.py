@@ -52,14 +52,27 @@ HTTP_DOMAIN = "seraph.http.v1"
 WEBSOCKET_DOMAIN = "seraph.websocket.v1"
 INTERFACE_DOMAINS = (SETTINGS_DOMAIN, HTTP_DOMAIN, WEBSOCKET_DOMAIN)
 PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
-# The documents capability seam (#1330, ADR-036 §4/§5): one optional
-# ``seraph-capabilities`` domain owning the document read, compare and render
-# providers. Introduced only onto exactly ``PRE_DOCUMENTS_DOMAINS`` (the
-# post-#1208 set) by ``introduce_documents_domain_sync``. Kept as one isolated
-# step so it can move onto the shared additive optional-domain rule (#1355).
+# Optional domains (#1327): domains a profile or a lost plugin may leave
+# inactive without touching chat, settings or management, introduced after the
+# post-#1208 base by one additive, order-independent rule
+# (``introduce_optional_domains_sync``), never by an exact-prefix step, so
+# slices that land in any order each add their own row. A later optional
+# domain (a capability seam, the #1209 observer and channel domains) only
+# appends ``domain: issue`` here. Mandatory or ordered domains keep the
+# exact-prefix chain above.
+PRE_OPTIONAL_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
+BROWSER_DOMAIN = "seraph.browser.v1"
 DOCUMENTS_DOMAIN = "seraph.documents.v1"
-PRE_DOCUMENTS_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
-DOMAINS = (*PRE_DOCUMENTS_DOMAINS, DOCUMENTS_DOMAIN)
+OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
+    BROWSER_DOMAIN: "1327",
+    DOCUMENTS_DOMAIN: "1330",
+})
+OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
+# The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
+# each owner row decides whether that capability serves, and losing it blocks
+# only that capability (``runtime_plugins.capability_seams``).
+CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN)
+DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts
 # them: their rows are always the legacy owner with the fixed legacy digest,
@@ -768,51 +781,66 @@ def introduce_interface_domains_sync(connection) -> list[str]:
     return added
 
 
-def introduce_documents_domain_sync(connection) -> bool:
-    """Add the documents seam row to an exact post-#1208 inventory (#1330).
-
-    The next chained exact-prefix step after ``introduce_interface_domains_sync``:
-    it runs only when the inventory is exactly ``PRE_DOCUMENTS_DOMAINS`` and
-    every row decodes. It then inserts ``seraph.documents.v1`` as a legacy row
-    (epoch 1, the fixed legacy digest, ``ready``, provider ``python``) with one
-    audit event, and changes no existing row. A second run sees the full set
-    and adds nothing. Any other partial or unknown inventory is left alone and
-    keeps failing closed. Forward-only: an older binary rejects the extra row
-    with ``composition_inventory_invalid``.
-    """
+def _introduce_additive_sync(connection, *, base: tuple[str, ...], introductions) -> list[str]:
+    """Add each missing ``introductions`` domain to an inventory holding the complete ``base``."""
     from datetime import datetime, timezone
     from uuid import uuid4
     from types import SimpleNamespace
     rows = [SimpleNamespace(**row._mapping) for row in connection.execute(text(
         "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
         "FROM runtime_composition_states"))]
-    names = [row.runtime_domain for row in rows]
-    if len(names) != len(PRE_DOCUMENTS_DOMAINS) or set(names) != set(PRE_DOCUMENTS_DOMAINS):
-        return False
+    names = {row.runtime_domain for row in rows}
+    if len(names) != len(rows) or not set(base) <= names or not names - set(base) <= set(introductions):
+        # A missing base row or any unknown row: left alone, and the inventory keeps failing closed.
+        return []
     try:
         for row in rows:
             _checked_row(row)
     except CompositionBindingError as exc:
         raise CompositionBindingError("composition_inventory_invalid") from exc
-    inserted = connection.execute(text(
-        "INSERT INTO runtime_composition_states "
-        "(runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider) "
-        "SELECT :domain, 'legacy', 1, :digest, 'ready', NULL, :provider WHERE NOT EXISTS "
-        "(SELECT 1 FROM runtime_composition_states WHERE runtime_domain = :domain)"),
-        {"domain": DOCUMENTS_DOMAIN, "digest": legacy_composition_digest(DOCUMENTS_DOMAIN),
-         "provider": DOMAIN_PROVIDERS[DOCUMENTS_DOMAIN]}).rowcount
-    if inserted != 1:
-        raise CompositionBindingError("composition_inventory_invalid")
-    connection.execute(text(
-        "INSERT INTO audit_events (id, session_id, actor, event_type, tool_name, risk_level, policy_mode, "
-        "summary, details_json, created_at) VALUES (:id, NULL, 'system', "
-        "'runtime_composition_domain_introduced', NULL, 'low', 'full', :summary, :details, :at)"),
-        {"id": str(uuid4()), "summary": f"Runtime domain {DOCUMENTS_DOMAIN} introduced as its legacy owner",
-         "details": _canonical({"runtime_domain": DOCUMENTS_DOMAIN, "owner_kind": "legacy", "epoch": 1,
-                                "provider": DOMAIN_PROVIDERS[DOCUMENTS_DOMAIN], "introduced_by": "1330",
-                                "prior_domains": len(PRE_DOCUMENTS_DOMAINS)}),
-         "at": datetime.now(timezone.utc).replace(tzinfo=None)})
-    return True
+    added = []
+    for domain, issue in introductions.items():
+        if domain in names:
+            continue
+        inserted = connection.execute(text(
+            "INSERT INTO runtime_composition_states "
+            "(runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider) "
+            "SELECT :domain, 'legacy', 1, :digest, 'ready', NULL, :provider WHERE NOT EXISTS "
+            "(SELECT 1 FROM runtime_composition_states WHERE runtime_domain = :domain)"),
+            {"domain": domain, "digest": legacy_composition_digest(domain),
+             "provider": DOMAIN_PROVIDERS[domain]}).rowcount
+        if inserted != 1:
+            raise CompositionBindingError("composition_inventory_invalid")
+        connection.execute(text(
+            "INSERT INTO audit_events (id, session_id, actor, event_type, tool_name, risk_level, policy_mode, "
+            "summary, details_json, created_at) VALUES (:id, NULL, 'system', "
+            "'runtime_composition_domain_introduced', NULL, 'low', 'full', :summary, :details, :at)"),
+            {"id": str(uuid4()), "summary": f"Runtime domain {domain} introduced as its legacy owner",
+             "details": _canonical({"runtime_domain": domain, "owner_kind": "legacy", "epoch": 1,
+                                    "provider": DOMAIN_PROVIDERS[domain], "introduced_by": issue,
+                                    "optional": True, "prior_domains": len(names)}),
+             "at": datetime.now(timezone.utc).replace(tzinfo=None)})
+        added.append(domain)
+    return added
+
+
+def introduce_optional_domains_sync(connection) -> list[str]:
+    """Add every missing optional domain (#1327) to an inventory that holds the complete post-#1208 base.
+
+    Additive and order-independent, unlike the exact-prefix chain: it runs when
+    every row decodes, the row names include all of ``PRE_OPTIONAL_DOMAINS``,
+    and every other row is an optional domain. It then inserts each missing
+    optional domain (``NOT EXISTS``) as its legacy owner (epoch 1, the fixed
+    legacy digest, ``ready``, its reviewed provider) with one
+    ``runtime_composition_domain_introduced`` audit event whose
+    ``introduced_by`` comes from ``OPTIONAL_DOMAIN_INTRODUCTIONS``, and changes
+    no existing row. So any subset of optional rows (slices merged in any
+    order) converges to ``DOMAINS`` in one run, and a second run adds nothing.
+    A missing base row or an unknown row leaves the inventory untouched and
+    failing closed. Forward-only: an older binary rejects any added row, which
+    fails its whole inventory closed (``composition_inventory_invalid``).
+    """
+    return _introduce_additive_sync(connection, base=PRE_OPTIONAL_DOMAINS, introductions=OPTIONAL_DOMAIN_INTRODUCTIONS)
 
 
 def ensure_provider_column_sync(connection) -> bool:

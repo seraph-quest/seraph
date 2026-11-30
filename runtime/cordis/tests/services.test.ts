@@ -293,13 +293,35 @@ test('the python-host and interface plugins are readiness-only providers in the 
       assert.equal(SERVICE_KEYS[order.indexOf(domain)], key);
       assert.ok(reviewed.plugins.some(spec => spec.id === domain && spec.required), `${domain} is a required reviewed plugin`);
     }
-    // The interfaces follow the lifecycle plugins in the literal registry order; settings and HTTP first.
+    // The interfaces follow the lifecycle plugins in the literal registry order; settings and HTTP first
+    // (looked up by id, never by position: later slices append their plugins after them).
     const ids = reviewed.plugins.map(spec => spec.id);
-    // Located by id, not by the profile's tail: later seams (#1330) append after them.
-    const at = ids.indexOf('seraph.python-host.v1');
-    assert.ok(at > ids.indexOf('seraph.dispatch.v1'));
-    assert.deepEqual(ids.slice(at, at + 4), ['seraph.python-host.v1', 'seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1']);
+    const at = (id: string) => ids.indexOf(id);
+    assert.ok(at('seraph.dispatch.v1') < at('seraph.python-host.v1') && at('seraph.python-host.v1') < at('seraph.settings.v1')
+      && at('seraph.settings.v1') < at('seraph.http.v1') && at('seraph.http.v1') < at('seraph.websocket.v1'));
   } finally { await composition.dispose(); }
+});
+
+test('the browser capability seam is an optional readiness-only provider in the reviewed profile (#1327)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('browser.')), 'browser exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.browser.v1');
+  assert.ok(spec, 'the browser seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the browser seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphBrowser.describe(),
+      {domain: 'seraph.browser.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.browser.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.browser.v1')], 'seraphBrowser');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only browser capability is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.browser.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphBrowser'), undefined); }
+  finally { await without.dispose(); }
 });
 
 test('the documents seam is an optional readiness-only provider in the reviewed profile (#1330)', async () => {

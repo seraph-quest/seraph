@@ -83,6 +83,8 @@ export const BUILD_FILES = [
   'src/plugins/http/index.ts',
   'src/contracts/websocket.ts',
   'src/plugins/websocket/index.ts',
+  'src/contracts/browser.ts',
+  'src/plugins/browser/index.ts',
   'src/contracts/documents.ts',
   'src/plugins/documents/index.ts',
   'dist/src/bootstrap.js',
@@ -147,6 +149,8 @@ export const BUILD_FILES = [
   'dist/src/plugins/http/index.js',
   'dist/src/contracts/websocket.js',
   'dist/src/plugins/websocket/index.js',
+  'dist/src/contracts/browser.js',
+  'dist/src/plugins/browser/index.js',
   'dist/src/contracts/documents.js',
   'dist/src/plugins/documents/index.js',
 ];

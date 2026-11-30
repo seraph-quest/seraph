@@ -464,8 +464,8 @@ class ToolRegistry:
             delegated = delegation_descriptor()
             entries[delegated.tool_id] = (delegated, None, False)
         # #1330: the document task tools are offered only while the documents seam is active.
-        from src.runtime_plugins.documents import documents_seam
-        documents_available = documents_seam.available()
+        from src.runtime_plugins import documents as documents_capability
+        documents_available = documents_capability.available()
         from src.work_board.document_preparation import descriptor as document_descriptor
         local_document = document_descriptor()
         if documents_available and is_tool_allowed(local_document.tool_id, mode):

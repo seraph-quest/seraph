@@ -14,6 +14,7 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -27,19 +28,20 @@ BROWSER_TASK_LANE_LOCK_NAME = ".browser-task-lane.lock"
 _QUARANTINED_LANES: dict[str, "BrowserTaskLane"] = {}
 
 
+_BOOT_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+
+
 def normalize_boot_session_id(value: object) -> str | None:
     """Canonical lower-case form of a non-zero UUID, else None (fail closed).
 
     macOS reports kern.bootsessionuuid upper-case; stored witnesses may be in
     either case, so every boot-session comparison goes through this.
     """
-    if not isinstance(value, str) or len(value) != 36:
+    if not isinstance(value, str) or _BOOT_UUID_RE.fullmatch(value) is None:
         return None
-    try:
-        parsed = uuid.UUID(value)
-    except (ValueError, TypeError, AttributeError):
-        return None
-    return str(parsed) if parsed.int != 0 and len(value) == 36 and value.count("-") == 4 else None
+    parsed = uuid.UUID(value)
+    return str(parsed) if parsed.int != 0 else None
 
 
 def linux_boot_session_id() -> str | None:

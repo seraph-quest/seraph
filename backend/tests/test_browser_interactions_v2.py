@@ -176,6 +176,12 @@ async def test_native_api_durable_history_private_inputs_and_shared_lane(account
     from src.db.models import InferenceCostReservation, WorkflowRunState
     from sqlmodel import select
 
+    if cleanup_case.startswith("unknown"):
+        # These cases model a Linux boot change end to end: the original witness
+        # and the changed-boot proof must both come from the simulated Linux reader.
+        from src.browser import task_lane as _lane
+        _simulate_linux_platform(monkeypatch, _lane)
+        monkeypatch.setattr(_lane, "linux_boot_session_id", lambda: "4f1c2a3b-5d6e-4f70-8a9b-0c1d2e3f4a5b")
     root, _, factory = accounting_db
     request, contacts, denied = local_form
     monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
@@ -450,6 +456,7 @@ async def test_native_api_durable_history_private_inputs_and_shared_lane(account
                     os.close(state["lane"]._descriptor)
                     state["lane"]._descriptor = None
                     task_lane._QUARANTINED_LANES.pop(str(root), None)
+                    _simulate_linux_platform(monkeypatch, task_lane)
                     monkeypatch.setattr(task_lane, "linux_boot_session_id", lambda: str(uuid.UUID("d8af4e9c-b3e9-4e36-b3fc-73829c9f7509")))
                     proof_kind = "linux_boot_changed"
                 else:
@@ -672,6 +679,19 @@ async def test_missing_playwright_import_is_proven_prechild_cleanup(tmp_path, mo
     next_owner.release()
 
 
+def _simulate_linux_platform(monkeypatch, task_lane):
+    """Present sys.platform as linux to task_lane only; these tests fix the Linux boot reader."""
+    import sys
+
+    class LinuxSys:
+        platform = "linux"
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    monkeypatch.setattr(task_lane, "sys", LinuxSys())
+
+
 def test_actual_linux_boot_reader_and_controlled_exact_boot_cleanup(tmp_path, monkeypatch):
     import os
     import sys
@@ -685,6 +705,7 @@ def test_actual_linux_boot_reader_and_controlled_exact_boot_cleanup(tmp_path, mo
         platform_patch.setattr(sys, "platform", "darwin")
         assert task_lane.linux_boot_session_id() is None
     old_boot, new_boot = str(uuid.uuid4()), str(uuid.uuid4())
+    _simulate_linux_platform(monkeypatch, task_lane)
     monkeypatch.setattr(task_lane, "linux_boot_session_id", lambda: old_boot)
     original = task_lane.BrowserTaskLane(tmp_path).acquire()
     witness = original.require_positive_cleanup("exact-job")
@@ -844,6 +865,8 @@ def test_boot_session_normalises_case_for_darwin_and_stored_witnesses(raw, monke
     "{183b7e23-0243-4ff7-b483-0ec2aa0da457}",
     "urn:uuid:183b7e23-0243-4ff7-b483-0ec2aa0da457",
     " 183b7e23-0243-4ff7-b483-0ec2aa0da457",
+    "183B7E230243-4FF7-B483-0EC2AA0DA457-",
+    "183b7e23-0243-4ff7-b483-0ec2aa0da45\u0663",
 ])
 def test_boot_session_invalid_input_stays_none_and_blocked(bad, monkeypatch):
     from src.browser import task_lane

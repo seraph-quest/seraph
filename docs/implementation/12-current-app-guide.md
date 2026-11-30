@@ -5718,6 +5718,36 @@ Root causes of the defects reported in #1172 on `develop` @ 0850178d:
   the Home loader's first request was aborted by the simulated unmount and was
   never re-armed. It now reloads on remount.
 
+### Cockpit type and control floor (#1368)
+
+The cockpit reads in one type system. This is **Partial**: it is a stylesheet
+change checked by a stylesheet test and in the offline fixture preview, not in a
+live managed cockpit, and the component kit that replaces the floor is not
+built.
+
+- **Fonts.** `frontend/src/styles/tokens.css` names two stacks: the operating
+  system's UI sans (`--font-ui`, Inter when the machine has it) and its
+  monospace (`--font-mono`). Every stylesheet names fonts through these
+  tokens. The page loads no font or stylesheet from another origin; the Google
+  Fonts link and the Press Start 2P body font are gone. The shell, Settings and
+  every modal use the sans stack. Monospace is for ids, hashes, paths and code.
+- **Sizes.** The scale is 12, 13, 14, 16 and 20 px (`--text-xs` to
+  `--text-xl`). No stylesheet sets text below 12 px, and
+  `frontend/src/styles/floor.css` lifts the Tailwind arbitrary sizes
+  (`text-[8px]` to `text-[11px]`) that older panels still ask for.
+- **Controls.** A button, input, select or textarea that a component leaves
+  without a class takes the cockpit's border, background and text colour
+  instead of the browser default. Any component rule or utility class
+  overrides it.
+- **Light theme.** Inactive Settings tabs and the local no-login badge in
+  Settings → General keep readable contrast.
+- **Global pixel rendering** (`image-rendering: pixelated` on every element)
+  is removed.
+
+`frontend/styles.readability.test.ts` fails if a stylesheet sets a size under
+the floor, names a font outside the tokens, loads a remote font or stylesheet,
+or restores global pixel rendering.
+
 ### Cockpit navigation and canonical inspector
 
 The bounded cockpit capability provides six persistent cockpit sections: **Home**,

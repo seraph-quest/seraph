@@ -406,10 +406,11 @@ owner contradicts the catalogues. Partial because:
   not seen by the scan;
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1328
-  repository, #1329 sandbox, #1330 documents, #1331 MCP adapters, #1333 mail,
-  #1334 calendar, #1335 GitHub). #1327 moved the browser rows to the
-  `seraph.browser.v1` capability seam.
+  issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1329
+  sandbox, #1330 documents, #1331 MCP adapters, #1333 mail, #1334 calendar,
+  #1335 GitHub). #1327 moved the browser rows to the `seraph.browser.v1`
+  capability seam.
+  #1328 moved the repository rows to the `seraph.repository.v1` capability seam.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -544,6 +545,61 @@ exclusion because research shares it. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#browser-capability-seam-1327).
+
+**Repository-work capability seam** from
+[#1328](https://github.com/seraph-quest/seraph/issues/1328) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+One optional owner row, `seraph.repository.v1` in `seraph-capabilities`, is
+added once, audited, by the same additive optional-domain rule as the browser
+seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
+plugin is a readiness-only facade, optional in `profile.json`; the domain is in
+the cutover manifest but operator-only. It reuses the generic
+`runtime_plugins.capability_seams` gate (`repository_seam`), attached after the
+browser seam and detached after it at shutdown. The provider is the retained
+Python repository runtime (repo supervisor, sandbox executors, iteration
+execution, repair proposals, source publication and their recovery), which has
+no process-lifetime start or stop, so the seam has no provider hook. When the
+seam is not active, each refusal comes before any claim, approval consumption,
+process, provider contact or GitHub write:
+- `POST` repo-repair `code-egress-consent` and `resume`, repo-change `preview`
+  and `resume`, and repo-publication `prepare` and `execute` answer the shared
+  typed 503; reading a job, its source preview or patch, cancel, retry
+  bookkeeping, source recovery, restart recovery, reconcile and capacity close
+  keep serving;
+- the `repository_work` tool is not offered, and General Task creation and
+  planning refuse with `repository_capability_unavailable` (503);
+- a native repository child returns blocked with no claim or contact;
+- WorkBoard `engineering.repo-repair.v1` admission returns blocked with no job,
+  and a claimed root moves to `blocked` (`repository_capability_unavailable`)
+  before its preflight, proposal or process; `engineering.repo-change.v1`
+  returns blocked before its preview admits a job;
+- iteration consent and execution, native source preparation, repair proposals
+  (`RepoRepairError`, 503), publication `prepare`/`execute`
+  (`PublicationError`, 503), a repo-change resume (503) and the native
+  software-engineering fixture (a blocked receipt) refuse first;
+- every sandbox launch (local, rootful, rootless and Node executors) raises
+  `RepoSandboxError("repository_capability_unavailable")` with the blocked
+  terminal status before any container, staging directory or supervisor, so a
+  repo-change records `blocked` with that code, never an unknown effect.
+
+Chat, settings, `/api/settings/repo-sandbox` and management keep answering;
+`/api/runtime/status` reports the seam under `capability_runtime`. With the
+default legacy owner nothing changes for the operator: consent, grants,
+approvals, the at-most-once job ledger and the audit trail are untouched. All 31
+former `#1328` inventory gap rows are `OWNERS` of `seraph.repository.v1`, plus
+its three lifespan steps. Partial because:
+- the Cordis plugin only reports readiness; the repository provider stays in
+  Python;
+- a Cordis-owned seam whose child restarts stays blocked until an operator
+  transition or a restart re-activates it;
+- the seam gates new work only: an iteration or publication already past its
+  gate runs to its own end, and a seam lost between iteration admission and its
+  sandbox launch quarantines that iteration as unproven cleanup (the existing
+  conservative path), not as a pre-effect block;
+- the cockpit does not render repository blocks beyond the 503's code.
+
+See the
+[guide section](./12-current-app-guide.md#repository-work-capability-seam-1328).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

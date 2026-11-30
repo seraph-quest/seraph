@@ -332,7 +332,15 @@ class RepoPublicationService:
         if not preflight.ok or preflight.executor_kind != "local" or preflight.posture.get("profile") != "repo-python-pytest-publication-v1" or preflight.posture_digest != binding["repair_executor_posture_digest"] or any(preflight.posture.get(key) != value for key, value in tested_projection.items()):
             raise PublicationError("tested_runtime_or_configuration_changed")
 
+    @staticmethod
+    def require_capability():
+        """#1328: new publication work starts only while the repository seam is active."""
+        from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, repository_unavailable
+        if repository_unavailable():
+            raise PublicationError(UNAVAILABLE_CODE, status_code=503)
+
     async def prepare(self, request, principal, session):
+        self.require_capability()  # before any job, approval or GitHub read
         from src.workflows.repo_repair_source import repository_publication_source_present
         if await repository_publication_source_present(jobs, request.repair_job_id):
             from src.model_fabric.effective_policy import configuration_mutation_lock
@@ -546,6 +554,7 @@ class RepoPublicationService:
         return current, read
 
     async def execute(self, job_id, principal, session):
+        self.require_capability()  # before any approval consumption or GitHub write
         current = await self.owned(job_id, principal, session)
         if current["status"] in {"succeeded", "cancelled", "unknown_external_effect", "blocked", "failed"}:
             return await self.view(current)

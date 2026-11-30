@@ -84,6 +84,7 @@ DOMAIN_BUNDLES = {
     "seraph.websocket.v1": "seraph-cockpit",
     # ADR-036 §5 capability seams (one slice each): the browser seam (#1327).
     "seraph.browser.v1": "seraph-capabilities",
+    "seraph.repository.v1": "seraph-capabilities",  # #1328
 }
 
 

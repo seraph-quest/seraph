@@ -164,6 +164,11 @@ class GeneralTaskPlanner:
         from src.model_fabric.retirement import (NO_ACTIVE_PROVIDER_REASON, inactive_route_label,
             inactive_route_reason, openrouter_retired)
         from src.model_fabric.near_tee_vertical import repository_repair_route_block
+        from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, UNAVAILABLE_LABEL, repository_unavailable
+        if any(item.tool_id == "repository_work" for item in descriptors) and repository_unavailable():
+            # #1328: the repository seam is not active; refused before any group, job or contact.
+            raise BoardError(UNAVAILABLE_CODE, UNAVAILABLE_LABEL, status_code=503, reason_code=UNAVAILABLE_CODE,
+                provider_contact="not_started")
         if (any(item.tool_id == "repository_work" for item in descriptors)
                 and (reason := repository_repair_route_block())):
             # #1184: repository repair runs only on the NEAR TEE text slot

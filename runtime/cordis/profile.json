@@ -195,6 +195,12 @@
       "required": false,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.repository.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

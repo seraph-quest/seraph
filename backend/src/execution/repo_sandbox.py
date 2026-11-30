@@ -364,6 +364,18 @@ def _missing_resource_controller(snapshot: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _require_repository_capability() -> None:
+    """#1328: every repository process launch passes the repository seam first.
+
+    Raised before any container, volume, staging directory or supervisor
+    exists, with the blocked terminal status: a proven pre-effect failure,
+    never an unknown external effect.
+    """
+    from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, repository_unavailable
+    if repository_unavailable():
+        raise RepoSandboxError(UNAVAILABLE_CODE, phase="admitted", terminal_status="blocked")
+
+
 class RepoSandboxError(RuntimeError):
     """A repository sandbox operation was rejected or became uncertain."""
 
@@ -1399,6 +1411,7 @@ class RootlessDockerRepoSandbox:
         output bytes.  It never mounts the selected repository and never
         accepts caller-controlled Docker argv, image, environment, or command.
         """
+        _require_repository_capability()
         if int(job.deadline_seconds) < 30 or int(job.deadline_seconds) > self.limits.max_wall_seconds:
             raise RepoSandboxError("job deadline is outside the fixed profile")
         deadline_at = self._job_deadline(job)
@@ -3475,6 +3488,7 @@ class LocalRepoRepairExecutor(RootlessDockerRepoSandbox):
     ) -> dict[str, Any]:
         """Run the shared fixed worker against trusted local staged roots."""
 
+        _require_repository_capability()  # #1328: before any binding check, stage or worker
         if producer_owner is not None:
             from src.execution.repo_original_producer import assert_original_producer_owner
             assert_original_producer_owner(producer_owner, job)

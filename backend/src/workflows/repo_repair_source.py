@@ -1188,8 +1188,21 @@ async def _assert_repository_lane_available(*, db_factory):
         raise _repository_lane_busy()
 
 
+def _require_repository_capability() -> None:
+    """#1328: new repository work starts only while the repository seam is active.
+
+    Called first, before any read, claim, approval consumption or contact, so
+    a refusal is a proven pre-effect failure and the job stays as it was.
+    """
+    from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, UNAVAILABLE_LABEL, repository_unavailable
+    if repository_unavailable():
+        from src.workflows.repo_repair import RepoRepairError
+        raise RepoRepairError(UNAVAILABLE_CODE, UNAVAILABLE_LABEL, status_code=503)
+
+
 async def prepare_repository_native_source(general_task_service, jobs, binding, *, child_owner, principal):
     """Prepare the one actual original root, before invoking any adapter."""
+    _require_repository_capability()
     from math import ceil
     from sqlalchemy import select
     from src.db.models import WorkflowRunState, WorkBoardAttempt, Goal
@@ -2134,6 +2147,7 @@ async def consume_repository_first_start(ticket, *, service, jobs, binding, chil
 
 async def grant_repository_iteration_consent(service, jobs, *, job_id, owner, request,
         general_task_service, principal):
+    _require_repository_capability()
     from src.api.workflows import RepoRepairEgressConsentRequest
     from src.work_board.general_task import GeneralTaskService
     from src.workflows.repo_repair import RepoRepairService, RepoRepairError, _canonical_bytes
@@ -2762,6 +2776,7 @@ async def _repository_stop_terminal(jobs, job_id):
 
 async def execute_repository_iteration(service, jobs, *, job_id, owner, request, principal):
     """Consume an exact manual patch approval and run the fixed CPU owner."""
+    _require_repository_capability()
     import asyncio
     from sqlalchemy import update
     from src.db.models import RepoRepairProposal, ApprovalRequest

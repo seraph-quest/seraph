@@ -1528,10 +1528,11 @@ The gaps, by planned owner:
   mode loading, and Telegram;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: repository (#1328), sandbox, process and
-  tool packages (#1329), documents (#1330), MCP adapters (#1331), mail (#1333),
-  calendar (#1334) and GitHub (#1335). Since #1327 the browser rows are
-  `OWNERS` of the `seraph.browser.v1` capability seam.
+- the `seraph-capabilities` seams: sandbox, process and tool packages (#1329),
+  documents (#1330), MCP adapters (#1331), mail (#1333), calendar (#1334) and
+  GitHub (#1335). Since #1327 the browser rows are `OWNERS` of the
+  `seraph.browser.v1` capability seam.
+  Since #1328 the repository rows are `OWNERS` of `seraph.repository.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1831,6 +1832,57 @@ deactivate=...))`, attach and detach it in the lifespan, and call
 not re-activated on a child restart (#1024's `provider.activate` handshake is not
 extended); a live transition closes open profiled interactions as at shutdown;
 the cockpit banner does not render browser blocks.
+
+### Repository-work capability seam (#1328)
+
+The second `seraph-capabilities` seam, built on the generic
+`runtime_plugins/capability_seams.py` exactly as the browser seam above.
+
+**Service definition.** One optional owner row, `seraph.repository.v1` (bundle
+`seraph-capabilities`, provider `python`), introduced by the additive
+optional-domain rule (`introduced_by: "1328"`). The Cordis plugin
+`runtime/cordis/src/plugins/repository` is a readiness-only facade listed with
+`"required": false`. The domain is in the #1019 manifest with no prerequisite
+and in `cutover.OPERATOR_ONLY_DOMAINS`; an operator transition refreshes the
+seam at once.
+
+**Provider.** The retained Python repository runtime: `src/execution/repo_*`
+(supervisor, isolation probe, sandbox and Node executors, original producer,
+publication git), `src/workflows/repo_repair_source*` (iteration consent,
+execution and recovery), `repo_repair` (proposals), `repo_repair_stop`,
+`repo_publication` and the repo-change helpers in `src/api/workflows.py`. It has
+no process-lifetime start or stop, so `repository_seam` has no provider hook.
+The lifespan calls `repository_seam.begin()` beside the browser seam's, attaches
+it after the browser seam and detaches it after the browser seam at shutdown.
+
+**Consumers.** While the seam is not active (`repository_unavailable()`), each
+refusal comes before any claim, approval consumption, process, provider contact
+or GitHub write:
+
+| Consumer | Behaviour |
+| --- | --- |
+| `/api/workflows/repo-repair/*`, `/api/workflows/repo-change/*`, `/api/capabilities/github/repo-publication/*` | the shared typed 503 from `CapabilitySeamMiddleware` |
+| Exempt: `GET` repo-repair `{id}` and `{id}/source-preview`, `POST` `{id}/source-recovery`; `GET` repo-change `{id}`, `POST` `{id}/cancel`, `{id}/retry`, `{id}/recover`; `GET` publication `jobs/{id}`, `jobs/{id}/patch`, `repairs/{id}/jobs`, `POST` `jobs/{id}/cancel`, `jobs/{id}/reconcile`, `jobs/{id}/close-capacity` | keep serving: inspection, data management and recovery |
+| `repository_work` tool availability (`task_adapters._repository_work_block_reason`) | not offered (`repository_capability_unavailable`) |
+| General Task creation and planning with `repository_work` | `BoardError("repository_capability_unavailable", 503)`, no job or contact |
+| Native repository child (`general_task_native._repository_route_blocked`, now `repository_work_block()`) | blocked before its claim, `provider_contact_state: not_started` |
+| WorkBoard `engineering.repo-repair.v1` | admission: blocked, no job; a claimed root: `transition_job(..., "blocked", reason="repository_capability_unavailable")` under its own lease, before preflight |
+| WorkBoard `engineering.repo-change.v1` | blocked before the preview admits a job |
+| `grant_repository_iteration_consent`, `execute_repository_iteration`, `prepare_repository_native_source` | `RepoRepairError("repository_capability_unavailable", 503)` first |
+| `RepoRepairService.generate_proposal` | the same error before any authority read or provider contact |
+| `RepoPublicationService.prepare` / `.execute` | `PublicationError("repository_capability_unavailable", 503)` first |
+| `_run_repo_change_after_approval` | 503 before the approval is consumed or the job claimed |
+| `run_native_software_engineering_fixture` | a blocked receipt before any workspace |
+| `RootlessDockerRepoSandbox.execute_job` (rootless, rootful), `LocalRepoRepairExecutor.execute_job` and `NodeRepoRepairExecutor.execute_job` | `RepoSandboxError("repository_capability_unavailable")`, terminal status `blocked`, phase `admitted`, before any container, stage or supervisor; a repo-change records `blocked` with that code |
+
+`repository_work_block()` checks the seam first and then the #1184 NEAR TEE
+route block, so it replaces the route block where repository Tasks are run.
+
+**Not yet built:** the provider stays in Python; a Cordis-owned seam is not
+re-activated on a child restart; the seam gates new work only, so work past its
+gate runs to its end, and a seam lost between iteration admission and the
+sandbox launch quarantines that iteration (unproven cleanup) rather than
+recording a pre-effect block; the cockpit does not render repository blocks.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

@@ -5960,6 +5960,9 @@ def _repo_change_error_code(exc: BaseException) -> str:
         or (exc.phase == "output_exported" and exc.terminal_status == "failed")
     ):
         return "output_lost"
+    if isinstance(exc, RepoSandboxError) and str(exc) == "repository_capability_unavailable":
+        # #1328: the repository seam refused the launch before any container existed.
+        return "repository_capability_unavailable"
     if isinstance(exc, RepoSandboxError):
         return "repo_sandbox_execution_failed"
     return "repo_change_execution_error"
@@ -7274,7 +7277,19 @@ async def _execute_repo_change_claimed(
         )
 
 
+def _require_repository_capability_http() -> None:
+    """#1328: refuse new repository work with the seam's typed 503, before any claim or approval use."""
+    from src.runtime_plugins.repository_seam import repository_seam
+    block = repository_seam.evaluate()
+    if block is not None:
+        raise HTTPException(status_code=503, detail={
+            "code": "repository_capability_unavailable", "reason": block.reason,
+            "recovery_action": block.recovery_action, "operator_visible": True})
+
+
 async def _run_repo_change_after_approval(*, job: dict[str, Any], operator: Any, approval_id: str) -> dict[str, Any]:
+    # #1328: before the approval is consumed or the job claimed; the job stays resumable.
+    _require_repository_capability_http()
     current = await durable_job_repository.get_job(str(job["job_id"]))
     if current is None:
         raise HTTPException(status_code=404, detail={"code": "repo_change_job_not_found"})

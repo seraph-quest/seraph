@@ -67,6 +67,10 @@ def repository_work_descriptor():
 
 def _repository_work_block_reason(mode):
     """Pure selector eligibility; physical execution still needs its owner."""
+    from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, repository_unavailable
+    if repository_unavailable():
+        # #1328: never offered while the repository seam is not active.
+        return UNAVAILABLE_CODE
     from config.settings import settings
     from src.tools.policy import is_tool_allowed
     if not is_tool_allowed("repository_work", mode):

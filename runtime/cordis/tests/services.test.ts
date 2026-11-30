@@ -122,7 +122,7 @@ test('scope disposal and expiry fence retained providers and late native respons
   await new Promise(resolve=>setImmediate(resolve));
   active = false; release?.(blocked);
   await assert.rejects(waiting,/unavailable/);
-  assert.equal(composition.resources.remaining,29); // host27 plugins + logger/lifecycle.
+  assert.equal(composition.resources.remaining,30); // host28 plugins + logger/lifecycle.
   await composition.dispose(); assert.equal(composition.resources.remaining,0);
 });
 test('concurrent scopes retain independent original request clients and register no ambient authority', async () => {
@@ -320,6 +320,28 @@ test('the browser capability seam is an optional readiness-only provider in the 
   const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.browser.v1')});
   await without.start();
   try { without.assertReady(); assert.equal(without.context.get('seraphBrowser'), undefined); }
+  finally { await without.dispose(); }
+});
+
+test('the repository capability seam is an optional readiness-only provider in the reviewed profile (#1328)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('repository.')), 'repository exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.repository.v1');
+  assert.ok(spec, 'the repository seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the repository seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphRepository.describe(),
+      {domain: 'seraph.repository.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.repository.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.repository.v1')], 'seraphRepository');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only repository work is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.repository.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphRepository'), undefined); }
   finally { await without.dispose(); }
 });
 

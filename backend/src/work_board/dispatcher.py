@@ -1339,6 +1339,7 @@ _STABLE_REASON_CODES = frozenset(
         "browser_policy_blocked",
         "browser_runtime_unavailable",
         "browser_capability_unavailable",
+        "repository_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",
@@ -7232,6 +7233,32 @@ class WorkBoardDispatcher:
                 inputs,
             )
             input_digest = self._direct_input_digest(task, attempt, inputs)
+            from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE as _REPO_UNAVAILABLE
+            from src.runtime_plugins.repository_seam import repository_unavailable
+            if repository_unavailable():
+                # #1328: the repository seam is not active. Admission creates no
+                # root; a claimed running root moves to blocked under its own
+                # lease before any executor, preflight, proposal or process: a
+                # recorded pre-effect failure, never an unknown effect.
+                seam_blocked = {"status": "blocked", "reason_code": _REPO_UNAVAILABLE,
+                    "recovery_action": "restore_repository_capability", "admission_only": False,
+                    "no_learning": True}
+                if admission_only:
+                    return seam_blocked
+                seam_projection = await self.jobs.get_job(job_id)
+                if not isinstance(seam_projection, Mapping) or _status(seam_projection) != "running":
+                    return {**seam_blocked, "job_id": job_id}
+                seam_lease = (seam_projection.get("lease")
+                              if isinstance(seam_projection.get("lease"), Mapping) else {})
+                blocked = await self.jobs.transition_job(
+                    job_id,
+                    "blocked",
+                    owner=_text(seam_lease.get("owner")),
+                    fencing_token=int(seam_lease.get("fencing_token") or 0),
+                    reason=_REPO_UNAVAILABLE,
+                    expected_revision=seam_projection.get("revision"),
+                )
+                return {**seam_blocked, "job_id": job_id, "job": blocked}
             # Keep the declared authority and the board's independently
             # reconstructed digest on one server-owned schema.  The execution
             # deadline remains the requested finite runtime; ``limits`` is the
@@ -7781,6 +7808,13 @@ class WorkBoardDispatcher:
                 "admission_only": False,
             }
         if capability_id == "engineering.repo-change.v1":
+            from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE as _REPO_UNAVAILABLE
+            from src.runtime_plugins.repository_seam import repository_unavailable
+            if repository_unavailable():
+                # #1328: the repository seam is not active; the preview admits no job.
+                return {"status": "blocked", "reason_code": _REPO_UNAVAILABLE,
+                    "recovery_action": "restore_repository_capability", "admission_only": False,
+                    "no_learning": True}
             from src.api.workflows import (
                 RepoChangePreviewRequest,
                 _preview_repo_change_for_operator,

@@ -1528,10 +1528,11 @@ The gaps, by planned owner:
   mode loading, and Telegram;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: repository (#1328), sandbox, process and
-  tool packages (#1329), documents (#1330), MCP adapters (#1331), mail (#1333),
-  calendar (#1334) and GitHub (#1335). Since #1327 the browser rows are
-  `OWNERS` of the `seraph.browser.v1` capability seam.
+- the `seraph-capabilities` seams: repository (#1328), documents (#1330), MCP
+  adapters (#1331), mail (#1333), calendar (#1334) and GitHub (#1335). Since
+  #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability seam.
+  Since #1329 the sandbox, process and tool-package rows are `OWNERS` of
+  `seraph.sandbox.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1831,6 +1832,45 @@ deactivate=...))`, attach and detach it in the lifespan, and call
 not re-activated on a child restart (#1024's `provider.activate` handshake is not
 extended); a live transition closes open profiled interactions as at shutdown;
 the cockpit banner does not render browser blocks.
+
+### Sandbox, process and tool-package seam (#1329)
+
+The second `seraph-capabilities` seam, built on the generic part above
+(`runtime_plugins/sandbox_seam.py`).
+
+**Service definition.** The optional owner row `seraph.sandbox.v1` (bundle
+`seraph-capabilities`, provider `python`), introduced by the additive rule with
+`introduced_by: "1329"`; the readiness-only Cordis plugin
+`runtime/cordis/src/plugins/sandbox`, `"required": false` in `profile.json`; an
+operator-only manifest entry with no prerequisite. It owns no route.
+
+**Provider.** `ProcessRuntimeManager` (`run_command` through `run_owned_argv`,
+`start_process`, both launched by `process_limit_bootstrap`) and the
+tool-package controller (`tool_package_runner`, `tool_package_supervisor`). It
+holds nothing until a consumer spawns, so the seam has no activate or deactivate
+hook. The lifespan calls `sandbox_seam.begin()` next to the browser seam,
+attaches it after the browser seam and detaches it last.
+
+**Consumers.** While the seam is not active:
+
+| Consumer | Behaviour |
+| --- | --- |
+| Tool registry (`agent.factory`, `agent.specialists`) | `withhold_spawning_tools` drops `run_command` and `start_process`; `list_processes`, `read_process_output` and `stop_process` stay |
+| `ProcessRuntimeManager.run_command` (tool and capability-pack adapter) | `SandboxCapabilityUnavailable` before `run_owned_argv`; the tool returns `Error: sandbox capability is unavailable (<reason>).` |
+| `ProcessRuntimeManager.start_process` | the same refusal under the manager lock, before the log file or the child exists |
+| WorkBoard capability preflight for tool packages | `sandbox_capability_unavailable` (a stable reason code) before claim |
+| `tool_package_native.execute` | `ToolPackageBlocked(code="sandbox_capability_unavailable")` after admission and before the claim: the job stays queued with no reservation |
+| `tool_package_runner.execute` | the same code before the supervisor `Popen` |
+
+Never gated: listing, reading, stopping and session cleanup of running
+processes, and the supervisor's reap and cleanup readback. `run_owned_argv` is
+not gated itself because the GitHub CLI reader (#1335) shares it.
+`/api/runtime/status` reports the seam under `capability_runtime.seams`.
+
+**Not yet built:** the provider stays in Python; the `execute_code` HTTP sandbox
+is outside this seam; a seam that closes between the native claim and the
+supervisor start leaves a reservation that reads as cleanup unproven until
+recovered.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

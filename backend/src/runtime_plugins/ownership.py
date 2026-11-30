@@ -62,14 +62,19 @@ PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
 # exact-prefix chain above.
 PRE_OPTIONAL_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
 BROWSER_DOMAIN = "seraph.browser.v1"
+SANDBOX_DOMAIN = "seraph.sandbox.v1"
 OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     BROWSER_DOMAIN: "1327",
+    SANDBOX_DOMAIN: "1329",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
 # each owner row decides whether that capability serves, and losing it blocks
 # only that capability (``runtime_plugins.capability_seams``).
-CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN,)
+CAPABILITY_SEAM_DOMAINS = (
+    BROWSER_DOMAIN,
+    SANDBOX_DOMAIN,
+)
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts

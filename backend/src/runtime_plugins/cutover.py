@@ -110,6 +110,7 @@ register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",)
 # would let a stale or crashed child switch the capability off unasked. The
 # legacy owner runs the identical Python provider, so legacy loses nothing.
 register_cutover_domain("seraph.browser.v1")
+register_cutover_domain("seraph.sandbox.v1")  # #1329
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -192,7 +193,8 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1"})
 # transition changes their owner.
 OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
                                    # #1327 capability seams.
-                                   "seraph.browser.v1"})
+                                   "seraph.browser.v1",
+                                   "seraph.sandbox.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

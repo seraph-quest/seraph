@@ -91,21 +91,23 @@ def test_a_post_1208_install_gains_one_audited_browser_row_once(tmp_path):
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
         before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
     with engine.begin() as connection:
-        assert introduce_optional_domains_sync(connection) == [BROWSER_DOMAIN]
+        assert introduce_optional_domains_sync(connection) == list(OPTIONAL_DOMAINS)
     with engine.begin() as connection:
         assert introduce_optional_domains_sync(connection) == []  # idempotent: audited once
         rows = {row[0]: tuple(row[1:]) for row in connection.execute(text(
             "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
             "FROM runtime_composition_states"))}
-        after = connection.execute(text("SELECT * FROM runtime_composition_states WHERE runtime_domain != "
-                                        ":d ORDER BY runtime_domain"), {"d": BROWSER_DOMAIN}).all()
+        after = [row for row in connection.execute(text(
+            "SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
+            if row[0] not in OPTIONAL_DOMAINS]
         events = _introduced(connection)
     engine.dispose()
     assert set(rows) == set(DOMAINS)
     assert rows[BROWSER_DOMAIN] == ("legacy", 1, legacy_composition_digest(BROWSER_DOMAIN), "ready", None, "python")
     assert after == before  # no existing owner, epoch or digest changes
     assert [(item["runtime_domain"], item["introduced_by"], item["optional"]) for item in events] == [
-        (BROWSER_DOMAIN, "1327", True)]
+        (domain, OPTIONAL_DOMAIN_INTRODUCTIONS[domain], True) for domain in OPTIONAL_DOMAINS]
+    assert events[0]["runtime_domain"] == BROWSER_DOMAIN and events[0]["introduced_by"] == "1327"
 
 
 # A synthetic additive configuration over real domains, so the order-independence
@@ -118,7 +120,8 @@ _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not 
 def test_every_subset_of_optional_rows_converges_in_one_run_and_a_second_adds_nothing(tmp_path, config):
     from itertools import combinations
     if config == "real":
-        base, additive = PRE_OPTIONAL_DOMAINS, dict(OPTIONAL_DOMAIN_INTRODUCTIONS)
+        # Browser only: each later seam tests its own introduction directly, so this stays 2 subsets.
+        base, additive = PRE_OPTIONAL_DOMAINS, {BROWSER_DOMAIN: OPTIONAL_DOMAIN_INTRODUCTIONS[BROWSER_DOMAIN]}
     else:
         base, additive = _SYNTHETIC_BASE, _SYNTHETIC_ADDITIVE
     subsets = [combo for size in range(len(additive) + 1) for combo in combinations(additive, size)]

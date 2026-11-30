@@ -137,6 +137,15 @@ async def execute(stage: Path, request: dict, *, before_dispatch):
     Cancellation waits for this owning process and its durable cleanup oracle.
     """
     from src.execution.repo_supervisor import exact_signal, start_identity
+    # #1329: the sandbox seam gates the supervisor start; a refusal raises before Popen,
+    # so no process exists to reap or orphan.
+    from src.runtime_plugins.sandbox_seam import require_sandbox
+    try:
+        require_sandbox()
+    except ValueError as exc:
+        refused = ToolPackageBlocked(exc.code)
+        refused.code = exc.code
+        raise refused from exc
     deadline = request["deadline_at"]
     supervisor = Path(__file__).with_name("tool_package_supervisor.py")
     process = subprocess.Popen([sys.executable, "-I", "-B", str(supervisor), str(stage/"request.json")],

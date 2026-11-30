@@ -85,6 +85,8 @@ export const BUILD_FILES = [
   'src/plugins/websocket/index.ts',
   'src/contracts/browser.ts',
   'src/plugins/browser/index.ts',
+  'src/contracts/sandbox.ts',
+  'src/plugins/sandbox/index.ts',
   'dist/src/bootstrap.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
@@ -149,6 +151,8 @@ export const BUILD_FILES = [
   'dist/src/plugins/websocket/index.js',
   'dist/src/contracts/browser.js',
   'dist/src/plugins/browser/index.js',
+  'dist/src/contracts/sandbox.js',
+  'dist/src/plugins/sandbox/index.js',
 ];
 export const PACKAGE_FILES = [...BUILD_FILES, 'dist/build-manifest.json'];
 export interface PluginSpec { id: string; required: boolean; dependencies: string[]; config: Record<string, Json>; }

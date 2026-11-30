@@ -407,9 +407,10 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains). Every gap cites a tracked
   issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1328
-  repository, #1329 sandbox, #1330 documents, #1331 MCP adapters, #1333 mail,
-  #1334 calendar, #1335 GitHub). #1327 moved the browser rows to the
+  repository, #1330 documents, #1331 MCP adapters, #1333 mail, #1334
+  calendar, #1335 GitHub). #1327 moved the browser rows to the
   `seraph.browser.v1` capability seam.
+  #1329 moved the sandbox, process and tool-package rows to `seraph.sandbox.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -544,6 +545,44 @@ exclusion because research shares it. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#browser-capability-seam-1327).
+
+**Sandbox, process and tool-package capability seam** from
+[#1329](https://github.com/seraph-quest/seraph/issues/1329) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+It reuses the #1327 `capability_seams` gate: one optional owner row,
+`seraph.sandbox.v1` in `seraph-capabilities`, added once, audited, by the
+additive optional-domain rule; a readiness-only optional Cordis plugin; an
+operator-only manifest entry. The lifespan closes it at its start and attaches
+it after the browser seam. The provider (the process runtime manager, the
+`run_command` capture and the tool-package supervisor) holds nothing until a
+consumer spawns, so the seam has no start or stop hook. When the seam is not
+active, each refusal happens before any child process exists:
+- the agent and specialist tool sets withhold `run_command` and
+  `start_process`;
+- `run_command` and `start_process` (also through capability packs) return
+  `Error: sandbox capability is unavailable (<reason>).` before
+  `run_owned_argv` or before the log file and child are created;
+- WorkBoard tool-package tasks are blocked by the capability preflight with
+  `sandbox_capability_unavailable`, the native executor refuses before its claim
+  (the job stays queued with no reservation, a proven pre-launch state), and
+  `tool_package_runner.execute` refuses before the supervisor `Popen`.
+
+Listing, reading, stopping and session cleanup of running processes, and the
+tool-package supervisor's reap and cleanup readback, are never gated, so a lost
+seam orphans no child. With the default legacy owner nothing changes for the
+operator: approvals, consent, the at-most-once job ledger and the audit trail
+are untouched. All 9 sandbox inventory rows are `OWNERS` of
+`seraph.sandbox.v1`. Partial because:
+- the Cordis plugin only reports readiness; the provider stays in Python;
+- `run_owned_argv` itself is not gated, because the GitHub CLI reader (#1335)
+  shares it; its `run_command` caller is;
+- the HTTP code sandbox behind `execute_code` is not part of this seam;
+- if the seam closes between the native claim and the supervisor start, the
+  runner refuses before `Popen`, but the job already holds a reservation and
+  reads as cleanup unproven (`tool_package_cleanup_required`) until recovered.
+
+See the
+[guide section](./12-current-app-guide.md#sandbox-process-and-tool-package-seam-1329).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

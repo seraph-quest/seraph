@@ -85,7 +85,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
     "seraph.observer.v1": "seraph-edge",
     "seraph.channels.v1": "seraph-channels",
-    "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
+    "seraph.repository.v1": "seraph-capabilities",
     "seraph.documents.v1": "seraph-capabilities", "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
@@ -98,7 +98,6 @@ GAP_OWNERS = MappingProxyType({
     "#1209": "A3.3-6 observer and channel interface plugins",
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
     "#1328": "repository capability seam",
-    "#1329": "sandbox, process and tool-package capability seam",
     "#1330": "documents capability seam",
     "#1331": "MCP external-adapter seam",
     "#1333": "mail capability seam",
@@ -404,6 +403,26 @@ OWNERS = (*OWNERS,
         f"{_LS}browser_seam.attach]": "lifespan_step",
         f"{_LS}browser_seam.detach]": "lifespan_step"}),
 )
+OWNERS = (*OWNERS,
+    # #1329 (ADR-036 §5): the sandbox, process and tool-package seam. Every spawn
+    # (run_command before ``run_owned_argv``, start_process, the tool-package
+    # supervisor), the native tool-package claim and the tool registry pass the seam
+    # (``runtime_plugins.sandbox_seam``); stop, reap and cleanup never do. The
+    # bootstrap and supervisor entry points run inside the children it gates.
+    *_owned("seraph.sandbox.v1", _CAP, {
+        "src.tools.process_limit_bootstrap:main": "subprocess process_hook",
+        "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
+        "src.tools.process_tools:run_owned_argv": "subprocess",
+        "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
+        "src.execution.tool_package_runner:execute": "subprocess",
+        "src.execution.tool_package_runner:_reap_in_owner": "background_task thread",
+        "src.execution.tool_package_supervisor:run_isolated": "subprocess",
+        "src.execution.tool_package_supervisor:main": "process_hook",
+        "src.work_board.tool_package_native:execute": "background_task",
+        f"{_LS}sandbox_seam.begin]": "lifespan_step",
+        f"{_LS}sandbox_seam.attach]": "lifespan_step",
+        f"{_LS}sandbox_seam.detach]": "lifespan_step"}),
+)
 
 GAPS: tuple[Gap, ...] = (
     # #1208: create_app is still constructed by uvicorn and its lifespan; the
@@ -479,16 +498,6 @@ GAPS: tuple[Gap, ...] = (
            "src.workflows.repo_publication:RepoPublicationService.execute": "thread",
            "src.workflows.repo_publication:RepoPublicationService.tested_runtime_current": "thread",
            "src.workflows.native_software_engineering:run_native_software_engineering_fixture": "thread"}),
-    *_gap("seraph.sandbox.v1", _CAP, "#1329", "process and tool-package execution has no seam or domain row yet",
-          {"src.tools.process_limit_bootstrap:main": "subprocess process_hook",
-           "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
-           "src.tools.process_tools:run_owned_argv": "subprocess",
-           "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
-           "src.execution.tool_package_runner:execute": "subprocess",
-           "src.execution.tool_package_runner:_reap_in_owner": "background_task thread",
-           "src.execution.tool_package_supervisor:run_isolated": "subprocess",
-           "src.execution.tool_package_supervisor:main": "process_hook",
-           "src.work_board.tool_package_native:execute": "background_task"}),
     *_gap("seraph.documents.v1", _CAP, "#1330", "document build, parse and compare have no seam or domain row yet",
           {"src.work_board.documents:DocumentService": "lifecycle_method",
            "src.work_board.documents:DocumentService.parse": "subprocess",

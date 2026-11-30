@@ -703,6 +703,12 @@ async def execute(task, attempt, inputs, *, jobs, runner, deadline, admission_on
         projection=await jobs.queue_job(spec.identity.job_id,expected_revision=projection["revision"],reason="tool_package_board_linked")
     if projection["status"]!="queued":
         return {**projection,"admission_only":False,"reason_code":"tool_package_explicit_recovery_required"}
+    # #1329: refused before the claim while the sandbox seam is down. The job stays
+    # queued with no lease, reservation or effect: a proven pre-launch state.
+    from src.runtime_plugins.sandbox_seam import UNAVAILABLE_CODE, sandbox_seam
+    if sandbox_seam.evaluate() is not None:
+        refused=ToolPackageBlocked(UNAVAILABLE_CODE);refused.code=UNAVAILABLE_CODE
+        raise refused
     async def claim(db,run):
         await current(db,task,attempt,run,staged=claim_stage)
         await claim_authored_capacity(db,run)

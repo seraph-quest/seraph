@@ -575,6 +575,7 @@ async def _capability_runtime_or_unavailable() -> dict:
     """Capability seam activation (#1327); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -886,6 +887,9 @@ async def _lifespan_services(app: FastAPI):
                 from src.runtime_plugins.browser_seam import browser_seam
                 # Closed from here until it attaches: nothing browser-shaped runs unmanaged.
                 browser_seam.begin()
+                # #1329: the sandbox seam is closed from here too until it attaches.
+                from src.runtime_plugins.sandbox_seam import sandbox_seam
+                sandbox_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -941,6 +945,16 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Browser capability seam unavailable")
+                    # #1329: the sandbox, process and tool-package seam, the same way.
+                    try:
+                        seam_status = await sandbox_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Sandbox capability seam unavailable")
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -956,7 +970,11 @@ async def _lifespan_services(app: FastAPI):
                     try:
                         await cordis_host.stop()
                     finally:
-                        await browser_seam.detach()
+                        try:
+                            await browser_seam.detach()
+                        finally:
+                            # #1329: closes new spawns only; running processes stay stoppable.
+                            await sandbox_seam.detach()
     finally:
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
@@ -1031,6 +1049,7 @@ def create_app() -> FastAPI:
     # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser)
     # answers the same typed 503; added first, so it runs inside the interface gate.
     from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.sandbox_seam import sandbox_seam as _sandbox_seam  # noqa: F401 - registers (#1329)
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware

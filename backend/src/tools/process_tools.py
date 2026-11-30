@@ -2389,6 +2389,9 @@ class ProcessRuntimeManager:
                     "cwd": str(resolved_cwd),
                     "timeout_seconds": timeout,
                 }
+            # #1329: the sandbox seam gates the spawn; a refusal raises before any child exists.
+            from src.runtime_plugins.sandbox_seam import require_sandbox
+            require_sandbox()
             result = run_owned_argv(
                 _process_launch_argv(executable, args),
                 cwd=resolved_cwd,
@@ -2463,6 +2466,9 @@ class ProcessRuntimeManager:
         with self._lock:
             if owner_session_id is not None and owner_session_id in self._stopping_sessions:
                 raise ValueError("session cleanup is in progress; start_process is temporarily unavailable.")
+            # #1329: the sandbox seam gates the spawn, before the log file or the child exists.
+            from src.runtime_plugins.sandbox_seam import require_sandbox
+            require_sandbox()
             process_id = uuid.uuid4().hex
             output_path = _process_runtime_root() / f"{process_id}.log"
             worker_root = _worker_runtime_root(process_id)

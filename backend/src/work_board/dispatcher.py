@@ -1339,6 +1339,7 @@ _STABLE_REASON_CODES = frozenset(
         "browser_policy_blocked",
         "browser_runtime_unavailable",
         "browser_capability_unavailable",
+        "sandbox_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",
@@ -4714,6 +4715,10 @@ class WorkBoardDispatcher:
                         await source_pair(db, task, inputs)
                     return None, None
                 if is_tool_package(capability):
+                    # #1329: no tool-package task is claimed while the sandbox seam is down.
+                    from src.runtime_plugins.sandbox_seam import UNAVAILABLE_CODE, sandbox_seam
+                    if sandbox_seam.evaluate() is not None:
+                        return UNAVAILABLE_CODE, "Process and tool-package execution is unavailable"
                     from src.execution.tool_package_profile import inspect_runtime
                     from src.work_board.tool_package_native import pack_binding, runtime_root
                     pack_binding(task)

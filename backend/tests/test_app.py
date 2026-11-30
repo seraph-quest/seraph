@@ -595,7 +595,9 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
         assert _dispatcher.goal_discovery is not None and _dispatcher.goal_discovery.started
         assert _dispatcher.general_tasks.started and _dispatcher.general_tasks.registry.started
         observed_stop_owners.append(_dispatcher.general_tasks)
-        assert browser_service.started
+        # #1327: the browser seam attaches after the Cordis host starts, so a cancel during that start
+        # leaves the browser provider unstarted.
+        assert browser_service.started is (host_failure != "cancel")
         assert bool(browser_service.active) is (host_failure != "cancel")
         await actual_host_stop(*args, **kwargs)
         if host_failure == "stop":

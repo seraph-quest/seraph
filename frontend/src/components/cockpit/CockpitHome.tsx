@@ -138,21 +138,35 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
     }
   };
   const stale = Boolean(error && snapshot);
+  // Calm first-run state (#1368): only when every section is confirmed empty.
+  // A degraded, blocked or unavailable source is never folded into "nothing
+  // needs you"; those keep the per-section cards and their own wording.
+  const confirmedEmpty = Boolean(snapshot) && !error
+    && homeSections.every(key => snapshot![key].state === "empty" && snapshot![key].items.length === 0);
+  const setupToggle = <button type="button" className={confirmedEmpty ? "cockpit-home-primary" : undefined} onClick={() => setSetupOpen(value => !value)}>{setupOpen ? "Hide first-result setup" : "Get your first result"}</button>;
   const summaryMatches = !stale && goalSummary && owner && goalSummary.ownerSessionId===owner.sessionId
     && snapshot?.active_goals.items.some(item=>item.kind==="active_goal" && item.ownership_access==="current"
       && item.goal_id===goalSummary.goalId && item.goal_revision===goalSummary.goalRevision);
   const displaySummary = (value?:string|null) => value && value.length<=2048 ? value : "Unavailable";
   return <section ref={surface} tabIndex={-1} onKeyDown={moveAttentionFocus} className="cockpit-section-surface cockpit-home" data-testid="cockpit-home" aria-busy={loading}>
-    <div className="cockpit-section-header"><div><div className="cockpit-eyebrow">HOME</div><h2>Continue your work</h2><p>Goals, next steps, prepared results and recovery in one local snapshot.</p></div>
+    <div className="cockpit-section-header"><div><div className="cockpit-eyebrow">HOME</div><h2>Continue your work</h2><p>What needs you, what Seraph is working on, and what is ready for you.</p></div>
       <button type="button" disabled={loading || !authenticated} onClick={() => void load()}>{loading ? "Refreshing…" : restartRequired ? "Restart Home snapshot" : "Refresh Home"}</button></div>
-    <p className="cockpit-home-snapshot">Snapshot · {snapshot ? <TimeAgo value={snapshot.as_of} /> : "unavailable"}{stale ? " · last confirmed, refresh failed" : ""}. Inspectors recheck current ownership and permissions.</p>
+    <p className="cockpit-home-snapshot">{snapshot ? <>Updated <TimeAgo value={snapshot.as_of} /></> : loading ? "Loading…" : "Not loaded"}{stale ? " · last confirmed, refresh failed" : ""}</p>
     {error ? <p role="status">{snapshot ? "Showing last confirmed metadata" : "Home metadata unavailable"} · {error}{restartRequired ? " · Restart to obtain a new snapshot. The original continuation was not renewed." : ""}</p> : null}
-    <nav aria-label="Available cockpit controls"><button onClick={() => onOpenSection("inbox")}>Open Inbox</button><button onClick={() => onOpenSection("work")}>Open Work</button><button onClick={() => onOpenSection("goals")}>Open Goals</button><button onClick={() => onOpenSection("library")}>Open Library</button><button onClick={() => onOpenSection("connections")}>Open Connections</button><button onClick={() => onOpenSection("reports")}>Open Reports</button></nav>
+    {/* The section rail already lists every section. These shortcuts appear only
+        when Home could not load at all, so the way onward is in the same place
+        as the failure. */}
+    {!snapshot && error ? <nav aria-label="Available cockpit controls"><button onClick={() => onOpenSection("inbox")}>Open Inbox</button><button onClick={() => onOpenSection("work")}>Open Work</button><button onClick={() => onOpenSection("goals")}>Open Goals</button><button onClick={() => onOpenSection("library")}>Open Library</button><button onClick={() => onOpenSection("connections")}>Open Connections</button><button onClick={() => onOpenSection("reports")}>Open Reports</button></nav> : null}
     {summaryMatches ? <article aria-label="Selected Goal context"><h3>{displaySummary(goalSummary.title)}</h3><p>Status · {displaySummary(goalSummary.status)}</p><p>Criterion · {displaySummary(goalSummary.criterion)}</p><p>Current Goal context; inspect the Goal before execution.</p></article> : goalSummary ? <p>Selected Goal context unavailable for this page or current revision.</p> : null}
-    <div className="cockpit-home-grid">{(["task_next_actions", "approvals", "blocked_items", "active_goals", "programme_status", "prepared_outputs"] as const).map(key => {
+    {confirmedEmpty ? <article className="cockpit-home-empty" aria-label="Nothing needs you">
+      <h3>Nothing needs you right now</h3>
+      <p>Next steps, approvals and finished results appear here as Seraph works.</p>
+      {setupToggle}
+      <p className="cockpit-home-muted">Or ask Seraph in the conversation: set a goal, plan your day, or hand over a task.</p>
+    </article> : <div className="cockpit-home-grid">{(["task_next_actions", "approvals", "blocked_items", "active_goals", "programme_status", "prepared_outputs"] as const).map(key => {
       const section = snapshot?.[key];
-      return <article key={key} className="cockpit-home-card" aria-label={labels[key]}><h3>{key==="task_next_actions"?"Needs attention and next steps":labels[key]}</h3>
-        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? "Nothing on this page" : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
+      return <article key={key} className={`cockpit-home-card${section?.state === "empty" && section.items.length === 0 ? " cockpit-home-card--empty" : ""}`} aria-label={labels[key]}><h3>{key==="task_next_actions"?"Needs attention and next steps":labels[key]}</h3>
+        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? "Nothing waiting" : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
         {section?.items.map(item => <div className="cockpit-home-continuation-item" key={continuationItemId(item)}>
           <button type="button" className="cockpit-home-row" data-attention-id={continuationItemId(item)} aria-label={`${headline(item)} — ${description(item)} · Inspect ${item.target.kind}`} onClick={() => open(item.target, item)}>
             <strong className="cockpit-home-row-title">{headline(item)}</strong>
@@ -171,12 +185,12 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
             {item.method?.target ? <button type="button" onClick={() => open(item.method!.target!, item)}>Inspect original method and rollback controls</button> : null}</div> : null}
           </details>
         </div>)}
-        {!section ? <p>Metadata unavailable. Existing cockpit controls remain available.</p> : section.items.length === 0 ? <p>{section.state === "empty" ? "No items on this page." : "Source metadata unavailable; absence of rows does not confirm empty work."}</p> : null}
+        {!section ? <p>Metadata unavailable. Existing cockpit controls remain available.</p> : section.items.length === 0 && section.state !== "empty" ? <p>Source metadata unavailable; absence of rows does not confirm empty work.</p> : null}
       </article>;
-    })}</div>
+    })}</div>}
     {cursor ? <button type="button" disabled={loading || restartRequired || Boolean(error)} onClick={() => void load(cursor)}>Next Home page</button> : null}
-    <details className="cockpit-home-about"><summary>About this snapshot</summary><p>At most 20 metadata items per page. Continuation keeps its original creation cutoff and five-minute or operator-session expiry. Each page rechecks current metadata; existing decisions may change. Refresh to include newly created work.</p></details>
-    <button type="button" onClick={() => setSetupOpen(value => !value)}>{setupOpen ? "Hide first-result setup" : "Open first-result setup"}</button>
+    <details className="cockpit-home-about"><summary>About this snapshot</summary><p>Home is one local snapshot. Opening a row rechecks current ownership and permissions. At most 20 metadata items per page. Continuation keeps its original creation cutoff and five-minute or operator-session expiry. Each page rechecks current metadata; existing decisions may change. Refresh to include newly created work.</p></details>
+    {confirmedEmpty ? null : setupToggle}
     {setupOpen ? <FirstResultSetup onOpenSection={onOpenSection} onOpenTask={onOpenTask} /> : null}
   </section>;
 }

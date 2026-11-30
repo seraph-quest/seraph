@@ -3053,7 +3053,8 @@ which setup controls are missing. That state does not imply an uncertain
 provider outcome and does not trigger an automatic retry.
 
 Home also has a bounded **Your first verified result** journey behind the explicit
-**Open first-result setup** control: choose
+**Get your first result** control (the main action when Home has nothing
+waiting, a quieter button below the sections otherwise): choose
 a deterministic local snapshot or public-source baseline plus snapshot, review
 the $0 model cost and finite permissions, queue a typed task through the managed
 dispatcher, and explicitly open its independently verified result. Progress is
@@ -5547,7 +5548,7 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
 ### Reading stored end-of-day reports
 
 **Partial.** The cockpit **Reports** section (under **More** on narrow
-screens, and **Open Reports** on Home) lists the end-of-day goal reports that
+screens) lists the end-of-day goal reports that
 the scheduled job already stored, newest first, and shows one selected report.
 It is read-only: it cannot generate a report and starts no model call.
 
@@ -5671,6 +5672,18 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Version.** The bundle build is compared with the backend `build_id` from
   live runtime status. A mismatch is a warning with a reload or restart hint. A
   retained earlier receipt is never shown as the backend version.
+- **Home first run and empty sections (#1368).** Home opens with "Updated
+  <time>" and nothing else above the sections; the note that opening a row
+  rechecks ownership and permissions is under **About this snapshot**. When
+  every one of the six sections is confirmed empty and the load succeeded,
+  Home shows one state, **Nothing needs you right now**, whose action is
+  **Get your first result**. A degraded, blocked or unavailable section is
+  never folded into that state: the section cards stay, with "Metadata
+  <state>" and "absence of rows does not confirm empty work". A confirmed-empty
+  section among others is one short line, **Nothing waiting**. Home no longer
+  repeats the section rail as a row of **Open …** buttons; those appear only
+  when Home could not load at all, next to the failure. This is **Partial**:
+  component tests and the offline fixture preview cover it.
 - **Home rows.** Each Home row leads with a human headline, such as the Goal
   or Inbox title, "Review plan" or "Approval waiting". One state line follows,
   with relative times like "2h ago"; the exact instant is on hover. Task,

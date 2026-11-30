@@ -148,9 +148,14 @@ def test_existing_loaded_library_and_link_helpers_still_reject_unrelated_error()
 def test_original_sandbox_method_and_bootstrap_are_source_pinned():
     root = Path(__file__).resolve().parents[1]
     sandbox = (root / 'src/execution/repo_sandbox.py').read_bytes()
-    assert hashlib.sha256(sandbox).hexdigest() == '4d0b7c9b3a37089f74d641e42f22633a3f320a36015983a0c2b2128236cc0881'
+    # Re-pinned for #1328: the repository seam added its admission check as the first
+    # statement of every ``execute_job`` (a no-op for every current, admitted job), the typed
+    # ``RepositoryCapabilityRefused`` and the ``repository_seam_admitted`` job field. That moved
+    # the one blocked-before-readback raise 33 lines down (3948 -> 3981); its text, its single
+    # occurrence and the wrapped original method are unchanged.
+    assert hashlib.sha256(sandbox).hexdigest() == '1c90936cfa75f2d71a529ebf2c45ba057407ef08492c89293fb5391d23d8da9d'
     assert native._PUBLICATION_ORIGINAL_EXECUTE_CODE is native._PUBLICATION_ORIGINAL_EXECUTE.__code__
-    raises = [node for node in ast.walk(ast.parse(sandbox)) if isinstance(node, ast.Raise) and node.lineno == 3948]
+    raises = [node for node in ast.walk(ast.parse(sandbox)) if isinstance(node, ast.Raise) and node.lineno == 3981]
     assert len(raises) == 1
     assert raises[0].exc.args[0].value == 'local worker was blocked before terminal readback'
     source = (root / 'src/execution/repo_publication_runtime.py').read_bytes()

@@ -407,11 +407,11 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1211) or a capability seam issue (#1329
-  sandbox, #1330 documents, #1331 MCP adapters, #1333 mail, #1334 calendar,
-  #1335 GitHub). #1327 moved the browser rows to the
-  `seraph.browser.v1` capability seam.
-  #1328 moved the repository rows to the `seraph.repository.v1` capability seam.
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1331 MCP
+  adapters, #1333 mail, #1334 calendar, #1335 GitHub). #1327 moved the browser
+  rows to the `seraph.browser.v1` capability seam, #1330 the documents rows to
+  `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
+  `seraph.sandbox.v1` and #1328 the repository rows to `seraph.repository.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -593,6 +593,95 @@ because:
 See the
 [guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).
 
+**Documents capability seam** from
+[#1330](https://github.com/seraph-quest/seraph/issues/1330) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. It is the second seam on the shared #1327 pattern: one optional
+`seraph-capabilities` owner row, `seraph.documents.v1`, added once, audited, by
+the additive optional-domain rule, and one `CapabilitySeam` registered in
+`runtime_plugins/documents.py` with the same four phases, fail-closed refresh,
+audit events and `capability_runtime` status entry as the browser seam. Every
+documents row of the #1205 source inventory is owned by it (no documents gap
+remains). The `read`, `compare` and `render` provider roles stay the unchanged
+Python mechanism. The seam uses admission semantics, as the repository seam
+does: it decides once, as the last step before the commit that admits the work
+(inside that transaction where there is one), so every refusal comes before any
+claim, reservation or allowance is spent and nothing is recorded as unknown.
+When the seam is not active:
+- `/api/documents/*` answers the shared typed 503, except every `GET`, retiring
+  a build, deleting a source and reconciling a reader or upload, which keep
+  serving;
+- `DocumentService.read` refuses inside its admitting writer, before the parser
+  attempt, execution deadline or parser writer are spent, and
+  `document_compare_native.execute` refuses a fresh compare child before it is
+  queued and again inside its claim writer, each with a typed 503
+  `documents_capability_unavailable` (its domain, state, reason and fix);
+- a compare retry refuses before any read or write, so the single retry
+  allowance is never spent;
+- a queued `document_build` child is refused inside its claim writer and stays
+  queued as a no-contact wait (no claim, fence, capacity or effect).
+
+The `document_prepare`/`document_build` descriptors stay stable, so no general
+task's tool-set digest changes and the build preview keeps serving.
+
+Recovery, reap and cleanup never ask the seam, and at-most-once execution,
+consent and audit are unchanged. The boot cutover never moves the domain; the
+readiness-only Cordis plugin is `required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- the seam has no provider hook: the `DocumentService` lifecycle is still
+  started by the `/documents` router lifespan (so stopping the seam never reaps
+  a running child), and the upload-profile probe runs whatever the seam says;
+- a live owner transition does not drain a child that is already running (only
+  new launches switch);
+- admitted work is not interrupted by a later seam loss: a build or compare
+  claimed before the seam closed still launches its child and runs to the end;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#documents-capability-seam-1330).
+
+**Sandbox, process and tool-package capability seam** from
+[#1329](https://github.com/seraph-quest/seraph/issues/1329) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+It reuses the #1327 `capability_seams` gate: one optional owner row,
+`seraph.sandbox.v1` in `seraph-capabilities`, added once, audited, by the
+additive optional-domain rule; a readiness-only optional Cordis plugin; an
+operator-only manifest entry. The lifespan closes it at its start and attaches
+it after the browser and documents seams. The provider (the process runtime manager, the
+`run_command` capture and the tool-package supervisor) holds nothing until a
+consumer spawns, so the seam has no start or stop hook. When the seam is not
+active, each refusal happens before any child process exists:
+- the agent and specialist tool sets withhold `run_command` and
+  `start_process`;
+- `run_command` and `start_process` (also through capability packs) return
+  `Error: sandbox capability is unavailable (<reason>).` before
+  `run_owned_argv` or before the log file and child are created;
+- WorkBoard tool-package tasks are blocked by the capability preflight with
+  `sandbox_capability_unavailable`, the native executor refuses before its claim
+  (the job stays queued with no reservation, a proven pre-launch state), and
+  `tool_package_runner.execute` refuses before the supervisor `Popen`. If the
+  seam closes after the claim, that refusal (`SupervisorNotStarted`) is
+  resolved under the same lease and fence: the process intent is marked not
+  started, a `tool-package:cleanup` checkpoint with `launch_attempted: false`
+  binds the reservation, and the job fails with
+  `sandbox_capability_unavailable`, so cleanup is proven and package capacity
+  is released.
+
+Listing, reading, stopping and session cleanup of running processes, and the
+tool-package supervisor's reap and cleanup readback, are never gated, so a lost
+seam orphans no child. With the default legacy owner nothing changes for the
+operator: approvals, consent, the at-most-once job ledger and the audit trail
+are untouched. All 9 sandbox inventory rows are `OWNERS` of
+`seraph.sandbox.v1`. Partial because:
+- the Cordis plugin only reports readiness; the provider stays in Python;
+- `run_owned_argv` itself is not gated, because the GitHub CLI reader (#1335)
+  shares it; its `run_command` caller is;
+- the HTTP code sandbox behind `execute_code` is not part of this seam.
+
+See the
+[guide section](./12-current-app-guide.md#sandbox-process-and-tool-package-seam-1329).
+
 **Repository-work capability seam** from
 [#1328](https://github.com/seraph-quest/seraph/issues/1328) (ADR-036 §5, part
 of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
@@ -601,8 +690,10 @@ added once, audited, by the same additive optional-domain rule as the browser
 seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
 plugin is a readiness-only facade, optional in `profile.json`; the domain is in
 the cutover manifest but operator-only. It reuses the generic
-`runtime_plugins.capability_seams` gate (`repository_seam`), attached after the
-browser seam and detached after it at shutdown. The provider is the retained
+`runtime_plugins.capability_seams` gate (`repository_seam`), attached last
+among the capability seams (after browser, documents and sandbox) and detached
+last at shutdown; the optional-domain order is browser, observer, channels,
+documents, sandbox, repository. The provider is the retained
 Python repository runtime (repo supervisor, sandbox executors, iteration
 execution, repair proposals, source publication and their recovery), which has
 no process-lifetime start or stop, so the seam has no provider hook.

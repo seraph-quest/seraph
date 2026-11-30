@@ -83,8 +83,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.sandbox.v1": "seraph-capabilities",
-    "seraph.documents.v1": "seraph-capabilities", "seraph.external-adapters.v1": "seraph-capabilities",
+    "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
     None: None,
@@ -94,8 +93,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1329": "sandbox, process and tool-package capability seam",
-    "#1330": "documents capability seam",
     "#1331": "MCP external-adapter seam",
     "#1333": "mail capability seam",
     "#1334": "calendar capability seam",
@@ -436,6 +433,46 @@ OWNERS = (*OWNERS,
         f"{_LS}browser_seam.begin]": "lifespan_step",
         f"{_LS}browser_seam.attach]": "lifespan_step",
         f"{_LS}browser_seam.detach]": "lifespan_step"}),
+    # #1330 (ADR-036 §5): the documents capability seam. Every new read, compare
+    # and render child launches only while it is active (``runtime_plugins.documents``).
+    # The read provider keeps its own router lifespan, so recovery, reap and
+    # cleanup never depend on the seam; its startup upload-profile probe is part
+    # of that provider lifecycle (it reads no document and launches no document
+    # child), so the seam owns the row but does not gate it.
+    *_owned("seraph.documents.v1", _CAP, {
+        "src.work_board.documents:DocumentService": "lifecycle_method",
+        "src.work_board.documents:DocumentService.parse": "subprocess",
+        "src.work_board.documents:shield_positive_cleanup": "background_task",
+        "src.work_board.document_build_native:invoke": "subprocess",
+        "src.work_board.document_compare_native:execute": "subprocess",
+        "src.work_board.document_compare_supervisor:main": "subprocess process_hook",
+        "src.work_board.document_compare_child:host_limits": "process_hook",
+        "src.work_board.document_read_child:confine": "process_hook",
+        "src.work_board.document_compare_control:retry": "background_task",
+        "src.work_board.document_pairs:probe_upload_profile": "subprocess",
+        f"{_LS}documents_seam.begin]": "lifespan_step",
+        f"{_LS}documents_seam.attach]": "lifespan_step",
+        f"{_LS}documents_seam.detach]": "lifespan_step"}),
+)
+OWNERS = (*OWNERS,
+    # #1329 (ADR-036 §5): the sandbox, process and tool-package seam. Every spawn
+    # (run_command before ``run_owned_argv``, start_process, the tool-package
+    # supervisor), the native tool-package claim and the tool registry pass the seam
+    # (``runtime_plugins.sandbox_seam``); stop, reap and cleanup never do. The
+    # bootstrap and supervisor entry points run inside the children it gates.
+    *_owned("seraph.sandbox.v1", _CAP, {
+        "src.tools.process_limit_bootstrap:main": "subprocess process_hook",
+        "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
+        "src.tools.process_tools:run_owned_argv": "subprocess",
+        "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
+        "src.execution.tool_package_runner:execute": "subprocess",
+        "src.execution.tool_package_runner:_reap_in_owner": "background_task thread",
+        "src.execution.tool_package_supervisor:run_isolated": "subprocess",
+        "src.execution.tool_package_supervisor:main": "process_hook",
+        "src.work_board.tool_package_native:execute": "background_task",
+        f"{_LS}sandbox_seam.begin]": "lifespan_step",
+        f"{_LS}sandbox_seam.attach]": "lifespan_step",
+        f"{_LS}sandbox_seam.detach]": "lifespan_step"}),
 )
 
 OWNERS = (*OWNERS,
@@ -503,27 +540,6 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    *_gap("seraph.sandbox.v1", _CAP, "#1329", "process and tool-package execution has no seam or domain row yet",
-          {"src.tools.process_limit_bootstrap:main": "subprocess process_hook",
-           "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
-           "src.tools.process_tools:run_owned_argv": "subprocess",
-           "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
-           "src.execution.tool_package_runner:execute": "subprocess",
-           "src.execution.tool_package_runner:_reap_in_owner": "background_task thread",
-           "src.execution.tool_package_supervisor:run_isolated": "subprocess",
-           "src.execution.tool_package_supervisor:main": "process_hook",
-           "src.work_board.tool_package_native:execute": "background_task"}),
-    *_gap("seraph.documents.v1", _CAP, "#1330", "document build, parse and compare have no seam or domain row yet",
-          {"src.work_board.documents:DocumentService": "lifecycle_method",
-           "src.work_board.documents:DocumentService.parse": "subprocess",
-           "src.work_board.documents:shield_positive_cleanup": "background_task",
-           "src.work_board.document_build_native:invoke": "subprocess",
-           "src.work_board.document_compare_native:execute": "subprocess",
-           "src.work_board.document_compare_supervisor:main": "subprocess process_hook",
-           "src.work_board.document_compare_child:host_limits": "process_hook",
-           "src.work_board.document_read_child:confine": "process_hook",
-           "src.work_board.document_compare_control:retry": "background_task",
-           "src.work_board.document_pairs:probe_upload_profile": "subprocess"}),
     *_gap("seraph.external-adapters.v1", _CAP, "#1331",
           "MCP adapters are loaded and disconnected by the lifespan; no external-adapter seam owns them",
           {f"{_LS}mcp_manager.load_config]": "lifespan_step", f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",

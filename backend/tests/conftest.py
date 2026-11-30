@@ -244,11 +244,16 @@ async def client(app, async_db, monkeypatch):
     # #1209: and through the optional observer/channel adapter gate, legacy owners active.
     from src.runtime_plugins.adapters import adapter_gate
     await adapter_gate.attach(cordis_host, bundles=None, audit=False)
+    # #1330: the documents seam is attached the same way, so every document
+    # route and launch runs through its (legacy, active) owner.
+    from src.runtime_plugins.documents import documents_seam
+    await documents_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        await documents_seam.detach()
         adapter_gate.detach()
         interface_gate.detach()
 

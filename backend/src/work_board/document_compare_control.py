@@ -152,9 +152,13 @@ async def recover(dispatcher, owner, task_id, request):
 
 
 async def retry(dispatcher,owner,task_id,request):
+    """One explicit second parser generation after exact terminated-child proof."""
     from src.work_board.dispatcher import require_dispatch_active
     require_dispatch_active()  # #1025: no worker launch while dispatch is not active
-    """One explicit second parser generation after exact terminated-child proof."""
+    # #1330: the documents seam refuses before any mutation, so a closed seam never
+    # spends the single retry allowance (queued status, history move, generation 2).
+    from src.runtime_plugins import documents as documents_capability
+    documents_capability.require()
     from datetime import timedelta
     from src.work_board.document_compare_native import execute
     jobs=dispatcher.jobs
@@ -181,6 +185,8 @@ async def retry(dispatcher,owner,task_id,request):
         if (run.status not in {"running","blocked","unknown_external_effect"} or run.attempt_count!=1
             or run.max_attempts!=2 or utc(run.deadline_at)<=stamp+timedelta(seconds=35)):
             raise BoardError("document_retry_allowance_expired","The original allowance cannot cover another bounded launch and cleanup")
+        # Re-checked synchronously in the writer, after its last await and before the update.
+        documents_capability.require()
         records=json.loads(run.checkpoint_receipts_json)
         prior={item["checkpoint_id"]:item.get("payload",{}) for item in records
             if item.get("checkpoint_id") in {"document-capacity","document-child","document-reaped"}}

@@ -1,7 +1,7 @@
 """Capability seams: optional ``seraph-capabilities`` domains that gate one capability (ADR-036 §5).
 
-Each capability seam (browser #1327; documents, repository and the others are
-their own slices) is one optional runtime domain row in ``ownership.DOMAINS``
+Each capability seam (browser #1327, documents #1330; repository and the others
+are their own slices) is one optional runtime domain row in ``ownership.DOMAINS``
 with a readiness-only Cordis plugin and a retained Python provider. A seam
 decides one thing: whether its capability may run in this process now. It never
 grants authority: consent, grants, approvals, the job ledger and audit stay
@@ -152,7 +152,7 @@ class CapabilitySeam:
 
     def __init__(self, domain: str, *, capability: str, route_prefixes: tuple[str, ...] = (),
                  exempt_routes: tuple[tuple[str, str], ...] = (), activate: Hook | None = None,
-                 deactivate: Hook | None = None) -> None:
+                 deactivate: Hook | None = None, details: Callable[[], dict[str, Any]] | None = None) -> None:
         from .trust import DOMAIN_BUNDLES
         self.domain = domain
         self.capability = capability
@@ -162,6 +162,8 @@ class CapabilitySeam:
         # routes that keep serving while the seam is down.
         self.exempt_routes = tuple((method.upper(), re.compile(pattern)) for method, pattern in exempt_routes)
         self._activate, self._deactivate = activate, deactivate
+        # Optional seam-specific status fields (provider readiness, roles); never decides activation.
+        self._details = details
         self.phase = "unmanaged"
         self.host: Any = None
         self.bundle_selected = True
@@ -326,7 +328,8 @@ class CapabilitySeam:
         return any(method.upper() == verb and pattern.fullmatch(path) for verb, pattern in self.exempt_routes)
 
     def status(self) -> dict[str, Any]:
-        base = {"domain": self.domain, "capability": self.capability, "bundle": self.bundle, "phase": self.phase}
+        base = {"domain": self.domain, "capability": self.capability, "bundle": self.bundle, "phase": self.phase,
+                **self._safe_details()}
         if self.phase == "unmanaged":
             return {**base, "state": "unmanaged", "reason": None, "recovery": None, "owner_kind": None,
                     "epoch": None, "provider": None}
@@ -338,6 +341,16 @@ class CapabilitySeam:
         if block is not None:
             return {**base, **block.payload(), **owner}
         return {**base, **owner, "state": "active", "reason": None, "recovery": None}
+
+    def _safe_details(self) -> dict[str, Any]:
+        """Seam-specific status fields; a failing ``details`` never breaks any seam's status."""
+        if self._details is None:
+            return {}
+        try:
+            return dict(self._details())
+        except Exception:  # noqa: BLE001 - status only; activation never reads it
+            logger.warning("Capability seam %s status details unavailable", self.domain, exc_info=True)
+            return {"details_unavailable": True}
 
     async def _record(self, event_type: str, details: dict[str, Any]) -> None:
         if not self._audit:

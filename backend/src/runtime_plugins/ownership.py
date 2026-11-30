@@ -62,6 +62,7 @@ PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
 # exact-prefix chain above.
 PRE_OPTIONAL_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
 BROWSER_DOMAIN = "seraph.browser.v1"
+DOCUMENTS_DOMAIN = "seraph.documents.v1"
 # The optional adapter interfaces (#1209, design #1026 §2): the observer
 # (``seraph-edge``) and channel (``seraph-channels``) interfaces. Both are
 # ``required: false``: a failure degrades only their adapters, never the tree
@@ -70,21 +71,23 @@ BROWSER_DOMAIN = "seraph.browser.v1"
 OBSERVER_DOMAIN = "seraph.observer.v1"
 CHANNELS_DOMAIN = "seraph.channels.v1"
 ADAPTER_DOMAINS = (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
+SANDBOX_DOMAIN = "seraph.sandbox.v1"
 REPOSITORY_DOMAIN = "seraph.repository.v1"
 OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     BROWSER_DOMAIN: "1327",
     OBSERVER_DOMAIN: "1209",
     CHANNELS_DOMAIN: "1209",
+    DOCUMENTS_DOMAIN: "1330",
+    SANDBOX_DOMAIN: "1329",
     REPOSITORY_DOMAIN: "1328",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
 # each owner row decides whether that capability serves, and losing it blocks
 # only that capability (``runtime_plugins.capability_seams``).
-CAPABILITY_SEAM_DOMAINS = (
-    BROWSER_DOMAIN,
-    REPOSITORY_DOMAIN,
-)
+CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
+                           SANDBOX_DOMAIN,
+                           REPOSITORY_DOMAIN)  # #1328
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts

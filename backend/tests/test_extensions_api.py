@@ -4473,6 +4473,48 @@ async def test_extension_connector_test_endpoint_uses_packaged_mcp_runtime(clien
 
 
 @pytest.mark.asyncio
+async def test_extension_connector_test_endpoint_refuses_before_any_probe_while_the_mcp_seam_is_closed(
+        client, extension_runtime, tmp_path):
+    # #1331: this route is outside the /api/mcp seam prefix, so its own admission is the only gate.
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.external_adapters import DOMAIN, external_adapters_seam
+    package_dir = _write_mcp_connector_extension(tmp_path)
+    with patch(
+        "src.extensions.lifecycle.get_base_tools_and_active_skills",
+        return_value=([SimpleNamespace(name="read_file")], [], "approval"),
+    ), patch(
+        "src.api.extensions.log_integration_event",
+        AsyncMock(),
+    ), patch(
+        "src.api.extensions.MCPClient",
+    ) as client_factory, patch.object(
+        mcp_manager,
+        "connect",
+    ):
+        install_response = await client.post("/api/extensions/install", json={"path": str(package_dir)})
+        approval_id = install_response.json()["detail"]["approval_id"]
+        assert (await client.post(f"/api/approvals/{approval_id}/approve")).status_code == 200
+        assert (await client.post("/api/extensions/install", json={"path": str(package_dir)})).status_code == 201
+        assert mcp_manager.set_token("github-packaged", "secret-token") is True
+        enable_response = await client.post("/api/extensions/seraph.test-connector/enable")
+        enable_approval_id = enable_response.json()["detail"]["approval_id"]
+        assert (await client.post(f"/api/approvals/{enable_approval_id}/approve")).status_code == 200
+        assert (await client.post("/api/extensions/seraph.test-connector/enable")).status_code == 200
+
+        status = await external_adapters_seam.attach(cordis_host, bundles=("seraph-cockpit",), audit=False)
+        assert status["reason"] == "capability_bundle_not_selected"
+        test_response = await client.post(
+            "/api/extensions/seraph.test-connector/connectors/test",
+            json={"reference": "mcp/github.json"},
+        )
+
+        assert test_response.status_code == 503
+        detail = test_response.json()["detail"]
+        assert (detail["code"], detail["domain"]) == ("capability_bundle_not_selected", DOMAIN)
+        client_factory.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_extension_connector_enable_endpoint_controls_packaged_mcp_runtime(client, extension_runtime, tmp_path):
     package_dir = _write_mcp_connector_extension(tmp_path)
 

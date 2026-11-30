@@ -73,6 +73,35 @@ def _tool_approval_context(tool: Tool, arguments: dict[str, Any]) -> dict[str, A
     return None
 
 
+def _tool_capability_admission(tool: Tool, arguments: dict[str, Any]):
+    """The wrapped tool's own capability admission for these arguments, if it declares one.
+
+    A tool that reaches a gated capability through an adapter (#1331: a source
+    mutation bound to an MCP server) declares ``get_capability_admission``; it
+    returns a synchronous check, or ``None`` when these arguments need none. The
+    wrapper chain is walked through ``wrapped_tool`` so audit and secret-ref
+    wrappers need not forward it.
+    """
+    current: object | None = tool
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        hook = getattr(current, "get_capability_admission", None)
+        if callable(hook):
+            admission = hook(arguments)
+            return admission if callable(admission) else None
+        current = getattr(current, "wrapped_tool", None)
+    return None
+
+
+def _admission_for(tool: Tool, arguments: dict[str, Any], *, is_mcp: bool):
+    """The one admission check of this call: the MCP seam for an MCP tool, else the tool's own."""
+    if is_mcp:
+        from src.runtime_plugins.external_adapters import require_call
+        return require_call
+    return _tool_capability_admission(tool, arguments)
+
+
 def _secret_ref_fields(arguments: dict[str, Any]) -> list[str]:
     def _contains_ref(value: Any) -> bool:
         if isinstance(value, str):
@@ -251,11 +280,11 @@ class AuthorityTool(Tool):
         # Revocation can change while the trust decision is being evaluated;
         # recheck immediately before crossing the wrapped execution boundary.
         assert_runtime_not_revoked()
-        if self.is_mcp:
-            # #1331 admission: no durable commit admits this call, so the MCP
-            # seam decides here, the last step before the call crosses the wrapper.
-            from src.runtime_plugins.external_adapters import require_call
-            require_call()
+        # #1331 admission: no durable commit admits this call, so its capability
+        # (the MCP seam for an MCP tool) decides here, the last step before the call.
+        admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)
+        if admission is not None:
+            admission()
         return _invoke_adopted_tool(
             wrapped_tool=self.wrapped_tool,
             tool_name=self.name,
@@ -346,12 +375,12 @@ class ApprovalTool(Tool):
         assert_runtime_not_revoked()
 
         approval_behavior = "always" if self.force_approval else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
-        mcp_admission = None
-        if self.is_mcp:
-            from src.runtime_plugins.external_adapters import require_call as mcp_admission
+        # #1331: the capability admission of this call (the MCP seam for an MCP
+        # tool, or the wrapped tool's own declared check).
+        mcp_admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)
         if approval_behavior != "always" and approval_mode != "high_risk":
             if mcp_admission is not None:
-                # #1331 admission: no approval commit admits this call; decided here.
+                # No approval commit admits this call; decided here.
                 mcp_admission()
             return _invoke_adopted_tool(
                 wrapped_tool=self.wrapped_tool,

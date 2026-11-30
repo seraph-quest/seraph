@@ -303,6 +303,77 @@ async def test_a_deferred_server_that_is_removed_or_disabled_is_never_connected(
 
 
 @pytest.mark.asyncio
+async def test_a_deferred_server_disabled_without_a_disconnect_is_never_connected(db, contacts):
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    await _close()
+    manager._config["a"] = {"url": URL, "enabled": True}
+    manager.connect("a", URL)
+    # A config edit that skips disconnect (an extension lifecycle write): the drain rechecks it.
+    manager._config["a"]["enabled"] = False
+    await _open()
+    assert manager.connect_deferred() == [] and contacts.made == []
+
+
+@pytest.mark.asyncio
+async def test_a_seam_that_opens_without_a_refresh_drains_on_its_next_open_evaluate(db, contacts, monkeypatch):
+    from src.tools import mcp_manager as module
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(module, "mcp_manager", manager)
+    await _open()
+    # A server deferred while the seam was blocked by something no refresh observes
+    # (a Cordis child that proves its plugin again): the next open evaluate drains it.
+    manager._config["a"] = {"url": URL, "enabled": True}
+    manager._seam_deferred["a"] = None
+    assert external_adapters.evaluate() is None
+    assert contacts.made == []  # never inside the caller: scheduled on the loop
+    loop = asyncio.get_running_loop()
+    drained = loop.create_future()
+    loop.call_soon(drained.set_result, None)  # FIFO: runs after the scheduled drain
+    await drained
+    assert contacts.made == [URL] and manager.is_connected("a")
+
+
+@pytest.mark.asyncio
+async def test_an_extension_rollback_keeps_live_sessions_and_defers_while_closed(db, contacts, monkeypatch):
+    from src.extensions import lifecycle
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(lifecycle, "mcp_manager", manager)
+    await _open()
+    for name in ("live", "torn"):
+        manager._config[name] = {"url": URL, "enabled": True}
+        manager.connect(name, URL)
+    snapshot = lifecycle._capture_mcp_transaction_state()
+    live = manager._clients["live"]
+    await _close()
+    manager.disconnect("torn")  # the failed transaction tore this one down
+    lifecycle._restore_mcp_transaction_state(snapshot)
+    # The live session is the same client, never cut; the torn one is deferred, not an error.
+    assert manager._clients.get("live") is live and not manager.is_connected("torn")
+    assert manager.is_seam_deferred("torn") and manager.get_config()[1]["status"] == "blocked"
+    assert contacts.made == [URL, URL]
+    await _open()
+    assert manager.connect_deferred() == ["torn"] and manager.is_connected("torn")
+
+
+@pytest.mark.asyncio
+async def test_the_capability_status_reports_a_deferred_server_as_capability_unavailable(db, contacts, monkeypatch):
+    from src.api import capabilities
+    from src.tools.mcp_manager import MCPManager
+    manager = MCPManager()
+    monkeypatch.setattr(capabilities, "mcp_manager", manager)
+    await _close()
+    manager._config["a"] = {"url": URL, "enabled": True}
+    manager.connect("a", URL)
+    await _open()
+    manager._status.pop("a")  # a deferral whose status was replaced: still reported by the seam
+    servers = {item["name"]: item for item in capabilities._mcp_status_list("full")}
+    assert (servers["a"]["availability"], servers["a"]["blocked_reason"]) == ("blocked", "capability_unavailable")
+
+
+@pytest.mark.asyncio
 async def test_closing_the_seam_never_tears_an_existing_session_down(db, contacts):
     from src.tools.mcp_manager import MCPManager
     manager = MCPManager()
@@ -383,11 +454,6 @@ def test_a_direct_mcp_call_is_admitted_at_the_wrapper_and_never_reaches_the_tool
         with pytest.raises(MCPCapabilityUnavailable):
             wrapped(query="x")
         assert tool.calls == []
-        # A step its WorkBoard claim already admitted runs to the end.
-        if isinstance(wrapped, AuthorityTool):
-            with external_adapters.admitted_task_call():
-                assert wrapped(query="admitted") == "ok:admitted"
-            assert tool.calls == ["admitted"]
         asyncio.run(_open())
         assert wrapped(query="y") == "ok:y" and tool.calls[-1] == "y"
     finally:
@@ -425,6 +491,191 @@ def test_an_approved_mcp_call_refused_inside_the_consume_transaction_keeps_its_a
         assert asyncio.run(status(approval_id)) == "consumed"
     finally:
         reset_runtime_context(tokens)
+
+
+def test_an_authority_wrapped_mcp_call_is_admitted_at_the_wrapper(db):
+    """``AuthorityTool(is_mcp=True)``: the low-risk MCP path with no approval at all."""
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.tools.approval import AuthorityTool
+    tool = _MCPTool()
+    wrapped = AuthorityTool(tool, is_mcp=True)
+    plain = AuthorityTool(_MCPTool())  # not MCP: never asks the seam
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        asyncio.run(_close())
+        with pytest.raises(MCPCapabilityUnavailable):
+            wrapped(query="x")
+        assert tool.calls == []
+        assert plain(query="native") == "ok:native"
+        # A step its WorkBoard claim already admitted runs to the end.
+        with external_adapters.admitted_task_call():
+            assert wrapped(query="admitted") == "ok:admitted"
+        asyncio.run(_open())
+        assert wrapped(query="y") == "ok:y" and tool.calls == ["admitted", "y"]
+    finally:
+        reset_runtime_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_build_all_specialists_offers_no_mcp_specialist_while_closed(db, monkeypatch):
+    from unittest.mock import MagicMock
+    from src.agent import specialists
+    tool = _MCPTool()
+    fake = SimpleNamespace(get_config=lambda: [{"name": "github", "description": "GitHub"}],
+                           is_connected=lambda name: True, get_server_tools=lambda name: [tool])
+    monkeypatch.setattr(specialists, "mcp_manager", fake)
+    monkeypatch.setattr(specialists, "discover_tools", lambda: [])
+    monkeypatch.setattr(specialists, "LiteLLMModel", lambda **_kwargs: MagicMock())
+    monkeypatch.setattr(specialists, "ToolCallingAgent", lambda **kwargs: SimpleNamespace(name=kwargs.get("name")))
+    monkeypatch.setattr(specialists.skill_manager, "get_active_skills", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(specialists.workflow_manager, "build_workflow_tools", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(specialists, "get_current_mcp_policy_mode", lambda: "full")
+    mcp_name = specialists.mcp_specialist_runtime_path("github")
+    await _open()
+    assert mcp_name in {item.name for item in specialists.build_all_specialists()}
+    await _close()
+    assert mcp_name not in {item.name for item in specialists.build_all_specialists()}
+
+
+# ------------------------------------------------------------------ source operations
+
+_GITHUB_ADAPTERS = {
+    "summary": {"adapter_count": 1, "ready_adapter_count": 1},
+    "adapters": [{
+        "name": "github-managed", "provider": "github", "source_kind": "managed_connector",
+        "authenticated": True, "adapter_state": "ready", "degraded_reason": None,
+        "contracts": ["work_items.read", "work_items.write"], "next_best_sources": [],
+        "operations": [
+            {"contract": "work_items.read", "input_mode": "query", "executable": True, "mutating": False,
+             "runtime_server": "github", "tool_name": "search_issues", "result_kind": "work_item"},
+            {"contract": "work_items.write", "input_mode": "structured_action", "executable": True,
+             "mutating": True, "requires_approval": True, "approval_scope_type": "connector_mutation",
+             "audit_category": "authenticated_source_mutation", "result_kind": "work_item",
+             "actions": [{"kind": "comment", "executable": True, "runtime_server": "github",
+                          "tool_name": "add_comment_to_issue", "target_reference_mode": "work_item",
+                          "target_argument_name": "repo_full_name", "number_argument_name": "issue_number",
+                          "required_payload_fields": ["body"], "allowed_payload_fields": ["body"],
+                          "payload_argument_map": {"body": "comment"}}]},
+        ],
+    }],
+}
+
+
+class _SourceTool:
+    def __init__(self, name, payload):
+        self.name, self.payload, self.calls = name, payload, []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.payload
+
+
+@pytest.fixture
+def stale_github_inventory(monkeypatch):
+    """The adapter inventory as read while the seam served; the seam may close after it."""
+    from src.extensions import source_operations
+    search = _SourceTool("search_issues", [{"id": 1, "title": "t", "html_url": "https://github.com/o/r/issues/1",
+                                            "body": "b", "state": "open", "number": 1}])
+    comment = _SourceTool("add_comment_to_issue", {"id": 2, "html_url": "https://github.com/o/r/issues/1#c2",
+                                                   "body": "posted"})
+    monkeypatch.setattr(source_operations, "list_source_capability_inventory", lambda: {})
+    monkeypatch.setattr(source_operations, "list_source_adapter_inventory",
+                        lambda *_args, **_kwargs: json.loads(json.dumps(_GITHUB_ADAPTERS)))
+    monkeypatch.setattr(source_operations.mcp_manager, "get_server_tools", lambda name: [search, comment])
+    monkeypatch.setattr(source_operations, "log_integration_event_sync", lambda **_event: None)
+    return SimpleNamespace(search=search, comment=comment)
+
+
+def test_a_managed_connector_read_is_refused_right_before_its_mcp_call(db, stale_github_inventory):
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.extensions.source_operations import collect_source_evidence_bundle
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        asyncio.run(_close())
+        with pytest.raises(MCPCapabilityUnavailable):
+            collect_source_evidence_bundle(contract="work_items.read", source="github-managed", query="q")
+        assert stale_github_inventory.search.calls == []
+        asyncio.run(_open())
+        assert collect_source_evidence_bundle(contract="work_items.read", source="github-managed",
+                                              query="q")["status"] == "ok"
+        assert len(stale_github_inventory.search.calls) == 1
+    finally:
+        reset_runtime_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_the_source_evidence_route_answers_the_seam_typed_503(client, db, stale_github_inventory):
+    await _close()
+    response = await client.post("/api/capabilities/source-evidence", json={
+        "contract": "work_items.read", "source": "github-managed", "query": "q"})
+    assert response.status_code == 503
+    assert (response.json()["detail"]["code"], response.json()["detail"]["domain"]) == (
+        "capability_bundle_not_selected", DOMAIN)
+    assert stale_github_inventory.search.calls == []
+
+
+def test_an_approved_source_mutation_is_refused_inside_the_consume_transaction(db, stale_github_inventory):
+    from sqlalchemy import select
+    from src.approval.exceptions import ApprovalRequired
+    from src.approval.repository import approval_repository
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest
+    from src.tools.approval import wrap_tools_with_forced_approval
+    from src.tools.source_mutation_tool import execute_source_mutation
+    # Not an MCP tool itself: it reaches MCP through its plan, so it declares its admission.
+    wrapped = wrap_tools_with_forced_approval([execute_source_mutation])[0]
+    assert wrapped.is_mcp is False
+    arguments = dict(contract="work_items.write", action_kind="comment", source="github-managed",
+                     target_reference="o/r#1", payload_json='{"body": "posted"}')
+
+    async def status(approval_id):
+        async with get_session() as session:
+            return (await session.execute(select(ApprovalRequest.status).where(
+                ApprovalRequest.id == approval_id))).scalar_one()
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(**arguments)
+        approval_id = pending.value.approval_id
+        assert asyncio.run(approval_repository.resolve(approval_id, "approved")) is not None
+        asyncio.run(_close())
+        with pytest.raises(MCPCapabilityUnavailable):
+            wrapped(**arguments)
+        assert asyncio.run(status(approval_id)) == "approved" and stale_github_inventory.comment.calls == []
+        asyncio.run(_open())
+        assert "status: ok" in wrapped(**arguments)
+        assert asyncio.run(status(approval_id)) == "consumed" and len(stale_github_inventory.comment.calls) == 1
+    finally:
+        reset_runtime_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_the_source_inventory_marks_mcp_operations_not_executable_while_closed(db, tmp_path, monkeypatch):
+    from src.extensions import source_capabilities, source_operations
+    entries = [{"name": "github", "url": "https://example.com/mcp", "enabled": True, "connected": True,
+                "tool_count": 1, "status": "connected", "auth_hint": "", "has_headers": True,
+                "source": "extension"}]
+    state = {"extensions": {"seraph.core-managed-connectors": {
+        "config": {"managed_connectors": {"github-managed": {"installation_id": "inst_1"}}},
+        "connector_state": {"connectors/managed/github.yaml": {"enabled": True}}}}}
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(source_capabilities.settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(source_capabilities, "load_extension_state_payload", lambda *_a, **_k: state)
+    monkeypatch.setattr(source_capabilities.mcp_manager, "get_config", lambda: entries)
+    monkeypatch.setattr(source_operations.mcp_manager, "get_server_tools",
+                        lambda name: [_SourceTool("search_issues", [])])
+
+    def github():
+        inventory = source_operations.list_source_adapter_inventory()
+        return next(item for item in inventory["adapters"] if item["name"] == "github-managed")
+    await _open()
+    assert github()["degraded_reason"] != "capability_unavailable"
+    await _close()
+    adapter = github()
+    assert (adapter["adapter_state"], adapter["degraded_reason"]) == ("degraded", "capability_unavailable")
+    assert not any(operation["executable"] for operation in adapter["operations"])
 
 
 # ------------------------------------------------------------------ WorkBoard admission
@@ -537,14 +788,15 @@ def test_the_claim_hold_ignores_every_non_mcp_child():
 @pytest.mark.asyncio
 async def test_a_closed_seam_answers_contacting_routes_with_the_typed_503_and_keeps_the_rest(client, db):
     await _close()
-    for method, path in (("POST", "/api/mcp/servers"), ("PUT", "/api/mcp/servers/a"),
+    for method, path in (("POST", "/api/mcp/servers"),
                          ("POST", "/api/mcp/servers/a/token"), ("POST", "/api/mcp/servers/a/test")):
         response = await client.request(method, path, json={})
         assert response.status_code == 503, (method, path)
         detail = response.json()["detail"]
         assert (detail["code"], detail["domain"]) == ("capability_bundle_not_selected", DOMAIN), (method, path)
+    # Update (disabling only disconnects; a reconnect it triggers is deferred by connect) is exempt.
     for method, path in (("GET", "/api/mcp/servers"), ("POST", "/api/mcp/servers/validate"),
-                         ("DELETE", "/api/mcp/servers/a")):
+                         ("PUT", "/api/mcp/servers/a"), ("DELETE", "/api/mcp/servers/a")):
         response = await client.request(method, path, json={"name": "a", "url": URL})
         assert not (response.status_code == 503 and DOMAIN in response.text), (method, path)
     # The status reports the seam; chat, settings and the other seams keep serving.

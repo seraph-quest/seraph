@@ -304,5 +304,31 @@ def _mutation_audit_failure_payload(arguments: dict[str, Any], error: Exception)
     )
 
 
+def _mutation_capability_admission(arguments: dict[str, Any]):
+    """#1331: a mutation whose plan binds a managed MCP connector is admitted by the MCP seam.
+
+    ``ApprovalTool`` runs the returned check inside the approval's consuming
+    transaction, so a closed seam refuses with the approval unconsumed and no
+    mutation. It is decided from the plan's adapter kind, never from the
+    seam's own state, so a closed seam cannot make it skip the check.
+    """
+    payload, payload_error = _parse_payload_json(str(arguments.get("payload_json") or ""))
+    if payload_error:
+        return None
+    plan = build_source_mutation_plan(
+        contract=str(arguments.get("contract") or ""),
+        source=str(arguments.get("source") or ""),
+        action_kind=str(arguments.get("action_kind") or ""),
+        action_summary=str(payload.get("summary") or ""),
+        target_reference=str(arguments.get("target_reference") or ""),
+        fields=list(payload.keys()),
+    )
+    if str((plan.get("adapter") or {}).get("source_kind") or "") != "managed_connector":
+        return None
+    from src.runtime_plugins.external_adapters import require_call
+    return require_call
+
+
 setattr(execute_source_mutation, "get_approval_context", _mutation_approval_context)
+setattr(execute_source_mutation, "get_capability_admission", _mutation_capability_admission)
 setattr(execute_source_mutation, "get_audit_failure_payload", _mutation_audit_failure_payload)

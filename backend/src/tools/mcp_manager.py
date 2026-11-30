@@ -970,6 +970,13 @@ class MCPManager:
             self.connect(name, server["url"], headers=server.get("headers"))
         return attempted
 
+    def has_seam_deferred(self) -> bool:
+        return bool(self._seam_deferred)
+
+    def is_seam_deferred(self, name: str) -> bool:
+        """Whether the MCP external-adapter seam deferred this server's connection."""
+        return name in self._seam_deferred
+
     def seam_details(self) -> dict[str, int]:
         """Counts for the seam's status block; never names, URLs or credentials."""
         return {"configured": len(self._config), "connected": len(self._clients),

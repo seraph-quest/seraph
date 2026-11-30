@@ -37,10 +37,23 @@ capacity or leaves an unknown external effect. The admission points:
 * a new MCP session (``MCPManager.connect``) at its start, before endpoint
   policy, credential resolution or any contact; it runs synchronously, so no
   seam transition interleaves. A refused connection is deferred and connected
-  when the seam serves again (``ExternalAdaptersSeam.refresh``);
+  when the seam serves again (``ExternalAdaptersSeam``: on refresh, or on the
+  next open ``evaluate``);
 * the connection tests (``POST /api/mcp/servers/{name}/test`` and the
   extension connector test) immediately before their probe client contacts the
-  server.
+  server. For the MCP test route this is defence in depth behind the route
+  gate; the extension connector test has no other gate;
+* source operations of a managed MCP connector: a ``collect_source_evidence``
+  read right before its MCP call (``require``; the capabilities route answers
+  the typed 503), and an ``execute_source_mutation`` through its declared
+  ``get_capability_admission`` hook, which ``ApprovalTool`` runs inside the
+  approval's consuming transaction. While the seam is closed the source
+  inventory also reports those operations not executable
+  (``capability_unavailable``).
+
+A workflow step that calls an MCP tool is admitted at its wrapper like a chat
+call, step by step: a seam that closes mid-run fails that step cleanly with the
+typed refusal (no approval spent, no contact), and steps already run stand.
 
 Existing MCP sessions are not torn down when the seam closes: an admitted call
 may be in flight on them, and cutting it would leave an unknown external
@@ -53,12 +66,13 @@ would turn an admitted step into an unknown effect); the claim holds instead.
 Consumers, each gated on the seam (a never-attached seam serves as before):
 
 * the ``/api/mcp/*`` routes (``CapabilitySeamMiddleware``: the shared typed
-  503), except listing, header validation and removal (``EXEMPT_ROUTES``):
-  none of them contacts a server;
+  503), except listing, header validation, update (disabling only disconnects;
+  a reconnect it triggers is deferred by ``connect``) and removal
+  (``EXEMPT_ROUTES``): none of them contacts a server;
 * the agent and specialist tool lists (``agent.factory``, ``agent.specialists``);
 * the admission points above.
 
-Never gated: listing, status, disconnecting and removing servers, and shutdown.
+Never gated: listing, status, updating, disabling and removing servers, and shutdown.
 
 Authority still comes only from ``seraph-trust``: consent, grants, approvals,
 the at-most-once job ledger and the audit trail are unchanged. The boot cutover
@@ -89,10 +103,13 @@ TASK_TOOL_PREFIX = "mcp:"
 
 ROUTE_PREFIXES = ("/api/mcp/",)
 # None of these contacts an MCP server: listing, validating headers against the
-# vault, and removing a server (which only disconnects it).
+# vault, updating a server (disabling only disconnects it; any reconnect an edit
+# triggers goes through ``MCPManager.connect``'s own admission and is deferred),
+# and removing a server (which only disconnects it).
 EXEMPT_ROUTES = (
     ("GET", r"/api/mcp/.+"),
     ("POST", r"/api/mcp/servers/validate"),
+    ("PUT", r"/api/mcp/servers/[^/]+"),
     ("DELETE", r"/api/mcp/servers/[^/]+"),
 )
 
@@ -124,7 +141,30 @@ class MCPPreclaimHeld(Exception):
 
 
 class ExternalAdaptersSeam(CapabilitySeam):
-    """The shared seam, plus connecting the MCP servers it deferred once it serves again."""
+    """The shared seam, plus connecting the MCP servers it deferred once it serves again.
+
+    Deferred servers are retried on two events, never on a timer: a refresh or
+    attach that leaves the seam active (connected before it returns), and any
+    later ``evaluate`` that finds the seam open while servers are still deferred
+    (a Cordis owner's proof that comes back without a refresh). The second
+    schedules one drain on the event loop the seam attached on, so the
+    handshake never runs inside a caller's transaction or worker thread.
+
+    The handshakes are synchronous and run on the event loop, as the lifespan's
+    ``load_config`` and the ``/api/mcp`` add, update and token routes already
+    do: ``MCPManager`` state is loop-owned and has no lock, so moving them to a
+    thread would race those routes.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._loop: Any = None
+        self._drain_scheduled = False
+
+    async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True) -> dict[str, Any]:
+        import asyncio
+        self._loop = asyncio.get_running_loop()
+        return await super().attach(host, bundles=bundles, audit=audit)
 
     async def refresh(self, *, attaching: bool = False) -> dict[str, Any]:
         status = await super().refresh(attaching=attaching)
@@ -134,6 +174,30 @@ class ExternalAdaptersSeam(CapabilitySeam):
             mcp_manager.connect_deferred()
             status = self.status()
         return status
+
+    async def detach(self) -> None:
+        await super().detach()
+        self._loop = None
+
+    def evaluate(self) -> SeamBlock | None:
+        block = super().evaluate()
+        if block is None and self.phase == "attached" and not self._drain_scheduled:
+            from src.tools.mcp_manager import mcp_manager
+            loop = self._loop
+            if mcp_manager.has_seam_deferred() and loop is not None and not loop.is_closed():
+                self._drain_scheduled = True
+                try:
+                    loop.call_soon_threadsafe(self._drain)
+                except RuntimeError:  # the loop closed in between: nothing to drain on
+                    self._drain_scheduled = False
+        return block
+
+    def _drain(self) -> None:
+        """On the event loop: connect what is still deferred if the seam is still open."""
+        self._drain_scheduled = False
+        if super().evaluate() is None:
+            from src.tools.mcp_manager import mcp_manager
+            mcp_manager.connect_deferred()
 
 
 def _details() -> dict[str, Any]:

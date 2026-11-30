@@ -2014,7 +2014,19 @@ that admits the work, inside that transaction where there is one:
 | MCP call with an approval | inside `approval_repository.consume_approved` (`admit=`), after its last await and before the approved → consumed update | the approval stays approved and unconsumed |
 | WorkBoard general-task `mcp:` step | inside `claim_job`'s `BEGIN IMMEDIATE` writer, after its last await and before the claim update, fresh children only (`hold_native_claim`) | `MCPPreclaimHeld` rolls back; the child stays queued with no attempt, fence, lease or effect and the interpreter returns a no-contact queued wait, which the dispatcher continues later |
 | New MCP session (`MCPManager.connect`) | at its start, before endpoint policy or credential resolution; the method is synchronous, so no transition interleaves | status `blocked` with the fix, a `blocked` integration event (none while the seam is merely not yet activated at boot), and the server is deferred |
-| Connection tests (`POST /api/mcp/servers/{name}/test`, extension connector test) | right before the probe client is created | the shared typed 503 body |
+| Connection tests (`POST /api/mcp/servers/{name}/test`, extension connector test) | right before the probe client is created (defence in depth behind the route gate for the MCP test; the only gate for the extension connector test) | the shared typed 503 body |
+| Source evidence read of a managed MCP connector (`collect_source_evidence`, `/api/capabilities/source-evidence`) | `require()` right before its MCP call | `MCPCapabilityUnavailable`; the route answers the typed 503 |
+| Source mutation of a managed MCP connector (`execute_source_mutation`) | its declared `get_capability_admission` hook, which `ApprovalTool` runs inside `consume_approved` | the approval stays approved and unconsumed; no mutation |
+
+A tool that reaches a gated capability through an adapter declares
+`get_capability_admission(arguments)`; `ApprovalTool`/`AuthorityTool` find it
+through the wrapper chain and run it at the same point as the MCP check. While
+the seam is closed the source inventory reports a managed MCP connector's
+operations not executable (`capability_unavailable`), and the capability
+overview (`_mcp_status_list`) reports enabled servers as `blocked` with
+`capability_unavailable`. A workflow step that calls an MCP tool is admitted at
+its wrapper like a chat call, step by step: a seam that closes mid-run fails
+that step cleanly (no approval spent, no contact).
 
 Work past its admitting commit runs to the end: a WorkBoard MCP step claimed
 while the seam served still waits for its approval, consumes it and calls the
@@ -2026,7 +2038,16 @@ admitted call may be in flight on it, and cutting it would leave an unknown
 external effect. Nothing new is admitted on it while closed. Servers whose
 connection was refused are kept in a deferred list (removed when the server is
 disconnected, disabled or removed) and connected in order as soon as a refresh
-or attach leaves the seam active (`ExternalAdaptersSeam.refresh`). At boot the
+or attach leaves the seam active (`ExternalAdaptersSeam.refresh`), or when a
+later `evaluate` finds the seam open with servers still deferred (for example a
+Cordis child that proves its plugin again without a refresh): that schedules
+one drain on the event loop the seam attached on, never inside the caller's
+transaction or thread, and never on a timer. The handshakes run synchronously on
+the event loop, as `load_config` and the `/api/mcp` add, update and token routes
+already do (`MCPManager` state is loop-owned and unlocked). An extension
+lifecycle rollback while the seam is closed keeps every live session the
+snapshot holds (the same client) and defers a captured client that is gone,
+restoring the deferred list with the rest of the snapshot. At boot the
 lifespan calls `external_adapters_seam.begin()` before `load_config`, so every
 enabled server is deferred without contact or audit and connected when the seam
 attaches (after the documents seam); detach runs first in the services'
@@ -2038,9 +2059,10 @@ specialist. The WorkBoard task descriptors are not withheld (withholding them
 after a claim would turn an admitted step into Unknown); the claim holds.
 
 **Routes.** `/api/mcp/*` answers the shared typed 503 through
-`CapabilitySeamMiddleware`, except `GET`, `POST /api/mcp/servers/validate` and
-`DELETE /api/mcp/servers/{name}` (`EXEMPT_ROUTES`), none of which contacts a
-server. `/api/runtime/status` lists the seam under `capability_runtime.seams`
+`CapabilitySeamMiddleware`, except `GET`, `POST /api/mcp/servers/validate`,
+`PUT /api/mcp/servers/{name}` (disabling only disconnects; a reconnect an edit
+triggers is deferred by `connect`) and `DELETE /api/mcp/servers/{name}`
+(`EXEMPT_ROUTES`), none of which contacts a server. `/api/runtime/status` lists the seam under `capability_runtime.seams`
 with `roles` and the configured, connected and deferred server counts.
 
 **Optional.** The boot cutover never moves the domain

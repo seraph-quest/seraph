@@ -572,9 +572,10 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
 
 
 async def _capability_runtime_or_unavailable() -> dict:
-    """Capability seam activation (#1327); never fails the status read."""
+    """Capability seam activation (#1327, #1330); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -899,8 +900,11 @@ async def _lifespan_services(app: FastAPI):
                 # #1327: the browser runtime is the seraph.browser.v1 capability seam's
                 # provider; the seam activates it below, after the interface domains.
                 from src.runtime_plugins.browser_seam import browser_seam
-                # Closed from here until it attaches: nothing browser-shaped runs unmanaged.
+                # #1330: the documents seam gates every new document read, compare and render launch.
+                from src.runtime_plugins.documents import documents_seam
+                # Closed from here until they attach: nothing browser- or document-shaped runs unmanaged.
                 browser_seam.begin()
+                documents_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -956,9 +960,10 @@ async def _lifespan_services(app: FastAPI):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
-                    # #1327 (ADR-036 §5): the optional browser capability seam activates its
-                    # provider under its owner row and the booted profile's bundles. Its
-                    # failure blocks only browser capability, never chat, settings or management.
+                    # #1327/#1330 (ADR-036 §5): the optional capability seams (browser,
+                    # documents) activate under their owner rows and the booted profile's
+                    # bundles. A failure blocks only that capability, never chat, settings
+                    # or management.
                     try:
                         seam_status = await browser_seam.attach(
                             cordis_host, bundles=None if booted is None else booted.profile.bundles)
@@ -968,6 +973,15 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Browser capability seam unavailable")
+                    try:
+                        seam_status = await documents_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Documents capability seam unavailable")
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -986,7 +1000,10 @@ async def _lifespan_services(app: FastAPI):
                     try:
                         await cordis_host.stop()
                     finally:
-                        await browser_seam.detach()
+                        try:
+                            await browser_seam.detach()
+                        finally:
+                            await documents_seam.detach()
     finally:
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
@@ -1063,9 +1080,10 @@ def create_app() -> FastAPI:
     # inside the interface gate (and inside authentication, CORS).
     from src.runtime_plugins.adapters import AdapterDomainMiddleware
     app.add_middleware(AdapterDomainMiddleware)
-    # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser)
-    # answers the same typed 503; added before the interface gate, so it runs inside it.
+    # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser,
+    # documents) answers the same typed 503; added before the interface gate, so it runs inside it.
     from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.documents import documents_seam as _documents_seam  # noqa: F401 - registers the seam
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
@@ -1159,7 +1177,7 @@ def create_app() -> FastAPI:
             "interface_runtime": await _interface_runtime_or_unavailable(),
             # Which optional observer and channel adapters run, and the fix when not (#1209).
             "adapter_runtime": await _adapter_runtime_or_unavailable(),
-            # Which capability seams (browser, #1327) may run, and why not.
+            # Which capability seams (browser #1327, documents #1330) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),

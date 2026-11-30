@@ -122,7 +122,8 @@ test('scope disposal and expiry fence retained providers and late native respons
   await new Promise(resolve=>setImmediate(resolve));
   active = false; release?.(blocked);
   await assert.rejects(waiting,/unavailable/);
-  assert.equal(composition.resources.remaining,31); // host29 plugins + logger/lifecycle.
+  // Every reviewed plugin but the host, plus logger/lifecycle (derived, so appended plugins need no edit here).
+  assert.equal(composition.resources.remaining,profile().plugins.length+1);
   await composition.dispose(); assert.equal(composition.resources.remaining,0);
 });
 test('concurrent scopes retain independent original request clients and register no ambient authority', async () => {
@@ -353,6 +354,31 @@ test('the observer and channel interfaces are optional readiness-only providers 
     core.assertReady();
     assert.ok(!core.states().some(state => state.id in facades));
   } finally { await core.dispose(); }
+});
+
+test('the documents seam is an optional readiness-only provider in the reviewed profile (#1330)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('documents.')), 'documents exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.documents.v1');
+  // Optional: losing it degrades only documents, never the composition's readiness.
+  assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0 && Object.keys(spec.config).length === 0);
+  assert.ok(!MANDATORY_PLUGINS.includes('seraph.documents.v1'));
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.documents.v1')], 'seraphDocuments');
+    assert.deepEqual(composition.context.seraphDocuments.describe(),
+      {domain: 'seraph.documents.v1', roles: ['compare', 'read', 'render'], timers: false, storage: false, executes: false});
+    assert.ok(Object.isFrozen(composition.context.seraphDocuments.describe().roles));
+    assert.ok(composition.states().some(state => state.id === 'seraph.documents.v1' && state.state === 'ready'));
+  } finally { await composition.dispose(); }
+  // A profile without the seam still validates and composes: nothing else depends on it.
+  const without = validateProfile(JSON.parse(JSON.stringify({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.documents.v1')})));
+  const bare = new Composition(without); await bare.start();
+  try {
+    assert.ok(!bare.states().some(state => state.id === 'seraph.documents.v1'));
+    assert.ok(bare.states().every(state => state.state === 'ready'));
+  } finally { await bare.dispose(); }
 });
 
 test('facade activation frames are closed, never name a pinned domain, and a deactivated facade forwards nothing (#1024)', async () => {

@@ -338,6 +338,10 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
             or projection["declared_authority"]!=spec.declared_authority):
             raise BoardError("document_admission_drift","The original native admission changed")
     if admission_only or projection["status"]=="succeeded":return {**projection,"admission_only":admission_only,"job_id":spec.identity.job_id}
+    # #1330 admission semantics: refused before any queue, claim, capacity
+    # checkpoint or child; decided again inside the claim writer below.
+    from src.runtime_plugins import documents as documents_capability
+    documents_capability.require()
     # Existing child identity always requires exact actual witness before a
     # recovery can adopt output. A fresh execution never launches a second.
     prior=checkpoints(projection)
@@ -355,6 +359,9 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
     async def claim(db,run):
         await current(db,task,attempt,run,staged)
         await assert_capacity(db, snapshot=capacity_snapshot, run=run)
+        # The admitting decision: synchronous, after the writer's last await and
+        # before the capacity checkpoint. An admitted claim runs to the end.
+        documents_capability.require()
         history=json.loads(run.checkpoint_receipts_json)
         history.append({"checkpoint_id":"document-capacity","payload":binding,"safe":True})
         run.checkpoint_receipts_json=canonical(history).decode();await db.flush()

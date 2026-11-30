@@ -89,6 +89,8 @@ export const BUILD_FILES = [
   'src/plugins/observer/index.ts',
   'src/contracts/channels.ts',
   'src/plugins/channels/index.ts',
+  'src/contracts/documents.ts',
+  'src/plugins/documents/index.ts',
   'dist/src/bootstrap.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
@@ -157,6 +159,8 @@ export const BUILD_FILES = [
   'dist/src/plugins/observer/index.js',
   'dist/src/contracts/channels.js',
   'dist/src/plugins/channels/index.js',
+  'dist/src/contracts/documents.js',
+  'dist/src/plugins/documents/index.js',
 ];
 export const PACKAGE_FILES = [...BUILD_FILES, 'dist/build-manifest.json'];
 export interface PluginSpec { id: string; required: boolean; dependencies: string[]; config: Record<string, Json>; }

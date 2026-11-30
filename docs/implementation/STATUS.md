@@ -408,9 +408,9 @@ owner contradicts the catalogues. Partial because:
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
   issue: a later A3.3 slice (#1211) or a capability seam issue (#1328
-  repository, #1329 sandbox, #1330 documents, #1331 MCP adapters, #1333 mail,
-  #1334 calendar, #1335 GitHub). #1327 moved the browser rows to the
-  `seraph.browser.v1` capability seam.
+  repository, #1329 sandbox, #1331 MCP adapters, #1333 mail, #1334 calendar,
+  #1335 GitHub). #1327 moved the browser rows to the `seraph.browser.v1`
+  capability seam and #1330 the documents rows to `seraph.documents.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -591,6 +591,54 @@ because:
 
 See the
 [guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).
+
+**Documents capability seam** from
+[#1330](https://github.com/seraph-quest/seraph/issues/1330) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. It is the second seam on the shared #1327 pattern: one optional
+`seraph-capabilities` owner row, `seraph.documents.v1`, added once, audited, by
+the additive optional-domain rule, and one `CapabilitySeam` registered in
+`runtime_plugins/documents.py` with the same four phases, fail-closed refresh,
+audit events and `capability_runtime` status entry as the browser seam. Every
+documents row of the #1205 source inventory is owned by it (no documents gap
+remains). The `read`, `compare` and `render` provider roles stay the unchanged
+Python mechanism. The seam uses admission semantics, as the repository seam
+does: it decides once, as the last step before the commit that admits the work
+(inside that transaction where there is one), so every refusal comes before any
+claim, reservation or allowance is spent and nothing is recorded as unknown.
+When the seam is not active:
+- `/api/documents/*` answers the shared typed 503, except every `GET`, retiring
+  a build, deleting a source and reconciling a reader or upload, which keep
+  serving;
+- `DocumentService.read` refuses inside its admitting writer, before the parser
+  attempt, execution deadline or parser writer are spent, and
+  `document_compare_native.execute` refuses a fresh compare child before it is
+  queued and again inside its claim writer, each with a typed 503
+  `documents_capability_unavailable` (its domain, state, reason and fix);
+- a compare retry refuses before any read or write, so the single retry
+  allowance is never spent;
+- a queued `document_build` child is refused inside its claim writer and stays
+  queued as a no-contact wait (no claim, fence, capacity or effect).
+
+The `document_prepare`/`document_build` descriptors stay stable, so no general
+task's tool-set digest changes and the build preview keeps serving.
+
+Recovery, reap and cleanup never ask the seam, and at-most-once execution,
+consent and audit are unchanged. The boot cutover never moves the domain; the
+readiness-only Cordis plugin is `required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- the seam has no provider hook: the `DocumentService` lifecycle is still
+  started by the `/documents` router lifespan (so stopping the seam never reaps
+  a running child), and the upload-profile probe runs whatever the seam says;
+- a live owner transition does not drain a child that is already running (only
+  new launches switch);
+- admitted work is not interrupted by a later seam loss: a build or compare
+  claimed before the seam closed still launches its child and runs to the end;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#documents-capability-seam-1330).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

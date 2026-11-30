@@ -207,6 +207,12 @@
       "required": false,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.documents.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

@@ -590,6 +590,14 @@ class DocumentBuildClaim:
             if error.code == "document_build_metadata_headroom_full":
                 raise DocumentBuildPreclaimHeld(self, error.code) from None
             raise
+        # #1330 admission semantics: the documents seam decides once, here in the
+        # claim writer after its last await and before any reservation. A closed
+        # seam leaves the child queued (a no-contact wait) with no claim, fence,
+        # capacity or writer consumed; an admitted claim runs its renderer to the
+        # end even if the seam closes later.
+        from src.runtime_plugins import documents as documents_capability
+        if not documents_capability.available():
+            raise DocumentBuildPreclaimHeld(self, documents_capability.UNAVAILABLE_CODE)
         history = json.loads(run.checkpoint_receipts_json)
         if any(item.get("checkpoint_id") in {"document-capacity", "document-reaped"} for item in history):
             raise BoardError("document_original_attempt_recovery_required", "Reconcile the original renderer; never relaunch", status_code=409)

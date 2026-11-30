@@ -463,6 +463,9 @@ class ToolRegistry:
             from src.workflows.specialist_delegation import delegation_descriptor
             delegated = delegation_descriptor()
             entries[delegated.tool_id] = (delegated, None, False)
+        # #1330: the document descriptors stay stable whatever the documents seam
+        # says (withholding them would change every task's tool-set digest); the
+        # seam refuses at the build claim and immediately before the renderer launch.
         from src.work_board.document_preparation import descriptor as document_descriptor
         local_document = document_descriptor()
         if is_tool_allowed(local_document.tool_id, mode):

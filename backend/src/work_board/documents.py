@@ -300,9 +300,14 @@ class DocumentService:
         except (OSError, ValueError, TimeoutError):
             self._upload_profile = None
         self._started = True
+        # #1330: the read provider of the documents seam (status only).
+        from src.runtime_plugins import documents as documents_capability
+        documents_capability.provide(self)
 
     async def stop(self):
         self._started = False
+        from src.runtime_plugins import documents as documents_capability
+        documents_capability.withdraw(self)
         if self._upload_profile is not None: self._upload_profile["active"] = False
         self._upload_profile = None
         for process in tuple(self._processes):
@@ -439,6 +444,12 @@ class DocumentService:
             if current.get("live_writer"):
                 raise BoardError("document_parser_cleanup_unknown", "Reconcile the original reader before reuse", status_code=409)
             await assert_capacity(db, snapshot=capacity_snapshot)
+            # #1330 admission semantics: the documents seam decides here, in the
+            # admitting writer after its last await and before the attempt, the
+            # execution deadline or the parser writer are spent. An admitted
+            # read runs its parser to the end even if the seam closes later.
+            from src.runtime_plugins import documents as documents_capability
+            documents_capability.require()
             current["live_writer"] = {"token": token, "slot": "parser"}
             attempts = current.get("parser_attempts", 0)
             if attempts >= 2:

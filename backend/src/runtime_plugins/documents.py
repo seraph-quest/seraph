@@ -31,8 +31,10 @@ Consumers, each gated on the seam (a never-attached seam serves as before):
 * the ``/api/documents/*`` routes (``CapabilitySeamMiddleware``: the shared
   typed 503), except the reads, retirements and reconcile routes in
   ``EXEMPT_ROUTES``;
-* ``DocumentService.parse``: a new read child (``require``, a 503
-  ``BoardError``) before any capacity or child;
+* ``DocumentService.read``: inside its admitting writer, after
+  ``assert_capacity`` and before the parser attempt, execution deadline, request
+  digest, parser writer or channel reader slot are spent (``require``, a 503
+  ``BoardError``);
 * ``document_compare_native.execute``: a fresh compare child, before it is
   queued and again inside the claim writer before the capacity checkpoint;
   admission-only and already-succeeded roots answer as before;

@@ -32,6 +32,7 @@ from src.runtime_plugins.ownership import (BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAI
                                            introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 
 BUNDLE = "seraph-capabilities"
 
@@ -381,25 +382,63 @@ async def _blocked_seam(monkeypatch):
     assert not documents.available()
 
 
-@pytest.mark.asyncio
-async def test_a_blocked_seam_stops_a_read_before_any_child_or_capacity(db, monkeypatch):
-    from src.work_board.documents import DocumentReadInput, DocumentService
+async def test_a_seam_closed_inside_the_read_writer_spends_no_attempt_and_launches_no_parser(
+        accounting_db, monkeypatch):
+    """#1330 admission: the read decides in its admitting writer. A seam that
+    closes during that writer (here inside assert_capacity, its last await) is
+    refused before parser_attempts, the execution deadline, the request digest
+    or the parser writer are spent, and no read child spawns."""
+    from tests.test_document_build_storage import setup
+    from tests.test_general_documents import fixture_bytes, read_request
+    from src.work_board import document_capacity, document_pairs as sources
+    from src.work_board.documents import DocumentService, DocumentSourceReserve
     from src.work_board.repository import BoardError
-    await _blocked_seam(monkeypatch)
-    spawned = []
-
-    async def spawn(*args, **kwargs):
-        spawned.append(args)
-        raise AssertionError("no read child may launch")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    _token, operator, owner, goal = await setup(accounting_db, monkeypatch)
+    sessions = accounting_db[2].accounting_sessions
+    raw = fixture_bytes("csv")
     service = DocumentService()
-    service._started = True
-    request = DocumentReadInput(artifact_ref="document-source:00000000-0000-0000-0000-000000000000", format="csv",
-                                selection={"pages": [], "sheets": []})
-    with pytest.raises(BoardError) as blocked:
-        await service.parse(b"a,b\n1,2\n", request)
-    assert (blocked.value.code, blocked.value.status_code) == (UNAVAILABLE_CODE, 503)
-    assert spawned == [] and not service._capacity.locked() and not service._processes
+    await service.start()
+    try:
+        async with sessions() as db:
+            reserved = await sources.reserve(db, owner, DocumentSourceReserve(format="csv",
+                source={"size_bytes": len(raw), "sha256": sources.sha256(raw)}, goal_id=goal.id,
+                goal_revision=1, idempotency_key="seam-read", no_learning=True))
+            identifier = reserved["artifact_id"]
+
+            async def stream():
+                yield raw
+            await sources.upload(db, owner, identifier, reserved["revision"], "source", stream(),
+                                 capability=sources.SOURCE_CAPABILITY, upload_profile=service._upload_profile)
+            row, _value = await sources.owned(db, owner, identifier, capability=sources.SOURCE_CAPABILITY)
+            await sources.complete(db, owner, identifier, row.revision, capability=sources.SOURCE_CAPABILITY)
+        async with sessions() as db:
+            before_row, before = await sources.owned(db, owner, identifier, capability=sources.SOURCE_CAPABILITY)
+            before_revision = before_row.revision
+        real_assert = document_capacity.assert_capacity
+
+        async def closing_assert(*args, **kwargs):
+            await real_assert(*args, **kwargs)
+            documents_seam.begin()  # the seam closes during the admitting writer
+        monkeypatch.setattr(document_capacity, "assert_capacity", closing_assert)
+        spawned = []
+
+        async def no_spawn(*args, **kwargs):
+            spawned.append(args)
+            raise AssertionError("no read child may launch")
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", no_spawn)
+        async with sessions() as db:
+            with pytest.raises(BoardError) as refused:
+                await service.read(db, owner, read_request("csv", identifier), operator=operator)
+        assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+        async with sessions() as db:
+            after_row, after = await sources.owned(db, owner, identifier, capability=sources.SOURCE_CAPABILITY)
+        assert after_row.revision == before_revision and after == before
+        assert after.get("parser_attempts", 0) == before.get("parser_attempts", 0) == 0
+        assert after.get("live_writer") is None and "execution_deadline" not in after
+        assert "read_request_digest" not in after and spawned == []
+        assert not service._capacity.locked() and not service._processes
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio
@@ -586,3 +625,126 @@ async def test_a_blocked_seam_refuses_a_compare_retry_before_spending_its_allowa
     with pytest.raises(BoardError) as refused:
         await retry(dispatcher, SimpleNamespace(), "task-1", request)
     assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+
+
+@pytest.mark.asyncio
+async def test_a_seam_closed_inside_the_compare_claim_writer_rolls_the_claim_back(db, monkeypatch):
+    """#1330 admission: compare passes its first check, then the seam closes inside
+    the claim writer (here in assert_capacity, its last await). The admitting
+    decision refuses before the capacity checkpoint: the claim never commits
+    (revision, fence, attempt_count and checkpoints unchanged) and nothing spawns."""
+    import contextlib
+    from src.work_board import document_capacity
+    from src.work_board import document_compare_native as native
+    from src.work_board.repository import BoardError
+    from src.workflows.job_runtime import _digest
+    from src.runtime_plugins.bridge import cordis_host
+    await _seed()
+    await documents_seam.attach(cordis_host, bundles=None, audit=False)
+    assert documents.available()
+    spec = SimpleNamespace(inputs={"typed_input_digest": "a" * 64}, run_fingerprint="f" * 64,
+                           declared_authority={"execution_expiries": None},
+                           identity=SimpleNamespace(job_id="document-compare:job"),
+                           deadline_at=datetime.now(timezone.utc) + timedelta(seconds=300))
+    projection = {"status": "queued", "input_digest": _digest(spec.inputs), "run_fingerprint": spec.run_fingerprint,
+                  "declared_authority": spec.declared_authority, "revision": 3, "attempt_count": 0,
+                  "lease": {"fencing_token": 0}, "deadline_at": spec.deadline_at.isoformat(), "checkpoints": []}
+    stored = {"revision": 3, "fencing_token": 0, "attempt_count": 0, "checkpoint_receipts_json": "[]"}
+
+    class Jobs:
+        async def get_job(self, job_id):
+            return dict(projection)
+
+        @contextlib.asynccontextmanager
+        async def _session(self):
+            yield SimpleNamespace()
+
+        async def claim_job(self, job_id, *, claim_authority_check, **kwargs):
+            # Runs the admitting callback in "the writer"; commits only if it returns.
+            run = SimpleNamespace(run_identity=job_id, checkpoint_receipts_json=stored["checkpoint_receipts_json"])
+            await claim_authority_check(SimpleNamespace(flush=_noop), run)
+            stored.update(revision=stored["revision"] + 1, fencing_token=1, attempt_count=1,
+                          checkpoint_receipts_json=run.checkpoint_receipts_json)
+            return {**projection, "lease": {"fencing_token": 1}}
+
+    async def _noop(*args, **kwargs):
+        return None
+    monkeypatch.setattr(native, "spec_for", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(native, "stage_current", _noop)
+    monkeypatch.setattr(native, "current", _noop)
+    monkeypatch.setattr(document_capacity, "stage_capacity", _noop)
+
+    async def closing_assert(*args, **kwargs):
+        documents_seam.begin()  # the seam closes inside the claim writer
+    monkeypatch.setattr(document_capacity, "assert_capacity", closing_assert)
+    spawned = []
+
+    async def no_spawn(*args, **kwargs):
+        spawned.append(args)
+        raise AssertionError("no compare child may launch")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_spawn)
+    with pytest.raises(BoardError) as refused:
+        await native.execute(SimpleNamespace(task_id="t", input_artifact_id="i"), SimpleNamespace(attempt_id="a"),
+                             {}, jobs=Jobs(), runner="runner", deadline=spec.deadline_at, admission_only=False)
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+    assert stored == {"revision": 3, "fencing_token": 0, "attempt_count": 0, "checkpoint_receipts_json": "[]"}
+    assert spawned == []
+
+
+@pytest.mark.asyncio
+async def test_a_seam_closed_inside_the_retry_writer_leaves_the_run_and_task_unchanged(db, monkeypatch):
+    """#1330 admission: retry passes its first check, then the seam closes inside
+    its writer after current(); the update never runs, so the run row and the
+    task revision are unchanged and the single retry allowance is not spent."""
+    import contextlib
+    from datetime import datetime as dt
+    from src.work_board import dispatcher as dispatch_module
+    from src.work_board import document_compare_control as control
+    from src.work_board.repository import BoardError
+    from src.runtime_plugins.bridge import cordis_host
+    await _seed()
+    await documents_seam.attach(cordis_host, bundles=None, audit=False)
+    monkeypatch.setattr(dispatch_module, "require_dispatch_active", lambda: None)
+    binding = {"job_id": "document-compare:job", "generation": 1, "nonce": "n" * 32}
+    run = SimpleNamespace(run_identity="document-compare:job", revision=7, fencing_token=1, attempt_count=1,
+                          max_attempts=2, status="unknown_external_effect",
+                          deadline_at=dt.now(timezone.utc) + timedelta(seconds=300),
+                          checkpoint_receipts_json=json.dumps([{"checkpoint_id": "document-child", "payload": binding}]))
+    task = SimpleNamespace(task_id="task-1", task_revision=5)
+    executed = []
+
+    class Db:
+        async def execute(self, statement, *args, **kwargs):
+            if str(statement).startswith("BEGIN"):
+                return None
+            executed.append(str(statement))
+            return SimpleNamespace(rowcount=1)
+
+    class Jobs:
+        @contextlib.asynccontextmanager
+        async def _session(self):
+            yield Db()
+
+    async def bound(db, owner, task_id):
+        return task, SimpleNamespace(attempt_id="a"), run
+
+    async def staged(*args, **kwargs):
+        return "staged"
+
+    async def closing_current(*args, **kwargs):
+        documents_seam.begin()  # the seam closes inside the writer, after current()
+    monkeypatch.setattr(control, "bound", bound)
+    monkeypatch.setattr(control, "stage", staged)
+    monkeypatch.setattr(control, "inputs", lambda task: {})
+    monkeypatch.setattr(control, "witness", lambda binding: ({"reason": "document_supervisor_interrupted",
+                                                               "parser_exit": -9}, "w" * 64))
+    monkeypatch.setattr(control, "current", closing_current)
+    before = (run.revision, run.fencing_token, run.attempt_count, run.status, run.checkpoint_receipts_json,
+              task.task_revision)
+    with pytest.raises(BoardError) as refused:
+        await control.retry(SimpleNamespace(jobs=Jobs()), SimpleNamespace(), "task-1",
+                            SimpleNamespace(idempotency_key="k", expected_revision=5))
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+    assert executed == []  # neither the run update nor the task revision bump ran
+    assert (run.revision, run.fencing_token, run.attempt_count, run.status, run.checkpoint_receipts_json,
+            task.task_revision) == before

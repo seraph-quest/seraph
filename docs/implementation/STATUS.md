@@ -563,10 +563,11 @@ When the seam is not active:
 - `/api/documents/*` answers the shared typed 503, except every `GET`, retiring
   a build, deleting a source and reconciling a reader or upload, which keep
   serving;
-- `DocumentService.parse` refuses a new read child, and
-  `document_compare_native.execute` a fresh compare child, with a typed 503
-  `documents_capability_unavailable` (its domain, state, reason and fix) before
-  any capacity, claim or child (compare decides again inside its claim writer);
+- `DocumentService.read` refuses inside its admitting writer, before the parser
+  attempt, execution deadline or parser writer are spent, and
+  `document_compare_native.execute` refuses a fresh compare child before it is
+  queued and again inside its claim writer, each with a typed 503
+  `documents_capability_unavailable` (its domain, state, reason and fix);
 - a compare retry refuses before any read or write, so the single retry
   allowance is never spent;
 - a queued `document_build` child is refused inside its claim writer and stays

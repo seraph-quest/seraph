@@ -1847,7 +1847,7 @@ row; an older binary rejects it (forward-only).
 
 | Role | Provider (unchanged Python mechanism) | Consumer check |
 | --- | --- | --- |
-| `read` | `DocumentService.parse` and the confined read child | `documents.require()` before the capacity lock or any child; `read()` records the existing `blocked`/`not_launched` outcome |
+| `read` | `DocumentService.read`/`parse` and the confined read child | `documents.require()` inside the `read()` admitting writer, after `assert_capacity` and before the parser attempt, execution deadline, request digest, parser writer or channel reader slot are spent |
 | `compare` | `document_compare_native.execute`, its supervisor and compare child; `document_compare_control.retry` | `require()` before the job is queued and again inside the claim writer, before the `document-capacity` checkpoint; `retry` refuses before any read or write and again in its writer, so its single allowance is never spent |
 | `render` | `document_build_native.invoke`, the build child under the same supervisor | `DocumentBuildClaim` refuses inside the claim writer, after its last await and before any reservation (`DocumentBuildPreclaimHeld`: the child stays queued as a no-contact wait) |
 

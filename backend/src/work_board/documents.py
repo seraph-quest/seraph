@@ -321,9 +321,6 @@ class DocumentService:
     async def parse(self, raw: bytes, request: DocumentReadInput, *, timeout=35, witness_directory=None, binding=None, on_ready=None, absolute_deadline=None):
         if not self._started:
             raise BoardError("document_service_inactive", "Start the managed document service", status_code=503)
-        # #1330: a new read child launches only while the documents seam is active.
-        from src.runtime_plugins import documents as documents_capability
-        documents_capability.require()
         if self._capacity.locked():
             raise BoardError("document_parser_capacity_held", "Another local parser holds capacity; retry after cleanup", status_code=409)
         async with self._capacity:
@@ -447,6 +444,12 @@ class DocumentService:
             if current.get("live_writer"):
                 raise BoardError("document_parser_cleanup_unknown", "Reconcile the original reader before reuse", status_code=409)
             await assert_capacity(db, snapshot=capacity_snapshot)
+            # #1330 admission semantics: the documents seam decides here, in the
+            # admitting writer after its last await and before the attempt, the
+            # execution deadline or the parser writer are spent. An admitted
+            # read runs its parser to the end even if the seam closes later.
+            from src.runtime_plugins import documents as documents_capability
+            documents_capability.require()
             current["live_writer"] = {"token": token, "slot": "parser"}
             attempts = current.get("parser_attempts", 0)
             if attempts >= 2:
@@ -525,7 +528,7 @@ class DocumentService:
             result = {"status": "blocked", "reason": "document_output_cleanup_required",
                 "cleanup": "wait_reaped", "no_learning": True, "provider_contacts": 0}
         except BoardError as exc:
-            if exc.code not in {"document_parser_not_started", "document_service_inactive", "document_parser_capacity_held", "document_source_size_exceeded", "documents_capability_unavailable"}:
+            if exc.code not in {"document_parser_not_started", "document_service_inactive", "document_parser_capacity_held", "document_source_size_exceeded"}:
                 raise
             result = {"status": "blocked", "reason": exc.code,
                 "cleanup": "not_launched", "no_learning": True, "provider_contacts": 0}

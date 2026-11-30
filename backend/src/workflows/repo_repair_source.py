@@ -1191,8 +1191,12 @@ async def _assert_repository_lane_available(*, db_factory):
 def _require_repository_capability() -> None:
     """#1328: new repository work starts only while the repository seam is active.
 
-    Called first, before any read, claim, approval consumption or contact, so
-    a refusal is a proven pre-effect failure and the job stays as it was.
+    Called at entry and again as the last step before each commit that admits
+    work (the iteration's lane reservation and its approval compare-and-set,
+    the consent commit), inside that commit's transaction where there is one.
+    A refusal therefore comes before any claim, reservation, approval use or
+    contact: a proven pre-effect failure, and the job stays as it was. Work
+    past that commit is admitted (``repository_seam_admitted``) and launches.
     """
     from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, UNAVAILABLE_LABEL, repository_unavailable
     if repository_unavailable():
@@ -1202,7 +1206,6 @@ def _require_repository_capability() -> None:
 
 async def prepare_repository_native_source(general_task_service, jobs, binding, *, child_owner, principal):
     """Prepare the one actual original root, before invoking any adapter."""
-    _require_repository_capability()
     from math import ceil
     from sqlalchemy import select
     from src.db.models import WorkflowRunState, WorkBoardAttempt, Goal
@@ -2226,6 +2229,9 @@ async def grant_repository_iteration_consent(service, jobs, *, job_id, owner, re
             await _begin_sqlite_immediate(db)
             await _recheck_repository_sql(db, context)
             await _repository_remaining(db, context)
+            # #1328: decided inside the consent writer, before the callback-start
+            # intent that commits the model contact.
+            _require_repository_capability()
             current = await jobs._fetch(db, job_id)
             existing = await db.scalar(select(RepoRepairEgressConsent).where(
                 RepoRepairEgressConsent.owner_principal_id == owner.principal_id,
@@ -2816,6 +2822,7 @@ async def execute_repository_iteration(service, jobs, *, job_id, owner, request,
             raise DurableJobLeaseError("repository process invocation is single use")
         child = await jobs._fetch(db, binding.invocation_id)
         needs_wake = child.status == "paused"
+    _require_repository_capability()  # #1328: before the child wait is woken
     if needs_wake:
         recovered = await recover_repository_wait_witness(service, jobs, job_id=job_id,
             owner=owner, iteration_index=prepared["iteration_index"])
@@ -2825,6 +2832,7 @@ async def execute_repository_iteration(service, jobs, *, job_id, owner, request,
             owner=child_projection["lease"]["owner"], expected_parent_revision=parent["revision"],
             expected_child_revision=child_projection["revision"], producer_witness=recovered)
     async with configuration_mutation_lock:
+        _require_repository_capability()  # #1328: before the lane is reserved
         _assert_task_publication_configuration(service)
         context = await _repository_precontact(service, jobs, job_id=job_id, owner=owner)
         if job_id not in service._iterative_lanes:
@@ -2867,13 +2875,20 @@ async def execute_repository_iteration(service, jobs, *, job_id, owner, request,
             expected_worker_source_sha256=posture.posture.get("worker_source_sha256", ""),
             expected_interpreter_sha256=posture.posture.get("interpreter_sha256", ""),
             expected_pytest_executable_sha256=posture.posture.get("pytest_executable_sha256", ""),
-            expected_pytest_package_sha256=posture.posture.get("pytest_package_sha256", ""), iteration_binding=process_binding)
+            expected_pytest_package_sha256=posture.posture.get("pytest_package_sha256", ""), iteration_binding=process_binding,
+            # #1328: launched only once the approval compare-and-set below committed under the seam.
+            repository_seam_admitted=True)
         async with jobs._session() as db:
             await _begin_sqlite_immediate(db)
             await _recheck_repository_sql(db, context)
             live = await db.get(RepoRepairProposal, proposal.proposal_id, populate_existing=True)
             if live is None or live.model_dump(mode="json") != proposal.model_dump(mode="json"):
                 raise DurableJobLeaseError("original patch proposal changed before dispatch")
+            # #1328: the seam's admission decision, inside the same writer as the
+            # approval compare-and-set: a refusal rolls back with the approval
+            # unconsumed, no process intent and the lane neither quarantined nor
+            # released from its root (the same hold as between iterations).
+            _require_repository_capability()
             changed = await db.execute(update(ApprovalRequest).where(
                 ApprovalRequest.id == approval.id, ApprovalRequest.status == "approved",
                 ApprovalRequest.fingerprint == approval.fingerprint, ApprovalRequest.owner_principal_id == owner.principal_id,

@@ -516,7 +516,7 @@ class NodeRepoRepairExecutor(LocalRepoRepairExecutor):
             producer_owner=None) -> dict[str,Any]:
         from src.execution.repo_supervisor import exact_signal, start_identity, finish_supervisor
         from src.execution.repo_sandbox import iteration_process_projection, _require_repository_capability
-        _require_repository_capability()  # #1328: before any binding check, stage or supervisor
+        _require_repository_capability(job)  # #1328: before any binding check, stage or supervisor
         if producer_owner is not None:
             from src.execution.repo_original_producer import assert_original_producer_owner
             assert_original_producer_owner(producer_owner, job)

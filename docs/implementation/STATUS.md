@@ -558,9 +558,16 @@ the cutover manifest but operator-only. It reuses the generic
 browser seam and detached after it at shutdown. The provider is the retained
 Python repository runtime (repo supervisor, sandbox executors, iteration
 execution, repair proposals, source publication and their recovery), which has
-no process-lifetime start or stop, so the seam has no provider hook. When the
-seam is not active, each refusal comes before any claim, approval consumption,
-process, provider contact or GitHub write:
+no process-lifetime start or stop, so the seam has no provider hook.
+
+The seam decides **admission**. Each owner checks it at entry and again as the
+last step before the commit that admits the work (inside that commit's
+transaction where there is one), so a refusal comes before any claim,
+reservation, approval use, provider contact, process or GitHub write and the
+work stays resumable. Work past its admitting commit runs to its own end even
+if the seam closes later: a lost seam never spends an approval, quarantines a
+lane, holds capacity or leaves `unknown_external_effect`. When the seam is not
+active:
 - `POST` repo-repair `code-egress-consent` and `resume`, repo-change `preview`
   and `resume`, and repo-publication `prepare` and `execute` answer the shared
   typed 503; reading a job, its source preview or patch, cancel, retry
@@ -568,19 +575,24 @@ process, provider contact or GitHub write:
   keep serving;
 - the `repository_work` tool is not offered, and General Task creation and
   planning refuse with `repository_capability_unavailable` (503);
-- a native repository child returns blocked with no claim or contact;
-- WorkBoard `engineering.repo-repair.v1` admission returns blocked with no job,
-  and a claimed root moves to `blocked` (`repository_capability_unavailable`)
-  before its preflight, proposal or process; `engineering.repo-change.v1`
+- a native repository child returns blocked before its claim;
+- WorkBoard `engineering.repo-repair.v1` admission returns blocked with no
+  root; a linked root is decided right before each claim and waits queued and
+  untouched (no claim, reservation or approval use) until the seam returns,
+  then the same root and approval re-dispatch; `engineering.repo-change.v1`
   returns blocked before its preview admits a job;
-- iteration consent and execution, native source preparation, repair proposals
-  (`RepoRepairError`, 503), publication `prepare`/`execute`
-  (`PublicationError`, 503), a repo-change resume (503) and the native
-  software-engineering fixture (a blocked receipt) refuse first;
-- every sandbox launch (local, rootful, rootless and Node executors) raises
-  `RepoSandboxError("repository_capability_unavailable")` with the blocked
-  terminal status before any container, staging directory or supervisor, so a
-  repo-change records `blocked` with that code, never an unknown effect.
+- iteration consent is refused inside its consent writer; iteration execution
+  at entry, before the child wait is woken, before the lane is reserved and
+  inside the approval compare-and-set's writer, with the approval unconsumed;
+- a repo-change resume and the legacy repair resume refuse right before
+  `resume_approved_job`; publication `execute` right before the approval is
+  consumed and right before its claim; publication `prepare` and the native
+  software-engineering fixture at entry;
+- a sandbox job carries `repository_seam_admitted` from its owner; an
+  unadmitted job is refused with the typed `RepositoryCapabilityRefused`
+  (blocked terminal status, before any container, stage or supervisor), which
+  a repo-change records as `blocked` with `retry_or_cancel`. No current owner
+  launches an unadmitted job.
 
 Chat, settings, `/api/settings/repo-sandbox` and management keep answering;
 `/api/runtime/status` reports the seam under `capability_runtime`. With the
@@ -592,10 +604,9 @@ its three lifespan steps. Partial because:
   Python;
 - a Cordis-owned seam whose child restarts stays blocked until an operator
   transition or a restart re-activates it;
-- the seam gates new work only: an iteration or publication already past its
-  gate runs to its own end, and a seam lost between iteration admission and its
-  sandbox launch quarantines that iteration as unproven cleanup (the existing
-  conservative path), not as a pre-effect block;
+- the seam gates admission only: work past its admitting commit (a claimed
+  WorkBoard root, a committed iteration intent, a claimed publication) is not
+  interrupted by a later seam loss;
 - the cockpit does not render repository blocks beyond the 503's code.
 
 See the

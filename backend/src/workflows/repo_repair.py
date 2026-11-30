@@ -3158,10 +3158,6 @@ class RepoRepairService:
     ) -> RepoRepairProposalRow:
         """Ask one explicitly consented strategist route for one patch proposal."""
 
-        from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, UNAVAILABLE_LABEL, repository_unavailable
-        if repository_unavailable():
-            # #1328: refused before any authority read or provider contact.
-            raise RepoRepairError(UNAVAILABLE_CODE, UNAVAILABLE_LABEL, status_code=503)
         intent = request if isinstance(request, RepoRepairInput) else RepoRepairInput.model_validate(request)
         now = _utc(self.clock())
         if not principal.authenticated or principal.revoked:

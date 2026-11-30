@@ -595,11 +595,16 @@ class RepoPublicationService:
                     equivalent(file_manifest(source.root), tested["base_files"])
                     if digest(self.preview(current)) != digest(preview):
                         raise PublicationError("preview_changed")
+                    self.require_capability()  # #1328: last step before the approval is consumed
                     current = await jobs.resume_approved_job(job_id, approval_receipt={**fields, "status": "approved", "authenticated": True}, expected_revision=current["revision"], _repository_publication_witness=witness, **fields)
             else:
+                self.require_capability()  # #1328: last step before the approval is consumed
                 current = await jobs.resume_approved_job(job_id, approval_receipt={**fields, "status": "approved", "authenticated": True}, expected_revision=current["revision"], **fields)
         if current["status"] != "queued":
             return await self.view(current)
+        # #1328: the seam's admission decision, the last step before the claim; a
+        # refused job stays queued with its approval for the next execute.
+        self.require_capability()
         current = await jobs.claim_job(job_id, owner="repo-publication:" + job_id, lease_seconds=120, expected_revision=current["revision"])
         reserved = None
         try:

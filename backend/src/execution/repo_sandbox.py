@@ -364,16 +364,22 @@ def _missing_resource_controller(snapshot: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _require_repository_capability() -> None:
-    """#1328: every repository process launch passes the repository seam first.
+def _require_repository_capability(job: Any = None) -> None:
+    """#1328: a repository process launch needs the seam's admission.
 
-    Raised before any container, volume, staging directory or supervisor
-    exists, with the blocked terminal status: a proven pre-effect failure,
-    never an unknown external effect.
+    Every owner decides the seam atomically at its admission point (the
+    approval compare-and-set, the claim or the capacity reservation) and
+    stamps the job ``repository_seam_admitted``: admitted work launches even
+    if the seam closes later, so it never becomes an unknown effect or a
+    spent approval. A job without that stamp is refused here with the typed
+    ``RepositoryCapabilityRefused`` while the seam is down, before any
+    container, volume, staging directory or supervisor exists.
     """
-    from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, repository_unavailable
+    if getattr(job, "repository_seam_admitted", False) is True:
+        return
+    from src.runtime_plugins.repository_seam import repository_unavailable
     if repository_unavailable():
-        raise RepoSandboxError(UNAVAILABLE_CODE, phase="admitted", terminal_status="blocked")
+        raise RepositoryCapabilityRefused()
 
 
 class RepoSandboxError(RuntimeError):
@@ -392,6 +398,16 @@ class RepoSandboxError(RuntimeError):
         self.checkpoint_phases: tuple[str, ...] = ()
         # Typed owner reap record of a supervisor this failure killed (#1212).
         self.supervisor_reap: dict[str, Any] | None = None
+
+
+class RepositoryCapabilityRefused(RepoSandboxError):
+    """#1328: the repository seam refused a launch; proven pre-launch, never an unknown effect."""
+
+    code = "repository_capability_unavailable"
+    launch_attempted = False
+
+    def __init__(self) -> None:
+        super().__init__(self.code, phase="admitted", terminal_status="blocked")
 
 
 def _descriptor_flags(*, directory: bool = False) -> int:
@@ -726,6 +742,9 @@ class RepoSandboxJob:
     expected_pytest_executable_sha256: str = ""
     expected_pytest_package_sha256: str = ""
     iteration_binding: RepoIterationProcessBinding | None = None
+    # #1328: set only by an owner that decided the repository seam at its
+    # admission point (see ``_require_repository_capability``).
+    repository_seam_admitted: bool = False
 
 
 def _safe_relative_path(value: object) -> str:
@@ -1411,7 +1430,7 @@ class RootlessDockerRepoSandbox:
         output bytes.  It never mounts the selected repository and never
         accepts caller-controlled Docker argv, image, environment, or command.
         """
-        _require_repository_capability()
+        _require_repository_capability(job)
         if int(job.deadline_seconds) < 30 or int(job.deadline_seconds) > self.limits.max_wall_seconds:
             raise RepoSandboxError("job deadline is outside the fixed profile")
         deadline_at = self._job_deadline(job)
@@ -3488,7 +3507,7 @@ class LocalRepoRepairExecutor(RootlessDockerRepoSandbox):
     ) -> dict[str, Any]:
         """Run the shared fixed worker against trusted local staged roots."""
 
-        _require_repository_capability()  # #1328: before any binding check, stage or worker
+        _require_repository_capability(job)  # #1328: before any binding check, stage or worker
         if producer_owner is not None:
             from src.execution.repo_original_producer import assert_original_producer_owner
             assert_original_producer_owner(producer_owner, job)

@@ -13,9 +13,19 @@ sandbox executors (``src.execution.repo_*``), repository iteration execution
 process-lifetime start or stop step, so the seam has no activate or deactivate
 hook: activation decides only whether new repository work may start.
 
-Consumers, each gated on the seam (a never-attached seam serves as before),
-every refusal raised before any claim, approval consumption, process launch,
-provider contact or remote write, so it is a proven pre-effect failure:
+**Admission, not interruption.** The seam decides whether new repository
+work is admitted. Each owner decides it at entry and again as the last step
+before the commit that admits the work: the claim, the capacity reservation,
+the approval compare-and-set, the consent commit. Where that commit is a
+transaction, the check runs inside it. A refusal therefore comes before any
+claim, reservation, approval use, provider contact, process or remote write:
+a proven pre-effect failure that leaves the work resumable. Work past its
+admitting commit is admitted (a sandbox job carries
+``repository_seam_admitted``) and runs to its own end even if the seam closes
+later, so a lost seam never spends an approval, quarantines a lane, holds
+capacity or leaves an unknown effect.
+
+Consumers (a never-attached seam serves as before):
 
 * the ``/api/workflows/repo-repair/*``, ``/api/workflows/repo-change/*`` and
   ``/api/capabilities/github/repo-publication/*`` routes
@@ -24,24 +34,25 @@ provider contact or remote write, so it is a proven pre-effect failure:
 * repository Task admission: the ``repository_work`` tool's availability, a
   General Task's creation and planning, and a native repository child before
   its claim (``repository_work_block``, beside the #1184 route block);
-* WorkBoard dispatch of ``engineering.repo-repair.v1`` (admission returns
-  blocked with no job; a claimed root moves to ``blocked`` before its
-  preflight, proposal or process) and ``engineering.repo-change.v1`` (blocked
-  before its preview admits a job);
-* repository iteration consent and execution
-  (``grant_repository_iteration_consent``, ``execute_repository_iteration``,
-  before any approval is consumed) and native source preparation;
-* a repair proposal before provider contact
-  (``RepoRepairService.generate_proposal``);
-* a repo-change resume before the approval is consumed
-  (``_run_repo_change_after_approval``);
-* publication ``prepare`` and ``execute`` before any job, approval or GitHub
-  write (``RepoPublicationService``);
+* WorkBoard ``engineering.repo-repair.v1``: admission returns blocked with no
+  root; a linked root is decided right before each claim (the link-and-claim
+  step and linked-attempt recovery) and waits queued, untouched, while the
+  seam is down. ``engineering.repo-change.v1``: blocked before its preview
+  admits a job;
+* repository iteration consent (inside the consent writer) and execution (at
+  entry, before the child wait is woken, before the lane is reserved, and
+  inside the approval compare-and-set's writer);
+* a repo-change resume and the legacy repair resume, right before
+  ``resume_approved_job`` consumes the approval;
+* publication ``prepare``, and ``execute`` at entry, right before the approval
+  is consumed and right before the claim;
 * the native software engineering fixture before its workspace;
-* every sandbox process launch (``RootlessDockerRepoSandbox.execute_job``,
-  inherited by the rootful executor, and the local and Node overrides):
-  ``RepoSandboxError`` with the blocked terminal status, before any
-  container, volume or supervisor exists.
+* every sandbox launch (``RootlessDockerRepoSandbox.execute_job``, inherited by
+  the rootful executor, and the local and Node overrides) refuses a job
+  without ``repository_seam_admitted`` with the typed
+  ``RepositoryCapabilityRefused`` (blocked terminal status, before any
+  container, stage or supervisor). Every current owner admits its jobs, so
+  this guards only a future caller that skips admission.
 
 Inspection, cancel, retry bookkeeping, reconcile, capacity close and restart
 recovery stay exempt, so the operator can always inspect, cancel or clean up.

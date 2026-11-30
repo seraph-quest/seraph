@@ -330,14 +330,15 @@ def test_an_unmanaged_seam_admits_and_repository_work_block_falls_through_to_the
 @pytest.mark.parametrize("executor", ["rootless", "rootful", "local", "node"])
 def test_every_sandbox_launch_is_refused_before_any_container_or_supervisor(executor):
     from src.execution.repo_node import NodeRepoRepairExecutor
-    from src.execution.repo_sandbox import (LocalRepoRepairExecutor, RepoSandboxError, RootfulDockerRepoSandbox,
-                                            RootlessDockerRepoSandbox)
+    from src.execution.repo_sandbox import (LocalRepoRepairExecutor, RepositoryCapabilityRefused,
+                                            RootfulDockerRepoSandbox, RootlessDockerRepoSandbox)
     cls = {"rootless": RootlessDockerRepoSandbox, "rootful": RootfulDockerRepoSandbox,
            "local": LocalRepoRepairExecutor, "node": NodeRepoRepairExecutor}[executor]
     # No configuration at all: any step past the gate would fail on a missing attribute instead.
     sandbox = object.__new__(cls)
     _block("cordis_boot_proof_missing")
-    with pytest.raises(RepoSandboxError) as refused:
+    # A job no owner admitted under the seam (no ``repository_seam_admitted``).
+    with pytest.raises(RepositoryCapabilityRefused) as refused:
         sandbox.execute_job(SimpleNamespace(), before_dispatch=lambda: pytest.fail("dispatched"))
     # A proven pre-effect failure: the blocked terminal status at the admitted phase.
     assert (str(refused.value), refused.value.terminal_status, refused.value.phase) == (
@@ -348,32 +349,18 @@ def test_every_sandbox_launch_is_refused_before_any_container_or_supervisor(exec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["grant_repository_iteration_consent", "execute_repository_iteration",
-                                   "prepare_repository_native_source"])
-async def test_iteration_consent_execution_and_native_source_refuse_before_any_read(entry):
+@pytest.mark.parametrize("entry", ["grant_repository_iteration_consent", "execute_repository_iteration"])
+async def test_iteration_consent_and_execution_refuse_before_any_read(entry):
     from src.workflows import repo_repair_source
     from src.workflows.repo_repair import RepoRepairError
     _block()
     function = getattr(repo_repair_source, entry)
     with pytest.raises(RepoRepairError) as refused:
-        if entry == "prepare_repository_native_source":
-            await function(None, None, None, child_owner="c", principal=None)
-        elif entry == "grant_repository_iteration_consent":
+        if entry == "grant_repository_iteration_consent":
             await function(None, None, job_id="j", owner=None, request=None, general_task_service=None,
                            principal=None)
         else:
             await function(None, None, job_id="j", owner=None, request=None, principal=None)
-    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
-
-
-@pytest.mark.asyncio
-async def test_a_repair_proposal_is_refused_before_provider_contact():
-    from src.workflows.repo_repair import RepoRepairError, RepoRepairService
-    service = object.__new__(RepoRepairService)
-    _block()
-    with pytest.raises(RepoRepairError) as refused:
-        await service.generate_proposal(None, {}, owner=None, principal=None, lease_owner="w", fencing_token=1,
-                                        consent=None)
     assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
 
 
@@ -435,7 +422,6 @@ class _Jobs:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capability,admission_only", [("engineering.repo-repair.v1", True),
-                                                       ("engineering.repo-repair.v1", False),
                                                        ("engineering.repo-change.v1", False)])
 async def test_workboard_repository_dispatch_records_a_pre_effect_block(monkeypatch, capability, admission_only):
     from src.work_board import dispatcher as module
@@ -452,9 +438,51 @@ async def test_workboard_repository_dispatch_records_a_pre_effect_block(monkeypa
     result = await dispatcher._execute_direct_adapter(task, SimpleNamespace(attempt_id="a"), {},
                                                       runtime_seconds=60, admission_only=admission_only)
     assert (result["status"], result["reason_code"]) == ("blocked", UNAVAILABLE_CODE)
-    if capability == "engineering.repo-repair.v1" and not admission_only:
-        # The claimed root moves to blocked under its own lease and revision, before any preflight.
-        assert jobs.transitions == [("root-1", "blocked", {"owner": "worker-1", "fencing_token": 3,
-                                                           "reason": UNAVAILABLE_CODE, "expected_revision": 7})]
-    else:
-        assert jobs.transitions == [] and "job_id" not in result
+    # Nothing is admitted: no durable root, transition or executor.
+    assert jobs.transitions == [] and "job_id" not in result
+
+
+# ------------------------------------------------------------------ admission races (review B1, B2, N5)
+
+def test_an_admitted_job_launches_and_an_unadmitted_one_is_refused_typed():
+    from src.execution.repo_sandbox import RepositoryCapabilityRefused, _require_repository_capability
+    _block()
+    _require_repository_capability(SimpleNamespace(repository_seam_admitted=True))  # admitted: never refused
+    with pytest.raises(RepositoryCapabilityRefused) as refused:
+        _require_repository_capability(SimpleNamespace())
+    assert (refused.value.code, refused.value.launch_attempted, refused.value.terminal_status) == (
+        UNAVAILABLE_CODE, False, "blocked")
+
+
+@pytest.mark.asyncio
+async def test_general_task_creation_with_repository_work_is_refused_before_the_route_block(monkeypatch):
+    from src.work_board.general_task import GeneralTaskService
+    from src.work_board.repository import BoardError
+    service = object.__new__(GeneralTaskService)
+    request = SimpleNamespace(idempotency_key="k", plan=SimpleNamespace(steps=[SimpleNamespace(tool_id="repository_work")]))
+    monkeypatch.setattr("src.model_fabric.near_tee_vertical.repository_repair_route_block", lambda: "route_x")
+    # Open seam: only the #1184 route block applies.
+    with pytest.raises(BoardError) as routed:
+        await service.create(None, None, request)
+    assert routed.value.code == "route_x"
+    _block()
+    with pytest.raises(BoardError) as refused:
+        await service.create(None, None, request)
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+
+
+@pytest.mark.asyncio
+async def test_planning_with_repository_work_is_refused_before_any_group_or_contact(monkeypatch):
+    from src.work_board.general_task_planner import GeneralTaskPlanner
+    from src.work_board.repository import BoardError
+    planner = object.__new__(GeneralTaskPlanner)
+    task_input = SimpleNamespace(inference_egress_acknowledged=True, limits=SimpleNamespace(max_inference_calls=1))
+    descriptors = [SimpleNamespace(tool_id="repository_work")]
+    monkeypatch.setattr("src.model_fabric.near_tee_vertical.repository_repair_route_block", lambda: "route_x")
+    with pytest.raises(BoardError) as routed:
+        await planner.propose(None, None, task_input, descriptors, 1, "k")
+    assert routed.value.code == "route_x"
+    _block()
+    with pytest.raises(BoardError) as refused:
+        await planner.propose(None, None, task_input, descriptors, 1, "k")
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)

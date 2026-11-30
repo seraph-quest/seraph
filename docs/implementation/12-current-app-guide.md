@@ -1855,9 +1855,16 @@ no process-lifetime start or stop, so `repository_seam` has no provider hook.
 The lifespan calls `repository_seam.begin()` beside the browser seam's, attaches
 it after the browser seam and detaches it after the browser seam at shutdown.
 
-**Consumers.** While the seam is not active (`repository_unavailable()`), each
-refusal comes before any claim, approval consumption, process, provider contact
-or GitHub write:
+**Admission, not interruption.** The seam decides whether new repository work
+is admitted. Each owner checks it at entry and again as the last step before
+the commit that admits the work, inside that commit's transaction where there
+is one. A refusal comes before any claim, reservation, approval use, provider
+contact, process or GitHub write, and the work stays resumable. Work past its
+admitting commit runs to its own end even if the seam closes later, so a lost
+seam never spends an approval, quarantines a lane, holds capacity or leaves
+`unknown_external_effect`.
+
+**Consumers.** While the seam is not active (`repository_unavailable()`):
 
 | Consumer | Behaviour |
 | --- | --- |
@@ -1866,23 +1873,23 @@ or GitHub write:
 | `repository_work` tool availability (`task_adapters._repository_work_block_reason`) | not offered (`repository_capability_unavailable`) |
 | General Task creation and planning with `repository_work` | `BoardError("repository_capability_unavailable", 503)`, no job or contact |
 | Native repository child (`general_task_native._repository_route_blocked`, now `repository_work_block()`) | blocked before its claim, `provider_contact_state: not_started` |
-| WorkBoard `engineering.repo-repair.v1` | admission: blocked, no job; a claimed root: `transition_job(..., "blocked", reason="repository_capability_unavailable")` under its own lease, before preflight |
+| WorkBoard `engineering.repo-repair.v1` | admission: blocked, no root. A linked root is decided right before each claim (the link-and-claim step and linked-attempt recovery): it waits queued and untouched, then the same root and approval re-dispatch once the seam returns |
 | WorkBoard `engineering.repo-change.v1` | blocked before the preview admits a job |
-| `grant_repository_iteration_consent`, `execute_repository_iteration`, `prepare_repository_native_source` | `RepoRepairError("repository_capability_unavailable", 503)` first |
-| `RepoRepairService.generate_proposal` | the same error before any authority read or provider contact |
-| `RepoPublicationService.prepare` / `.execute` | `PublicationError("repository_capability_unavailable", 503)` first |
-| `_run_repo_change_after_approval` | 503 before the approval is consumed or the job claimed |
+| `grant_repository_iteration_consent` | `RepoRepairError("repository_capability_unavailable", 503)` at entry and inside the consent writer, before the callback-start intent |
+| `execute_repository_iteration` | the same error at entry, before the child wait is woken, before the lane is reserved and inside the approval compare-and-set's writer: the approval stays unconsumed and no process intent is written |
+| `_run_repo_change_after_approval`, the legacy `/repo-repair/{id}/resume` | 503 at entry and right before `resume_approved_job` consumes the approval |
+| `RepoPublicationService.prepare` / `.execute` | `PublicationError("repository_capability_unavailable", 503)` at entry; `execute` also right before the approval is consumed and right before its claim |
 | `run_native_software_engineering_fixture` | a blocked receipt before any workspace |
-| `RootlessDockerRepoSandbox.execute_job` (rootless, rootful), `LocalRepoRepairExecutor.execute_job` and `NodeRepoRepairExecutor.execute_job` | `RepoSandboxError("repository_capability_unavailable")`, terminal status `blocked`, phase `admitted`, before any container, stage or supervisor; a repo-change records `blocked` with that code |
+| `RootlessDockerRepoSandbox.execute_job` (rootless, rootful), `LocalRepoRepairExecutor.execute_job`, `NodeRepoRepairExecutor.execute_job` | a job without `repository_seam_admitted` gets `RepositoryCapabilityRefused` (terminal status `blocked`, phase `admitted`, before any container, stage or supervisor); a repo-change records it as `blocked` with `retry_or_cancel`. Every current owner admits its jobs |
 
 `repository_work_block()` checks the seam first and then the #1184 NEAR TEE
 route block, so it replaces the route block where repository Tasks are run.
 
 **Not yet built:** the provider stays in Python; a Cordis-owned seam is not
-re-activated on a child restart; the seam gates new work only, so work past its
-gate runs to its end, and a seam lost between iteration admission and the
-sandbox launch quarantines that iteration (unproven cleanup) rather than
-recording a pre-effect block; the cockpit does not render repository blocks.
+re-activated on a child restart; the seam gates admission only, so work past
+its admitting commit (a claimed WorkBoard root, a committed iteration intent, a
+claimed publication) is not interrupted by a later seam loss; the cockpit does
+not render repository blocks.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

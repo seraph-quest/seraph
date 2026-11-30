@@ -55,7 +55,8 @@ PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
 # The documents capability seam (#1330, ADR-036 §4/§5): one optional
 # ``seraph-capabilities`` domain owning the document read, compare and render
 # providers. Introduced only onto exactly ``PRE_DOCUMENTS_DOMAINS`` (the
-# post-#1208 set) by ``introduce_documents_domain_sync``.
+# post-#1208 set) by ``introduce_documents_domain_sync``. Kept as one isolated
+# step so it can move onto the shared additive optional-domain rule (#1355).
 DOCUMENTS_DOMAIN = "seraph.documents.v1"
 PRE_DOCUMENTS_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
 DOMAINS = (*PRE_DOCUMENTS_DOMAINS, DOCUMENTS_DOMAIN)

@@ -1777,7 +1777,7 @@ plugin digest on every check. A blocked launch raises
 `domain`, `state`, `reason` and `recovery_action`. An unattached seam (host
 CLIs, a bare `create_app()`) lets every launch through. `/api/runtime/status`
 reports `documents_runtime`; an operator transition of the domain refreshes the
-seam at once. The boot cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`).
+seam at once. A refresh fails closed: it drops the prior activation before it awaits anything, so a refresh that raises (cancellation included) leaves the seam blocked (`capability_refresh_pending`). The boot cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`).
 
 **Optional.** Nothing else depends on the domain or its plugin. The Cordis
 plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,

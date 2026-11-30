@@ -154,6 +154,9 @@ class DocumentsSeam:
         from src.db.engine import get_session
         from .ownership import DOMAIN_PROVIDERS, CompositionBindingError, _checked_row, inventory, \
             legacy_composition_digest
+        # Fail closed: the prior activation is dropped before anything is awaited, so an
+        # exception (cancellation included) that escapes this refresh leaves a block.
+        self.activation, self.block = None, DocumentsBlock("blocked", "capability_refresh_pending")
         activation: DocumentsActivation | None = None
         block: DocumentsBlock | None = None
         try:

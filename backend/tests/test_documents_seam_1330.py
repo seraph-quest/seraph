@@ -214,6 +214,30 @@ async def test_a_missing_row_or_unreadable_inventory_blocks_and_never_opens(db, 
 
 
 @pytest.mark.asyncio
+async def test_a_refresh_that_escapes_with_an_exception_leaves_the_seam_blocked(db, monkeypatch):
+    from src.runtime_plugins import ownership
+    from src.runtime_plugins.bridge import cordis_host
+    await _seed()
+    seam = DocumentsSeam()
+    assert (await seam.attach(cordis_host, bundles=None, audit=False))["state"] == "active"
+
+    original = ownership.inventory
+
+    async def cancelled(_db):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(ownership, "inventory", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await seam.refresh()
+    # The prior activation never survives a refresh that did not finish.
+    assert seam.activation is None and seam.check().reason == "capability_refresh_pending"
+    with pytest.raises(Exception) as blocked:
+        seam.require()
+    assert blocked.value.code == UNAVAILABLE_CODE
+    monkeypatch.setattr(ownership, "inventory", original)
+    assert (await seam.refresh())["state"] == "active"
+
+
+@pytest.mark.asyncio
 async def test_a_cordis_owner_launches_only_while_the_child_proves_its_plugin(db):
     from tests.test_cordis_services_core import _boot_host
     await _seed()

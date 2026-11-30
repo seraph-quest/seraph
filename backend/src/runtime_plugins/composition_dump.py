@@ -78,6 +78,8 @@ def build_composition_dump(rows: dict[str, Any] | None, *, inventory_state: str,
                 "epoch": row.epoch if row is not None and type(row.epoch) is int else None,
                 "state": _code(row.state) if row is not None else ("missing" if rows else None),
                 "owner_digest": _digest(getattr(row, "composition_digest", None)),
+                # Where the implementation runs (#1208, D2): never part of the owner.
+                "provider": _code(getattr(row, "provider", None)) if row is not None else None,
                 "provider_digest": _digest(provider_digests.get(domain)),
                 "cordis_plugin": None if plugin is None else {
                     "state": _code(plugin.get("state")), "reason": _code(plugin.get("reason")),
@@ -177,10 +179,12 @@ def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, 
         try:
             connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
             try:
-                raw = [SimpleNamespace(**dict(zip((*_ROW_FIELDS, "recovery_receipt_ref"), item)))
+                # A pre-#1208 database has no provider column; its rows read as the reviewed default.
+                columns = {item[1] for item in connection.execute("PRAGMA table_info(runtime_composition_states)")}
+                fields = (*_ROW_FIELDS, "recovery_receipt_ref", *(("provider",) if "provider" in columns else ()))
+                raw = [SimpleNamespace(**dict(zip(fields, item)))
                        for item in connection.execute(
-                           "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, "
-                           "recovery_receipt_ref FROM runtime_composition_states")]
+                           f"SELECT {', '.join(fields)} FROM runtime_composition_states")]
             finally:
                 connection.close()
             rows, state, reason = _checked_rows(raw)

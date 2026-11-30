@@ -23,7 +23,8 @@ from src.runtime_plugins import worker as worker_module
 from src.runtime_plugins.bridge import CordisHost
 from src.runtime_plugins.composition_dump import live_composition_dump, main as dump_main, offline_composition_dump
 from src.runtime_plugins.cutover import cutover_manifest, register_cutover_domain, transition_domain
-from src.runtime_plugins.ownership import (DOMAINS, PRE_VAULT_DOMAINS, PYTHON_HOSTED_DOMAINS, VAULT_DOMAIN,
+from src.runtime_plugins.ownership import (DOMAINS, INTERFACE_DOMAINS, PRE_INTERFACE_DOMAINS, PRE_VAULT_DOMAINS,
+                                           PYTHON_HOST_DOMAIN, PYTHON_HOSTED_DOMAINS, VAULT_DOMAIN,
                                            CompositionBindingError, CompositionDependency, composition_writer,
                                            introduce_vault_domain_sync, inventory, legacy_composition_digest,
                                            transition_owner)
@@ -267,7 +268,8 @@ def test_the_vault_row_is_introduced_once_onto_the_exact_prior_inventory_only(tm
             .scalars()]
         secrets = connection.execute(text("SELECT key, encrypted_value FROM secrets")).all()
     engine.dispose()
-    assert set(rows) == set(DOMAINS)
+    # The vault step ends at the post-#1199 set; #1208's interface rows are the next step.
+    assert set(rows) == set(PRE_INTERFACE_DOMAINS)
     assert rows[VAULT_DOMAIN] == ("legacy", 1, legacy_composition_digest(VAULT_DOMAIN), "ready", None)
     assert after == before  # no existing owner row changed
     assert events == [{"runtime_domain": VAULT_DOMAIN, "owner_kind": "legacy", "epoch": 1, "introduced_by": "1199",
@@ -318,8 +320,9 @@ async def test_init_db_upgrades_an_existing_vault_install_and_its_secrets_stay_r
     await init_db()
     await _seed_vault()
     async with get_session() as db:
-        # A pre-#1199 install: the exact post-#1025 inventory, with stored secrets.
-        await db.execute(delete(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain == VAULT_DOMAIN))
+        # A pre-#1199 install: the exact post-#1025 inventory (so also no #1208 interface rows), with stored secrets.
+        await db.execute(delete(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain.in_(
+            (VAULT_DOMAIN, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS))))
         stored = {row.key: row.encrypted_value for row in (await db.execute(select(Secret))).scalars()}
     for _ in range(2):
         await init_db()

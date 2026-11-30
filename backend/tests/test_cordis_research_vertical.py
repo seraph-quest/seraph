@@ -316,7 +316,9 @@ async def test_profile_replacement_needs_no_consumer_edit(accounting_db, real_au
     variant = package_variant(tmp_path / "variant", _html_as_plain_text)
     fixture = Fixture(FORMATS["html"])
     async with discovery(accounting_db, monkeypatch, fixture, package_root=variant) as env:
-        assert env["host"].reviewed.profile["plugins"][-3]["config"] == {"formats": {"text/html": "plain-text"}}
+        # By id, as ``_html_as_plain_text`` selects it: #1208 appended plugins after it in the profile.
+        source = next(spec for spec in env["host"].reviewed.profile["plugins"] if spec["id"] == "seraph.source-extraction.v1")
+        assert source["config"] == {"formats": {"text/html": "plain-text"}}
         job = await _admit(env)
         done = await env["service"].run(job["job_id"])
         assert done["status"] == "succeeded", done

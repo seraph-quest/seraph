@@ -27,8 +27,11 @@ pytestmark = [needs_cordis, pytest.mark.asyncio]
 
 # #1020 adds the presets (cut over first; agent-loop's prerequisite) and guardian domains.
 # #1025 appends the scheduler lifecycle, then the dispatcher lifecycle (D3 order).
+# #1208's interface domains follow in the manifest but are operator-only: boot never moves them.
 MANIFEST = [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN, "seraph.delegation.v1", "seraph.board-workers.v1",
             "seraph.scheduler.v1", "seraph.dispatch.v1"]
+# What the operator API lists and can move: the boot manifest plus the interfaces.
+OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"]
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 
@@ -171,7 +174,7 @@ async def test_operator_api_requires_auth_confirmation_and_a_manifest_domain(acc
             moved = await client.post(path, json=body)
             assert moved.status_code == 200, moved.text
             domains = _by_domain(moved.json()["domains"])
-            assert list(domains) == MANIFEST
+            assert list(domains) == OPERATOR_MANIFEST
             assert domains[AGENT_LOOP_DOMAIN] == {"runtime_domain": AGENT_LOOP_DOMAIN,
                                                   "prerequisites": [PRESETS_DOMAIN], "owner_kind": "cordis",
                                                   "epoch": 2, "state": "ready"}

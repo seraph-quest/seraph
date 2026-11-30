@@ -59,8 +59,9 @@ def test_every_gap_cites_a_tracked_issue():
 
 _OWNER = inventory.Owner("src.pkg.mod:Thing", frozenset({"lifecycle_method"}), "seraph.memory.v1",
                          "seraph-domains", "python", False)
-_GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.http.v1", "seraph-cockpit", "python",
-                     False, "#1208", "one line")
+# A planned seam that is still a gap (#1208 made seraph.http.v1 a domain, so the planted gap moved to the observer seam).
+_GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.observer.v1", "seraph-edge", "python",
+                     False, "#1209", "one line")
 
 
 @pytest.mark.parametrize(("row", "problem"), [
@@ -73,7 +74,7 @@ _GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.http.v1
     (dataclasses.replace(_OWNER, provider="rust"), "provider_unknown"),
     (dataclasses.replace(_OWNER, shapes=frozenset({"teleport"})), "shape_unknown"),
     (dataclasses.replace(_OWNER, key="no-colon"), "key_invalid"),
-    (dataclasses.replace(_GAP, bundle="seraph-edge"), "gap_bundle_mismatch"),
+    (dataclasses.replace(_GAP, bundle="seraph-cockpit"), "gap_bundle_mismatch"),
     (dataclasses.replace(_GAP, target="seraph.memory.v1"), "gap_has_owner_domain"),
     (dataclasses.replace(_GAP, owner="#9999"), "gap_owner_unknown"),
     (dataclasses.replace(_GAP, owner="untracked: some seam"), "gap_owner_untracked"),

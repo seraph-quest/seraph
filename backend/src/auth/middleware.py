@@ -315,10 +315,23 @@ _MAINTENANCE_CONTROL_ROUTES = frozenset({("GET", "/api/runtime/maintenance"),
 MAINTENANCE_CONTROL_PATHS = frozenset(path for _method, path in _MAINTENANCE_CONTROL_ROUTES)
 
 
+def typed_unavailable_body(code: str, recovery_action: str, *, domain: str | None = None, state: str | None = None,
+                           recovery: str | None = None) -> dict:
+    """The shared typed 503 body: ``{detail: {code, automatic_retry, recovery_action}}``.
+
+    A blocked runtime domain (#1208, D4) adds ``domain``, ``state`` and the
+    operator ``recovery`` text to the same shape; ``code`` is its reason. A
+    closed state gate keeps exactly the three original fields.
+    """
+    detail = {"code": code, "automatic_retry": False, "recovery_action": recovery_action}
+    if domain is not None:
+        detail.update(domain=domain, state=state, recovery=recovery)
+    return {"detail": detail}
+
+
 def state_provider_unavailable_response(reason_code: str) -> JSONResponse:
     """The one typed 503 for a closed state gate, shared with the app handler."""
-    return JSONResponse(status_code=503, content={"detail": {
-        "code": reason_code, "automatic_retry": False, "recovery_action": "retry_after_maintenance"}})
+    return JSONResponse(status_code=503, content=typed_unavailable_body(reason_code, "retry_after_maintenance"))
 
 
 class OperatorAuthMiddleware(BaseHTTPMiddleware):

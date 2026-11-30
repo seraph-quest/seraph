@@ -83,8 +83,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
-    "seraph.websocket.v1": "seraph-cockpit", "seraph.observer.v1": "seraph-edge",
+    "seraph.observer.v1": "seraph-edge",
     "seraph.channels.v1": "seraph-channels", "seraph.browser.v1": "seraph-capabilities",
     "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.documents.v1": "seraph-capabilities", "seraph.external-adapters.v1": "seraph-capabilities",
@@ -96,7 +95,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # or a capability seam slice (ADR-036 §5). Every gap cites one of these; a new
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
-    "#1208": "A3.3-5 interface domains and plugins (settings, http, websocket)",
     "#1209": "A3.3-6 observer and channel interface plugins",
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
     "#1327": "browser capability seam",
@@ -323,62 +321,75 @@ _HTTP_ROUTERS = (
     "goals", "guardian_inbox", "mail", "mcp", "memory", "moltbook", "nodes", "operator", "reports", "sessions",
     "skills", "task_evidence", "tools", "work_board", "workflows",
 )
-_REPORT_REASON = "operator report route spawns the strategy-claim scan; it is served only through the cockpit API"
 _COCKPIT = "seraph-cockpit"
+
+# #1208 interface domains (``runtime_plugins.interfaces``): every route below is
+# served only while its interface domain is activated, and the request-scoped
+# threads, tasks and subprocesses of its handlers run only inside an admitted
+# request. The management subset (health, auth, runtime status, composition and
+# maintenance) is never gated (D3) but is still owned by its interface.
+OWNERS = (*OWNERS,
+    *_owned("seraph.settings.v1", _COCKPIT, {
+        "src.api.settings:router": "router", "src.api.model_fabric_settings:router": "router",
+        "src.api.profile:router": "router", "src.api.vault:router": "router",
+        "src.api.runtime_composition:router": "router", "src.app:create_app.runtime_status": "router",
+        "src.api.runtime_composition:transition_domain_owner": "background_task",
+        "src.api.settings:_choose_screenshot_folder_with_native_dialog": "subprocess",
+        "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
+        "src.api.settings:_report_receipt_summary_fast": "thread",
+        "src.api.settings:_screenshot_folder_summary_fast": "thread",
+        "src.api.settings:get_repo_sandbox_settings": "thread"}),
+    *_owned("seraph.http.v1", _COCKPIT, {
+        "src.app:create_app.health": "router", "src.api.router:api_router": "router",
+        **{f"src.api.{name}:router": "router" for name in _HTTP_ROUTERS},
+        "src.extensions.github_followthrough:github_followthrough_router": "router",
+        "src.guardian.source_watch:source_watch_router": "router",
+        "src.integrations.github_activity:github_activity_router": "router",
+        "src.integrations.project_source:project_source_router": "router",
+        "src.workflows.repo_publication:router": "router",
+        "src.workflows.routines:routine_router": "router",
+        # REST chat: the agent turn thread, the session-memory flush and the
+        # revocation watcher, like their WebSocket equivalents.
+        "src.api.chat:chat": "background_task thread",
+        "src.api.chat:_begin_rest_revocation_watch": "background_task",
+        "src.api.evolution:_run_evolution_thread_cancel_safe": "background_task thread",
+        "src.api.activity:get_activity_ledger": "thread",
+        "src.api.capabilities:get_capability_overview": "thread",
+        "src.api.extension_metadata:bounded_extension_metadata": "thread",
+        **{f"src.api.operator:{name}": "thread" for name in (
+            "get_operator_background_sessions", "get_operator_benchmark_proof", "get_operator_control_plane",
+            "get_operator_m5_operating_layer", "get_operator_m7_cockpit")},
+        # Operator report routes that spawn the strategy-claim scan, inside an admitted request.
+        "src.cockpit.post_dp_operator_debugging_recovery:_strategy_claim_scan_command_evidence": "subprocess",
+        "src.extensions.post_dp_browser_computer_use_reliability:_run_strategy_claim_scan": "subprocess",
+        "src.extensions.post_dp_marketplace_lifecycle_gap_closure:_run_strategy_claim_scan": "subprocess",
+        "src.guardian.post_dp_guardian_memory_gap_closure:guardian_memory_false_claim_scan_v2_receipts":
+            "subprocess"}),
+    # The gate itself: attached after the boot cutover, detached first at shutdown (#1208).
+    *_owned("seraph.http.v1", _COCKPIT, {f"{_LS}interface_gate.attach]": "lifespan_step",
+                                         f"{_LS}interface_gate.detach]": "lifespan_step"}),
+    *_owned("seraph.websocket.v1", _COCKPIT, {
+        "src.api.ws:router": "router", "src.api.ws:websocket_chat": "websocket background_task thread",
+        "src.api.ws:websocket_work_board_events": "websocket background_task",
+        "src.api.ws:_authorized_with_timeout": "background_task",
+        "src.api.ws:_await_authorized": "background_task"}),
+)
 _CAP = "seraph-capabilities"
 
 GAPS: tuple[Gap, ...] = (
-    *_gap("seraph.settings.v1", _COCKPIT, "#1208",
-          "settings, status, composition and configuration repair have no interface domain yet",
-          {"src.api.settings:router": "router", "src.api.model_fabric_settings:router": "router",
-           "src.api.profile:router": "router", "src.api.vault:router": "router",
-           "src.api.runtime_composition:router": "router", "src.app:create_app.runtime_status": "router",
-           "src.api.runtime_composition:transition_domain_owner": "background_task",
-           "src.api.settings:_choose_screenshot_folder_with_native_dialog": "subprocess",
-           "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
-           "src.api.settings:_report_receipt_summary_fast": "thread",
-           "src.api.settings:_screenshot_folder_summary_fast": "thread",
-           "src.api.settings:get_repo_sandbox_settings": "thread",
-           f"{_LS}get_or_create_profile]": "lifespan_step"},
-          required=True),
-    *_gap("seraph.http.v1", _COCKPIT, "#1208",
-          "HTTP routes and their request-scoped work run under create_app, not an http-interface plugin",
-          {"src.app:create_app": "app_factory", "src.app:create_app.health": "router",
-           "src.api.router:api_router": "router",
-           **{f"src.api.{name}:router": "router" for name in _HTTP_ROUTERS},
-           "src.extensions.github_followthrough:github_followthrough_router": "router",
-           "src.guardian.source_watch:source_watch_router": "router",
-           "src.integrations.github_activity:github_activity_router": "router",
-           "src.integrations.project_source:project_source_router": "router",
-           "src.workflows.repo_publication:router": "router",
-           "src.workflows.routines:routine_router": "router",
-           # REST chat: the agent turn thread, the session-memory flush and the
-           # revocation watcher, like their WebSocket equivalents.
-           "src.api.chat:chat": "background_task thread",
-           "src.api.chat:_begin_rest_revocation_watch": "background_task",
-           "src.api.evolution:_run_evolution_thread_cancel_safe": "background_task thread",
-           "src.api.activity:get_activity_ledger": "thread",
-           "src.api.capabilities:get_capability_overview": "thread",
-           "src.api.extension_metadata:bounded_extension_metadata": "thread",
-           **{f"src.api.operator:{name}": "thread" for name in (
-               "get_operator_background_sessions", "get_operator_benchmark_proof", "get_operator_control_plane",
-               "get_operator_m5_operating_layer", "get_operator_m7_cockpit")}}),
-    *_gap("seraph.http.v1", _COCKPIT, "#1208",
-          "the cockpit home projection starts from the lifespan; no interface domain owns it",
-          {"src.operator.home_projection:HomeProjection": "lifecycle_method",
+    # #1208: create_app is still constructed by uvicorn and its lifespan; the
+    # http-interface plugin constructs it only with the Node entry (#1210) and
+    # the pure-factory retirement (#1211). Its routes are owned below.
+    *_gap(None, None, "#1211",
+          "uvicorn still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
+          {"src.app:create_app": "app_factory"}),
+    # Lifespan steps that run before interface activation and regardless of the
+    # profile's bundles; the lifespan retirement moves them under their plugins.
+    *_gap(None, None, "#1211",
+          "the lifespan starts these before interface activation, whatever bundles the profile selects",
+          {f"{_LS}get_or_create_profile]": "lifespan_step",
+           "src.operator.home_projection:HomeProjection": "lifecycle_method",
            f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
-    *_gap("seraph.http.v1", _COCKPIT, "#1208", _REPORT_REASON,
-          {"src.cockpit.post_dp_operator_debugging_recovery:_strategy_claim_scan_command_evidence": "subprocess",
-           "src.extensions.post_dp_browser_computer_use_reliability:_run_strategy_claim_scan": "subprocess",
-           "src.extensions.post_dp_marketplace_lifecycle_gap_closure:_run_strategy_claim_scan": "subprocess",
-           "src.guardian.post_dp_guardian_memory_gap_closure:guardian_memory_false_claim_scan_v2_receipts":
-               "subprocess"}),
-    *_gap("seraph.websocket.v1", _COCKPIT, "#1208",
-          "WebSocket endpoints and their agent-turn worker run under create_app; no websocket-interface plugin",
-          {"src.api.ws:router": "router", "src.api.ws:websocket_chat": "websocket background_task thread",
-           "src.api.ws:websocket_work_board_events": "websocket background_task",
-           "src.api.ws:_authorized_with_timeout": "background_task",
-           "src.api.ws:_await_authorized": "background_task"}),
     *_gap("seraph.observer.v1", "seraph-edge", "#1209",
           "observer and edge-context adapters run without a consent-scoped observer plugin",
           {"src.api.observer:router": "router", "src.api.selected_context:router": "router",
@@ -513,6 +524,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.app:_provider_worker_lifespan": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
+        f"{_LS}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
         "src.runtime_plugins.cli:build": ("subprocess", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build)"),
         "src.runtime_plugins.cli:reviewed_npm": ("subprocess", _BOOTSTRAP + "reviewed npm invocation for that build"),
         "src.runtime_plugins.composition:reviewed_node": ("subprocess", _BOOTSTRAP + "reviewed Node version probe"),

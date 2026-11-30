@@ -2141,6 +2141,10 @@ class RuntimeCompositionState(SQLModel, table=True):
     composition_digest: str
     state: str  # ready | draining | blocked
     recovery_receipt_ref: Optional[str] = Field(default=None)
+    # Where the domain's implementation runs (#1208, decision D2 on #1026):
+    # python | node. Checked against ``ownership.DOMAIN_PROVIDERS``; never part
+    # of ``owner_kind``, the dependency vector or a binding digest.
+    provider: str = Field(default="python", sa_column_kwargs={"server_default": "python"})
 
 
 class BackgroundJobStatus(SQLModel, table=True):

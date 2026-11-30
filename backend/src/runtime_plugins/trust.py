@@ -48,6 +48,11 @@ TRUST_SERVICES: tuple[TrustService, ...] = (
     TrustService("execution_guard", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("operator_authentication", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("credential_vault", "seraph.vault.v1", "seraph.vault.v1", True, "#1199"),
+    # ADR-036 §1 keeps the Python provider-worker host in the composition
+    # bootstrap, never a transferable plugin. Its owner row (#1208, design
+    # #1026 §2: mandatory, cannot be transferred) is frozen here so that no
+    # cutover entry point can ever hand the worker process to another owner.
+    TrustService("provider_worker_host", "seraph.python-host.v1", "seraph.python-host.v1", True, "#1208"),
 )
 
 PINNED_DOMAINS = frozenset(item.runtime_domain for item in TRUST_SERVICES
@@ -60,8 +65,7 @@ def is_pinned_domain(runtime_domain: str) -> bool:
 
 
 # ADR-036 §5: the bundle each runtime domain ends up in (its 20, plus the
-# vault row #1199 added under §3). Bundles are declared here only; no bundle
-# loader or profile exists yet.
+# vault row #1199 added under §3 and the four #1208 interface rows).
 DOMAIN_BUNDLES = {
     "seraph.state.v1": TRUST_BUNDLE, "seraph.authority.v1": TRUST_BUNDLE, "seraph.audit.v1": TRUST_BUNDLE,
     "seraph.tasks.v1": TRUST_BUNDLE, "seraph.inference.v1": TRUST_BUNDLE, "seraph.vault.v1": TRUST_BUNDLE,
@@ -72,6 +76,11 @@ DOMAIN_BUNDLES = {
     "seraph.goals.v1": "seraph-domains", "seraph.memory.v1": "seraph-domains", "seraph.artifacts.v1": "seraph-domains",
     "seraph.conversation.v1": "seraph-domains", "seraph.connections.v1": "seraph-domains",
     "seraph.scheduler.v1": "seraph-lifecycle", "seraph.dispatch.v1": "seraph-lifecycle",
+    # #1208 interface domains: the pinned provider host, and the cockpit's
+    # settings, HTTP and WebSocket interfaces (an app bundle a profile may drop).
+    "seraph.python-host.v1": TRUST_BUNDLE,
+    "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
+    "seraph.websocket.v1": "seraph-cockpit",
 }
 
 

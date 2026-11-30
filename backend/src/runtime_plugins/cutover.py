@@ -92,6 +92,18 @@ register_cutover_domain("seraph.board-workers.v1", prerequisites=(PRESETS_DOMAIN
 # Both are drained before any live flip (``runtime_plugins.lifecycle``).
 register_cutover_domain("seraph.scheduler.v1")
 register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v1",))
+# #1208 (design #1026 §2): the interface domains come last, settings and HTTP
+# first; the WebSocket interface needs HTTP. The pinned Python provider host is
+# never in the manifest. They are in the manifest only so an operator can move
+# them explicitly (``transition_domain``, the composition API); boot never cuts
+# them over (``OPERATOR_ONLY_DOMAINS``). A Cordis-owned interface serves its
+# routes only while the running child proves its plugin, so an automatic
+# cutover would let a later boot with a stale or crashed child close the whole
+# cockpit (review B1 on #1351). That stays so until the #1210 management-only
+# fallback exists; their plugins only report readiness, so legacy loses nothing.
+register_cutover_domain("seraph.settings.v1")
+register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
+register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -169,6 +181,10 @@ def _host_digest(host, domain: str) -> str | None:
 # Lifecycle domains (#1025) are cut over at boot only on this boot's proof; otherwise
 # they stay on the legacy owner (the same Python mechanism) instead of turning blocked.
 PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1"})
+# #1208: manifest domains the boot cutover never moves, neither a first cutover
+# nor completing or refreshing an operator's; only an explicit operator
+# transition changes their owner.
+OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:
@@ -273,9 +289,11 @@ async def run_boot_cutover(host) -> list[dict]:
         _require_owner_lease()
     except CompositionBindingError as exc:
         return [{"runtime_domain": entry.domain, "action": "deferred", "reason": exc.reason_code}
-                for entry in _MANIFEST]
+                for entry in _MANIFEST if entry.domain not in OPERATOR_ONLY_DOMAINS]
     receipts = []
     for entry in _MANIFEST:
+        if entry.domain in OPERATOR_ONLY_DOMAINS:
+            continue
         try:
             with legacy_turns.quiesced(entry.domain), lifecycle_fence_marker():
                 async with get_session() as db:
@@ -345,5 +363,5 @@ async def run_boot_cutover(host) -> list[dict]:
     return receipts
 
 
-__all__ = ["BOOT_EVENT", "CUTOVER_EVENT", "OPERATOR_EVENT", "RECOVERY_EVENT", "CompositionDependency", "CutoverDomain",
+__all__ = ["BOOT_EVENT", "CUTOVER_EVENT", "OPERATOR_EVENT", "OPERATOR_ONLY_DOMAINS", "PROOF_GATED_DOMAINS", "RECOVERY_EVENT", "CompositionDependency", "CutoverDomain",
            "cutover_manifest", "legacy_turns", "register_cutover_domain", "run_boot_cutover", "transition_domain"]

@@ -111,6 +111,11 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
                                           expected_epoch=body.expected_epoch, reason=body.reason)
     except CompositionBindingError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.reason_code, "recovery_action": "reload_domains"}) from exc
+    from src.runtime_plugins.interfaces import interface_gate
+    from src.runtime_plugins.ownership import INTERFACE_DOMAINS
+    if domain in INTERFACE_DOMAINS and interface_gate.attached:
+        # #1208: the interface serves (or blocks) its routes under the new owner and epoch at once.
+        await interface_gate.refresh()
     return {"transition": receipt, "domains": await _domains()}
 
 

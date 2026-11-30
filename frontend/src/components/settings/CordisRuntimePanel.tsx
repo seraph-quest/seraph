@@ -9,6 +9,7 @@ import type { ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, L
 
 const CHAT_DOMAIN = "seraph.agent-loop.v1";
 const DELEGATION_DOMAIN = "seraph.delegation.v1";
+const INTERFACE_ROLLBACK_ORDER = ["seraph.websocket.v1", "seraph.http.v1", "seraph.settings.v1"];
 
 export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: unknown; managed?: boolean }) {
   const [snapshot, setSnapshot] = useState<CordisRuntimeSnapshot | null>(null);
@@ -39,6 +40,23 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     finally { clearTimeout(timeout); if (version === generation.current) setBusy(false); }
   }
   useEffect(() => { if (!managed) void refresh(); return () => { ++generation.current; controller.current?.abort(); }; }, [managed]);
+  // Managed mode (Settings, Diagnostics) gets host metadata from its parent, but the owner rows
+  // the interface rollback (#1208) needs come only from runtime status: read them once on mount,
+  // so the rollback is offered without a manual refresh. Host state stays the parent's.
+  useEffect(() => {
+    if (!managed) return () => {};
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch(`${API_URL}/api/runtime/status`, { signal: abort.signal });
+        if (!response.ok) return;
+        const value: unknown = await response.json();
+        const rows = normalizeRuntimeDomains(value && typeof value === "object" && "runtime_domains" in value ? value.runtime_domains : null);
+        if (!abort.signal.aborted) setDomains(current => current.length > 0 ? current : rows);
+      } catch { /* the rows stay empty; "Refresh Cordis host" reads them again */ }
+    })();
+    return () => abort.abort();
+  }, [managed]);
   const [moving, setMoving] = useState(false), [moveError, setMoveError] = useState<string | null>(null);
   async function moveDomain(domain: string, target: "legacy" | "cordis", epoch: number): Promise<string | null> {
     const response = await apiFetch(`${API_URL}/api/runtime/composition/domains/${domain}/owner`, {
@@ -86,6 +104,24 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     } catch { setMoveError("Chat loop change failed; refresh and try again."); }
     finally { setMoving(false); void refresh(); }
   }
+  // #1208: interfaces an operator moved to Cordis, rolled back in dependency order
+  // (WebSocket, then HTTP, then settings). The composition API is never gated.
+  const cordisInterfaces = INTERFACE_ROLLBACK_ORDER.flatMap(domain => {
+    const row = domains.find(item => item.domain === domain && item.owner_kind === "cordis" && item.epoch !== null);
+    return row ? [row] : [];
+  });
+  async function rollInterfacesBack() {
+    if (cordisInterfaces.length === 0) return;
+    if (!window.confirm(`Confirm: roll the interfaces back to the legacy owner (${cordisInterfaces.map(item => item.domain).join(", then ")}).`)) return;
+    setMoving(true); setMoveError(null);
+    try {
+      for (const row of cordisInterfaces) {
+        const refused = await moveDomain(row.domain, "legacy", row.epoch as number);
+        if (refused) { setMoveError(`Interface rollback refused: ${refused} (${row.domain}); refresh and try again.`); return; }
+      }
+    } catch { setMoveError("Interface rollback failed; refresh and try again."); }
+    finally { setMoving(false); void refresh(); }
+  }
   const pendingDelegation = chat?.owner_kind === "cordis"
     ? domains.find(item => item.domain === DELEGATION_DOMAIN && item.owner_kind === "legacy" && item.epoch !== null)
     : undefined;
@@ -113,6 +149,7 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     {chat && chat.owner_epoch !== null && (chat.owner_kind === "cordis"
       ? <button type="button" disabled={moving} onClick={() => void moveChat("legacy")}>Roll chat back to legacy</button>
       : chat.owner_kind === "legacy" && <button type="button" disabled={moving} onClick={() => void moveChat("cordis")}>Cut chat over to Cordis</button>)}
+    {cordisInterfaces.length > 0 && <button type="button" disabled={moving} onClick={() => void rollInterfacesBack()}>Roll interfaces back to legacy</button>}
     {pendingDelegation && <button type="button" disabled={moving} onClick={() => void cutDelegationOver()}>Cut delegation over to Cordis</button>}
     {moveError && <p role="status" className="text-yellow-400">{moveError}</p>}
     {guardian && <p role="status" aria-label="Guardian loop">{guardianRuntimeLabel(guardian)}</p>}

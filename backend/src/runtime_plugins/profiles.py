@@ -5,8 +5,10 @@ policy, agent loop or domain state. It answers one question before boot: which
 reviewed composition does this process run, and is it allowed?
 
 * ``BUNDLES`` is the reviewed bundle catalogue (ADR-036 §4). Domain bundles
-  carry the runtime domains ``trust.DOMAIN_BUNDLES`` maps to them; app bundles
-  carry no domain row yet (their interface domains are later A3.3 slices).
+  carry the runtime domains ``trust.DOMAIN_BUNDLES`` maps to them. Of the app
+  bundles only ``seraph-cockpit`` carries domain rows (its settings, HTTP and
+  WebSocket interfaces, #1208); a profile that drops it boots with those rows
+  present but never activates them (``runtime_plugins.interfaces``).
 * ``PROFILES`` are the reviewed named compositions ``local``, ``prod`` and
   ``headless`` (§6). ``test`` stays a test-process environment, not a profile.
 * ``PATCH_ROWS`` is the closed catalogue of patchable rows. A row is
@@ -58,7 +60,8 @@ class CompositionProfileInvalid(ValueError):
 class Bundle:
     name: str
     # trust: pinned, always first. core: carries runtime domain rows, so a
-    # profile cannot drop it until domain deactivation exists. app: optional.
+    # profile cannot drop it until domain deactivation exists. app: optional; an
+    # unselected app bundle's interface domains stay inactive (#1208).
     kind: str
     responsibilities: tuple[str, ...]
 

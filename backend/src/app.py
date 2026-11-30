@@ -571,6 +571,17 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
     return route_status
 
 
+async def _interface_runtime_or_unavailable() -> dict:
+    """Interface domain activation (#1208); never fails the status read."""
+    try:
+        from src.runtime_plugins.interfaces import interface_runtime_status
+        return await interface_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Interface runtime status unavailable", exc_info=True)
+        return {"managed": None, "cockpit_selected": None, "python_host": None, "domains": [],
+                "reason": "interface_runtime_status_unavailable"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.runtime_plugins.profiles import CompositionProfileInvalid, boot_profile, recovery_text, release_profile
@@ -894,8 +905,20 @@ async def _lifespan_services(app: FastAPI):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime lifecycle %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
+                    # #1208: the interface domains activate last (design #1026 §3 step 7),
+                    # after the boot cutover, under the booted profile's bundles.
+                    from src.runtime_plugins.interfaces import interface_gate
+                    from src.runtime_plugins.profiles import booted_profile
+                    booted = booted_profile()
+                    for status in await interface_gate.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles):
+                        if status.get("state") != "active":
+                            logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
+                                                                status["state"], status.get("reason"))
                     yield
                 finally:
+                    from src.runtime_plugins.interfaces import interface_gate
+                    interface_gate.detach()
                     session_manager.bind_task_continuity(None)
                     try:
                         from src.runtime_plugins.lifecycle import runtime_lifecycle
@@ -971,6 +994,16 @@ def create_app() -> FastAPI:
     async def state_provider_unavailable(_request, error):
         return state_provider_unavailable_response(error.reason_code)
     app.add_exception_handler(StateProviderUnavailable, state_provider_unavailable)
+
+    # Interface domains (#1208): a route whose HTTP or WebSocket domain is not
+    # activated answers the shared typed 503 (WebSocket: accept, then close
+    # 1013); settings routes are never closed by their owner row. Inside authentication, so
+    # the gate sees whether an operator was admitted: only then does the 503
+    # carry the domain, state, reason and fix (non-/api paths and paired-edge
+    # ingress reach it unauthenticated and get the bare 503). Inside CORS, so
+    # the cockpit can read the body.
+    from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
+    app.add_middleware(InterfaceDomainMiddleware)
 
     # Keep the authentication boundary outside API handlers so model and
     # capability authority cannot depend on model discretion. WebSocket
@@ -1056,6 +1089,8 @@ def create_app() -> FastAPI:
             # Which owner runs scheduled work and WorkBoard dispatch, and why not (#1025).
             "scheduler_runtime": await _lifecycle_runtime_or_unavailable("seraph.scheduler.v1"),
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
+            # Which interface domains serve their routes, and why not (#1208).
+            "interface_runtime": await _interface_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),
             # Keep the historical key for API consumers while exposing the

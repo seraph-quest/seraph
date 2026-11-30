@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 from typing import Any
@@ -24,18 +23,25 @@ class _ResolvedMutation:
     admitted: bool = False
 
 
-# Set by the admission hook in the caller's context; read once by the call it admitted.
-_resolved_mutation: ContextVar[_ResolvedMutation | None] = ContextVar("source_mutation_resolved", default=None)
+# The key of this tool's entry in the wrapper invocation's admission scope.
+_SCOPE_KEY = "source_mutation"
 
 
-def _call_key(contract: str, action_kind: str, source: str, target_reference: str, payload_json: str) -> str:
-    return json.dumps([contract, action_kind, source, target_reference, payload_json], separators=(",", ":"))
+def _call_key(*values: object) -> str:
+    """The exact call, with ``None`` and ``""`` the same (the wrappers and the tool default differently)."""
+    return json.dumps([str(value or "") for value in values], separators=(",", ":"))
 
 
 def _take_admitted_plan(key: str) -> dict[str, Any] | None:
-    """The plan an admission check admitted for exactly this call, consumed once; else ``None``."""
-    resolved = _resolved_mutation.get()
-    _resolved_mutation.set(None)
+    """The plan this invocation's admission admitted for exactly this call, taken once; else ``None``.
+
+    It lives only in the current wrapper invocation's scope
+    (``tools.approval.admission_scope``), so a plan resolved for a call that
+    never ran is gone when that call ends and no later call can execute it.
+    """
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+    resolved = scope.pop(_SCOPE_KEY, None) if scope is not None else None
     if resolved is None or not resolved.admitted or resolved.key != key:
         return None
     return resolved.plan
@@ -360,11 +366,15 @@ def _mutation_capability_admission(arguments: dict[str, Any]):
     if str((plan.get("adapter") or {}).get("source_kind") or "") != "managed_connector":
         return None
     from src.runtime_plugins.external_adapters import require_call
-    resolved = _ResolvedMutation(_call_key(*(str(arguments.get(name) or "") for name in (
+    resolved = _ResolvedMutation(_call_key(*(arguments.get(name) for name in (
         "contract", "action_kind", "source", "target_reference", "payload_json"))), plan)
-    # Set here, in the caller's context; the check below may run in the consuming
-    # transaction's thread and only marks this exact resolution admitted.
-    _resolved_mutation.set(resolved)
+    # Carried in this invocation's own scope (outside a wrapper invocation there is
+    # none, and the call re-plans as before); the check below may run in the
+    # consuming transaction's thread and only marks this exact resolution admitted.
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+    if scope is not None:
+        scope[_SCOPE_KEY] = resolved
 
     def admit() -> None:
         require_call()

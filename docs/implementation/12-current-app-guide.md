@@ -2030,6 +2030,10 @@ that step cleanly (no approval spent, no contact).
 
 An admitted source mutation executes the plan its admission resolved: a seam
 that closes after the approval was consumed never re-decides it into a no-op.
+That plan is carried only in the wrapper invocation's own admission scope
+(`tools.approval.admission_scope`, fresh per `ApprovalTool`/`AuthorityTool`
+call and discarded when it ends), so a plan admitted for a call that never ran
+can never be executed by a later call.
 
 Work past its admitting commit runs to the end: a WorkBoard MCP step claimed
 while the seam served still waits for its approval, consumes it and calls the

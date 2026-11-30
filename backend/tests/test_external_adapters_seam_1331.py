@@ -743,17 +743,73 @@ def test_an_admitted_source_mutation_runs_to_the_end_on_its_admitted_plan(db, mo
         reset_runtime_context(tokens)
 
 
-def test_a_resolved_plan_is_used_only_by_the_exact_admitted_call():
+def test_a_resolved_plan_is_used_only_by_the_exact_admitted_call_in_its_own_invocation():
     from src.tools import source_mutation_tool as module
-    resolved = module._ResolvedMutation(module._call_key("c", "k", "s", "t", "{}"), {"status": "approval_required"})
-    module._resolved_mutation.set(resolved)
-    assert module._take_admitted_plan(resolved.key) is None  # never admitted
-    resolved.admitted = True
-    module._resolved_mutation.set(resolved)
-    assert module._take_admitted_plan(module._call_key("c", "k", "s", "t", '{"x": 1}')) is None  # other call
-    module._resolved_mutation.set(resolved)
-    assert module._take_admitted_plan(resolved.key) == {"status": "approval_required"}
-    assert module._take_admitted_plan(resolved.key) is None  # consumed once
+    from src.tools.approval import admission_scope, current_admission_scope
+    assert module._call_key("c", None, "s", "t", "{}") == module._call_key("c", "", "s", "t", "{}")
+    key = module._call_key("c", "k", "s", "t", "{}")
+    assert current_admission_scope() is None
+    with admission_scope():
+        resolved = module._ResolvedMutation(key, {"status": "approval_required"})
+        current_admission_scope()[module._SCOPE_KEY] = resolved
+        assert module._take_admitted_plan(key) is None  # never admitted
+        resolved.admitted = True
+        current_admission_scope()[module._SCOPE_KEY] = resolved
+        assert module._take_admitted_plan(module._call_key("c", "k", "s", "t", '{"x": 1}')) is None  # other call
+        current_admission_scope()[module._SCOPE_KEY] = resolved
+        assert module._take_admitted_plan(key) == {"status": "approval_required"}
+        assert module._take_admitted_plan(key) is None  # taken once
+        current_admission_scope()[module._SCOPE_KEY] = resolved
+    # The invocation ended: nothing it resolved survives, in any later scope or outside one.
+    assert current_admission_scope() is None and module._take_admitted_plan(key) is None
+    with admission_scope():
+        assert module._take_admitted_plan(key) is None
+
+
+def test_a_plan_admitted_for_a_call_that_never_ran_is_never_executed_by_a_later_call(
+        db, monkeypatch, stale_github_inventory):
+    """Call N is admitted but never reaches the tool; the plan kind changes; call N+1 must not run N's plan."""
+    from src.approval.exceptions import ApprovalRequired
+    from src.approval.repository import approval_repository
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.extensions import source_operations
+    from src.tools.source_mutation_tool import execute_source_mutation
+    wrapped = _production_wrapped(execute_source_mutation)
+    arguments = dict(contract="work_items.write", action_kind="comment", source="github-managed",
+                     target_reference="o/r#1", payload_json='{"body": "posted"}')
+    original = approval_repository.consume_approved
+
+    async def consume_then_fail(**kwargs):
+        await original(**kwargs)  # admitted and consumed ...
+        raise RuntimeError("a wrapper failed before the call")  # ... but the tool is never reached
+    tokens = set_runtime_context("s1", "off", trust_principal=_principal())
+    try:
+        asyncio.run(_open())
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(**arguments)
+        assert asyncio.run(approval_repository.resolve(pending.value.approval_id, "approved")) is not None
+        monkeypatch.setattr(approval_repository, "consume_approved", consume_then_fail)
+        with pytest.raises(RuntimeError):
+            wrapped(**arguments)
+        monkeypatch.setattr(approval_repository, "consume_approved", original)
+        assert stale_github_inventory.comment.calls == []
+        # The same arguments now resolve to a non-MCP adapter that cannot execute the mutation.
+        changed = json.loads(json.dumps(_GITHUB_ADAPTERS))
+        adapter = changed["adapters"][0]
+        adapter["source_kind"] = "native_tool"
+        for operation in adapter["operations"]:
+            operation["executable"] = False
+            for action in operation.get("actions", []):
+                action["executable"] = False
+        monkeypatch.setattr(source_operations, "list_source_adapter_inventory", lambda *_a, **_k: changed)
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(**arguments)
+        assert asyncio.run(approval_repository.resolve(pending.value.approval_id, "approved")) is not None
+        result = wrapped(**arguments)
+        # N+1 ran its own (non-executable) plan: N's stale managed-connector plan never ran.
+        assert "status: degraded" in result and stale_github_inventory.comment.calls == []
+    finally:
+        reset_runtime_context(tokens)
 
 
 @pytest.mark.asyncio

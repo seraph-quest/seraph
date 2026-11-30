@@ -377,6 +377,40 @@ async def record_cleanup(jobs, *, task, attempt, runner, request, stage, reserva
         if changed.rowcount!=1:raise ToolPackageBlocked("tool_package_cleanup_cas_changed")
 
 
+async def record_prelaunch_cleanup(jobs, *, runner, request, reservation, reason):
+    """Resolve a reservation whose supervisor never started (#1329), under the same lease and fence.
+
+    Valid only while no ``tool-package:process`` checkpoint exists: the runner
+    refused before ``Popen``, so there is no process to reap. The intent effect
+    is resolved as not started and a ``tool-package:cleanup`` checkpoint with
+    ``launch_attempted: False`` is bound to the exact reservation.
+    """
+    from src.workflows.job_runtime import _effect_ledger_or_raise
+    async with jobs._session() as db:
+        if db.get_bind().dialect.name=="sqlite":await db.execute(text("BEGIN IMMEDIATE"))
+        run=await jobs._fetch(db,request["job_id"])
+        records=json.loads(run.checkpoint_receipts_json)
+        original=[item["payload"] for item in records if item.get("checkpoint_id")=="tool-package:reservation"]
+        if (run.status!="running" or run.lease_owner!=runner or run.fencing_token!=request["fence"]
+            or original!=[reservation] or any(item.get("checkpoint_id") in {"tool-package:process","tool-package:cleanup"}
+                for item in records)):
+            raise ToolPackageBlocked("tool_package_cleanup_binding_changed")
+        effect_id="tool-package-process-"+digest(canonical([request["job_id"],request["fence"]]))[:32]
+        effects=_effect_ledger_or_raise(run.effect_receipts_json)
+        matched=[effect for effect in effects if effect.get("effect_id")==effect_id]
+        if (len(matched)!=1 or matched[0].get("target_digest")!=digest(canonical(reservation))
+            or matched[0].get("status")!="intent"):
+            raise ToolPackageBlocked("tool_package_cleanup_effect_changed")
+        matched[0].update(status="succeeded",verified_at=now().isoformat(),details={"cleanup_proven":True,
+            "launch_attempted":False,"no_learning":True})
+        records.append({"checkpoint_id":"tool-package:cleanup","payload":{**reservation,"cleanup_proven":True,
+            "launch_attempted":False,"reason":reason}})
+        changed=await db.execute(update(WorkflowRunState).where(WorkflowRunState.run_identity==run.run_identity,
+            WorkflowRunState.revision==run.revision,WorkflowRunState.fencing_token==request["fence"],WorkflowRunState.lease_owner==runner)
+            .values(checkpoint_receipts_json=canonical(records).decode(),effect_receipts_json=canonical(effects).decode(),revision=run.revision+1))
+        if changed.rowcount!=1:raise ToolPackageBlocked("tool_package_cleanup_cas_changed")
+
+
 def binds(task, attempt, run, *, staged=None):
     """Completed history binds to admitted immutable identity, not an active pointer."""
     try:
@@ -558,6 +592,14 @@ def cleanup_proven(task, attempt, projection):
     if not reservation and not effects and projection.get("status") in {"accepted","queued"}:return True
     if len(reservation)!=1 or len(cleanup)!=1 or not isinstance(reservation[0],dict) or not isinstance(cleanup[0],dict):return False
     proof=cleanup[0];reserved=reservation[0]
+    if proof.get("launch_attempted") is False:
+        # #1329: the runner refused before Popen. A pre-launch proof binds the exact
+        # reservation and holds only while no supervisor identity was ever recorded.
+        return (all(proof.get(key)==value for key,value in reserved.items()) and proof.get("cleanup_proven") is True
+            and not any(item.get("checkpoint_id")=="tool-package:process" for item in records)
+            and any(effect.get("effect_type")=="tool_package_process" and effect.get("target_digest")==digest(canonical(reserved))
+                and effect.get("status")=="succeeded" and effect.get("verified_at")
+                and (effect.get("details") or {}).get("launch_attempted") is False for effect in effects))
     return (all(proof.get(key)==value for key,value in reserved.items())
         and proof.get("cleanup_proven") is True and proof.get("process_cleanup",{}).get("oracle")=="linux_subreaper_waitpid_echild"
         and bool(proof.get("result_sha256")) and proof.get("supervisor_pid") and proof.get("supervisor_start")
@@ -667,7 +709,7 @@ async def live_original_owner(jobs,task,attempt):
 
 
 async def execute(task, attempt, inputs, *, jobs, runner, deadline, admission_only):
-    from src.execution.tool_package_runner import prepare,execute as isolated_execute
+    from src.execution.tool_package_runner import SupervisorNotStarted,prepare,execute as isolated_execute
     from src.work_board.input_artifacts import _write_payload
     model=input_model(task,inputs)
     registration=adapter_for(task) if is_authored(task.capability_id) else None
@@ -807,26 +849,34 @@ async def execute(task, attempt, inputs, *, jobs, runner, deadline, admission_on
         admitted_pack_state=pack_state_digest(bounded_pack_state(CapabilityPackLifecycle()),spec.declared_authority)
     worker=asyncio.create_task(isolated_execute(stage,request,before_dispatch=before_dispatch))
     try:
-        while not worker.done():
-            done,_=await asyncio.wait({worker},timeout=.2)
-            if done:break
-            if not dispatch_committed.is_set():continue
-            try:
-                async with authority_guard(jobs,task,attempt,full=False) as watched:
-                    if watched.pack_state_digest!=admitted_pack_state:
-                        raise ToolPackageBlocked("tool_package_review_changed")
-                    async with jobs._session() as db:
-                        await current(db,task,attempt,await jobs._fetch(db,spec.identity.job_id),staged=watched)
-            except Exception:
-                # Current Root/Goal/package revocation stops the actual owning
-                # controller. It must finish its supervisor readback before
-                # any native cancellation can claim quiescence.
-                worker.cancel()
-                break
-        execution=await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        worker.cancel()
-        execution=await asyncio.shield(worker)
+        try:
+            while not worker.done():
+                done,_=await asyncio.wait({worker},timeout=.2)
+                if done:break
+                if not dispatch_committed.is_set():continue
+                try:
+                    async with authority_guard(jobs,task,attempt,full=False) as watched:
+                        if watched.pack_state_digest!=admitted_pack_state:
+                            raise ToolPackageBlocked("tool_package_review_changed")
+                        async with jobs._session() as db:
+                            await current(db,task,attempt,await jobs._fetch(db,spec.identity.job_id),staged=watched)
+                except Exception:
+                    # Current Root/Goal/package revocation stops the actual owning
+                    # controller. It must finish its supervisor readback before
+                    # any native cancellation can claim quiescence.
+                    worker.cancel()
+                    break
+            execution=await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            worker.cancel()
+            execution=await asyncio.shield(worker)
+    except SupervisorNotStarted as refused:
+        # #1329: the runner refused before Popen (the sandbox seam closed after the
+        # claim). No supervisor ever existed, so the reservation is released with a
+        # pre-launch proof under the same lease and fence, and the job fails typed.
+        await record_prelaunch_cleanup(jobs,runner=runner,request=request,reservation=reservation,reason=refused.code)
+        finished=await jobs.transition_job(spec.identity.job_id,"failed",owner=runner,fencing_token=fence,reason=refused.code)
+        return {**finished,"admission_only":False,"reason_code":refused.code}
     cleanup=execution.get("cleanup_proven") is True
     if cleanup:
         await record_cleanup(jobs,task=task,attempt=attempt,runner=runner,request=request,stage=stage,reservation=reservation)

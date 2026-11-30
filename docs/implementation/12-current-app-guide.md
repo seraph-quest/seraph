@@ -1860,7 +1860,7 @@ attaches it after the browser seam and detaches it last.
 | `ProcessRuntimeManager.start_process` | the same refusal under the manager lock, before the log file or the child exists |
 | WorkBoard capability preflight for tool packages | `sandbox_capability_unavailable` (a stable reason code) before claim |
 | `tool_package_native.execute` | `ToolPackageBlocked(code="sandbox_capability_unavailable")` after admission and before the claim: the job stays queued with no reservation |
-| `tool_package_runner.execute` | the same code before the supervisor `Popen` |
+| `tool_package_runner.execute` | `SupervisorNotStarted` (the same code) before the supervisor `Popen`. After a claim, the native owner resolves it under the same lease and fence: the `tool_package_process` intent is marked not started, a `tool-package:cleanup` checkpoint with `launch_attempted: false` binds the reservation, and the job fails with `sandbox_capability_unavailable`. `cleanup_proven` accepts that proof only while no `tool-package:process` checkpoint exists, so package capacity is released |
 
 Never gated: listing, reading, stopping and session cleanup of running
 processes, and the supervisor's reap and cleanup readback. `run_owned_argv` is
@@ -1868,9 +1868,7 @@ not gated itself because the GitHub CLI reader (#1335) shares it.
 `/api/runtime/status` reports the seam under `capability_runtime.seams`.
 
 **Not yet built:** the provider stays in Python; the `execute_code` HTTP sandbox
-is outside this seam; a seam that closes between the native claim and the
-supervisor start leaves a reservation that reads as cleanup unproven until
-recovered.
+is outside this seam.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

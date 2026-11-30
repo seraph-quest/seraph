@@ -351,7 +351,8 @@ async def test_native_tool_package_execution_is_refused_before_its_claim(monkeyp
         await native.execute(task, SimpleNamespace(attempt_id="a1"), {}, jobs=jobs, runner="r", deadline=None, admission_only=False)
     assert refused.value.code == UNAVAILABLE_CODE
     # Queued, unclaimed, with no reservation or effect: cleanup_proven's pre-launch state.
-    jobs.claim_job.assert_not_awaited(), jobs.record_checkpoint.assert_not_awaited()
+    jobs.claim_job.assert_not_awaited()
+    jobs.record_checkpoint.assert_not_awaited()
     jobs.record_effect.assert_not_awaited()
     # Admission alone spawns nothing and still answers while the seam is down.
     admitted = await native.execute(task, SimpleNamespace(attempt_id="a1"), {}, jobs=jobs, runner="r", deadline=None,
@@ -367,3 +368,129 @@ async def test_the_dispatcher_preflight_blocks_tool_package_tasks_with_a_stable_
     assert await WorkBoardDispatcher._capability_preflight(SimpleNamespace(), task, None, {}) == (
         UNAVAILABLE_CODE, "Process and tool-package execution is unavailable")
     assert _stable_reason_code(UNAVAILABLE_CODE) == UNAVAILABLE_CODE
+
+
+@pytest.mark.asyncio
+async def test_a_seam_closing_after_the_claim_fails_the_job_with_a_prelaunch_cleanup_proof(db, monkeypatch):
+    """The window between the native claim and the runner gate (#1329 review B1).
+
+    A controlled hook closes the seam right after the ``tool_package_process``
+    intent is recorded. The runner refuses before ``Popen``; the owner then
+    resolves the reservation with a pre-launch proof, so cleanup is proven, the
+    job fails typed and the package capacity is released.
+    """
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from src.execution import tool_package_runner
+    from src.execution.tool_package_profile import JOB_KIND
+    from src.work_board import tool_package_native as native
+    from src.workflows.job_runtime import (DurableJobIdentity, DurableJobRepository, DurableJobSpec,
+                                           _job_has_unsafe_effects)
+    task = SimpleNamespace(capability_id="work.json-format.v1", task_id="t-b1", owner_principal_id="service:test", goal_id=None,
+                           owner_session_id=None)
+    attempt = SimpleNamespace(attempt_id="a-b1")
+    spec = DurableJobSpec(
+        identity=DurableJobIdentity(job_id=native.job_id(task, attempt), owner_kind="service",
+                                    owner_principal_id="service:test", job_kind=JOB_KIND, capability_version="1",
+                                    idempotency_scope="test", idempotency_key="sandbox-b1"),
+        inputs={"test": True}, declared_authority={"principal": "service:test", "service_id": "service:test", "pack": {}},
+        service_id="service:test", deadline_at=datetime.now(timezone.utc) + timedelta(minutes=5))
+
+    class Lifecycle:
+        @contextmanager
+        def _state_lock(self, shared=False):
+            yield
+
+        def register_job(self, *args, **kwargs):
+            return None
+
+    def prepare(stage, runtime, *, raw, job_id, fence, deadline, reviewed_adapter):
+        request = {"job_id": job_id, "fence": fence, "token": "t" * 64, "deadline_at": deadline.timestamp()}
+        return request, {"runtime_digest": "r" * 64, "package_sha256": "p" * 64}
+
+    monkeypatch.setattr(native, "input_model", lambda task, inputs: SimpleNamespace(json_text="{}"))
+    monkeypatch.setattr(native, "is_authored", lambda capability: False)
+    monkeypatch.setattr(native, "spec_for", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(native, "execution_expiries", AsyncMock(return_value=None))
+    monkeypatch.setattr(native, "CapabilityPackLifecycle", Lifecycle)
+    monkeypatch.setattr(native, "runtime_root", lambda: Path(settings.workspace_dir))
+    monkeypatch.setattr(native, "bounded_pack_state", lambda lifecycle: {})
+    monkeypatch.setattr(native, "pack_state_digest", lambda state, authority: "s")
+    monkeypatch.setattr(tool_package_runner, "prepare", prepare)
+    spawned = _no_spawn(monkeypatch, tool_package_runner)
+    jobs = DurableJobRepository()
+    record_effect = jobs.record_effect
+
+    async def close_after_intent(*args, **kwargs):
+        receipt = await record_effect(*args, **kwargs)
+        if kwargs.get("effect_type") == "tool_package_process" and kwargs.get("status") == "intent":
+            _block()  # the seam closes after the claim and the intent, before the runner gate
+        return receipt
+
+    monkeypatch.setattr(jobs, "record_effect", close_after_intent)
+    assert sandbox_seam.evaluate() is None  # open at the native gate
+    result = await native.execute(task, attempt, {}, jobs=jobs, runner="runner-b1",
+                                  deadline=datetime.now(timezone.utc) + timedelta(minutes=5), admission_only=False)
+    assert spawned == []
+    assert (result["status"], result["reason_code"]) == ("failed", UNAVAILABLE_CODE)
+    projection = await jobs.get_job(spec.identity.job_id)
+    assert projection["status"] == "failed" and not _job_has_unsafe_effects(projection["effects"])
+    cleanup = [item["payload"] for item in projection["checkpoints"] if item["checkpoint_id"] == "tool-package:cleanup"]
+    assert len(cleanup) == 1 and cleanup[0]["launch_attempted"] is False
+    assert not [item for item in projection["checkpoints"] if item["checkpoint_id"] == "tool-package:process"]
+    # cleanup_proven is also the package capacity release predicate (claim_authored_capacity).
+    assert native.cleanup_proven(task, attempt, projection) is True
+    # A recorded supervisor identity voids a pre-launch proof.
+    forged = {**projection, "checkpoints": [*projection["checkpoints"],
+                                            {"checkpoint_id": "tool-package:process", "payload": {}}]}
+    assert native.cleanup_proven(task, attempt, forged) is False
+
+
+def test_run_owned_argv_has_exactly_the_gated_caller_and_the_github_reader():
+    """A new caller of the shared spawn helper must not bypass the sandbox seam silently (#1329 review N4)."""
+    import ast
+    src = Path(__file__).resolve().parents[1] / "src"
+    callers = set()
+    for path in src.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        stack = []
+
+        class Visitor(ast.NodeVisitor):
+            def _scoped(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped
+
+            def visit_Call(self, node):
+                func = node.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+                if name == "run_owned_argv":
+                    callers.add(f"{path.relative_to(src).with_suffix('')}:{'.'.join(stack)}")
+                self.generic_visit(node)
+
+        Visitor().visit(tree)
+    assert callers == {"tools/process_tools:ProcessRuntimeManager.run_command",
+                       "integrations/github_cli:default_runner"}
+
+
+def test_the_specialist_tool_set_withholds_spawning_tools_while_the_seam_is_down(monkeypatch):
+    from src.agent import specialists
+    native = [process_tools.run_command, process_tools.start_process, process_tools.stop_process,
+              process_tools.list_processes, process_tools.read_process_output]
+    seen = []
+    monkeypatch.setattr(specialists, "discover_tools", lambda: native)
+    monkeypatch.setattr(specialists, "filter_tools", lambda tools, *args, **kwargs: list(tools))
+
+    def stop(tools):  # observe the executable set the specialists are built from, then stop
+        seen.append({tool.name for tool in tools})
+        raise RuntimeError("observed")
+
+    from src.runtime_plugins import sandbox_seam as seam_module
+    original = seam_module.withhold_spawning_tools
+    monkeypatch.setattr(seam_module, "withhold_spawning_tools", lambda tools: stop(original(tools)))
+    _block()
+    with pytest.raises(RuntimeError, match="observed"):
+        specialists.build_all_specialists()
+    assert seen == [{"stop_process", "list_processes", "read_process_output"}]

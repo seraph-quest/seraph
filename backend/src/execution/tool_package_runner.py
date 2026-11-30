@@ -23,6 +23,20 @@ from src.execution.tool_package_profile import (MAX_SECONDS, MAX_STREAM, PROFILE
 CLEANUP_GRACE_SECONDS = .5
 
 
+class SupervisorNotStarted(ToolPackageBlocked):
+    """``execute`` refused before ``Popen`` (#1329): no supervisor process ever existed.
+
+    ``launch_attempted`` is always False, so the owner may record a pre-launch
+    cleanup proof instead of waiting for a reap that cannot happen.
+    """
+
+    launch_attempted = False
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 def _supervisor_sender(process: subprocess.Popen, pid_start: str | None):
     """Signal only the exact recorded supervisor; no identity, no signal."""
     from src.execution import repo_supervisor
@@ -143,9 +157,8 @@ async def execute(stage: Path, request: dict, *, before_dispatch):
     try:
         require_sandbox()
     except ValueError as exc:
-        refused = ToolPackageBlocked(exc.code)
-        refused.code = exc.code
-        raise refused from exc
+        # Synchronous and immediately before Popen: the refusal proves no supervisor exists.
+        raise SupervisorNotStarted(exc.code) from exc
     deadline = request["deadline_at"]
     supervisor = Path(__file__).with_name("tool_package_supervisor.py")
     process = subprocess.Popen([sys.executable, "-I", "-B", str(supervisor), str(stage/"request.json")],

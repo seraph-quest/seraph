@@ -565,7 +565,13 @@ active, each refusal happens before any child process exists:
 - WorkBoard tool-package tasks are blocked by the capability preflight with
   `sandbox_capability_unavailable`, the native executor refuses before its claim
   (the job stays queued with no reservation, a proven pre-launch state), and
-  `tool_package_runner.execute` refuses before the supervisor `Popen`.
+  `tool_package_runner.execute` refuses before the supervisor `Popen`. If the
+  seam closes after the claim, that refusal (`SupervisorNotStarted`) is
+  resolved under the same lease and fence: the process intent is marked not
+  started, a `tool-package:cleanup` checkpoint with `launch_attempted: false`
+  binds the reservation, and the job fails with
+  `sandbox_capability_unavailable`, so cleanup is proven and package capacity
+  is released.
 
 Listing, reading, stopping and session cleanup of running processes, and the
 tool-package supervisor's reap and cleanup readback, are never gated, so a lost
@@ -576,10 +582,7 @@ are untouched. All 9 sandbox inventory rows are `OWNERS` of
 - the Cordis plugin only reports readiness; the provider stays in Python;
 - `run_owned_argv` itself is not gated, because the GitHub CLI reader (#1335)
   shares it; its `run_command` caller is;
-- the HTTP code sandbox behind `execute_code` is not part of this seam;
-- if the seam closes between the native claim and the supervisor start, the
-  runner refuses before `Popen`, but the job already holds a reservation and
-  reads as cleanup unproven (`tool_package_cleanup_required`) until recovered.
+- the HTTP code sandbox behind `execute_code` is not part of this seam.
 
 See the
 [guide section](./12-current-app-guide.md#sandbox-process-and-tool-package-seam-1329).

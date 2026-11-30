@@ -52,7 +52,16 @@ HTTP_DOMAIN = "seraph.http.v1"
 WEBSOCKET_DOMAIN = "seraph.websocket.v1"
 INTERFACE_DOMAINS = (SETTINGS_DOMAIN, HTTP_DOMAIN, WEBSOCKET_DOMAIN)
 PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
-DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
+# The ``seraph-capabilities`` seams (ADR-036 §5, one slice each). Each seam is
+# an optional capability domain: its owner row decides whether that capability
+# serves, and losing it blocks only that capability
+# (``runtime_plugins.capability_seams``). The browser seam (#1327) is
+# introduced only onto exactly ``PRE_BROWSER_DOMAINS`` (the post-#1208 set),
+# by ``introduce_browser_domain_sync``.
+BROWSER_DOMAIN = "seraph.browser.v1"
+PRE_BROWSER_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
+CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN,)
+DOMAINS = (*PRE_BROWSER_DOMAINS, *CAPABILITY_SEAM_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts
 # them: their rows are always the legacy owner with the fixed legacy digest,
@@ -759,6 +768,63 @@ def introduce_interface_domains_sync(connection) -> list[str]:
              "at": datetime.now(timezone.utc).replace(tzinfo=None)})
         added.append(domain)
     return added
+
+
+def introduce_onto_exact_inventory_sync(connection, *, prior: tuple[str, ...], domains: tuple[str, ...],
+                                       introduced_by: str) -> list[str]:
+    """Generic chained exact-prefix step: add ``domains`` to an inventory that is exactly ``prior``.
+
+    The reusable form of the #1208 step for the capability seams (ADR-036 §5).
+    It runs only when the inventory is exactly ``prior`` and every row
+    decodes; it then inserts each of ``domains`` as a legacy row (epoch 1, the
+    fixed legacy digest, ``ready``, its reviewed provider) with one audit event
+    naming ``introduced_by``, and changes no existing row. A second run sees a
+    different set and adds nothing; any other partial or unknown inventory is
+    left alone and keeps failing closed. Forward-only: an older binary rejects
+    the extra rows with ``composition_inventory_invalid``.
+    """
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from types import SimpleNamespace
+    rows = [SimpleNamespace(**row._mapping) for row in connection.execute(text(
+        "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
+        "FROM runtime_composition_states"))]
+    names = [row.runtime_domain for row in rows]
+    if len(names) != len(prior) or set(names) != set(prior):
+        return []
+    try:
+        for row in rows:
+            _checked_row(row)
+    except CompositionBindingError as exc:
+        raise CompositionBindingError("composition_inventory_invalid") from exc
+    added = []
+    for domain in domains:
+        inserted = connection.execute(text(
+            "INSERT INTO runtime_composition_states "
+            "(runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider) "
+            "SELECT :domain, 'legacy', 1, :digest, 'ready', NULL, :provider WHERE NOT EXISTS "
+            "(SELECT 1 FROM runtime_composition_states WHERE runtime_domain = :domain)"),
+            {"domain": domain, "digest": legacy_composition_digest(domain),
+             "provider": DOMAIN_PROVIDERS[domain]}).rowcount
+        if inserted != 1:
+            raise CompositionBindingError("composition_inventory_invalid")
+        connection.execute(text(
+            "INSERT INTO audit_events (id, session_id, actor, event_type, tool_name, risk_level, policy_mode, "
+            "summary, details_json, created_at) VALUES (:id, NULL, 'system', "
+            "'runtime_composition_domain_introduced', NULL, 'low', 'full', :summary, :details, :at)"),
+            {"id": str(uuid4()), "summary": f"Runtime domain {domain} introduced as its legacy owner",
+             "details": _canonical({"runtime_domain": domain, "owner_kind": "legacy", "epoch": 1,
+                                    "provider": DOMAIN_PROVIDERS[domain], "introduced_by": introduced_by,
+                                    "prior_domains": len(prior)}),
+             "at": datetime.now(timezone.utc).replace(tzinfo=None)})
+        added.append(domain)
+    return added
+
+
+def introduce_browser_domain_sync(connection) -> list[str]:
+    """Add the ``seraph.browser.v1`` capability-seam row to an exact post-#1208 inventory (#1327)."""
+    return introduce_onto_exact_inventory_sync(connection, prior=PRE_BROWSER_DOMAINS, domains=(BROWSER_DOMAIN,),
+                                               introduced_by="1327")
 
 
 def ensure_provider_column_sync(connection) -> bool:

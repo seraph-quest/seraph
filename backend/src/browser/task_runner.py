@@ -2122,6 +2122,12 @@ class BrowserTaskRunner:
         Authenticated site profiles require the sandbox and fail closed when the
         host cannot provide it; the public read-only lane keeps its default.
         """
+        # #1327: every Chromium launch passes the browser capability seam first.
+        # A refusal is raised before ``launch_attempted``: a proven pre-child
+        # failure, never an unknown external effect.
+        from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
+        if browser_seam.evaluate() is not None:
+            raise BrowserTaskError("Browser capability is unavailable", code=UNAVAILABLE_CODE)
         options = {
             "java_script_enabled": False,
             "accept_downloads": False,

@@ -2375,7 +2375,8 @@ async def init_db() -> None:
         # Seed the fixed Cordis composition inventory only into an empty table
         # (fresh or pre-feature workspace). A partial inventory stays partial
         # so missing mandatory owners keep denying service invocations.
-        from src.runtime_plugins.ownership import (ensure_provider_column_sync, introduce_dispatch_domain_sync,
+        from src.runtime_plugins.ownership import (ensure_provider_column_sync, introduce_browser_domain_sync,
+                                                   introduce_dispatch_domain_sync,
                                                    introduce_domains_sync, introduce_interface_domains_sync,
                                                    introduce_state_domain_sync, introduce_vault_domain_sync,
                                                    seed_legacy_inventory_sync)
@@ -2399,6 +2400,9 @@ async def init_db() -> None:
         # the settings, HTTP and WebSocket interfaces, only onto the exact
         # post-#1199 inventory, each audited.
         await conn.run_sync(introduce_interface_domains_sync)
+        # Then the capability seams (ADR-036 §5), each only onto the exact prior
+        # inventory: the browser seam (#1327) onto the post-#1208 set.
+        await conn.run_sync(introduce_browser_domain_sync)
 
     # Reconcile legacy Done-parent links once the additive board schema exists.
     # The helper only materializes proof-backed handoffs; rows without an

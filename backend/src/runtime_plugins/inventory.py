@@ -84,7 +84,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
     "seraph.observer.v1": "seraph-edge",
-    "seraph.channels.v1": "seraph-channels", "seraph.browser.v1": "seraph-capabilities",
+    "seraph.channels.v1": "seraph-channels",
     "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.documents.v1": "seraph-capabilities", "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
@@ -97,7 +97,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 GAP_OWNERS = MappingProxyType({
     "#1209": "A3.3-6 observer and channel interface plugins",
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1327": "browser capability seam",
     "#1328": "repository capability seam",
     "#1329": "sandbox, process and tool-package capability seam",
     "#1330": "documents capability seam",
@@ -376,6 +375,37 @@ OWNERS = (*OWNERS,
 )
 _CAP = "seraph-capabilities"
 
+# ADR-036 §5 capability seams (``runtime_plugins.capability_seams``): each
+# optional seam owns its capability's lifecycle shapes. One block per seam.
+OWNERS = (*OWNERS,
+    # #1327 (ADR-036 §5): the browser capability seam. The seam activates its
+    # provider (the profiled-interaction session registry) in place of the
+    # former lifespan steps; every Chromium launch (task runner, downloads,
+    # Forgejo, Moltbook, profiled pages), the browse tool and the browser routes
+    # pass the seam (``runtime_plugins.browser_seam``). The pinned transport's
+    # two-slot blocking lane is a process-lifetime provider resource; research
+    # source fetches also use it, so it is shared, not gated.
+    *_owned("seraph.browser.v1", _CAP, {
+        "src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
+        "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",
+        "src.browser.task_runner:ProfiledInteractionPage": "lifecycle_method",
+        "src.browser.task_runner:ProfiledInteractionPage.start": "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._execute": "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._close_launch_resources_bounded": "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_download":
+            "background_task",
+        "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_popup": "background_task",
+        "src.browser.downloads:_settle_browser": "background_task",
+        "src.browser.forgejo_form_browser:ForgejoFormBrowser.transact": "background_task",
+        "src.browser.forgejo_profile:ForgejoTitleBrowser.submit": "background_task",
+        "src.browser.moltbook_private_read:MoltbookPrivateBrowserReader.read.deny_page": "background_task",
+        "src.browser.pinned_transport:<module>": "thread",
+        "src.tools.browser_tool:browse_webpage": "thread",
+        "src.api.browser:_capture_or_raise": "thread",
+        f"{_LS}browser_seam.attach]": "lifespan_step",
+        f"{_LS}browser_seam.detach]": "lifespan_step"}),
+)
+
 GAPS: tuple[Gap, ...] = (
     # #1208: create_app is still constructed by uvicorn and its lifespan; the
     # http-interface plugin constructs it only with the Node entry (#1210) and
@@ -418,25 +448,6 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    *_gap("seraph.browser.v1", _CAP, "#1327", "browser execution has no seam or domain row yet",
-          {"src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
-           "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",
-           "src.browser.task_runner:ProfiledInteractionPage": "lifecycle_method",
-           "src.browser.task_runner:ProfiledInteractionPage.start": "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._execute": "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._close_launch_resources_bounded": "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_download":
-               "background_task",
-           "src.browser.task_runner:BrowserTaskRunner._install_popup_and_download_guards.on_popup": "background_task",
-           "src.browser.downloads:_settle_browser": "background_task",
-           "src.browser.forgejo_form_browser:ForgejoFormBrowser.transact": "background_task",
-           "src.browser.forgejo_profile:ForgejoTitleBrowser.submit": "background_task",
-           "src.browser.moltbook_private_read:MoltbookPrivateBrowserReader.read.deny_page": "background_task",
-           "src.browser.pinned_transport:<module>": "thread",
-           "src.tools.browser_tool:browse_webpage": "thread",
-           "src.api.browser:_capture_or_raise": "thread",
-           f"{_LS}profiled_interaction_sessions.start]": "lifespan_step",
-           f"{_LS}profiled_interaction_sessions.stop]": "lifespan_step"}),
     *_gap("seraph.repository.v1", _CAP, "#1328", "repository repair executors have no seam or domain row yet",
           {"src.execution.repo_isolation:_disable_userns_supported": "subprocess",
            "src.execution.repo_isolation:probe": "subprocess",

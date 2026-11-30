@@ -1528,9 +1528,10 @@ The gaps, by planned owner:
   mode loading, and Telegram;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: browser (#1327), repository (#1328),
-  sandbox, process and tool packages (#1329), documents (#1330), MCP adapters
-  (#1331), mail (#1333), calendar (#1334) and GitHub (#1335).
+- the `seraph-capabilities` seams: repository (#1328), sandbox, process and
+  tool packages (#1329), documents (#1330), MCP adapters (#1331), mail (#1333),
+  calendar (#1334) and GitHub (#1335). Since #1327 the browser rows are
+  `OWNERS` of the `seraph.browser.v1` capability seam.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1741,6 +1742,70 @@ management-only fallback); Node does not spawn the worker (#1210); uvicorn still
 loads profile settings whatever the profile (#1211); an open WebSocket is not
 closed when its domain deactivates; a live transition does not drain in-flight
 requests; and the Cordis child still composes every plugin under `headless`.
+
+### Browser capability seam (#1327)
+
+ADR-036 §5 makes each `seraph-capabilities` seam a slice of its own. The browser
+seam is the first; `runtime_plugins/capability_seams.py` is the generic part the
+other seams reuse.
+
+**Service definition.** One owner row, `seraph.browser.v1` (bundle
+`seraph-capabilities`, provider `python`), joins the inventory through the next
+chained exact-prefix step, `ownership.introduce_browser_domain_sync`, a call of
+the reusable `introduce_onto_exact_inventory_sync(prior=..., domains=...,
+introduced_by=...)`. It runs only on the exact post-#1208 set and writes one
+`runtime_composition_domain_introduced` event (`introduced_by: "1327"`).
+`ownership.CAPABILITY_SEAM_DOMAINS` lists the seam domains. The Cordis plugin
+`runtime/cordis/src/plugins/browser` is a readiness-only facade (no method,
+timer, store or execution), listed with `"required": false` in `profile.json`,
+so the rest of the reviewed composition starts without it.
+
+**Cutover.** The domain is in the #1019 manifest with no prerequisite and in
+`cutover.OPERATOR_ONLY_DOMAINS`: boot never moves it. An operator transition
+through `/api/runtime/composition/domains/seraph.browser.v1/owner` refreshes the
+seam at once (`capability_seams.refresh_seam`).
+
+**Provider and activation.** The lifespan attaches `browser_seam` after the
+interface domains and detaches it after the Cordis host stops; these replace the
+former `profiled_interaction_sessions.start/stop` lifespan steps. The seam is
+active when the booted profile selects `seraph-capabilities`, the row is `ready`
+(an unseeded inventory counts as its legacy owner) and, for a `cordis` owner,
+the running child proves the plugin digest with the same boot nonce the
+activation recorded, checked on every use. An activation starts the provider
+(`ProfiledInteractionSessions.start`); a provider that raises blocks only the
+seam (`capability_provider_failed`). Each activation and deactivation writes a
+`runtime_capability_seam_activated` or `runtime_capability_seam_deactivated`
+audit event with the domain, owner, epoch and composition digest. An attach
+failure is logged and never fails the lifespan.
+
+**Consumers.** While the seam is not active:
+
+| Consumer | Behaviour |
+| --- | --- |
+| `/api/browser/*`, `/api/capabilities/browser-interactions/*` | `CapabilitySeamMiddleware` (inside the interface gate) answers the shared typed 503; an unauthenticated request gets only `capability_unavailable` |
+| `browse_webpage`, `browser_session` capture | `Error: browser capability is unavailable (<reason>).` plus an `integration_blocked` audit event |
+| `BrowserTaskRunner._launch_session` (WorkBoard browser tasks, downloads, Forgejo, Moltbook, profiled pages) | `BrowserTaskError(code="browser_capability_unavailable")` before `launch_attempted`: a proven pre-child failure |
+
+Reasons: `capability_bundle_not_selected`, `capability_owner_draining`,
+`capability_owner_blocked`, `capability_provider_failed`,
+`cordis_boot_proof_missing`, `cordis_boot_nonce_changed`,
+`composition_dependency_missing`, `composition_inventory_invalid` and
+`composition_inventory_unavailable`. `/api/runtime/status` reports them under
+`capability_runtime.seams`. A process that never attaches the seam (host CLIs,
+a bare `create_app()`, most tests) serves browser capability as before.
+
+**Adding a seam.** Give the domain a row in `CAPABILITY_SEAM_DOMAINS` and
+`trust.DOMAIN_BUNDLES`, an exact-prefix step with
+`introduce_onto_exact_inventory_sync`, a readiness-only optional Cordis plugin,
+then `register_seam(CapabilitySeam(domain, capability=..., route_prefixes=...,
+activate=..., deactivate=...))`, attach it in the lifespan, and call
+`evaluate()`/`require()` at the capability's executors.
+
+**Not yet built:** the browser provider stays in Python; a Cordis-owned seam is
+not re-activated on a child restart (#1024's `provider.activate` handshake is not
+extended); the pinned transport lane is shared with research and so not gated;
+a live transition closes open profiled interactions as at shutdown; the
+cockpit banner does not render browser blocks.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

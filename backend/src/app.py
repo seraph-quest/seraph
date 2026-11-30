@@ -571,6 +571,17 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
     return route_status
 
 
+async def _capability_runtime_or_unavailable() -> dict:
+    """Capability seam activation (#1327); never fails the status read."""
+    try:
+        from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.capability_seams import capability_runtime_status
+        return await capability_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Capability runtime status unavailable", exc_info=True)
+        return {"seams": [], "reason": "capability_runtime_status_unavailable"}
+
+
 async def _interface_runtime_or_unavailable() -> dict:
     """Interface domain activation (#1208); never fails the status read."""
     try:
@@ -870,9 +881,10 @@ async def _lifespan_services(app: FastAPI):
                     await context_manager.refresh()
                 except Exception:
                     logging.getLogger(__name__).warning("Initial context refresh failed", exc_info=True)
-                from src.browser.sessions import profiled_interaction_sessions
+                # #1327: the browser runtime is the seraph.browser.v1 capability seam's
+                # provider; the seam activates it below, after the interface domains.
+                from src.runtime_plugins.browser_seam import browser_seam
                 try:
-                    await profiled_interaction_sessions.start()
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
                         if settings.cordis_node_path and cordis_host.node_path is None:
@@ -915,6 +927,18 @@ async def _lifespan_services(app: FastAPI):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
+                    # #1327 (ADR-036 §5): the optional browser capability seam activates its
+                    # provider under its owner row and the booted profile's bundles. Its
+                    # failure blocks only browser capability, never chat, settings or management.
+                    try:
+                        seam_status = await browser_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Browser capability seam unavailable")
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -930,7 +954,7 @@ async def _lifespan_services(app: FastAPI):
                     try:
                         await cordis_host.stop()
                     finally:
-                        await profiled_interaction_sessions.stop()
+                        await browser_seam.detach()
     finally:
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
@@ -1002,6 +1026,11 @@ def create_app() -> FastAPI:
     # carry the domain, state, reason and fix (non-/api paths and paired-edge
     # ingress reach it unauthenticated and get the bare 503). Inside CORS, so
     # the cockpit can read the body.
+    # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser)
+    # answers the same typed 503; added first, so it runs inside the interface gate.
+    from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
+    app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
     app.add_middleware(InterfaceDomainMiddleware)
 
@@ -1091,6 +1120,8 @@ def create_app() -> FastAPI:
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
             # Which interface domains serve their routes, and why not (#1208).
             "interface_runtime": await _interface_runtime_or_unavailable(),
+            # Which capability seams (browser, #1327) may run, and why not.
+            "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),
             # Keep the historical key for API consumers while exposing the

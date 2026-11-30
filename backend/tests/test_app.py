@@ -880,8 +880,10 @@ async def test_early_lifespan_failure_releases_exact_source_owner(app, async_db,
         # is built, so a scheduler failure stops exactly what was started.
         host.start.assert_awaited_once()
         host.stop.assert_awaited_once()
-        browser.start.assert_awaited_once()
-        browser.stop.assert_awaited_once()
+        # #1327: the browser seam activates its provider after the interface domains,
+        # so a scheduler failure never started (and so never stops) the browser runtime.
+        browser.start.assert_not_awaited()
+        browser.stop.assert_not_awaited()
     else:
         host.start.assert_not_awaited()
         host.stop.assert_not_awaited()

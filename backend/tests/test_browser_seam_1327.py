@@ -91,25 +91,27 @@ def test_a_post_1208_install_gains_one_audited_browser_row_once(tmp_path):
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
         before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
     with engine.begin() as connection:
-        assert introduce_optional_domains_sync(connection) == [BROWSER_DOMAIN]
+        # Every optional domain (#1327 browser, #1209 observer and channels) is added in one run.
+        assert introduce_optional_domains_sync(connection) == list(OPTIONAL_DOMAINS)
     with engine.begin() as connection:
         assert introduce_optional_domains_sync(connection) == []  # idempotent: audited once
         rows = {row[0]: tuple(row[1:]) for row in connection.execute(text(
             "SELECT runtime_domain, owner_kind, epoch, composition_digest, state, recovery_receipt_ref, provider "
             "FROM runtime_composition_states"))}
-        after = connection.execute(text("SELECT * FROM runtime_composition_states WHERE runtime_domain != "
-                                        ":d ORDER BY runtime_domain"), {"d": BROWSER_DOMAIN}).all()
+        after = [row for row in connection.execute(text(
+            "SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all() if row[0] not in OPTIONAL_DOMAINS]
         events = _introduced(connection)
     engine.dispose()
     assert set(rows) == set(DOMAINS)
     assert rows[BROWSER_DOMAIN] == ("legacy", 1, legacy_composition_digest(BROWSER_DOMAIN), "ready", None, "python")
     assert after == before  # no existing owner, epoch or digest changes
     assert [(item["runtime_domain"], item["introduced_by"], item["optional"]) for item in events] == [
-        (BROWSER_DOMAIN, "1327", True)]
+        (domain, OPTIONAL_DOMAIN_INTRODUCTIONS[domain], True) for domain in OPTIONAL_DOMAINS]
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[BROWSER_DOMAIN] == "1327"
 
 
 # A synthetic additive configuration over real domains, so the order-independence
-# property is exercised with three optional domains (the real set has one today).
+# property is also exercised over a different base and set of three optional domains.
 _SYNTHETIC_ADDITIVE = {"seraph.http.v1": "9001", "seraph.websocket.v1": "9002", BROWSER_DOMAIN: "1327"}
 _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not in _SYNTHETIC_ADDITIVE)
 

@@ -110,6 +110,12 @@ register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",)
 # would let a stale or crashed child switch the capability off unasked. The
 # legacy owner runs the identical Python provider, so legacy loses nothing.
 register_cutover_domain("seraph.browser.v1")
+# #1209 (design #1026 §2): the optional observer and channel interfaces, also
+# operator-only. They are ``required: false``: a Cordis owner whose child does
+# not prove the plugin only leaves that domain's adapters inactive, reported
+# degraded with the fix (``runtime_plugins.adapters``); nothing else is fenced.
+register_cutover_domain("seraph.observer.v1")
+register_cutover_domain("seraph.channels.v1")
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -192,7 +198,9 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1"})
 # transition changes their owner.
 OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
                                    # #1327 capability seams.
-                                   "seraph.browser.v1"})
+                                   "seraph.browser.v1",
+                                   # #1209: an optional adapter never moves at boot either.
+                                   "seraph.observer.v1", "seraph.channels.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

@@ -23,7 +23,7 @@ from src.runtime_plugins import worker as worker_module
 from src.runtime_plugins.bridge import CordisHost
 from src.runtime_plugins.composition_dump import live_composition_dump, main as dump_main, offline_composition_dump
 from src.runtime_plugins.cutover import cutover_manifest, register_cutover_domain, transition_domain
-from src.runtime_plugins.ownership import (BROWSER_DOMAIN, DOMAINS, INTERFACE_DOMAINS, PRE_INTERFACE_DOMAINS, PRE_VAULT_DOMAINS,
+from src.runtime_plugins.ownership import (DOMAINS, INTERFACE_DOMAINS, OPTIONAL_DOMAINS, PRE_INTERFACE_DOMAINS, PRE_VAULT_DOMAINS,
                                            PYTHON_HOST_DOMAIN, PYTHON_HOSTED_DOMAINS, VAULT_DOMAIN,
                                            CompositionBindingError, CompositionDependency, composition_writer,
                                            introduce_vault_domain_sync, inventory, legacy_composition_digest,
@@ -320,10 +320,10 @@ async def test_init_db_upgrades_an_existing_vault_install_and_its_secrets_stay_r
     await init_db()
     await _seed_vault()
     async with get_session() as db:
-        # A pre-#1199 install: the exact post-#1025 inventory (so also no #1208 interface or #1327 browser rows),
+        # A pre-#1199 install: the exact post-#1025 inventory (so also no #1208 interface or #1327/#1209 optional rows),
         # with stored secrets.
         await db.execute(delete(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain.in_(
-            (VAULT_DOMAIN, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS, BROWSER_DOMAIN))))
+            (VAULT_DOMAIN, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS, *OPTIONAL_DOMAINS))))
         stored = {row.key: row.encrypted_value for row in (await db.execute(select(Secret))).scalars()}
     for _ in range(2):
         await init_db()

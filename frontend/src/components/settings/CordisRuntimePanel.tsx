@@ -4,6 +4,8 @@ import { apiFetch } from "../../lib/api";
 import { blockedRuntimeDomains, chatRuntimeLabel, guardianRuntimeLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
   lifecycleRuntimeOrUnavailable, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime,
   normalizeRuntimeDomains } from "../../lib/cordisRuntime";
+import { adapterLabel, normalizeAdapterRuntime } from "../../lib/adapterRuntime";
+import type { AdapterRuntime } from "../../lib/adapterRuntime";
 import type { ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, LifecycleRuntimeStatus,
   RuntimeDomainStatus } from "../../lib/cordisRuntime";
 
@@ -17,6 +19,7 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
   const [guardian, setGuardian] = useState<GuardianRuntimeStatus | null>(null);
   const [domains, setDomains] = useState<RuntimeDomainStatus[]>([]);
   const [lifecycle, setLifecycle] = useState<LifecycleRuntimeStatus[]>([]);
+  const [adapters, setAdapters] = useState<AdapterRuntime | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const generation = useRef(0), controller = useRef<AbortController | null>(null);
   async function refresh() {
@@ -35,7 +38,8 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
       const raw = value && typeof value === "object" ? value as Record<string, unknown> : {};
       const lifecycleRows = [lifecycleRuntimeOrUnavailable(raw.scheduler_runtime, "seraph.scheduler.v1"),
         lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")];
-      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setError(null); }
+      const adapterStatus = normalizeAdapterRuntime(raw.adapter_runtime);
+      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setAdapters(adapterStatus); setError(null); }
     } catch { if (version === generation.current) setError("Cordis runtime metadata is unavailable. Last confirmed state remains visible; refresh after restoring the host. Artifact settings remain usable."); }
     finally { clearTimeout(timeout); if (version === generation.current) setBusy(false); }
   }
@@ -52,7 +56,9 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
         if (!response.ok) return;
         const value: unknown = await response.json();
         const rows = normalizeRuntimeDomains(value && typeof value === "object" && "runtime_domains" in value ? value.runtime_domains : null);
-        if (!abort.signal.aborted) setDomains(current => current.length > 0 ? current : rows);
+        // #1209: and the optional adapters, so a degraded one shows its fix here at once.
+        const adapterStatus = normalizeAdapterRuntime(value && typeof value === "object" && "adapter_runtime" in value ? value.adapter_runtime : null);
+        if (!abort.signal.aborted) { setDomains(current => current.length > 0 ? current : rows); setAdapters(current => current ?? adapterStatus); }
       } catch { /* the rows stay empty; "Refresh Cordis host" reads them again */ }
     })();
     return () => abort.abort();
@@ -162,6 +168,12 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
         {item.blocked_jobs.length > 0 && <span> · blocked jobs: {item.blocked_jobs.map(job => `${job.job_id} (${job.reason})`).join(", ")}</span>}
       </li>)}
     </ul>}
+    {adapters?.managed && adapters.adapters.some(item => item.state !== "active") && <ul aria-label="Optional adapters not running">
+      {adapters.adapters.filter(item => item.state !== "active").map(item => <li key={item.adapter}>
+        <span role="status">{adapterLabel(item)}</span>{item.recovery && <span> · fix: {item.recovery}</span>}
+      </li>)}
+    </ul>}
+    {adapters?.degraded && <p role="status">Optional adapters are degraded; chat, goals, tasks and settings keep working.</p>}
     {blockedRuntimeDomains(domains).length > 0 && <ul aria-label="Runtime domains needing action">
       {blockedRuntimeDomains(domains).map(item => <li key={item.domain}>{item.domain}: {item.state}{item.reason ? ` · ${item.reason}` : ""}{item.recovery ? ` · fix: ${item.recovery}` : ""}</li>)}
     </ul>}

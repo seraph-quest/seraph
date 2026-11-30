@@ -89,6 +89,10 @@ BUILD_FILES = (
     'src/plugins/websocket/index.ts',
     'src/contracts/browser.ts',
     'src/plugins/browser/index.ts',
+    'src/contracts/observer.ts',
+    'src/plugins/observer/index.ts',
+    'src/contracts/channels.ts',
+    'src/plugins/channels/index.ts',
     'dist/src/bootstrap.js',
     'dist/src/composition.js',
     'dist/src/protocol.js',
@@ -153,12 +157,16 @@ BUILD_FILES = (
     'dist/src/plugins/websocket/index.js',
     'dist/src/contracts/browser.js',
     'dist/src/plugins/browser/index.js',
+    'dist/src/contracts/observer.js',
+    'dist/src/plugins/observer/index.js',
+    'dist/src/contracts/channels.js',
+    'dist/src/plugins/channels/index.js',
 )
 PACKAGE_FILES = (*BUILD_FILES, "dist/build-manifest.json")
 # Child gets no PATH/HOME/config or credentials. Absolute argv needs no lookup.
 CHILD_ENV = {"LANG": "C.UTF-8", "TZ": "UTC"}
 KNOWN_PLUGIN = "seraph.host-lifecycle@1.0.0"
-KNOWN_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'seraph.goals.v1', 'seraph.tasks.v1', 'seraph.capabilities.v1', 'seraph.inference.v1', 'seraph.memory.v1', 'seraph.artifacts.v1', 'seraph.audit.v1', 'seraph.research.v1', 'seraph.conversation.v1', 'seraph.scheduler.v1', 'seraph.dispatch.v1', 'seraph.connections.v1', 'seraph.agent-presets.v1', 'seraph.agent-loop.v1', 'seraph.guardian.v1', 'seraph.delegation.v1', 'seraph.board-workers.v1', 'seraph.source-extraction.v1', 'seraph.goal-plan.v1', 'seraph.guardian-research.v1', 'seraph.python-host.v1', 'seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1', 'seraph.browser.v1')
+KNOWN_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'seraph.goals.v1', 'seraph.tasks.v1', 'seraph.capabilities.v1', 'seraph.inference.v1', 'seraph.memory.v1', 'seraph.artifacts.v1', 'seraph.audit.v1', 'seraph.research.v1', 'seraph.conversation.v1', 'seraph.scheduler.v1', 'seraph.dispatch.v1', 'seraph.connections.v1', 'seraph.agent-presets.v1', 'seraph.agent-loop.v1', 'seraph.guardian.v1', 'seraph.delegation.v1', 'seraph.board-workers.v1', 'seraph.source-extraction.v1', 'seraph.goal-plan.v1', 'seraph.guardian-research.v1', 'seraph.python-host.v1', 'seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1', 'seraph.browser.v1', 'seraph.observer.v1', 'seraph.channels.v1')
 
 
 # Python always hosts state, authority and audit (#1024); their facades and the

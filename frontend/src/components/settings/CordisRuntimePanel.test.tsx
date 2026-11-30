@@ -296,3 +296,27 @@ it("offers the interface rollback in managed mode without a manual refresh (#120
   const move = vi.mocked(apiFetch).mock.calls.find(([url]) => String(url).endsWith("/seraph.http.v1/owner"))!;
   expect(JSON.parse(String((move[1] as RequestInit).body))).toEqual({ target: "legacy", expected_epoch: 4, confirm_domain: "seraph.http.v1" });
 });
+it("lists optional adapters that are not running with their fix, without blocking the panel (#1209)", async () => {
+  const adapter_runtime = { managed: true, degraded: true, domains: [], adapters: [
+    { adapter: "daemon_ingest", domain: "seraph.observer.v1", label: "Native daemon context and capture ingest",
+      state: "degraded", reason: "cordis_boot_proof_missing", recovery: "Start the Cordis runtime or roll the domain back." },
+    { adapter: "screenshot_folder", domain: "seraph.observer.v1", label: "Screenshot-folder ingest and analysis",
+      state: "active", reason: null, recovery: null },
+    { adapter: "telegram", domain: "seraph.channels.v1", label: "Telegram channel", state: "inactive",
+      reason: "adapter_consent_missing", recovery: "Pair Telegram and grant the telegram_transit consent from Settings." }] };
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, adapter_runtime }));
+  render(<CordisRuntimePanel />);
+  const list = await screen.findByRole("list", { name: "Optional adapters not running" });
+  expect(list).toHaveTextContent("Native daemon context and capture ingest: degraded · cordis_boot_proof_missing");
+  expect(list).toHaveTextContent("fix: Start the Cordis runtime or roll the domain back.");
+  expect(list).toHaveTextContent("Telegram channel: inactive · adapter_consent_missing");
+  expect(list).not.toHaveTextContent("Screenshot-folder");
+  expect(screen.getByText(/Optional adapters are degraded; chat, goals, tasks and settings keep working/)).toBeInTheDocument();
+  expect(screen.getByText("blocked · node_unsupported")).toBeInTheDocument();
+});
+it("shows no adapter list when every optional adapter is active or the status is malformed", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, adapter_runtime: { managed: true, degraded: false,
+    adapters: [{ adapter: "telegram", domain: "seraph.channels.v1", label: "Telegram channel", state: "bogus", reason: null, recovery: null }] } }));
+  render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");
+  expect(screen.queryByRole("list", { name: "Optional adapters not running" })).toBeNull();
+});

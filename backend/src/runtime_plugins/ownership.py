@@ -62,8 +62,18 @@ PRE_INTERFACE_DOMAINS = (*PRE_VAULT_DOMAINS, VAULT_DOMAIN)
 # exact-prefix chain above.
 PRE_OPTIONAL_DOMAINS = (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
 BROWSER_DOMAIN = "seraph.browser.v1"
+# The optional adapter interfaces (#1209, design #1026 §2): the observer
+# (``seraph-edge``) and channel (``seraph-channels``) interfaces. Both are
+# ``required: false``: a failure degrades only their adapters, never the tree
+# (``runtime_plugins.adapters``). They are adapters, not capability seams, so
+# they are not in ``CAPABILITY_SEAM_DOMAINS``.
+OBSERVER_DOMAIN = "seraph.observer.v1"
+CHANNELS_DOMAIN = "seraph.channels.v1"
+ADAPTER_DOMAINS = (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
 OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     BROWSER_DOMAIN: "1327",
+    OBSERVER_DOMAIN: "1209",
+    CHANNELS_DOMAIN: "1209",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:

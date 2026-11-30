@@ -241,11 +241,15 @@ async def client(app, async_db, monkeypatch):
     from src.runtime_plugins.bridge import cordis_host
     from src.runtime_plugins.interfaces import interface_gate
     await interface_gate.attach(cordis_host, bundles=None, audit=False)
+    # #1209: and through the optional observer/channel adapter gate, legacy owners active.
+    from src.runtime_plugins.adapters import adapter_gate
+    await adapter_gate.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        adapter_gate.detach()
         interface_gate.detach()
 
 

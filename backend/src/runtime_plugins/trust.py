@@ -65,8 +65,8 @@ def is_pinned_domain(runtime_domain: str) -> bool:
 
 
 # ADR-036 §5: the bundle each runtime domain ends up in (its 20, plus the
-# vault row #1199 added under §3, the four #1208 interface rows and the
-# capability seam rows).
+# vault row #1199 added under §3, the four #1208 interface rows, the
+# capability seam rows and the two #1209 adapter rows).
 DOMAIN_BUNDLES = {
     "seraph.state.v1": TRUST_BUNDLE, "seraph.authority.v1": TRUST_BUNDLE, "seraph.audit.v1": TRUST_BUNDLE,
     "seraph.tasks.v1": TRUST_BUNDLE, "seraph.inference.v1": TRUST_BUNDLE, "seraph.vault.v1": TRUST_BUNDLE,
@@ -84,6 +84,10 @@ DOMAIN_BUNDLES = {
     "seraph.websocket.v1": "seraph-cockpit",
     # ADR-036 §5 capability seams (one slice each): the browser seam (#1327).
     "seraph.browser.v1": "seraph-capabilities",
+    # #1209 optional adapter interfaces (design #1026 §2): the consented-context
+    # edge (ADR-008) and paired channels; app bundles a profile may drop.
+    # Listed in ADR-036 §4 bundle order (channels before edge), as the dump groups them.
+    "seraph.channels.v1": "seraph-channels", "seraph.observer.v1": "seraph-edge",
 }
 
 

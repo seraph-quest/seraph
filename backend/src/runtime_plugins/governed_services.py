@@ -585,6 +585,9 @@ async def execute_native_connection_operation(*, operator, operation: str, argum
         raise NativeServiceBlocked("native_adapter_send_route_required" if operation == SEND_OPERATION
                                    else "native_adapter_scope_changed")
     arguments = validate_adapter_arguments(operation, arguments)
+    # #1333: a closed capability seam refuses before any governed job is admitted.
+    from .bound_adapters import require_operation_seam
+    require_operation_seam(operation)
     try:
         # Lazy retention sweep (bounded, this owner only); the scheduler sweeps periodically too.
         from src.work_board.contracts import WorkBoardOwner

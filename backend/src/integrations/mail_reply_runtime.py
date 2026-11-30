@@ -124,7 +124,10 @@ async def admit(operator, *, kind, request_uuid, goal_id, goal_revision, inputs,
         priority=priority, resource_claims=("mail-read",), declared_authority=declared,
         deadline_at=now()+timedelta(seconds=120), max_attempts=1, max_outstanding_jobs=1,
         run_fingerprint=digest(inputs), budget_microusd=0, budget_digest=digest({"budget_microusd": 0}))
-    admitted = await durable_job_repository.admit_job(spec)
+    # #1333: the mail capability seam decides inside the admission insert, the
+    # last step before it commits; the exact replay above is answered before it.
+    from src.runtime_plugins.mail_seam import admission_check
+    admitted = await durable_job_repository.admit_job(spec, admission_authority_check=admission_check)
     # Preserve the generic redacted argument projection. Bind this fixed,
     # body-free input on the SAME canonical run before it can be queued.
     async with writer() as db:
@@ -644,9 +647,15 @@ async def decide(operator, ident, *, decision, expected_digest):
     return await snapshot(operator, ident)
 
 
-async def execute(operator, ident, *, report=None, **boundary):
+async def execute(operator, ident, *, report=None, seam_admitted=False, **boundary):
     """``report`` (optional) learns whether THIS call claimed the send-once intent and under
-    which fence, so a caller never mistakes another caller's send for its own (#1092)."""
+    which fence, so a caller never mistakes another caller's send for its own (#1092).
+
+    #1333: the mail seam decides at entry (before the lease, any contact or the
+    approval) and again inside the send-once intent writer, immediately before the
+    approval is consumed; never between that intent and the POST. A caller whose own
+    commit admitted the send under the seam (the Cordis governed intent) passes
+    ``seam_admitted=True``."""
     original = await get_run(operator, ident)
     if original.status != "paused" or state(original).get("intent"):
         return await snapshot(operator, ident)  # Receipt-first replay, never another POST.
@@ -655,6 +664,9 @@ async def execute(operator, ident, *, report=None, **boundary):
         approval = await db.get(ApprovalRequest, state(original)["preview"]["approval_id"])
         if approval is None or approval.status != "approved":
             fail("approval_required")
+    if not seam_admitted:
+        from src.runtime_plugins.mail_seam import require as require_mail_seam
+        require_mail_seam()  # the reply stays paused and its approval unspent
     # Stage the actual immutable encrypted preview before claiming any writer.
     ref = state(original)["private_artifacts"]["preview"]
     private = await asyncio.to_thread(read_private_draft, ref["path"], ref["digest"])
@@ -686,7 +698,8 @@ async def execute(operator, ident, *, report=None, **boundary):
                 "account_digest": digest(account), "preview_artifact": ref}
             async with writer() as db:
                 run = await get_run(operator, ident, db=db)
-                claimed = await claim_intent(db, operator, run, lease=lease, intent=intent, approval_id=intent["approval_id"])
+                claimed = await claim_intent(db, operator, run, lease=lease, intent=intent, approval_id=intent["approval_id"],
+                                             seam_admitted=seam_admitted)
             if report is not None and claimed:
                 report.update(intent_claimed=True, fencing_token=lease.fencing_token, intent_digest=digest(intent))
             # Fresh pure canonical authority is checked in Contacts.before,

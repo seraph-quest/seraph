@@ -85,7 +85,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
     "seraph.repository.v1": "seraph-capabilities", "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.external-adapters.v1": "seraph-capabilities",
-    "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
+    "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
     None: None,
 })
@@ -97,7 +97,6 @@ GAP_OWNERS = MappingProxyType({
     "#1328": "repository capability seam",
     "#1329": "sandbox, process and tool-package capability seam",
     "#1331": "MCP external-adapter seam",
-    "#1333": "mail capability seam",
     "#1334": "calendar capability seam",
     "#1335": "GitHub capability seam",
 })
@@ -456,6 +455,18 @@ OWNERS = (*OWNERS,
         f"{_LS}documents_seam.begin]": "lifespan_step",
         f"{_LS}documents_seam.attach]": "lifespan_step",
         f"{_LS}documents_seam.detach]": "lifespan_step"}),
+    # #1333 (ADR-036 §5): the mail capability seam. Every new Gmail source read
+    # and exact-reply identity, preview, send and observation is admitted only
+    # while it is active (``runtime_plugins.mail_seam``); connections keeps only
+    # the credential references and its own sync service.
+    *_owned("seraph.mail.v1", _CAP, {
+        **{f"src.integrations.mail_reply_runtime:{name}": "thread" for name in (
+            "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot")},
+        "src.integrations.mail_reply_runtime:run_owned": "background_task",
+        "src.integrations.gmail_controls:run_mail_source_control": "thread",
+        f"{_LS}mail_seam.begin]": "lifespan_step",
+        f"{_LS}mail_seam.attach]": "lifespan_step",
+        f"{_LS}mail_seam.detach]": "lifespan_step"}),
 )
 
 GAPS: tuple[Gap, ...] = (
@@ -526,11 +537,6 @@ GAPS: tuple[Gap, ...] = (
            "src.tools.mcp_manager:MCPManager._run_async": "thread"}),
     # ADR-036 §4 puts mail, calendar and GitHub in seraph-capabilities; these
     # owned executors are not the connections domain's credential references.
-    *_gap("seraph.mail.v1", _CAP, "#1333", "mail read/reply execution has no seam or domain row yet",
-          {**{f"src.integrations.mail_reply_runtime:{name}": "thread" for name in (
-               "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot")},
-           "src.integrations.mail_reply_runtime:run_owned": "background_task",
-           "src.integrations.gmail_controls:run_mail_source_control": "thread"}),
     *_gap("seraph.calendar.v1", _CAP, "#1334", "calendar reschedule execution has no seam or domain row yet",
           {**{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
                "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},

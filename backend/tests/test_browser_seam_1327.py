@@ -91,7 +91,7 @@ def test_a_post_1208_install_gains_one_audited_browser_row_once(tmp_path):
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
         before = connection.execute(text("SELECT * FROM runtime_composition_states ORDER BY runtime_domain")).all()
     with engine.begin() as connection:
-        # Every optional domain (#1327 browser, #1209 observer and channels, #1330 documents) is added in one run.
+        # Every optional domain (#1327 browser, #1209 observer and channels, #1330 documents, #1333 mail) is added in one run.
         assert introduce_optional_domains_sync(connection) == list(OPTIONAL_DOMAINS)
     with engine.begin() as connection:
         assert introduce_optional_domains_sync(connection) == []  # idempotent: audited once
@@ -112,8 +112,8 @@ def test_a_post_1208_install_gains_one_audited_browser_row_once(tmp_path):
 
 # A synthetic additive configuration over real domains, so the order-independence
 # property is also exercised over a different base and set of three optional domains.
-# The "real" configuration holds the #1330 documents row in its base: documents
-# tests its own introduction directly, so it never doubles this run.
+# The "real" configuration holds the #1330 documents and #1333 mail rows in its base:
+# each tests its own introduction directly, so the run never doubles per seam.
 _SYNTHETIC_ADDITIVE = {"seraph.http.v1": "9001", "seraph.websocket.v1": "9002", BROWSER_DOMAIN: "1327"}
 _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not in _SYNTHETIC_ADDITIVE)
 
@@ -122,9 +122,10 @@ _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not 
 def test_every_subset_of_optional_rows_converges_in_one_run_and_a_second_adds_nothing(tmp_path, config):
     from itertools import combinations
     if config == "real":
-        from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN
-        base = (*PRE_OPTIONAL_DOMAINS, DOCUMENTS_DOMAIN)
-        additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items() if domain != DOCUMENTS_DOMAIN}
+        from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, MAIL_DOMAIN
+        direct = (DOCUMENTS_DOMAIN, MAIL_DOMAIN)
+        base = (*PRE_OPTIONAL_DOMAINS, *direct)
+        additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items() if domain not in direct}
     else:
         base, additive = _SYNTHETIC_BASE, _SYNTHETIC_ADDITIVE
     subsets = [combo for size in range(len(additive) + 1) for combo in combinations(additive, size)]

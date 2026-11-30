@@ -39,6 +39,20 @@ SEND_IN_DOUBT = frozenset({"mail_reply_send_in_doubt", "native_adapter_send_unve
 RESULT_TTL = timedelta(hours=24)
 MAX_RESULT_BYTES = 64 * 1024
 _TEXT_FIELDS = ("summary", "location", "description", "attendees")
+
+
+def require_operation_seam(operation: str) -> None:
+    """Refuse (``NativeServiceBlocked``) an operation whose capability seam is not active (#1333).
+
+    Each seam module lists the operations it admits in ``ADAPTER_OPERATIONS``;
+    the calendar seam (#1334) adds its module to this tuple.
+    """
+    from . import mail_seam
+    for module in (mail_seam,):
+        if operation in module.ADAPTER_OPERATIONS:
+            module.require_native()
+
+
 _REF = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
 _REASON = re.compile(r"[a-z0-9_]{1,96}\Z")
 # Plaintext handoff to the Python caller of this exact governed job, popped once
@@ -274,7 +288,7 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
             from src.api.mail import read_bound_message
             payload = await read_bound_message(owner, arguments["message_binding_id"],
                                                _message_read(arguments, request_uuid="cordis:" + run.run_identity),
-                                               outer_check=outer_check)
+                                               outer_check=outer_check, seam_admitted=True)
             text = await _redacted_value({"subject": payload["subject"], "plain_text": payload["plain_text"]})
             item = _provenance("mail:" + payload["message_key"], text, {
                 "message_key": payload["message_key"], "thread_key": payload["thread_key"],
@@ -321,7 +335,8 @@ async def _send(run, arguments, outer_check) -> tuple[dict, dict]:
     report: dict = {}
     await outer_check()
     try:
-        await runtime.run_owned(operator, ident, lambda: runtime.execute(operator, ident, report=report))
+        await runtime.run_owned(operator, ident, lambda: runtime.execute(operator, ident, report=report,
+                                                                         seam_admitted=True))
     except asyncio.CancelledError as exc:
         # The owner's own cancel (not ours) after the send-once intent is in doubt too.
         task = asyncio.current_task()
@@ -381,6 +396,9 @@ async def dispatch_adapter(dispatcher, frame, payload, scope):
         context = read_context(run)
         if context["operations"] or context["result"] is not None:
             raise NativeServiceBlocked("native_governed_replay_denied")
+        # #1333: the capability seam decides here, after the last await and before
+        # the intent commits; past this commit the owner runs as admitted work.
+        require_operation_seam(candidate["operation"])
         context["operations"].append({"op": "intent", "method": method, "call_ref": frame["request_id"],
                                       "no_learning": True})
         intent = {"effect_id": "cordis-governed:" + run.run_identity, "receipt_kind": "effect",

@@ -474,7 +474,10 @@ def _error(exc: Exception, *, default_code: str = "mail_internal_error") -> HTTP
     message = str(exc)[:500] if isinstance(exc, (GmailReadError, BoardError)) else "Mail operation failed"
     status = int(getattr(exc, "status_code", 500) or 500)
     recovery = getattr(exc, "recovery_action", None)
-    return HTTPException(status_code=status, detail={"code": code, "message": message, "recovery_action": recovery})
+    # #1333: a refused mail admission also names its seam's domain, state and reason.
+    extra = getattr(exc, "extra", None) if code == "mail_capability_unavailable" else None
+    return HTTPException(status_code=status, detail={"code": code, "message": message, "recovery_action": recovery,
+                                                     **(extra if isinstance(extra, dict) else {})})
 
 
 def _credential_value_allowed(value: str) -> bool:
@@ -2192,7 +2195,8 @@ async def preflight_bound_message(owner: WorkBoardOwner, message_binding_id: str
 
 
 async def read_bound_message(owner: WorkBoardOwner, message_binding_id: str, body: MessageRead, *,
-                             outer_check: Callable[[], Awaitable[None]] | None = None) -> dict[str, Any]:
+                             outer_check: Callable[[], Awaitable[None]] | None = None,
+                             seam_admitted: bool = False) -> dict[str, Any]:
     """One bounded, consented Gmail body read through the durable mail source control.
 
     The HTTP route and the Cordis bound adapter (#1092) share this owner; ``outer_check``
@@ -2298,7 +2302,7 @@ async def read_bound_message(owner: WorkBoardOwner, message_binding_id: str, bod
 
     if outer_check is not None:
         await outer_check()
-    payload = await run_mail_source_control(control_request, execute)
+    payload = await run_mail_source_control(control_request, execute, seam_admitted=seam_admitted)
     return {**payload, "control_job_id": control_request.job_id}
 
 
@@ -3125,6 +3129,9 @@ async def cordis_execute_reply_send(request: Request, job_id: str):
             raise HTTPException(status_code=409, detail={"code": exc.reason_code,
                                                          "message": "This reply cannot be sent through Cordis; nothing was approved.",
                                                          "recovery_action": "reload_reply_send"}) from exc
+        # #1333: a closed mail seam refuses before the decision, so nothing is approved.
+        from src.runtime_plugins.mail_seam import require as require_mail_seam
+        require_mail_seam()
         try:
             await runtime.decide(operator, job_id, decision=body.decision, expected_digest=body.expected_digest)
         except ValueError as exc:

@@ -1530,10 +1530,11 @@ The gaps, by planned owner:
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
 - the `seraph-capabilities` seams: repository (#1328), sandbox, process and
-  tool packages (#1329), MCP adapters (#1331), mail (#1333), calendar (#1334)
-  and GitHub (#1335). Since #1327 the browser rows are `OWNERS` of the
-  `seraph.browser.v1` capability seam, and since #1330 the documents rows of
-  `seraph.documents.v1` (below).
+  tool packages (#1329), MCP adapters (#1331), calendar (#1334) and GitHub
+  (#1335). Since #1327 the browser rows are `OWNERS` of the
+  `seraph.browser.v1` capability seam, since #1330 the documents rows of
+  `seraph.documents.v1`, and since #1333 the mail rows of `seraph.mail.v1`
+  (below).
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1919,7 +1920,9 @@ cockpit-wide interface banner.
 
 **Not yet built:** the Gmail and Calendar watchers (governed mail watches and
 the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
-executors stay on the #1333 and #1334 seams. Owned by `seraph.observer.v1` in
+executors stay with the scheduler. The #1333 mail seam does not gate the
+governed Gmail metadata watch scan (see the mail seam section); calendar is
+#1334. Owned by `seraph.observer.v1` in
 the inventory but **not yet gated** (#1360): the calendar context source
 (`gather_calendar`), `ContextManager.refresh` and the lifespan's context-manager
 refresh and mode-loading steps, and the screen retention job (`screen_cleanup`);
@@ -1987,6 +1990,58 @@ seam closed (`capability_not_activated`). The boot cutover never moves it
 plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
 timer, store or execution) and `required: false` in `profile.json`, so a
 composition without it still starts.
+
+### Mail capability seam (#1333)
+
+ADR-036 §5. `seraph.mail.v1` is the mail capability seam on the shared #1327
+pattern (`runtime_plugins.capability_seams`): an optional `seraph-capabilities`
+domain that admits new mail work. Its row is added by the additive
+optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1333"`,
+last in the optional order) as its legacy owner, audited, and changes no
+existing row. `seraph.connections.v1` keeps only the connection and credential
+references and its own sync service.
+
+**Service definition, providers and consumers** (`runtime_plugins/mail_seam.py`):
+
+| Role | Provider (unchanged Python mechanism) | Admission point |
+| --- | --- | --- |
+| `read` | `gmail_controls.run_mail_source_control` behind connection verify, label refresh, message scan and bound message read | inside the durable job's admission insert (`admit_job`'s `admission_authority_check`, after its last await); an exact replay is answered before it |
+| `reply` | `mail_reply_runtime.verify_pair`, `preview`, `observe` | the same in-insert check in `mail_reply_runtime.admit` |
+| `reply` (send) | `mail_reply_runtime.execute` | at entry, before the lease, any contact or the approval (the reply stays paused, its approval unspent), and inside the send-once intent writer (`mail_reply_send.claim_intent`), after its last await and immediately before the exact approval is consumed |
+| Cordis `gmail.read_message`, `gmail.send_reviewed_reply` | the same owners through `connections.invokeBoundAdapter` | before the governed job is admitted (`execute_native_connection_operation`) and inside the governed intent writer (`bound_adapters.dispatch_adapter`); the inner owner then runs as admitted work (`seam_admitted=True`) and never re-decides |
+
+**Admission semantics** (as the repository and documents seams): the seam
+decides once, as the last step before the commit that admits the work, inside
+that transaction. There is no separate mail outbox: the send-once intent is the
+at-most-once admission of a send, and nothing checks the seam between that
+intent and the Gmail POST. A refusal therefore never spends an approval, holds
+capacity, quarantines anything or leaves an unknown external effect. Work past
+its admitting commit runs to its end even if the seam closes later.
+
+A refused admission is a 503 `GmailReadError("mail_capability_unavailable")`
+whose route detail also carries `domain`, `state` and `reason`
+(`NativeServiceBlocked("mail_capability_unavailable")` for Cordis). The
+`/api/capabilities/mail/*` routes answer the shared typed 503 through
+`CapabilitySeamMiddleware`, except every `GET`, connection and reply-profile
+setup and revocation, consent create/model-consent/revoke, the reply approval
+decision and cancel, and the routes other domains own: reply draft tasks
+(`seraph.dispatch.v1`), watches (`seraph.scheduler.v1`) and connection sync
+(`seraph.connections.v1`) (`EXEMPT_ROUTES`). The Cordis send route also checks
+the seam before it records the approval decision.
+
+Not gated by this seam (owned elsewhere, unchanged): the WorkBoard reply draft
+preparation, the governed Gmail metadata watch scan, connection sync and the
+end-of-day report email. There are no mail agent tools, so no tool list
+changes.
+
+**Activation** is the shared seam's: no provider hook (the runtime has no
+process-lifetime start or stop step), closed by `mail_seam.begin()` at the
+lifespan's start, attached after the documents seam under the booted profile's
+bundles, refreshed on an operator transition, detached at shutdown. The boot
+cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+(`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
+Authority stays with `seraph-trust`: consent, exact approvals, the send-once
+intent, fencing and the audit trail are unchanged.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

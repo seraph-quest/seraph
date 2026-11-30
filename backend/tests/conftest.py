@@ -248,11 +248,15 @@ async def client(app, async_db, monkeypatch):
     # route and launch runs through its (legacy, active) owner.
     from src.runtime_plugins.documents import documents_seam
     await documents_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1333: and the mail seam, so every mail route and admission runs through its legacy owner.
+    from src.runtime_plugins.mail_seam import mail_seam
+    await mail_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        await mail_seam.detach()
         await documents_seam.detach()
         adapter_gate.detach()
         interface_gate.detach()

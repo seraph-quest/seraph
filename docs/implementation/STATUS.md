@@ -408,9 +408,10 @@ owner contradicts the catalogues. Partial because:
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
   issue: a later A3.3 slice (#1211) or a capability seam issue (#1328
-  repository, #1329 sandbox, #1331 MCP adapters, #1333 mail, #1334 calendar,
-  #1335 GitHub). #1327 moved the browser rows to the `seraph.browser.v1`
-  capability seam and #1330 the documents rows to `seraph.documents.v1`.
+  repository, #1329 sandbox, #1331 MCP adapters, #1334 calendar, #1335
+  GitHub). #1327 moved the browser rows to the `seraph.browser.v1` capability
+  seam, #1330 the documents rows to `seraph.documents.v1` and #1333 the mail
+  rows to `seraph.mail.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -639,6 +640,50 @@ readiness-only Cordis plugin is `required: false`. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#documents-capability-seam-1330).
+
+**Mail capability seam** from
+[#1333](https://github.com/seraph-quest/seraph/issues/1333) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. One optional `seraph-capabilities` owner row, `seraph.mail.v1`,
+added once, audited, by the additive optional-domain rule, and one
+`CapabilitySeam` in `runtime_plugins/mail_seam.py` on the shared pattern. All
+eight mail rows of the #1205 source inventory (the Gmail source control and the
+exact-reply runtime) are owned by it; no mail gap remains. The `read` and
+`reply` providers stay the unchanged Python mechanism. The seam decides once, as
+the last step before the admitting commit and inside its transaction: the
+durable job's admission insert for source reads, pair verification, preview and
+observation; the send-once intent writer, immediately before the exact approval
+is consumed, for a send (with an extra entry check that leaves the reply paused
+and approved); and the governed intent writer for Cordis `gmail.*` operations.
+There is no separate mail outbox: the send-once intent is the at-most-once
+admission, and nothing is checked between it and the Gmail POST. When the seam
+is not active:
+- the Gmail-contacting `/api/capabilities/mail/*` routes answer the shared typed
+  503; reads, setup, consent, approval decision, cancel, revocation and the
+  routes other domains own keep serving;
+- new mail work is refused with a typed 503 `mail_capability_unavailable` before
+  any job, lease, approval use, intent or Gmail contact; an exact replay of
+  admitted work still answers.
+
+Consent, exact approvals, at-most-once execution and audit are unchanged. The
+boot cutover never moves the domain; the readiness-only Cordis plugin is
+`required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- admitted work is not interrupted by a later seam loss;
+- a send whose seam closes during its pre-send reads (after the entry check) is
+  refused inside the intent writer and ends `blocked` with its approval
+  unconsumed; its contact budget is spent, so the operator prepares a new
+  preview;
+- a read-only observation of an unknown send is also refused while the seam is
+  down (the unknown effect stays recorded for later recovery);
+- the WorkBoard reply draft preparation, the governed Gmail metadata watch scan,
+  connection sync and the end-of-day report email are owned by other domains
+  and not gated by this seam;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#mail-capability-seam-1333).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

@@ -189,6 +189,12 @@
       "required": true,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.documents.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

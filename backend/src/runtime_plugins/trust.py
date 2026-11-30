@@ -81,6 +81,8 @@ DOMAIN_BUNDLES = {
     "seraph.python-host.v1": TRUST_BUNDLE,
     "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
     "seraph.websocket.v1": "seraph-cockpit",
+    # #1330: the optional documents capability seam (ADR-036 §4).
+    "seraph.documents.v1": "seraph-capabilities",
 }
 
 

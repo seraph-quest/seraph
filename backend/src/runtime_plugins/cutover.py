@@ -104,6 +104,11 @@ register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v
 register_cutover_domain("seraph.settings.v1")
 register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
 register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
+# #1330: the documents capability seam. Operator-only for the same reason as
+# the interfaces: its Cordis plugin only reports readiness, the Python
+# providers run the same mechanism under either owner, and an automatic
+# cutover would let a stale or crashed child block every document launch.
+register_cutover_domain("seraph.documents.v1")
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -184,7 +189,8 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1"})
 # #1208: manifest domains the boot cutover never moves, neither a first cutover
 # nor completing or refreshing an operator's; only an explicit operator
 # transition changes their owner.
-OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"})
+OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
+                                   "seraph.documents.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

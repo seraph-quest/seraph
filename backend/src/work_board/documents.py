@@ -300,9 +300,14 @@ class DocumentService:
         except (OSError, ValueError, TimeoutError):
             self._upload_profile = None
         self._started = True
+        # #1330: the read provider of the documents seam (status only).
+        from src.runtime_plugins.documents import documents_seam
+        documents_seam.provide(self)
 
     async def stop(self):
         self._started = False
+        from src.runtime_plugins.documents import documents_seam
+        documents_seam.withdraw(self)
         if self._upload_profile is not None: self._upload_profile["active"] = False
         self._upload_profile = None
         for process in tuple(self._processes):
@@ -316,6 +321,9 @@ class DocumentService:
     async def parse(self, raw: bytes, request: DocumentReadInput, *, timeout=35, witness_directory=None, binding=None, on_ready=None, absolute_deadline=None):
         if not self._started:
             raise BoardError("document_service_inactive", "Start the managed document service", status_code=503)
+        # #1330: a new read child launches only while the documents seam is active.
+        from src.runtime_plugins.documents import documents_seam
+        documents_seam.require()
         if self._capacity.locked():
             raise BoardError("document_parser_capacity_held", "Another local parser holds capacity; retry after cleanup", status_code=409)
         async with self._capacity:
@@ -517,7 +525,7 @@ class DocumentService:
             result = {"status": "blocked", "reason": "document_output_cleanup_required",
                 "cleanup": "wait_reaped", "no_learning": True, "provider_contacts": 0}
         except BoardError as exc:
-            if exc.code not in {"document_parser_not_started", "document_service_inactive", "document_parser_capacity_held", "document_source_size_exceeded"}:
+            if exc.code not in {"document_parser_not_started", "document_service_inactive", "document_parser_capacity_held", "document_source_size_exceeded", "documents_capability_unavailable"}:
                 raise
             result = {"status": "blocked", "reason": exc.code,
                 "cleanup": "not_launched", "no_learning": True, "provider_contacts": 0}

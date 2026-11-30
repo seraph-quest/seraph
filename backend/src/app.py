@@ -582,6 +582,17 @@ async def _interface_runtime_or_unavailable() -> dict:
                 "reason": "interface_runtime_status_unavailable"}
 
 
+async def _documents_runtime_or_unavailable() -> dict:
+    """Documents capability seam activation (#1330); never fails the status read."""
+    try:
+        from src.runtime_plugins.documents import documents_runtime_status
+        return await documents_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Documents runtime status unavailable", exc_info=True)
+        return {"managed": None, "domain": "seraph.documents.v1", "state": None,
+                "reason": "documents_runtime_status_unavailable"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.runtime_plugins.profiles import CompositionProfileInvalid, boot_profile, recovery_text, release_profile
@@ -915,8 +926,18 @@ async def _lifespan_services(app: FastAPI):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
+                    # #1330: the optional documents seam activates under the same boot proof and
+                    # the booted profile's bundles; a block degrades only document launches.
+                    from src.runtime_plugins.documents import documents_seam
+                    documents = await documents_seam.attach(
+                        cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                    if documents.get("state") != "active":
+                        logging.getLogger(__name__).warning("Documents seam: %s (%s)", documents["state"],
+                                                            documents.get("reason"))
                     yield
                 finally:
+                    from src.runtime_plugins.documents import documents_seam
+                    documents_seam.detach()
                     from src.runtime_plugins.interfaces import interface_gate
                     interface_gate.detach()
                     session_manager.bind_task_continuity(None)
@@ -1091,6 +1112,8 @@ def create_app() -> FastAPI:
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
             # Which interface domains serve their routes, and why not (#1208).
             "interface_runtime": await _interface_runtime_or_unavailable(),
+            # Whether the optional documents capability seam may launch document children (#1330).
+            "documents_runtime": await _documents_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),
             # Keep the historical key for API consumers while exposing the

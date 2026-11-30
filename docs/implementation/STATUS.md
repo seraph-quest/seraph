@@ -407,8 +407,8 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains). Every gap cites a tracked
   issue: a later A3.3 slice (#1209, #1211) or a capability seam issue (#1327 browser,
-  #1328 repository, #1329 sandbox, #1330 documents, #1331 MCP adapters,
-  #1333 mail, #1334 calendar, #1335 GitHub).
+  #1328 repository, #1329 sandbox, #1331 MCP adapters, #1333 mail,
+  #1334 calendar, #1335 GitHub). The documents rows are owned since #1330.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -488,6 +488,37 @@ composition API have their own tests. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#interface-domains-1208).
+
+**Documents capability seam** from
+[#1330](https://github.com/seraph-quest/seraph/issues/1330) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. One optional `seraph-capabilities` owner row,
+`seraph.documents.v1`, is added once, audited, onto the exact post-#1208
+inventory. Every documents row of the #1205 source inventory is owned by it
+(no documents gap remains). `runtime_plugins/documents.py` defines the seam:
+the `read`, `compare` and `render` provider roles stay the unchanged Python
+mechanism, and each new launch asks the seam first (read and compare before
+any capacity, claim or child; the document task tools are not offered, so a
+render invocation is refused before contact). The seam is attached after the
+interface gate under the booted profile's bundles, and a blocked seam answers a
+typed 503 `documents_capability_unavailable` with its reason and fix. Recovery,
+reap and cleanup never ask it, and at-most-once execution, consent and audit
+are unchanged. The boot cutover never moves the domain; the readiness-only
+Cordis plugin is `required: false`. `/api/runtime/status` reports
+`documents_runtime`. The existing document suites run through the attached seam
+with the legacy owner active; their macOS confinement failures are the same set
+as on `develop`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- the `DocumentService` lifecycle is still started by the `/documents` router
+  lifespan, and the upload-profile probe runs whatever the seam says;
+- the seam has no cockpit control of its own beyond the composition API and
+  runtime status, and a live owner transition does not drain a child that is
+  already running (only new launches switch);
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#documents-capability-seam-1330).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

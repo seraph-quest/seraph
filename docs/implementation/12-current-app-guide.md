@@ -1529,8 +1529,9 @@ The gaps, by planned owner:
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
 - the `seraph-capabilities` seams: browser (#1327), repository (#1328),
-  sandbox, process and tool packages (#1329), documents (#1330), MCP adapters
-  (#1331), mail (#1333), calendar (#1334) and GitHub (#1335).
+  sandbox, process and tool packages (#1329), MCP adapters (#1331), mail
+  (#1333), calendar (#1334) and GitHub (#1335). The documents rows are owned
+  by `seraph.documents.v1` since #1330 (below).
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1741,6 +1742,47 @@ management-only fallback); Node does not spawn the worker (#1210); uvicorn still
 loads profile settings whatever the profile (#1211); an open WebSocket is not
 closed when its domain deactivates; a live transition does not drain in-flight
 requests; and the Cordis child still composes every plugin under `headless`.
+
+### Documents capability seam (#1330)
+
+ADR-036 §4/§5. `seraph.documents.v1` is an optional `seraph-capabilities`
+domain that owns the local document runtime. It joins the inventory through the
+next chained exact-prefix step (`ownership.introduce_documents_domain_sync`):
+it runs only on the exact post-#1208 set, inserts the row as its legacy owner
+(epoch 1, fixed legacy digest, `ready`, provider `python`) with one
+`runtime_composition_domain_introduced` audit event (`introduced_by: "1330"`),
+and changes no existing row. An older binary rejects the row (forward-only).
+
+**Service definition, providers and consumers** (`runtime_plugins/documents.py`):
+
+| Role | Provider (unchanged Python mechanism) | Consumer check |
+| --- | --- | --- |
+| `read` | `DocumentService.parse` and the confined read child | `documents_seam.require()` before the capacity lock or any child; `read()` records the existing `blocked`/`not_launched` outcome |
+| `compare` | `document_compare_native.execute`, its supervisor and compare child | `require()` after admission and before any claim, `document-capacity` checkpoint or child |
+| `render` | `document_build_native.invoke`, the build child under the same supervisor | the `document_prepare` and `document_build` task tools are not offered, so `begin_invocation` refuses before any task or Unknown witness |
+
+`DocumentService` registers itself as the read provider while it is started
+(status only). Recovery, reap, cleanup, readback and stop paths never ask the
+seam, so losing it never strands a child that already runs. Authority stays
+with `seraph-trust` and the existing document owners: consent, grants, fencing,
+at-most-once execution and the audit trail are unchanged.
+
+**Activation** follows the interface gate: the lifespan attaches
+`documents_seam` right after `interface_gate` with the booted profile's
+bundles. It is active when the profile selects `seraph-capabilities` (every
+reviewed profile does), the owner row is `ready` (an unseeded inventory counts
+as its legacy owner), and for a `cordis` owner the running child proves the
+plugin digest on every check. A blocked launch raises
+`BoardError("documents_capability_unavailable", status_code=503)` with
+`domain`, `state`, `reason` and `recovery_action`. An unattached seam (host
+CLIs, a bare `create_app()`) lets every launch through. `/api/runtime/status`
+reports `documents_runtime`; an operator transition of the domain refreshes the
+seam at once. The boot cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`).
+
+**Optional.** Nothing else depends on the domain or its plugin. The Cordis
+plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
+timer, store or execution) and `required: false` in `profile.json`, so a
+composition without it still starts.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

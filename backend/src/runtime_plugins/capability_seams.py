@@ -1,44 +1,51 @@
 """Capability seams: optional ``seraph-capabilities`` domains that gate one capability (ADR-036 §5).
 
 Each capability seam (browser #1327; documents, repository and the others are
-their own slices) is one runtime domain row in ``ownership.DOMAINS`` with a
-readiness-only Cordis plugin and a retained Python provider. A seam decides
-one thing: whether its capability may run in this process now. It never grants
-authority: consent, grants, approvals, the job ledger and audit stay with the
-``seraph-trust`` services and the capability's own owners, unchanged.
+their own slices) is one optional runtime domain row in ``ownership.DOMAINS``
+with a readiness-only Cordis plugin and a retained Python provider. A seam
+decides one thing: whether its capability may run in this process now. It never
+grants authority: consent, grants, approvals, the job ledger and audit stay
+with the ``seraph-trust`` services and the capability's own owners, unchanged.
 
-A seam is **active** only while:
+**State model.** A seam is in one of four phases:
 
-* the process booted a profile whose bundles include the seam's bundle
-  (``trust.DOMAIN_BUNDLES``; no profile today drops ``seraph-capabilities``);
-* the seam's owner row is ``ready`` (an entirely unseeded inventory counts as
-  its legacy owners, as for the interface domains; a missing row in a seeded
-  inventory blocks);
-* its provider activated (``activate`` returned); a provider that raises
-  blocks only this seam with ``capability_provider_failed``; and
-* for a ``cordis`` owner, the running child still proves exactly the seam's
-  reviewed plugin digest and has the same boot nonce as the activation
-  receipt, checked on every use. A restarted or lost child blocks the seam at
-  once; there is no cache of an older proof and no timer.
+* ``unmanaged``: never attached in this process (host CLIs, a bare
+  ``create_app()`` without its lifespan, most tests). Open: the capability
+  serves exactly as before, like the unattached interface gate.
+* ``attaching``: the lifespan or an operator transition is deciding. Closed
+  (``capability_not_activated``).
+* ``attached``: decided from the owner row. Active only while the booted
+  profile selects the seam's bundle (``trust.DOMAIN_BUNDLES``), the owner row
+  is ``ready`` (an entirely unseeded inventory counts as its legacy owner), the
+  provider activated, and, for a ``cordis`` owner, the running child still
+  proves the seam's reviewed plugin digest with the same boot nonce as the
+  activation receipt, checked on every use.
+* ``detached``: after shutdown. Closed (``runtime_stopped``).
+
+**Fail closed.** ``refresh`` decides first, then publishes the block before it
+awaits any provider hook; an activation is published only after the provider
+started. Any exception on the way (an unreadable or invalid row, a provider
+that fails to start or to stop) ends in a block, never in the previous
+activation, so the gate can never stay open across a committed transition.
 
 Losing a seam degrades only its capability. Its routes answer the shared typed
 503 (``auth.middleware.typed_unavailable_body`` with ``domain``, ``state`` and
 ``recovery``; an unauthenticated request learns only ``capability_unavailable``),
-its tools return a typed error and its executors refuse before any external
+except the data-management and recovery routes a seam lists as exempt; its
+tools return a typed error and its executors refuse before any external
 effect. Core chat, settings and management never depend on a seam.
 
-Activation and deactivation each write one audit event bound to the owner
-epoch, the composition digest and (for a Cordis owner) the host boot nonce.
+Each activation, deactivation and block writes one audit event
+(``runtime_capability_seam_activated``/``_deactivated``/``_blocked``) bound to
+the owner epoch, the composition digest and, for a Cordis owner, the digest of
+the host boot nonce.
 
-A process that never attaches a seam (host CLIs, a bare ``create_app()``
-without its lifespan, most tests) serves the capability exactly as before,
-like the unattached interface gate.
-
-To add a seam: give it a domain row (``ownership.CAPABILITY_SEAM_DOMAINS``, an
-exact-prefix introduction step with ``introduce_onto_exact_inventory_sync``),
-its bundle in ``trust.DOMAIN_BUNDLES``, a readiness-only Cordis plugin, then
-``register_seam(CapabilitySeam(...))`` with its route prefixes and provider
-hooks, and call ``require``/``evaluate`` at its executors.
+To add a seam: append its domain to ``ownership.OPTIONAL_DOMAIN_INTRODUCTIONS``
+(the additive introduction rule adds its row) and ``CAPABILITY_SEAM_DOMAINS``,
+its bundle to ``trust.DOMAIN_BUNDLES``, add a readiness-only optional Cordis
+plugin, then ``register_seam(CapabilitySeam(...))`` with its route prefixes,
+exempt routes and provider hooks, attach and detach it in the lifespan, and
+call ``evaluate``/``require`` at its executors and admission.
 
 Importing this module creates nothing: no task, timer, session or file.
 """
@@ -46,15 +53,19 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
+import re
 from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
 ACTIVATED_EVENT = "runtime_capability_seam_activated"
 DEACTIVATED_EVENT = "runtime_capability_seam_deactivated"
+BLOCKED_EVENT = "runtime_capability_seam_blocked"
 UNAUTHENTICATED_CODE = "capability_unavailable"
+PHASES = ("unmanaged", "attaching", "attached", "detached")
 
 Hook = Callable[[], Awaitable[Any]]
 
@@ -71,9 +82,11 @@ def seam_recovery(capability: str, reason: str) -> tuple[str, str]:
                 "activation. Restart Seraph with the Cordis runtime built, or roll the domain back to the legacy "
                 "owner with POST /api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"}; the "
                 "legacy owner runs the same provider.")
-    if reason == "capability_provider_failed":
-        return ("restart", f"The {capability} provider failed to activate; restart Seraph. Chat and settings "
+    if reason in {"capability_provider_failed", "runtime_stopped"}:
+        return ("restart", f"The {capability} provider is not running; restart Seraph. Chat and settings "
                            "are unaffected.")
+    if reason == "capability_not_activated":
+        return ("wait_for_activation", f"{capability} is still being activated; try again once it is active.")
     if reason.startswith("capability_owner_"):
         return ("finish_owner_transition",
                 f"An owner transition of {capability} is in progress or blocked; finish it (cutover or rollback) "
@@ -121,8 +134,8 @@ class SeamActivation:
                 "provider": self.provider}
 
     def audit(self) -> dict[str, Any]:
-        return {**self.payload(), "composition_digest": self.composition_digest,
-                "boot_nonce_bound": self.boot_nonce is not None}
+        nonce = None if self.boot_nonce is None else hashlib.sha256(self.boot_nonce.encode()).hexdigest()
+        return {**self.payload(), "composition_digest": self.composition_digest, "boot_nonce_digest": nonce}
 
 
 class CapabilityUnavailable(RuntimeError):
@@ -138,22 +151,32 @@ class CapabilitySeam:
     """Process-local activation record of one capability seam."""
 
     def __init__(self, domain: str, *, capability: str, route_prefixes: tuple[str, ...] = (),
-                 activate: Hook | None = None, deactivate: Hook | None = None) -> None:
+                 exempt_routes: tuple[tuple[str, str], ...] = (), activate: Hook | None = None,
+                 deactivate: Hook | None = None) -> None:
         from .trust import DOMAIN_BUNDLES
         self.domain = domain
         self.capability = capability
         self.bundle = DOMAIN_BUNDLES[domain]
         self.route_prefixes = tuple(route_prefixes)
+        # (HTTP method, full-match path pattern): data-management and recovery
+        # routes that keep serving while the seam is down.
+        self.exempt_routes = tuple((method.upper(), re.compile(pattern)) for method, pattern in exempt_routes)
         self._activate, self._deactivate = activate, deactivate
-        self.attached = False
+        self.phase = "unmanaged"
         self.host: Any = None
         self.bundle_selected = True
         self.activation: SeamActivation | None = None
         self.block: SeamBlock | None = None
         self.provider_active = False
-        self._last_block: SeamBlock | None = None
         self._lock: asyncio.Lock | None = None
         self._audit = True
+
+    @property
+    def attached(self) -> bool:
+        return self.phase == "attached"
+
+    def _blocked(self, reason: str, state: str = "blocked") -> SeamBlock:
+        return SeamBlock(self.domain, self.capability, state, reason)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -162,89 +185,98 @@ class CapabilitySeam:
         self.host = host
         self.bundle_selected = bundles is None or self.bundle in bundles
         self._audit = audit
-        self.attached = True
-        return await self.refresh()
+        return await self.refresh(attaching=True)
 
-    async def refresh(self) -> dict[str, Any]:
-        """Re-read the owner row (after an operator transition) and start or stop the provider to match."""
+    async def refresh(self, *, attaching: bool = False) -> dict[str, Any]:
+        """Re-read the owner row and start or stop the provider to match; fails closed on any error."""
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            activation, block = await self._decide()
-            if activation is not None and not self.provider_active:
+            prior_activation = self.activation
+            # Closed while deciding: nothing serves on the previous activation from here on.
+            self.phase = "attaching"
+            self.activation, self.block = None, self._blocked("capability_not_activated")
+            try:
+                activation, block = await self._decide()
+            except Exception:  # noqa: BLE001 - an undecidable owner blocks the seam, never opens it
+                logger.warning("Capability seam %s could not be decided", self.domain, exc_info=True)
+                activation, block = None, self._blocked("composition_inventory_invalid")
+            if activation is None:
+                self.block = block
+                if self.provider_active:
+                    await self._stop_provider(prior_activation)
+            elif not self.provider_active:
                 try:
                     if self._activate is not None:
                         await self._activate()
                     self.provider_active = True
                 except Exception:  # noqa: BLE001 - a failing provider blocks only this capability
                     logger.exception("Capability seam %s provider failed to activate", self.domain)
-                    activation, block = None, SeamBlock(self.domain, self.capability, "blocked",
-                                                        "capability_provider_failed")
-            elif activation is None and self.provider_active:
-                await self._stop_provider()
-            changed = activation != self.activation
-            self.activation, self.block = activation, block
-            if changed and activation is not None:
+                    activation, self.block = None, self._blocked("capability_provider_failed")
+            if activation is not None:
+                self.activation, self.block = activation, None
+            self.phase = "attached"
+            if activation is not None and (attaching or activation != prior_activation):
                 await self._record(ACTIVATED_EVENT, {**activation.audit(), "state": "active"})
-            elif block is not None and block != self._last_block:
-                await self._record(ACTIVATED_EVENT, {"domain": self.domain, "state": block.state,
-                                                     "reason": block.reason})
-            self._last_block = block
+            elif activation is None and (attaching or prior_activation is not None):
+                await self._record(BLOCKED_EVENT, {"domain": self.domain, "state": self.block.state,
+                                                   "reason": self.block.reason})
             return self.status()
 
     async def detach(self) -> None:
-        """Stop the provider (if this boot activated it) and forget the activation."""
-        try:
-            if self.provider_active:
-                await self._stop_provider()
-        finally:
-            self.attached = False
-            self.host = None
-            self.activation, self.block = None, None
-            self._last_block = None
-            self.bundle_selected = True
+        """Close the seam (``runtime_stopped``) and stop the provider if this boot activated it."""
+        prior = self.activation
+        self.phase = "detached"
+        self.activation, self.block = None, self._blocked("runtime_stopped")
+        self.host = None
+        self.bundle_selected = True
+        if self.provider_active:
+            await self._stop_provider(prior)
 
-    async def _stop_provider(self) -> None:
-        receipt = None if self.activation is None else self.activation.audit()
+    async def _stop_provider(self, activation: SeamActivation | None) -> None:
+        """Stop the provider; the seam is already closed, and a failing stop leaves it closed."""
+        failed = False
         try:
             if self._deactivate is not None:
                 await self._deactivate()
+        except Exception:  # noqa: BLE001 - a failing stop must never reopen or crash the transition
+            failed = True
+            logger.exception("Capability seam %s provider failed to stop", self.domain)
+            if self.phase != "detached":
+                self.block = self._blocked("capability_provider_failed")
         finally:
             self.provider_active = False
-            await self._record(DEACTIVATED_EVENT, {"domain": self.domain, "activation": receipt})
+        await self._record(DEACTIVATED_EVENT, {"domain": self.domain, "clean": not failed,
+                                               "activation": None if activation is None else activation.audit()})
 
     async def _decide(self) -> tuple[SeamActivation | None, SeamBlock | None]:
         from src.db.engine import get_session
         from .ownership import (DOMAIN_PROVIDERS, CompositionBindingError, _boot_proved, _checked_row, inventory,
                                 legacy_composition_digest)
-
-        def blocked(state: str, reason: str):
-            return None, SeamBlock(self.domain, self.capability, state, reason)
-
         if not self.bundle_selected:
-            return blocked("blocked", "capability_bundle_not_selected")
+            return None, self._blocked("capability_bundle_not_selected")
         try:
             async with get_session() as db:
                 rows = await inventory(db)
+            if not rows:
+                # Never cut over: the owner is the legacy owner init_db seeds.
+                return SeamActivation(self.domain, "legacy", 1, legacy_composition_digest(self.domain),
+                                      DOMAIN_PROVIDERS[self.domain], None), None
+            row = rows.get(self.domain)
+            if row is None:
+                return None, self._blocked("composition_dependency_missing")
+            if row.state != "ready":
+                return None, self._blocked(f"capability_owner_{row.state}", row.state)
+            checked = _checked_row(row)
         except CompositionBindingError as exc:
-            return blocked("blocked", exc.reason_code)
+            return None, self._blocked(exc.reason_code)
         except Exception:  # noqa: BLE001 - an unreadable inventory blocks the seam, never opens it
             logger.warning("Capability seam %s owner row unavailable", self.domain, exc_info=True)
-            return blocked("blocked", "composition_inventory_unavailable")
-        if not rows:
-            # Never cut over: the owner is the legacy owner init_db seeds.
-            return SeamActivation(self.domain, "legacy", 1, legacy_composition_digest(self.domain),
-                                  DOMAIN_PROVIDERS[self.domain], None), None
-        row = rows.get(self.domain)
-        if row is None:
-            return blocked("blocked", "composition_dependency_missing")
-        if row.state != "ready":
-            return blocked(row.state, f"capability_owner_{row.state}")
-        checked = _checked_row(row)
+            return None, self._blocked("composition_inventory_unavailable")
         nonce = None
         if checked.owner_kind == "cordis":
             if not _boot_proved(self.domain, "cordis", checked.composition_digest, self.host):
-                return blocked("blocked", "cordis_boot_proof_missing")
+                return None, self._blocked("cordis_boot_proof_missing")
             nonce = getattr(self.host, "boot_nonce", None)
         return SeamActivation(self.domain, checked.owner_kind, checked.epoch, checked.composition_digest,
                               getattr(row, "provider", DOMAIN_PROVIDERS[self.domain]), nonce), None
@@ -253,20 +285,20 @@ class CapabilitySeam:
 
     def evaluate(self) -> SeamBlock | None:
         """``None`` when the capability may run now; else the typed block. Sync and in-memory."""
-        if not self.attached:
+        if self.phase == "unmanaged":
             return None
         if self.block is not None:
             return self.block
         activation = self.activation
-        if activation is None:
-            return SeamBlock(self.domain, self.capability, "blocked", "capability_not_activated")
+        if self.phase != "attached" or activation is None:
+            return self._blocked("capability_not_activated")
         if activation.owner_kind == "cordis":
             from .ownership import _boot_proved
             if not _boot_proved(self.domain, "cordis", activation.composition_digest, self.host):
-                return SeamBlock(self.domain, self.capability, "blocked", "cordis_boot_proof_missing")
+                return self._blocked("cordis_boot_proof_missing")
             if getattr(self.host, "boot_nonce", None) != activation.boot_nonce:
                 # The child restarted since this activation: its receipt no longer binds.
-                return SeamBlock(self.domain, self.capability, "blocked", "cordis_boot_nonce_changed")
+                return self._blocked("cordis_boot_nonce_changed")
         return None
 
     def require(self) -> None:
@@ -275,11 +307,17 @@ class CapabilitySeam:
             raise CapabilityUnavailable(block)
 
     def serves(self, path: str) -> bool:
-        return any(path.startswith(prefix) for prefix in self.route_prefixes)
+        """A prefix ending in ``/`` covers its subtree; any other names one route and its subtree."""
+        return any(path.startswith(prefix) if prefix.endswith("/") else (path == prefix or path.startswith(prefix + "/"))
+                   for prefix in self.route_prefixes)
+
+    def exempt(self, method: str, path: str) -> bool:
+        """A data-management or recovery route that keeps serving while the seam is down."""
+        return any(method.upper() == verb and pattern.fullmatch(path) for verb, pattern in self.exempt_routes)
 
     def status(self) -> dict[str, Any]:
-        base = {"domain": self.domain, "capability": self.capability, "bundle": self.bundle}
-        if not self.attached:
+        base = {"domain": self.domain, "capability": self.capability, "bundle": self.bundle, "phase": self.phase}
+        if self.phase == "unmanaged":
             return {**base, "state": "unmanaged", "reason": None, "recovery": None, "owner_kind": None,
                     "epoch": None, "provider": None}
         block = self.evaluate()
@@ -328,7 +366,7 @@ def seam_for_path(path: str) -> CapabilitySeam | None:
 async def refresh_seam(domain: str) -> None:
     """After an operator transition of ``domain``: the seam follows the new owner and epoch at once."""
     item = _SEAMS.get(domain)
-    if item is not None and item.attached:
+    if item is not None and item.phase == "attached":
         await item.refresh()
 
 
@@ -359,8 +397,9 @@ class CapabilitySeamMiddleware:
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             return await self.app(scope, receive, send)
-        item = seam_for_path(scope.get("path", ""))
-        block = None if item is None else item.evaluate()
+        path = scope.get("path", "")
+        item = seam_for_path(path)
+        block = None if item is None or item.exempt(scope.get("method", "GET"), path) else item.evaluate()
         if block is None:
             return await self.app(scope, receive, send)
         body = json.dumps(blocked_body(block, authenticated=_authenticated(scope)), separators=(",", ":")).encode()
@@ -370,6 +409,7 @@ class CapabilitySeamMiddleware:
         return None
 
 
-__all__ = ["ACTIVATED_EVENT", "DEACTIVATED_EVENT", "UNAUTHENTICATED_CODE", "CapabilitySeam",
-           "CapabilitySeamMiddleware", "CapabilityUnavailable", "SeamActivation", "SeamBlock", "blocked_body",
-           "capability_runtime_status", "refresh_seam", "register_seam", "seam", "seam_for_path", "seam_recovery"]
+__all__ = ["ACTIVATED_EVENT", "BLOCKED_EVENT", "DEACTIVATED_EVENT", "PHASES", "UNAUTHENTICATED_CODE",
+           "CapabilitySeam", "CapabilitySeamMiddleware", "CapabilityUnavailable", "SeamActivation", "SeamBlock",
+           "blocked_body", "capability_runtime_status", "refresh_seam", "register_seam", "seam", "seam_for_path",
+           "seam_recovery"]

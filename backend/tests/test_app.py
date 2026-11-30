@@ -884,6 +884,8 @@ async def test_early_lifespan_failure_releases_exact_source_owner(app, async_db,
         # so a scheduler failure never started (and so never stops) the browser runtime.
         browser.start.assert_not_awaited()
         browser.stop.assert_not_awaited()
+        from src.runtime_plugins.browser_seam import browser_seam
+        assert browser_seam.attached is False and browser_seam.provider_active is False
     else:
         host.start.assert_not_awaited()
         host.stop.assert_not_awaited()

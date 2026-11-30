@@ -18,7 +18,7 @@ from src.runtime_plugins.ownership import (
     BINDING_SCHEMA, DISPATCH_DOMAIN, DOMAIN_INTRODUCTIONS, DOMAINS, MANIFEST_VERSION, MANIFEST_VERSION_V1,
     PRE_DISPATCH_DOMAINS, PRE_STATE_DOMAINS, PRE_VAULT_DOMAINS, VAULT_DOMAIN, introduce_dispatch_domain_sync,
     introduce_vault_domain_sync, INTERFACE_DOMAINS, PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN,
-    introduce_interface_domains_sync, BROWSER_DOMAIN, PRE_BROWSER_DOMAINS, introduce_browser_domain_sync,
+    introduce_interface_domains_sync, BROWSER_DOMAIN, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
     PYTHON_HOSTED_DOMAINS, STATE_DOMAIN, CompositionBindingError, CompositionDependency, RuntimeCompositionBinding,
     bind_invocation, composition_fence_predicates, composition_writer, introduce_domains_sync,
     introduce_state_domain_sync, legacy_composition_digest, seed_legacy_inventory_sync, transition_owner)
@@ -48,10 +48,10 @@ def test_frozen_domain_and_manifest_tables():
     # #1199: the pinned credential vault is the next chained exact-prefix step.
     assert PRE_INTERFACE_DOMAINS == (*PRE_VAULT_DOMAINS, VAULT_DOMAIN) and len(PRE_INTERFACE_DOMAINS) == 21
     # #1208: the pinned provider host and the three interface domains are the next step.
-    assert PRE_BROWSER_DOMAINS == (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
-    assert len(PRE_BROWSER_DOMAINS) == 25
-    # #1327: the browser capability seam is the next step.
-    assert DOMAINS == (*PRE_BROWSER_DOMAINS, BROWSER_DOMAIN) and len(DOMAINS) == 26
+    assert PRE_OPTIONAL_DOMAINS == (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
+    assert len(PRE_OPTIONAL_DOMAINS) == 25
+    # #1327: the optional domains (the browser capability seam first) follow, added by one additive rule.
+    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN) and len(DOMAINS) == 26
     assert STATE_DOMAIN not in PRE_STATE_DOMAINS and STATE_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert DISPATCH_DOMAIN not in PRE_DISPATCH_DOMAINS and DISPATCH_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert VAULT_DOMAIN not in PRE_VAULT_DOMAINS and VAULT_DOMAIN not in DOMAIN_INTRODUCTIONS
@@ -189,11 +189,11 @@ def _rows(engine):
 
 def _upgrade(connection):
     """``init_db``'s order: seed, #1020 introductions, state, dispatch (#1025), vault (#1199), interfaces (#1208),
-    then the browser seam (#1327)."""
+    then the optional domains (#1327)."""
     return (seed_legacy_inventory_sync(connection), introduce_domains_sync(connection),
             introduce_state_domain_sync(connection), introduce_dispatch_domain_sync(connection),
             introduce_vault_domain_sync(connection), introduce_interface_domains_sync(connection),
-            introduce_browser_domain_sync(connection))
+            introduce_optional_domains_sync(connection))
 
 
 def test_exact_pre_a31_inventory_gains_one_state_row_and_audit_event(tmp_path):

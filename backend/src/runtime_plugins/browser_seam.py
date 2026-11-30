@@ -13,8 +13,12 @@ through the consumers below.
 
 Consumers, each gated on the seam (a never-attached seam serves as before):
 
-* the ``/api/browser/*`` and ``/api/capabilities/browser-interactions/*``
-  routes (``CapabilitySeamMiddleware``: the shared typed 503);
+* the ``/api/browser/*``, ``/api/capabilities/browser-interactions/*`` and
+  ``/api/operator/browser-computer-use-control*`` routes
+  (``CapabilitySeamMiddleware``: the shared typed 503), except the
+  data-management and recovery routes in ``EXEMPT_ROUTES``;
+* Forgejo and Moltbook admission (``require_available``), so no authenticated
+  provider read runs while the seam is down;
 * the ``browse_webpage`` tool (and ``browser_session`` capture through it):
   a typed error string plus a ``blocked`` integration audit event;
 * every Chromium launch (``BrowserTaskRunner._launch_session``), the one
@@ -31,7 +35,19 @@ from __future__ import annotations
 from .capability_seams import CapabilitySeam, register_seam
 from .ownership import BROWSER_DOMAIN
 
-ROUTE_PREFIXES = ("/api/browser/", "/api/capabilities/browser-interactions/")
+ROUTE_PREFIXES = ("/api/browser/", "/api/capabilities/browser-interactions/",
+                  "/api/operator/browser-computer-use-control")
+# Data management and recovery keep serving while the seam is down: reading or
+# revoking a quarantined download, and finding, reconciling or closing a
+# profiled interaction (closing never launches a browser).
+_JOB = r"/api/capabilities/browser-interactions/jobs/[^/]+"
+EXEMPT_ROUTES = (
+    ("GET", r"/api/browser/downloads/[^/]+"),
+    ("DELETE", r"/api/browser/downloads/[^/]+"),
+    ("GET", r"/api/capabilities/browser-interactions/jobs/cleanup-candidates"),
+    ("POST", _JOB + "/cleanup"),
+    ("POST", _JOB + "/close"),
+)
 UNAVAILABLE_CODE = "browser_capability_unavailable"
 
 
@@ -46,8 +62,8 @@ async def _deactivate() -> None:
 
 
 browser_seam = CapabilitySeam(BROWSER_DOMAIN, capability="Browser capability", route_prefixes=ROUTE_PREFIXES,
-                              activate=_activate, deactivate=_deactivate)
+                              exempt_routes=EXEMPT_ROUTES, activate=_activate, deactivate=_deactivate)
 register_seam(browser_seam)
 
 
-__all__ = ["ROUTE_PREFIXES", "UNAVAILABLE_CODE", "browser_seam"]
+__all__ = ["EXEMPT_ROUTES", "ROUTE_PREFIXES", "UNAVAILABLE_CODE", "browser_seam"]

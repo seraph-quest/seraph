@@ -18,7 +18,7 @@ from src.runtime_plugins.ownership import (
     BINDING_SCHEMA, DISPATCH_DOMAIN, DOMAIN_INTRODUCTIONS, DOMAINS, MANIFEST_VERSION, MANIFEST_VERSION_V1,
     PRE_DISPATCH_DOMAINS, PRE_STATE_DOMAINS, PRE_VAULT_DOMAINS, VAULT_DOMAIN, introduce_dispatch_domain_sync,
     introduce_vault_domain_sync, INTERFACE_DOMAINS, PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN,
-    introduce_interface_domains_sync, BROWSER_DOMAIN, DOCUMENTS_DOMAIN, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
+    introduce_interface_domains_sync, ADAPTER_DOMAINS, BROWSER_DOMAIN, DOCUMENTS_DOMAIN, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
     PYTHON_HOSTED_DOMAINS, STATE_DOMAIN, CompositionBindingError, CompositionDependency, RuntimeCompositionBinding,
     bind_invocation, composition_fence_predicates, composition_writer, introduce_domains_sync,
     introduce_state_domain_sync, legacy_composition_digest, seed_legacy_inventory_sync, transition_owner)
@@ -50,8 +50,9 @@ def test_frozen_domain_and_manifest_tables():
     # #1208: the pinned provider host and the three interface domains are the next step.
     assert PRE_OPTIONAL_DOMAINS == (*PRE_INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS)
     assert len(PRE_OPTIONAL_DOMAINS) == 25
-    # #1327/#1330: the optional domains (the browser, then documents capability seams) follow, by one additive rule.
-    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN, DOCUMENTS_DOMAIN) and len(DOMAINS) == 27
+    # #1327: the optional domains (the browser capability seam first, then the #1209 observer and channel
+    # adapter interfaces, then the #1330 documents seam) follow, added by one additive rule.
+    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN) and len(DOMAINS) == 29
     assert STATE_DOMAIN not in PRE_STATE_DOMAINS and STATE_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert DISPATCH_DOMAIN not in PRE_DISPATCH_DOMAINS and DISPATCH_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert VAULT_DOMAIN not in PRE_VAULT_DOMAINS and VAULT_DOMAIN not in DOMAIN_INTRODUCTIONS
@@ -189,7 +190,7 @@ def _rows(engine):
 
 def _upgrade(connection):
     """``init_db``'s order: seed, #1020 introductions, state, dispatch (#1025), vault (#1199), interfaces (#1208),
-    then the optional domains (#1327)."""
+    then the optional domains (#1327, #1209)."""
     return (seed_legacy_inventory_sync(connection), introduce_domains_sync(connection),
             introduce_state_domain_sync(connection), introduce_dispatch_domain_sync(connection),
             introduce_vault_domain_sync(connection), introduce_interface_domains_sync(connection),
@@ -203,7 +204,8 @@ def test_exact_pre_a31_inventory_gains_one_state_row_and_audit_event(tmp_path):
                                 "WHERE runtime_domain = 'seraph.memory.v1'"))
     before, _ = _rows(engine)
     with engine.begin() as connection:
-        assert _upgrade(connection) == (0, [], True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS], [BROWSER_DOMAIN, DOCUMENTS_DOMAIN])
+        assert _upgrade(connection) == (0, [], True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS],
+                                        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN])
     with engine.begin() as connection:
         assert _upgrade(connection) == (0, [], False, False, False, [], [])  # idempotent: audited once
     rows, events = _rows(engine)
@@ -222,7 +224,8 @@ def test_chained_steps_bring_a_pre_1020_inventory_to_the_full_set(tmp_path):
     with engine.begin() as connection:
         seeded, introduced, state, dispatch, vault, interfaces, optional = _upgrade(connection)
     assert (seeded, sorted(introduced), state, dispatch, vault, interfaces, optional) == (
-        0, sorted(DOMAIN_INTRODUCTIONS), True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS], [BROWSER_DOMAIN, DOCUMENTS_DOMAIN])
+        0, sorted(DOMAIN_INTRODUCTIONS), True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS],
+        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN])
     rows, events = _rows(engine)
     assert set(rows) == set(DOMAINS) and len(events) == 1
 
@@ -232,7 +235,7 @@ def test_empty_inventory_is_seeded_whole_including_state(tmp_path):
     with engine.begin() as connection:
         assert _upgrade(connection) == (len(DOMAINS), [], False, False, False, [], [])
     rows, events = _rows(engine)
-    assert set(rows) == set(DOMAINS) and len(DOMAINS) == 27 and events == []
+    assert set(rows) == set(DOMAINS) and len(DOMAINS) == 29 and events == []
 
 
 @pytest.mark.parametrize("domains", [
@@ -254,11 +257,11 @@ async def test_init_db_runs_the_migration_on_a_pre_a31_database():
     from src.db.engine import init_db
     await init_db()
     async with get_session() as db:
-        # A pre-#1024 inventory has neither the state nor any later (#1025, #1199, #1208, #1327) row.
+        # A pre-#1024 inventory has neither the state nor any later (#1025, #1199, #1208, #1327, #1209) row.
         await db.execute(delete(RuntimeCompositionState).where(
             RuntimeCompositionState.runtime_domain.in_((STATE_DOMAIN, DISPATCH_DOMAIN, VAULT_DOMAIN,
                                                         PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS, BROWSER_DOMAIN,
-                                                        DOCUMENTS_DOMAIN))))
+                                                        *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN))))
     await init_db()
     async with get_session() as db:
         rows = {row.runtime_domain: row for row in (await db.execute(select(RuntimeCompositionState))).scalars()}
@@ -296,7 +299,8 @@ def test_composition_rows_epochs_and_migration_survive_cli_backup_and_restore(tm
             "SELECT runtime_domain, epoch FROM runtime_composition_states")).all())
     assert set(epochs) == set(PRE_STATE_DOMAINS) and epochs["seraph.memory.v1"] == 3
     with restored.begin() as connection:
-        assert _upgrade(connection) == (0, [], True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS], [BROWSER_DOMAIN, DOCUMENTS_DOMAIN])
+        assert _upgrade(connection) == (0, [], True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS],
+                                        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN])
     rows, events = _rows(restored)
     restored.dispose()
     assert set(rows) == set(DOMAINS) and len(events) == 1 and rows["seraph.memory.v1"][1] == 3

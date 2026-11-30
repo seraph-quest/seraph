@@ -46,9 +46,10 @@ def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_hos
     prerequisites = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert prerequisites[HTTP_DOMAIN] == (SETTINGS_DOMAIN,) and prerequisites[WEBSOCKET_DOMAIN] == (HTTP_DOMAIN,)
     # Review B1 on #1351: boot never cuts an interface over; only an explicit operator transition does.
-    # Exactly the interfaces plus the optional capability seams (#1327); nothing else is operator-only.
-    from src.runtime_plugins.ownership import CAPABILITY_SEAM_DOMAINS
-    assert OPERATOR_ONLY_DOMAINS == {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS}
+    # Exactly the interfaces plus the optional capability seams (#1327) and adapter interfaces (#1209);
+    # nothing else is operator-only.
+    from src.runtime_plugins.ownership import ADAPTER_DOMAINS, CAPABILITY_SEAM_DOMAINS
+    assert OPERATOR_ONLY_DOMAINS == {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS, *ADAPTER_DOMAINS}
     assert not OPERATOR_ONLY_DOMAINS & PROOF_GATED_DOMAINS
     assert PYTHON_HOST_DOMAIN not in order
     with pytest.raises(CompositionBindingError) as refused:

@@ -324,6 +324,38 @@ test('the browser capability seam is an optional readiness-only provider in the 
   finally { await without.dispose(); }
 });
 
+test('the observer and channel interfaces are optional readiness-only providers (#1209)', async () => {
+  const facades = {'seraph.observer.v1': 'seraphObserver', 'seraph.channels.v1': 'seraphChannels'} as const;
+  for (const prefix of ['observer.', 'channels.']) {
+    assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith(prefix)), `${prefix} exposes no service method`);
+  }
+  const reviewed = profile();
+  const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+  const ids = reviewed.plugins.map(spec => spec.id);
+  for (const [domain, key] of Object.entries(facades)) {
+    const spec = reviewed.plugins.find(item => item.id === domain);
+    assert.ok(spec && spec.required === false, `${domain} is an optional reviewed plugin`);
+    assert.equal(SERVICE_KEYS[order.indexOf(domain)], key);
+    // After the #1208 interfaces in the literal registry order.
+    assert.ok(ids.indexOf(domain) > ids.indexOf('seraph.websocket.v1'), domain);
+  }
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    for (const [domain, key] of Object.entries(facades)) {
+      assert.deepEqual((composition.context[key] as {describe(): unknown}).describe(),
+        {domain, required: false, timers: false, storage: false, executes: false});
+      assert.ok(composition.states().some(state => state.id === domain && state.state === 'ready'), domain);
+    }
+  } finally { await composition.dispose(); }
+  // Optional means a profile without them still composes and is ready: no core plugin depends on them.
+  const without = {...reviewed, plugins: reviewed.plugins.filter(spec => !(spec.id in facades))};
+  const core = new Composition(validateProfile(without as unknown as Parameters<typeof validateProfile>[0])); await core.start();
+  try {
+    core.assertReady();
+    assert.ok(!core.states().some(state => state.id in facades));
+  } finally { await core.dispose(); }
+});
+
 test('the documents seam is an optional readiness-only provider in the reviewed profile (#1330)', async () => {
   assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('documents.')), 'documents exposes no service method');
   const reviewed = profile();

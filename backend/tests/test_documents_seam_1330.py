@@ -113,9 +113,11 @@ def _introduced(connection):
         "SELECT details_json FROM audit_events WHERE event_type = 'runtime_composition_domain_introduced'")).scalars()]
 
 
-def test_an_install_with_the_browser_row_gains_one_audited_documents_row_once(tmp_path):
-    # Slices land in any order: an install that already has the #1327 browser row gains only documents.
-    base = (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN)
+def test_an_install_with_the_other_optional_rows_gains_one_audited_documents_row_once(tmp_path):
+    # Slices land in any order: an install that already has every other optional row
+    # (the #1327 browser seam, the #1209 observer and channel adapters) gains only documents.
+    base = (*PRE_OPTIONAL_DOMAINS, *(domain for domain in OPTIONAL_DOMAINS if domain != DOCUMENTS_DOMAIN))
+    assert BROWSER_DOMAIN in base
     engine = _sync_db(tmp_path / "pre.db", base)
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "

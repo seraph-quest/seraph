@@ -241,6 +241,9 @@ async def client(app, async_db, monkeypatch):
     from src.runtime_plugins.bridge import cordis_host
     from src.runtime_plugins.interfaces import interface_gate
     await interface_gate.attach(cordis_host, bundles=None, audit=False)
+    # #1209: and through the optional observer/channel adapter gate, legacy owners active.
+    from src.runtime_plugins.adapters import adapter_gate
+    await adapter_gate.attach(cordis_host, bundles=None, audit=False)
     # #1330: the documents seam is attached the same way, so every document
     # route and launch runs through its (legacy, active) owner.
     from src.runtime_plugins.documents import documents_seam
@@ -251,6 +254,7 @@ async def client(app, async_db, monkeypatch):
             yield ac
     finally:
         await documents_seam.detach()
+        adapter_gate.detach()
         interface_gate.detach()
 
 

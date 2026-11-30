@@ -46,6 +46,11 @@ handshake is accepted and then closed with 1013 and the generic reason
 composition state; a close before accept would reach the browser as a bare
 HTTP 403). Nothing is unmounted, so clients see a typed block, never a 404.
 
+**Withdrawing consent stays reachable (#1209).** ``is_consent_withdrawal``
+paths (Telegram and paired-device revocation, expiry and clearing, and turning
+screen analysis off) are never gated by any interface domain, ``headless``
+included: withdrawing consent never depends on a plugin.
+
 **Management stays reachable (D3).** ``/health``, ``/api/auth/*`` (except the
 ownership-recovery ``fresh-work`` route, see ``route_domain``),
 ``/api/runtime/status`` and the composition and maintenance routes under
@@ -65,6 +70,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+import re
 from typing import Any
 
 from .ownership import HTTP_DOMAIN, INTERFACE_DOMAINS, PYTHON_HOST_DOMAIN, SETTINGS_DOMAIN, WEBSOCKET_DOMAIN
@@ -84,6 +90,18 @@ WEBSOCKET_BLOCKED_CODE = 1013
 WEBSOCKET_BLOCKED_REASON = "interface_blocked"
 # What an unauthenticated request learns: that the route is unavailable, nothing more.
 UNAUTHENTICATED_CODE = "interface_unavailable"
+# Withdrawing consent never depends on a plugin (#1209 review): these routes only
+# revoke, expire or clear a pairing or consent, or turn screen analysis off, and
+# are served whatever an interface or adapter domain says. Granting is never here.
+CONSENT_WITHDRAWAL_PATHS = frozenset({
+    "/api/telegram/revoke", "/api/nodes/pairings/revoke", "/api/nodes/pairings/clear",
+    "/api/nodes/pairings/expire", "/api/settings/screen-analysis/disable"})
+_CONSENT_REVOKE = re.compile(r"/api/telegram/consent/[^/]+/revoke\Z")
+
+
+def is_consent_withdrawal(path: str) -> bool:
+    """Whether ``path`` only withdraws consent (revoke, expire, clear, turn off): never gated."""
+    return path in CONSENT_WITHDRAWAL_PATHS or _CONSENT_REVOKE.fullmatch(path) is not None
 
 
 def route_domain(path: str, *, websocket: bool = False) -> str | None:
@@ -91,6 +109,9 @@ def route_domain(path: str, *, websocket: bool = False) -> str | None:
     if path.startswith("/api/auth/ownership/recovery/") and path.endswith("/fresh-work"):
         # Ownership recovery creates new WorkBoard triage intent here: cockpit work, not repair.
         return HTTP_DOMAIN
+    if is_consent_withdrawal(path):
+        # Withdrawing consent never depends on the interface that serves the rest of the API.
+        return None
     if path in MANAGEMENT_PATHS or path.startswith(MANAGEMENT_PREFIXES):
         # Intended: sign-in, session refresh and ownership enrolment/recovery/revocation stay
         # reachable, because a stable ownership continuity is what the composition API requires
@@ -354,7 +375,7 @@ class InterfaceDomainMiddleware:
         return None
 
 
-__all__ = ["ACTIVATED_EVENT", "COCKPIT_BUNDLE", "InterfaceActivation", "InterfaceBlock", "InterfaceDomainMiddleware",
+__all__ = ["ACTIVATED_EVENT", "COCKPIT_BUNDLE", "CONSENT_WITHDRAWAL_PATHS", "is_consent_withdrawal", "InterfaceActivation", "InterfaceBlock", "InterfaceDomainMiddleware",
            "InterfaceGate", "MANAGEMENT_PATHS", "MANAGEMENT_PREFIXES", "SETTINGS_PREFIXES", "UNAUTHENTICATED_CODE",
            "WEBSOCKET_BLOCKED_CODE", "WEBSOCKET_BLOCKED_REASON",
            "interface_gate", "interface_recovery", "interface_runtime_status", "route_domain"]

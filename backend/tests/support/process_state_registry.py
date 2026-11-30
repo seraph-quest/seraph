@@ -216,6 +216,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.lifecycle:runtime_lifecycle": Entry("singleton", RESTORE),
     "src.runtime_plugins.documents:documents_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.interfaces:interface_gate": Entry("singleton", RESTORE),
+    "src.runtime_plugins.adapters:adapter_gate": Entry("singleton", RESTORE),
     "src.runtime_plugins.browser_seam:browser_seam": Entry("singleton", RESTORE),
     "src.scheduler.connection_manager:ws_manager": Entry("singleton", RESTORE),
     "src.scheduler.scheduled_jobs:scheduled_job_repository": Entry("singleton", RESTORE),

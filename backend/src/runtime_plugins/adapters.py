@@ -1,0 +1,552 @@
+"""Optional adapter interfaces: the observer and channel plugins (#1209, A3.3-6).
+
+Design #1026 §2 and §3. Two optional interface domains decide which edge and
+channel adapters run:
+
+* ``seraph.observer.v1`` (bundle ``seraph-edge``): native daemon ingest
+  (``/api/observer/context`` from the paired daemon, ``/api/observer/captures``
+  and the paired-edge capture ingest ``/api/nodes/edge/{heartbeat,upload,ingest}``)
+  and the screenshot-folder ingest and analysis jobs, with the rest of
+  ``/api/observer/*`` and the selected-text companion routes
+  (``/api/context/selected-text/*``);
+* ``seraph.channels.v1`` (bundle ``seraph-channels``): the Telegram channel
+  (``/api/telegram/*``).
+
+Both are ``required: false``. Losing one degrades only that domain's adapters:
+their routes answer the shared typed 503 and their jobs skip with the reason,
+``/api/runtime/status`` (``adapter_runtime``) and Settings show the fix, and
+nothing else is fenced. Chat, settings, the scheduler and every core route keep
+serving. Native capture, GPU/VLM, the sandbox and MCP are never a prerequisite
+of either domain or of any core surface.
+
+**A domain is active** while all of these hold, evaluated like the #1208
+interface gate:
+
+* the booted profile selects its bundle (``headless`` drops ``seraph-edge``;
+  that is ``inactive``, a choice, not a fault);
+* its owner row is ``ready`` (an entirely unseeded inventory counts as its
+  legacy owners); and
+* for a ``cordis`` owner, the running child proves exactly that plugin's
+  reviewed digest, checked on every request and job. A lost child blocks only
+  this domain; there is no cached proof and no timer.
+
+The boot cutover never moves these domains (``cutover.OPERATOR_ONLY_DOMAINS``,
+the #1351 review lesson): only an explicit operator transition does, so a lost
+Cordis child can never take a core surface down with them.
+
+**An adapter is active** while its domain is active *and* its own durable
+consent is current. Consent is only ever read here, never granted or
+restored, and it is read from the adapter's own store with the adapter's own
+rule, so nothing new decides it:
+
+* ``daemon_ingest``: the native daemon's paired-edge pairing is ``paired``
+  (``extensions.paired_edge``); a revoked or expired pairing leaves it
+  inactive. Each request is still authenticated against that pairing.
+* ``screenshot_folder``: the effective ``seraph.scheduler.v1#screenshot_folder_ingest``
+  row (``SCREENSHOT_FOLDER_INGEST_ENABLED``, disable-only, ADR-036 §6). It is
+  **on by default**, so this adapter's "consent" is a default-on toggle: it is
+  inactive only once the operator turns it off.
+* ``telegram``: the Telegram pairing is ``active`` and its ``telegram_transit``
+  consent is active, as the transport itself reports it. The transport still
+  checks consent on every ingest and delivery.
+
+Every consent lives in the database, the extension state file or the
+environment, so a revocation keeps its adapter inactive across a restart.
+A consent store that cannot be read makes only that adapter ``degraded``.
+
+**Where consent is enforced.** In production only the screenshot-folder jobs
+call ``admit()`` (domain *and* consent). Telegram and daemon consent are
+enforced by the existing handlers on every request: daemon ingest
+authenticates each post against its pairing, and the Telegram transport checks
+its pairing and transit consent on every ingest and delivery. For those two,
+this module gates the domain on the routes and *reports* consent in
+``adapter_runtime``; it adds no second consent check.
+
+**Always reachable.** ``/api/telegram/status`` and every consent-withdrawal
+route (``interfaces.is_consent_withdrawal``: Telegram and paired-device
+revocation, expiry and clearing, turning screen analysis off) are never gated:
+withdrawing consent never depends on the plugin that the consent governs.
+
+The gate is process-local. The lifespan marks it ``pending`` first
+(``begin``): until it is attached, ``admit`` refuses, so a scheduler tick in
+the boot window can never run an adapter the gate has not yet decided. It is
+attached right after the boot cutover, before the scheduler and the lifecycle
+domains start (``attach``), refreshed after an operator transition of either
+domain, and detached after the lifecycle stops at shutdown. A process that
+never begins or attaches it (host CLIs, a bare ``create_app()``, most tests)
+serves every route and runs every job as before.
+
+Importing this module creates nothing: no task, timer, session or file.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+from typing import Any, Awaitable, Callable, NamedTuple
+
+from .interfaces import UNAUTHENTICATED_CODE, is_consent_withdrawal
+from .ownership import ADAPTER_DOMAINS, CHANNELS_DOMAIN, OBSERVER_DOMAIN
+
+logger = logging.getLogger(__name__)
+
+ACTIVATED_EVENT = "runtime_adapters_activated"
+DOMAIN_BUNDLES = {OBSERVER_DOMAIN: "seraph-edge", CHANNELS_DOMAIN: "seraph-channels"}
+OBSERVER_PREFIXES = ("/api/observer/", "/api/context/selected-text/")
+# Paired-edge capture ingest (#1209 review): the observer's daemon_ingest, outside its prefixes.
+OBSERVER_PATHS = frozenset({"/api/nodes/edge/heartbeat", "/api/nodes/edge/upload", "/api/nodes/edge/ingest"})
+CHANNEL_PREFIXES = ("/api/telegram/",)
+# Never gated: status, plus every consent withdrawal (``interfaces.is_consent_withdrawal``).
+ALWAYS_REACHABLE_PATHS = frozenset({"/api/telegram/status"})
+# An unauthenticated caller gets the #1208 stripped code, so it cannot tell which gate answered.
+JOB_STATUS_SOURCE = "adapter"
+
+
+@dataclass(frozen=True)
+class Adapter:
+    adapter_id: str
+    domain: str
+    label: str
+    # What the operator does to (re)consent; Seraph never does it for them.
+    consent_fix: str
+
+
+ADAPTERS: tuple[Adapter, ...] = (
+    Adapter("daemon_ingest", OBSERVER_DOMAIN, "Native daemon context and capture ingest",
+            "Pair the native screen daemon from Settings (paired devices); a revoked or expired pairing stays "
+            "inactive until you pair it again."),
+    Adapter("screenshot_folder", OBSERVER_DOMAIN, "Screenshot-folder ingest and analysis",
+            "Screenshot-folder ingest is turned off (SCREENSHOT_FOLDER_INGEST_ENABLED or the "
+            "seraph.scheduler.v1#screenshot_folder_ingest patch row). Turn it back on in the environment file and "
+            "restart; a patch can only turn it off."),
+    Adapter("telegram", CHANNELS_DOMAIN, "Telegram channel",
+            "Pair Telegram and grant the telegram_transit consent from Settings (channels); a revoked pairing or "
+            "consent stays inactive until you grant it again."),
+)
+ADAPTER_IDS = tuple(adapter.adapter_id for adapter in ADAPTERS)
+_BY_ID = {adapter.adapter_id: adapter for adapter in ADAPTERS}
+
+
+def route_adapter_domain(path: str) -> str | None:
+    """The optional adapter domain that serves ``path``, or ``None``."""
+    if path in ALWAYS_REACHABLE_PATHS or is_consent_withdrawal(path):
+        return None
+    if path in OBSERVER_PATHS or path.startswith(OBSERVER_PREFIXES):
+        return OBSERVER_DOMAIN
+    if path.startswith(CHANNEL_PREFIXES):
+        return CHANNELS_DOMAIN
+    return None
+
+
+def adapter_recovery(reason: str, domain: str) -> tuple[str, str]:
+    """(recovery_action, operator text) for one domain block reason; names settings and routes, never values."""
+    bundle = DOMAIN_BUNDLES.get(domain, "")
+    if reason == "adapter_bundle_not_selected":
+        return ("select_profile_with_bundle",
+                f"This process booted a profile without the {bundle} bundle (headless drops seraph-edge). Restart "
+                "with the local or prod profile (COMPOSITION_PROFILE) to run these adapters; core surfaces are "
+                "unaffected.")
+    if reason == "cordis_boot_proof_missing":
+        return ("start_cordis_or_roll_back",
+                "This optional adapter domain is Cordis-owned and the running Cordis child does not prove its plugin, "
+                "so only its adapters are off. Start the Cordis runtime (npm ci --prefix runtime/cordis "
+                "--ignore-scripts, ./manage.sh -e dev cordis build, then restart), or roll the domain back with POST "
+                f"/api/runtime/composition/domains/{domain}/owner {{\"target\": \"legacy\"}}; the legacy owner runs "
+                "the same adapters.")
+    if reason.startswith("adapter_owner_"):
+        return ("finish_owner_transition",
+                "An owner transition of this adapter domain is in progress or blocked; finish it (cutover or rollback) "
+                "at a higher epoch through /api/runtime/composition, or restart Seraph.")
+    if reason == "composition_dependency_missing":
+        return ("restart", "The adapter domain's owner row is missing; restart Seraph to seed the runtime inventory.")
+    if reason == "composition_inventory_invalid":
+        return ("repair_inventory", "Repair the runtime composition inventory (a malformed owner row fails closed).")
+    return ("restart", "Restart Seraph; if it stays degraded check /api/runtime/status (adapter_runtime).")
+
+
+@dataclass(frozen=True)
+class AdapterBlock:
+    domain: str
+    state: str
+    reason: str
+
+    @property
+    def recovery_action(self) -> str:
+        return adapter_recovery(self.reason, self.domain)[0]
+
+    @property
+    def recovery(self) -> str:
+        return adapter_recovery(self.reason, self.domain)[1]
+
+    @property
+    def fault(self) -> bool:
+        """A choice (profile without the bundle) is inactive; everything else is a degraded fault."""
+        return self.reason != "adapter_bundle_not_selected"
+
+    def payload(self) -> dict[str, Any]:
+        return {"domain": self.domain, "state": self.state, "reason": self.reason,
+                "recovery_action": self.recovery_action, "recovery": self.recovery}
+
+
+class Refusal(NamedTuple):
+    """Why ``admit`` refused an adapter: the reason, the operator fix, and whether it is a fault."""
+    reason: str
+    recovery: str
+    fault: bool
+
+
+@dataclass(frozen=True)
+class Consent:
+    """One adapter's current consent, as its own store reports it."""
+    consented: bool
+    reason: str | None = None  # adapter_consent_missing | _revoked | _expired | _disabled | _unreadable
+
+    @property
+    def fault(self) -> bool:
+        return self.reason == "adapter_consent_unreadable"
+
+
+# ------------------------------------------------------------------ consent readers (read-only)
+
+def _daemon_pairing_consent_sync() -> Consent:
+    from datetime import datetime, timezone
+    from fastapi import HTTPException
+    from src.api.nodes import _find_adapter, _node_inventory
+    from src.extensions.paired_edge import DEFAULT_NODE_EXTENSION_ID, DEFAULT_NODE_REFERENCE, current_pairing
+    from src.extensions.state import load_extension_state_payload
+    payload = load_extension_state_payload()
+    try:
+        adapter = _find_adapter(_node_inventory(payload), extension_id=DEFAULT_NODE_EXTENSION_ID,
+                                reference=DEFAULT_NODE_REFERENCE)
+    except HTTPException:
+        return Consent(False, "adapter_consent_missing")
+    _, state = current_pairing(payload, extension_id=adapter.extension_id, reference=adapter.reference,
+                               name=adapter.name)
+    lifecycle = state.lifecycle.value
+    if lifecycle == "revoked":
+        return Consent(False, "adapter_consent_revoked")
+    if lifecycle != "paired":
+        return Consent(False, "adapter_consent_missing")
+    if state.expires_at is not None:
+        # The pairing's own lifetime, exactly as daemon ingest already enforces it per request.
+        expires_at = state.expires_at if state.expires_at.tzinfo else state.expires_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) >= expires_at:
+            return Consent(False, "adapter_consent_expired")
+    return Consent(True)
+
+
+async def _daemon_ingest_consent() -> Consent:
+    import asyncio
+    # The node inventory reads manifests from disk: off the event loop.
+    return await asyncio.to_thread(_daemon_pairing_consent_sync)
+
+
+async def _screenshot_folder_consent() -> Consent:
+    from config.settings import settings
+    from .profiles import screenshot_folder_ingest_enabled
+    if screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
+        return Consent(True)
+    return Consent(False, "adapter_consent_disabled")
+
+
+async def _telegram_consent() -> Consent:
+    from src.extensions.telegram_transport import default_telegram_transport
+    status = await default_telegram_transport.status()
+    pairing = status.get("pairing_state")
+    if pairing == "revoked":
+        return Consent(False, "adapter_consent_revoked")
+    if pairing != "active":
+        return Consent(False, "adapter_consent_missing")
+    transit = ((status.get("consent") or {}).get("telegram_transit") or {}).get("state")
+    if transit == "active":
+        return Consent(True)
+    return Consent(False, "adapter_consent_expired" if transit == "expired" else "adapter_consent_missing")
+
+
+CONSENT_READERS: dict[str, Callable[[], Awaitable[Consent]]] = {
+    "daemon_ingest": _daemon_ingest_consent,
+    "screenshot_folder": _screenshot_folder_consent,
+    "telegram": _telegram_consent,
+}
+
+
+async def read_consent(adapter_id: str) -> Consent:
+    """The adapter's consent; an unreadable store degrades only this adapter, never raises."""
+    try:
+        return await CONSENT_READERS[adapter_id]()
+    except Exception:  # noqa: BLE001 - one adapter's store never takes the status or another adapter down
+        logger.warning("Consent for adapter %s is unreadable; the adapter stays inactive", adapter_id, exc_info=True)
+        return Consent(False, "adapter_consent_unreadable")
+
+
+@dataclass(frozen=True)
+class DomainActivation:
+    domain: str
+    owner_kind: str
+    epoch: int
+    composition_digest: str
+    provider: str
+
+
+class AdapterGate:
+    """Process-local activation record of the optional adapter domains; one per process."""
+
+    def __init__(self) -> None:
+        self.attached = False
+        # Begun by the lifespan and not yet attached: ``admit`` refuses (the boot window).
+        self.pending = False
+        self.host: Any = None
+        self.selected: dict[str, bool] = {domain: True for domain in ADAPTER_DOMAINS}
+        self.activations: dict[str, DomainActivation] = {}
+        self.blocks: dict[str, AdapterBlock] = {}
+
+    async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True) -> dict[str, Any] | None:
+        """Record which adapter domains this boot activates; ``bundles`` is the booted profile's (None: all).
+
+        Returns the audited status at boot. ``audit=False`` (a test client that
+        attaches per test) reads no consent store and returns ``None``.
+        """
+        self.host = host
+        self.selected = {domain: bundles is None or DOMAIN_BUNDLES[domain] in bundles for domain in ADAPTER_DOMAINS}
+        await self.refresh()
+        self.attached = True
+        self.pending = False
+        if not audit:
+            return None
+        status = await self.status()
+        await self._audit_activation(status)
+        return status
+
+    async def refresh(self) -> None:
+        """Re-read the owner rows (after an operator transition); never widens what the profile selects."""
+        from src.db.engine import get_session
+        from .ownership import DOMAIN_PROVIDERS, CompositionBindingError, _checked_row, inventory, \
+            legacy_composition_digest
+        activations: dict[str, DomainActivation] = {}
+        blocks: dict[str, AdapterBlock] = {}
+        try:
+            async with get_session() as db:
+                rows = await inventory(db)
+            for domain in ADAPTER_DOMAINS:
+                row = rows.get(domain)
+                if not rows:
+                    # An entirely unseeded inventory has never been cut over: its owners are legacy.
+                    activations[domain] = DomainActivation(domain, "legacy", 1, legacy_composition_digest(domain),
+                                                           DOMAIN_PROVIDERS[domain])
+                elif row is None:
+                    blocks[domain] = AdapterBlock(domain, "blocked", "composition_dependency_missing")
+                elif row.state != "ready":
+                    blocks[domain] = AdapterBlock(domain, row.state, f"adapter_owner_{row.state}")
+                else:
+                    checked = _checked_row(row)
+                    activations[domain] = DomainActivation(domain, checked.owner_kind, checked.epoch,
+                                                           checked.composition_digest,
+                                                           getattr(row, "provider", "python"))
+        except CompositionBindingError as exc:
+            activations = {}
+            blocks = {domain: AdapterBlock(domain, "blocked", exc.reason_code) for domain in ADAPTER_DOMAINS}
+        except Exception:  # noqa: BLE001 - an unreadable inventory leaves the adapters off, never on
+            logger.warning("Adapter owner rows unavailable; the optional adapters stay inactive", exc_info=True)
+            activations = {}
+            blocks = {domain: AdapterBlock(domain, "blocked", "composition_inventory_unavailable")
+                      for domain in ADAPTER_DOMAINS}
+        for domain in ADAPTER_DOMAINS:
+            if not self.selected[domain]:
+                # The profile's bundle choice wins over every owner-row reason.
+                activations.pop(domain, None)
+                blocks[domain] = AdapterBlock(domain, "inactive", "adapter_bundle_not_selected")
+        self.activations, self.blocks = activations, blocks
+
+    def begin(self) -> None:
+        """Mark the boot window: from now until ``attach``, ``admit`` refuses in this process."""
+        if not self.attached:
+            self.pending = True
+
+    def detach(self) -> None:
+        self.attached = False
+        self.pending = False
+        self.host = None
+        self.selected = {domain: True for domain in ADAPTER_DOMAINS}
+        self.activations, self.blocks = {}, {}
+
+    def check(self, domain: str) -> AdapterBlock | None:
+        """``None`` when ``domain`` is active now; else why not (a lost Cordis child blocks it at once)."""
+        if not self.attached:
+            return None
+        if domain in self.blocks:
+            return self.blocks[domain]
+        activation = self.activations.get(domain)
+        if activation is None:
+            return AdapterBlock(domain, "blocked", "adapter_not_activated")
+        if activation.owner_kind == "cordis":
+            from .ownership import _boot_proved
+            if not _boot_proved(domain, "cordis", activation.composition_digest, self.host):
+                return AdapterBlock(domain, "blocked", "cordis_boot_proof_missing")
+        return None
+
+    async def admit(self, adapter_id: str) -> Refusal | None:
+        """``None`` when the adapter may run now; else the ``Refusal``. Never begun nor attached: ``None``.
+
+        In production only the screenshot-folder jobs call this; they have no
+        request for the route gate to answer. Pending (boot window): refused.
+        """
+        adapter = _BY_ID[adapter_id]
+        if self.pending and not self.attached:
+            return Refusal("adapter_gate_pending", "Seraph is still starting; the adapter runs once its domain "
+                           "is activated.", False)
+        if not self.attached:
+            return None
+        block = self.check(adapter.domain)
+        if block is not None:
+            return Refusal(block.reason, block.recovery, block.fault)
+        consent = await read_consent(adapter_id)
+        if not consent.consented:
+            return Refusal(consent.reason or "adapter_consent_missing",
+                           "Seraph could not read this adapter's consent store; it stays off. Restart Seraph."
+                           if consent.fault else adapter.consent_fix, consent.fault)
+        return None
+
+    async def refuse_job(self, job_id: str, adapter_id: str) -> Refusal | None:
+        """Admit one scheduler tick of an adapter job, or record the visible block once.
+
+        A refusal is persisted in the #1025 job status (``job_status``, source
+        ``adapter``): a fault as ``blocked`` (its one transition writes one
+        Activity entry; later ticks only refresh the time), a choice as
+        ``disabled``. An admitted tick clears this source's record. Nothing is
+        logged per tick. The boot window records nothing.
+        """
+        refusal = await self.admit(adapter_id)
+        try:
+            from src.scheduler import job_status
+            if refusal is None:
+                if self.attached:
+                    await job_status.clear_source(job_id, JOB_STATUS_SOURCE)
+                return None
+            if refusal.reason == "adapter_gate_pending":
+                return refusal
+            if refusal.fault:
+                state = await job_status.record_blocked(job_id, refusal.reason, refusal.recovery,
+                                                        source=JOB_STATUS_SOURCE)
+                if state["notify"]:
+                    from src.audit.runtime import log_scheduler_job_event
+                    await log_scheduler_job_event(job_name=job_id, outcome="blocked", details={
+                        "adapter": adapter_id, "reason": refusal.reason, "recovery": refusal.recovery})
+            else:
+                await job_status.record_disabled(job_id, refusal.reason, refusal.recovery, source=JOB_STATUS_SOURCE)
+        except Exception:  # noqa: BLE001 - the refusal stands; adapter_runtime still shows it with the fix
+            logger.warning("Could not record the %s adapter block for %s", adapter_id, job_id, exc_info=True)
+        return refusal
+
+    async def status(self) -> dict[str, Any]:
+        """Per domain and per adapter: active, inactive (a choice) or degraded (a fault), with the fix."""
+        if not self.attached:
+            unattached = "pending" if self.pending else "unmanaged"
+            return {"managed": False, "degraded": False,
+                    "domains": [{"domain": domain, "required": False, "state": unattached, "reason": None,
+                                 "recovery": None, "owner_kind": None, "epoch": None, "provider": None}
+                                for domain in ADAPTER_DOMAINS],
+                    "adapters": [{"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
+                                  "state": unattached, "reason": None, "recovery": None} for adapter in ADAPTERS]}
+        domains, blocks = [], {}
+        for domain in ADAPTER_DOMAINS:
+            block = self.check(domain)
+            blocks[domain] = block
+            activation = self.activations.get(domain)
+            owner = {"owner_kind": None if activation is None else activation.owner_kind,
+                     "epoch": None if activation is None else activation.epoch,
+                     "provider": None if activation is None else activation.provider}
+            if block is None:
+                domains.append({"domain": domain, "required": False, "state": "active", "reason": None,
+                                "recovery": None, "recovery_action": None, **owner})
+            else:
+                domains.append({**block.payload(), "required": False,
+                                "state": "degraded" if block.fault else "inactive", **owner})
+        adapters = []
+        for adapter in ADAPTERS:
+            block = blocks[adapter.domain]
+            if block is not None:
+                adapters.append({"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
+                                 "state": "degraded" if block.fault else "inactive", "reason": block.reason,
+                                 "recovery": block.recovery})
+                continue
+            consent = await read_consent(adapter.adapter_id)
+            if consent.consented:
+                adapters.append({"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
+                                 "state": "active", "reason": None, "recovery": None})
+            else:
+                adapters.append({"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
+                                 "state": "degraded" if consent.fault else "inactive", "reason": consent.reason,
+                                 "recovery": ("Seraph could not read this adapter's consent store; it stays off. "
+                                              "Restart Seraph, and check its pairing or consent in Settings."
+                                              if consent.fault else adapter.consent_fix)})
+        return {"managed": True,
+                "degraded": any(item["state"] == "degraded" for item in (*domains, *adapters)),
+                "domains": domains, "adapters": adapters}
+
+    async def _audit_activation(self, status: dict[str, Any]) -> None:
+        try:
+            from src.audit.repository import audit_repository
+            await audit_repository.log_event(
+                event_type=ACTIVATED_EVENT, actor="system", tool_name="runtime_adapters", risk_level="low",
+                summary="Optional adapter domains activated for this boot",
+                details={"selected": dict(self.selected),
+                         "domains": [{key: item[key] for key in ("domain", "state", "reason", "owner_kind", "epoch")}
+                                     for item in status["domains"]],
+                         "adapters": [{key: item[key] for key in ("adapter", "state", "reason")}
+                                      for item in status["adapters"]]})
+        except Exception:  # noqa: BLE001 - activation never depends on its audit row
+            logger.warning("Could not audit the adapter activation", exc_info=True)
+
+
+adapter_gate = AdapterGate()
+
+
+async def adapter_runtime_status() -> dict[str, Any]:
+    """The ``adapter_runtime`` block of ``/api/runtime/status``."""
+    return await adapter_gate.status()
+
+
+def _block_body(block: AdapterBlock, *, authenticated: bool) -> dict[str, Any]:
+    from src.auth.middleware import typed_unavailable_body
+    if not authenticated:
+        return typed_unavailable_body(UNAUTHENTICATED_CODE, "sign_in_for_details")
+    return typed_unavailable_body(block.reason, block.recovery_action, domain=block.domain, state=block.state,
+                                  recovery=block.recovery)
+
+
+def _authenticated(scope) -> bool:
+    state = scope.get("state")
+    return isinstance(state, dict) and state.get("operator") is not None
+
+
+class AdapterDomainMiddleware:
+    """Pure ASGI gate in front of the adapter routes: an inactive adapter domain answers its typed 503.
+
+    Inside the #1208 interface gate and inside authentication, like it: only an
+    admitted operator learns the domain, reason and fix. The native daemon
+    (paired-edge ingress, no operator session) gets the bare 503.
+    """
+
+    def __init__(self, app, gate: AdapterGate | None = None) -> None:
+        self.app = app
+        self.gate = gate
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        gate = self.gate or adapter_gate
+        domain = route_adapter_domain(scope.get("path", ""))
+        block = None if domain is None else gate.check(domain)
+        if block is None:
+            return await self.app(scope, receive, send)
+        body = json.dumps(_block_body(block, authenticated=_authenticated(scope)), separators=(",", ":")).encode()
+        await send({"type": "http.response.start", "status": 503,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+        return None
+
+
+__all__ = ["ACTIVATED_EVENT", "ADAPTERS", "ADAPTER_IDS", "ALWAYS_REACHABLE_PATHS", "Adapter", "AdapterBlock",
+           "AdapterDomainMiddleware", "AdapterGate", "CHANNEL_PREFIXES", "CONSENT_READERS", "Consent",
+           "DOMAIN_BUNDLES", "JOB_STATUS_SOURCE", "OBSERVER_PATHS", "OBSERVER_PREFIXES", "Refusal", "UNAUTHENTICATED_CODE", "adapter_gate", "adapter_recovery",
+           "adapter_runtime_status", "read_consent", "route_adapter_domain"]

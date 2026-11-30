@@ -83,8 +83,6 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.observer.v1": "seraph-edge",
-    "seraph.channels.v1": "seraph-channels",
     "seraph.repository.v1": "seraph-capabilities",
     "seraph.documents.v1": "seraph-capabilities", "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
@@ -95,7 +93,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # or a capability seam slice (ADR-036 §5). Every gap cites one of these; a new
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
-    "#1209": "A3.3-6 observer and channel interface plugins",
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
     "#1328": "repository capability seam",
     "#1330": "documents capability seam",
@@ -372,6 +369,43 @@ OWNERS = (*OWNERS,
         "src.api.ws:_authorized_with_timeout": "background_task",
         "src.api.ws:_await_authorized": "background_task"}),
 )
+# #1209 optional adapter interfaces (``runtime_plugins.adapters``): required: false.
+# Gated: these rows are served (routes) or run (the screenshot-folder jobs) only
+# while their domain is active; each adapter additionally runs only while its own
+# consent is current.
+OWNERS = (*OWNERS,
+    *_owned("seraph.observer.v1", "seraph-edge", {
+           "src.api.observer:router": "router", "src.api.selected_context:router": "router",
+           # The daemon-pairing consent read, off the event loop (#1209).
+           "src.runtime_plugins.adapters:_daemon_ingest_consent": "thread",
+           "src.observer.local_capture_upload:_enforce_store_cap": "thread",
+           "src.observer.local_capture_upload:ingest_local_capture": "thread",
+           "src.observer.screenshot_folder_source:build_image_observation": "thread",
+           "src.observer.screenshot_folder_source:scan_screenshot_folder": "thread",
+           "src.observer.screenshot_semantic_analysis:_analyze_with_near_tee": "thread",
+           "src.scheduler.jobs.screenshot_folder_analysis:run_screenshot_folder_analysis": "background_task",
+           "src.workflows.selected_context_runtime:upload": "background_task thread",
+           "src.workflows.selected_context_runtime:discard": "thread",
+           "src.workflows.selected_context_runtime:inspect": "thread"}),
+    # Owned, NOT YET GATED (#1360): these run whatever seraph.observer.v1's state
+    # (a headless or degraded boot still runs them): the calendar context source
+    # (gather_calendar), ContextManager.refresh and the lifespan's context-manager
+    # refresh and mode-loading steps, and the screen retention job (screen_cleanup).
+    *_owned("seraph.observer.v1", "seraph-edge", {
+           "src.observer.sources.calendar_source:gather_calendar": "thread",
+           "src.observer.manager:ContextManager.refresh": "background_task",
+           f"{_LS}context_manager.refresh]": "lifespan_step",
+           **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
+              for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")},
+           f"{_JOB}screen_cleanup]": "scheduler_job",
+           "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
+    *_owned("seraph.channels.v1", "seraph-channels", {"src.api.telegram:router": "router"}),
+    # The gate itself: begun first in the lifespan (the boot window refuses adapter jobs),
+    # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
+    *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",
+                                                f"{_LS}adapter_gate.attach]": "lifespan_step",
+                                                f"{_LS}adapter_gate.detach]": "lifespan_step"}),
+)
 _CAP = "seraph-capabilities"
 
 # ADR-036 §5 capability seams (``runtime_plugins.capability_seams``): each
@@ -438,28 +472,6 @@ GAPS: tuple[Gap, ...] = (
           {f"{_LS}get_or_create_profile]": "lifespan_step",
            "src.operator.home_projection:HomeProjection": "lifecycle_method",
            f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
-    *_gap("seraph.observer.v1", "seraph-edge", "#1209",
-          "observer and edge-context adapters run without a consent-scoped observer plugin",
-          {"src.api.observer:router": "router", "src.api.selected_context:router": "router",
-           "src.observer.manager:ContextManager.refresh": "background_task",
-           "src.observer.local_capture_upload:_enforce_store_cap": "thread",
-           "src.observer.local_capture_upload:ingest_local_capture": "thread",
-           "src.observer.screenshot_folder_source:build_image_observation": "thread",
-           "src.observer.screenshot_folder_source:scan_screenshot_folder": "thread",
-           "src.observer.screenshot_semantic_analysis:_analyze_with_near_tee": "thread",
-           "src.observer.sources.calendar_source:gather_calendar": "thread",
-           "src.scheduler.jobs.screenshot_folder_analysis:run_screenshot_folder_analysis": "background_task",
-           "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread",
-           "src.workflows.selected_context_runtime:upload": "background_task thread",
-           "src.workflows.selected_context_runtime:discard": "thread",
-           "src.workflows.selected_context_runtime:inspect": "thread",
-           f"{_JOB}screen_cleanup]": "scheduler_job",
-           f"{_LS}context_manager.refresh]": "lifespan_step",
-           **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
-              for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")}}),
-    *_gap("seraph.channels.v1", "seraph-channels", "#1209",
-          "paired channels are plain routes; no channel-interface plugin activates them",
-          {"src.api.telegram:router": "router"}),
     *_gap(None, None, "#1211",
           "Python spawns the Cordis child from the lifespan; #1210 inverts the parent and #1211 removes this host",
           {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",

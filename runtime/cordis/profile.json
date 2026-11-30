@@ -209,6 +209,12 @@
       "config": {}
     },
     {
+      "id": "seraph.documents.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
       "id": "seraph.sandbox.v1",
       "required": false,
       "dependencies": [],

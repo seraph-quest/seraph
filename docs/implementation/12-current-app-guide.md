@@ -1529,11 +1529,11 @@ The gaps, by planned owner:
   both `required: false`;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: repository (#1328), documents (#1330), MCP
-  adapters (#1331), mail (#1333), calendar (#1334) and GitHub (#1335). Since
-  #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability seam.
-  Since #1329 the sandbox, process and tool-package rows are `OWNERS` of
-  `seraph.sandbox.v1`.
+- the `seraph-capabilities` seams: repository (#1328), MCP adapters (#1331),
+  mail (#1333), calendar (#1334) and GitHub (#1335). Since #1327 the browser
+  rows are `OWNERS` of the `seraph.browser.v1` capability seam, since #1330 the
+  documents rows of `seraph.documents.v1` (below), and since #1329 the sandbox,
+  process and tool-package rows of `seraph.sandbox.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1927,15 +1927,76 @@ they run whatever the domain's state. A failure inside a running adapter (for ex
 is recorded by its job, not yet reported in `adapter_runtime`. Audio observer
 adapters do not exist yet.
 
+### Documents capability seam (#1330)
+
+ADR-036 §5. `seraph.documents.v1` is the second capability seam on the shared
+#1327 pattern (`runtime_plugins.capability_seams`): an optional
+`seraph-capabilities` domain that owns the local document runtime. Its row is
+added by the additive optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`,
+`introduced_by: "1330"`) as its legacy owner, audited, and changes no existing
+row; an older binary rejects it (forward-only).
+
+**Service definition, providers and consumers** (`runtime_plugins/documents.py`,
+`register_seam(CapabilitySeam(...))`):
+
+| Role | Provider (unchanged Python mechanism) | Consumer check |
+| --- | --- | --- |
+| `read` | `DocumentService.read`/`parse` and the confined read child | `documents.require()` inside the `read()` admitting writer, after `assert_capacity` and before the parser attempt, execution deadline, request digest, parser writer or channel reader slot are spent |
+| `compare` | `document_compare_native.execute`, its supervisor and compare child; `document_compare_control.retry` | `require()` before the job is queued and again inside the claim writer, before the `document-capacity` checkpoint; `retry` refuses before any read or write and again in its writer, so its single allowance is never spent |
+| `render` | `document_build_native.invoke`, the build child under the same supervisor | `DocumentBuildClaim` refuses inside the claim writer, after its last await and before any reservation (`DocumentBuildPreclaimHeld`: the child stays queued as a no-contact wait) |
+
+**Admission semantics** (as the repository seam): the seam decides once, as
+the last step before the commit that admits the work (a claim, a reservation, a
+retry allowance), inside that transaction where there is one. Every refusal
+comes before any spend and is never recorded as unknown; work past its
+admitting commit runs to the end even if the seam closes later (Partial: admitted
+work is not interrupted by a later seam loss).
+
+The `document_prepare` and `document_build` descriptors stay stable whatever the
+seam says, so no general task's tool-set digest changes and the build preview
+keeps serving; `document_prepare` is a private readback that launches nothing.
+
+`documents.require()` maps the shared `CapabilityUnavailable` onto the existing
+`BoardError("documents_capability_unavailable", status_code=503)` with
+`domain`, `state`, `reason` and `recovery_action`. The `/api/documents/*`
+routes answer the shared typed 503 through `CapabilitySeamMiddleware`, except
+every `GET`, `DELETE /builds/{id}`, `DELETE /sources/{id}` and the two
+`POST /sources/{id}/reconcile*` routes (`EXEMPT_ROUTES`).
+
+The seam has **no provider hook**: `DocumentService` stays started by the
+`/documents` router lifespan, so recovery, reap, cleanup, readback and stop
+never depend on the seam and losing it never strands or kills a child that
+already runs. `DocumentService` registers itself while started
+(`documents.provide`/`withdraw`) so the seam's `capability_runtime` entry
+reports `roles` and `providers` (`read`, `upload_profile`), status only (a
+failing `details` hook never breaks any seam's status). The startup
+upload-profile probe belongs to that provider lifecycle and runs whatever the
+seam says: it reads no document and launches no document child.
+Authority stays with `seraph-trust` and the existing document owners: consent,
+grants, fencing, at-most-once execution and the audit trail are unchanged.
+
+**Activation** is the shared seam's: closed by `documents_seam.begin()` at the
+lifespan's start, attached right after the browser seam under the booted
+profile's bundles, refreshed on an operator transition of the domain, and
+detached (`runtime_stopped`) at shutdown. A refresh publishes its block before
+it awaits anything, so a refresh that raises (cancellation included) leaves the
+seam closed (`capability_not_activated`). The boot cutover never moves it
+(`cutover.OPERATOR_ONLY_DOMAINS`).
+
+**Optional.** Nothing else depends on the domain or its plugin. The Cordis
+plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
+timer, store or execution) and `required: false` in `profile.json`, so a
+composition without it still starts.
+
 ### Sandbox, process and tool-package seam (#1329)
 
-The second `seraph-capabilities` seam, built on the generic part above
+The third `seraph-capabilities` seam, built on the generic part above
 (`runtime_plugins/sandbox_seam.py`).
 
 **Service definition.** The optional owner row `seraph.sandbox.v1` (bundle
 `seraph-capabilities`, provider `python`), introduced by the additive rule with
-`introduced_by: "1329"` and listed after the #1209 observer and channel rows
-(the optional order is browser, observer, channels, sandbox); the
+`introduced_by: "1329"` and listed after the #1209 observer and channel rows and the #1330 documents row
+(the optional order is browser, observer, channels, documents, sandbox); the
 readiness-only Cordis plugin
 `runtime/cordis/src/plugins/sandbox`, `"required": false` in `profile.json`; an
 operator-only manifest entry with no prerequisite. It owns no route.
@@ -1944,8 +2005,8 @@ operator-only manifest entry with no prerequisite. It owns no route.
 `start_process`, both launched by `process_limit_bootstrap`) and the
 tool-package controller (`tool_package_runner`, `tool_package_supervisor`). It
 holds nothing until a consumer spawns, so the seam has no activate or deactivate
-hook. The lifespan calls `sandbox_seam.begin()` next to the browser seam,
-attaches it after the browser seam and detaches it last.
+hook. The lifespan calls `sandbox_seam.begin()` next to the browser and documents
+seams, attaches it after them and detaches it last.
 
 **Consumers.** While the seam is not active:
 

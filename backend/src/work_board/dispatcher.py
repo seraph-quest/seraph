@@ -1340,6 +1340,7 @@ _STABLE_REASON_CODES = frozenset(
         "browser_runtime_unavailable",
         "browser_capability_unavailable",
         "sandbox_capability_unavailable",
+        "repository_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",
@@ -6481,6 +6482,15 @@ class WorkBoardDispatcher:
                             else "mail_reply_board_linked"
                         ),
                     )
+                    if _text(task.capability_id) == "engineering.repo-repair.v1":
+                        from src.runtime_plugins.repository_seam import repository_unavailable
+                        if repository_unavailable():
+                            # #1328: the seam's admission decision, the last step
+                            # before the claim. The linked root stays queued with
+                            # nothing claimed, reserved or contacted; recovery
+                            # claims it once the seam is active.
+                            result["deferred"] = True
+                            return result
                     projection = await self.jobs.claim_job(
                         job_id,
                         owner=(
@@ -7237,6 +7247,16 @@ class WorkBoardDispatcher:
                 inputs,
             )
             input_digest = self._direct_input_digest(task, attempt, inputs)
+            from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE as _REPO_UNAVAILABLE
+            from src.runtime_plugins.repository_seam import repository_unavailable
+            if admission_only and repository_unavailable():
+                # #1328: the repository seam is not active; no durable root is
+                # admitted. A root that exists is decided before each claim (the
+                # link-and-claim step below and linked-attempt recovery), so a
+                # claimed root is admitted work and runs to its own end.
+                return {"status": "blocked", "reason_code": _REPO_UNAVAILABLE,
+                    "recovery_action": "restore_repository_capability", "admission_only": False,
+                    "no_learning": True}
             # Keep the declared authority and the board's independently
             # reconstructed digest on one server-owned schema.  The execution
             # deadline remains the requested finite runtime; ``limits`` is the
@@ -7786,6 +7806,13 @@ class WorkBoardDispatcher:
                 "admission_only": False,
             }
         if capability_id == "engineering.repo-change.v1":
+            from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE as _REPO_UNAVAILABLE
+            from src.runtime_plugins.repository_seam import repository_unavailable
+            if repository_unavailable():
+                # #1328: the repository seam is not active; the preview admits no job.
+                return {"status": "blocked", "reason_code": _REPO_UNAVAILABLE,
+                    "recovery_action": "restore_repository_capability", "admission_only": False,
+                    "no_learning": True}
             from src.api.workflows import (
                 RepoChangePreviewRequest,
                 _preview_repo_change_for_operator,
@@ -12137,6 +12164,14 @@ class WorkBoardDispatcher:
                         logger.info("native task %s retains original wait: %s", task.task_id, type(exc).__name__)
                     recovered.append(job_id)
                     continue
+                if _text(task.capability_id) == "engineering.repo-repair.v1" and status in {"accepted", "queued"}:
+                    # #1328: while the repository seam is down a waiting repair root
+                    # (one the seam deferred, or any other) stays untouched; once the
+                    # seam is active it is claimed below as usual.
+                    from src.runtime_plugins.repository_seam import repository_unavailable
+                    if repository_unavailable():
+                        recovered.append(job_id)
+                        continue
                 if _text(task.capability_id) in {"calendar.meeting-prep.v1", "work.mail-reply-draft.v1"}:
                     resume_check = getattr(self.jobs, "inference_precontact_resume_allowed", None)
                     accounting_resume = bool(resume_check is not None and await resume_check(job_id))

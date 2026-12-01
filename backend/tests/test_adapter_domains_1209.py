@@ -32,10 +32,11 @@ from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 def test_the_adapter_rows_are_optional_domains_and_operator_only():
     assert ADAPTER_DOMAINS == (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
     # Added by the shared additive optional-domain rule, after the #1327 browser seam, under #1209
-    # (the #1330 documents and #1329 sandbox seams follow them).
-    from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, SANDBOX_DOMAIN
+    # (the #1330 documents, #1329 sandbox and #1328 repository seams follow them).
+    from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, REPOSITORY_DOMAIN, SANDBOX_DOMAIN
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
-    assert OPTIONAL_DOMAINS == (BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN)
+    assert OPTIONAL_DOMAINS == (BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN,
+                                REPOSITORY_DOMAIN)
     assert {domain: OPTIONAL_DOMAIN_INTRODUCTIONS[domain] for domain in ADAPTER_DOMAINS} == {
         OBSERVER_DOMAIN: "1209", CHANNELS_DOMAIN: "1209"}
     # Adapters, not capability seams: the capability seam gate never manages them.
@@ -78,10 +79,11 @@ def _introduced(connection):
 
 def test_a_post_1327_install_gains_two_audited_legacy_rows_once(tmp_path):
     # The inventory as #1327 left it: the complete post-#1208 base plus the browser seam row
-    # (and the #1330 documents and #1329 sandbox seam rows, which land in any order).
-    from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, SANDBOX_DOMAIN
+    # (and the #1330 documents, #1329 sandbox and #1328 repository seam rows, which land in any
+    # order and test their own introductions).
+    from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, REPOSITORY_DOMAIN, SANDBOX_DOMAIN
     engine = _sync_db(tmp_path / "post1327.db", (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
-                                                 SANDBOX_DOMAIN))
+                                                 SANDBOX_DOMAIN, REPOSITORY_DOMAIN))
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
@@ -113,9 +115,9 @@ def test_a_partial_optional_inventory_converges_without_touching_the_present_row
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 3 WHERE runtime_domain = :o"),
                            {"o": OBSERVER_DOMAIN})
-        from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, SANDBOX_DOMAIN
+        from src.runtime_plugins.ownership import DOCUMENTS_DOMAIN, REPOSITORY_DOMAIN, SANDBOX_DOMAIN
         assert introduce_optional_domains_sync(connection) == [BROWSER_DOMAIN, CHANNELS_DOMAIN, DOCUMENTS_DOMAIN,
-                                                                  SANDBOX_DOMAIN]
+                                                                  SANDBOX_DOMAIN, REPOSITORY_DOMAIN]
         epoch = connection.execute(text("SELECT epoch FROM runtime_composition_states WHERE runtime_domain = :o"),
                                    {"o": OBSERVER_DOMAIN}).scalar_one()
         events = _introduced(connection)
@@ -123,7 +125,7 @@ def test_a_partial_optional_inventory_converges_without_touching_the_present_row
     assert epoch == 3
     assert [(item["runtime_domain"], item["introduced_by"]) for item in events] == [
         (BROWSER_DOMAIN, "1327"), (CHANNELS_DOMAIN, "1209"), (DOCUMENTS_DOMAIN, "1330"),
-        (SANDBOX_DOMAIN, "1329")]
+        (SANDBOX_DOMAIN, "1329"), (REPOSITORY_DOMAIN, "1328")]
 
 
 @pytest.mark.parametrize("domains", [

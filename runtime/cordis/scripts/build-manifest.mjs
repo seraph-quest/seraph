@@ -81,6 +81,8 @@ const paths = [
   'src/plugins/documents/index.ts',
   'src/contracts/sandbox.ts',
   'src/plugins/sandbox/index.ts',
+  'src/contracts/repository.ts',
+  'src/plugins/repository/index.ts',
   'dist/src/bootstrap.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
@@ -153,6 +155,8 @@ const paths = [
   'dist/src/plugins/documents/index.js',
   'dist/src/contracts/sandbox.js',
   'dist/src/plugins/sandbox/index.js',
+  'dist/src/contracts/repository.js',
+  'dist/src/plugins/repository/index.js',
 ];
 // Discovery can only reject extras; the trusted hash inventory above is literal.
 for (const root of ['src', 'dist/src']) {

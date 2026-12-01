@@ -5841,8 +5841,12 @@ preview with redacted fixtures, not in a live managed cockpit.
   section. An open dock keeps its own height (at most 55% of the window; its
   message list shrinks first and the dock scrolls if it still cannot fit), so
   the onboarding banner and composer are never drawn over the section below.
+  Only the quiet idle line hides its activity detail there; a warning or
+  error keeps its explanation visible and in the live region.
 - **Priority editor.** Escape closes the goal editor, like its backdrop and
-  close button (#1368).
+  close button (#1368). It is ignored while an input method is composing.
+  With unsaved edits it asks first ("Discard changes" or "Keep editing",
+  which has focus); Escape again keeps editing.
 - **Status.** One trigger shows the chat model and an overall summary.
   Its popover lists the live link, chat model, tools and approvals, context
   signals, desktop presence, interruption budget and version. Each item names
@@ -5888,7 +5892,8 @@ preview with redacted fixtures, not in a live managed cockpit.
   the setup moves focus into it. When the rail shows pending approvals that
   the snapshot does not list, the calm state is not shown, the approvals card
   says "The Needs you list shows approvals this snapshot doesn't" with **Open
-  approvals**, and Home reads the page on screen again; that read is
+  approvals**, and Home reads its first page again (a later page is not
+  re-read, so an expired continuation never turns into an error); that read is
   triggered by the change in the rail's list, not by a timer. Home moves
   keyboard focus to a row only when asked (a return from an inspector, used
   once and then cleared), never on a background re-read, and never while
@@ -5988,7 +5993,10 @@ built.
 - **Sizes.** The scale is 12, 13, 14, 16 and 20 px (`--text-xs` to
   `--text-xl`). No stylesheet sets text below 12 px, and
   `frontend/src/styles/floor.css` lifts the Tailwind arbitrary sizes
-  (`text-[8px]` to `text-[11px]`) that older panels still ask for.
+  (`text-[8px]` to `text-[11px]`) that older panels still ask for. It sets
+  only the size; line height stays with the utilities and components. A test
+  refuses any other size under 12 px in a component and any variant-prefixed
+  small size (such as `sm:text-[10px]`), which the floor would not reach.
 - **Controls.** A button, input, select or textarea that a component leaves
   without a class takes the cockpit's border, background and text colour
   instead of the browser default. Any component rule or utility class

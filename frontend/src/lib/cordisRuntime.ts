@@ -135,7 +135,7 @@ export function normalizeLifecycleRuntime(value: unknown): LifecycleRuntimeStatu
     transition: (value.transition ?? null) as string | null, last_transition: lastTransition, blocked_jobs: blockedJobs };
 }
 export function lifecycleRuntimeLabel(status: LifecycleRuntimeStatus): string {
-  const name = status.domain === "seraph.scheduler.v1" ? "Scheduled work" : "Work Board dispatch";
+  const name = status.domain === "seraph.scheduler.v1" ? "Scheduled work" : "Task dispatch";
   const owner = status.owner === null ? "" : ` · ${status.owner} owner${status.owner_epoch === null ? "" : ` epoch ${status.owner_epoch}`}`;
   const transition = status.transition ? ` · transition: ${status.transition}` : "";
   if (status.state === "active") return `${name}: active${owner}${transition}`;

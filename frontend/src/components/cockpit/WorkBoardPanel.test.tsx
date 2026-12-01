@@ -1388,7 +1388,7 @@ describe("WorkBoardPanel", () => {
 
     const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(dialog).toBeVisible();
-    expect(dialog.closest("section[aria-label='Work board']")).toBeNull();
+    expect(dialog.closest("section[aria-label='Tasks']")).toBeNull();
     expect(drawer).not.toBeVisible();
     expect(screen.queryByRole("region", { name: "Task details for Preserved selection" })).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: action === "Create task" ? "Cancel" : "Close" }));

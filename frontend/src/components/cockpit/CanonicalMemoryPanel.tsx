@@ -125,7 +125,7 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
 
   const runControl = async (action: "pin" | "forget" | "audit") => {
     if (!selected || !reason.trim()) {
-      setControlMessage("A reason is required before changing canonical memory.");
+      setControlMessage("A reason is required before changing this memory.");
       return;
     }
     setControlMessage(`Applying ${action}…`);
@@ -172,7 +172,7 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
 
   const deleteExport = async () => {
     if (!selected || !reason.trim()) {
-      setControlMessage("A reason is required before deleting canonical memory.");
+      setControlMessage("A reason is required before deleting this memory.");
       return;
     }
     if (!deleteExportAcknowledged) {
@@ -224,14 +224,14 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
       <div className="cockpit-section-header">
         <div>
           <div className="cockpit-eyebrow">LIBRARY · MEMORY</div>
-          <h2>Canonical memory</h2>
-          <p>Owner-bound records and provenance. Existing task learning remains in Work Board review.</p>
+          <h2>Memory</h2>
+          <p>What Seraph remembers, and where it learned it. Lessons from tasks are reviewed in Tasks.</p>
         </div>
         {onOpenCapabilities ? <button type="button" onClick={onOpenCapabilities}>Capabilities and procedures</button> : null}
         <button type="button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh records"}</button>
       </div>
       <div className="canonical-memory-filters">
-        <input aria-label="Search canonical memory" value={query} maxLength={200} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void load(); }} placeholder="Search records" />
+        <input aria-label="Search memory" value={query} maxLength={200} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void load(); }} placeholder="Search records" />
         <select aria-label="Memory kind" value={kind} onChange={(event) => { setKind(event.target.value as CanonicalMemoryKind | ""); void load(); }}>
           <option value="">All kinds</option>{MEMORY_KINDS.map((value) => <option key={value} value={value}>{value}</option>)}
         </select>
@@ -242,9 +242,9 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
       {error ? <div className="cockpit-section-notice" role="status">{error}</div> : null}
       {controlMessage ? <div className="cockpit-section-notice" role="status">{controlMessage}</div> : null}
       <div className="canonical-memory-layout">
-        <div className="canonical-memory-list" aria-label="Canonical memory records">
+        <div className="canonical-memory-list" aria-label="Memory records">
           {loading && records.length === 0 ? (
-            <div className="guardian-inbox-skeleton" data-testid="canonical-memory-loading" aria-label="Loading canonical memory">
+            <div className="guardian-inbox-skeleton" data-testid="canonical-memory-loading" aria-label="Loading memory">
               <div className="guardian-inbox-skeleton-row" aria-hidden="true" />
               <div className="guardian-inbox-skeleton-row" aria-hidden="true" />
             </div>
@@ -255,10 +255,10 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
               <small>updated {formatTime(record.updated_at)}</small>
             </button>
           ))}
-          {!loading && records.length === 0 ? <p>No canonical records are confirmed for this session.</p> : null}
+          {!loading && records.length === 0 ? <p>No memories are confirmed for this session.</p> : null}
           {nextCursor ? <button type="button" onClick={() => void load(nextCursor, true)} disabled={loading}>Load more</button> : null}
         </div>
-        <aside className="canonical-memory-detail" aria-label="Canonical memory detail" data-testid="memory-record-detail">
+        <aside className="canonical-memory-detail" aria-label="Memory detail" data-testid="memory-record-detail">
           {!selected ? <p>Select a memory record to inspect provenance and controls.</p> : (
             <>
               <h3>{selected.summary ?? selected.id}</h3>
@@ -289,22 +289,22 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
                   ? selected.safe_provenance.source_task_id
                   : null;
                 if (link.id && link.kind.includes("task") && onOpenTask) {
-                  return <button key={key} type="button" onClick={() => onOpenTask(link.id as string)}>Open Work Board memory review · {label} {link.id}</button>;
+                  return <button key={key} type="button" onClick={() => onOpenTask(link.id as string)}>Open task memory review · {label} {link.id}</button>;
                 }
                 if (link.id && link.kind.includes("readback") && owningTaskId && onOpenTask) {
-                  return <button key={key} type="button" onClick={() => onOpenTask(owningTaskId)}>Open owning Work Board · {label} {link.id}</button>;
+                  return <button key={key} type="button" onClick={() => onOpenTask(owningTaskId)}>Open owning task · {label} {link.id}</button>;
                 }
                 if (link.id && link.kind.includes("artifact") && owningTaskId && onOpenTask) {
-                  return <button key={key} type="button" onClick={() => onOpenTask(owningTaskId)}>Open owning Work Board · {label} {link.id}</button>;
+                  return <button key={key} type="button" onClick={() => onOpenTask(owningTaskId)}>Open owning task · {label} {link.id}</button>;
                 }
                 if (href) return <a key={key} href={href}>{label}</a>;
                 if (link.id && (link.kind.includes("artifact") || link.kind.includes("readback")) && onInspectLink) {
-                  return <button key={key} type="button" onClick={() => onInspectLink(link)}>{link.kind.includes("readback") ? "Open owning Work Board" : "Inspect"} {label} {link.id}</button>;
+                  return <button key={key} type="button" onClick={() => onInspectLink(link)}>{link.kind.includes("readback") ? "Open owning task" : "Inspect"} {label} {link.id}</button>;
                 }
                 return <span key={key} className="cockpit-home-muted">{label}: {link.id ?? "reference unavailable in this surface"}</span>;
               })}
               {typeof selected.safe_provenance.source_task_id === "string" && onOpenTask ? (
-                <button type="button" onClick={() => onOpenTask(selected.safe_provenance.source_task_id as string)}>Open Work Board memory review</button>
+                <button type="button" onClick={() => onOpenTask(selected.safe_provenance.source_task_id as string)}>Open task memory review</button>
               ) : null}
               {selected.tombstone ? <p className="cockpit-section-notice">This record is tombstoned and cannot be revived from this panel.</p> : null}
               {selected.ownership_access === "recovered_read_only" && <p className="cockpit-section-notice">Recovered original · read only. Previous permissions stay blocked; create and review fresh current-scope intent separately.</p>}
@@ -317,7 +317,7 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
                   <button type="button" onClick={() => void runControl("forget")}>Forget</button>
                 </div>
                 <label>Correction text<textarea aria-label="Correction text" value={correctionText} maxLength={2_000} onChange={(event) => setCorrectionText(event.target.value)} /></label>
-                <p className="cockpit-home-muted">This is an ordinary canonical correction. Signed task comparison stays in the existing Work Board memory review.</p>
+                <p className="cockpit-home-muted">This is an ordinary memory correction. Signed task comparison stays in the task memory review.</p>
                 <button type="button" onClick={() => void correct()}>Save correction</button>
                 <label className="canonical-memory-danger-ack">
                   <input

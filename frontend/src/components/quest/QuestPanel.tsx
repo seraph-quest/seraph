@@ -197,7 +197,7 @@ export function QuestPanel() {
               <div>
                 <div className="cockpit-eyebrow">GOALS</div>
                 <h2>Priorities</h2>
-                <p>Structured goals Seraph plans and reviews against. Select a goal to inspect its loop and programmes.</p>
+                <p>What you want Seraph to help with. Pick a goal to see what Seraph is doing about it.</p>
               </div>
               <button type="button" className="cockpit-action" onClick={() => setEditingGoal("new")}>
                 New goal

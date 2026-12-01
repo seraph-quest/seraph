@@ -183,7 +183,7 @@ export function TaskEvidencePanel({ task, ownerSessionId }: {
         {source.map((claim) => <p key={claim.line_start}>Line {claim.line_start}: {claim.text}</p>)}
         <button type="button" onClick={() => setSource(null)}>Close source</button>
       </div>}
-      {correcting && <div><label>Canonical memory correction<textarea aria-label="Canonical memory correction"
+      {correcting && <div><label>Memory correction<textarea aria-label="Memory correction"
         value={correction} onChange={(event) => setCorrection(event.target.value)} maxLength={2000} /></label>
         <button type="button" disabled={busy || !correction.trim()} onClick={() => void action(correct)}>Save correction</button>
         <button type="button" onClick={() => setCorrecting(null)}>Cancel correction</button></div>}

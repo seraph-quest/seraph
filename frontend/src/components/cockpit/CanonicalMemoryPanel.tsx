@@ -224,8 +224,8 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
       <div className="cockpit-section-header">
         <div>
           <div className="cockpit-eyebrow">LIBRARY · MEMORY</div>
-          <h2>Canonical memory</h2>
-          <p>Owner-bound records and provenance. Existing task learning remains in Work Board review.</p>
+          <h2>Memory</h2>
+          <p>What Seraph knows about you, and where it learned it. Lessons from tasks are reviewed in Tasks.</p>
         </div>
         {onOpenCapabilities ? <button type="button" onClick={onOpenCapabilities}>Capabilities and procedures</button> : null}
         <button type="button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh records"}</button>
@@ -255,7 +255,7 @@ export function CanonicalMemoryPanel({ active = true, onOpenTask, onInspectLink,
               <small>updated {formatTime(record.updated_at)}</small>
             </button>
           ))}
-          {!loading && records.length === 0 ? <p>No canonical records are confirmed for this session.</p> : null}
+          {!loading && records.length === 0 ? <p>No memories are confirmed for this session.</p> : null}
           {nextCursor ? <button type="button" onClick={() => void load(nextCursor, true)} disabled={loading}>Load more</button> : null}
         </div>
         <aside className="canonical-memory-detail" aria-label="Canonical memory detail" data-testid="memory-record-detail">

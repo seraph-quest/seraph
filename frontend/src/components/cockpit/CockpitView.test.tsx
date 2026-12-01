@@ -670,7 +670,7 @@ describe("CockpitView", () => {
     render(<CockpitView onSend={() => {}} />);
 
     expect(screen.getByTestId("cockpit-section-home")).toHaveAttribute("aria-current", "page");
-    expect(screen.queryByLabelText("Work board")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Tasks")).not.toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Continue your work" })).toBeInTheDocument();
     // #1172: the shell status (header, popover, Needs you) refreshes its own
     // bounded endpoints in every section; heavy cockpit panes stay deferred.
@@ -678,22 +678,22 @@ describe("CockpitView", () => {
     const homeUrls = fetchMock.mock.calls.map(([input]) => String(input));
     expect(homeUrls.some((url) => ["/api/audit/events", "/api/capabilities/overview", "/api/extensions", "/api/workflows/runs"].some((endpoint) => url.includes(endpoint)) || url.includes("/api/operator/") && !url.includes("/api/operator/continuation?") )).toBe(false);
     fireEvent.click(screen.getByTestId("cockpit-section-inbox"));
-    expect(await screen.findByRole("heading", { name: "Guardian decisions" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Decisions" })).toBeInTheDocument();
     expect(screen.getAllByTestId("guardian-inbox-panel")).toHaveLength(1);
     expect(useCockpitLayoutStore.getState().activeSection).toBe("inbox");
 
     fireEvent.click(screen.getByTestId("cockpit-section-work"));
     expect(useCockpitLayoutStore.getState().activeSection).toBe("work");
-    expect(await screen.findByLabelText("Work board")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Tasks")).toBeInTheDocument();
     expect(screen.queryByText("Operator terminal", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
     expect(screen.queryByText("Desktop shell", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("cockpit-section-goals"));
     expect(useCockpitLayoutStore.getState().activeSection).toBe("goals");
-    expect(screen.queryByLabelText("Work board")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Tasks")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("cockpit-section-library"));
-    expect(await screen.findByRole("heading", { name: "Canonical memory" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Memory" })).toBeInTheDocument();
     expect(screen.queryByText("Operator terminal", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
 
     const homeContinuityCalls = fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/observer/continuity")).length;
@@ -1068,7 +1068,7 @@ describe("CockpitView", () => {
     expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/capabilities/overview"))).toHaveLength(0);
 
     fireEvent.click(screen.getByTestId("cockpit-section-library"));
-    expect(await screen.findByRole("heading", { name: "Canonical memory" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Memory" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Capabilities and procedures" }));
     expect(await screen.findByText("Operator terminal", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     await waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/capabilities/overview"))).toHaveLength(1));
@@ -1080,7 +1080,7 @@ describe("CockpitView", () => {
     await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
 
     fireEvent.click(screen.getByTestId("cockpit-section-work"));
-    expect(await screen.findByLabelText("Work board")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Tasks")).toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Triage column" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Ready column" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create task" })).toBeInTheDocument();
@@ -12238,7 +12238,7 @@ describe("CockpitView", () => {
     const workflowSummary = await screen.findByText("atlas-brief waiting on write_file approval");
     fireEvent.click(workflowSummary);
 
-    const inspectorWindow = screen.getByText("Operations inspector").closest(".cockpit-window");
+    const inspectorWindow = screen.getByText("Selected item", { selector: ".cockpit-window-title" }).closest(".cockpit-window");
     expect(inspectorWindow).not.toBeNull();
     const approvalButton = await within(inspectorWindow as HTMLElement).findByRole("button", {
       name: "Approve approval context for atlas-brief",

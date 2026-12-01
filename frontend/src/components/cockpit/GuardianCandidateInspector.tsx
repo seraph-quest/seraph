@@ -68,9 +68,9 @@ export function GuardianCandidateInspector({
 
   if (!item) {
     return (
-      <aside className="guardian-candidate-inspector" data-testid="guardian-candidate-inspector" aria-label="Guardian candidate inspector">
-        <h2 ref={headingRef} tabIndex={-1}>Guardian candidate</h2>
-        <p>Select a candidate to inspect its verified evidence and decision boundary.</p>
+      <aside className="guardian-candidate-inspector" data-testid="guardian-candidate-inspector" aria-label="Selected decision">
+        <h2 ref={headingRef} tabIndex={-1}>Selected decision</h2>
+        <p>Pick an item to see its evidence and decide.</p>
       </aside>
     );
   }

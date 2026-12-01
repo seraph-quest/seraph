@@ -245,6 +245,11 @@ describe("cockpit shell (#1172)", () => {
     const chat = screen.getByTestId("cockpit-status-item-chat_model");
     expect(chat).toHaveTextContent("NEAR TEE text slot · DeepSeek-V4.1-Flash-1017");
     expect(chat).toHaveTextContent("Ready");
+    // The endpoint the value came from stays available, folded under Details (#1368).
+    const source = within(chat).getByText("Source: /api/runtime/status · effective_runtime");
+    expect(source.closest("details")).not.toBeNull();
+    expect(source.closest("details")).not.toHaveAttribute("open");
+    expect(within(source.closest("details") as HTMLElement).getByText("Details", { selector: "summary" })).toBeInTheDocument();
     const version = screen.getByTestId("cockpit-status-item-version");
     expect(version).toHaveTextContent(BUILD);
     expect(version).not.toHaveTextContent("2026.4.11");

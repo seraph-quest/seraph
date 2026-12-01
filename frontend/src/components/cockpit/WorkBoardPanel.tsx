@@ -1359,7 +1359,7 @@ function WorkBoardPanel({
     setBoardError(null);
     const synchronized = await reconnectRef.current?.();
     if (synchronized && !stoppedRef.current) {
-      setAnnouncement("Work board refreshed from the authenticated server snapshot.");
+      setAnnouncement("Tasks refreshed from Seraph.");
     }
     return Boolean(synchronized && !stoppedRef.current);
   }, []);
@@ -3351,10 +3351,10 @@ function WorkBoardPanel({
   };
 
   return (
-    <section className="cockpit-panel cockpit-panel--embedded min-w-0" aria-label="Work board">
+    <section className="cockpit-panel cockpit-panel--embedded min-w-0" aria-label="Tasks">
       <div className="cockpit-operator-row flex-wrap">
         <div>
-          <div className="cockpit-key">operator execution board</div>
+          <div className="cockpit-key">Task board</div>
           <div className="cockpit-operator-link" role="status" aria-live="polite">
             {connectionState === "connected" ? "Live events connected" : connectionState === "connecting" ? "Synchronizing snapshot and events" : connectionState === "denied" ? "Operator session required" : "Disconnected · last confirmed snapshot shown"}
             {stale ? " · stale" : ""} · {activeCount}/2 running

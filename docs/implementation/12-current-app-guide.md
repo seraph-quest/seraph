@@ -517,7 +517,7 @@ program merge; an open feature branch or configured adapter alone does not
 establish Shipped availability. [Development Status](./STATUS.md) records scope
 and remaining proof boundaries.
 
-Start with the guided first result and use the Work board's attention and task
+Start with the guided first result and use the **Tasks** board's attention and task
 inspector controls to inspect approvals, source evidence, output and recovery.
 Evidence working sets make citations inspectable; reviewed dependencies prevent
 stale or conflicting evidence from silently driving later steps. Procedure
@@ -5097,7 +5097,7 @@ and human review of untrusted incoming Reply-To remain explicit limitations.
 Goals expose their success criterion, finite proactive budget, quiet hours, and
 review boundary. Source watches offer hourly, six-hourly, or daily cadence and
 retain per-run approval by default. A verified material change appears in the
-Guardian intervention inbox with local evidence, freshness, expiry, and recovery
+Inbox under **Decisions** with local evidence, freshness, expiry, and recovery
 state. Accepting it creates one goal-linked **Triage** task in the existing Work
 Board; it does not execute that task or grant additional permissions. Snooze and
 dismiss persist without learning. Zero notification allowance keeps the inbox
@@ -5645,7 +5645,7 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Status.** One trigger shows the chat model and an overall summary.
   Its popover lists the live link, chat model, tools and approvals, context
   signals, desktop presence, interruption budget and version. Each item names
-  its source endpoint. Every state that is not ready says why and links to the
+  its source endpoint under a closed **Details** fold (#1368). Every state that is not ready says why and links to the
   fix, usually a Settings section such as Model, Native, Policies or General.
   Expected configuration is labelled **No action needed** and never raises the
   summary. One example is the desktop daemon turned off by `DAEMON_ENABLED=false`.
@@ -5681,6 +5681,18 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Onboarding.** While onboarding is active, a one-line banner at the top of
   the dock offers **Skip onboarding** and can be dismissed. Skip onboarding
   stays in the More menu.
+- **Plain names (#1368).** Headings use everyday words; code identifiers, API
+  routes, test ids and persisted pane ids are unchanged. The Inbox heading is
+  **Decisions** (was "Guardian decisions") and its list is **Waiting for your
+  decision** (was "Guardian intervention inbox"), with **Selected decision**
+  beside it. The Work board window and its board region are **Tasks** (was
+  "Work board", "bounded operator tasks", "operator execution board").
+  Library's memory heading is **Memory** (was "Canonical memory"), and the
+  task evidence field is **Memory correction**. Connections' grants panel is
+  **Permissions** (was "Effective permission grants"). The inspector window is
+  **Selected item** (was "Operations inspector"). The Goals empty loop line
+  reads "Pick a goal to see what Seraph is doing about it." Elsewhere in this
+  guide, "Work Board" names the subsystem behind **Tasks**.
 - **More menu.** Holds Start fresh, Skip onboarding (while onboarding is
   active), Priorities overlay, Capability palette, Extension studio, Show or
   hide conversation, and **Workspace windows**. Workspace windows is the

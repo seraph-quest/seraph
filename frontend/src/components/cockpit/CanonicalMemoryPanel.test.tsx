@@ -77,7 +77,7 @@ describe("CanonicalMemoryPanel", () => {
     fetchMock.mockResolvedValue(response({ detail: { code: "memory_owner_session_forbidden" } }, false, 403));
     render(<CanonicalMemoryPanel />);
     expect(await screen.findByRole("status")).toHaveTextContent("cannot access that memory record");
-    expect(screen.getByText("No canonical records are confirmed for this session.")).toBeInTheDocument();
+    expect(screen.getByText("No memories are confirmed for this session.")).toBeInTheDocument();
   });
 
   it("requires an explicit delete/export acknowledgement and clears a terminal 404 readback", async () => {

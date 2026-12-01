@@ -98,7 +98,7 @@ import { SeraphPresencePane } from "./SeraphPresencePane";
 import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./seraphPresence";
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
-import { CockpitConversationDock } from "./CockpitConversationDock";
+import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
 import { CockpitPaneMessage } from "./CockpitPaneMessage";
@@ -7915,7 +7915,7 @@ function normalizeGitHubFollowthrough(
 }
 
 export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [composer, setComposer] = useState("");
   const [runtimeReceipt, setRuntimeReceipt] = useState<RuntimeReceipt | null>(() => loadStoredRuntimeReceipt());
   const [runtimeOwners, setRuntimeOwners] = useState<{ guardian: GuardianRuntimeStatus | null; domains: RuntimeDomainStatus[];
@@ -18414,7 +18414,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               <CockpitWorkspaceWindow
                 panelId="conversation_pane"
                 title="Conversation"
-                meta={activeSession?.title ?? "fresh thread · saved after first reply"}
+                meta={conversationWindowMeta(activeSession)}
                 hint={COCKPIT_WINDOW_HINTS.conversation}
                 showHint={cockpitHintsEnabled}
                 minWidth={360}
@@ -22320,7 +22320,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         <CockpitConversationDock
           open={chatDockOpen}
           onToggle={() => setChatDockOpen(!chatDockOpen)}
-          sessionTitle={activeSession?.title ?? "New thread · saved after first reply"}
+          sessionTitle={activeSession?.title ?? "New chat"}
           sessions={sessions}
           currentSessionId={sessionId}
           onSwitchSession={(id) => {
@@ -22336,7 +22336,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           onOpenApprovals={openApprovalsPane}
           onboarding={onboardingCompleted === false && onSkipOnboarding && !onboardingNoticeDismissed ? (
             <div className="cockpit-dock-banner" role="group" aria-label="Onboarding actions">
-              <span className="cockpit-dock-banner-text">Setup questions are running in this chat.</span>
+              <span className="cockpit-dock-banner-text">Seraph is asking a few questions to get to know you.</span>
               <button type="button" className="cockpit-dock-banner-action" onClick={() => void handleSkipOnboarding()}>
                 Skip onboarding
               </button>

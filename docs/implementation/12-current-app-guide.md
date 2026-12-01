@@ -5773,9 +5773,12 @@ preview with redacted fixtures, not in a live managed cockpit.
   That button reports whether the setup is open (`aria-expanded`), and opening
   the setup moves focus into it. When the rail shows pending approvals that
   the snapshot does not list, the calm state is not shown, the approvals card
-  says "Approvals are waiting now; this snapshot is older" with **Open
-  approvals**, and Home reads a new snapshot; that read is triggered by the
-  change in the rail's list, not by a timer. A degraded, blocked or
+  says "The Needs you list shows approvals this snapshot doesn't" with **Open
+  approvals**, and Home reads the page on screen again; that read is
+  triggered by the change in the rail's list, not by a timer. Home moves
+  keyboard focus to a row only when asked (a return from an inspector, used
+  once and then cleared), never on a background re-read, and never while
+  focus is somewhere visible outside Home, such as the chat composer. A degraded, blocked or
   unavailable section is never folded into the calm state: the section cards
   stay, with "Metadata" and the section state, and "absence of rows does not
   confirm empty work". A confirmed-empty section among others is one short

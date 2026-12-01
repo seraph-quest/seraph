@@ -36,6 +36,8 @@ export function useAttentionNavigation(owner: AttentionOwner | null) {
       return origin.origin;
     },
     clear() { setOrigin(null); setFocus(null); },
+    /** Drop a used focus request but keep the return origin (#1368). */
+    clearFocus() { setFocus(null); },
     isCurrent(ownerKey: string) { return keyRef.current === ownerKey; },
   };
 }

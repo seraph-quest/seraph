@@ -16,6 +16,9 @@ export interface CockpitHomeProps {
   onOpenContinuation?: (target: HomeTarget, item: HomeItem, focusId: string) => void;
   owner?: AttentionOwner | null;
   focusAttentionId?: string | null;
+  /** Called once Home has moved focus to the requested row, so the owner can
+   * clear the request and a later re-read never moves focus again (#1368). */
+  onAttentionFocused?: () => void;
   goalSummary?: { goalId: string; goalRevision: number; ownerSessionId: string; title?: string | null; status?: string | null; criterion?: string | null } | null;
   /** Pending approvals the shell's "Needs you" rail currently knows about;
    * null or absent when the shell has not confirmed its own list. */
@@ -83,7 +86,7 @@ function stateLine(item: HomeItem) {
 export function CockpitHome(props: CockpitHomeProps) {
   return <OwnedHome key={`${props.owner?.principalId ?? ""}:${props.owner?.sessionId ?? ""}`} {...props} />;
 }
-function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention, onOpenContinuation, owner, focusAttentionId, goalSummary, active = true, authenticated = true, shellPendingApprovals = null }: CockpitHomeProps) {
+function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention, onOpenContinuation, owner, focusAttentionId, onAttentionFocused, goalSummary, active = true, authenticated = true, shellPendingApprovals = null }: CockpitHomeProps) {
   const [snapshot, setSnapshot] = useState<HomeContinuation | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [firstPage, setFirstPage] = useState(true);
@@ -99,6 +102,14 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   const setupRef = useRef<HTMLDivElement>(null);
   const focusSetupNext = useRef(false);
   const wasActive = useRef(active);
+  // Focus moves to a Home row only when asked: a new focus request, or a
+  // return to Home while one is set. A background re-read never moves focus
+  // (#1368).
+  const focusRequested = useRef(Boolean(focusAttentionId));
+  const lastFocusId = useRef(focusAttentionId);
+  // The cursor that produced the page on screen (null for the first page),
+  // so a background re-read reads the same page again.
+  const pageCursor = useRef<string | null>(null);
   // The shell's own approvals list is current; a snapshot that predates a new
   // approval must not say nothing is waiting (#1368).
   const shellApprovalsWaiting = (shellPendingApprovals ?? 0) > 0;
@@ -113,7 +124,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
       // A confirmed blocked source is current truth, not a failed refresh.
       // In particular, absent stable identity must not freeze current Tasks.
       const partial = homeSections.some(key => result.snapshot[key].state === "degraded");
-      if (!partial || !snapshotRef.current) { setSnapshot(result.snapshot); setCursor(result.nextCursor); setFirstPage(!nextCursor); }
+      if (!partial || !snapshotRef.current) { setSnapshot(result.snapshot); setCursor(result.nextCursor); setFirstPage(!nextCursor); pageCursor.current = nextCursor; }
       setError(partial ? "Some source metadata is unavailable. Existing confirmed metadata remains historical." : null); setRestartRequired(false);
     } catch (cause) {
       if (active.signal.aborted || controller.current !== active) return;
@@ -129,6 +140,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   // activation loads once.
   useEffect(() => {
     const was = wasActive.current; wasActive.current = active;
+    if (active && !was && focusAttentionId) focusRequested.current = true;
     if (active && !was && authenticated && initialized.current && firstPageRef.current) void load();
   }, [active, authenticated, load]);
   useEffect(() => {
@@ -139,10 +151,20 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   // server) unmounts and remounts once, and the aborted first request used to
   // leave Home on "Refreshing..." forever (#1172).
   useEffect(() => () => { controller.current?.abort(); initialized.current = false; }, []);
+  if (focusAttentionId !== lastFocusId.current) { lastFocusId.current = focusAttentionId; if (focusAttentionId) focusRequested.current = true; }
   useEffect(() => {
-    if (!active || !focusAttentionId || !snapshot) return;
+    if (!active || !focusAttentionId || !snapshot || !focusRequested.current) return;
+    // Never take focus from something the operator is using elsewhere, such
+    // as the chat composer. Focus left on <body>, inside Home, or inside a
+    // section that is now hidden is free to move.
+    const current = document.activeElement;
+    const free = !current || current === document.body || surface.current?.contains(current) || Boolean(current.closest("[hidden]"));
+    focusRequested.current = false;
+    if (!free) return;
     const button = [...surface.current?.querySelectorAll<HTMLButtonElement>("[data-attention-id]") ?? []].find(entry => entry.dataset.attentionId === focusAttentionId);
     (button ?? surface.current)?.focus();
+    onAttentionFocused?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot, focusAttentionId, active]);
   // Opening the first-result setup moves focus into it.
   useEffect(() => {
@@ -153,7 +175,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   // a timer.
   useEffect(() => {
     if (!active || !shellApprovalsWaiting || !snapshotRef.current) return;
-    if (snapshotRef.current.approvals.items.length === 0) void load();
+    if (snapshotRef.current.approvals.items.length === 0) void load(pageCursor.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shellPendingApprovals]);
   const open = (target: HomeTarget, item: HomeItem) => {
@@ -203,7 +225,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
     </article> : <div className="cockpit-home-grid">{(["task_next_actions", "approvals", "blocked_items", "active_goals", "programme_status", "prepared_outputs"] as const).map(key => {
       const section = snapshot?.[key];
       return <article key={key} className={`cockpit-home-card${section?.state === "empty" && section.items.length === 0 ? " cockpit-home-card--empty" : ""}`} aria-label={labels[key]}><h3>{key==="task_next_actions"?"Needs attention and next steps":labels[key]}</h3>
-        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? (key === "approvals" && shellApprovalsWaiting ? "Approvals are waiting now; this snapshot is older" : wholeSnapshot ? "Nothing waiting at last update" : "Nothing on this page") : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
+        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? (key === "approvals" && shellApprovalsWaiting ? "The Needs you list shows approvals this snapshot doesn't" : wholeSnapshot ? "Nothing waiting at last update" : "Nothing on this page") : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
         {section?.items.map(item => <div className="cockpit-home-continuation-item" key={continuationItemId(item)}>
           <button type="button" className="cockpit-home-row" data-attention-id={continuationItemId(item)} aria-label={`${headline(item)} — ${description(item)} · Inspect ${item.target.kind}`} onClick={() => open(item.target, item)}>
             <strong className="cockpit-home-row-title">{headline(item)}</strong>

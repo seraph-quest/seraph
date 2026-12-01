@@ -59,7 +59,7 @@ describe("Home first run and everyday copy", () => {
     view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
     expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
     const approvals = screen.getByRole("article", { name: "Pending approvals" });
-    expect(approvals).toHaveTextContent("Approvals are waiting now; this snapshot is older");
+    expect(approvals).toHaveTextContent("The Needs you list shows approvals this snapshot doesn't");
     expect(approvals).not.toHaveTextContent("Nothing waiting");
     fireEvent.click(within(approvals).getByRole("button", { name: "Open approvals" }));
     expect(openApprovals).toHaveBeenCalledTimes(1);
@@ -98,6 +98,73 @@ describe("Home first run and everyday copy", () => {
     view.rerender(<CockpitHome {...props} active={false} />);
     view.rerender(<CockpitHome {...props} active />);
     expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("article", { name: "Next steps" })).toHaveTextContent("Nothing on this page");
+  });
+
+  it("never moves focus out of an outside input when an approval arrives and Home reads again", async () => {
+    const snapshot = homeFixture();
+    snapshot.approvals = { items: [], state: "empty", source_as_of: null };
+    fetch.mockImplementation(async () => response(snapshot));
+    const focused = vi.fn();
+    const props = { onOpenSection: vi.fn(), focusAttentionId: "task_next_action:task-1:1", onAttentionFocused: focused };
+    const outside = document.createElement("input"); outside.setAttribute("aria-label", "Message Seraph"); document.body.appendChild(outside);
+    try {
+      const view = render(<CockpitHome {...props} shellPendingApprovals={0} />);
+      // The explicit request is honoured once, and reported as used.
+      await waitFor(() => expect(screen.getByRole("button", { name: /Task task-1.*Inspect task/ })).toHaveFocus());
+      expect(focused).toHaveBeenCalledTimes(1);
+      // The operator starts typing in the chat dock.
+      outside.focus();
+      view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      await screen.findByText("The Needs you list shows approvals this snapshot doesn't");
+      expect(outside).toHaveFocus();
+      expect(focused).toHaveBeenCalledTimes(1);
+    } finally { outside.remove(); }
+  });
+
+  it("does not move focus on a background re-read even when nothing else holds focus", async () => {
+    const snapshot = homeFixture();
+    snapshot.approvals = { items: [], state: "empty", source_as_of: null };
+    fetch.mockImplementation(async () => response(snapshot));
+    const props = { onOpenSection: vi.fn(), focusAttentionId: "task_next_action:task-1:1" };
+    const view = render(<CockpitHome {...props} shellPendingApprovals={0} />);
+    const row = await screen.findByRole("button", { name: /Task task-1.*Inspect task/ });
+    await waitFor(() => expect(row).toHaveFocus());
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await screen.findByText("The Needs you list shows approvals this snapshot doesn't");
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("does not take focus from an outside input when the operator returns to Home", async () => {
+    fetch.mockImplementation(async () => response(homeFixture()));
+    const props = { onOpenSection: vi.fn(), focusAttentionId: "task_next_action:task-1:1" };
+    const outside = document.createElement("input"); document.body.appendChild(outside);
+    try {
+      const view = render(<CockpitHome {...props} active={false} />);
+      outside.focus();
+      view.rerender(<CockpitHome {...props} active />);
+      await screen.findByText(/Task task-1 · todo/);
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+      expect(outside).toHaveFocus();
+    } finally { outside.remove(); }
+  });
+
+  it("re-reads the page on screen, not the first page, when an approval arrives", async () => {
+    fetch.mockResolvedValueOnce(response(homeFixture(), 200, "page-two"));
+    const props = { onOpenSection: vi.fn() };
+    const view = render(<CockpitHome {...props} shellPendingApprovals={0} />);
+    await screen.findByText(/Task task-1 · todo/);
+    fetch.mockResolvedValueOnce(response(emptySnapshot()));
+    fireEvent.click(screen.getByRole("button", { name: "Next Home page" }));
+    await waitFor(() => expect(screen.queryByText(/Task task-1 · todo/)).not.toBeInTheDocument());
+    fetch.mockResolvedValueOnce(response(emptySnapshot()));
+    view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    expect(String(fetch.mock.calls[2][0])).toContain("cursor=page-two");
     expect(screen.getByRole("article", { name: "Next steps" })).toHaveTextContent("Nothing on this page");
   });
 

@@ -87,6 +87,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   const [snapshot, setSnapshot] = useState<HomeContinuation | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [firstPage, setFirstPage] = useState(true);
+  const firstPageRef = useRef(firstPage); firstPageRef.current = firstPage;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
@@ -121,12 +122,14 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
     } finally { if (!active.signal.aborted && controller.current === active) setLoading(false); }
   }, []);
   // Home stays mounted while another section is shown. Every return to Home
-  // (inactive -> active) reads a new snapshot, so what it says is never only
-  // as old as the first visit (#1368). This runs before the first-load effect
-  // below, so the very first activation loads once.
+  // (inactive -> active) reads a new first page, so what it says is never only
+  // as old as the first visit (#1368). A later page the operator paged to is
+  // kept as it is (it never shows the calm state); Refresh or Restart reads
+  // again. This runs before the first-load effect below, so the very first
+  // activation loads once.
   useEffect(() => {
     const was = wasActive.current; wasActive.current = active;
-    if (active && !was && authenticated && initialized.current) void load();
+    if (active && !was && authenticated && initialized.current && firstPageRef.current) void load();
   }, [active, authenticated, load]);
   useEffect(() => {
     if (active && !authenticated) { setLoading(false); setError("Current operator ownership is unavailable. Sign in or restore the existing session."); return; }

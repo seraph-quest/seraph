@@ -32,7 +32,10 @@ it("connects Home's exact output to the existing Work owner and returns to its s
   expect(board.props.attentionContext).toMatchObject({ taskId: "task-result", origin: "home", ownerKey: "operator:root", itemId: "prepared_output:task-result:attempt-1" });
   fireEvent.click(screen.getByRole("button", { name: "Return through existing attention owner" }));
   await waitFor(() => expect(output).toHaveFocus());
-  expect(fetch.mock.calls.filter(([url]) => String(url).includes("/api/operator/continuation?"))).toHaveLength(1);
+  // Returning to Home reads its first page again (#1368), the page it was on; the same row keeps focus.
+  await waitFor(() => expect(fetch.mock.calls.filter(([url]) => String(url).includes("/api/operator/continuation?"))).toHaveLength(2));
+  expect(fetch.mock.calls.filter(([url]) => String(url).includes("/api/operator/continuation?")).every(([url]) => !String(url).includes("cursor="))).toBe(true);
+  await waitFor(() => expect(output).toHaveFocus());
 });
 it("opens the exact canonical method owner rather than treating the currently displayed Task as its producer", async () => {
   const baseline = fetch.getMockImplementation();

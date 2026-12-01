@@ -87,6 +87,20 @@ describe("Home first run and everyday copy", () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
   });
 
+  it("keeps a later page the operator paged to when Home is shown again", async () => {
+    fetch.mockResolvedValueOnce(response(homeFixture(), 200, "page-two"));
+    const props = { onOpenSection: vi.fn() };
+    const view = render(<CockpitHome {...props} />);
+    await screen.findByText(/Task task-1 · todo/);
+    fetch.mockResolvedValueOnce(response(emptySnapshot()));
+    fireEvent.click(screen.getByRole("button", { name: "Next Home page" }));
+    await waitFor(() => expect(screen.queryByText(/Task task-1 · todo/)).not.toBeInTheDocument());
+    view.rerender(<CockpitHome {...props} active={false} />);
+    view.rerender(<CockpitHome {...props} active />);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("article", { name: "Next steps" })).toHaveTextContent("Nothing on this page");
+  });
+
   it.each(["degraded", "blocked"] as const)("never says nothing needs you while a source is %s", async (state) => {
     const snapshot = emptySnapshot();
     snapshot.approvals = { items: [], state, source_as_of: null };

@@ -5762,8 +5762,10 @@ preview with redacted fixtures, not in a live managed cockpit.
   and the snapshot time, and nothing else above the sections; the note that
   opening a row rechecks ownership and permissions is under **About this
   snapshot**. Home stays mounted while another section is shown, and it reads
-  a new snapshot every time it becomes the active section again, not only the
-  first time. When every one of the six sections is confirmed empty, the load
+  its first page again every time it becomes the active section again, not
+  only the first time; a later page the operator paged to is kept until
+  **Refresh Home** or **Restart Home snapshot**, and a later page never shows
+  the calm state. When every one of the six sections is confirmed empty, the load
   succeeded, the snapshot is a single page (no later page and no continuation
   after it) and the shell's **Needs you** rail does not show a pending
   approval, Home shows one state, **Nothing was waiting when Home updated**

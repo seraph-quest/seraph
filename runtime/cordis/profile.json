@@ -231,6 +231,12 @@
       "required": false,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.mail.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

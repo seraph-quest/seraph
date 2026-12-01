@@ -251,11 +251,15 @@ async def client(app, async_db, monkeypatch):
     # #1331: and the MCP external-adapter seam, so MCP routes and calls run through it.
     from src.runtime_plugins.external_adapters import external_adapters_seam
     await external_adapters_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1333: and the mail seam, so every mail route and admission runs through its legacy owner.
+    from src.runtime_plugins.mail_seam import mail_seam
+    await mail_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        await mail_seam.detach()
         await external_adapters_seam.detach()
         await documents_seam.detach()
         adapter_gate.detach()

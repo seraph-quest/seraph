@@ -83,7 +83,7 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
+    "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
     None: None,
 })
@@ -92,7 +92,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1333": "mail capability seam",
     "#1334": "calendar capability seam",
     "#1335": "GitHub capability seam",
 })
@@ -530,6 +529,22 @@ OWNERS = (*OWNERS,
         f"{_LS}repository_seam.detach]": "lifespan_step"}),
 )
 
+
+OWNERS = (*OWNERS,
+    # #1333 (ADR-036 §5): the mail capability seam. Every new Gmail source read
+    # and exact-reply identity, preview, send and observation is admitted only
+    # while it is active (``runtime_plugins.mail_seam``); connections keeps only
+    # the credential references and its own sync service.
+    *_owned("seraph.mail.v1", _CAP, {
+        **{f"src.integrations.mail_reply_runtime:{name}": "thread" for name in (
+            "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot")},
+        "src.integrations.mail_reply_runtime:run_owned": "background_task",
+        "src.integrations.gmail_controls:run_mail_source_control": "thread",
+        f"{_LS}mail_seam.begin]": "lifespan_step",
+        f"{_LS}mail_seam.attach]": "lifespan_step",
+        f"{_LS}mail_seam.detach]": "lifespan_step"}),
+)
+
 GAPS: tuple[Gap, ...] = (
     # #1208: create_app is still constructed by uvicorn and its lifespan; the
     # http-interface plugin constructs it only with the Node entry (#1210) and
@@ -550,13 +565,8 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    # ADR-036 §4 puts mail, calendar and GitHub in seraph-capabilities; these
+    # ADR-036 §4 puts calendar and GitHub (and mail, owned above) in seraph-capabilities; these
     # owned executors are not the connections domain's credential references.
-    *_gap("seraph.mail.v1", _CAP, "#1333", "mail read/reply execution has no seam or domain row yet",
-          {**{f"src.integrations.mail_reply_runtime:{name}": "thread" for name in (
-               "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot")},
-           "src.integrations.mail_reply_runtime:run_owned": "background_task",
-           "src.integrations.gmail_controls:run_mail_source_control": "thread"}),
     *_gap("seraph.calendar.v1", _CAP, "#1334", "calendar reschedule execution has no seam or domain row yet",
           {**{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
                "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},

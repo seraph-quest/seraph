@@ -65,6 +65,8 @@ BROWSER_DOMAIN = "seraph.browser.v1"
 DOCUMENTS_DOMAIN = "seraph.documents.v1"
 # #1331: the MCP external-adapter seam (ADR-026 external-adapter trust tier).
 EXTERNAL_ADAPTERS_DOMAIN = "seraph.external-adapters.v1"
+# #1333: the mail capability seam.
+MAIL_DOMAIN = "seraph.mail.v1"
 # The optional adapter interfaces (#1209, design #1026 §2): the observer
 # (``seraph-edge``) and channel (``seraph-channels``) interfaces. Both are
 # ``required: false``: a failure degrades only their adapters, never the tree
@@ -83,6 +85,7 @@ OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     SANDBOX_DOMAIN: "1329",
     REPOSITORY_DOMAIN: "1328",
     EXTERNAL_ADAPTERS_DOMAIN: "1331",
+    MAIL_DOMAIN: "1333",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
@@ -91,7 +94,8 @@ OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                            SANDBOX_DOMAIN,
                            REPOSITORY_DOMAIN,  # #1328
-                           EXTERNAL_ADAPTERS_DOMAIN)  # #1331
+                           EXTERNAL_ADAPTERS_DOMAIN,  # #1331
+                           MAIL_DOMAIN)  # #1333
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts

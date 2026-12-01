@@ -451,6 +451,31 @@ test('the MCP external-adapter seam is an optional readiness-only provider in th
   } finally { await bare.dispose(); }
 });
 
+test('the mail seam is an optional readiness-only provider in the reviewed profile (#1333)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('mail.')), 'mail exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.mail.v1');
+  // Optional: losing it degrades only mail, never the composition's readiness.
+  assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0 && Object.keys(spec.config).length === 0);
+  assert.ok(!MANDATORY_PLUGINS.includes('seraph.mail.v1'));
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.mail.v1')], 'seraphMail');
+    assert.deepEqual(composition.context.seraphMail.describe(),
+      {domain: 'seraph.mail.v1', roles: ['read', 'reply'], timers: false, storage: false, executes: false});
+    assert.ok(Object.isFrozen(composition.context.seraphMail.describe().roles));
+    assert.ok(composition.states().some(state => state.id === 'seraph.mail.v1' && state.state === 'ready'));
+  } finally { await composition.dispose(); }
+  // A profile without the seam still validates and composes: nothing else depends on it.
+  const without = validateProfile(JSON.parse(JSON.stringify({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.mail.v1')})));
+  const bare = new Composition(without); await bare.start();
+  try {
+    assert.ok(!bare.states().some(state => state.id === 'seraph.mail.v1'));
+    assert.ok(bare.states().every(state => state.state === 'ready'));
+  } finally { await bare.dispose(); }
+});
+
 test('facade activation frames are closed, never name a pinned domain, and a deactivated facade forwards nothing (#1024)', async () => {
   const frame = {protocol: 1, boot_nonce: 'a'.repeat(64), request_id: 'r-2', seq: 2, kind: 'request', method: 'provider.activate',
     invocation_ref: null, composition_epoch: null, composition_digest: 'b'.repeat(64), package_digest: 'c'.repeat(64), deadline_at: 2000000000000,

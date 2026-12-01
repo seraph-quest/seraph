@@ -83,9 +83,9 @@ DOMAIN_BUNDLES = {
     "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
     "seraph.websocket.v1": "seraph-cockpit",
     # ADR-036 §5 capability seams (one slice each): browser (#1327), documents (#1330),
-    # MCP external adapters (#1331).
+    # MCP external adapters (#1331), mail (#1333).
     "seraph.browser.v1": "seraph-capabilities", "seraph.documents.v1": "seraph-capabilities",
-    "seraph.external-adapters.v1": "seraph-capabilities",
+    "seraph.external-adapters.v1": "seraph-capabilities", "seraph.mail.v1": "seraph-capabilities",
     # #1209 optional adapter interfaces (design #1026 §2): the consented-context
     # edge (ADR-008) and paired channels; app bundles a profile may drop.
     # Listed in ADR-036 §4 bundle order (channels before edge), as the dump groups them.

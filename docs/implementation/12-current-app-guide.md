@@ -1529,13 +1529,13 @@ The gaps, by planned owner:
   both `required: false`;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: mail (#1333), calendar (#1334) and GitHub
-  (#1335). Since #1327 the browser rows are `OWNERS` of the `seraph.browser.v1`
-  capability seam, since #1330 the documents rows of `seraph.documents.v1`
-  (below), since #1329 the sandbox, process and tool-package rows of
-  `seraph.sandbox.v1`, since #1328 the repository rows of
-  `seraph.repository.v1`, and since #1331 the MCP rows of
-  `seraph.external-adapters.v1`.
+- the `seraph-capabilities` seams: calendar (#1334) and GitHub (#1335). Since
+  #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
+  seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
+  #1329 the sandbox, process and tool-package rows of `seraph.sandbox.v1`,
+  since #1328 the repository rows of `seraph.repository.v1`, since #1331 the
+  MCP rows of `seraph.external-adapters.v1`, and since #1333 the mail rows of
+  `seraph.mail.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1921,7 +1921,9 @@ cockpit-wide interface banner.
 
 **Not yet built:** the Gmail and Calendar watchers (governed mail watches and
 the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
-executors stay on the #1333 and #1334 seams. Owned by `seraph.observer.v1` in
+executors stay with the scheduler. The #1333 mail seam does not gate the
+governed Gmail metadata watch scan (see the mail seam section); calendar is
+#1334. Owned by `seraph.observer.v1` in
 the inventory but **not yet gated** (#1360): the calendar context source
 (`gather_calendar`), `ContextManager.refresh` and the lifespan's context-manager
 refresh and mode-loading steps, and the screen retention job (`screen_cleanup`);
@@ -2049,9 +2051,10 @@ execution and recovery), `repo_repair` (proposals), `repo_repair_stop`,
 `repo_publication` and the repo-change helpers in `src/api/workflows.py`. It has
 no process-lifetime start or stop, so `repository_seam` has no provider hook.
 The lifespan calls `repository_seam.begin()` after the browser, documents and
-sandbox seams', attaches it after them (the #1331 MCP seam attaches last) and
-detaches it last in the inner shutdown step. The optional-domain order is
-browser, observer, channels, documents, sandbox, repository, external-adapters.
+sandbox seams', attaches it after them (the #1331 MCP and #1333 mail seams
+attach after it) and detaches it last in the inner shutdown step. The
+optional-domain order is browser, observer, channels, documents, sandbox,
+repository, external-adapters, mail.
 
 **Admission, not interruption.** The seam decides whether new repository work
 is admitted. Each owner checks it at entry and again as the last step before
@@ -2161,11 +2164,12 @@ snapshot holds (the same client) and defers a captured client that is gone,
 restoring the deferred list with the rest of the snapshot. At boot the
 lifespan calls `external_adapters_seam.begin()` before `load_config`, so every
 enabled server is deferred without contact or audit and connected when the seam
-attaches, last of the capability seams (after browser, documents, sandbox and
-repository). It is detached in the services' outer shutdown step, after every
-other capability seam. Its `begin()` is the only one that runs earlier than the
-others, because it must precede `load_config`. The optional-domain order is
-browser, observer, channels, documents, sandbox, repository, external-adapters.
+attaches, after browser, documents, sandbox and repository (only the #1333
+mail seam attaches after it). It is detached in the services' outer shutdown
+step, after every other capability seam except mail, which follows it. Its
+`begin()` is the only one that runs earlier than the others, because it must
+precede `load_config`. The optional-domain order is browser, observer,
+channels, documents, sandbox, repository, external-adapters, mail.
 
 **Tool lists.** While the seam is not active the agent (`agent.factory`) and
 specialist (`agent.specialists`) tool lists offer no MCP tool and no MCP
@@ -2183,6 +2187,63 @@ with `roles` and the configured, connected and deferred server counts.
 (`cutover.OPERATOR_ONLY_DOMAINS`); nothing else depends on it. The Cordis plugin
 (`runtime/cordis/src/plugins/external_adapters`) is readiness-only and
 `required: false` in `profile.json`.
+
+### Mail capability seam (#1333)
+
+ADR-036 §5. `seraph.mail.v1` is the mail capability seam on the shared #1327
+pattern (`runtime_plugins.capability_seams`): an optional `seraph-capabilities`
+domain that admits new mail work. Its row is added by the additive
+optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1333"`,
+last in the optional order) as its legacy owner, audited, and changes no
+existing row. `seraph.connections.v1` keeps only the connection and credential
+references and its own sync service.
+
+**Service definition, providers and consumers** (`runtime_plugins/mail_seam.py`):
+
+| Role | Provider (unchanged Python mechanism) | Admission point |
+| --- | --- | --- |
+| `read` | `gmail_controls.run_mail_source_control` behind connection verify, label refresh, message scan and bound message read | inside the durable job's admission insert (`admit_job`'s `admission_authority_check`, after its last await); an exact replay is answered before it |
+| `reply` | `mail_reply_runtime.verify_pair`, `preview`, `observe` | the same in-insert check in `mail_reply_runtime.admit` |
+| `reply` (send) | `mail_reply_runtime.execute` | inside the send attempt's paused -> queued transition (`transition_job`'s `queue_authority_check`, after the writer's last await); a refusal leaves the reply paused, its approval unspent, with no lease or contact. Once queued, the pre-send reads, the send-once intent (`claim_intent`, which consumes the approval) and the POST run to the end. A write-free fast-fail at entry comes first |
+| Cordis `gmail.read_message`, `gmail.send_reviewed_reply` | the same owners through `connections.invokeBoundAdapter` | inside the governed job's admission insert (`admit_service_job` -> `admit_job`'s `admission_authority_check`), after a write-free fast-fail at entry; the inner owner then runs as admitted work (`seam_admitted=True`) and never re-decides |
+
+**Admission semantics** (as the repository and documents seams): the seam
+decides once, as the last step before the commit that admits the work, inside
+that transaction. There is no separate mail outbox: the send-once intent is the
+at-most-once record of a send, and nothing checks the seam between the queued
+attempt, that intent and the Gmail POST. A refusal therefore never spends an approval, holds
+capacity, quarantines anything or leaves an unknown external effect. Work past
+its admitting commit runs to its end even if the seam closes later. A read-only
+observation of an in-doubt send is new work, so it waits until the seam is
+active again; the unknown effect stays recorded meanwhile.
+
+A refused admission is a 503 `GmailReadError("mail_capability_unavailable")`
+whose route detail also carries `domain`, `state` and `reason`
+(`NativeServiceBlocked("mail_capability_unavailable")` for Cordis). The
+`/api/capabilities/mail/*` routes answer the shared typed 503 through
+`CapabilitySeamMiddleware`, except every `GET`, connection and reply-profile
+setup and revocation, consent create/model-consent/revoke, the reply approval
+decision and cancel, and the routes other domains own: reply draft tasks
+(`seraph.dispatch.v1`), watches (`seraph.scheduler.v1`) and connection sync
+(`seraph.connections.v1`) (`EXEMPT_ROUTES`). The Cordis send route also
+fast-fails before it records the approval decision.
+
+Not gated by this seam (owned elsewhere, unchanged): the WorkBoard reply draft
+preparation, the governed Gmail metadata watch scan, connection sync and the
+end-of-day report email. There are no mail agent tools, so no tool list
+changes.
+
+**Activation** is the shared seam's: no provider hook (the runtime has no
+process-lifetime start or stop step), closed by `mail_seam.begin()` at the
+lifespan's start (after the other seams' `begin()`), attached last of the
+capability seams (after the #1331 MCP seam) under the booted profile's bundles,
+refreshed on an operator transition, and detached last, after the MCP seam, in
+the services' outer shutdown step. The optional-domain order is browser,
+observer, channels, documents, sandbox, repository, external-adapters, mail. The boot
+cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+(`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
+Authority stays with `seraph-trust`: consent, exact approvals, the send-once
+intent, fencing and the audit trail are unchanged.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

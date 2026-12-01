@@ -97,6 +97,8 @@ export const BUILD_FILES = [
   'src/plugins/repository/index.ts',
   'src/contracts/external_adapters.ts',
   'src/plugins/external_adapters/index.ts',
+  'src/contracts/mail.ts',
+  'src/plugins/mail/index.ts',
   'dist/src/bootstrap.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
@@ -173,6 +175,8 @@ export const BUILD_FILES = [
   'dist/src/plugins/repository/index.js',
   'dist/src/contracts/external_adapters.js',
   'dist/src/plugins/external_adapters/index.js',
+  'dist/src/contracts/mail.js',
+  'dist/src/plugins/mail/index.js',
 ];
 export const PACKAGE_FILES = [...BUILD_FILES, 'dist/build-manifest.json'];
 export interface PluginSpec { id: string; required: boolean; dependencies: string[]; config: Record<string, Json>; }

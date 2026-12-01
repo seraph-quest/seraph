@@ -31,7 +31,7 @@ import { createPlugin as channels } from "./channels/index.js";
 import { createPlugin as documents } from "./documents/index.js";
 import { createPlugin as sandbox } from "./sandbox/index.js";
 import { createPlugin as repository } from "./repository/index.js";
-import { createPlugin as external_adapters } from "./external-adapters/index.js";
+import { createPlugin as external_adapters } from "./external_adapters/index.js";
 import { createPlugin as goal_plan } from "../providers/goal-plan.js";
 import { createPlugin as guardian_research } from "./research/guardian.js";
 export const SERVICE_KEYS = [

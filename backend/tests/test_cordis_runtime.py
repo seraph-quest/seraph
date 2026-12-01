@@ -32,6 +32,27 @@ def hello():
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def test_every_known_plugin_file_is_a_reviewed_build_file_that_exists(self):
+        # Node-free, so it runs on every host (#1331): a plugin whose source path does
+        # not follow ``plugin_files`` (``seraph.foo-bar.v1`` -> ``src/plugins/foo_bar``)
+        # blocks the whole package as runtime_package_invalid_or_missing at boot.
+        from src.runtime_plugins.composition import KNOWN_PLUGINS, plugin_files
+        profile = validate_profile(decode_json((PACKAGE_ROOT / "profile.json").read_bytes()))
+        identifiers = {*KNOWN_PLUGINS, *(spec["id"] for spec in profile["plugins"])}
+        for identifier in sorted(identifiers):
+            for path in plugin_files(identifier):
+                with self.subTest(plugin=identifier, path=path):
+                    self.assertIn(path, BUILD_FILES)
+                    if not path.startswith("dist/"):
+                        self.assertTrue((PACKAGE_ROOT / path).is_file())
+        # The three copies of the reviewed file list agree exactly, in order.
+        import re
+        listed = lambda text, start, end: re.findall(r"'([^']+)'", text[text.index(start):text.index(end, text.index(start))])
+        composition_ts = (PACKAGE_ROOT / "src/composition.ts").read_text()
+        manifest_mjs = (PACKAGE_ROOT / "scripts/build-manifest.mjs").read_text()
+        self.assertEqual(listed(composition_ts, "export const BUILD_FILES", "];"), list(BUILD_FILES))
+        self.assertEqual(listed(manifest_mjs, "const paths = [", "];"), list(BUILD_FILES))
+
     def test_duplicate_keys_utf8_nonfinite_depth_and_nodes(self):
         attacks = [b'{"x":1,"\\u0078":2}', b'{"x":NaN}', b'1e999', b'\xff',
                    b'[' * 17 + b'0' + b']' * 17, json.dumps([0] * 4096).encode()]

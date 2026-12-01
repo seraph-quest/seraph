@@ -3,7 +3,7 @@
 Service definition: the domain row ``seraph.external-adapters.v1`` (its owner
 decides whether a new MCP connection or tool call is admitted) and the
 readiness-only Cordis plugin of the same id
-(``runtime/cordis/src/plugins/external-adapters``), optional in the reviewed
+(``runtime/cordis/src/plugins/external_adapters``), optional in the reviewed
 profile. It has no service method, timer, queue or store. MCP servers stay in
 ADR-026's external-adapter trust tier: the seam grants no egress, credential or
 execution authority.

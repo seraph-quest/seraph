@@ -2181,7 +2181,7 @@ with `roles` and the configured, connected and deferred server counts.
 
 **Optional.** The boot cutover never moves the domain
 (`cutover.OPERATOR_ONLY_DOMAINS`); nothing else depends on it. The Cordis plugin
-(`runtime/cordis/src/plugins/external-adapters`) is readiness-only and
+(`runtime/cordis/src/plugins/external_adapters`) is readiness-only and
 `required: false` in `profile.json`.
 
 ### Scheduler and dispatcher lifecycle (#1025)

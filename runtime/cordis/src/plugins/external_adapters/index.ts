@@ -1,5 +1,5 @@
 import { Context, Service, type Plugin } from 'cordis';
-import { DOMAIN, ROLES, type ExternalAdaptersSeamFacade, type SeraphExternalAdapters } from '../../contracts/external-adapters.js';
+import { DOMAIN, ROLES, type ExternalAdaptersSeamFacade, type SeraphExternalAdapters } from '../../contracts/external_adapters.js';
 import type { ScopedRequestClient } from '../../contracts/client.js';
 
 const FACADE: ExternalAdaptersSeamFacade = Object.freeze({ domain: DOMAIN, roles: ROLES, timers: false, storage: false, executes: false });

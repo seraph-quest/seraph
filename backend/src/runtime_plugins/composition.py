@@ -99,8 +99,8 @@ BUILD_FILES = (
     'src/plugins/sandbox/index.ts',
     'src/contracts/repository.ts',
     'src/plugins/repository/index.ts',
-    'src/contracts/external-adapters.ts',
-    'src/plugins/external-adapters/index.ts',
+    'src/contracts/external_adapters.ts',
+    'src/plugins/external_adapters/index.ts',
     'dist/src/bootstrap.js',
     'dist/src/composition.js',
     'dist/src/protocol.js',
@@ -175,8 +175,8 @@ BUILD_FILES = (
     'dist/src/plugins/sandbox/index.js',
     'dist/src/contracts/repository.js',
     'dist/src/plugins/repository/index.js',
-    'dist/src/contracts/external-adapters.js',
-    'dist/src/plugins/external-adapters/index.js',
+    'dist/src/contracts/external_adapters.js',
+    'dist/src/plugins/external_adapters/index.js',
 )
 PACKAGE_FILES = (*BUILD_FILES, "dist/build-manifest.json")
 # Child gets no PATH/HOME/config or credentials. Absolute argv needs no lookup.

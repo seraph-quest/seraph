@@ -5716,7 +5716,8 @@ number. The cockpit checks the whole inventory against that rule and shows
   once a NEAR TEE slot was configured the cockpit discarded the inventory and
   no grant or revoke control was shown.
 - **Owner-side check.** The inventory checks each provider policy row on its
-  own against the same bounds as the cockpit (required text fields, at most
+  own: it must be of kind `provider_policy` with a `provider_policy:` grant id,
+  and within the same bounds as the cockpit (required text fields, at most
   2048 characters of text, at most 64 limit keys, scalar limits, known
   controls, well-formed related jobs). A row that fails is left out, the
   backend logs a warning naming the row and the failed check, and
@@ -5731,6 +5732,13 @@ number. The cockpit checks the whole inventory against that rule and shows
   flight, says so in plain words and changes nothing; after a stopped revoke
   it tells the operator to press **Refresh grants** first, and the retry
   stays disabled until a refresh succeeds.
+  When **Stop waiting** goes away while it has focus, focus moves to
+  **Refresh grants**; if the operator had moved focus elsewhere, it is left
+  alone.
+- **Revocable rows only.** A provider policy row offers **Revoke** only when
+  its configuration is ready; the owner refuses a revoke otherwise. A row in
+  `blocked_configuration` has no control, and the panel says the configuration
+  is not ready, so there is nothing active to revoke.
 
 Not established: why the request can take long on a busy host. It was seen
 only while the host was heavily loaded by unrelated work.

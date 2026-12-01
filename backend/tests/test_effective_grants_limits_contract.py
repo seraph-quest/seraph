@@ -162,3 +162,51 @@ async def test_a_failing_provider_owner_is_logged_not_swallowed(client, monkeypa
     assert view["unavailable"] == ["provider_policy"]
     assert all(grant["kind"] != "provider_policy" for grant in view["grants"])
     assert any("provider policy owner failed (RuntimeError)" in record.getMessage() for record in caplog.records)
+
+
+# --- #1368 hardening -------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides, check", [
+    ({"kind": "goal"}, "identity:kind"),
+    ({"grant_id": "goal:borrowed"}, "identity:grant_id"),
+])
+async def test_only_provider_policy_rows_pass_through_the_provider_path(client, monkeypatch, caplog, overrides, check):
+    await _login(client, monkeypatch)
+    edge = _provider_row("provider_policy:edge"); edge.update(overrides)
+    _install_provider_rows(monkeypatch, [edge, _provider_row("provider_policy:near_tee")])
+    with caplog.at_level(logging.WARNING, logger=effective_grants_module.__name__):
+        view = (await client.get("/api/extensions/effective-grants")).json()
+    ids = [grant["grant_id"] for grant in view["grants"]]
+    assert "provider_policy:near_tee" in ids
+    assert "goal:borrowed" not in ids and "provider_policy:edge" not in ids
+    assert view["unavailable"] == ["provider_policy"]
+    assert any(f"failed check {check}" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_a_blocked_configuration_offers_no_revoke_it_cannot_honour(client, model_fabric_workspace,
+        keyless_openrouter, monkeypatch):
+    from dataclasses import replace
+    import src.model_fabric.effective_policy as effective_policy
+
+    NearFixture().install(monkeypatch)
+    await _login(client, monkeypatch)
+    await _configure(client)
+    ready = (await client.get("/api/extensions/effective-grants")).json()
+    row = next(grant for grant in ready["grants"] if grant["grant_id"] == "provider_policy:near_tee")
+    assert row["controls"] == ["revoke"]
+
+    real = effective_policy.read_model_fabric_configuration
+    monkeypatch.setattr(effective_policy, "read_model_fabric_configuration", lambda: replace(real(), status="incomplete"))
+    view = (await client.get("/api/extensions/effective-grants")).json()
+    blocked = next(grant for grant in view["grants"] if grant["grant_id"] == "provider_policy:near_tee")
+    assert blocked["state"] == "blocked_configuration"
+    assert blocked["controls"] == []
+    # With no control offered, the inventory's revoke refuses the row before
+    # reaching the owner (which would answer 409), and nothing changes.
+    revoke = await client.post("/api/extensions/effective-grants/revoke", json={
+        "grant_id": "provider_policy:near_tee", "expected_revision": blocked["revision"], "idempotency_key": "hardening-1"})
+    assert revoke.status_code == 404, revoke.text
+    assert real().egress_revoked is False

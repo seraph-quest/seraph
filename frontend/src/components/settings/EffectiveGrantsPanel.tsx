@@ -75,6 +75,16 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   const [pending, setPending] = useState<Pending | null>(null);
   const generation = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  // Stop waiting disappears when the request ends; if it had focus, focus goes
+  // to Refresh grants rather than being dropped on <body> (#1368).
+  const stopHadFocus = useRef(false);
+  useEffect(() => {
+    if (loading || !stopHadFocus.current) return;
+    stopHadFocus.current = false;
+    const current = document.activeElement;
+    if (!current || current === document.body) refreshButton.current?.focus();
+  }, [loading]);
   const begin = () => { const controller = new AbortController(); inFlight.current = controller; return controller; };
   const load = useCallback(async () => {
     const version = ++generation.current;
@@ -116,8 +126,12 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   return <section aria-label="Permissions" className="cockpit-panel">
     <h2>Permissions</h2>
     <p>What Seraph may do for this login. Watching your sources, accounts or devices, sending data to a model, and changing things outside Seraph each need their own permission. Connecting an account or recovering old history grants none.</p>
-    <button type="button" disabled={loading} onClick={() => void load()}>Refresh grants</button>
-    {loading && <button type="button" onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
+    <button type="button" ref={refreshButton} disabled={loading} onClick={() => void load()}>Refresh grants</button>
+    {loading && <button type="button" onFocus={() => { stopHadFocus.current = true; }} onBlur={event => {
+      // Focus went elsewhere on purpose: forget it. A blur with no new target
+      // can be the button being removed, which is exactly when focus must move.
+      if (event.relatedTarget) stopHadFocus.current = false;
+    }} onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
     {error && <p role="alert">{error} {inventory && "Last confirmed view is stale and cannot authorize work."}</p>}
     {status && <p role="status">{status}</p>}
     {inventory?.unavailable.length ? <p role="alert">Unavailable: {inventory.unavailable.join(", ")}. Owner policy must be checked before dispatch.</p> : null}
@@ -134,6 +148,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       {!!Object.keys(grant.limits).length && <p>Limits: {Object.entries(grant.limits).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)).map(([name, value]) => `${name.replace(/_/g, " ")}: ${String(value)}`).join(" · ")}</p>}
       {grant.kind === "approval" && grant.state === "consumed" && <p>Spent one-action receipt. Effect/readback is unconfirmed in this inventory; inspect its owning capability. Revocation cannot undo the action.</p>}
       {grant.controls.includes("host_local_reset") && <p>Host-local reset required before fresh pairing. Stop services and run scripts/reset-node-pairing.py for this adapter and exact revision {grant.revision}; no browser takeover is available.</p>}
+      {grant.state === "blocked_configuration" && !grant.controls.includes("revoke") && <p>No revoke here: this policy's configuration is not ready, so there is nothing active to revoke. Fix it in Settings → Model.</p>}
       {(grant.controls.includes("revoke") || grant.controls.includes("deny")) && <button type="button" disabled={loading || !!error || grant.state === "revoked"} onClick={() => void revoke(grant, pending?.grant_id === grant.grant_id ? pending : undefined)}>
         {pending?.grant_id === grant.grant_id ? "Retry exact revoke" : grant.kind.endsWith("_model") ? "Revoke source consent and transfer" : "Revoke local authority"}
       </button>}

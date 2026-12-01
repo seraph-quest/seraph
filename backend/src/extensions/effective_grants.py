@@ -49,6 +49,12 @@ def _provider_row_problem(row):
     """Name the first panel check a provider row fails, or None if it passes."""
     if not isinstance(row,dict):
         return 'row_not_object'
+    # Only the provider policy owner's own rows may come through this path;
+    # any other kind would borrow its trust (#1368).
+    if row.get('kind')!='provider_policy':
+        return 'identity:kind'
+    if not isinstance(row.get('grant_id'),str) or not row['grant_id'].startswith('provider_policy:'):
+        return 'identity:grant_id'
     for key in REQUIRED_TEXT:
         if not _text(row.get(key)):
             return f'text:{key}'

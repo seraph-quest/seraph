@@ -5714,14 +5714,24 @@ number. The cockpit checks the whole inventory against that rule and shows
   the slot's block reason. It used to carry them as a nested `slots` object, so
   once a NEAR TEE slot was configured the cockpit discarded the inventory and
   no grant or revoke control was shown.
-- **Owner-side check.** The inventory applies the same rule to provider policy
-  rows. A row that breaks it is listed under `unavailable` as
-  `provider_policy`; the other grants and their controls are still returned.
-- **Timeout.** The panel gives up on a request after 15 seconds and says so
-  ("Seraph did not answer within 15 seconds…"), with **Refresh grants** to try
-  again.
+- **Owner-side check.** The inventory checks each provider policy row on its
+  own against the same bounds as the cockpit (required text fields, at most
+  2048 characters of text, at most 64 limit keys, scalar limits, known
+  controls, well-formed related jobs). A row that fails is left out, the
+  backend logs a warning naming the row and the failed check, and
+  `provider_policy` is listed under `unavailable`; the other rows, such as the
+  NEAR TEE egress revoke, and every other grant are still returned. If the
+  provider owner itself fails, its exception type is logged and no provider
+  row is returned.
+- **Waiting (#1368 follow-up).** The panel sets no time limit on a request:
+  a read on a busy host may be slow and still right. While a request is open
+  it shows "Loading grants…" (for the first read) and a **Stop waiting**
+  button. Stopping, whether the request or its response body was still in
+  flight, says so in plain words and changes nothing; after a stopped revoke
+  it tells the operator to press **Refresh grants** first, and the retry
+  stays disabled until a refresh succeeds.
 
-Not established: why the request can take that long on a busy host. It was seen
+Not established: why the request can take long on a busy host. It was seen
 only while the host was heavily loaded by unrelated work.
 
 ### Reading stored end-of-day reports

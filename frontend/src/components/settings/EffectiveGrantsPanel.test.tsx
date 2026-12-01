@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { EffectiveGrantsPanel } from "./EffectiveGrantsPanel";
+import { EffectiveGrantsPanel, READ_STOPPED, REVOKE_STOPPED } from "./EffectiveGrantsPanel";
 import { apiFetch } from "../../lib/api";
 vi.mock("../../lib/api", () => ({ apiFetch: vi.fn() }));
 const grant = { grant_id: "goal:a", kind: "goal", record_id: "a", boundary: "observation", purpose: "proactive_goal_work", source: "goal", destination: "governed_jobs", state: "active", revision: 3, expires_at: null, origin: "current_authenticated_root", affected_jobs: [{ job_id: "task-a", state: "queued", kind: "work_board_task" }], controls: ["revoke"], limits: {} };
@@ -31,24 +31,58 @@ describe("Effective grant bindings", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Authority metadata is incomplete");
     expect(screen.queryByRole("button", { name: "Revoke local authority" })).toBeNull();
   });
-  it("says in plain words that the request timed out, and recovers on Refresh grants", async () => {
+  it("keeps waiting for a slow read with no clock deciding, and lets the operator stop and refresh (#1368)", async () => {
     vi.useFakeTimers();
     try {
       vi.mocked(apiFetch).mockImplementationOnce((_input, init) => new Promise<Response>((_resolve, reject) => {
         (init as RequestInit).signal!.addEventListener("abort", () => reject(new DOMException("signal is aborted without reason", "AbortError")));
       }));
       render(<EffectiveGrantsPanel sessionId="root-a" />);
+      // Two minutes on a busy host: still waiting, nothing aborted, no error.
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
       expect(screen.getByRole("status")).toHaveTextContent("Loading grants…");
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(screen.queryByRole("alert")).toBeNull();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Stop waiting" })); });
       const alert = screen.getByRole("alert");
-      expect(alert).toHaveTextContent("Seraph did not answer within 15 seconds");
+      expect(alert).toHaveTextContent(READ_STOPPED);
       expect(alert).not.toHaveTextContent("aborted");
       expect(screen.queryByText("Loading grants…")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Stop waiting" })).toBeNull();
       vi.mocked(apiFetch).mockResolvedValueOnce(response(inventory));
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh grants" })); });
       expect(screen.getByText("Record reference: a · Grant: goal:a")).toBeInTheDocument();
       expect(screen.queryByRole("alert")).toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+  it("says the same plain words when the operator stops while the response body is still being read", async () => {
+    vi.mocked(apiFetch).mockImplementationOnce(async (_input, init) => ({ ok: true, json: () => new Promise((_resolve, reject) => {
+      (init as RequestInit).signal!.addEventListener("abort", () => reject(new DOMException("signal is aborted without reason", "AbortError")));
+    }) }) as unknown as Response);
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const stop = await screen.findByRole("button", { name: "Stop waiting" });
+    await act(async () => { fireEvent.click(stop); });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(READ_STOPPED);
+    expect(alert).not.toHaveTextContent("aborted");
+  });
+  it("tells the operator to refresh grants first after stopping a revoke", async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce(response(inventory));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const revoke = await screen.findByRole("button", { name: "Revoke local authority" });
+    vi.mocked(apiFetch).mockImplementationOnce((_input, init) => new Promise<Response>((_resolve, reject) => {
+      (init as RequestInit).signal!.addEventListener("abort", () => reject(new DOMException("signal is aborted without reason", "AbortError")));
+    }));
+    await act(async () => { fireEvent.click(revoke); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Stop waiting" })); });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(REVOKE_STOPPED);
+    expect(alert).toHaveTextContent(/press Refresh grants first/);
+    expect(alert).not.toHaveTextContent("aborted");
+    // Retrying is blocked until a refresh has shown the current state.
+    expect(screen.getByRole("button", { name: "Retry exact revoke" })).toBeDisabled();
+    vi.mocked(apiFetch).mockResolvedValueOnce(response(inventory));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh grants" })); });
+    expect(screen.getByRole("button", { name: "Retry exact revoke" })).toBeEnabled();
   });
   it("identifies identical grants and revokes only the chosen record", async () => {
     const second={...grant,grant_id:"goal:b",record_id:"b"};

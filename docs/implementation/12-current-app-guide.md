@@ -5733,7 +5733,8 @@ number. The cockpit checks the whole inventory against that rule and shows
   it tells the operator to press **Refresh grants** first, and the retry
   stays disabled until a refresh succeeds.
   When **Stop waiting** goes away while it has focus, focus moves to
-  **Refresh grants**.
+  **Refresh grants**; if the operator had moved focus elsewhere, it is left
+  alone.
 - **Revocable rows only.** A provider policy row offers **Revoke** only when
   its configuration is ready; the owner refuses a revoke otherwise. A row in
   `blocked_configuration` has no control, and the panel says the configuration

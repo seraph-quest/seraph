@@ -75,7 +75,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   const [pending, setPending] = useState<Pending | null>(null);
   const generation = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
-  const refreshButton = useRef<HTMLButtonElement | null>(null);
+  const refreshButton = useRef<HTMLButtonElement>(null);
   // Stop waiting disappears when the request ends; if it had focus, focus goes
   // to Refresh grants rather than being dropped on <body> (#1368).
   const stopHadFocus = useRef(false);
@@ -126,8 +126,12 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   return <section aria-label="Permissions" className="cockpit-panel">
     <h2>Permissions</h2>
     <p>What Seraph may do for this login. Watching your sources, accounts or devices, sending data to a model, and changing things outside Seraph each need their own permission. Connecting an account or recovering old history grants none.</p>
-    <button type="button" disabled={loading} onClick={() => void load()}>Refresh grants</button>
-    {loading && <button type="button" onFocus={event => { stopHadFocus.current = true; refreshButton.current = event.currentTarget.previousElementSibling as HTMLButtonElement | null; }} onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
+    <button type="button" ref={refreshButton} disabled={loading} onClick={() => void load()}>Refresh grants</button>
+    {loading && <button type="button" onFocus={() => { stopHadFocus.current = true; }} onBlur={event => {
+      // Focus went elsewhere on purpose: forget it. A blur with no new target
+      // can be the button being removed, which is exactly when focus must move.
+      if (event.relatedTarget) stopHadFocus.current = false;
+    }} onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
     {error && <p role="alert">{error} {inventory && "Last confirmed view is stale and cannot authorize work."}</p>}
     {status && <p role="status">{status}</p>}
     {inventory?.unavailable.length ? <p role="alert">Unavailable: {inventory.unavailable.join(", ")}. Owner policy must be checked before dispatch.</p> : null}

@@ -836,6 +836,181 @@
   letter-spacing: 0.04em;
 }
 
+/* ── Conversation: composer, quiet activity, starters, Markdown (#1368) ── */
+.cockpit-dock .cockpit-composer-row {
+  align-items: flex-end;
+}
+
+.cockpit-dock .cockpit-composer-field {
+  display: block;
+  min-height: 42px;
+  max-height: 200px;
+  resize: none;
+  overflow-y: auto;
+  line-height: 1.45;
+}
+
+.cockpit-dock .cockpit-send {
+  min-height: 42px;
+}
+
+.cockpit-composer-hint {
+  margin: 6px 0 0;
+  color: var(--cockpit-muted);
+  font-family: var(--cockpit-ui-font);
+  font-size: 12px;
+}
+
+.cockpit-dock-activity--quiet {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border-left: 0;
+  background: none;
+}
+
+.cockpit-dock-activity--quiet .cockpit-dock-activity-label {
+  color: var(--cockpit-muted);
+  font-weight: 500;
+}
+
+.cockpit-dock-empty-title {
+  color: var(--cockpit-text);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.cockpit-dock-starters {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.cockpit-dock-starter {
+  padding: 9px 12px;
+  border: 1px solid var(--cockpit-border);
+  background: var(--cockpit-soft-button-bg);
+  color: var(--cockpit-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cockpit-dock-starter:hover {
+  border-color: var(--cockpit-state-selected-border);
+  background: var(--cockpit-state-selected-fill);
+}
+
+.seraph-markdown {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.seraph-markdown--plain {
+  white-space: pre-wrap;
+}
+
+.seraph-markdown > :first-child { margin-top: 0; }
+.seraph-markdown > :last-child { margin-bottom: 0; }
+
+.seraph-markdown p,
+.seraph-markdown ul,
+.seraph-markdown ol,
+.seraph-markdown pre,
+.seraph-markdown blockquote,
+.seraph-markdown .seraph-markdown-table {
+  margin: 0 0 10px;
+}
+
+.seraph-markdown h3,
+.seraph-markdown h4,
+.seraph-markdown h5,
+.seraph-markdown h6 {
+  margin: 14px 0 6px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.seraph-markdown h3 { font-size: 16px; }
+.seraph-markdown h4 { font-size: 15px; }
+.seraph-markdown h5,
+.seraph-markdown h6 { font-size: 14px; }
+
+.seraph-markdown ul,
+.seraph-markdown ol {
+  padding-left: 22px;
+}
+
+.seraph-markdown ul { list-style: disc; }
+.seraph-markdown ol { list-style: decimal; }
+.seraph-markdown li { margin: 2px 0; }
+.seraph-markdown li > ul,
+.seraph-markdown li > ol { margin: 2px 0 0; }
+
+.seraph-markdown a {
+  color: var(--cockpit-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.seraph-markdown code {
+  padding: 1px 5px;
+  border: 1px solid var(--cockpit-border);
+  background: var(--cockpit-input-bg);
+  font-family: var(--cockpit-mono-font);
+  font-size: 12.5px;
+}
+
+.seraph-markdown pre {
+  padding: 10px 12px;
+  border: 1px solid var(--cockpit-border);
+  background: var(--cockpit-input-bg);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.seraph-markdown pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.seraph-markdown blockquote {
+  padding-left: 12px;
+  border-left: 3px solid var(--cockpit-border-strong);
+  color: var(--cockpit-muted);
+}
+
+.seraph-markdown hr {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--cockpit-border);
+}
+
+.seraph-markdown-table {
+  overflow-x: auto;
+}
+
+.seraph-markdown table {
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.seraph-markdown th,
+.seraph-markdown td {
+  padding: 5px 10px;
+  border: 1px solid var(--cockpit-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.seraph-markdown th {
+  font-weight: 600;
+  background: var(--cockpit-soft-button-bg);
+}
+
 /* ── Responsive ─────────────────────────────────────────────────── */
 @media (max-width: 1440px) {
   .cockpit-shell {

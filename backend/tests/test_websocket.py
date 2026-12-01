@@ -146,8 +146,10 @@ class TestWebSocket:
                 # The server sends a proactive welcome on connect; drain it
                 welcome = json.loads(ws.receive_text())
                 assert welcome["type"] == "proactive"
-                assert "Seraph online" in welcome["content"]
-                assert "limited setup" in welcome["content"].lower()
+                assert welcome["content"].startswith("Hi, I'm Seraph.")
+                # It still says onboarding runs with a limited setup, and how to leave it.
+                assert "can only work on your profile and priorities" in welcome["content"]
+                assert "skip the questions" in welcome["content"]
                 ws.send_text(json.dumps({"type": "ping"}))
                 resp = json.loads(ws.receive_text())
                 assert resp["type"] == "pong"

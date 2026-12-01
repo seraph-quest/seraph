@@ -641,11 +641,10 @@ async def websocket_chat(websocket: WebSocket):
                 WSResponse(
                     type="proactive",
                     content=(
-                        "Seraph online. Before I begin acting on your behalf, I need a clearer read on who you are, "
-                        "what matters most, and how you want this workspace to operate. "
-                        "I'll ask a few short onboarding questions to establish that baseline. "
-                        "During onboarding I'm using a limited setup focused on your guardian record and priorities. "
-                        "If you want the full workspace immediately, just say the word and I'll skip ahead."
+                        "Hi, I'm Seraph. Before I start helping, I'd like to ask a few short questions "
+                        "about you and what matters most to you. "
+                        "Until we're done, I can only work on your profile and priorities. "
+                        "If you'd rather jump straight in, just say so and I'll skip the questions."
                     ),
                     intervention_type="advisory",
                     seq=_next_seq(),

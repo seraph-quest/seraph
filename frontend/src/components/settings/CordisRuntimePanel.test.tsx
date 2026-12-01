@@ -243,7 +243,7 @@ it("shows the scheduler and dispatch lifecycle with owner, epoch, fix and blocke
   render(<CordisRuntimePanel />);
   const list = await screen.findByRole("list", { name: "Scheduler and dispatch lifecycle" });
   expect(list).toHaveTextContent("Scheduled work: blocked · cordis_host_unavailable · cordis owner epoch 2 · fix: Start the Cordis runtime. · blocked jobs: goal_check (cordis_host_unavailable)");
-  expect(list).toHaveTextContent("Work Board dispatch: active · legacy owner epoch 1 · last transition failed → cordis (composition_boot_proof_missing)");
+  expect(list).toHaveTextContent("Task dispatch: active · legacy owner epoch 1 · last transition failed → cordis (composition_boot_proof_missing)");
   expect(list).not.toHaveTextContent("/private");
 });
 it("shows a malformed lifecycle row as unavailable and lists no stale job blocks beside a disabled scheduler (#1025)", async () => {
@@ -255,7 +255,7 @@ it("shows a malformed lifecycle row as unavailable and lists no stale job blocks
   const list = await screen.findByRole("list", { name: "Scheduler and dispatch lifecycle" });
   expect(list).toHaveTextContent("Scheduled work: disabled · scheduler_disabled");
   expect(list).not.toHaveTextContent("goal_check");
-  expect(list).toHaveTextContent("Work Board dispatch: unavailable · lifecycle_status_unreadable");
+  expect(list).toHaveTextContent("Task dispatch: unavailable · lifecycle_status_unreadable");
   expect(list).toHaveTextContent("fix: The runtime status for this domain is missing or unreadable");
 });
 it("rolls Cordis-owned interfaces back to legacy in dependency order (#1208)", async () => {

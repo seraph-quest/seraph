@@ -146,7 +146,7 @@ export async function fetchMemoryRecords(options: {
   if (options.status) params.set("status", options.status);
   const response = await apiFetch(`${API_URL}/api/memory/records?${params.toString()}`, { signal: options.signal });
   const body = await payload(response);
-  if (!response.ok) throwApiError(response, body, "Canonical memory records could not be loaded");
+  if (!response.ok) throwApiError(response, body, "Memory records could not be loaded");
   const data = record(body) ? body : {};
   const raw = Array.isArray(data.records) ? data.records : [];
   return {
@@ -164,10 +164,10 @@ export async function fetchMemoryRecord(id: string, signal?: AbortSignal): Promi
   if (signal?.aborted) throw new DOMException("Memory detail request was cancelled.", "AbortError");
   const body = await payload(response);
   if (signal?.aborted) throw new DOMException("Memory detail request was cancelled.", "AbortError");
-  if (!response.ok) throwApiError(response, body, "Canonical memory record could not be loaded");
+  if (!response.ok) throwApiError(response, body, "Memory record could not be loaded");
   const data = record(body) && record(body.record) ? body.record : body;
   const normalized = normalizeRecord(data, true);
-  if (!normalized) throw new MemoryRecordsApiError(502, "Canonical memory returned an incomplete record.", "invalid_memory_record", body);
+  if (!normalized) throw new MemoryRecordsApiError(502, "Memory returned an incomplete record.", "invalid_memory_record", body);
   return normalized;
 }
 

@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { COCKPIT_LAYOUTS, getCockpitLayout } from "./layouts";
+import { COCKPIT_LAYOUTS, COCKPIT_PANES, getCockpitLayout } from "./layouts";
 
 describe("cockpit layouts", () => {
+  it("names the Windows menu entries in plain words and keeps their ids (#1368)", () => {
+    const label = (id: string) => COCKPIT_PANES.find((pane) => pane.id === id)?.label;
+    expect(label("work_board_pane")).toBe("Tasks");
+    expect(label("inspector_pane")).toBe("Selected item");
+  });
+
   it("exposes the persisted default, focus, and review layouts", () => {
     expect(Object.keys(COCKPIT_LAYOUTS)).toEqual(["default", "focus", "review"]);
   });

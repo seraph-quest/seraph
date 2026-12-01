@@ -1,0 +1,82 @@
+/* Readability floor (#1368). Loaded after every other stylesheet.
+ *
+ * Two jobs, both at the lowest specificity that still beats the browser and
+ * Tailwind's reset, so any component rule or utility class wins over them:
+ *
+ * 1. No text under --text-xs. About 500 call sites ask for 8-11px through
+ *    Tailwind arbitrary sizes; they were sized for a wide pixel face that is
+ *    no longer the body font.
+ * 2. No browser-default controls. A button, input, select or textarea that a
+ *    component left without any class still looks like part of the cockpit.
+ *
+ * The component kit replaces these call sites over time; this file shrinks as
+ * it does.
+ */
+
+.text-\[8px\],
+.text-\[9px\],
+.text-\[10px\] {
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+}
+
+.text-\[11px\] {
+  font-size: var(--text-sm);
+  line-height: var(--leading-tight);
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) :is(input, select, textarea):where(:not([class])):where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"])) {
+  min-height: var(--control-h);
+  padding: 6px 10px;
+  border: 1px solid var(--cockpit-border);
+  border-radius: 0;
+  background: var(--cockpit-input-bg);
+  color: var(--cockpit-text);
+  font-size: var(--text-sm);
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) :is(input, textarea):where(:not([class]))::placeholder {
+  color: var(--cockpit-muted);
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) button:where(:not([class])) {
+  min-height: var(--control-h-sm);
+  padding: 4px 10px;
+  border: 1px solid var(--cockpit-border);
+  background: var(--cockpit-action-bg);
+  color: var(--cockpit-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) button:where(:not([class])):hover:where(:not(:disabled)) {
+  border-color: var(--cockpit-state-selected-border);
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) button:where(:not([class])):disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) :is(input[type="checkbox"], input[type="radio"]):where(:not([class])) {
+  accent-color: var(--cockpit-accent);
+}
+
+/* Headings a component left bare still read as headings. */
+:where(.cockpit-shell, .cockpit-modal-shell) h2:where(:not([class])) {
+  font-size: var(--text-lg);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) h3:where(:not([class])) {
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+:where(.cockpit-shell, .cockpit-modal-shell) h4:where(:not([class])) {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}

@@ -231,6 +231,17 @@ export function GoalForm({ goal, onClose }: Props) {
     }
   };
 
+  // Escape closes the editor, like its backdrop and close button (#1368).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   return (
     <div className="cockpit-modal-shell cockpit-modal-shell--raised">
       <button

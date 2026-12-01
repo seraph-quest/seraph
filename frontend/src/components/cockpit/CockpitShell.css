@@ -8,8 +8,6 @@
  */
 
 .cockpit-shell {
-  --cockpit-ui-font: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --cockpit-mono-font: "IBM Plex Mono", "Iosevka", "SFMono-Regular", Menlo, Consolas, monospace;
   --cockpit-focus-ring: 0 0 0 2px var(--cockpit-accent);
   --cockpit-dock-width: clamp(320px, 27vw, 420px);
   --cockpit-nav-width: 216px;
@@ -58,7 +56,7 @@
   padding: 1px 5px;
   border: 1px solid var(--cockpit-border);
   font-family: var(--cockpit-mono-font);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.4;
   color: var(--cockpit-muted);
   background: var(--cockpit-chip-bg);
@@ -71,12 +69,12 @@
   gap: 10px;
   padding: 3px 16px !important;
   background: #2a1f05;
-  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-ui);
 }
 
 .cockpit-auth-local-strip .cockpit-auth-local-badge {
-  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
-  font-size: 11px;
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
   font-weight: 600;
   letter-spacing: 0.06em;
   color: #fde68a;
@@ -86,7 +84,9 @@
   background: #fff4d6;
 }
 
-:root[data-theme="light"] .cockpit-auth-local-strip .cockpit-auth-local-badge {
+/* The badge also appears outside the strip (Settings → General); it keeps
+   readable contrast on light surfaces everywhere (#1368). */
+:root[data-theme="light"] .cockpit-auth-local-badge {
   color: #6b4500;
   border-color: #b7791f;
   background: #fde7a8;
@@ -369,7 +369,7 @@
 .cockpit-status-item-source {
   color: var(--cockpit-muted);
   font-family: var(--cockpit-mono-font);
-  font-size: 11px;
+  font-size: var(--text-xs);
   overflow-wrap: anywhere;
 }
 
@@ -400,7 +400,7 @@
   padding: 6px 8px 2px;
   color: var(--cockpit-muted);
   font-family: var(--cockpit-mono-font);
-  font-size: 11px;
+  font-size: var(--text-xs);
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
@@ -490,7 +490,7 @@
   margin: 0 0 2px;
   color: var(--cockpit-muted);
   font-family: var(--cockpit-mono-font);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 500;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -779,7 +779,7 @@
   gap: 8px;
   margin-bottom: 3px;
   color: var(--cockpit-muted);
-  font-size: 11.5px;
+  font-size: var(--text-xs);
 }
 
 .cockpit-dock-message-role {
@@ -855,6 +855,15 @@
   .cockpit-main-stage.cockpit-main-stage--dock-open,
   .cockpit-main-stage.cockpit-main-stage--dock-closed { display: flex; flex-direction: column; }
   .cockpit-dock { order: 0; max-height: 45vh; border-left: 0; border-bottom: 1px solid var(--cockpit-border); }
+  /* Narrow windows (#1368): the open dock keeps its own height instead of being
+     squeezed by the section below, so its banner and composer are never drawn
+     over that section. The message list gives way first; if the dock still
+     cannot fit, it scrolls. The section takes the remaining height. */
+  .cockpit-dock:not(.cockpit-dock--collapsed) { flex: 0 0 auto; max-height: 55vh; overflow-y: auto; }
+  .cockpit-dock .cockpit-dock-feed { flex: 1 1 56px; }
+  .cockpit-dock .cockpit-dock-activity-detail { display: none; }
+  .cockpit-dock .cockpit-composer-row { flex-direction: row; }
+  .cockpit-main-stage > .cockpit-section-content { flex: 1 1 0; min-height: 0; }
   .cockpit-dock--collapsed { flex-direction: row; padding: 6px; }
   .cockpit-dock-reopen { flex-direction: row; }
   .cockpit-dock-reopen-label { writing-mode: horizontal-tb; }
@@ -865,3 +874,6 @@
 @media (prefers-reduced-motion: reduce) {
   .cockpit-dock *, .cockpit-status-panel * { transition: none !important; animation: none !important; }
 }
+
+/* The status source is folded under Details (#1368). */
+.cockpit-status-item-source summary { cursor: pointer; }

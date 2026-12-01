@@ -492,7 +492,7 @@ export function CalendarPrepForm({ goals, onCreated, onClose, onOpenSettings, in
 
   const runSchedule = async (intent: Extract<PendingIntent, { kind: "schedule" }>, prep: CalendarPrepResponse = confirmedPrep as CalendarPrepResponse) => {
     if (!prep) {
-      setError("The preparation receipt is unavailable; refresh the Work Board before retrying the schedule.");
+      setError("The preparation receipt is unavailable; refresh Tasks before retrying the schedule.");
       return;
     }
     setPending({ intent, confirmedPrep: prep });
@@ -522,7 +522,7 @@ export function CalendarPrepForm({ goals, onCreated, onClose, onOpenSettings, in
     if (pending.intent.kind === "consent") return submitConsent(pending.intent);
     if (pending.intent.kind === "prep") return runPrep(pending.intent);
     if (!confirmedPrep || pending.confirmedPrep?.task.task_id !== confirmedPrep.task.task_id) {
-      setError("The preparation receipt is unavailable; refresh the Work Board before retrying the schedule.");
+      setError("The preparation receipt is unavailable; refresh Tasks before retrying the schedule.");
       return;
     }
     return runSchedule(pending.intent, confirmedPrep);

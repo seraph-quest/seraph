@@ -494,7 +494,7 @@ export function BrowserTaskForm({
       try {
         await onCreated(created.task, receipt);
       } catch {
-        if (mountedRef.current) setFormError("The browser task was created, but the Work Board could not open its receipt. Refresh the board to recover it.");
+        if (mountedRef.current) setFormError("The browser task was created, but Tasks could not open its receipt. Refresh Tasks to recover it.");
       }
     } catch (error) {
       if (!mountedRef.current) return;

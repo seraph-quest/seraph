@@ -78,6 +78,18 @@ describe("CockpitConversationDock composer", () => {
     fireEvent.keyDown(field, { key: "Enter", keyCode: 13 });
     expect(onSend).toHaveBeenCalledTimes(1);
   });
+
+  it("does not stay stuck in composition when the field loses focus without compositionend", () => {
+    const onSend = vi.fn();
+    render(<Harness onSend={onSend} />);
+    const field = screen.getByLabelText("Message Seraph");
+    fireEvent.change(field, { target: { value: "hello" } });
+    fireEvent.compositionStart(field);
+    fireEvent.blur(field);           // some input methods never send compositionend
+    fireEvent.focus(field);
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 13 });
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("CockpitConversationDock messages", () => {

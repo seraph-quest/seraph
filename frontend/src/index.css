@@ -1484,12 +1484,31 @@ body {
   max-height: min(56vh, 620px);
 }
 
-.cockpit-modal-shell * {
-  image-rendering: auto;
-}
-
 .cockpit-modal-shell--raised {
   z-index: 230;
+}
+
+.cockpit-modal-confirm {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--cockpit-warning);
+  border-left-width: 3px;
+  background: var(--cockpit-panel-bg);
+  color: var(--cockpit-text);
+  font-size: var(--text-sm);
+}
+
+.cockpit-modal-confirm p {
+  margin: 0;
+  font-weight: 600;
+}
+
+.cockpit-modal-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .cockpit-modal-backdrop {

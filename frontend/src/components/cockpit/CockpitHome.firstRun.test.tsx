@@ -153,7 +153,7 @@ describe("Home first run and everyday copy", () => {
     } finally { outside.remove(); }
   });
 
-  it("re-reads the page on screen, not the first page, when an approval arrives", async () => {
+  it("does not re-read a later page when an approval arrives, so an expired continuation never surfaces as an error", async () => {
     fetch.mockResolvedValueOnce(response(homeFixture(), 200, "page-two"));
     const props = { onOpenSection: vi.fn() };
     const view = render(<CockpitHome {...props} shellPendingApprovals={0} />);
@@ -161,11 +161,23 @@ describe("Home first run and everyday copy", () => {
     fetch.mockResolvedValueOnce(response(emptySnapshot()));
     fireEvent.click(screen.getByRole("button", { name: "Next Home page" }));
     await waitFor(() => expect(screen.queryByText(/Task task-1 · todo/)).not.toBeInTheDocument());
-    fetch.mockResolvedValueOnce(response(emptySnapshot()));
+    // Were Home to re-read page two now, its continuation would have expired.
+    fetch.mockResolvedValue(response({ detail: { code: "continuation_expired" } }, 409));
     view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
-    expect(String(fetch.mock.calls[2][0])).toContain("cursor=page-two");
-    expect(screen.getByRole("article", { name: "Next steps" })).toHaveTextContent("Nothing on this page");
+    await screen.findByText("The Needs you list shows approvals this snapshot doesn't");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "Restart Home snapshot" })).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("re-reads the first page when an approval arrives there", async () => {
+    fetch.mockImplementation(async () => response(emptySnapshot()));
+    const props = { onOpenSection: vi.fn() };
+    const view = render(<CockpitHome {...props} shellPendingApprovals={0} />);
+    await screen.findByRole("article", { name: "Nothing waiting" });
+    view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(String(fetch.mock.calls[1][0])).not.toContain("cursor=");
   });
 
   it.each(["degraded", "blocked"] as const)("never says nothing needs you while a source is %s", async (state) => {

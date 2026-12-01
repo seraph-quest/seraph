@@ -1,13 +1,17 @@
 /* Readability floor (#1368). Loaded after every other stylesheet.
  *
- * Two jobs, both at the lowest specificity that still beats the browser and
- * Tailwind's reset, so any component rule or utility class wins over them:
- *
  * 1. No text under --text-xs. About 500 call sites ask for 8-11px through
- *    Tailwind arbitrary sizes; they were sized for a wide pixel face that is
- *    no longer the body font.
+ *    Tailwind arbitrary sizes, sized for a wide pixel face that is no longer
+ *    the body font. Each lifted class has the same specificity as the Tailwind
+ *    utility it names and is loaded later, so it replaces that utility's
+ *    font-size. It sets nothing else: line height stays with the utilities
+ *    (leading-*) and the components. Only the bare classes are lifted, so a
+ *    test (styles.readability.test.ts) refuses any other size under 12px and
+ *    any variant-prefixed small size (sm:text-[10px], hover:text-[9px]).
  * 2. No browser-default controls. A button, input, select or textarea that a
  *    component left without any class still looks like part of the cockpit.
+ *    These rules use :where() for zero specificity beyond the element, so any
+ *    component rule or utility class wins over them.
  *
  * The component kit replaces these call sites over time; this file shrinks as
  * it does.
@@ -17,12 +21,10 @@
 .text-\[9px\],
 .text-\[10px\] {
   font-size: var(--text-xs);
-  line-height: var(--leading-tight);
 }
 
 .text-\[11px\] {
   font-size: var(--text-sm);
-  line-height: var(--leading-tight);
 }
 
 :where(.cockpit-shell, .cockpit-modal-shell) :is(input, select, textarea):where(:not([class])):where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"])) {

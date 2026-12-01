@@ -3,10 +3,16 @@ import type { GoalInfo } from "../../types";
 import { displayReason, isGoalProgramme, PROGRAMME_PAUSED_NO_ALLOWANCE, PROGRAMME_PAUSED_NO_ALLOWANCE_NOTE, isDiscoveryRun, isResearchPlanning, isResearchRuntime, ProgrammeError, programmeApi } from "./goalProgrammeApi";
 import type { GoalProgramme, ProgrammePreview, ProgrammeRequest, DiscoveryRun, ResearchPlanning, ResearchRuntime } from "./goalProgrammeApi";
 
-export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgrammeId }: { goal: GoalInfo; goalDraftChanged?: boolean; focusProgrammeId?: string | null }) {
+export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgrammeId, onDraftChange }: { goal: GoalInfo; goalDraftChanged?: boolean; focusProgrammeId?: string | null; onDraftChange?: (changed: boolean) => void }) {
   const [brief, setBrief] = useState("");
   const [days, setDays] = useState("7");
   const [notifications, setNotifications] = useState("0");
+  // Tell the editor about an unsaved programme draft, so closing it asks first
+  // (#1368). "Unsaved" is measured against the last committed draft: an
+  // accepted programme, or a stored brief loaded to resume, is not unsaved.
+  const [committed, setCommitted] = useState({ brief: "", days: "7", notifications: "0" });
+  const draftChanged = brief.trim() !== committed.brief.trim() || days !== committed.days || notifications !== committed.notifications;
+  useEffect(() => { onDraftChange?.(draftChanged); }, [draftChanged, onDraftChange]);
   const [programmes, setProgrammes] = useState<GoalProgramme[]>([]);
   const [grantRevision, setGrantRevision] = useState<number | null>(null);
   const [review, setReview] = useState<{ preview: ProgrammePreview; request: ProgrammeRequest } | null>(null);
@@ -72,7 +78,7 @@ export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgra
     try {
       await programmeApi(goal.id, "/accept", { ...review.request, review_digest: review.preview.review_digest,
         public_web_acknowledged: true, local_artifacts_acknowledged: true, inference_ceiling_acknowledged: true });
-      if (mounted.current) { setReview(null); setAcks([false, false, false]); await load(); }
+      if (mounted.current) { setCommitted({ brief, days, notifications }); setReview(null); setAcks([false, false, false]); await load(); }
     } catch (err) { if (mounted.current) { setReview(null); setAcks([false, false, false]); setError(err instanceof Error ? err.message : "Programme acceptance failed."); } }
     finally { if (mounted.current) setBusy(false); }
   };
@@ -92,7 +98,7 @@ export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgra
   // Resuming reviews a fresh grant for the same public brief; the backend
   // pauses nothing else because the brief is unchanged.
   const resume = (programme: GoalProgramme) => {
-    setBrief(programme.public_brief); setError("");
+    setBrief(programme.public_brief); setCommitted({ brief: programme.public_brief, days, notifications }); setError("");
     setResumeNotice(`Resuming programme ${programme.grant_revision}: its public brief is loaded. Preview and accept to run it again.`);
   };
   const inspectDiscovery = async () => {

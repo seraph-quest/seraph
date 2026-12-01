@@ -344,6 +344,10 @@ export class MarkdownBoundary extends Component<{ text: string; className: strin
     return props.text !== state.text ? { failed: false, text: props.text } : null;
   }
   static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(error: unknown) {
+    // Reported, not swallowed: the fallback hides the failure from the page only.
+    console.error("Seraph reply could not be rendered as Markdown; showing it as plain text.", error);
+  }
   render() {
     if (this.state.failed) return <div className={`${this.props.className} seraph-markdown--plain`}>{this.props.text}</div>;
     return this.props.children;

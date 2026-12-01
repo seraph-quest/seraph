@@ -102,3 +102,103 @@ describe("fonts", () => {
     }
   });
 });
+
+function tsxFiles(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return tsxFiles(path);
+    return name.endsWith(".tsx") ? [path] : [];
+  });
+}
+
+/** Rule bodies whose selector list matches `test`, from one stylesheet. */
+function rules(css: string): Array<{ selector: string; body: string }> {
+  return [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({ selector: match[1].trim(), body: match[2] }));
+}
+
+describe("type floor in components (#1368 review)", () => {
+  const LIFTED = new Set(["8px", "9px", "10px", "11px"]);
+  it("asks for no arbitrary text size under 12px that floor.css does not lift, and none behind a variant", () => {
+    const offenders: string[] = [];
+    for (const path of tsxFiles(srcRoot)) {
+      const source = readFileSync(path, "utf8");
+      // The whole class token: anything glued before "text-[" (a variant such as
+      // "sm:", an arbitrary variant such as "[&>p]:", or the "!" important
+      // modifier) or a trailing "!" makes it a different class.
+      for (const match of source.matchAll(/([^\s"'`{}()]*)text-\[([0-9]*\.?[0-9]+)(px|rem|em)\](!?)/g)) {
+        const px = match[3] === "px" ? Number(match[2]) : Number(match[2]) * 16;
+        if (px >= 12) continue;
+        const size = `${match[2]}${match[3]}`;
+        // floor.css lifts only the bare class; "sm:text-[10px]" is a different class it never sees.
+        if (match[1] || match[4] || !LIFTED.has(size)) offenders.push(`${relative(srcRoot, path)} ${match[0]}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("lifts only font-size, leaving line height to the utilities and components", () => {
+    for (const { selector, body } of rules(sheet("styles/floor.css"))) {
+      if (!selector.includes(".text-\\[")) continue;
+      expect({ selector, lineHeight: /line-height/.test(body) }).toEqual({ selector, lineHeight: false });
+    }
+  });
+
+  it("draws classless buttons, inputs, selects and textareas in the cockpit's own style", () => {
+    const floorRules = rules(sheet("styles/floor.css"));
+    const button = floorRules.find(({ selector }) => /button:where\(:not\(\[class\]\)\)\s*$/.test(selector));
+    const fields = floorRules.find(({ selector }) => /:is\(input, select, textarea\):where\(:not\(\[class\]\)\)/.test(selector));
+    for (const rule of [button, fields]) {
+      expect(rule).toBeDefined();
+      for (const property of ["min-height", "border", "background", "color", "font-size"]) {
+        expect(rule!.body).toMatch(new RegExp(`(^|;|\\s)${property}:`));
+      }
+    }
+    // Scoped to the cockpit, at zero added specificity, so component rules win.
+    expect(button!.selector.startsWith(":where(.cockpit-shell, .cockpit-modal-shell)")).toBe(true);
+    expect(fields!.selector.startsWith(":where(.cockpit-shell, .cockpit-modal-shell)")).toBe(true);
+  });
+
+  it("sets image-rendering on no universal selector anywhere, scoped or not", () => {
+    const offenders = sheets.flatMap(({ path, css }) =>
+      rules(css).filter(({ selector, body }) => /(^|[\s>+~,])\*\s*$/.test(selector) && /image-rendering/.test(body)).map(({ selector }) => `${path} ${selector}`));
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("priority editor discard confirm (#1368 review)", () => {
+  it("is drawn as a panel of its own, not bare text", () => {
+    const confirm = rules(sheet("index.css")).find(({ selector }) => selector === ".cockpit-modal-confirm");
+    expect(confirm).toBeDefined();
+    for (const property of ["border", "background", "padding", "font-size"]) {
+      expect(confirm!.body).toMatch(new RegExp(`(^|;|\\s)${property}:`));
+    }
+  });
+});
+
+describe("discard confirm colours (#1368 review)", () => {
+  it("uses only tokens the modal defines in both the dark and the light theme", () => {
+    const blocks = rules(sheet("index.css"));
+    const dark = blocks.filter(({ selector }) => /(^|,)\s*\.cockpit-modal-shell\s*($|,)/.test(selector) && !selector.includes("data-theme")).map(({ body }) => body).join("\n");
+    const light = blocks.filter(({ selector }) => /:root\[data-theme="light"\]\s+\.cockpit-modal-shell\s*($|,)/.test(selector)).map(({ body }) => body).join("\n");
+    const confirm = blocks.filter(({ selector }) => selector.startsWith(".cockpit-modal-confirm")).map(({ body }) => body).join("\n");
+    const used = [...new Set([...confirm.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1]).filter((name) => name.startsWith("--cockpit-")))];
+    expect(used.length).toBeGreaterThan(0);
+    for (const name of used) {
+      expect({ name, dark: new RegExp(`${name}:`).test(dark), light: new RegExp(`${name}:`).test(light) }).toEqual({ name, dark: true, light: true });
+    }
+  });
+});
+
+describe("narrow dock (#1368 review)", () => {
+  it("hides the activity detail at 768px only for the quiet or neutral state", () => {
+    const css = sheet("components/cockpit/CockpitShell.css");
+    const media = css.slice(css.indexOf("@media (max-width: 768px)"));
+    const block = media.slice(0, media.indexOf("\n}\n"));
+    const hiding = rules(block).filter(({ selector, body }) => selector.includes("cockpit-dock-activity-detail") && /display:\s*none/.test(body));
+    expect(hiding.length).toBeGreaterThan(0);
+    for (const { selector } of hiding) {
+      expect(selector).toMatch(/cockpit-dock-activity--(neutral|quiet)/);
+      expect(selector).not.toMatch(/--(warning|error)/);
+    }
+  });
+});

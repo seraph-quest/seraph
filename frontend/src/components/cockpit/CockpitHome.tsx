@@ -175,7 +175,11 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   // a timer.
   useEffect(() => {
     if (!active || !shellApprovalsWaiting || !snapshotRef.current) return;
-    if (snapshotRef.current.approvals.items.length === 0) void load(pageCursor.current);
+    // A later page cannot show new approvals (they arrive on the first page),
+    // and re-reading it after its continuation expired would put Home into a
+    // "Restart Home snapshot" error the operator never caused (#1368 review).
+    if (pageCursor.current) return;
+    if (snapshotRef.current.approvals.items.length === 0) void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shellPendingApprovals]);
   const open = (target: HomeTarget, item: HomeItem) => {

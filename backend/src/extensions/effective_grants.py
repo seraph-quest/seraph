@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 
@@ -18,6 +19,12 @@ from src.db.models import (Goal, GoogleServiceConnection, CalendarReadConsent, M
     GitHubActivitySource)
 
 LIMIT = 100
+
+
+def _scalar_limit(value):
+    if value is None or isinstance(value,(str,bool)):
+        return True
+    return isinstance(value,(int,float)) and math.isfinite(value)
 
 
 def _iso(value):
@@ -226,6 +233,12 @@ async def inventory(request):
             provider=dict(provider)
             related=provider.get('affected_jobs')
             if not isinstance(related,list):
+                raise ValueError('provider_projection_invalid')
+            # The inventory contract is flat: a limit is null, text, a boolean or a
+            # finite number. A row that breaks it is reported as unavailable here
+            # instead of making the cockpit discard every other grant (#1368).
+            limits=provider.get('limits')
+            if not isinstance(limits,dict) or not all(isinstance(name,str) and _scalar_limit(value) for name,value in limits.items()):
                 raise ValueError('provider_projection_invalid')
             if len(related)>LIMIT:
                 truncated.append('provider_affected_jobs')

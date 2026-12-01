@@ -44,11 +44,21 @@ function validInventory(value: unknown): value is Inventory {
     && grant.affected_jobs.every(job => object(job) && text(job.job_id) && text(job.state) && text(job.kind)));
 }
 
+const REQUEST_TIMEOUT_MS = 15_000;
 async function request(path: string, init?: RequestInit) {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  let timedOut = false;
+  const timer = window.setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
   try {
-    const response = await apiFetch(`${API_URL}/api/extensions/effective-grants${path}`, { ...init, signal: controller.signal });
+    // A request this panel gave up on says so in plain words (#1368); the
+    // browser's own text was "signal is aborted without reason".
+    const response = await apiFetch(`${API_URL}/api/extensions/effective-grants${path}`, { ...init, signal: controller.signal })
+      .catch((cause: unknown) => {
+        if (timedOut) throw new Error(path === ""
+          ? "Seraph did not answer within 15 seconds, so grants are not shown. Nothing was changed. Refresh grants to try again."
+          : "Seraph did not answer within 15 seconds. The revocation is unconfirmed; retry this exact request.");
+        throw cause;
+      });
     const value = await response.json();
     if (!response.ok) throw new Error(`Authority readback failed (${response.status}). Refresh the owning adapter before retrying.`);
     if (path === "" ? !validInventory(value) : !object(value) || !["local_revocation_confirmed", "partial_failure", "already_consumed"].includes(String(value.status)) || !validInventory(value.readback) || (value.status === "partial_failure" && !text(value.local_state))) {

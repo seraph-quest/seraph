@@ -85,7 +85,9 @@ def admission_scope():
     What a capability admission resolves for this call (the plan an admitted
     source mutation executes) lives here, from the admission hook through the
     approval's consumption to the call, and is discarded when the invocation
-    ends however it ends: no later call can ever pick it up.
+    ends however it ends: no later call can ever pick it up. Approval and
+    authority wrappers must not be nested on the same tool: an inner wrapper
+    would open its own scope and hide what the outer one resolved.
     """
     token = _admission_scope.set({})
     try:

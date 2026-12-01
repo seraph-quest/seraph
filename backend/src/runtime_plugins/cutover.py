@@ -117,6 +117,8 @@ register_cutover_domain("seraph.browser.v1")
 register_cutover_domain("seraph.observer.v1")
 register_cutover_domain("seraph.channels.v1")
 register_cutover_domain("seraph.documents.v1")
+register_cutover_domain("seraph.sandbox.v1")  # #1329
+register_cutover_domain("seraph.repository.v1")  # #1328
 register_cutover_domain("seraph.external-adapters.v1")
 
 
@@ -203,8 +205,12 @@ OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "sera
                                    "seraph.browser.v1",
                                    # #1209: an optional adapter never moves at boot either.
                                    "seraph.observer.v1", "seraph.channels.v1",
-                                   # #1330 and #1331 capability seams.
-                                   "seraph.documents.v1", "seraph.external-adapters.v1"})
+                                   # #1330 capability seam.
+                                   "seraph.documents.v1",
+                                   "seraph.sandbox.v1",
+                                   "seraph.repository.v1",
+                                   # #1331 capability seam.
+                                   "seraph.external-adapters.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

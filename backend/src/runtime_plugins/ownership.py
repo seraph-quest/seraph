@@ -73,18 +73,25 @@ EXTERNAL_ADAPTERS_DOMAIN = "seraph.external-adapters.v1"
 OBSERVER_DOMAIN = "seraph.observer.v1"
 CHANNELS_DOMAIN = "seraph.channels.v1"
 ADAPTER_DOMAINS = (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
+SANDBOX_DOMAIN = "seraph.sandbox.v1"
+REPOSITORY_DOMAIN = "seraph.repository.v1"
 OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     BROWSER_DOMAIN: "1327",
     OBSERVER_DOMAIN: "1209",
     CHANNELS_DOMAIN: "1209",
     DOCUMENTS_DOMAIN: "1330",
+    SANDBOX_DOMAIN: "1329",
+    REPOSITORY_DOMAIN: "1328",
     EXTERNAL_ADAPTERS_DOMAIN: "1331",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
 # each owner row decides whether that capability serves, and losing it blocks
 # only that capability (``runtime_plugins.capability_seams``).
-CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN)
+CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
+                           SANDBOX_DOMAIN,
+                           REPOSITORY_DOMAIN,  # #1328
+                           EXTERNAL_ADAPTERS_DOMAIN)  # #1331
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts

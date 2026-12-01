@@ -43,9 +43,13 @@ def _is_repository_work_child(child_projection) -> bool:
 
 
 def _repository_route_blocked() -> dict | None:
-    """The blocked no-contact outcome when repository repair has no route (#1159, #1184)."""
-    from src.model_fabric.near_tee_vertical import repository_repair_route_block
-    reason = repository_repair_route_block()
+    """The blocked no-contact outcome when repository repair has no route (#1159, #1184).
+
+    #1328: or when the repository seam is not active; checked before the
+    child is claimed, so nothing is admitted, reserved or contacted.
+    """
+    from src.runtime_plugins.repository_seam import repository_work_block
+    reason = repository_work_block()
     if reason is None:
         return None
     return {"verified": False, "blocked": True, "reason": reason, "provider_contact_state": "not_started",

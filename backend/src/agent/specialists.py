@@ -313,6 +313,9 @@ def build_all_specialists() -> list[ToolCallingAgent]:
         )
     )
     all_tools = [tool for tool in all_tools if tool.name != "delegate_task"]
+    # #1329: while the sandbox seam is down the registry withholds the process-starting tools.
+    from src.runtime_plugins.sandbox_seam import withhold_spawning_tools
+    all_tools = withhold_spawning_tools(all_tools)
     tools_by_name = {t.name: t for t in all_tools}
 
     specialists: list[ToolCallingAgent] = []

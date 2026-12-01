@@ -572,12 +572,13 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
 
 
 async def _capability_runtime_or_unavailable() -> dict:
-    """Capability seam activation (#1327, #1330); never fails the status read."""
+    """Capability seam activation (#1327, #1330, #1331); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
         from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
+        from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -864,6 +865,11 @@ async def _lifespan_services(app: FastAPI):
                 import shutil
                 os.makedirs(os.path.dirname(stdio_proxy_config), exist_ok=True)
                 shutil.copy2(default_proxy_config, stdio_proxy_config)
+        # #1331: the MCP external-adapter seam is closed from here until it attaches
+        # below, so loading the config defers every connection (no contact, no audit
+        # noise); the seam connects them once it serves.
+        from src.runtime_plugins.external_adapters import external_adapters_seam
+        external_adapters_seam.begin()
         mcp_manager.load_config(mcp_config)
         extensions_dir = os.path.join(settings.workspace_dir, "extensions")
         os.makedirs(extensions_dir, exist_ok=True)
@@ -1010,6 +1016,17 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Repository capability seam unavailable")
+                    try:
+                        # #1331: attaching connects the MCP servers deferred at load. Last of the
+                        # capability seams (its begin() precedes load_config, see above).
+                        seam_status = await external_adapters_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("MCP external-adapter capability seam unavailable")
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -1040,6 +1057,10 @@ async def _lifespan_services(app: FastAPI):
                                 finally:
                                     await repository_seam.detach()  # #1328
     finally:
+        # #1331: closed before the services stop; it never disconnects a session
+        # (the provider-worker shutdown step does), so no admitted call is cut.
+        from src.runtime_plugins.external_adapters import external_adapters_seam
+        await external_adapters_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection
@@ -1121,6 +1142,7 @@ def create_app() -> FastAPI:
     from src.runtime_plugins.documents import documents_seam as _documents_seam  # noqa: F401 - registers the seam
     from src.runtime_plugins.sandbox_seam import sandbox_seam as _sandbox_seam  # noqa: F401 - registers (#1329)
     from src.runtime_plugins.repository_seam import repository_seam as _repository_seam  # noqa: F401 - #1328
+    from src.runtime_plugins.external_adapters import external_adapters_seam as _mcp_seam  # noqa: F401 - registers
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
@@ -1214,7 +1236,8 @@ def create_app() -> FastAPI:
             "interface_runtime": await _interface_runtime_or_unavailable(),
             # Which optional observer and channel adapters run, and the fix when not (#1209).
             "adapter_runtime": await _adapter_runtime_or_unavailable(),
-            # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328) may run, and why not.
+            # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328,
+            # MCP #1331) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),

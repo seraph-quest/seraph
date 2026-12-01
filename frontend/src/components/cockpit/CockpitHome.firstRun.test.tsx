@@ -28,16 +28,63 @@ describe("Home first run and everyday copy", () => {
   it("shows one calm state with the first-result action when every section is confirmed empty", async () => {
     fetch.mockResolvedValue(response(emptySnapshot()));
     render(<CockpitHome onOpenSection={vi.fn()} />);
-    const calm = await screen.findByRole("article", { name: "Nothing needs you" });
-    expect(calm).toHaveTextContent("Nothing needs you right now");
+    const calm = await screen.findByRole("article", { name: "Nothing waiting" });
+    expect(calm).toHaveTextContent("Nothing was waiting when Home updated");
+    // The time Home updated is inside the calm card, so the claim is scoped to it.
+    expect(calm.querySelector("time")).toHaveAttribute("datetime", snapshotTime());
     for (const name of SECTION_NAMES) expect(screen.queryByRole("article", { name })).not.toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "Available cockpit controls" })).not.toBeInTheDocument();
     // One setup control, inside the calm state; it opens and closes the existing setup.
     expect(screen.getAllByRole("button", { name: "Get your first result" })).toHaveLength(1);
-    fireEvent.click(within(calm).getByRole("button", { name: "Get your first result" }));
+    const toggle = within(calm).getByRole("button", { name: "Get your first result" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
     expect(screen.getByRole("region", { name: "First-result setup" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hide first-result setup" })).toHaveAttribute("aria-expanded", "true");
+    // Focus moves into the setup it opened.
+    expect(document.activeElement).toBe(document.getElementById("cockpit-home-first-result-setup"));
+    expect(document.activeElement).toContainElement(screen.getByRole("region", { name: "First-result setup" }));
     fireEvent.click(screen.getByRole("button", { name: "Hide first-result setup" }));
     expect(screen.queryByRole("region", { name: "First-result setup" })).not.toBeInTheDocument();
+  });
+
+  it("drops the calm state when the shell learns of a pending approval, and reads Home again", async () => {
+    fetch.mockResolvedValue(response(emptySnapshot()));
+    const openApprovals = vi.fn();
+    const props = { onOpenSection: vi.fn(), onOpenApprovals: openApprovals };
+    const view = render(<CockpitHome {...props} shellPendingApprovals={0} />);
+    await screen.findByRole("article", { name: "Nothing waiting" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    // The "Needs you" rail now shows one approval; Home's snapshot predates it.
+    view.rerender(<CockpitHome {...props} shellPendingApprovals={1} />);
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
+    const approvals = screen.getByRole("article", { name: "Pending approvals" });
+    expect(approvals).toHaveTextContent("Approvals are waiting now; this snapshot is older");
+    expect(approvals).not.toHaveTextContent("Nothing waiting");
+    fireEvent.click(within(approvals).getByRole("button", { name: "Open approvals" }));
+    expect(openApprovals).toHaveBeenCalledTimes(1);
+    // The change in the shell's list (not a timer) triggers a new read.
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(String(fetch.mock.calls[1][0])).not.toContain("cursor=");
+  });
+
+  it("reads Home again on every return, so an earlier calm state does not stay", async () => {
+    fetch.mockResolvedValueOnce(response(emptySnapshot()));
+    const props = { onOpenSection: vi.fn() };
+    const view = render(<CockpitHome {...props} />);
+    await screen.findByRole("article", { name: "Nothing waiting" });
+    view.rerender(<CockpitHome {...props} active={false} />);
+    // Work arrived while another section was shown.
+    fetch.mockResolvedValueOnce(response(homeFixture()));
+    view.rerender(<CockpitHome {...props} active />);
+    await screen.findByText(/Task task-1 · todo/);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
+    // Leaving and returning again reads again: not only the first return.
+    view.rerender(<CockpitHome {...props} active={false} />);
+    fetch.mockResolvedValueOnce(response(homeFixture()));
+    view.rerender(<CockpitHome {...props} active />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
   });
 
   it.each(["degraded", "blocked"] as const)("never says nothing needs you while a source is %s", async (state) => {
@@ -49,8 +96,8 @@ describe("Home first run and everyday copy", () => {
     expect(approvals).toHaveTextContent(`Metadata ${state}`);
     expect(approvals).toHaveTextContent("absence of rows does not confirm empty work");
     expect(approvals).not.toHaveTextContent("Nothing waiting");
-    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
-    expect(screen.queryByText(/Nothing needs you/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Nothing was waiting/)).not.toBeInTheDocument();
   });
 
   it("keeps the section cards when there is work, says an empty section once, and drops the duplicate shortcuts", async () => {
@@ -62,9 +109,9 @@ describe("Home first run and everyday copy", () => {
     await screen.findByText(/Task task-1 · todo/);
     for (const name of SECTION_NAMES) expect(screen.getByRole("article", { name })).toBeInTheDocument();
     const approvals = screen.getByRole("article", { name: "Pending approvals" });
-    expect(within(approvals).getAllByText(/Nothing waiting/)).toHaveLength(1);
+    expect(within(approvals).getAllByText("Nothing waiting at last update")).toHaveLength(1);
     expect(approvals).not.toHaveTextContent("absence of rows");
-    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
     // The section rail lists the sections; Home no longer repeats them when it loaded.
     expect(screen.queryByRole("navigation", { name: "Available cockpit controls" })).not.toBeInTheDocument();
     for (const name of ["Open Work", "Open Goals", "Open Library", "Open Connections", "Open Reports"]) {
@@ -82,7 +129,7 @@ describe("Home first run and everyday copy", () => {
     fetch.mockResolvedValue(response(emptySnapshot(), 200, "more-cursor"));
     render(<CockpitHome onOpenSection={vi.fn()} />);
     await screen.findByRole("button", { name: "Next Home page" });
-    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
     // Other pages may hold rows for this section, so it claims only this page.
     expect(screen.getByRole("article", { name: "Next steps" })).toHaveTextContent("Nothing on this page");
     expect(screen.getByRole("article", { name: "Next steps" })).not.toHaveTextContent("Nothing waiting");
@@ -96,7 +143,7 @@ describe("Home first run and everyday copy", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next Home page" }));
     await waitFor(() => expect(screen.queryByText(/Task task-1 · todo/)).not.toBeInTheDocument());
     expect(String(fetch.mock.calls[1][0])).toContain("cursor=page-two");
-    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
     for (const name of SECTION_NAMES) expect(screen.getByRole("article", { name })).toHaveTextContent("Nothing on this page");
     expect(screen.queryByText(/Nothing waiting/)).not.toBeInTheDocument();
   });
@@ -119,7 +166,7 @@ describe("Home first run and everyday copy", () => {
       fireEvent.click(within(shortcuts).getByRole("button", { name: label }));
       expect(openSection).toHaveBeenLastCalledWith(section);
     }
-    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
   });
 
   it("leads with when Home was updated and keeps the recheck note under About this snapshot", async () => {

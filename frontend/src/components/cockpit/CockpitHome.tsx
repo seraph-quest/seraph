@@ -17,6 +17,9 @@ export interface CockpitHomeProps {
   owner?: AttentionOwner | null;
   focusAttentionId?: string | null;
   goalSummary?: { goalId: string; goalRevision: number; ownerSessionId: string; title?: string | null; status?: string | null; criterion?: string | null } | null;
+  /** Pending approvals the shell's "Needs you" rail currently knows about;
+   * null or absent when the shell has not confirmed its own list. */
+  shellPendingApprovals?: number | null;
 }
 const labels: Record<HomeSectionKey, string> = { active_goals: "Active goals", programme_status: "Programme progress", task_next_actions: "Next steps", prepared_outputs: "Prepared results", approvals: "Pending approvals", blocked_items: "Recovery and Unknown work" };
 export function continuationItemId(item: HomeItem): string {
@@ -80,7 +83,7 @@ function stateLine(item: HomeItem) {
 export function CockpitHome(props: CockpitHomeProps) {
   return <OwnedHome key={`${props.owner?.principalId ?? ""}:${props.owner?.sessionId ?? ""}`} {...props} />;
 }
-function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention, onOpenContinuation, owner, focusAttentionId, goalSummary, active = true, authenticated = true }: CockpitHomeProps) {
+function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention, onOpenContinuation, owner, focusAttentionId, goalSummary, active = true, authenticated = true, shellPendingApprovals = null }: CockpitHomeProps) {
   const [snapshot, setSnapshot] = useState<HomeContinuation | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [firstPage, setFirstPage] = useState(true);
@@ -92,6 +95,12 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   const initialized = useRef(false);
   const controller = useRef<AbortController | null>(null);
   const surface = useRef<HTMLElement>(null);
+  const setupRef = useRef<HTMLDivElement>(null);
+  const focusSetupNext = useRef(false);
+  const wasActive = useRef(active);
+  // The shell's own approvals list is current; a snapshot that predates a new
+  // approval must not say nothing is waiting (#1368).
+  const shellApprovalsWaiting = (shellPendingApprovals ?? 0) > 0;
   const load = useCallback(async (nextCursor: string | null = null) => {
     controller.current?.abort();
     const active = new AbortController(); controller.current = active;
@@ -111,6 +120,14 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
       setRestartRequired(cause instanceof HomeContinuationError && /continuation_(stale|expired|invalid)/.test(cause.code));
     } finally { if (!active.signal.aborted && controller.current === active) setLoading(false); }
   }, []);
+  // Home stays mounted while another section is shown. Every return to Home
+  // (inactive -> active) reads a new snapshot, so what it says is never only
+  // as old as the first visit (#1368). This runs before the first-load effect
+  // below, so the very first activation loads once.
+  useEffect(() => {
+    const was = wasActive.current; wasActive.current = active;
+    if (active && !was && authenticated && initialized.current) void load();
+  }, [active, authenticated, load]);
   useEffect(() => {
     if (active && !authenticated) { setLoading(false); setError("Current operator ownership is unavailable. Sign in or restore the existing session."); return; }
     if (active && !initialized.current) { initialized.current = true; void load(); }
@@ -124,6 +141,18 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
     const button = [...surface.current?.querySelectorAll<HTMLButtonElement>("[data-attention-id]") ?? []].find(entry => entry.dataset.attentionId === focusAttentionId);
     (button ?? surface.current)?.focus();
   }, [snapshot, focusAttentionId, active]);
+  // Opening the first-result setup moves focus into it.
+  useEffect(() => {
+    if (setupOpen && focusSetupNext.current) { focusSetupNext.current = false; setupRef.current?.focus(); }
+  }, [setupOpen]);
+  // When the shell learns of a pending approval that this snapshot does not
+  // list, read Home again. Triggered by the change in the shell's list, not by
+  // a timer.
+  useEffect(() => {
+    if (!active || !shellApprovalsWaiting || !snapshotRef.current) return;
+    if (snapshotRef.current.approvals.items.length === 0) void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shellPendingApprovals]);
   const open = (target: HomeTarget, item: HomeItem) => {
     const id = continuationItemId(item);
     if (onOpenContinuation) { onOpenContinuation(target, item, id); return; }
@@ -146,9 +175,9 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   // later page, or a page with a continuation after it, says nothing about the
   // rest.
   const wholeSnapshot = firstPage && !cursor;
-  const confirmedEmpty = Boolean(snapshot) && !error && wholeSnapshot
+  const confirmedEmpty = Boolean(snapshot) && !error && wholeSnapshot && !shellApprovalsWaiting
     && homeSections.every(key => snapshot![key].state === "empty" && snapshot![key].items.length === 0);
-  const setupToggle = <button type="button" className={confirmedEmpty ? "cockpit-home-primary" : undefined} onClick={() => setSetupOpen(value => !value)}>{setupOpen ? "Hide first-result setup" : "Get your first result"}</button>;
+  const setupToggle = <button type="button" className={confirmedEmpty ? "cockpit-home-primary" : undefined} aria-expanded={setupOpen} aria-controls="cockpit-home-first-result-setup" onClick={() => { if (!setupOpen) focusSetupNext.current = true; setSetupOpen(value => !value); }}>{setupOpen ? "Hide first-result setup" : "Get your first result"}</button>;
   const summaryMatches = !stale && goalSummary && owner && goalSummary.ownerSessionId===owner.sessionId
     && snapshot?.active_goals.items.some(item=>item.kind==="active_goal" && item.ownership_access==="current"
       && item.goal_id===goalSummary.goalId && item.goal_revision===goalSummary.goalRevision);
@@ -163,15 +192,15 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
         as the failure. */}
     {!snapshot && error ? <nav aria-label="Available cockpit controls"><button onClick={() => onOpenSection("inbox")}>Open Inbox</button><button onClick={() => onOpenSection("work")}>Open Work</button><button onClick={() => onOpenSection("goals")}>Open Goals</button><button onClick={() => onOpenSection("library")}>Open Library</button><button onClick={() => onOpenSection("connections")}>Open Connections</button><button onClick={() => onOpenSection("reports")}>Open Reports</button></nav> : null}
     {summaryMatches ? <article aria-label="Selected Goal context"><h3>{displaySummary(goalSummary.title)}</h3><p>Status · {displaySummary(goalSummary.status)}</p><p>Criterion · {displaySummary(goalSummary.criterion)}</p><p>Current Goal context; inspect the Goal before execution.</p></article> : goalSummary ? <p>Selected Goal context unavailable for this page or current revision.</p> : null}
-    {confirmedEmpty ? <article className="cockpit-home-empty" aria-label="Nothing needs you">
-      <h3>Nothing needs you right now</h3>
-      <p>Next steps, approvals and finished results appear here as Seraph works.</p>
+    {confirmedEmpty ? <article className="cockpit-home-empty" aria-label="Nothing waiting">
+      <h3>Nothing was waiting when Home updated <TimeAgo value={snapshot!.as_of} /></h3>
+      <p>Next steps, approvals and finished results appear here as Seraph works. Home checks again each time you open it.</p>
       {setupToggle}
       <p className="cockpit-home-muted">Or ask Seraph in the conversation: set a goal, plan your day, or hand over a task.</p>
     </article> : <div className="cockpit-home-grid">{(["task_next_actions", "approvals", "blocked_items", "active_goals", "programme_status", "prepared_outputs"] as const).map(key => {
       const section = snapshot?.[key];
       return <article key={key} className={`cockpit-home-card${section?.state === "empty" && section.items.length === 0 ? " cockpit-home-card--empty" : ""}`} aria-label={labels[key]}><h3>{key==="task_next_actions"?"Needs attention and next steps":labels[key]}</h3>
-        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? (wholeSnapshot ? "Nothing waiting" : "Nothing on this page") : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
+        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? (key === "approvals" && shellApprovalsWaiting ? "Approvals are waiting now; this snapshot is older" : wholeSnapshot ? "Nothing waiting at last update" : "Nothing on this page") : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
         {section?.items.map(item => <div className="cockpit-home-continuation-item" key={continuationItemId(item)}>
           <button type="button" className="cockpit-home-row" data-attention-id={continuationItemId(item)} aria-label={`${headline(item)} — ${description(item)} · Inspect ${item.target.kind}`} onClick={() => open(item.target, item)}>
             <strong className="cockpit-home-row-title">{headline(item)}</strong>
@@ -190,6 +219,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
             {item.method?.target ? <button type="button" onClick={() => open(item.method!.target!, item)}>Inspect original method and rollback controls</button> : null}</div> : null}
           </details>
         </div>)}
+        {key === "approvals" && shellApprovalsWaiting && section?.items.length === 0 && onOpenApprovals ? <p className="cockpit-home-card-onward"><button type="button" onClick={() => onOpenApprovals()}>Open approvals</button></p> : null}
         {!section ? <p>Metadata unavailable. Existing cockpit controls remain available.</p> : section.items.length === 0 && section.state !== "empty" ? <p>Source metadata unavailable; absence of rows does not confirm empty work.</p> : null}
         {/* Home shows programme metadata only; the digests and decisions are read in the Inbox. */}
         {key === "programme_status" && section?.items.length ? <p className="cockpit-home-muted cockpit-home-card-onward">Programme digests and decisions are in the Inbox. <button type="button" onClick={() => onOpenSection("inbox")}>Open Inbox</button></p> : null}
@@ -198,6 +228,6 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
     {cursor ? <button type="button" disabled={loading || restartRequired || Boolean(error)} onClick={() => void load(cursor)}>Next Home page</button> : null}
     <details className="cockpit-home-about"><summary>About this snapshot</summary><p>Home is one local snapshot. Opening a row rechecks current ownership and permissions. At most 20 metadata items per page. Continuation keeps its original creation cutoff and five-minute or operator-session expiry. Each page rechecks current metadata; existing decisions may change. Refresh to include newly created work.</p></details>
     {confirmedEmpty ? null : setupToggle}
-    {setupOpen ? <FirstResultSetup onOpenSection={onOpenSection} onOpenTask={onOpenTask} /> : null}
+    {setupOpen ? <div id="cockpit-home-first-result-setup" ref={setupRef} tabIndex={-1} className="cockpit-home-setup"><FirstResultSetup onOpenSection={onOpenSection} onOpenTask={onOpenTask} /></div> : null}
   </section>;
 }

@@ -16827,6 +16827,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         <CockpitHome
           active={activeSection === "home"}
           authenticated={Boolean(attentionOwner)}
+          shellPendingApprovals={approvalLoadState === "ready" ? pendingApprovals.length : null}
           owner={attentionOwner}
           focusAttentionId={currentHomeInspection?.focusId ?? attentionNavigation.homeFocusId}
           onOpenContinuation={(target, item, focusId) => {

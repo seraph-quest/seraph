@@ -5758,23 +5758,33 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Version.** The bundle build is compared with the backend `build_id` from
   live runtime status. A mismatch is a warning with a reload or restart hint. A
   retained earlier receipt is never shown as the backend version.
-- **Home first run and empty sections (#1368).** Home opens with "Updated
-  <time>" and nothing else above the sections; the note that opening a row
-  rechecks ownership and permissions is under **About this snapshot**. When
-  every one of the six sections is confirmed empty, the load succeeded and
-  the snapshot is a single page (no later page and no continuation after it),
-  Home shows one state, **Nothing needs you right now**, whose action is
-  **Get your first result**. A degraded, blocked or unavailable section is
-  never folded into that state: the section cards stay, with "Metadata
-  <state>" and "absence of rows does not confirm empty work". A confirmed-empty
-  section among others is one short line: **Nothing waiting** on a
-  single-page snapshot, and **Nothing on this page** when the snapshot has
-  other pages, since those may hold rows for that section. Home no longer
-  repeats the section rail as a row of **Open …** buttons; those appear only
-  when Home could not load at all, next to the failure. One onward link
-  stays: a **Programme progress** card with rows says that digests and
-  decisions are in the Inbox and offers **Open Inbox**. This is **Partial**:
-  component tests and the offline fixture preview cover it.
+- **Home first run and empty sections (#1368).** Home opens with "Updated"
+  and the snapshot time, and nothing else above the sections; the note that
+  opening a row rechecks ownership and permissions is under **About this
+  snapshot**. Home stays mounted while another section is shown, and it reads
+  a new snapshot every time it becomes the active section again, not only the
+  first time. When every one of the six sections is confirmed empty, the load
+  succeeded, the snapshot is a single page (no later page and no continuation
+  after it) and the shell's **Needs you** rail does not show a pending
+  approval, Home shows one state, **Nothing was waiting when Home updated**
+  followed by the snapshot time, whose action is **Get your first result**.
+  That button reports whether the setup is open (`aria-expanded`), and opening
+  the setup moves focus into it. When the rail shows pending approvals that
+  the snapshot does not list, the calm state is not shown, the approvals card
+  says "Approvals are waiting now; this snapshot is older" with **Open
+  approvals**, and Home reads a new snapshot; that read is triggered by the
+  change in the rail's list, not by a timer. A degraded, blocked or
+  unavailable section is never folded into the calm state: the section cards
+  stay, with "Metadata" and the section state, and "absence of rows does not
+  confirm empty work". A confirmed-empty section among others is one short
+  line: **Nothing waiting at last update** on a single-page snapshot, and
+  **Nothing on this page** when the snapshot has other pages, since those may
+  hold rows for that section. Home no longer repeats the section rail as a row
+  of **Open …** buttons; those appear only when Home could not load at all,
+  next to the failure. One onward link stays: a **Programme progress** card
+  with rows says that digests and decisions are in the Inbox and offers
+  **Open Inbox**. This is **Partial**: component tests and the offline
+  fixture preview cover it.
 - **Home rows.** Each Home row leads with a human headline, such as the Goal
   or Inbox title, "Review plan" or "Approval waiting". One state line follows,
   with relative times like "2h ago"; the exact instant is on hover. Task,

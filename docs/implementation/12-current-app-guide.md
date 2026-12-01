@@ -3210,7 +3210,8 @@ which setup controls are missing. That state does not imply an uncertain
 provider outcome and does not trigger an automatic retry.
 
 Home also has a bounded **Your first verified result** journey behind the explicit
-**Open first-result setup** control: choose
+**Get your first result** control (the main action when Home has nothing
+waiting, a quieter button below the sections otherwise): choose
 a deterministic local snapshot or public-source baseline plus snapshot, review
 the $0 model cost and finite permissions, queue a typed task through the managed
 dispatcher, and explicitly open its independently verified result. Progress is
@@ -5737,7 +5738,7 @@ only while the host was heavily loaded by unrelated work.
 ### Reading stored end-of-day reports
 
 **Partial.** The cockpit **Reports** section (under **More** on narrow
-screens, and **Open Reports** on Home) lists the end-of-day goal reports that
+screens) lists the end-of-day goal reports that
 the scheduled job already stored, newest first, and shows one selected report.
 It is read-only: it cannot generate a report and starts no model call.
 The list loads again after a remount (#1368): under React StrictMode, which the
@@ -5871,6 +5872,38 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Version.** The bundle build is compared with the backend `build_id` from
   live runtime status. A mismatch is a warning with a reload or restart hint. A
   retained earlier receipt is never shown as the backend version.
+- **Home first run and empty sections (#1368).** Home opens with "Updated"
+  and the snapshot time, and nothing else above the sections; the note that
+  opening a row rechecks ownership and permissions is under **About this
+  snapshot**. Home stays mounted while another section is shown, and it reads
+  its first page again every time it becomes the active section again, not
+  only the first time; a later page the operator paged to is kept until
+  **Refresh Home** or **Restart Home snapshot**, and a later page never shows
+  the calm state. When every one of the six sections is confirmed empty, the load
+  succeeded, the snapshot is a single page (no later page and no continuation
+  after it) and the shell's **Needs you** rail does not show a pending
+  approval, Home shows one state, **Nothing was waiting when Home updated**
+  followed by the snapshot time, whose action is **Get your first result**.
+  That button reports whether the setup is open (`aria-expanded`), and opening
+  the setup moves focus into it. When the rail shows pending approvals that
+  the snapshot does not list, the calm state is not shown, the approvals card
+  says "The Needs you list shows approvals this snapshot doesn't" with **Open
+  approvals**, and Home reads the page on screen again; that read is
+  triggered by the change in the rail's list, not by a timer. Home moves
+  keyboard focus to a row only when asked (a return from an inspector, used
+  once and then cleared), never on a background re-read, and never while
+  focus is somewhere visible outside Home, such as the chat composer. A degraded, blocked or
+  unavailable section is never folded into the calm state: the section cards
+  stay, with "Metadata" and the section state, and "absence of rows does not
+  confirm empty work". A confirmed-empty section among others is one short
+  line: **Nothing waiting at last update** on a single-page snapshot, and
+  **Nothing on this page** when the snapshot has other pages, since those may
+  hold rows for that section. Home no longer repeats the section rail as a row
+  of **Open …** buttons; those appear only when Home could not load at all,
+  next to the failure. One onward link stays: a **Programme progress** card
+  with rows says that digests and decisions are in the Inbox and offers
+  **Open Inbox**. This is **Partial**: component tests and the offline
+  fixture preview cover it.
 - **Home rows.** Each Home row leads with a human headline, such as the Goal
   or Inbox title, "Review plan" or "Approval waiting". One state line follows,
   with relative times like "2h ago"; the exact instant is on hover. Task,

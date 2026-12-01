@@ -7969,7 +7969,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       ? { principalId: operatorAuth.principalId, sessionId: operatorAuth.sessionId } : null;
   const attentionNavigation = useAttentionNavigation(attentionOwner);
   const attentionOwnerKey = attentionOwner ? `${attentionOwner.principalId}:${attentionOwner.sessionId}` : null;
-  const [homeInspection, setHomeInspection] = useState<{ ownerKey: string; target: HomeTarget; focusId: string } | null>(null);
+  const [homeInspection, setHomeInspection] = useState<{ ownerKey: string; target: HomeTarget; focusId: string | null } | null>(null);
   const currentHomeInspection = homeInspection?.ownerKey === attentionOwnerKey ? homeInspection : null;
   const selectedGuardianCandidate = guardianSelection?.ownerKey === attentionOwnerKey ? guardianSelection.item : null;
   const setSelectedGuardianCandidate = useCallback((item: GuardianInboxItem | null) => {
@@ -16827,8 +16827,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         <CockpitHome
           active={activeSection === "home"}
           authenticated={Boolean(attentionOwner)}
+          shellPendingApprovals={approvalLoadState === "ready" ? pendingApprovals.length : null}
           owner={attentionOwner}
           focusAttentionId={currentHomeInspection?.focusId ?? attentionNavigation.homeFocusId}
+          onAttentionFocused={() => {
+            // A focus request is used once; later Home re-reads must not move focus again (#1368).
+            setHomeInspection(current => current && current.focusId !== null ? { ...current, focusId: null } : current);
+            attentionNavigation.clearFocus();
+          }}
           onOpenContinuation={(target, item, focusId) => {
             if (!attentionOwner || !attentionOwnerKey) return;
             setHomeInspection({ ownerKey: attentionOwnerKey, target, focusId });

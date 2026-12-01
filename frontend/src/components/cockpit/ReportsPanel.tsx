@@ -300,10 +300,15 @@ export function ReportsPanel({ active = true, authenticated = true, pageSize = 3
     }
   }, [active, authenticated, load]);
 
+  // Re-arm the first load on unmount. React StrictMode (used by the dev server
+  // and the managed local stack) unmounts and remounts once; the aborted first
+  // request used to leave Reports on "Loading stored reports…" forever (#1368,
+  // the same fault Home had in #1172).
   useEffect(
     () => () => {
       listController.current?.abort();
       detailController.current?.abort();
+      initialized.current = false;
     },
     [],
   );

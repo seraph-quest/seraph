@@ -577,6 +577,7 @@ async def _capability_runtime_or_unavailable() -> dict:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
+        from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -909,6 +910,9 @@ async def _lifespan_services(app: FastAPI):
                 # #1329: the sandbox seam is closed from here too until it attaches.
                 from src.runtime_plugins.sandbox_seam import sandbox_seam
                 sandbox_seam.begin()
+                # #1328: repository work likewise stays closed until its seam attaches.
+                from src.runtime_plugins.repository_seam import repository_seam
+                repository_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -996,6 +1000,16 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Sandbox capability seam unavailable")
+                    # #1328 (ADR-036 §5): the optional repository-work seam, the same way.
+                    try:
+                        seam_status = await repository_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Repository capability seam unavailable")
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -1020,8 +1034,11 @@ async def _lifespan_services(app: FastAPI):
                             try:
                                 await documents_seam.detach()
                             finally:
-                                # #1329: closes new spawns only; running processes stay stoppable.
-                                await sandbox_seam.detach()
+                                try:
+                                    # #1329: closes new spawns only; running processes stay stoppable.
+                                    await sandbox_seam.detach()
+                                finally:
+                                    await repository_seam.detach()  # #1328
     finally:
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
@@ -1103,6 +1120,7 @@ def create_app() -> FastAPI:
     from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
     from src.runtime_plugins.documents import documents_seam as _documents_seam  # noqa: F401 - registers the seam
     from src.runtime_plugins.sandbox_seam import sandbox_seam as _sandbox_seam  # noqa: F401 - registers (#1329)
+    from src.runtime_plugins.repository_seam import repository_seam as _repository_seam  # noqa: F401 - #1328
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
@@ -1196,7 +1214,7 @@ def create_app() -> FastAPI:
             "interface_runtime": await _interface_runtime_or_unavailable(),
             # Which optional observer and channel adapters run, and the fix when not (#1209).
             "adapter_runtime": await _adapter_runtime_or_unavailable(),
-            # Which capability seams (browser #1327, documents #1330) may run, and why not.
+            # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),

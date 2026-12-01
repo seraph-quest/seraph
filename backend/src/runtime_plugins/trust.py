@@ -90,6 +90,7 @@ DOMAIN_BUNDLES = {
     "seraph.channels.v1": "seraph-channels", "seraph.observer.v1": "seraph-edge",
     # The sandbox, process and tool-package seam (#1329).
     "seraph.sandbox.v1": "seraph-capabilities",
+    "seraph.repository.v1": "seraph-capabilities",  # #1328
 }
 
 

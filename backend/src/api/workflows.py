@@ -5960,6 +5960,10 @@ def _repo_change_error_code(exc: BaseException) -> str:
         or (exc.phase == "output_exported" and exc.terminal_status == "failed")
     ):
         return "output_lost"
+    from src.execution.repo_sandbox import RepositoryCapabilityRefused
+    if isinstance(exc, RepositoryCapabilityRefused):
+        # #1328: the repository seam refused the launch before any container existed.
+        return RepositoryCapabilityRefused.code
     if isinstance(exc, RepoSandboxError):
         return "repo_sandbox_execution_failed"
     return "repo_change_execution_error"
@@ -6989,6 +6993,9 @@ async def _execute_repo_change_claimed_inner(
                     if isinstance(authority.get("executor_posture"), Mapping)
                     else ""
                 ),
+                # #1328: every caller decided the repository seam at its admission
+                # (the approved resume's claim, or the WorkBoard capacity reservation).
+                repository_seam_admitted=True,
             ),
             before_dispatch=dispatch_guard,
         )
@@ -7051,6 +7058,10 @@ async def _execute_repo_change_claimed_inner(
                         break
         failure_status = _repo_change_execution_failure_status(exc, authority)
         error_code = _repo_change_error_code(exc)
+        # A proven pre-launch block (#1328) is retried or cancelled, never reconciled.
+        failure_action = ("inspect_output_and_create_fresh_preview" if error_code == "output_lost"
+                          else _repo_change_terminal_action(failure_status)
+                          if error_code == "repository_capability_unavailable" else "reconcile_or_cancel")
         try:
             await durable_job_repository.transition_job(
                 str(current["job_id"]),
@@ -7064,7 +7075,7 @@ async def _execute_repo_change_claimed_inner(
                     "memory_status": "no_learning",
                     "reason_code": error_code,
                     "phase": getattr(exc, "phase", "admitted"),
-                    "operator_action": "inspect_output_and_create_fresh_preview" if error_code == "output_lost" else "reconcile_or_cancel",
+                    "operator_action": failure_action,
                     "retry": retry,
                 },
             )
@@ -7074,7 +7085,7 @@ async def _execute_repo_change_claimed_inner(
             "status": failure_status,
             "reason_code": error_code,
             "job_id": current["job_id"],
-            "operator_action": "inspect_output_and_create_fresh_preview" if error_code == "output_lost" else "reconcile_or_cancel",
+            "operator_action": failure_action,
             "learning": "no_learning",
         }
 
@@ -7274,7 +7285,19 @@ async def _execute_repo_change_claimed(
         )
 
 
+def _require_repository_capability_http() -> None:
+    """#1328: refuse new repository work with the seam's typed 503, before any claim or approval use."""
+    from src.runtime_plugins.repository_seam import repository_seam
+    block = repository_seam.evaluate()
+    if block is not None:
+        raise HTTPException(status_code=503, detail={
+            "code": "repository_capability_unavailable", "reason": block.reason,
+            "recovery_action": block.recovery_action, "operator_visible": True})
+
+
 async def _run_repo_change_after_approval(*, job: dict[str, Any], operator: Any, approval_id: str) -> dict[str, Any]:
+    # #1328: before the approval is consumed or the job claimed; the job stays resumable.
+    _require_repository_capability_http()
     current = await durable_job_repository.get_job(str(job["job_id"]))
     if current is None:
         raise HTTPException(status_code=404, detail={"code": "repo_change_job_not_found"})
@@ -7309,6 +7332,9 @@ async def _run_repo_change_after_approval(*, job: dict[str, Any], operator: Any,
         "capability_version": current.get("capability_version"), "budget_microusd": 0,
         "budget_digest": current.get("budget_digest"), "expires_at": expires_at,
     }
+    # #1328: decided again as the last step before the approval is consumed and the
+    # job claimed; past this point the change is admitted and launches.
+    _require_repository_capability_http()
     try:
         resumed = await durable_job_repository.resume_approved_job(
             str(current["job_id"]), approval_receipt=receipt, approval_id=approval_id,
@@ -8858,6 +8884,9 @@ async def resume_repo_repair(
         "expires_at": expires_at,
         "request_idempotency_key": req.idempotency_key,
     }
+    # #1328: the legacy repair resume consumes its approval only while the seam is
+    # active; the WorkBoard dispatch that runs it decides the seam again.
+    _require_repository_capability_http()
     try:
         resumed = await durable_job_repository.resume_approved_job(
             safe_job_id,

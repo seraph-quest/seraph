@@ -5875,10 +5875,12 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Priority editor.** Escape closes the goal editor, like its backdrop and
   close button (#1368). It is ignored while an input method is composing.
   With unsaved edits (including the programme panel's draft brief, days and
-  notifications), Escape, the backdrop, the close button and **Cancel** all
-  ask first: a modal question with **Discard changes** and **Keep editing**
-  (which has focus; Tab stays on the two answers). Escape again, or **Keep
-  editing**, returns focus to where it was, or to the title.
+  notifications, measured against the last accepted or resumed programme),
+  Escape, the backdrop, the close button and **Cancel** all ask first: a
+  modal question with **Discard changes** and **Keep editing** (which has
+  focus; Tab stays on the two answers, and the rest of the editor is inert).
+  Escape again, or **Keep editing**, returns focus to where it was, or to the
+  title when that was the backdrop or is gone.
 - **Status.** One trigger shows the chat model and an overall summary.
   Its popover lists the live link, chat model, tools and approvals, context
   signals, desktop presence, interruption budget and version. Each item names

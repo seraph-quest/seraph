@@ -175,6 +175,20 @@ describe("priority editor discard confirm (#1368 review)", () => {
   });
 });
 
+describe("discard confirm colours (#1368 review)", () => {
+  it("uses only tokens the modal defines in both the dark and the light theme", () => {
+    const blocks = rules(sheet("index.css"));
+    const dark = blocks.filter(({ selector }) => /(^|,)\s*\.cockpit-modal-shell\s*($|,)/.test(selector) && !selector.includes("data-theme")).map(({ body }) => body).join("\n");
+    const light = blocks.filter(({ selector }) => /:root\[data-theme="light"\]\s+\.cockpit-modal-shell\s*($|,)/.test(selector)).map(({ body }) => body).join("\n");
+    const confirm = blocks.filter(({ selector }) => selector.startsWith(".cockpit-modal-confirm")).map(({ body }) => body).join("\n");
+    const used = [...new Set([...confirm.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1]).filter((name) => name.startsWith("--cockpit-")))];
+    expect(used.length).toBeGreaterThan(0);
+    for (const name of used) {
+      expect({ name, dark: new RegExp(`${name}:`).test(dark), light: new RegExp(`${name}:`).test(light) }).toEqual({ name, dark: true, light: true });
+    }
+  });
+});
+
 describe("narrow dock (#1368 review)", () => {
   it("hides the activity detail at 768px only for the quiet or neutral state", () => {
     const css = sheet("components/cockpit/CockpitShell.css");

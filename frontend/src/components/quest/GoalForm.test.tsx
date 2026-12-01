@@ -94,6 +94,34 @@ describe("GoalForm", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("makes the rest of the editor inert while the question is open", () => {
+    const { container } = render(<GoalForm onClose={vi.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText("Priority title"), { target: { value: "Half-typed" } });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    const prompt = screen.getByRole("alertdialog");
+    for (const selector of [".cockpit-modal-body", ".cockpit-modal-header", ".cockpit-modal-backdrop"]) {
+      const element = container.querySelector(selector)!;
+      expect(element.hasAttribute("inert"), selector).toBe(true);
+      expect(element.contains(prompt)).toBe(false);
+    }
+    fireEvent.click(within(prompt).getByRole("button", { name: "Keep editing" }));
+    for (const selector of [".cockpit-modal-body", ".cockpit-modal-header", ".cockpit-modal-backdrop"]) {
+      expect(container.querySelector(selector)!.hasAttribute("inert"), selector).toBe(false);
+    }
+  });
+
+  it("does not return focus to the backdrop it was opened from; the title gets it", () => {
+    const { container } = render(<GoalForm onClose={vi.fn()} />);
+    const title = screen.getByPlaceholderText("Priority title");
+    fireEvent.change(title, { target: { value: "Half-typed" } });
+    const backdrop = container.querySelector<HTMLButtonElement>(".cockpit-modal-backdrop")!;
+    backdrop.focus();                // a browser can focus the button it clicks
+    expect(backdrop).toHaveFocus();
+    fireEvent.click(backdrop);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Keep editing" }));
+    expect(title).toHaveFocus();
+  });
+
   it("counts an unsaved programme draft as an unsaved edit", async () => {
     const onClose = vi.fn();
     render(<GoalForm goal={policyGoal()} onClose={onClose} />);

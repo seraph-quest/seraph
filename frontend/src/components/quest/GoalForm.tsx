@@ -142,8 +142,19 @@ export function GoalForm({ goal, onClose }: Props) {
   const keepEditingRef = useRef<HTMLButtonElement>(null);
   const discardRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  const backdropRef = useRef<HTMLButtonElement>(null);
   const focusBeforeConfirm = useRef<HTMLElement | null>(null);
-  useEffect(() => { if (confirmDiscard) keepEditingRef.current?.focus(); }, [confirmDiscard]);
+  const restoreAfterConfirm = useRef(false);
+  useEffect(() => {
+    if (confirmDiscard) { keepEditingRef.current?.focus(); return; }
+    if (!restoreAfterConfirm.current) return;
+    // Runs after the form is no longer inert: a browser refuses focus inside an inert subtree.
+    restoreAfterConfirm.current = false;
+    const previous = focusBeforeConfirm.current;
+    focusBeforeConfirm.current = null;
+    // The backdrop is not a place to type: clicking it can focus it, so it falls back to the title.
+    (previous && previous.isConnected && previous !== backdropRef.current ? previous : titleRef.current)?.focus();
+  }, [confirmDiscard]);
   /** Every way out (Escape, backdrop, close, Cancel) asks first when there are unsaved edits. */
   const requestClose = () => {
     if (!dirtyRef.current) { onClose(); return; }
@@ -153,10 +164,8 @@ export function GoalForm({ goal, onClose }: Props) {
   };
   /** Back to editing, with focus where it was before the question, or on the title. */
   const keepEditing = () => {
+    restoreAfterConfirm.current = true;
     setConfirmDiscard(false);
-    const previous = focusBeforeConfirm.current;
-    focusBeforeConfirm.current = null;
-    (previous && previous.isConnected ? previous : titleRef.current)?.focus();
   };
   const keepEditingRefFn = useRef(keepEditing); keepEditingRefFn.current = keepEditing;
   const requestCloseRef = useRef(requestClose); requestCloseRef.current = requestClose;
@@ -284,11 +293,13 @@ export function GoalForm({ goal, onClose }: Props) {
       <button
         type="button"
         className="cockpit-modal-backdrop"
+        ref={backdropRef}
+        inert={confirmDiscard}
         onClick={requestClose}
         aria-label="Close priority editor"
       />
       <section className="cockpit-modal-card cockpit-modal-card--goal-editor">
-        <div className="cockpit-modal-header">
+        <div className="cockpit-modal-header" inert={confirmDiscard}>
           <div>
             <div className="cockpit-card-title">{isEdit ? "Edit Priority" : "New Priority"}</div>
             <div className="cockpit-card-meta">stored in the structured goal system</div>
@@ -303,7 +314,6 @@ export function GoalForm({ goal, onClose }: Props) {
             x
           </button>
         </div>
-        <div className="cockpit-modal-body cockpit-modal-form cockpit-tone-scope cockpit-goals-scope">
           {confirmDiscard ? (
             <div role="alertdialog" aria-modal="true" aria-label="Discard unsaved changes?" aria-describedby="goal-form-discard-message" className="cockpit-modal-confirm"
               onKeyDown={(event) => {
@@ -319,6 +329,7 @@ export function GoalForm({ goal, onClose }: Props) {
               </div>
             </div>
           ) : null}
+        <div className="cockpit-modal-body cockpit-modal-form cockpit-tone-scope cockpit-goals-scope" inert={confirmDiscard}>
           <input
             ref={titleRef}
             type="text"

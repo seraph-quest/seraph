@@ -62,6 +62,42 @@ describe("Goal programme cockpit journey", () => {
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/brief"))).toBe(false);
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith("/discovery"))).toHaveLength(1);
   });
+  it("does not ask about unsaved changes after the programme was accepted (#1378 review)", async () => {
+    const onClose = vi.fn();
+    render(<GoalForm goal={goal} onClose={onClose} />);
+    await preview(); acknowledge();
+    fireEvent.click(screen.getByRole("button", { name: "Accept reviewed finite programme" }));
+    await waitFor(() => expect(screen.queryByLabelText("Exact programme review")).not.toBeInTheDocument());
+    await screen.findByLabelText("Programme programme-1");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count a stored brief loaded to resume as an unsaved edit", async () => {
+    stored = [{ ...programme, id: "zero", state: "paused", reason_code: "programme_paused_no_allowance",
+      recovery: "Review a new programme revision before any new run.", budget: { max_inference_microusd: 0, max_outstanding_runs: 1 } }];
+    const onClose = vi.fn();
+    render(<GoalForm goal={goal} onClose={onClose} />);
+    const row = await screen.findByLabelText("Programme zero");
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Resume programme 3" })).toBeEnabled());
+    fireEvent.click(within(row).getByRole("button", { name: "Resume programme 3" }));
+    expect(screen.getByLabelText("Public brief")).toHaveValue(programme.public_brief);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("still asks while a programme brief is typed but not accepted", async () => {
+    const onClose = vi.fn();
+    render(<GoalForm goal={goal} onClose={onClose} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Preview finite public programme" })).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Public brief"), { target: { value: "Something new" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("alertdialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("shows blocked Cordis research runtime, planning and run reasons with recovery and no replay", async () => {
     const base = fetchMock.getMockImplementation()!;
     const recovery = "Restore the reviewed Cordis research runtime and its planning/source providers.";

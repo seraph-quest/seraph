@@ -472,6 +472,27 @@ def _resolve_mcp_runtime_operations(
         )
         return "degraded", reason, _matching_untyped_sources(inventory, provider=str(source.get("provider") or "")), operations
 
+    from src.runtime_plugins.external_adapters import evaluate as mcp_seam_block
+    if mcp_seam_block() is not None:
+        # #1331: the MCP external-adapter seam is not active, so no operation of an
+        # MCP-bound source is executable (its sessions may still be open).
+        reason = "capability_unavailable"
+        operations = tuple(
+            SourceOperation(
+                contract=contract,
+                description=f"Typed {contract} contract advertised by {source.get('name')}.",
+                input_mode="query",
+                executable=False,
+                reason=reason,
+                mutating=_is_mutating_contract(contract),
+                requires_approval=_is_mutating_contract(contract),
+                approval_scope_type="connector_mutation" if _is_mutating_contract(contract) else "",
+                audit_category="authenticated_source_mutation" if _is_mutating_contract(contract) else "",
+            )
+            for contract in contracts
+        )
+        return "degraded", reason, _matching_untyped_sources(inventory, provider=str(source.get("provider") or "")), operations
+
     routes = _runtime_route_map(runtime_adapter)
     server_names = _normalize_string_tuple(runtime_adapter.get("server_names"))
     config_by_name = _mcp_config_by_name()
@@ -1293,9 +1314,11 @@ def execute_source_mutation_bundle(
     action_kind: str = "",
     target_reference: str = "",
     payload: dict[str, Any] | None = None,
+    plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Execute one mutation; ``plan`` is the plan its capability admission already resolved (#1331)."""
     normalized_payload = _normalize_payload_map(payload or {})
-    plan = build_source_mutation_plan(
+    plan = plan if plan is not None else build_source_mutation_plan(
         contract=contract,
         source=source,
         action_kind=action_kind,
@@ -2102,6 +2125,11 @@ def collect_source_evidence_bundle(
             response["next_best_sources"] = list(selected_adapter.get("next_best_sources") or [])
             return response
         assert_runtime_not_revoked()
+        # #1331 admission: a read has no durable commit, so the MCP seam decides
+        # here, the last step before the MCP call (the inventory read above may
+        # predate a seam that closed since). Raises the typed refusal.
+        from src.runtime_plugins.external_adapters import require as require_mcp
+        require_mcp()
         try:
             raw_result = _invoke_mcp_query(
                 tool,

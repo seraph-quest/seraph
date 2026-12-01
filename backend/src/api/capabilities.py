@@ -48,6 +48,7 @@ from src.native_tools.registry import TOOL_METADATA, get_tool_metadata
 from src.runbooks.manager import runbook_manager
 from src.skills.manager import skill_manager
 from src.starter_packs.manager import StarterPackManager, starter_pack_manager
+from src.runtime_plugins.external_adapters import MCPCapabilityUnavailable, evaluate as external_adapters_block
 from src.tools.mcp_manager import mcp_manager
 from src.tools.policy import (
     MCP_POLICY_MODES,
@@ -265,6 +266,13 @@ async def source_evidence(
                 owner_session_id=req.owner_session_id,
                 max_results=req.max_results,
             )
+        except MCPCapabilityUnavailable as exc:
+            # #1331: a managed-connector read while the MCP seam is not active
+            # answers the seam's shared typed 503 (before the 403 branch: it is a
+            # PermissionError too).
+            from src.runtime_plugins.capability_seams import blocked_body
+            raise HTTPException(status_code=503,
+                                detail=blocked_body(exc.block, authenticated=True)["detail"]) from exc
         except PermissionError as exc:
             raise HTTPException(
                 status_code=403,
@@ -1610,6 +1618,10 @@ def _mcp_status_list(mcp_mode: str) -> list[dict[str, Any]]:
         elif mcp_mode == "disabled":
             availability = "blocked"
             blocked_reason = "mcp_policy_disabled"
+        elif external_adapters_block() is not None or mcp_manager.is_seam_deferred(str(server.get("name") or "")):
+            # #1331: the MCP external-adapter seam is not active, or deferred this server.
+            availability = "blocked"
+            blocked_reason = "capability_unavailable"
         elif status == "connected":
             availability = "ready"
             blocked_reason = None

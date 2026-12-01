@@ -2964,6 +2964,8 @@ def _capture_mcp_transaction_state() -> dict[str, Any]:
             str(name): client
             for name, client in getattr(mcp_manager, "_clients", {}).items()
         },
+        # #1331: servers the MCP external-adapter seam deferred (insertion order).
+        "seam_deferred": list(getattr(mcp_manager, "_seam_deferred", {})),
     }
 
 
@@ -2998,10 +3000,23 @@ def _restore_optional_file(path: Path | None, contents: bytes | None) -> None:
 
 
 def _restore_mcp_transaction_state(snapshot: dict[str, Any]) -> None:
-    """Restore MCP config, connection membership, statuses, and tool lists."""
+    """Restore MCP config, connection membership, statuses, and tool lists.
+
+    #1331: while the MCP external-adapter seam is closed a reconnect would be
+    refused, so a live session the snapshot still holds (the same client
+    object) is kept instead of torn down, and a captured client that is gone is
+    deferred, like any refused connection, until the seam serves again.
+    """
+    from src.runtime_plugins.external_adapters import evaluate as seam_block
+    seam_closed = seam_block() is not None
+    captured_clients = snapshot.get("clients", {})
     current_clients = getattr(mcp_manager, "_clients", {})
+    kept = {name for name, client in current_clients.items()
+            if seam_closed and captured_clients.get(name) is client} if isinstance(captured_clients, dict) else set()
     disconnect_errors: list[BaseException] = []
     for name in list(current_clients):
+        if name in kept:
+            continue
         try:
             mcp_manager.disconnect(name)
         except BaseException as exc:  # pragma: no cover - defensive boundary
@@ -3015,6 +3030,8 @@ def _restore_mcp_transaction_state(snapshot: dict[str, Any]) -> None:
     expected_clients = set(snapshot.get("clients", {}))
     connect_errors: list[BaseException] = []
     for name in expected_clients:
+        if name in kept:
+            continue
         server = mcp_manager._config.get(name)
         if not isinstance(server, dict):
             connect_errors.append(RuntimeError(f"MCP snapshot is missing server '{name}'"))
@@ -3032,8 +3049,22 @@ def _restore_mcp_transaction_state(snapshot: dict[str, Any]) -> None:
         str(name): list(tools)
         for name, tools in snapshot.get("tools", {}).items()
     }
+    deferred = getattr(mcp_manager, "_seam_deferred", None)
+    if isinstance(deferred, dict):
+        refused = [name for name in deferred if name in expected_clients]
+        deferred.clear()
+        for name in (*snapshot.get("seam_deferred", []), *refused):
+            if name in mcp_manager._config and name not in getattr(mcp_manager, "_clients", {}):
+                deferred[name] = None
+        block = seam_block()
+        for name in refused:
+            # A refused reconnect shows the seam's fix, not the captured "connected".
+            mcp_manager._tools.pop(name, None)
+            if block is not None:
+                mcp_manager._status[name] = {"status": "blocked", "error": block.recovery}
     mcp_manager._save_config()
-    missing_clients = expected_clients - set(getattr(mcp_manager, "_clients", {}))
+    missing_clients = (expected_clients - set(getattr(mcp_manager, "_clients", {}))
+                       - set(getattr(mcp_manager, "_seam_deferred", {})))
     if disconnect_errors or connect_errors or missing_clients:
         details = []
         if disconnect_errors:

@@ -175,8 +175,11 @@ async def effective_policy_grants(operator) -> list[dict[str, object]]:
             "state": "blocked_configuration" if configured.status != "ready" else "revoked" if configured.egress_revoked
                 else "active" if any(reason is None for reason in reasons.values()) else "disabled",
             "revision": configured.egress_revision, "expires_at": None, "origin": "deployment_policy",
+            # Limits are flat scalars: the cockpit's grants panel rejects the whole
+            # inventory on a nested value, which hid every grant and its revoke
+            # control once a NEAR TEE slot was configured (#1368).
             "limits": {"scope": "deployment", "revoke_scope": "OpenRouter and NEAR",
-                "slots": {slot: reason or "active" for slot, reason in reasons.items()},
+                **{f"slot_{slot}": reason or "active" for slot, reason in reasons.items()},
                 "accounting_status": accounting["status"]}, "affected_jobs": jobs,
             "controls": ["revoke"], "authority_cache": False})
     return grants

@@ -4917,6 +4917,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             ]
             await _verify_native_child_sql_scope(db, run)
             _append_parent_fence_condition(conditions, run, now=now)
+            if (run.job_kind == "general_task_native_tool_v1" and not continue_existing_attempt
+                    and not run.attempt_count):
+                # #1331 admission: the MCP external-adapter seam decides a fresh MCP
+                # step here, in this writer after its last await and before the claim.
+                # A refusal (``MCPPreclaimHeld``) rolls back with the child queued and
+                # untouched; an admitted step runs to the end.
+                from src.runtime_plugins.external_adapters import hold_native_claim
+                hold_native_claim(run)
             claim_values: dict[str, Any] = {
                 "status": "running",
                 "lease_owner": owner,

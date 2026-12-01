@@ -381,6 +381,76 @@ test('the documents seam is an optional readiness-only provider in the reviewed 
   } finally { await bare.dispose(); }
 });
 
+test('the sandbox capability seam is an optional readiness-only provider in the reviewed profile (#1329)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => /^(sandbox|process|tool[-_]?package)\./.test(String(method))),
+    'the sandbox seam exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.sandbox.v1');
+  assert.ok(spec, 'the sandbox seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the sandbox seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphSandbox.describe(),
+      {domain: 'seraph.sandbox.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.sandbox.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.sandbox.v1')], 'seraphSandbox');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only sandbox capability is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.sandbox.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphSandbox'), undefined); }
+  finally { await without.dispose(); }
+});
+
+test('the repository capability seam is an optional readiness-only provider in the reviewed profile (#1328)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('repository.')), 'repository exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.repository.v1');
+  assert.ok(spec, 'the repository seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the repository seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphRepository.describe(),
+      {domain: 'seraph.repository.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.repository.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.repository.v1')], 'seraphRepository');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only repository work is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.repository.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphRepository'), undefined); }
+  finally { await without.dispose(); }
+});
+
+test('the MCP external-adapter seam is an optional readiness-only provider in the reviewed profile (#1331)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => /^(external|mcp)/.test(String(method))), 'the seam exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.external-adapters.v1');
+  // Optional: losing it degrades only MCP adapters, never the composition's readiness.
+  assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0 && Object.keys(spec.config).length === 0);
+  assert.ok(!MANDATORY_PLUGINS.includes('seraph.external-adapters.v1'));
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.external-adapters.v1')], 'seraphExternalAdapters');
+    assert.deepEqual(composition.context.seraphExternalAdapters.describe(),
+      {domain: 'seraph.external-adapters.v1', roles: ['call', 'connect'], timers: false, storage: false, executes: false});
+    assert.ok(Object.isFrozen(composition.context.seraphExternalAdapters.describe().roles));
+    assert.ok(composition.states().some(state => state.id === 'seraph.external-adapters.v1' && state.state === 'ready'));
+  } finally { await composition.dispose(); }
+  // A profile without the seam still validates and composes: nothing else depends on it.
+  const without = validateProfile(JSON.parse(JSON.stringify({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.external-adapters.v1')})));
+  const bare = new Composition(without); await bare.start();
+  try {
+    assert.ok(!bare.states().some(state => state.id === 'seraph.external-adapters.v1'));
+    assert.ok(bare.states().every(state => state.state === 'ready'));
+  } finally { await bare.dispose(); }
+});
+
 test('the mail seam is an optional readiness-only provider in the reviewed profile (#1333)', async () => {
   assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('mail.')), 'mail exposes no service method');
   const reviewed = profile();

@@ -572,11 +572,14 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
 
 
 async def _capability_runtime_or_unavailable() -> dict:
-    """Capability seam activation (#1327, #1330, #1333); never fails the status read."""
+    """Capability seam activation (#1327, #1330, #1331, #1333); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
-        from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
+        from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
+        from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -863,6 +866,11 @@ async def _lifespan_services(app: FastAPI):
                 import shutil
                 os.makedirs(os.path.dirname(stdio_proxy_config), exist_ok=True)
                 shutil.copy2(default_proxy_config, stdio_proxy_config)
+        # #1331: the MCP external-adapter seam is closed from here until it attaches
+        # below, so loading the config defers every connection (no contact, no audit
+        # noise); the seam connects them once it serves.
+        from src.runtime_plugins.external_adapters import external_adapters_seam
+        external_adapters_seam.begin()
         mcp_manager.load_config(mcp_config)
         extensions_dir = os.path.join(settings.workspace_dir, "extensions")
         os.makedirs(extensions_dir, exist_ok=True)
@@ -903,11 +911,17 @@ async def _lifespan_services(app: FastAPI):
                 from src.runtime_plugins.browser_seam import browser_seam
                 # #1330: the documents seam gates every new document read, compare and render launch.
                 from src.runtime_plugins.documents import documents_seam
-                # #1333: the mail seam admits every new Gmail read, reply verification, preview and send.
-                from src.runtime_plugins.mail_seam import mail_seam
-                # Closed from here until they attach: nothing browser-, document- or mail-shaped runs unmanaged.
+                # Closed from here until they attach: nothing browser- or document-shaped runs unmanaged.
                 browser_seam.begin()
                 documents_seam.begin()
+                # #1329: the sandbox seam is closed from here too until it attaches.
+                from src.runtime_plugins.sandbox_seam import sandbox_seam
+                sandbox_seam.begin()
+                # #1328: repository work likewise stays closed until its seam attaches.
+                from src.runtime_plugins.repository_seam import repository_seam
+                repository_seam.begin()
+                # #1333: the mail seam admits every new Gmail read, reply verification, preview and send.
+                from src.runtime_plugins.mail_seam import mail_seam
                 mail_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
@@ -964,8 +978,8 @@ async def _lifespan_services(app: FastAPI):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
-                    # #1327/#1330/#1333 (ADR-036 §5): the optional capability seams (browser,
-                    # documents, mail) activate under their owner rows and the booted profile's
+                    # #1327/#1330 (ADR-036 §5): the optional capability seams (browser,
+                    # documents) activate under their owner rows and the booted profile's
                     # bundles. A failure blocks only that capability, never chat, settings
                     # or management.
                     try:
@@ -986,7 +1000,39 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Documents capability seam unavailable")
+                    # #1329: the sandbox, process and tool-package seam, the same way.
                     try:
+                        seam_status = await sandbox_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Sandbox capability seam unavailable")
+                    # #1328 (ADR-036 §5): the optional repository-work seam, the same way.
+                    try:
+                        seam_status = await repository_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Repository capability seam unavailable")
+                    try:
+                        # #1331: attaching connects the MCP servers deferred at load. Last of the
+                        # capability seams (its begin() precedes load_config, see above).
+                        seam_status = await external_adapters_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("MCP external-adapter capability seam unavailable")
+                    try:
+                        # #1333: the mail seam, last of the capability seams.
                         seam_status = await mail_seam.attach(
                             cordis_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
@@ -1019,8 +1065,21 @@ async def _lifespan_services(app: FastAPI):
                             try:
                                 await documents_seam.detach()
                             finally:
-                                await mail_seam.detach()
+                                try:
+                                    # #1329: closes new spawns only; running processes stay stoppable.
+                                    await sandbox_seam.detach()
+                                finally:
+                                    await repository_seam.detach()  # #1328
     finally:
+        # #1331: closed before the services stop; it never disconnects a session
+        # (the provider-worker shutdown step does), so no admitted call is cut.
+        from src.runtime_plugins.external_adapters import external_adapters_seam
+        try:
+            await external_adapters_seam.detach()
+        finally:
+            # #1333: the mail seam is detached last of the capability seams.
+            from src.runtime_plugins.mail_seam import mail_seam
+            await mail_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection
@@ -1097,10 +1156,13 @@ def create_app() -> FastAPI:
     from src.runtime_plugins.adapters import AdapterDomainMiddleware
     app.add_middleware(AdapterDomainMiddleware)
     # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser,
-    # documents, mail) answers the same typed 503; added before the interface gate, so it runs inside it.
+    # documents) answers the same typed 503; added before the interface gate, so it runs inside it.
     from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
     from src.runtime_plugins.documents import documents_seam as _documents_seam  # noqa: F401 - registers the seam
-    from src.runtime_plugins.mail_seam import mail_seam as _mail_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.sandbox_seam import sandbox_seam as _sandbox_seam  # noqa: F401 - registers (#1329)
+    from src.runtime_plugins.repository_seam import repository_seam as _repository_seam  # noqa: F401 - #1328
+    from src.runtime_plugins.external_adapters import external_adapters_seam as _mcp_seam  # noqa: F401 - registers
+    from src.runtime_plugins.mail_seam import mail_seam as _mail_seam  # noqa: F401 - registers the seam (#1333)
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
@@ -1194,7 +1256,8 @@ def create_app() -> FastAPI:
             "interface_runtime": await _interface_runtime_or_unavailable(),
             # Which optional observer and channel adapters run, and the fix when not (#1209).
             "adapter_runtime": await _adapter_runtime_or_unavailable(),
-            # Which capability seams (browser #1327, documents #1330, mail #1333) may run, and why not.
+            # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328,
+            # MCP #1331, mail #1333) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),

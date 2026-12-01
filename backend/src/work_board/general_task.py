@@ -670,6 +670,12 @@ class GeneralTaskService:
         if request.plan is not None and any(step.tool_id == "repository_work" for step in request.plan.steps):
             from src.model_fabric.near_tee_vertical import repository_repair_route_block
             from src.model_fabric.retirement import inactive_route_label
+            from src.runtime_plugins.repository_seam import (UNAVAILABLE_CODE, UNAVAILABLE_LABEL,
+                                                             repository_unavailable)
+            if repository_unavailable():
+                # #1328: the repository seam is not active; no inspection, artifact, job or contact.
+                raise BoardError(UNAVAILABLE_CODE, UNAVAILABLE_LABEL, status_code=503, reason_code=UNAVAILABLE_CODE,
+                    provider_contact="not_started")
             if reason := repository_repair_route_block():
                 # #1184: no usable NEAR TEE route for the repair model step;
                 # no inspection, artifact, job, reservation or contact.

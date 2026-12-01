@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EffectiveGrantsPanel } from "./EffectiveGrantsPanel";
 import { apiFetch } from "../../lib/api";
@@ -8,6 +8,48 @@ const inventory = { grants: [grant], unavailable: [], truncated: [], snapshot_di
 function response(value: unknown) { return { ok: true, json: async () => value } as Response; }
 beforeEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals(); });
 describe("Effective grant bindings", () => {
+  it("shows the NEAR TEE policy row the backend sends: flat per-slot limits and a revoke control (#1368)", async () => {
+    // The row shape from backend/src/model_fabric/effective_policy.py.
+    const nearTee = { kind: "provider_policy", grant_id: "provider_policy:near_tee", record_id: "near_tee", boundary: "inference_egress",
+      purpose: "NEAR TEE-hosted slot inference; NEAR gateway receives plaintext", source: "explicitly consented current-root capability inputs",
+      destination: "https://near.example/v1", state: "active", revision: 8, expires_at: null, origin: "deployment_policy",
+      limits: { scope: "deployment", revoke_scope: "OpenRouter and NEAR", slot_text: "active", slot_vision: "near_tee_purpose_consent_required", accounting_status: "ready" },
+      affected_jobs: [], controls: ["revoke"], authority_cache: false };
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({ ...inventory, grants: [grant, nearTee] }));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const row = (await screen.findByText("Record reference: near_tee · Grant: provider_policy:near_tee")).closest("article")!;
+    expect(row).toHaveTextContent("slot text: active");
+    expect(row).toHaveTextContent("slot vision: near_tee_purpose_consent_required");
+    expect(within(row).getByRole("button", { name: "Revoke local authority" })).toBeEnabled();
+    expect(screen.getByText("Record reference: a · Grant: goal:a")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+  it("still discards an inventory whose limit is nested, and offers no control from it", async () => {
+    const nested = { ...grant, grant_id: "provider_policy:near_tee", record_id: "near_tee", limits: { slots: { text: "active" } } };
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({ ...inventory, grants: [grant, nested] }));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Authority metadata is incomplete");
+    expect(screen.queryByRole("button", { name: "Revoke local authority" })).toBeNull();
+  });
+  it("says in plain words that the request timed out, and recovers on Refresh grants", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(apiFetch).mockImplementationOnce((_input, init) => new Promise<Response>((_resolve, reject) => {
+        (init as RequestInit).signal!.addEventListener("abort", () => reject(new DOMException("signal is aborted without reason", "AbortError")));
+      }));
+      render(<EffectiveGrantsPanel sessionId="root-a" />);
+      expect(screen.getByRole("status")).toHaveTextContent("Loading grants…");
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent("Seraph did not answer within 15 seconds");
+      expect(alert).not.toHaveTextContent("aborted");
+      expect(screen.queryByText("Loading grants…")).toBeNull();
+      vi.mocked(apiFetch).mockResolvedValueOnce(response(inventory));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh grants" })); });
+      expect(screen.getByText("Record reference: a · Grant: goal:a")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
   it("identifies identical grants and revokes only the chosen record", async () => {
     const second={...grant,grant_id:"goal:b",record_id:"b"};
     vi.mocked(apiFetch).mockResolvedValueOnce(response({...inventory,grants:[grant,second]})).mockResolvedValueOnce(response({status:"local_revocation_confirmed",readback:inventory}));

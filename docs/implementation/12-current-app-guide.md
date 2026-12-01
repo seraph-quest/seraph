@@ -1529,12 +1529,13 @@ The gaps, by planned owner:
   both `required: false`;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: repository (#1328), sandbox, process and
-  tool packages (#1329), MCP adapters (#1331), calendar (#1334) and GitHub
-  (#1335). Since #1327 the browser rows are `OWNERS` of the
-  `seraph.browser.v1` capability seam, since #1330 the documents rows of
-  `seraph.documents.v1`, and since #1333 the mail rows of `seraph.mail.v1`
-  (below).
+- the `seraph-capabilities` seams: calendar (#1334) and GitHub (#1335). Since
+  #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
+  seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
+  #1329 the sandbox, process and tool-package rows of `seraph.sandbox.v1`,
+  since #1328 the repository rows of `seraph.repository.v1`, since #1331 the
+  MCP rows of `seraph.external-adapters.v1`, and since #1333 the mail rows of
+  `seraph.mail.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1991,6 +1992,202 @@ plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
 timer, store or execution) and `required: false` in `profile.json`, so a
 composition without it still starts.
 
+### Sandbox, process and tool-package seam (#1329)
+
+The third `seraph-capabilities` seam, built on the generic part above
+(`runtime_plugins/sandbox_seam.py`).
+
+**Service definition.** The optional owner row `seraph.sandbox.v1` (bundle
+`seraph-capabilities`, provider `python`), introduced by the additive rule with
+`introduced_by: "1329"` and listed after the #1209 observer and channel rows and the #1330 documents row
+(the optional order is browser, observer, channels, documents, sandbox); the
+readiness-only Cordis plugin
+`runtime/cordis/src/plugins/sandbox`, `"required": false` in `profile.json`; an
+operator-only manifest entry with no prerequisite. It owns no route.
+
+**Provider.** `ProcessRuntimeManager` (`run_command` through `run_owned_argv`,
+`start_process`, both launched by `process_limit_bootstrap`) and the
+tool-package controller (`tool_package_runner`, `tool_package_supervisor`). It
+holds nothing until a consumer spawns, so the seam has no activate or deactivate
+hook. The lifespan calls `sandbox_seam.begin()` next to the browser and documents
+seams, attaches it after them and detaches it last.
+
+**Consumers.** While the seam is not active:
+
+| Consumer | Behaviour |
+| --- | --- |
+| Tool registry (`agent.factory`, `agent.specialists`) | `withhold_spawning_tools` drops `run_command` and `start_process`; `list_processes`, `read_process_output` and `stop_process` stay |
+| `ProcessRuntimeManager.run_command` (tool and capability-pack adapter) | `SandboxCapabilityUnavailable` before `run_owned_argv`; the tool returns `Error: sandbox capability is unavailable (<reason>).` |
+| `ProcessRuntimeManager.start_process` | the same refusal under the manager lock, before the log file or the child exists |
+| WorkBoard capability preflight for tool packages | `sandbox_capability_unavailable` (a stable reason code) before claim |
+| `tool_package_native.execute` | `ToolPackageBlocked(code="sandbox_capability_unavailable")` after admission and before the claim: the job stays queued with no reservation |
+| `tool_package_runner.execute` | `SupervisorNotStarted` (the same code) before the supervisor `Popen`. After a claim, the native owner resolves it under the same lease and fence: the `tool_package_process` intent is marked not started, a `tool-package:cleanup` checkpoint with `launch_attempted: false` binds the reservation, and the job fails with `sandbox_capability_unavailable`. `cleanup_proven` accepts that proof only while no `tool-package:process` checkpoint exists, so package capacity is released |
+
+Never gated: listing, reading, stopping and session cleanup of running
+processes, and the supervisor's reap and cleanup readback. `run_owned_argv` is
+not gated itself because the GitHub CLI reader (#1335) shares it.
+`/api/runtime/status` reports the seam under `capability_runtime.seams`.
+
+**Not yet built:** the provider stays in Python; the `execute_code` HTTP sandbox
+is outside this seam.
+
+### Repository-work capability seam (#1328)
+
+The fourth `seraph-capabilities` seam (after browser, documents and sandbox), built on the generic
+`runtime_plugins/capability_seams.py` exactly as the browser seam above.
+
+**Service definition.** One optional owner row, `seraph.repository.v1` (bundle
+`seraph-capabilities`, provider `python`), introduced by the additive
+optional-domain rule (`introduced_by: "1328"`). The Cordis plugin
+`runtime/cordis/src/plugins/repository` is a readiness-only facade listed with
+`"required": false`. The domain is in the #1019 manifest with no prerequisite
+and in `cutover.OPERATOR_ONLY_DOMAINS`; an operator transition refreshes the
+seam at once.
+
+**Provider.** The retained Python repository runtime: `src/execution/repo_*`
+(supervisor, isolation probe, sandbox and Node executors, original producer,
+publication git), `src/workflows/repo_repair_source*` (iteration consent,
+execution and recovery), `repo_repair` (proposals), `repo_repair_stop`,
+`repo_publication` and the repo-change helpers in `src/api/workflows.py`. It has
+no process-lifetime start or stop, so `repository_seam` has no provider hook.
+The lifespan calls `repository_seam.begin()` after the browser, documents and
+sandbox seams', attaches it after them (the #1331 MCP and #1333 mail seams
+attach after it) and detaches it last in the inner shutdown step. The
+optional-domain order is browser, observer, channels, documents, sandbox,
+repository, external-adapters, mail.
+
+**Admission, not interruption.** The seam decides whether new repository work
+is admitted. Each owner checks it at entry and again as the last step before
+the admitting commit, inside its transaction where it has one: the iteration's approval compare-and-set and the consent commit run it inside their own writer transaction; the repo-change and legacy repair resumes and publication `execute` run it immediately before an awaited `resume_approved_job` or `claim_job`, and WorkBoard recovery immediately before its awaited `queue_job`/`claim_job`, so those checks are not inside the commit's transaction. A refusal comes before any claim, reservation, approval use, provider
+contact, process or GitHub write, and the work stays resumable. Work past its
+admitting commit runs to its own end even if the seam closes later, so a lost
+seam never spends an approval, quarantines a lane, holds capacity or leaves
+`unknown_external_effect`.
+
+**Consumers.** While the seam is not active (`repository_unavailable()`):
+
+| Consumer | Behaviour |
+| --- | --- |
+| `/api/workflows/repo-repair/*`, `/api/workflows/repo-change/*`, `/api/capabilities/github/repo-publication/*` | the shared typed 503 from `CapabilitySeamMiddleware` |
+| Exempt: `GET` repo-repair `{id}` and `{id}/source-preview`, `POST` `{id}/source-recovery`; `GET` repo-change `{id}`, `POST` `{id}/cancel`, `{id}/retry`, `{id}/recover`; `GET` publication `jobs/{id}`, `jobs/{id}/patch`, `repairs/{id}/jobs`, `POST` `jobs/{id}/cancel`, `jobs/{id}/reconcile`, `jobs/{id}/close-capacity` | keep serving: inspection, data management and recovery |
+| `repository_work` tool availability (`task_adapters._repository_work_block_reason`) | not offered (`repository_capability_unavailable`) |
+| General Task creation and planning with `repository_work` | `BoardError("repository_capability_unavailable", 503)`, no job or contact |
+| Native repository child (`general_task_native._repository_route_blocked`, now `repository_work_block()`) | blocked before its claim, `provider_contact_state: not_started` |
+| WorkBoard `engineering.repo-repair.v1` | admission: blocked, no root. A linked root is decided right before each claim (the link-and-claim step and linked-attempt recovery): it waits queued and untouched, then the same root and approval re-dispatch once the seam returns |
+| WorkBoard `engineering.repo-change.v1` | blocked before the preview admits a job |
+| `grant_repository_iteration_consent` | `RepoRepairError("repository_capability_unavailable", 503)` at entry and inside the consent writer, before the callback-start intent |
+| `execute_repository_iteration` | the same error at entry, before the child wait is woken, before the lane is reserved and inside the approval compare-and-set's writer: the approval stays unconsumed and no process intent is written |
+| `_run_repo_change_after_approval`, the legacy `/repo-repair/{id}/resume` | 503 at entry and right before `resume_approved_job` consumes the approval |
+| `RepoPublicationService.prepare` / `.execute` | `PublicationError("repository_capability_unavailable", 503)` at entry; `execute` also right before the approval is consumed and right before its claim |
+| `run_native_software_engineering_fixture` | a blocked receipt before any workspace |
+| `RootlessDockerRepoSandbox.execute_job` (rootless, rootful), `LocalRepoRepairExecutor.execute_job`, `NodeRepoRepairExecutor.execute_job` | a job without `repository_seam_admitted` gets `RepositoryCapabilityRefused` (terminal status `blocked`, phase `admitted`, before any container, stage or supervisor); a repo-change records it as `blocked` with `retry_or_cancel`. Every current owner admits its jobs |
+
+`repository_work_block()` checks the seam first and then the #1184 NEAR TEE
+route block, so it replaces the route block where repository Tasks are run.
+
+**Not yet built:** the provider stays in Python; a Cordis-owned seam is not
+re-activated on a child restart; the seam gates admission only, so work past
+its admitting commit (a claimed WorkBoard root, a committed iteration intent, a
+claimed publication, and an already-running repair root whose lease expired,
+which recovery re-enters while the seam is down) is not interrupted by a later
+seam loss; a check just before an awaited commit rather than inside its
+transaction leaves a window of that one await; the cockpit does not render
+repository blocks.
+
+### MCP external-adapter seam (#1331)
+
+ADR-036 §5. `seraph.external-adapters.v1` is the MCP capability seam on the
+shared #1327 pattern: an optional `seraph-capabilities` domain whose row is
+added by the additive optional-domain rule (`introduced_by: "1331"`) as its
+legacy owner, audited, changing no existing row. MCP servers stay in ADR-026's
+external-adapter trust tier: the seam decides only whether a new MCP connection
+or call is admitted now; consent, grants, approvals, the job ledger and audit
+stay with `seraph-trust` and the existing owners.
+
+**Provider** (`runtime_plugins/external_adapters.py`): the unchanged Python
+`MCPManager` in two roles, `connect` (endpoint policy, credential resolution,
+session handshake) and `call` (a tool call through the existing approval,
+audit and secret-ref wrappers). The lifespan still loads `mcp-servers.json` and
+the provider-worker shutdown still disconnects every client; the seam has no
+activate or deactivate hook.
+
+**Admission points.** The seam decides once, as the last step before the commit
+that admits the work, inside that transaction where there is one:
+
+| Work | Admission point | Refusal |
+| --- | --- | --- |
+| MCP call, no approval (chat, specialists, workflows) | `ApprovalTool`/`AuthorityTool` (`is_mcp`), right before the call crosses the wrapper | `MCPCapabilityUnavailable` (a `PermissionError`, code `mcp_capability_unavailable`); the tool is never called |
+| MCP call with an approval | inside `approval_repository.consume_approved` (`admit=`), after its last await and before the approved → consumed update | the approval stays approved and unconsumed |
+| WorkBoard general-task `mcp:` step | inside `claim_job`'s `BEGIN IMMEDIATE` writer, after its last await and before the claim update, fresh children only (`hold_native_claim`) | `MCPPreclaimHeld` rolls back; the child stays queued with no attempt, fence, lease or effect and the interpreter returns a no-contact queued wait, which the dispatcher continues later |
+| New MCP session (`MCPManager.connect`) | at its start, before endpoint policy or credential resolution; the method is synchronous, so no transition interleaves | status `blocked` with the fix, a `blocked` integration event (none while the seam is merely not yet activated at boot), and the server is deferred |
+| Connection tests (`POST /api/mcp/servers/{name}/test`, extension connector test) | right before the probe client is created (defence in depth behind the route gate for the MCP test; the only gate for the extension connector test) | the shared typed 503 body |
+| Source evidence read of a managed MCP connector (`collect_source_evidence`, `/api/capabilities/source-evidence`) | `require()` right before its MCP call | `MCPCapabilityUnavailable`; the route answers the typed 503 |
+| Source mutation of a managed MCP connector (`execute_source_mutation`) | its declared `get_capability_admission` hook, which `ApprovalTool` runs inside `consume_approved` | the approval stays approved and unconsumed; no mutation |
+
+A tool that reaches a gated capability through an adapter declares
+`get_capability_admission(arguments)`; `ApprovalTool`/`AuthorityTool` find it
+through the wrapper chain and run it at the same point as the MCP check. While
+the seam is closed the source inventory reports a managed MCP connector's
+operations not executable (`capability_unavailable`), and the capability
+overview (`_mcp_status_list`) reports enabled servers as `blocked` with
+`capability_unavailable`. A workflow step that calls an MCP tool is admitted at
+its wrapper like a chat call, step by step: a seam that closes mid-run fails
+that step cleanly (no approval spent, no contact).
+
+An admitted source mutation executes the plan its admission resolved: a seam
+that closes after the approval was consumed never re-decides it into a no-op.
+That plan is carried only in the wrapper invocation's own admission scope
+(`tools.approval.admission_scope`, fresh per `ApprovalTool`/`AuthorityTool`
+call and discarded when it ends), so a plan admitted for a call that never ran
+can never be executed by a later call.
+
+Work past its admitting commit runs to the end: a WorkBoard MCP step claimed
+while the seam served still waits for its approval, consumes it and calls the
+server after a later seam loss (`admitted_task_call` marks it so the wrappers do
+not decide again).
+
+**Sessions.** Closing the seam never disconnects an existing MCP session: an
+admitted call may be in flight on it, and cutting it would leave an unknown
+external effect. Nothing new is admitted on it while closed. Servers whose
+connection was refused are kept in a deferred list (removed when the server is
+disconnected, disabled or removed) and connected in order as soon as a refresh
+or attach leaves the seam active (`ExternalAdaptersSeam.refresh`), or when a
+later `evaluate` finds the seam open with servers still deferred (for example a
+Cordis child that proves its plugin again without a refresh): that schedules
+one drain on the event loop the seam attached on, never inside the evaluating
+caller's own frame, transaction or thread (like any loop callback it may run
+while another coroutine's transaction is open), and never on a timer. The handshakes run synchronously on
+the event loop, as `load_config` and the `/api/mcp` add, update and token routes
+already do (`MCPManager` state is loop-owned and unlocked). An extension
+lifecycle rollback while the seam is closed keeps every live session the
+snapshot holds (the same client) and defers a captured client that is gone,
+restoring the deferred list with the rest of the snapshot. At boot the
+lifespan calls `external_adapters_seam.begin()` before `load_config`, so every
+enabled server is deferred without contact or audit and connected when the seam
+attaches, after browser, documents, sandbox and repository (only the #1333
+mail seam attaches after it). It is detached in the services' outer shutdown
+step, after every other capability seam except mail, which follows it. Its
+`begin()` is the only one that runs earlier than the others, because it must
+precede `load_config`. The optional-domain order is browser, observer,
+channels, documents, sandbox, repository, external-adapters, mail.
+
+**Tool lists.** While the seam is not active the agent (`agent.factory`) and
+specialist (`agent.specialists`) tool lists offer no MCP tool and no MCP
+specialist. The WorkBoard task descriptors are not withheld (withholding them
+after a claim would turn an admitted step into Unknown); the claim holds.
+
+**Routes.** `/api/mcp/*` answers the shared typed 503 through
+`CapabilitySeamMiddleware`, except `GET`, `POST /api/mcp/servers/validate`,
+`PUT /api/mcp/servers/{name}` (disabling only disconnects; a reconnect an edit
+triggers is deferred by `connect`) and `DELETE /api/mcp/servers/{name}`
+(`EXEMPT_ROUTES`), none of which contacts a server. `/api/runtime/status` lists the seam under `capability_runtime.seams`
+with `roles` and the configured, connected and deferred server counts.
+
+**Optional.** The boot cutover never moves the domain
+(`cutover.OPERATOR_ONLY_DOMAINS`); nothing else depends on it. The Cordis plugin
+(`runtime/cordis/src/plugins/external_adapters`) is readiness-only and
+`required: false` in `profile.json`.
+
 ### Mail capability seam (#1333)
 
 ADR-036 §5. `seraph.mail.v1` is the mail capability seam on the shared #1327
@@ -2038,8 +2235,11 @@ changes.
 
 **Activation** is the shared seam's: no provider hook (the runtime has no
 process-lifetime start or stop step), closed by `mail_seam.begin()` at the
-lifespan's start, attached after the documents seam under the booted profile's
-bundles, refreshed on an operator transition, detached at shutdown. The boot
+lifespan's start (after the other seams' `begin()`), attached last of the
+capability seams (after the #1331 MCP seam) under the booted profile's bundles,
+refreshed on an operator transition, and detached last, after the MCP seam, in
+the services' outer shutdown step. The optional-domain order is browser,
+observer, channels, documents, sandbox, repository, external-adapters, mail. The boot
 cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
 (`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
 Authority stays with `seraph-trust`: consent, exact approvals, the send-once
@@ -5561,6 +5761,29 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   directory; no test runs the real `gh` or reaches the network. Behaviour with
   a real `gh` login is **external-unverified**: the first live call is the
   operator's own **Check gh login**.
+
+### Effective permission grants in Connections
+
+**Partial.** The Connections section lists the current login's grants from
+`GET /api/extensions/effective-grants`, each with its revoke control. Every
+grant's `limits` is a flat map: a value is null, text, a boolean or a finite
+number. The cockpit checks the whole inventory against that rule and shows
+"Authority metadata is incomplete" instead of any grant when a value breaks it.
+
+- **NEAR TEE row (#1368).** The `provider_policy:near_tee` row reports one
+  entry per configured slot (`slot_text`, `slot_vision`, ...), each `active` or
+  the slot's block reason. It used to carry them as a nested `slots` object, so
+  once a NEAR TEE slot was configured the cockpit discarded the inventory and
+  no grant or revoke control was shown.
+- **Owner-side check.** The inventory applies the same rule to provider policy
+  rows. A row that breaks it is listed under `unavailable` as
+  `provider_policy`; the other grants and their controls are still returned.
+- **Timeout.** The panel gives up on a request after 15 seconds and says so
+  ("Seraph did not answer within 15 seconds…"), with **Refresh grants** to try
+  again.
+
+Not established: why the request can take that long on a busy host. It was seen
+only while the host was heavily loaded by unrelated work.
 
 ### Reading stored end-of-day reports
 

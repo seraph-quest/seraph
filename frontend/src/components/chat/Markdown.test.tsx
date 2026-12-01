@@ -148,6 +148,9 @@ describe("Markdown", () => {
         const { container } = render(<div data-testid="page"><MarkdownBoundary text="**raw** reply" className="seraph-markdown"><Throws /></MarkdownBoundary></div>);
         expect(screen.getByTestId("page")).toBeInTheDocument();
         expect(container.querySelector(".seraph-markdown--plain")).toHaveTextContent("**raw** reply");
+        // The failure is reported, not silently swallowed.
+        expect(spy).toHaveBeenCalled();
+        expect(spy).toHaveBeenCalledWith("Seraph reply could not be rendered as Markdown; showing it as plain text.", expect.objectContaining({ message: "render failure" }));
       } finally { spy.mockRestore(); }
     });
 

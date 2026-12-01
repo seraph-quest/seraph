@@ -266,6 +266,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             onKeyDown={handleComposerKeyDown}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             placeholder={placeholder}
             className="cockpit-input cockpit-composer-field"
             disabled={isAgentBusy}

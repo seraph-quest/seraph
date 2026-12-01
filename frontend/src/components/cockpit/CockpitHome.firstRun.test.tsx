@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,7 +13,7 @@ vi.mock("./FirstResultSetup", () => ({ FirstResultSetup: () => <section aria-lab
 
 const SECTION_NAMES = ["Next steps", "Pending approvals", "Recovery and Unknown work", "Active goals", "Programme progress", "Prepared results"];
 
-function response(payload: unknown, status = 200) { return new Response(JSON.stringify(payload), { status }); }
+function response(payload: unknown, status = 200, cursor?: string) { return new Response(JSON.stringify(payload), { status, headers: cursor ? { "X-Continuation-Cursor": cursor } : {} }); }
 function emptySnapshot(): HomeContinuation {
   const snapshot = homeFixture();
   for (const key of homeSections) snapshot[key] = { items: [], state: "empty", source_as_of: null };
@@ -76,6 +76,29 @@ describe("Home first run and everyday copy", () => {
     fireEvent.click(within(programmes).getByRole("button", { name: "Open Inbox" }));
     expect(openSection).toHaveBeenCalledWith("inbox");
     expect(screen.getAllByRole("button", { name: "Get your first result" })).toHaveLength(1);
+  });
+
+  it("does not claim nothing needs you while more Home pages exist", async () => {
+    fetch.mockResolvedValue(response(emptySnapshot(), 200, "more-cursor"));
+    render(<CockpitHome onOpenSection={vi.fn()} />);
+    await screen.findByRole("button", { name: "Next Home page" });
+    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
+    // Other pages may hold rows for this section, so it claims only this page.
+    expect(screen.getByRole("article", { name: "Next steps" })).toHaveTextContent("Nothing on this page");
+    expect(screen.getByRole("article", { name: "Next steps" })).not.toHaveTextContent("Nothing waiting");
+  });
+
+  it("does not claim nothing needs you on an empty later page", async () => {
+    fetch.mockResolvedValueOnce(response(homeFixture(), 200, "page-two"));
+    render(<CockpitHome onOpenSection={vi.fn()} />);
+    await screen.findByText(/Task task-1 · todo/);
+    fetch.mockResolvedValueOnce(response(emptySnapshot()));
+    fireEvent.click(screen.getByRole("button", { name: "Next Home page" }));
+    await waitFor(() => expect(screen.queryByText(/Task task-1 · todo/)).not.toBeInTheDocument());
+    expect(String(fetch.mock.calls[1][0])).toContain("cursor=page-two");
+    expect(screen.queryByRole("article", { name: "Nothing needs you" })).not.toBeInTheDocument();
+    for (const name of SECTION_NAMES) expect(screen.getByRole("article", { name })).toHaveTextContent("Nothing on this page");
+    expect(screen.queryByText(/Nothing waiting/)).not.toBeInTheDocument();
   });
 
   it("offers no Inbox link from an empty programme section", async () => {

@@ -83,6 +83,7 @@ export function CockpitHome(props: CockpitHomeProps) {
 function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention, onOpenContinuation, owner, focusAttentionId, goalSummary, active = true, authenticated = true }: CockpitHomeProps) {
   const [snapshot, setSnapshot] = useState<HomeContinuation | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
+  const [firstPage, setFirstPage] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
@@ -102,7 +103,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
       // A confirmed blocked source is current truth, not a failed refresh.
       // In particular, absent stable identity must not freeze current Tasks.
       const partial = homeSections.some(key => result.snapshot[key].state === "degraded");
-      if (!partial || !snapshotRef.current) { setSnapshot(result.snapshot); setCursor(result.nextCursor); }
+      if (!partial || !snapshotRef.current) { setSnapshot(result.snapshot); setCursor(result.nextCursor); setFirstPage(!nextCursor); }
       setError(partial ? "Some source metadata is unavailable. Existing confirmed metadata remains historical." : null); setRestartRequired(false);
     } catch (cause) {
       if (active.signal.aborted || controller.current !== active) return;
@@ -140,8 +141,12 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
   const stale = Boolean(error && snapshot);
   // Calm first-run state (#1368): only when every section is confirmed empty.
   // A degraded, blocked or unavailable source is never folded into "nothing
-  // needs you"; those keep the per-section cards and their own wording.
-  const confirmedEmpty = Boolean(snapshot) && !error
+  // needs you"; those keep the per-section cards and their own wording. Empty
+  // rows only confirm "nothing" for the whole snapshot on its single page: a
+  // later page, or a page with a continuation after it, says nothing about the
+  // rest.
+  const wholeSnapshot = firstPage && !cursor;
+  const confirmedEmpty = Boolean(snapshot) && !error && wholeSnapshot
     && homeSections.every(key => snapshot![key].state === "empty" && snapshot![key].items.length === 0);
   const setupToggle = <button type="button" className={confirmedEmpty ? "cockpit-home-primary" : undefined} onClick={() => setSetupOpen(value => !value)}>{setupOpen ? "Hide first-result setup" : "Get your first result"}</button>;
   const summaryMatches = !stale && goalSummary && owner && goalSummary.ownerSessionId===owner.sessionId
@@ -166,7 +171,7 @@ function OwnedHome({ onOpenSection, onOpenApprovals, onOpenTask, onOpenAttention
     </article> : <div className="cockpit-home-grid">{(["task_next_actions", "approvals", "blocked_items", "active_goals", "programme_status", "prepared_outputs"] as const).map(key => {
       const section = snapshot?.[key];
       return <article key={key} className={`cockpit-home-card${section?.state === "empty" && section.items.length === 0 ? " cockpit-home-card--empty" : ""}`} aria-label={labels[key]}><h3>{key==="task_next_actions"?"Needs attention and next steps":labels[key]}</h3>
-        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? "Nothing waiting" : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
+        <p className="cockpit-home-muted">{section?.state === "ready" ? <>Up to date · <TimeAgo value={section.source_as_of} /></> : section?.state === "empty" ? (wholeSnapshot ? "Nothing waiting" : "Nothing on this page") : section ? `Metadata ${section.state}` : "Metadata unavailable"}{stale ? " · last confirmed" : ""}</p>
         {section?.items.map(item => <div className="cockpit-home-continuation-item" key={continuationItemId(item)}>
           <button type="button" className="cockpit-home-row" data-attention-id={continuationItemId(item)} aria-label={`${headline(item)} — ${description(item)} · Inspect ${item.target.kind}`} onClick={() => open(item.target, item)}>
             <strong className="cockpit-home-row-title">{headline(item)}</strong>

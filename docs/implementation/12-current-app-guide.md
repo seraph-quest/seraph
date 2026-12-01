@@ -5675,12 +5675,15 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Home first run and empty sections (#1368).** Home opens with "Updated
   <time>" and nothing else above the sections; the note that opening a row
   rechecks ownership and permissions is under **About this snapshot**. When
-  every one of the six sections is confirmed empty and the load succeeded,
+  every one of the six sections is confirmed empty, the load succeeded and
+  the snapshot is a single page (no later page and no continuation after it),
   Home shows one state, **Nothing needs you right now**, whose action is
   **Get your first result**. A degraded, blocked or unavailable section is
   never folded into that state: the section cards stay, with "Metadata
   <state>" and "absence of rows does not confirm empty work". A confirmed-empty
-  section among others is one short line, **Nothing waiting**. Home no longer
+  section among others is one short line: **Nothing waiting** on a
+  single-page snapshot, and **Nothing on this page** when the snapshot has
+  other pages, since those may hold rows for that section. Home no longer
   repeats the section rail as a row of **Open …** buttons; those appear only
   when Home could not load at all, next to the failure. One onward link
   stays: a **Programme progress** card with rows says that digests and

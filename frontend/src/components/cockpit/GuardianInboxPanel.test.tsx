@@ -101,6 +101,8 @@ describe("GuardianInboxPanel", () => {
     });
     render(<GuardianInboxPanel currentOwnerPrincipalId="operator:one" currentRootId="root-1" pollIntervalMs={0} />);
     const helpful = await screen.findByRole("button", { name: "Record Helpful" });
+    // The Inbox holds opportunities and notices as well as source changes, so its description names none of them (#1368).
+    expect(screen.getByText("Everything Seraph noticed that needs your decision. Each item stays here until you decide.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View evidence and task" }));
     await screen.findByRole("button", { name: "Hide evidence" });
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);

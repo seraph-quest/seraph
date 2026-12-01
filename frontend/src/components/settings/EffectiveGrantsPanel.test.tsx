@@ -24,6 +24,14 @@ describe("Effective grant bindings", () => {
     expect(screen.getByText("Record reference: a · Grant: goal:a")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+  it("describes what observation grants cover without narrowing them to the screen (#1368)", async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce(response(inventory));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const panel = screen.getByRole("region", { name: "Permissions" });
+    expect(within(panel).getByRole("heading", { name: "Permissions" })).toBeInTheDocument();
+    expect(panel).toHaveTextContent("Watching your sources, accounts or devices, sending data to a model, and changing things outside Seraph each need their own permission.");
+    expect(panel).not.toHaveTextContent(/screen/i);
+  });
   it("still discards an inventory whose limit is nested, and offers no control from it", async () => {
     const nested = { ...grant, grant_id: "provider_policy:near_tee", record_id: "near_tee", limits: { slots: { text: "active" } } };
     vi.mocked(apiFetch).mockResolvedValueOnce(response({ ...inventory, grants: [grant, nested] }));

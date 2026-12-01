@@ -222,7 +222,7 @@ describe("ProcedureV2Review", () => {
     render(<ProcedureV2Review ownerPrincipalId="operator:one" ownerSessionId="session-1" selectedSourceTask={incompleteSource} goals={[goal]} />);
 
     await waitFor(() => expect(procedureV2Api.listSourceTasks).toHaveBeenCalled());
-    expect(screen.queryByText(/Work Board source selected/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Task source selected/)).not.toBeInTheDocument();
     expect(screen.getByLabelText("Verified source task")).toHaveValue("");
     const previewButton = screen.getByRole("button", { name: "Preview fixed procedure" });
     fireEvent.click(previewButton);

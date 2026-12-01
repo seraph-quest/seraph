@@ -104,7 +104,7 @@ register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v
 register_cutover_domain("seraph.settings.v1")
 register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
 register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
-# ADR-036 §5 capability seams (#1327 browser, #1330 documents): optional capability domains with
+# ADR-036 §5 capability seams (#1327 browser, #1330 documents, #1331 MCP external adapters): optional capability domains with
 # no prerequisite. Operator-only like the interfaces: a Cordis-owned seam serves
 # only while the running child proves its plugin, so an automatic boot cutover
 # would let a stale or crashed child switch the capability off unasked. The
@@ -118,6 +118,8 @@ register_cutover_domain("seraph.observer.v1")
 register_cutover_domain("seraph.channels.v1")
 register_cutover_domain("seraph.documents.v1")
 register_cutover_domain("seraph.sandbox.v1")  # #1329
+register_cutover_domain("seraph.repository.v1")  # #1328
+register_cutover_domain("seraph.external-adapters.v1")
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -205,7 +207,10 @@ OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "sera
                                    "seraph.observer.v1", "seraph.channels.v1",
                                    # #1330 capability seam.
                                    "seraph.documents.v1",
-                                   "seraph.sandbox.v1"})
+                                   "seraph.sandbox.v1",
+                                   "seraph.repository.v1",
+                                   # #1331 capability seam.
+                                   "seraph.external-adapters.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:

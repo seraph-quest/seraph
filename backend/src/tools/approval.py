@@ -1,6 +1,8 @@
 """Approval wrappers for high-risk tool invocations."""
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import time
 from typing import Any
@@ -71,6 +73,61 @@ def _tool_approval_context(tool: Tool, arguments: dict[str, Any]) -> dict[str, A
     if isinstance(payload, dict) and payload:
         return payload
     return None
+
+
+_admission_scope: ContextVar[dict[str, Any] | None] = ContextVar("tool_admission_scope", default=None)
+
+
+@contextmanager
+def admission_scope():
+    """One fresh scope for exactly one wrapper invocation (#1331).
+
+    What a capability admission resolves for this call (the plan an admitted
+    source mutation executes) lives here, from the admission hook through the
+    approval's consumption to the call, and is discarded when the invocation
+    ends however it ends: no later call can ever pick it up. Approval and
+    authority wrappers must not be nested on the same tool: an inner wrapper
+    would open its own scope and hide what the outer one resolved.
+    """
+    token = _admission_scope.set({})
+    try:
+        yield
+    finally:
+        _admission_scope.reset(token)
+
+
+def current_admission_scope() -> dict[str, Any] | None:
+    """The current invocation's admission scope, or ``None`` outside a wrapper invocation."""
+    return _admission_scope.get()
+
+
+def _tool_capability_admission(tool: Tool, arguments: dict[str, Any]):
+    """The wrapped tool's own capability admission for these arguments, if it declares one.
+
+    A tool that reaches a gated capability through an adapter (#1331: a source
+    mutation bound to an MCP server) declares ``get_capability_admission``; it
+    returns a synchronous check, or ``None`` when these arguments need none. The
+    wrapper chain is walked through ``wrapped_tool`` so audit and secret-ref
+    wrappers need not forward it.
+    """
+    current: object | None = tool
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        hook = getattr(current, "get_capability_admission", None)
+        if callable(hook):
+            admission = hook(arguments)
+            return admission if callable(admission) else None
+        current = getattr(current, "wrapped_tool", None)
+    return None
+
+
+def _admission_for(tool: Tool, arguments: dict[str, Any], *, is_mcp: bool):
+    """The one admission check of this call: the MCP seam for an MCP tool, else the tool's own."""
+    if is_mcp:
+        from src.runtime_plugins.external_adapters import require_call
+        return require_call
+    return _tool_capability_admission(tool, arguments)
 
 
 def _secret_ref_fields(arguments: dict[str, Any]) -> list[str]:
@@ -215,9 +272,10 @@ class AuthorityTool(Tool):
 
     skip_forward_signature_validation = True
 
-    def __init__(self, wrapped_tool: Tool):
+    def __init__(self, wrapped_tool: Tool, *, is_mcp: bool = False):
         super().__init__()
         self.wrapped_tool = wrapped_tool
+        self.is_mcp = is_mcp
         self.name = str(getattr(wrapped_tool, "name", "wrapped_tool"))
         description = getattr(wrapped_tool, "description", "")
         self.description = description if isinstance(description, str) else ""
@@ -237,29 +295,36 @@ class AuthorityTool(Tool):
         return self.__call__(*args, **kwargs)
 
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
-        assert_runtime_not_revoked()
-        session_id = get_current_session_id()
-        principal = get_current_trust_principal()
-        arguments = self._normalize_invocation(args, kwargs)
-        _require_capability_authority(
-            session_id=session_id,
-            principal=principal,
-            tool_name=self.name,
-            arguments=arguments,
-        )
-        # Revocation can change while the trust decision is being evaluated;
-        # recheck immediately before crossing the wrapped execution boundary.
-        assert_runtime_not_revoked()
-        return _invoke_adopted_tool(
-            wrapped_tool=self.wrapped_tool,
-            tool_name=self.name,
-            arguments=arguments,
-            args=args,
-            kwargs=kwargs,
-            sanitize_inputs_outputs=sanitize_inputs_outputs,
-            principal=principal,
-            session_id=session_id,
-        )
+        # #1331: one admission scope per invocation; nothing resolved here outlives it.
+        with admission_scope():
+            assert_runtime_not_revoked()
+            session_id = get_current_session_id()
+            principal = get_current_trust_principal()
+            arguments = self._normalize_invocation(args, kwargs)
+            _require_capability_authority(
+                session_id=session_id,
+                principal=principal,
+                tool_name=self.name,
+                arguments=arguments,
+            )
+            # Revocation can change while the trust decision is being evaluated;
+            # recheck immediately before crossing the wrapped execution boundary.
+            assert_runtime_not_revoked()
+            # #1331 admission: no durable commit admits this call, so its capability
+            # (the MCP seam for an MCP tool) decides here, the last step before the call.
+            admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)
+            if admission is not None:
+                admission()
+            return _invoke_adopted_tool(
+                wrapped_tool=self.wrapped_tool,
+                tool_name=self.name,
+                arguments=arguments,
+                args=args,
+                kwargs=kwargs,
+                sanitize_inputs_outputs=sanitize_inputs_outputs,
+                principal=principal,
+                session_id=session_id,
+            )
 
     def get_approval_context(self, arguments: dict[str, Any]) -> dict[str, Any] | None:
         hook = getattr(self.wrapped_tool, "get_approval_context", None)
@@ -326,143 +391,154 @@ class ApprovalTool(Tool):
         return self.__call__(*args, **kwargs)
 
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
-        assert_runtime_not_revoked()
-        approval_mode = get_current_approval_mode()
-        session_id = get_current_session_id()
-        arguments = self._normalize_invocation(args, kwargs)
-        principal = get_current_trust_principal()
-        _require_capability_authority(
-            session_id=session_id,
-            principal=principal,
-            tool_name=self.name,
-            arguments=arguments,
-        )
-        assert_runtime_not_revoked()
-
-        approval_behavior = "always" if self.force_approval else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
-        if approval_behavior != "always" and approval_mode != "high_risk":
-            return _invoke_adopted_tool(
-                wrapped_tool=self.wrapped_tool,
-                tool_name=self.name,
-                arguments=arguments,
-                args=args,
-                kwargs=kwargs,
-                sanitize_inputs_outputs=sanitize_inputs_outputs,
-                principal=principal,
-                session_id=session_id,
-            )
-
-        approval_context = _tool_approval_context(self.wrapped_tool, arguments)
-        # A workflow approval must be tied to the durable run that will
-        # consume it.  The runtime principal carries that identity while a
-        # workflow step is executing; persist it in the same binding that is
-        # fingerprinted and returned by the approval repository.
-        workflow_run_identity = str(
-            getattr(principal, "job_id", "") or ""
-        ).strip()
-        if workflow_run_identity:
-            approval_context = dict(approval_context or {})
-            approval_context.setdefault("workflow_run_identity", workflow_run_identity)
-        fingerprint = fingerprint_tool_call(
-            self.name,
-            arguments,
-            approval_context=approval_context,
-        )
-        consumed_approval = _run_async(
-            approval_repository.consume_approved(
-                session_id=session_id,
-                tool_name=self.name,
-                fingerprint=fingerprint,
-                owner_operator_session_id=approval_owner_operator_session_id(
-                    session_id=session_id,
-                    principal=principal,
-                ),
-                owner_principal_id=(
-                    str(principal.principal_id).strip()
-                    if principal is not None and principal.principal_id
-                    else None
-                ),
-                approval_binding=approval_context,
-            )
-        )
-        if consumed_approval:
+        # #1331: one admission scope per invocation; nothing resolved here outlives it.
+        with admission_scope():
             assert_runtime_not_revoked()
-            approval_binding = consumed_approval if isinstance(consumed_approval, dict) else None
-            return _invoke_adopted_tool(
-                wrapped_tool=self.wrapped_tool,
+            approval_mode = get_current_approval_mode()
+            session_id = get_current_session_id()
+            arguments = self._normalize_invocation(args, kwargs)
+            principal = get_current_trust_principal()
+            _require_capability_authority(
+                session_id=session_id,
+                principal=principal,
                 tool_name=self.name,
                 arguments=arguments,
-                args=args,
-                kwargs=kwargs,
-                sanitize_inputs_outputs=sanitize_inputs_outputs,
-                principal=principal,
-                session_id=session_id,
-                approval_id=(
-                    str(consumed_approval.get("approval_id") or "")
-                    if isinstance(consumed_approval, dict)
-                    else ""
-                ),
-                approval_digest=(
-                    str(consumed_approval.get("fingerprint") or "")
-                    if isinstance(consumed_approval, dict)
-                    else ""
-                ),
-                approval_binding=approval_binding,
             )
+            assert_runtime_not_revoked()
 
-        summary = format_tool_call_summary(self.name, arguments, set())
-        risk_level = self.risk_level_override or get_tool_risk_level(self.name, is_mcp=self.is_mcp)
-        # Pending approvals are durable capabilities, so they need a bounded
-        # decision window even when the wrapped tool did not provide one.
-        approval_expires_at = time.time() + 5 * 60.0
-        approval_owner_details = build_approval_owner_details(
-            session_id=session_id,
-            principal=principal,
-        )
-        principal_type = getattr(getattr(principal, "principal_type", None), "value", getattr(principal, "principal_type", ""))
-        owner_kind = "user" if str(principal_type or "").strip().lower() == "operator" else (
-            "service" if str(principal_type or "").strip().lower() == "service" else ""
-        )
-        if owner_kind:
-            approval_owner_details["owner_kind"] = owner_kind
-        if workflow_run_identity:
-            approval_owner_details["workflow_run_identity"] = workflow_run_identity
-        request = _run_async(
-            approval_repository.get_or_create_pending(
+            approval_behavior = "always" if self.force_approval else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
+            # #1331: the capability admission of this call (the MCP seam for an MCP
+            # tool, or the wrapped tool's own declared check).
+            mcp_admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)
+            if approval_behavior != "always" and approval_mode != "high_risk":
+                if mcp_admission is not None:
+                    # No approval commit admits this call; decided here.
+                    mcp_admission()
+                return _invoke_adopted_tool(
+                    wrapped_tool=self.wrapped_tool,
+                    tool_name=self.name,
+                    arguments=arguments,
+                    args=args,
+                    kwargs=kwargs,
+                    sanitize_inputs_outputs=sanitize_inputs_outputs,
+                    principal=principal,
+                    session_id=session_id,
+                )
+
+            approval_context = _tool_approval_context(self.wrapped_tool, arguments)
+            # A workflow approval must be tied to the durable run that will
+            # consume it.  The runtime principal carries that identity while a
+            # workflow step is executing; persist it in the same binding that is
+            # fingerprinted and returned by the approval repository.
+            workflow_run_identity = str(
+                getattr(principal, "job_id", "") or ""
+            ).strip()
+            if workflow_run_identity:
+                approval_context = dict(approval_context or {})
+                approval_context.setdefault("workflow_run_identity", workflow_run_identity)
+            fingerprint = fingerprint_tool_call(
+                self.name,
+                arguments,
+                approval_context=approval_context,
+            )
+            consumed_approval = _run_async(
+                approval_repository.consume_approved(
+                    session_id=session_id,
+                    tool_name=self.name,
+                    fingerprint=fingerprint,
+                    owner_operator_session_id=approval_owner_operator_session_id(
+                        session_id=session_id,
+                        principal=principal,
+                    ),
+                    owner_principal_id=(
+                        str(principal.principal_id).strip()
+                        if principal is not None and principal.principal_id
+                        else None
+                    ),
+                    approval_binding=approval_context,
+                    # #1331: an MCP call is admitted inside the consuming transaction,
+                    # so a refusal leaves the approval approved and unconsumed.
+                    admit=mcp_admission,
+                )
+            )
+            if consumed_approval:
+                assert_runtime_not_revoked()
+                approval_binding = consumed_approval if isinstance(consumed_approval, dict) else None
+                return _invoke_adopted_tool(
+                    wrapped_tool=self.wrapped_tool,
+                    tool_name=self.name,
+                    arguments=arguments,
+                    args=args,
+                    kwargs=kwargs,
+                    sanitize_inputs_outputs=sanitize_inputs_outputs,
+                    principal=principal,
+                    session_id=session_id,
+                    approval_id=(
+                        str(consumed_approval.get("approval_id") or "")
+                        if isinstance(consumed_approval, dict)
+                        else ""
+                    ),
+                    approval_digest=(
+                        str(consumed_approval.get("fingerprint") or "")
+                        if isinstance(consumed_approval, dict)
+                        else ""
+                    ),
+                    approval_binding=approval_binding,
+                )
+
+            summary = format_tool_call_summary(self.name, arguments, set())
+            risk_level = self.risk_level_override or get_tool_risk_level(self.name, is_mcp=self.is_mcp)
+            # Pending approvals are durable capabilities, so they need a bounded
+            # decision window even when the wrapped tool did not provide one.
+            approval_expires_at = time.time() + 5 * 60.0
+            approval_owner_details = build_approval_owner_details(
+                session_id=session_id,
+                principal=principal,
+            )
+            principal_type = getattr(getattr(principal, "principal_type", None), "value", getattr(principal, "principal_type", ""))
+            owner_kind = "user" if str(principal_type or "").strip().lower() == "operator" else (
+                "service" if str(principal_type or "").strip().lower() == "service" else ""
+            )
+            if owner_kind:
+                approval_owner_details["owner_kind"] = owner_kind
+            if workflow_run_identity:
+                approval_owner_details["workflow_run_identity"] = workflow_run_identity
+            request = _run_async(
+                approval_repository.get_or_create_pending(
+                    session_id=session_id,
+                    tool_name=self.name,
+                    risk_level=risk_level,
+                    summary=summary,
+                    fingerprint=fingerprint,
+                    details={
+                        "arguments": redact_for_audit(arguments),
+                        **approval_owner_details,
+                        **({"approval_context": approval_context} if approval_context else {}),
+                        "approval_expires_at": approval_expires_at,
+                        "expires_at": approval_expires_at,
+                        **approval_wire_metadata(
+                            {
+                                **(approval_context or {}),
+                                "expires_at": approval_expires_at,
+                            }
+                        ),
+                    },
+                )
+            )
+            wire_metadata = approval_wire_metadata(
+                {
+                    **(approval_context or {}),
+                    "expires_at": approval_expires_at,
+                }
+            )
+            raise ApprovalRequired(
+                approval_id=request.id,
                 session_id=session_id,
                 tool_name=self.name,
-                risk_level=risk_level,
+                risk_level=request.risk_level,
                 summary=summary,
-                fingerprint=fingerprint,
-                details={
-                    "arguments": redact_for_audit(arguments),
-                    **approval_owner_details,
-                    **({"approval_context": approval_context} if approval_context else {}),
-                    "approval_expires_at": approval_expires_at,
-                    "expires_at": approval_expires_at,
-                    **approval_wire_metadata(
-                        {
-                            **(approval_context or {}),
-                            "expires_at": approval_expires_at,
-                        }
-                    ),
-                },
+                **wire_metadata,
             )
-        )
-        wire_metadata = approval_wire_metadata(
-            {
-                **(approval_context or {}),
-                "expires_at": approval_expires_at,
-            }
-        )
-        raise ApprovalRequired(
-            approval_id=request.id,
-            session_id=session_id,
-            tool_name=self.name,
-            risk_level=request.risk_level,
-            summary=summary,
-            **wire_metadata,
-        )
 
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):
@@ -580,7 +656,7 @@ def wrap_tools_for_approval(
         if risk_level == "high" or approval_behavior == "always":
             wrapped.append(ApprovalTool(tool, is_mcp=is_mcp, risk_level_override=risk_level))
         elif _requires_authority_gate(tool, is_mcp=is_mcp):
-            wrapped.append(AuthorityTool(tool))
+            wrapped.append(AuthorityTool(tool, is_mcp=is_mcp))
         else:
             wrapped.append(tool)
     return wrapped

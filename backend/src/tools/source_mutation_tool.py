@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 from typing import Any
 
@@ -12,6 +13,38 @@ from src.extensions.source_operations import (
     build_source_report_plan,
     execute_source_mutation_bundle,
 )
+
+
+@dataclass
+class _ResolvedMutation:
+    """The plan the capability admission resolved for one exact call (#1331)."""
+    key: str
+    plan: dict[str, Any] = field(repr=False)
+    admitted: bool = False
+
+
+# The key of this tool's entry in the wrapper invocation's admission scope.
+_SCOPE_KEY = "source_mutation"
+
+
+def _call_key(*values: object) -> str:
+    """The exact call, with ``None`` and ``""`` the same (the wrappers and the tool default differently)."""
+    return json.dumps([str(value or "") for value in values], separators=(",", ":"))
+
+
+def _take_admitted_plan(key: str) -> dict[str, Any] | None:
+    """The plan this invocation's admission admitted for exactly this call, taken once; else ``None``.
+
+    It lives only in the current wrapper invocation's scope
+    (``tools.approval.admission_scope``), so a plan resolved for a call that
+    never ran is gone when that call ends and no later call can execute it.
+    """
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+    resolved = scope.pop(_SCOPE_KEY, None) if scope is not None else None
+    if resolved is None or not resolved.admitted or resolved.key != key:
+        return None
+    return resolved.plan
 
 
 def _parse_payload_json(payload_json: str) -> tuple[dict[str, Any], str | None]:
@@ -138,6 +171,7 @@ def execute_source_mutation(
     Returns:
         A short structured execution result.
     """
+    admitted_plan = _take_admitted_plan(_call_key(contract, action_kind, source, target_reference, payload_json))
     payload, payload_error = _parse_payload_json(payload_json)
     if payload_error:
         return f"Error: {payload_error}"
@@ -147,6 +181,9 @@ def execute_source_mutation(
         action_kind=action_kind,
         target_reference=target_reference,
         payload=payload,
+        # #1331: an admitted mutation runs to the end on the plan its admission
+        # resolved; it is never re-decided after the approval was consumed.
+        plan=admitted_plan,
     )
     adapter = result.get("adapter") or {}
     action = result.get("action") or {}
@@ -304,5 +341,47 @@ def _mutation_audit_failure_payload(arguments: dict[str, Any], error: Exception)
     )
 
 
+def _mutation_capability_admission(arguments: dict[str, Any]):
+    """#1331: a mutation whose plan binds a managed MCP connector is admitted by the MCP seam.
+
+    ``ApprovalTool`` runs the returned check inside the approval's consuming
+    transaction, so a closed seam refuses with the approval unconsumed and no
+    mutation. It is decided from the plan's adapter kind, never from the
+    seam's own state, so a closed seam cannot make it skip the check. The
+    plan it resolved is the one the admitted call executes
+    (``_take_admitted_plan``), so a seam that closes after the approval was
+    consumed cannot turn the admitted mutation into a no-op.
+    """
+    payload, payload_error = _parse_payload_json(str(arguments.get("payload_json") or ""))
+    if payload_error:
+        return None
+    plan = build_source_mutation_plan(
+        contract=str(arguments.get("contract") or ""),
+        source=str(arguments.get("source") or ""),
+        action_kind=str(arguments.get("action_kind") or ""),
+        action_summary=str(payload.get("summary") or ""),
+        target_reference=str(arguments.get("target_reference") or ""),
+        fields=list(payload.keys()),
+    )
+    if str((plan.get("adapter") or {}).get("source_kind") or "") != "managed_connector":
+        return None
+    from src.runtime_plugins.external_adapters import require_call
+    resolved = _ResolvedMutation(_call_key(*(arguments.get(name) for name in (
+        "contract", "action_kind", "source", "target_reference", "payload_json"))), plan)
+    # Carried in this invocation's own scope (outside a wrapper invocation there is
+    # none, and the call re-plans as before); the check below may run in the
+    # consuming transaction's thread and only marks this exact resolution admitted.
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+    if scope is not None:
+        scope[_SCOPE_KEY] = resolved
+
+    def admit() -> None:
+        require_call()
+        resolved.admitted = True
+    return admit
+
+
 setattr(execute_source_mutation, "get_approval_context", _mutation_approval_context)
+setattr(execute_source_mutation, "get_capability_admission", _mutation_capability_admission)
 setattr(execute_source_mutation, "get_audit_failure_payload", _mutation_audit_failure_payload)

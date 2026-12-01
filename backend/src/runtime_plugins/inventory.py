@@ -83,8 +83,6 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.repository.v1": "seraph-capabilities",
-    "seraph.external-adapters.v1": "seraph-capabilities",
     "seraph.mail.v1": "seraph-capabilities", "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
     None: None,
@@ -94,8 +92,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1328": "repository capability seam",
-    "#1331": "MCP external-adapter seam",
     "#1333": "mail capability seam",
     "#1334": "calendar capability seam",
     "#1335": "GitHub capability seam",
@@ -455,6 +451,18 @@ OWNERS = (*OWNERS,
         f"{_LS}documents_seam.begin]": "lifespan_step",
         f"{_LS}documents_seam.attach]": "lifespan_step",
         f"{_LS}documents_seam.detach]": "lifespan_step"}),
+    # #1331 (ADR-036 §5): the MCP external-adapter seam. A new MCP connection or
+    # tool call is admitted only while it is active (``runtime_plugins.external_adapters``).
+    # The lifespan still loads the config (connections are deferred until the seam
+    # attaches) and the provider-worker shutdown still disconnects every client:
+    # an existing session is never cut, so no admitted call is lost.
+    *_owned("seraph.external-adapters.v1", _CAP, {
+        f"{_LS}mcp_manager.load_config]": "lifespan_step",
+        f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",
+        "src.tools.mcp_manager:MCPManager._run_async": "thread",
+        f"{_LS}external_adapters_seam.begin]": "lifespan_step",
+        f"{_LS}external_adapters_seam.attach]": "lifespan_step",
+        f"{_LS}external_adapters_seam.detach]": "lifespan_step"}),
 )
 OWNERS = (*OWNERS,
     # #1329 (ADR-036 §5): the sandbox, process and tool-package seam. Every spawn
@@ -477,6 +485,51 @@ OWNERS = (*OWNERS,
         f"{_LS}sandbox_seam.detach]": "lifespan_step"}),
 )
 
+OWNERS = (*OWNERS,
+    # #1328 (ADR-036 §5): the repository-work capability seam
+    # (``runtime_plugins.repository_seam``): the repo supervisor, iteration
+    # execution, source publication and their recovery. Every sandbox launch,
+    # iteration consent and execution, repair proposal, publication prepare and
+    # execute, WorkBoard repository dispatch, repository Task admission and the
+    # repository routes pass the seam; inspection, cancel and recovery stay
+    # exempt but are owned here.
+    *_owned("seraph.repository.v1", _CAP, {
+        "src.execution.repo_isolation:_disable_userns_supported": "subprocess",
+        "src.execution.repo_isolation:probe": "subprocess",
+        "src.execution.repo_node:NodeRepoRepairExecutor.execute_job": "subprocess",
+        "src.execution.repo_node:runtime_identity": "subprocess",
+        "src.execution.repo_original_producer:run_original_producer": "subprocess",
+        "src.execution.repo_publication:_bounded_git": "subprocess",
+        "src.execution.repo_publication_supervisor:run": "subprocess",
+        "src.execution.repo_sandbox:LocalRepoRepairExecutor._run_supervised_python": "subprocess",
+        "src.execution.repo_sandbox:LocalRepoRepairExecutor.iterative_preflight": "subprocess",
+        "src.execution.repo_sandbox:_git_numstat_paths": "subprocess",
+        "src.execution.repo_supervisor:run_command": "subprocess",
+        "src.execution.repo_supervisor:enable_subreaper": "process_hook",
+        "src.execution.repo_supervisor:main": "process_hook",
+        "src.execution.repo_worker:_run_fixed": "subprocess thread",
+        "src.api.workflows:_repo_change_track_sandbox_call": "background_task thread",
+        "src.api.workflows:_recover_repo_change_after_restart_inner": "thread",
+        "src.api.workflows:_repo_change_patch_read_blocked": "thread",
+        "src.api.workflows:_resolve_repo_repair_proposal": "thread",
+        "src.api.workflows:cancel_repo_change_for_authenticated_operator": "thread",
+        "src.workflows.repo_repair_source:execute_repository_iteration": "background_task thread",
+        "src.workflows.repo_repair_source:grant_repository_iteration_consent": "background_task thread",
+        "src.workflows.repo_repair_source:run_repository_iteration": "background_task thread",
+        "src.workflows.repo_repair_source:prepare_repository_native_source": "thread",
+        "src.workflows.repo_repair_source:_prepare_repository_iteration": "thread",
+        "src.workflows.repo_repair_stop:stop_repository_root": "thread",
+        "src.workflows.repo_repair:RepoRepairService._recheck_generation_authority": "thread",
+        "src.workflows.repo_repair:RepoRepairService.generate_proposal": "thread",
+        "src.workflows.repo_repair:RepoRepairService.resolve_proposal": "thread",
+        "src.workflows.repo_publication:RepoPublicationService.execute": "thread",
+        "src.workflows.repo_publication:RepoPublicationService.tested_runtime_current": "thread",
+        "src.workflows.native_software_engineering:run_native_software_engineering_fixture": "thread",
+        f"{_LS}repository_seam.begin]": "lifespan_step",
+        f"{_LS}repository_seam.attach]": "lifespan_step",
+        f"{_LS}repository_seam.detach]": "lifespan_step"}),
+)
+
 GAPS: tuple[Gap, ...] = (
     # #1208: create_app is still constructed by uvicorn and its lifespan; the
     # http-interface plugin constructs it only with the Node entry (#1210) and
@@ -497,42 +550,6 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    *_gap("seraph.repository.v1", _CAP, "#1328", "repository repair executors have no seam or domain row yet",
-          {"src.execution.repo_isolation:_disable_userns_supported": "subprocess",
-           "src.execution.repo_isolation:probe": "subprocess",
-           "src.execution.repo_node:NodeRepoRepairExecutor.execute_job": "subprocess",
-           "src.execution.repo_node:runtime_identity": "subprocess",
-           "src.execution.repo_original_producer:run_original_producer": "subprocess",
-           "src.execution.repo_publication:_bounded_git": "subprocess",
-           "src.execution.repo_publication_supervisor:run": "subprocess",
-           "src.execution.repo_sandbox:LocalRepoRepairExecutor._run_supervised_python": "subprocess",
-           "src.execution.repo_sandbox:LocalRepoRepairExecutor.iterative_preflight": "subprocess",
-           "src.execution.repo_sandbox:_git_numstat_paths": "subprocess",
-           "src.execution.repo_supervisor:run_command": "subprocess",
-           "src.execution.repo_supervisor:enable_subreaper": "process_hook",
-           "src.execution.repo_supervisor:main": "process_hook",
-           "src.execution.repo_worker:_run_fixed": "subprocess thread",
-           "src.api.workflows:_repo_change_track_sandbox_call": "background_task thread",
-           "src.api.workflows:_recover_repo_change_after_restart_inner": "thread",
-           "src.api.workflows:_repo_change_patch_read_blocked": "thread",
-           "src.api.workflows:_resolve_repo_repair_proposal": "thread",
-           "src.api.workflows:cancel_repo_change_for_authenticated_operator": "thread",
-           "src.workflows.repo_repair_source:execute_repository_iteration": "background_task thread",
-           "src.workflows.repo_repair_source:grant_repository_iteration_consent": "background_task thread",
-           "src.workflows.repo_repair_source:run_repository_iteration": "background_task thread",
-           "src.workflows.repo_repair_source:prepare_repository_native_source": "thread",
-           "src.workflows.repo_repair_source:_prepare_repository_iteration": "thread",
-           "src.workflows.repo_repair_stop:stop_repository_root": "thread",
-           "src.workflows.repo_repair:RepoRepairService._recheck_generation_authority": "thread",
-           "src.workflows.repo_repair:RepoRepairService.generate_proposal": "thread",
-           "src.workflows.repo_repair:RepoRepairService.resolve_proposal": "thread",
-           "src.workflows.repo_publication:RepoPublicationService.execute": "thread",
-           "src.workflows.repo_publication:RepoPublicationService.tested_runtime_current": "thread",
-           "src.workflows.native_software_engineering:run_native_software_engineering_fixture": "thread"}),
-    *_gap("seraph.external-adapters.v1", _CAP, "#1331",
-          "MCP adapters are loaded and disconnected by the lifespan; no external-adapter seam owns them",
-          {f"{_LS}mcp_manager.load_config]": "lifespan_step", f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",
-           "src.tools.mcp_manager:MCPManager._run_async": "thread"}),
     # ADR-036 §4 puts mail, calendar and GitHub in seraph-capabilities; these
     # owned executors are not the connections domain's credential references.
     *_gap("seraph.mail.v1", _CAP, "#1333", "mail read/reply execution has no seam or domain row yet",

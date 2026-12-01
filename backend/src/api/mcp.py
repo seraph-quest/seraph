@@ -342,6 +342,12 @@ async def test_server(name: str, request: Request):
                 "missing_vault_keys": missing_vault_keys,
             }
 
+        # #1331 admission: the last step before the probe contacts the server
+        # (outside the probe's own failure handling, so it answers the typed 503).
+        # Defence in depth: the seam middleware already gates this route, but the
+        # seam may close while the handler resolves credentials.
+        from src.runtime_plugins.external_adapters import require_http
+        require_http()
         try:
             from smolagents import MCPClient
             params: dict = {"url": url, "transport": "streamable-http"}

@@ -67,6 +67,10 @@ def repository_work_descriptor():
 
 def _repository_work_block_reason(mode):
     """Pure selector eligibility; physical execution still needs its owner."""
+    from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, repository_unavailable
+    if repository_unavailable():
+        # #1328: never offered while the repository seam is not active.
+        return UNAVAILABLE_CODE
     from config.settings import settings
     from src.tools.policy import is_tool_allowed
     if not is_tool_allowed("repository_work", mode):
@@ -715,8 +719,11 @@ class ToolRegistry:
         try:
             output_scope = (self.mcp_runtime.task_output_scope(descriptor, inputs,
                 job_id=job_id, fencing_token=fencing_token, tool_name=tool.name) if is_mcp else nullcontext())
+            # #1331: the MCP seam admitted this step at its claim (``claim_job``);
+            # an admitted step runs to the end, so the wrappers do not decide again.
+            from src.runtime_plugins.external_adapters import admitted_task_call
             try:
-                with output_scope:
+                with output_scope, (admitted_task_call() if is_mcp else nullcontext()):
                     raw = wrapper(**inputs)
             except ApprovalRequired as approval:
                 # Adopted native effects dispatch through the durable host,

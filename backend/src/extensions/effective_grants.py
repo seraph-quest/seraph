@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import re
 from datetime import datetime, timezone
 
@@ -18,6 +20,67 @@ from src.db.models import (Goal, GoogleServiceConnection, CalendarReadConsent, M
     GitHubActivitySource)
 
 LIMIT = 100
+logger = logging.getLogger(__name__)
+
+# The cockpit's grants panel (frontend/src/components/settings/
+# EffectiveGrantsPanel.tsx, validInventory) discards the whole inventory when
+# one row breaks these bounds. Provider rows come from another owner, so they
+# are checked here against the same bounds, one row at a time (#1368).
+TEXT_MAX = 2048
+LIMIT_KEYS_MAX = 64
+CONTROLS_MAX = 4
+KNOWN_CONTROLS = frozenset({'revoke', 'deny', 'host_local_reset'})
+REQUIRED_TEXT = ('grant_id', 'kind', 'record_id', 'boundary', 'purpose', 'source', 'destination', 'state', 'origin')
+
+
+def _text(value):
+    return isinstance(value,str) and len(value)<=TEXT_MAX
+
+
+def _scalar_limit(value):
+    if value is None or isinstance(value,bool):
+        return True
+    if isinstance(value,str):
+        return len(value)<=TEXT_MAX
+    return isinstance(value,(int,float)) and math.isfinite(value)
+
+
+def _provider_row_problem(row):
+    """Name the first panel check a provider row fails, or None if it passes."""
+    if not isinstance(row,dict):
+        return 'row_not_object'
+    for key in REQUIRED_TEXT:
+        if not _text(row.get(key)):
+            return f'text:{key}'
+    revision=row.get('revision')
+    if isinstance(revision,bool) or not isinstance(revision,int) or revision<0 or revision>2**53-1:
+        return 'revision'
+    if row.get('expires_at') is not None and not _text(row.get('expires_at')):
+        return 'text:expires_at'
+    for key in ('capability_id','stored_state'):
+        if key in row and not _text(row[key]):
+            return f'text:{key}'
+    if row.get('blocked_reason') is not None and not _text(row.get('blocked_reason')):
+        return 'text:blocked_reason'
+    controls=row.get('controls')
+    if not isinstance(controls,list) or len(controls)>CONTROLS_MAX or not all(isinstance(c,str) and c in KNOWN_CONTROLS for c in controls):
+        return 'controls'
+    limits=row.get('limits')
+    if not isinstance(limits,dict):
+        return 'limits:not_object'
+    if len(limits)>LIMIT_KEYS_MAX:
+        return 'limits:too_many_keys'
+    for name,value in limits.items():
+        if not _text(name):
+            return 'limits:name'
+        if not _scalar_limit(value):
+            return 'limits:value'
+    jobs=row.get('affected_jobs')
+    if not isinstance(jobs,list):
+        return 'affected_jobs:not_list'
+    if not all(isinstance(job,dict) and all(_text(job.get(k)) for k in ('job_id','state','kind')) for job in jobs[:LIMIT]):
+        return 'affected_jobs:item'
+    return None
 
 
 def _iso(value):
@@ -216,26 +279,40 @@ async def inventory(request):
                 limits={'extension_id':adapter.extension_id,'reference':adapter.reference}))
     # #909 supplies its projection via the canonical provider owner. No import
     # fallback can authorize inference; unavailable owner is visibly degraded.
+    # Each provider row is checked on its own (#1368): a row that breaks the
+    # panel's bounds is left out (fail closed for that row) and named in a
+    # warning, and `provider_policy` is listed as unavailable, while the other
+    # rows, such as the NEAR TEE egress revoke, are still returned.
     try:
         from src.model_fabric.effective_policy import effective_policy_grants
         provider_rows=await effective_policy_grants(operator)
-        if not isinstance(provider_rows,list) or not all(isinstance(row,dict) for row in provider_rows):
-            raise ValueError('provider_projection_invalid')
-        projected=[]
+    except Exception as exc:
+        logger.warning('effective grants: provider policy owner failed (%s); provider rows omitted', type(exc).__name__)
+        provider_rows=None
+    if not isinstance(provider_rows,list):
+        if provider_rows is not None:
+            logger.warning('effective grants: provider policy projection is %s, not a list; provider rows omitted', type(provider_rows).__name__)
+        unavailable.append('provider_policy')
+    else:
+        skipped=False
         for provider in provider_rows[:LIMIT]:
+            problem=_provider_row_problem(provider)
+            if problem is not None:
+                name=provider.get('grant_id') if isinstance(provider,dict) else None
+                logger.warning('effective grants: provider row %s omitted: failed check %s',
+                    name[:128] if isinstance(name,str) else '<unnamed>', problem)
+                skipped=True
+                continue
             provider=dict(provider)
-            related=provider.get('affected_jobs')
-            if not isinstance(related,list):
-                raise ValueError('provider_projection_invalid')
+            related=provider['affected_jobs']
             if len(related)>LIMIT:
                 truncated.append('provider_affected_jobs')
             provider['affected_jobs']=related[:LIMIT]
-            projected.append(provider)
+            rows.append(provider)
         if len(provider_rows)>LIMIT:
             truncated.append('provider_policy')
-        rows.extend(projected)
-    except Exception:
-        unavailable.append('provider_policy')
+        if skipped:
+            unavailable.append('provider_policy')
     canonical=json.dumps(rows,sort_keys=True,separators=(',',':'),default=str)
     return {'grants':rows,'snapshot_digest':hashlib.sha256(canonical.encode()).hexdigest(),
         'unavailable':unavailable,'truncated':truncated,'authority_cache':False,

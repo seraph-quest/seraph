@@ -44,18 +44,27 @@ function validInventory(value: unknown): value is Inventory {
     && grant.affected_jobs.every(job => object(job) && text(job.job_id) && text(job.state) && text(job.kind)));
 }
 
-async function request(path: string, init?: RequestInit) {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 15_000);
+// No clock decides when Seraph is too slow (#1368): a read on a busy host may
+// take a while and still be right. The panel shows that it is waiting and the
+// operator can stop waiting; only that choice aborts the request.
+export const READ_STOPPED = "Stopped waiting for Seraph, so grants are not shown. Nothing was changed. Press Refresh grants to try again.";
+export const REVOKE_STOPPED = "Stopped waiting for Seraph. The revocation is unconfirmed: press Refresh grants first to see whether it took effect, then retry this exact request only if it is still needed.";
+async function request(path: string, controller: AbortController, init?: RequestInit) {
   try {
     const response = await apiFetch(`${API_URL}/api/extensions/effective-grants${path}`, { ...init, signal: controller.signal });
+    // Stopping can also land while the body is still being read.
     const value = await response.json();
     if (!response.ok) throw new Error(`Authority readback failed (${response.status}). Refresh the owning adapter before retrying.`);
     if (path === "" ? !validInventory(value) : !object(value) || !["local_revocation_confirmed", "partial_failure", "already_consumed"].includes(String(value.status)) || !validInventory(value.readback) || (value.status === "partial_failure" && !text(value.local_state))) {
       throw new Error("Authority metadata is incomplete. Last confirmed state is retained; refresh before using controls.");
     }
     return value;
-  } finally { window.clearTimeout(timer); }
+  } catch (cause) {
+    // The browser's own text for an aborted request is "signal is aborted
+    // without reason"; say what happened instead, whichever phase it hit.
+    if (controller.signal.aborted) throw new Error(path === "" ? READ_STOPPED : REVOKE_STOPPED);
+    throw cause;
+  }
 }
 
 export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }) {
@@ -65,11 +74,15 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   const [loading, setLoading] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const generation = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
+  const begin = () => { const controller = new AbortController(); inFlight.current = controller; return controller; };
   const load = useCallback(async () => {
     const version = ++generation.current;
+    inFlight.current?.abort();
+    const controller = new AbortController(); inFlight.current = controller;
     setLoading(true);
     try {
-      const value = await request("") as Inventory;
+      const value = await request("", controller) as Inventory;
       if (version === generation.current) { setInventory(value); setError(null); }
     } catch (e) {
       if (version === generation.current) setError(e instanceof Error ? e.message : "Authority metadata unavailable");
@@ -78,14 +91,14 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   useEffect(() => {
     setInventory(null); setPending(null); setStatus(null); setError(null);
     void load();
-    return () => { generation.current += 1; };
+    return () => { generation.current += 1; inFlight.current?.abort(); };
   }, [load, sessionId]);
   async function revoke(grant: Grant, retry?: Pending) {
     const version = generation.current;
     const body = retry ?? { grant_id: grant.grant_id, expected_revision: grant.revision, idempotency_key: requestKey() };
     setPending(body); setLoading(true);
     try {
-      const result = await request("/revoke", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const result = await request("/revoke", begin(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (version !== generation.current) return;
       setInventory(result.readback); setError(null);
       if (result.status === "already_consumed") {
@@ -104,6 +117,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
     <h2>Effective permission grants</h2>
     <p>Current login scope. Observation, inference transfer and external changes require separate authority. Connected credentials and recovered history grant no permission.</p>
     <button type="button" disabled={loading} onClick={() => void load()}>Refresh grants</button>
+    {loading && <button type="button" onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
     {error && <p role="alert">{error} {inventory && "Last confirmed view is stale and cannot authorize work."}</p>}
     {status && <p role="status">{status}</p>}
     {inventory?.unavailable.length ? <p role="alert">Unavailable: {inventory.unavailable.join(", ")}. Owner policy must be checked before dispatch.</p> : null}

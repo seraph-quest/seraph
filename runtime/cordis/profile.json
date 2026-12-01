@@ -219,6 +219,18 @@
       "required": false,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.repository.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.external-adapters.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

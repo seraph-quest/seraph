@@ -248,11 +248,15 @@ async def client(app, async_db, monkeypatch):
     # route and launch runs through its (legacy, active) owner.
     from src.runtime_plugins.documents import documents_seam
     await documents_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1331: and the MCP external-adapter seam, so MCP routes and calls run through it.
+    from src.runtime_plugins.external_adapters import external_adapters_seam
+    await external_adapters_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        await external_adapters_seam.detach()
         await documents_seam.detach()
         adapter_gate.detach()
         interface_gate.detach()

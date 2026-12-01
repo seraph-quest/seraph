@@ -407,11 +407,12 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1211) or a capability seam issue (#1331 MCP
-  adapters, #1333 mail, #1334 calendar, #1335 GitHub). #1327 moved the browser
-  rows to the `seraph.browser.v1` capability seam, #1330 the documents rows to
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1333 mail,
+  #1334 calendar, #1335 GitHub). #1327 moved the browser rows to the
+  `seraph.browser.v1` capability seam, #1330 the documents rows to
   `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
-  `seraph.sandbox.v1` and #1328 the repository rows to `seraph.repository.v1`.
+  `seraph.sandbox.v1`, #1328 the repository rows to `seraph.repository.v1` and
+  #1331 the MCP rows to `seraph.external-adapters.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -690,10 +691,10 @@ added once, audited, by the same additive optional-domain rule as the browser
 seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
 plugin is a readiness-only facade, optional in `profile.json`; the domain is in
 the cutover manifest but operator-only. It reuses the generic
-`runtime_plugins.capability_seams` gate (`repository_seam`), attached last
-among the capability seams (after browser, documents and sandbox) and detached
-last at shutdown; the optional-domain order is browser, observer, channels,
-documents, sandbox, repository. The provider is the retained
+`runtime_plugins.capability_seams` gate (`repository_seam`), attached after
+browser, documents and sandbox (the #1331 MCP seam attaches after it); the
+optional-domain order is browser, observer, channels, documents, sandbox,
+repository, external-adapters. The provider is the retained
 Python repository runtime (repo supervisor, sandbox executors, iteration
 execution, repair proposals, source publication and their recovery), which has
 no process-lifetime start or stop, so the seam has no provider hook.
@@ -753,6 +754,67 @@ its three lifespan steps. Partial because:
 
 See the
 [guide section](./12-current-app-guide.md#repository-work-capability-seam-1328).
+
+**MCP external-adapter seam** from
+[#1331](https://github.com/seraph-quest/seraph/issues/1331) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. It is a `seraph-capabilities` seam on the shared #1327 pattern:
+one optional owner row, `seraph.external-adapters.v1`, added once, audited, by
+the additive optional-domain rule, and one seam registered in
+`runtime_plugins/external_adapters.py` with the same phases, fail-closed
+refresh, audit events and `capability_runtime` entry (roles `connect`, `call`;
+configured, connected and deferred server counts). Every MCP row of the #1205
+source inventory is owned by it (no MCP gap remains). MCP servers stay in
+ADR-026's external-adapter trust tier; the seam grants no authority. It uses
+admission semantics: it decides once, as the last step before the commit that
+admits the work, inside that transaction where there is one. When the seam is
+not active:
+- `/api/mcp/*` answers the shared typed 503, except listing, header validation,
+  update (disabling only disconnects; a reconnect an edit triggers is deferred
+  by `connect`) and removal, which contact no server; the two connection tests
+  (MCP and extension connector) refuse with the same typed 503 just before
+  their probe contacts the server;
+- a managed MCP connector's source operations: an evidence read refuses right
+  before its MCP call (`/api/capabilities/source-evidence` answers the typed
+  503), a source mutation is refused inside its approval's consuming
+  transaction (its approval stays unconsumed), and the source inventory reports
+  those operations not executable (`capability_unavailable`);
+- the capability overview reports enabled MCP servers as blocked with
+  `capability_unavailable`;
+- the agent and specialist tool lists offer no MCP tool;
+- a new MCP session (`MCPManager.connect`) is refused before endpoint policy,
+  credential resolution or any contact; the server shows `blocked` with the fix
+  and is connected once the seam serves again (at boot the config loads with
+  every connection deferred until the seam attaches, without audit noise);
+- an MCP tool call without an approval is refused at its wrapper, before the
+  call; one with an approval is refused inside the `consume_approved`
+  transaction, so the approval stays approved and unconsumed. A workflow step
+  that calls an MCP tool is admitted the same way, step by step, so a seam that
+  closes mid-run fails that step cleanly;
+- a fresh WorkBoard general-task MCP step is held inside its claim writer: the
+  child stays queued (no attempt, fence, lease or effect) and its parent keeps
+  its native wait, never Unknown.
+
+Partial because:
+- the provider still runs in Python under either owner; the Cordis plugin only
+  decides readiness;
+- existing MCP sessions are not torn down when the seam closes (an admitted call
+  may be in flight), nor by an extension rollback while it is closed; only new
+  connections and calls are refused, and shutdown still disconnects every
+  client;
+- deferred servers reconnect on a refresh or on the next open `evaluate`
+  (event-driven, scheduled on the event loop, where it may run while another
+  coroutine's transaction is open), not when nothing asks the seam;
+  the handshakes run synchronously on the event loop, as the existing MCP routes
+  and boot load already do;
+- admitted work runs to the end: a WorkBoard MCP step claimed before the seam
+  closed still waits for, consumes its approval and calls the server;
+- the WorkBoard MCP task descriptors are not withheld (that would turn an
+  admitted step into Unknown); the claim holds instead;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#mcp-external-adapter-seam-1331).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

@@ -709,6 +709,13 @@ async def _execute_interpreter_child(service, jobs, binding, *, child_owner, pri
             waiting = await queued_wait_result(jobs, binding, error)
             if waiting is not None:
                 return waiting, None, None
+        from src.runtime_plugins import external_adapters
+        if type(error) is external_adapters.MCPPreclaimHeld:
+            # #1331: a fresh MCP step the seam did not admit stays a queued,
+            # no-contact native wait, continued once the seam serves again.
+            waiting = await external_adapters.queued_wait_result(jobs, binding, error)
+            if waiting is not None:
+                return waiting, None, None
         retained = await retain_native_failure(service, jobs, binding, child_owner=child_owner)
         if isinstance(retained, str):
             # Proven no contact: a blocked step with its stable route reason.

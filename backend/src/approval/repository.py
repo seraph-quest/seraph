@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from sqlalchemy import or_, update
 from sqlmodel import select, col
@@ -1011,7 +1011,15 @@ class ApprovalRepository:
         owner_principal_id: str | None = None,
         approval_binding: Mapping[str, Any] | None = None,
         approval_id: str | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> dict[str, Any] | bool | None:
+        """Consume one exact approved request (one use).
+
+        ``admit`` (optional, synchronous) is the capability admission of the
+        approved work (#1331): it runs inside this transaction after its last
+        await and before the approved -> consumed update; raising refuses with
+        the approval still approved and unconsumed.
+        """
         async with get_session() as db:
             query = (
                 select(ApprovalRequest)
@@ -1074,6 +1082,8 @@ class ApprovalRepository:
                     .values(status="expired", resolved_at=now)
                 )
                 return False
+            if admit is not None:
+                admit()
             # Conditional update is the one-use fence. A concurrent caller
             # sees rowcount zero and cannot replay the approved action.
             consumed = await db.execute(

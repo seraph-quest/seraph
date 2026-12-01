@@ -5607,6 +5607,29 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   a real `gh` login is **external-unverified**: the first live call is the
   operator's own **Check gh login**.
 
+### Effective permission grants in Connections
+
+**Partial.** The Connections section lists the current login's grants from
+`GET /api/extensions/effective-grants`, each with its revoke control. Every
+grant's `limits` is a flat map: a value is null, text, a boolean or a finite
+number. The cockpit checks the whole inventory against that rule and shows
+"Authority metadata is incomplete" instead of any grant when a value breaks it.
+
+- **NEAR TEE row (#1368).** The `provider_policy:near_tee` row reports one
+  entry per configured slot (`slot_text`, `slot_vision`, ...), each `active` or
+  the slot's block reason. It used to carry them as a nested `slots` object, so
+  once a NEAR TEE slot was configured the cockpit discarded the inventory and
+  no grant or revoke control was shown.
+- **Owner-side check.** The inventory applies the same rule to provider policy
+  rows. A row that breaks it is listed under `unavailable` as
+  `provider_policy`; the other grants and their controls are still returned.
+- **Timeout.** The panel gives up on a request after 15 seconds and says so
+  ("Seraph did not answer within 15 seconds…"), with **Refresh grants** to try
+  again.
+
+Not established: why the request can take that long on a busy host. It was seen
+only while the host was heavily loaded by unrelated work.
+
 ### Reading stored end-of-day reports
 
 **Partial.** The cockpit **Reports** section (under **More** on narrow

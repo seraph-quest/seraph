@@ -374,7 +374,7 @@ function WorkBoardMemoryReview({
         },
       );
       setNotice(result.accepted_memory_id
-        ? `${result.status}: canonical memory ${result.accepted_memory_id}`
+        ? `${result.status}: memory ${result.accepted_memory_id}`
         : `Memory review ${result.status}.`);
       await refresh();
     } catch (caught) {
@@ -444,7 +444,7 @@ function WorkBoardMemoryReview({
         )}
       </div>
       <p className="mt-1 text-[11px] opacity-75">
-        Only verified evidence can become canonical memory. A later choice is recorded only within this authenticated operator session.
+        Only verified evidence can become memory. A later choice is recorded only within this authenticated operator session.
       </p>
       {!ownsTask && <div className="mt-2 text-amber-200" role="status">Memory review is available only to this task’s authenticated owner session.</div>}
       {ownsTask && task.status !== "done" && (
@@ -492,7 +492,7 @@ function WorkBoardMemoryReview({
               {proposal.confidence !== null && <div className="mt-1">Confidence {proposal.confidence.toFixed(2)}</div>}
               {proposal.reason_code && <div className="mt-1">Reason {proposal.reason_code.replace(/_/g, " ")}</div>}
               {proposal.recovery_action && <div className="mt-1 text-amber-200">Recovery: {proposal.recovery_action.replace(/_/g, " ")}</div>}
-              {proposal.corrects_memory_id && <div className="mt-1 text-amber-100">If accepted, this review will supersede prior canonical memory {proposal.corrects_memory_id}.</div>}
+              {proposal.corrects_memory_id && <div className="mt-1 text-amber-100">If accepted, this review will supersede prior memory {proposal.corrects_memory_id}.</div>}
               {evidenceRefs.length > 0 && (
                 <div className="mt-2" aria-label="Memory evidence references">
                   <div className="text-[10px] uppercase opacity-70">Verified evidence references</div>
@@ -526,7 +526,7 @@ function WorkBoardMemoryReview({
                         setDecisionEffects((current) => ({ ...current, [proposal.proposal_id]: value }));
                       }}
                     >
-                      <option value="none">Keep as advisory canonical memory</option>
+                      <option value="none">Keep as advisory memory</option>
                       <option value="require_operator_confirmation">May select the reviewed capability in proposal-only comparisons</option>
                     </select>
                     <span className="mt-1 block text-[10px] opacity-75">The later comparison remains a proposal. This choice cannot add capabilities, alter inputs, or bypass current grants, approvals, or admission.</span>
@@ -550,7 +550,7 @@ function WorkBoardMemoryReview({
                     </label>
                   )}
                   <label>
-                    Existing canonical memory ID to supersede (optional)
+                    Existing memory ID to supersede (optional)
                     <input
                       className="cockpit-input mt-1 w-full"
                       maxLength={255}
@@ -573,7 +573,7 @@ function WorkBoardMemoryReview({
                   || proposal.recovery_action === "request_verified_proposal_again")
                 && ownsTask && (
                   <div className="mt-2 grid gap-2">
-                    <p className="text-xs">Seraph will recheck this task’s current verified run and readback, then regenerate a fresh proposal. Review and accept it again before it can update canonical memory.</p>
+                    <p className="text-xs">Seraph will recheck this task’s current verified run and readback, then regenerate a fresh proposal. Review and accept it again before it can update memory.</p>
                     <button
                       type="button"
                       className="cockpit-feedback-button self-start"
@@ -586,7 +586,7 @@ function WorkBoardMemoryReview({
                 )}
               {proposal.status === "accepted" && ownsTask && (
                 <div className="mt-2 grid gap-2">
-                  <div>Accepted canonical memory {proposal.accepted_memory_id ?? "receipt unavailable"}</div>
+                  <div>Accepted memory {proposal.accepted_memory_id ?? "receipt unavailable"}</div>
                   <label>
                     Undo reason
                     <input

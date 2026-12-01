@@ -551,7 +551,7 @@ describe("GoalLoopPanel", () => {
   it("renders empty and partial metadata states explicitly", () => {
     const { rerender } = render(<GoalLoopPanel />);
     expect(screen.getByTestId("goal-loop-panel")).toHaveAttribute("data-state", "empty");
-    expect(screen.getByText(/Select a priority/)).toBeInTheDocument();
+    expect(screen.getByText("Pick a goal to see what Seraph is doing about it.")).toBeInTheDocument();
 
     act(() => {
       setupStore({

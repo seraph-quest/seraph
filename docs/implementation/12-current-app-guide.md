@@ -517,7 +517,7 @@ program merge; an open feature branch or configured adapter alone does not
 establish Shipped availability. [Development Status](./STATUS.md) records scope
 and remaining proof boundaries.
 
-Start with the guided first result and use the Work board's attention and task
+Start with the guided first result and use the **Tasks** board's attention and task
 inspector controls to inspect approvals, source evidence, output and recovery.
 Evidence working sets make citations inspectable; reviewed dependencies prevent
 stale or conflicting evidence from silently driving later steps. Procedure
@@ -5254,7 +5254,7 @@ and human review of untrusted incoming Reply-To remain explicit limitations.
 Goals expose their success criterion, finite proactive budget, quiet hours, and
 review boundary. Source watches offer hourly, six-hourly, or daily cadence and
 retain per-run approval by default. A verified material change appears in the
-Guardian intervention inbox with local evidence, freshness, expiry, and recovery
+Inbox under **Decisions** with local evidence, freshness, expiry, and recovery
 state. Accepting it creates one goal-linked **Triage** task in the existing Work
 Board; it does not execute that task or grant additional permissions. Snooze and
 dismiss persist without learning. Zero notification allowance keeps the inbox
@@ -5701,9 +5701,9 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   a real `gh` login is **external-unverified**: the first live call is the
   operator's own **Check gh login**.
 
-### Effective permission grants in Connections
+### Permissions in Connections
 
-**Partial.** The Connections section lists the current login's grants from
+**Partial.** The Connections section's **Permissions** panel lists the current login's grants from
 `GET /api/extensions/effective-grants`, each with its revoke control. Every
 grant's `limits` is a flat map: a value is null, text, a boolean or a finite
 number. The cockpit checks the whole inventory against that rule and shows
@@ -5845,7 +5845,7 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Status.** One trigger shows the chat model and an overall summary.
   Its popover lists the live link, chat model, tools and approvals, context
   signals, desktop presence, interruption budget and version. Each item names
-  its source endpoint. Every state that is not ready says why and links to the
+  its source endpoint under a closed **Details** fold (#1368). Every state that is not ready says why and links to the
   fix, usually a Settings section such as Model, Native, Policies or General.
   Expected configuration is labelled **No action needed** and never raises the
   summary. One example is the desktop daemon turned off by `DAEMON_ENABLED=false`.
@@ -5889,6 +5889,27 @@ preview with redacted fixtures, not in a live managed cockpit.
   the menu and in tooltips (Ctrl/⌘+K, Shift+1–3, Shift+C, Shift+Q, Shift+S).
   The four permanent hint chips were removed. The Settings toggle for cockpit
   hints still controls per-window hints.
+- **Plain names (#1368).** Headings use everyday words; code identifiers, API
+  routes, test ids and persisted pane ids are unchanged. The Inbox heading is
+  **Decisions** (was "Guardian decisions") with "Things Seraph noticed that
+  need a decision from you."; its list is **Waiting for your decision** (was
+  "Guardian intervention inbox"), described without naming one kind of item,
+  since it holds source changes, notices and opportunities, with **Selected
+  decision** beside it. The Work board window and its board region are
+  **Tasks**, with the meta line "your tasks" (was "Work board", "bounded
+  operator tasks", "operator execution board"); messages, buttons and labels
+  that said "Work Board" now say Tasks or task. Library's memory heading is
+  **Memory**, "What Seraph remembers, and where it learned it." (was
+  "Canonical memory"), and other visible "canonical memory" wording says
+  memory. Connections' grants panel is **Permissions** (was "Effective
+  permission grants"); its description says that watching sources, accounts
+  or devices, sending data to a model, and changing things outside Seraph
+  each need their own permission. The inspector window is **Selected item**
+  (was "Operations inspector"), and the Windows menu uses **Tasks** and
+  **Selected item** too. The Goals empty loop line reads "Pick a goal to see
+  what Seraph is doing about it." In the status popover each source fold is
+  named "Details for" and the item's label. Elsewhere in this guide, "Work
+  Board" names the subsystem behind **Tasks**.
 
 Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 

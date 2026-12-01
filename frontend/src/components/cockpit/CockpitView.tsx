@@ -7485,10 +7485,10 @@ const COCKPIT_WINDOW_HINTS = {
   operatorTimeline: "Browse what Seraph did, why it did it, and what spent budget across user, guardian, workflow, and system activity.",
   interventions: "Recent proactive nudges, delivery outcomes, and feedback signal.",
   workflowTimeline: "Inspect runs, branch from failures, and resume repaired steps.",
-  workBoard: "Coordinate bounded tasks, inspect verified attempts, and recover blocked work.",
+  workBoard: "Start a task, check what was done, and sort out anything stuck.",
   audit: "Durable tool, memory, workflow, and integration events for the current window.",
   trace: "In-flight routing, tool, and error activity while work is happening.",
-  inspector: "Select a run, approval, intervention, or event to inspect details and recovery actions.",
+  inspector: "Pick a run, approval or event to see its details and what you can do next.",
   presence: "Live guardian state mirror.",
   conversation: "Latest replies, pending drafts, and quick thread context for the current session.",
   desktopShell: "Native continuity, queued notifications, and browser-closed follow-up state.",
@@ -14944,7 +14944,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     if (!selectedInspector) {
       return (
         <div className="cockpit-empty">
-          Select a workflow run, approval, intervention, trace row, audit event, or recent output to inspect it here.
+          Pick a run, approval, event or recent result and its details appear here.
         </div>
       );
     }
@@ -16884,8 +16884,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           <div className="cockpit-section-header">
             <div>
               <div className="cockpit-eyebrow">INBOX</div>
-              <h2>Guardian decisions</h2>
-              <p>Review verified source changes and route accepted work into the existing board.</p>
+              <h2>Decisions</h2>
+              <p>Things Seraph noticed that need a decision from you.</p>
             </div>
           </div>
           <div className="cockpit-inbox-layout">
@@ -17931,8 +17931,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         {visibleSections.workBoard && (
           <CockpitWorkspaceWindow
             panelId="work_board_pane"
-            title="Work board"
-            meta="bounded operator tasks"
+            title="Tasks"
+            meta="your tasks"
             hint={COCKPIT_WINDOW_HINTS.workBoard}
             showHint={cockpitHintsEnabled}
             minWidth={640}
@@ -18371,7 +18371,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         {visibleSections.inspector && (
           <CockpitWorkspaceWindow
             panelId="inspector_pane"
-            title="Operations inspector"
+            title="Selected item"
             meta={selectedInspector ? selectedInspector.kind : "nothing selected"}
             hint={COCKPIT_WINDOW_HINTS.inspector}
             showHint={cockpitHintsEnabled}

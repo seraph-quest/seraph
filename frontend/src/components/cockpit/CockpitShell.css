@@ -874,3 +874,6 @@
 @media (prefers-reduced-motion: reduce) {
   .cockpit-dock *, .cockpit-status-panel * { transition: none !important; animation: none !important; }
 }
+
+/* The status source is folded under Details (#1368). */
+.cockpit-status-item-source summary { cursor: pointer; }

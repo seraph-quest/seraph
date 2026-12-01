@@ -997,8 +997,8 @@ export const GuardianInboxPanel = forwardRef<GuardianInboxPanelHandle, GuardianI
     <section className="cockpit-outcome-card" data-testid="guardian-inbox-panel" aria-busy={loading ? "true" : "false"}>
       <div className="cockpit-outcome-card-header">
         <div>
-          <div className="cockpit-outcome-card-label">Guardian intervention inbox</div>
-          <div className="cockpit-outcome-copy">Durable, owner-scoped source changes awaiting your decision.</div>
+          <div className="cockpit-outcome-card-label">Waiting for your decision</div>
+          <div className="cockpit-outcome-copy">Everything Seraph noticed that needs your decision. Each item stays here until you decide.</div>
         </div>
         <button
           type="button"

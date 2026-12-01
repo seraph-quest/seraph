@@ -113,9 +113,9 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       if (version === generation.current) setError(e instanceof Error ? e.message : "Revocation readback unavailable; retry the exact request");
     } finally { if (version === generation.current) setLoading(false); }
   }
-  return <section aria-label="Effective permission grants" className="cockpit-panel">
-    <h2>Effective permission grants</h2>
-    <p>Current login scope. Observation, inference transfer and external changes require separate authority. Connected credentials and recovered history grant no permission.</p>
+  return <section aria-label="Permissions" className="cockpit-panel">
+    <h2>Permissions</h2>
+    <p>What Seraph may do for this login. Watching your sources, accounts or devices, sending data to a model, and changing things outside Seraph each need their own permission. Connecting an account or recovering old history grants none.</p>
     <button type="button" disabled={loading} onClick={() => void load()}>Refresh grants</button>
     {loading && <button type="button" onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
     {error && <p role="alert">{error} {inventory && "Last confirmed view is stale and cannot authorize work."}</p>}

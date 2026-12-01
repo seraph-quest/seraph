@@ -30,7 +30,7 @@ it("shows a scheduler or dispatch lifecycle that is not active, never a disabled
   expect(blocked).not.toBeNull(); expect(disabled).not.toBeNull();
   render(<RuntimeOwnerBanner guardian={null} domains={[]} lifecycle={[blocked!, disabled!]} />);
   const banner = screen.getByRole("status", { name: "Runtime owners needing action" });
-  expect(banner).toHaveTextContent("Work Board dispatch: blocked · cordis_host_unavailable · cordis owner epoch 3 · fix: Start the Cordis runtime.");
+  expect(banner).toHaveTextContent("Task dispatch: blocked · cordis_host_unavailable · cordis owner epoch 3 · fix: Start the Cordis runtime.");
   expect(banner).not.toHaveTextContent("Scheduled work");
 });
 

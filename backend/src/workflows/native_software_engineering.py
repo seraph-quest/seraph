@@ -1386,6 +1386,16 @@ async def run_native_software_engineering_fixture(
     failed or timed-out test returns ``failed`` and keeps the job workspace for
     recovery.  The original fixture is never used as a patch target.
     """
+    from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE, repository_unavailable
+    if repository_unavailable():
+        # #1328: refused before any workspace, approval or process.
+        return {
+            "status": "blocked",
+            "reason_code": UNAVAILABLE_CODE,
+            "evidence_mode": NATIVE_SOFTWARE_ENGINEERING_EVIDENCE_MODE,
+            "provider": None,
+            "operator_visible": True,
+        }
     request = _request_from_inputs(request, overrides)
     if _resume_existing and not isinstance(_approval_binding, Mapping):
         return {

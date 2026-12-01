@@ -404,6 +404,28 @@ test('the sandbox capability seam is an optional readiness-only provider in the 
   finally { await without.dispose(); }
 });
 
+test('the repository capability seam is an optional readiness-only provider in the reviewed profile (#1328)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('repository.')), 'repository exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.repository.v1');
+  assert.ok(spec, 'the repository seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the repository seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphRepository.describe(),
+      {domain: 'seraph.repository.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.repository.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.repository.v1')], 'seraphRepository');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only repository work is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.repository.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphRepository'), undefined); }
+  finally { await without.dispose(); }
+});
+
 test('facade activation frames are closed, never name a pinned domain, and a deactivated facade forwards nothing (#1024)', async () => {
   const frame = {protocol: 1, boot_nonce: 'a'.repeat(64), request_id: 'r-2', seq: 2, kind: 'request', method: 'provider.activate',
     invocation_ref: null, composition_epoch: null, composition_digest: 'b'.repeat(64), package_digest: 'c'.repeat(64), deadline_at: 2000000000000,

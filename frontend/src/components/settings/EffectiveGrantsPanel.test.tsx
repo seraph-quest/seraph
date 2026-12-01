@@ -84,6 +84,25 @@ describe("Effective grant bindings", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh grants" })); });
     expect(screen.getByRole("button", { name: "Retry exact revoke" })).toBeEnabled();
   });
+  it("moves focus to Refresh grants when Stop waiting disappears, not to the page body (#1368)", async () => {
+    vi.mocked(apiFetch).mockImplementationOnce((_input, init) => new Promise<Response>((_resolve, reject) => {
+      (init as RequestInit).signal!.addEventListener("abort", () => reject(new DOMException("signal is aborted without reason", "AbortError")));
+    }));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const stop = await screen.findByRole("button", { name: "Stop waiting" });
+    stop.focus();
+    await act(async () => { fireEvent.click(stop); });
+    expect(screen.queryByRole("button", { name: "Stop waiting" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh grants" })).toHaveFocus();
+  });
+  it("offers no revoke for a policy whose configuration is not ready, and says why (#1368)", async () => {
+    const blocked = { ...grant, kind: "provider_policy", grant_id: "provider_policy:near_tee", record_id: "near_tee", boundary: "inference_egress", state: "blocked_configuration", origin: "deployment_policy", controls: [] };
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({ ...inventory, grants: [blocked] }));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const row = (await screen.findByText("Record reference: near_tee · Grant: provider_policy:near_tee")).closest("article")!;
+    expect(within(row).queryByRole("button")).toBeNull();
+    expect(row).toHaveTextContent("configuration is not ready, so there is nothing active to revoke");
+  });
   it("identifies identical grants and revokes only the chosen record", async () => {
     const second={...grant,grant_id:"goal:b",record_id:"b"};
     vi.mocked(apiFetch).mockResolvedValueOnce(response({...inventory,grants:[grant,second]})).mockResolvedValueOnce(response({status:"local_revocation_confirmed",readback:inventory}));

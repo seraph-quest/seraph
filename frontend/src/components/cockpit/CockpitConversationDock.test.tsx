@@ -2,7 +2,7 @@ import { createRef, useState, type FormEvent } from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { CockpitConversationDock, STARTER_PROMPTS, threadLabel, type CockpitConversationDockProps } from "./CockpitConversationDock";
+import { CockpitConversationDock, STARTER_PROMPTS, conversationWindowMeta, threadLabel, type CockpitConversationDockProps } from "./CockpitConversationDock";
 import type { ChatMessage } from "../../types";
 
 const message = (overrides: Partial<ChatMessage>): ChatMessage => ({
@@ -63,6 +63,21 @@ describe("CockpitConversationDock composer", () => {
     fireEvent.keyDown(field, { key: "Enter", isComposing: true });
     expect(onSend).not.toHaveBeenCalled();
   });
+
+  it("does not send on Safari's composition Enter (keyCode 229), or between compositionstart and compositionend", () => {
+    const onSend = vi.fn();
+    render(<Harness onSend={onSend} />);
+    const field = screen.getByLabelText("Message Seraph");
+    fireEvent.change(field, { target: { value: "にほんご" } });
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.compositionStart(field);
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 13 });
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(field);
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 13 });
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("CockpitConversationDock messages", () => {
@@ -118,8 +133,18 @@ describe("CockpitConversationDock activity", () => {
     render(<Harness activity={{ label: "Partial context", detail: "The observer has not refreshed its sources for this session yet.", tone: "neutral" }} />);
     const activity = screen.getByTestId("cockpit-seraph-activity");
     expect(activity).toHaveTextContent("Seraph is ready");
-    expect(activity).not.toHaveTextContent("observer");
+    // Visibly one quiet line: no detail line is drawn.
+    expect(activity.querySelector(".cockpit-dock-activity-detail")).toBeNull();
     expect(activity).toHaveAttribute("title", expect.stringContaining("Partial context"));
+    // The explanation is still in the live region for screen readers, not only in the tooltip.
+    expect(activity.querySelector(".sr-only")).toHaveTextContent("Partial context: The observer has not refreshed its sources for this session yet.");
+  });
+
+  it("names a degraded status on the collapsed Chat tab for screen readers", () => {
+    const { rerender } = render(<Harness open={false} activity={{ label: "Context degraded", detail: "A source failed: git.", tone: "warning" }} />);
+    expect(screen.getByRole("button", { name: "Open conversation. Seraph · Context degraded: A source failed: git." })).toBeInTheDocument();
+    rerender(<Harness open={false} activity={{ label: "Idle", detail: "Ready.", tone: "neutral" }} />);
+    expect(screen.getByRole("button", { name: "Open conversation" })).toBeInTheDocument();
   });
 
   it.each(["active", "warning", "error", "muted", "success"] as const)("keeps the label and detail for the %s tone", (tone) => {
@@ -127,6 +152,14 @@ describe("CockpitConversationDock activity", () => {
     const activity = screen.getByTestId("cockpit-seraph-activity");
     expect(activity).toHaveTextContent("Seraph · Context degraded");
     expect(activity).toHaveTextContent("A source failed: git.");
+  });
+});
+
+describe("conversationWindowMeta", () => {
+  it("names the Conversation window's thread the way the dock does, or says it is new", () => {
+    expect(conversationWindowMeta(null)).toBe("New thread · saved after the first reply");
+    expect(conversationWindowMeta({ title: "New Conversation", updated_at: null, last_message: "Plan the week" })).toBe("Plan the week");
+    expect(conversationWindowMeta({ title: "Quarterly plan" })).toBe("Quarterly plan");
   });
 });
 

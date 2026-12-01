@@ -5638,15 +5638,23 @@ preview with redacted fixtures, not in a live managed cockpit.
   section view had no visible chat, only a thin composer at the bottom.
 - **Talking to Seraph (#1368).** The composer is a multi-line field that grows
   with the text: **Enter** sends, **Shift+Enter** adds a line, and Enter does
-  not send while an input method is composing. Seraph's replies render as
+  not send while an input method is composing (including Safari's
+  composition Enter, reported as key code 229). Seraph's replies render as
   Markdown (headings, lists, tables, code, links); the renderer builds React
   elements only, shows any HTML in a reply as text, and links only `http`,
-  `https` and `mailto` targets. The operator's own messages are shown as
+  `https` and `mailto` targets. Links never nest, show their address on
+  hover, and may hold balanced parentheses; bold and strikethrough stay on one
+  line. Block quotes, lists and inline marks nest at most 8 levels and deeper
+  marks are shown as written; inline parsing is near-linear, and a paragraph
+  over 4,000 characters keeps its line breaks without inline marks. If a reply
+  still fails to render, it is shown as plain text instead of breaking the
+  page. Code blocks and tables can be reached with the keyboard to scroll
+  them. The operator's own messages are shown as
   typed. Seraph's unprompted messages are labelled **Seraph**, not by their
   intervention type. An empty thread offers three starter messages; choosing
   one fills the composer and sends nothing. A thread without a title is listed
   by its date and last line. When Seraph is idle the activity line is the
-  single line **Seraph is ready**; working, waiting, offline and fault states
+  single line **Seraph is ready** (its explanation stays in the live region for screen readers, and a warning or error is named on the collapsed **Chat** tab); working, waiting, offline and fault states
   keep their label and explanation. This is **Partial**: component tests and
   the offline fixture preview cover it; no live turn was sent.
 - **Needs you.** At the top of the navigation rail: pending approvals, from

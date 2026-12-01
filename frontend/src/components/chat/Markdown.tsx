@@ -1,4 +1,4 @@
-import { Fragment, useMemo, type ReactNode } from "react";
+import { Component, Fragment, useMemo, type ReactNode } from "react";
 
 /**
  * Small Markdown renderer for Seraph's replies (#1368).
@@ -17,78 +17,115 @@ import { Fragment, useMemo, type ReactNode } from "react";
 
 const MAX_MARKDOWN_CHARS = 200_000;
 // One paragraph, list item or cell longer than this keeps its line breaks but
-// is not scanned for inline marks: a long listing full of unmatched "**"
-// (glob patterns, say) would otherwise cost quadratic time.
-const MAX_INLINE_CHARS = 20_000;
+// is not scanned for inline marks.
+const MAX_INLINE_CHARS = 4_000;
+// Nesting caps (#1368): every level is a recursive call, so an unbounded
+// ">>>>…" or deeply indented list would exhaust the stack. Deeper levels are
+// shown as the literal text.
+const MAX_QUOTE_DEPTH = 8;
+const MAX_LIST_DEPTH = 8;
+const MAX_INLINE_DEPTH = 8;
 const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
 
+/** Characters the inline rules scanned; tests read it to check the parser stays near-linear. */
+export const inlineScanStats = { chars: 0 };
+
 interface InlineRule {
+  /** Global so a search starts at the cursor in the whole text, without slicing. */
   pattern: RegExp;
-  render: (match: RegExpExecArray, key: string) => ReactNode;
+  /** Links and bare URLs are not applied inside link text (no nested <a>). */
+  link?: boolean;
+  render: (match: RegExpExecArray, key: string, depth: number, inLink: boolean) => ReactNode;
 }
 
 function link(href: string, children: ReactNode, key: string): ReactNode {
   return (
-    <a key={key} href={href} target="_blank" rel="noreferrer noopener">
+    <a key={key} href={href} title={href} target="_blank" rel="noreferrer noopener">
       {children}
     </a>
   );
 }
 
+// Every body is bounded: a mark that never closes costs at most this much
+// look-ahead from each place it could open, so the parser stays near-linear.
 const INLINE_RULES: InlineRule[] = [
   {
     // `code` (any run of backticks; content is literal)
-    pattern: /(`+)(?!`)([\s\S]*?[^`])\1(?!`)/,
+    pattern: /(`+)(?!`)([\s\S]{0,2000}?[^`])\1(?!`)/g,
     render: (match, key) => <code key={key}>{match[2].replace(/^ (.+) $/s, "$1")}</code>,
   },
   {
-    // [text](url "optional title")
-    pattern: /\[([^\]\n]+)\]\(\s*([^)\s]+)(?:\s+"[^"\n]*")?\s*\)/,
-    render: (match, key) =>
-      SAFE_LINK.test(match[2]) ? link(match[2], renderInline(match[1], key), key) : <Fragment key={key}>{match[0]}</Fragment>,
+    // [text](url "optional title"); the URL may hold balanced parentheses.
+    pattern: /\[([^\]\n]{1,500})\]\(\s*((?:[^()\s]|\([^()\s]{0,500}\)){1,2000})(?:\s+"[^"\n]{0,500}")?\s*\)/g,
+    link: true,
+    render: (match, key, depth) =>
+      SAFE_LINK.test(match[2]) ? link(match[2], renderInline(match[1], key, depth, true), key) : <Fragment key={key}>{match[0]}</Fragment>,
   },
   {
-    pattern: /\*\*(?=\S)([\s\S]*?\S)\*\*/,
-    render: (match, key) => <strong key={key}>{renderInline(match[1], key)}</strong>,
+    // **bold** within one line
+    pattern: /\*\*(?=\S)([^\n]{0,2000}?\S)\*\*/g,
+    render: (match, key, depth, inLink) => <strong key={key}>{renderInline(match[1], key, depth, inLink)}</strong>,
   },
   {
-    pattern: /~~(?=\S)([\s\S]*?\S)~~/,
-    render: (match, key) => <del key={key}>{renderInline(match[1], key)}</del>,
+    // ~~strike~~ within one line
+    pattern: /~~(?=\S)([^\n]{0,2000}?\S)~~/g,
+    render: (match, key, depth, inLink) => <del key={key}>{renderInline(match[1], key, depth, inLink)}</del>,
   },
   {
-    pattern: /\*(?=[^\s*])([^*\n]*?[^\s*])\*(?!\*)/,
-    render: (match, key) => <em key={key}>{renderInline(match[1], key)}</em>,
+    pattern: /\*(?=[^\s*])([^*\n]{0,2000}?[^\s*])\*(?!\*)/g,
+    render: (match, key, depth, inLink) => <em key={key}>{renderInline(match[1], key, depth, inLink)}</em>,
   },
   {
     // _italic_ only at word edges, so snake_case names stay literal.
-    pattern: /(?<![\w_])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\w_])/,
-    render: (match, key) => <em key={key}>{renderInline(match[1], key)}</em>,
+    pattern: /(?<![\w_])_(?=[^\s_])([^_\n]{0,2000}?[^\s_])_(?![\w_])/g,
+    render: (match, key, depth, inLink) => <em key={key}>{renderInline(match[1], key, depth, inLink)}</em>,
   },
   {
     // Bare URL; trailing punctuation stays outside the link.
-    pattern: /https?:\/\/[^\s<>()[\]]*[^\s<>()[\].,;:!?'"]/,
+    pattern: /https?:\/\/[^\s<>()[\]]{0,2000}[^\s<>()[\].,;:!?'"]/g,
+    link: true,
     render: (match, key) => link(match[0], match[0], key),
   },
 ];
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
-  if (text.length > MAX_INLINE_CHARS) return withBreaks(text, keyPrefix);
+function findFrom(rule: InlineRule, text: string, from: number): RegExpExecArray | null {
+  rule.pattern.lastIndex = from;
+  const match = rule.pattern.exec(text);
+  inlineScanStats.chars += (match ? match.index + match[0].length : text.length) - from;
+  return match;
+}
+
+/**
+ * Inline marks in one pass over the text (#1368). Each rule remembers its next
+ * match and is searched again only once the cursor has moved past it, so a
+ * rule is never re-run over the same text; before, every rule re-scanned the
+ * remaining text after each mark, which made long replies cubic.
+ */
+function renderInline(text: string, keyPrefix: string, depth = 0, inLink = false): ReactNode[] {
+  if (text.length > MAX_INLINE_CHARS || depth >= MAX_INLINE_DEPTH) return withBreaks(text, keyPrefix);
+  const rules = inLink ? INLINE_RULES.filter((rule) => !rule.link) : INLINE_RULES;
+  const next: Array<RegExpExecArray | null | undefined> = rules.map(() => undefined);
   const nodes: ReactNode[] = [];
-  let rest = text;
+  let cursor = 0;
   let index = 0;
-  while (rest) {
-    let best: { rule: InlineRule; match: RegExpExecArray } | null = null;
-    for (const rule of INLINE_RULES) {
-      const match = rule.pattern.exec(rest);
-      if (match && (!best || match.index < best.match.index)) best = { rule, match };
+  while (cursor < text.length) {
+    let best = -1;
+    for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex += 1) {
+      let match = next[ruleIndex];
+      if (match === undefined || (match !== null && match.index < cursor)) {
+        match = findFrom(rules[ruleIndex], text, cursor);
+        next[ruleIndex] = match;
+      }
+      if (match && (best < 0 || match.index < next[best]!.index)) best = ruleIndex;
     }
-    if (!best) break;
-    if (best.match.index > 0) nodes.push(...withBreaks(rest.slice(0, best.match.index), `${keyPrefix}t${index}`));
-    nodes.push(best.rule.render(best.match, `${keyPrefix}i${index}`));
-    rest = rest.slice(best.match.index + best.match[0].length);
+    if (best < 0) break;
+    const match = next[best]!;
+    if (match.index > cursor) nodes.push(...withBreaks(text.slice(cursor, match.index), `${keyPrefix}t${index}`));
+    nodes.push(rules[best].render(match, `${keyPrefix}i${index}`, depth + 1, inLink));
+    cursor = match.index + match[0].length;
     index += 1;
   }
-  if (rest) nodes.push(...withBreaks(rest, `${keyPrefix}t${index}`));
+  if (cursor < text.length) nodes.push(...withBreaks(text.slice(cursor), `${keyPrefix}t${index}`));
   return nodes;
 }
 
@@ -118,7 +155,7 @@ interface ListNode {
 }
 
 /** Reads one list starting at `from`; items indented deeper become a nested list. */
-function readList(lines: string[], from: number): { list: ListNode; next: number } {
+function readList(lines: string[], from: number, listDepth = 0): { list: ListNode; next: number } {
   const first = LIST_ITEM.exec(lines[from])!;
   const indent = first[1].length;
   const ordered = /\d/.test(first[2]);
@@ -130,10 +167,16 @@ function readList(lines: string[], from: number): { list: ListNode; next: number
     if (item) {
       const depth = item[1].length;
       if (depth < indent) break;
-      if (depth >= indent + 2 && list.items.length) {
-        const nested = readList(lines, cursor);
+      if (depth >= indent + 2 && list.items.length && listDepth < MAX_LIST_DEPTH) {
+        const nested = readList(lines, cursor, listDepth + 1);
         list.items[list.items.length - 1].children.push(nested.list);
         cursor = nested.next;
+        continue;
+      }
+      if (depth >= indent + 2 && list.items.length) {
+        // Deeper than the nesting cap: kept as text of the current item.
+        list.items[list.items.length - 1].text += `\n${line.trim()}`;
+        cursor += 1;
         continue;
       }
       if (/\d/.test(item[2]) !== ordered) break;
@@ -169,7 +212,7 @@ function renderList(list: ListNode, key: string): ReactNode {
     : <ul key={key}>{items}</ul>;
 }
 
-function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
+function renderBlocks(source: string, keyPrefix: string, quoteDepth = 0): ReactNode[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let paragraph: string[] = [];
@@ -197,7 +240,7 @@ function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
       }
       cursor += 1;
       blocks.push(
-        <pre key={key} data-language={fence[2] || undefined}>
+        <pre key={key} data-language={fence[2] || undefined} tabIndex={0} aria-label={fence[2] ? `Code block, ${fence[2]}` : "Code block"}>
           <code>{body.join("\n")}</code>
         </pre>,
       );
@@ -228,14 +271,15 @@ function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
       continue;
     }
 
-    if (QUOTE.test(line)) {
+    // Past the nesting cap the remaining ">" marks are shown as written.
+    if (quoteDepth < MAX_QUOTE_DEPTH && QUOTE.test(line)) {
       flush();
       const quoted: string[] = [];
       while (cursor < lines.length && QUOTE.test(lines[cursor])) {
         quoted.push(QUOTE.exec(lines[cursor])![1]);
         cursor += 1;
       }
-      blocks.push(<blockquote key={key}>{renderBlocks(quoted.join("\n"), `${key}q`)}</blockquote>);
+      blocks.push(<blockquote key={key}>{renderBlocks(quoted.join("\n"), `${key}q`, quoteDepth + 1)}</blockquote>);
       continue;
     }
 
@@ -257,7 +301,7 @@ function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
         cursor += 1;
       }
       blocks.push(
-        <div key={key} className="seraph-markdown-table">
+        <div key={key} className="seraph-markdown-table" tabIndex={0} role="region" aria-label="Table">
           <table>
             <thead>
               <tr>{header.map((cell, index) => <th key={index} scope="col">{renderInline(cell, `${key}h${index}`)}</th>)}</tr>
@@ -282,12 +326,33 @@ function renderBlocks(source: string, keyPrefix: string): ReactNode[] {
   return blocks;
 }
 
+function MarkdownBlocks({ children, className }: { children: string; className: string }) {
+  // A streaming reply re-renders its neighbours often; parse only when the text changes.
+  const blocks = useMemo(() => renderBlocks(children, "m"), [children]);
+  return <div className={className}>{blocks}</div>;
+}
+
+/**
+ * If rendering a reply ever fails, show it as plain text instead of taking the
+ * cockpit down; the reply is stored, so a crash would repeat on every load of
+ * its thread (#1368).
+ */
+export class MarkdownBoundary extends Component<{ text: string; className: string; children: ReactNode }, { failed: boolean; text: string }> {
+  state = { failed: false, text: this.props.text };
+  // A new text (a streamed chunk, say) gets a fresh attempt.
+  static getDerivedStateFromProps(props: { text: string }, state: { failed: boolean; text: string }) {
+    return props.text !== state.text ? { failed: false, text: props.text } : null;
+  }
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (this.state.failed) return <div className={`${this.props.className} seraph-markdown--plain`}>{this.props.text}</div>;
+    return this.props.children;
+  }
+}
+
 export function Markdown({ children, className }: { children: string; className?: string }) {
   const classes = `seraph-markdown${className ? ` ${className}` : ""}`;
   // A very large reply is shown as written rather than parsed.
-  const plain = children.length > MAX_MARKDOWN_CHARS;
-  // A streaming reply re-renders its neighbours often; parse only when the text changes.
-  const blocks = useMemo(() => (plain ? null : renderBlocks(children, "m")), [children, plain]);
-  if (plain) return <div className={`${classes} seraph-markdown--plain`}>{children}</div>;
-  return <div className={classes}>{blocks}</div>;
+  if (children.length > MAX_MARKDOWN_CHARS) return <div className={`${classes} seraph-markdown--plain`}>{children}</div>;
+  return <MarkdownBoundary text={children} className={classes}><MarkdownBlocks className={classes}>{children}</MarkdownBlocks></MarkdownBoundary>;
 }

@@ -98,7 +98,7 @@ import { SeraphPresencePane } from "./SeraphPresencePane";
 import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./seraphPresence";
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
-import { CockpitConversationDock } from "./CockpitConversationDock";
+import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
 import { CockpitPaneMessage } from "./CockpitPaneMessage";
@@ -18408,7 +18408,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               <CockpitWorkspaceWindow
                 panelId="conversation_pane"
                 title="Conversation"
-                meta={activeSession?.title ?? "fresh thread · saved after first reply"}
+                meta={conversationWindowMeta(activeSession)}
                 hint={COCKPIT_WINDOW_HINTS.conversation}
                 showHint={cockpitHintsEnabled}
                 minWidth={360}

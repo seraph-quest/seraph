@@ -56,6 +56,11 @@ export function threadLabel(session: { title: string; updated_at?: string | null
   return day ? `${day} · ${snippet}` : snippet;
 }
 
+/** The Conversation window's subtitle: the thread's recognisable name, or a new thread. */
+export function conversationWindowMeta(session: { title: string; updated_at?: string | null; last_message?: string | null } | null | undefined): string {
+  return session ? threadLabel(session) : "New thread · saved after the first reply";
+}
+
 /** Who a message is from, in plain words. Seraph's unprompted messages are still Seraph's. */
 function speaker(message: ChatMessage, roleLabel: (message: ChatMessage) => string): string {
   switch (message.role) {
@@ -109,9 +114,12 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
   }, [composerValue, open, inputRef]);
 
   // Enter sends; Shift+Enter (or Enter while an input method is composing) adds a line.
+  // Safari reports the Enter that confirms a composition with isComposing
+  // false but keyCode 229, and may fire it after compositionend (#1368).
+  const composing = useRef(false);
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.nativeEvent.keyCode === 229 || composing.current) return;
     event.preventDefault();
     if (submitDisabled) return;
     event.currentTarget.form?.requestSubmit();
@@ -132,7 +140,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
           type="button"
           className="cockpit-dock-reopen"
           onClick={onToggle}
-          aria-label="Open conversation"
+          aria-label={activity.tone === "error" || activity.tone === "warning" ? `Open conversation. Seraph · ${activity.label}: ${activity.detail}` : "Open conversation"}
           title="Open conversation (Shift+C)"
         >
           <span className={`cockpit-status-dot cockpit-status-dot--${activity.tone === "error" ? "error" : activity.tone === "warning" ? "warning" : "ok"}`} aria-hidden="true" />
@@ -183,6 +191,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
           <div className="cockpit-dock-activity cockpit-dock-activity--quiet" role="status" aria-live="polite" data-testid="cockpit-seraph-activity" title={`${activity.label}: ${activity.detail}`}>
             <span className="cockpit-status-dot cockpit-status-dot--ok" aria-hidden="true" />
             <span className="cockpit-dock-activity-label">Seraph is ready</span>
+            <span className="sr-only">{`${activity.label}: ${activity.detail}`}</span>
           </div>
         ) : (
           <div className={`cockpit-dock-activity cockpit-dock-activity--${activity.tone}`} role="status" aria-live="polite" data-testid="cockpit-seraph-activity">
@@ -255,6 +264,8 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             value={composerValue}
             onChange={(event) => onComposerChange(event.target.value)}
             onKeyDown={handleComposerKeyDown}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
             placeholder={placeholder}
             className="cockpit-input cockpit-composer-field"
             disabled={isAgentBusy}

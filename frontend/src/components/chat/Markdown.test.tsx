@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { Markdown } from "./Markdown";
+import { Markdown, MarkdownBoundary, inlineScanStats } from "./Markdown";
 
 function renderMarkdown(source: string) {
   const { container } = render(<Markdown>{source}</Markdown>);
@@ -113,5 +113,95 @@ describe("Markdown", () => {
     const root = renderMarkdown(big);
     expect(root.querySelector("strong")).toBeNull();
     expect(root.textContent).toBe(big);
+  });
+
+  describe("hostile input (#1368 review)", () => {
+    it("caps block quote nesting and shows deeper marks as text instead of exhausting the stack", () => {
+      const root = renderMarkdown(">".repeat(3000) + " x");
+      expect(root).not.toHaveClass("seraph-markdown--plain");
+      expect(root.querySelectorAll("blockquote")).toHaveLength(8);
+      const innermost = root.querySelectorAll("blockquote")[7];
+      expect(innermost.textContent).toMatch(/^>+ x$/);
+      expect(innermost.textContent!.length).toBe(3000 - 8 + 2);
+    });
+
+    it("caps list nesting the same way", () => {
+      // 400 levels stays under the 200k-character limit for parsing.
+      const source = Array.from({ length: 400 }, (_, depth) => `${"  ".repeat(depth)}- item ${depth}`).join("\n");
+      const root = renderMarkdown(source);
+      let deepest = 0;
+      root.querySelectorAll("li").forEach((item) => {
+        let depth = 0; let node: Element | null = item;
+        while (node && node !== root) { if (node.tagName === "UL") depth += 1; node = node.parentElement; }
+        deepest = Math.max(deepest, depth);
+      });
+      // Rendered as lists (not the plain-text fallback), nine levels deep at most.
+      expect(root).not.toHaveClass("seraph-markdown--plain");
+      expect(deepest).toBe(9);
+      expect(root.textContent).toContain("item 399");
+    });
+
+    it("shows a reply as plain text if rendering it fails, without unmounting the page", () => {
+      const Throws = () => { throw new Error("render failure"); };
+      const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { container } = render(<div data-testid="page"><MarkdownBoundary text="**raw** reply" className="seraph-markdown"><Throws /></MarkdownBoundary></div>);
+        expect(screen.getByTestId("page")).toBeInTheDocument();
+        expect(container.querySelector(".seraph-markdown--plain")).toHaveTextContent("**raw** reply");
+      } finally { spy.mockRestore(); }
+    });
+
+    it("scans inline marks in near-linear work, counted in characters, not time", () => {
+      const inputs = [
+        "`x` ".repeat(975),                          // many short matches
+        "**a ".repeat(975),                          // bold openers
+        "[a](b ".repeat(650),                        // links that never close
+        "~~x ".repeat(975),                          // strike openers that never close
+        "_a* ".repeat(975),                          // mixed italic openers
+        "``a`".repeat(975),                          // backtick runs of different lengths
+      ];
+      for (const input of inputs) {
+        expect(input.length).toBeLessThanOrEqual(4000);
+        inlineScanStats.chars = 0;
+        renderMarkdown(input);
+        // Each of the 7 rules scans each character a bounded number of times.
+        expect(inlineScanStats.chars, input.slice(0, 8)).toBeLessThanOrEqual(8 * input.length);
+      }
+      // A ~10k reply over several paragraphs stays linear in total.
+      const long = Array.from({ length: 3 }, () => "`x` **b** [c](https://e.x) ~~d ".repeat(100)).join("\n\n");
+      expect(long.length).toBeGreaterThan(9000);
+      inlineScanStats.chars = 0;
+      renderMarkdown(long);
+      expect(inlineScanStats.chars).toBeLessThanOrEqual(8 * long.length);
+    });
+
+    it("keeps bold and strikethrough on one line", () => {
+      const root = renderMarkdown("**not\nbold** and ~~not\nstruck~~");
+      expect(root.querySelector("strong")).toBeNull();
+      expect(root.querySelector("del")).toBeNull();
+    });
+
+    it("never nests a link inside a link, and titles links with their address", () => {
+      const root = renderMarkdown("[see https://example.com/a](https://example.com/b)");
+      const links = root.querySelectorAll("a");
+      expect(links).toHaveLength(1);
+      expect(links[0]).toHaveAttribute("href", "https://example.com/b");
+      expect(links[0]).toHaveAttribute("title", "https://example.com/b");
+      expect(links[0]).toHaveTextContent("see https://example.com/a");
+    });
+
+    it("keeps balanced parentheses in link addresses", () => {
+      const root = renderMarkdown("[wiki](https://en.wikipedia.org/wiki/Mercury_(planet)) done");
+      expect(root.querySelector("a")).toHaveAttribute("href", "https://en.wikipedia.org/wiki/Mercury_(planet)");
+      expect(root.textContent).toBe("wiki done");
+    });
+
+    it("lets keyboard users reach scrollable code blocks and tables", () => {
+      const root = renderMarkdown("```ts\nconst x = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |");
+      expect(root.querySelector("pre")).toHaveAttribute("tabindex", "0");
+      expect(root.querySelector("pre")).toHaveAttribute("aria-label", "Code block, ts");
+      const table = screen.getByRole("region", { name: "Table" });
+      expect(table).toHaveAttribute("tabindex", "0");
+    });
   });
 });

@@ -485,7 +485,7 @@ function responseError(payload: unknown, status: number): WorkBoardApiError {
   const statusCode = typeof code === "string" ? code : `http_${status}`;
   const safeMessage = typeof message === "string" && message.trim()
     ? message.trim().slice(0, 500)
-    : `The work board request failed (${statusCode}).`;
+    : `The Tasks request failed (${statusCode}).`;
   return new WorkBoardApiError(
     status,
     statusCode,
@@ -675,7 +675,7 @@ function safeDateTime(value: string | null | undefined): string {
 
 function errorText(error: unknown): string {
   if (error instanceof WorkBoardApiError) {
-    if (error.status === 401 || error.status === 403) return "Your current operator session cannot access this work board.";
+    if (error.status === 401 || error.status === 403) return "Your current session cannot access these tasks.";
     if (error.status === 503 || error.code === "board_storage_unavailable") {
       return error.recovery
         ? `The workspace database is unavailable. ${error.recovery}`
@@ -687,7 +687,7 @@ function errorText(error: unknown): string {
     return error.message;
   }
   if (error instanceof WorkBoardSyncError) return error.message;
-  return "The work board could not reach the authenticated backend. The last confirmed state is preserved.";
+  return "Tasks could not reach Seraph. The last confirmed state is kept.";
 }
 
 function inputErrorMessage(error: unknown): string {
@@ -2044,7 +2044,7 @@ function WorkBoardPanel({
       await refreshSnapshot();
       if (stoppedRef.current) return;
       openTask(response.task.task_id);
-      setAnnouncement(response.idempotent_replay ? "The matching task already exists." : "Task created in the canonical work board.");
+      setAnnouncement(response.idempotent_replay ? "The matching task already exists." : "Task created.");
     } catch (error) {
       const definitiveRejection = error instanceof WorkBoardApiError
         && [400, 401, 403, 404, 422].includes(error.status)
@@ -3452,9 +3452,9 @@ function WorkBoardPanel({
       <div className="sr-only" aria-live="polite">{announcement}</div>
 
       {loading && tasks.length === 0 ? (
-        <div className="cockpit-empty mt-4" role="status">Loading authenticated work board…</div>
+        <div className="cockpit-empty mt-4" role="status">Loading tasks…</div>
       ) : (
-        <div className="mt-4 overflow-x-auto pb-2" aria-label="Work board columns">
+        <div className="mt-4 overflow-x-auto pb-2" aria-label="Task columns">
           <div className="grid min-w-max grid-flow-col auto-cols-[minmax(14rem,18rem)] gap-3">
             {BOARD_COLUMNS.map((status) => {
               const columnTasks = tasksByStatus.get(status) ?? [];

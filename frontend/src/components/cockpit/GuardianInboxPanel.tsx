@@ -998,7 +998,7 @@ export const GuardianInboxPanel = forwardRef<GuardianInboxPanelHandle, GuardianI
       <div className="cockpit-outcome-card-header">
         <div>
           <div className="cockpit-outcome-card-label">Waiting for your decision</div>
-          <div className="cockpit-outcome-copy">Changes Seraph noticed in the sources you asked it to watch. Each one stays here until you decide.</div>
+          <div className="cockpit-outcome-copy">Everything Seraph noticed that needs your decision. Each item stays here until you decide.</div>
         </div>
         <button
           type="button"

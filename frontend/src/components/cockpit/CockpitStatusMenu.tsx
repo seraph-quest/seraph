@@ -104,7 +104,7 @@ export function CockpitStatusMenu({ items, summary, headline, onAction }: Cockpi
                 <div className="cockpit-status-item-footer">
                   {/* Where the value came from is for troubleshooting, so it is folded (#1368). */}
                   <details className="cockpit-status-item-source">
-                    <summary>Details</summary>
+                    <summary aria-label={`Details for ${item.label}`}>Details</summary>
                     <span>Source: {item.source}</span>
                   </details>
                   {item.action ? (

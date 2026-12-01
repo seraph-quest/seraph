@@ -250,6 +250,10 @@ describe("cockpit shell (#1172)", () => {
     expect(source.closest("details")).not.toBeNull();
     expect(source.closest("details")).not.toHaveAttribute("open");
     expect(within(source.closest("details") as HTMLElement).getByText("Details", { selector: "summary" })).toBeInTheDocument();
+    // Each fold's accessible name says which item it belongs to.
+    expect(within(chat).getByLabelText("Details for Chat model")).toBe(source.closest("details")!.querySelector("summary"));
+    const statusPanel = screen.getByTestId("cockpit-status-panel");
+    expect(within(statusPanel).getAllByLabelText(/^Details for /).length).toBe(within(statusPanel).getAllByText("Details", { selector: "summary" }).length);
     const version = screen.getByTestId("cockpit-status-item-version");
     expect(version).toHaveTextContent(BUILD);
     expect(version).not.toHaveTextContent("2026.4.11");

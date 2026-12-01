@@ -78,6 +78,8 @@ describe("CanonicalMemoryPanel", () => {
     render(<CanonicalMemoryPanel />);
     expect(await screen.findByRole("status")).toHaveTextContent("cannot access that memory record");
     expect(screen.getByText("No memories are confirmed for this session.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Memory" })).toBeInTheDocument();
+    expect(screen.getByText(/What Seraph remembers, and where it learned it\./)).toBeInTheDocument();
   });
 
   it("requires an explicit delete/export acknowledgement and clears a terminal 404 readback", async () => {
@@ -187,11 +189,11 @@ describe("CanonicalMemoryPanel", () => {
     fireEvent.click(await screen.findByTestId("memory-record-memory-linked"));
     await screen.findByText("Keep updates concise.");
 
-    fireEvent.click(screen.getByRole("button", { name: /Open Work Board memory review · Source task/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Open task memory review · Source task/ }));
     expect(onOpenTask).toHaveBeenCalledWith("task-owner");
-    fireEvent.click(screen.getByRole("button", { name: /Open owning Work Board · Verified readback/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Open owning task · Verified readback/ }));
     expect(onOpenTask).toHaveBeenCalledWith("task-owner");
-    fireEvent.click(screen.getByRole("button", { name: /Open owning Work Board · Verified artifact/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Open owning task · Verified artifact/ }));
     expect(onOpenTask).toHaveBeenCalledWith("task-owner");
     expect(onInspectLink).not.toHaveBeenCalled();
   });
@@ -209,7 +211,7 @@ describe("CanonicalMemoryPanel", () => {
       return Promise.resolve(response({ records: [{ ...memory, id: "memory-new", summary: "Newer record" }], next_cursor: null }));
     });
     render(<CanonicalMemoryPanel />);
-    const search = screen.getByLabelText("Search canonical memory");
+    const search = screen.getByLabelText("Search memory");
     fireEvent.change(search, { target: { value: "newer" } });
     fireEvent.keyDown(search, { key: "Enter" });
     expect(await screen.findByTestId("memory-record-memory-new")).toBeInTheDocument();

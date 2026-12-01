@@ -685,6 +685,7 @@ describe("CockpitView", () => {
     fireEvent.click(screen.getByTestId("cockpit-section-work"));
     expect(useCockpitLayoutStore.getState().activeSection).toBe("work");
     expect(await screen.findByLabelText("Tasks")).toBeInTheDocument();
+    expect(screen.getByText("your tasks", { selector: ".cockpit-window-meta" })).toBeInTheDocument();
     expect(screen.queryByText("Operator terminal", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
     expect(screen.queryByText("Desktop shell", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
 

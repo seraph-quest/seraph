@@ -112,7 +112,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   }
   return <section aria-label="Permissions" className="cockpit-panel">
     <h2>Permissions</h2>
-    <p>What Seraph may do for this login. Watching your screen, sending data to a model and changing things outside Seraph each need their own permission. Connecting an account or recovering old history grants none.</p>
+    <p>What Seraph may do for this login. Watching your sources, accounts or devices, sending data to a model, and changing things outside Seraph each need their own permission. Connecting an account or recovering old history grants none.</p>
     <button type="button" disabled={loading} onClick={() => void load()}>Refresh grants</button>
     {error && <p role="alert">{error} {inventory && "Last confirmed view is stale and cannot authorize work."}</p>}
     {status && <p role="status">{status}</p>}

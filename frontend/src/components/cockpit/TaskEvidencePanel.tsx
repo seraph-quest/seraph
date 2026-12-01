@@ -169,12 +169,12 @@ export function TaskEvidencePanel({ task, ownerSessionId }: {
           })}>Open source span</button>{" "}
           <button type="button" disabled={!canEdit || busy} onClick={() => void action(() => refresh(claim.source_id))}>Exclude source</button>
           {claim.memory_id && <>
-            {" "}<button type="button" disabled={!canEdit || busy} onClick={() => { setCorrecting(claim); setCorrection(claim.text); }}>Correct canonical memory</button>
+            {" "}<button type="button" disabled={!canEdit || busy} onClick={() => { setCorrecting(claim); setCorrection(claim.text); }}>Correct memory</button>
             {" "}<button type="button" disabled={!canEdit || busy} onClick={() => void action(async () => {
               await call(`${API_URL}/api/memory/${encodeURIComponent(claim.memory_id!)}/forget`, "POST", {
                 mode: "archive", reason: "Operator forget from task evidence inspector",
               }); await refresh();
-            })}>Forget canonical memory</button>
+            })}>Forget memory</button>
           </>}
         </article>)}
         {packet.claims.length === 0 && <p>No matching authorized evidence. Unsupported facts remain unknown.</p>}

@@ -16885,7 +16885,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             <div>
               <div className="cockpit-eyebrow">INBOX</div>
               <h2>Decisions</h2>
-              <p>Things Seraph found that need a yes or no from you. What you accept becomes a task.</p>
+              <p>Things Seraph noticed that need a decision from you.</p>
             </div>
           </div>
           <div className="cockpit-inbox-layout">
@@ -17932,7 +17932,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           <CockpitWorkspaceWindow
             panelId="work_board_pane"
             title="Tasks"
-            meta="all tasks"
+            meta="your tasks"
             hint={COCKPIT_WINDOW_HINTS.workBoard}
             showHint={cockpitHintsEnabled}
             minWidth={640}

@@ -5607,9 +5607,9 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   a real `gh` login is **external-unverified**: the first live call is the
   operator's own **Check gh login**.
 
-### Effective permission grants in Connections
+### Permissions in Connections
 
-**Partial.** The Connections section lists the current login's grants from
+**Partial.** The Connections section's **Permissions** panel lists the current login's grants from
 `GET /api/extensions/effective-grants`, each with its revoke control. Every
 grant's `limits` is a flat map: a value is null, text, a boolean or a finite
 number. The cockpit checks the whole inventory against that rule and shows
@@ -5777,16 +5777,25 @@ preview with redacted fixtures, not in a live managed cockpit.
   hints still controls per-window hints.
 - **Plain names (#1368).** Headings use everyday words; code identifiers, API
   routes, test ids and persisted pane ids are unchanged. The Inbox heading is
-  **Decisions** (was "Guardian decisions") and its list is **Waiting for your
-  decision** (was "Guardian intervention inbox"), with **Selected decision**
-  beside it. The Work board window and its board region are **Tasks** (was
-  "Work board", "bounded operator tasks", "operator execution board").
-  Library's memory heading is **Memory** (was "Canonical memory"), and the
-  task evidence field is **Memory correction**. Connections' grants panel is
-  **Permissions** (was "Effective permission grants"). The inspector window is
-  **Selected item** (was "Operations inspector"). The Goals empty loop line
-  reads "Pick a goal to see what Seraph is doing about it." Elsewhere in this
-  guide, "Work Board" names the subsystem behind **Tasks**.
+  **Decisions** (was "Guardian decisions") with "Things Seraph noticed that
+  need a decision from you."; its list is **Waiting for your decision** (was
+  "Guardian intervention inbox"), described without naming one kind of item,
+  since it holds source changes, notices and opportunities, with **Selected
+  decision** beside it. The Work board window and its board region are
+  **Tasks**, with the meta line "your tasks" (was "Work board", "bounded
+  operator tasks", "operator execution board"); messages, buttons and labels
+  that said "Work Board" now say Tasks or task. Library's memory heading is
+  **Memory**, "What Seraph remembers, and where it learned it." (was
+  "Canonical memory"), and other visible "canonical memory" wording says
+  memory. Connections' grants panel is **Permissions** (was "Effective
+  permission grants"); its description says that watching sources, accounts
+  or devices, sending data to a model, and changing things outside Seraph
+  each need their own permission. The inspector window is **Selected item**
+  (was "Operations inspector"), and the Windows menu uses **Tasks** and
+  **Selected item** too. The Goals empty loop line reads "Pick a goal to see
+  what Seraph is doing about it." In the status popover each source fold is
+  named "Details for" and the item's label. Elsewhere in this guide, "Work
+  Board" names the subsystem behind **Tasks**.
 
 Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 

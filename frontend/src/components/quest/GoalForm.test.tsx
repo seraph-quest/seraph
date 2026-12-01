@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, within, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -20,11 +20,9 @@ describe("GoalForm", () => {
 
   afterEach(() => { vi.unstubAllGlobals(); });
 
-  it("closes on Escape without saving, and stops listening once closed", () => {
+  it("closes on Escape when nothing was edited, and stops listening once closed", () => {
     const onClose = vi.fn();
     const view = render(<GoalForm onClose={onClose} />);
-    fireEvent.change(screen.getByPlaceholderText("Priority title"), { target: { value: "Half-typed" } });
-
     fireEvent.keyDown(screen.getByPlaceholderText("Priority title"), { key: "Enter" });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(screen.getByPlaceholderText("Priority title"), { key: "Escape" });
@@ -34,6 +32,35 @@ describe("GoalForm", () => {
     view.unmount();
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks before Escape throws away unsaved edits; Escape again keeps editing (#1368 review)", () => {
+    const onClose = vi.fn();
+    render(<GoalForm onClose={onClose} />);
+    const title = screen.getByPlaceholderText("Priority title");
+    fireEvent.change(title, { target: { value: "Half-typed" } });
+    fireEvent.keyDown(title, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    const prompt = screen.getByRole("alertdialog", { name: "Discard unsaved changes?" });
+    expect(within(prompt).getByRole("button", { name: "Keep editing" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(title).toHaveValue("Half-typed");
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(title, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(createGoal).not.toHaveBeenCalled();
+  });
+
+  it("ignores Escape while an input method is composing", () => {
+    const onClose = vi.fn();
+    render(<GoalForm onClose={onClose} />);
+    const title = screen.getByPlaceholderText("Priority title");
+    fireEvent.keyDown(title, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(title, { key: "Escape", keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   it("submits the existing criterion and finite reviewed budget contract", async () => {

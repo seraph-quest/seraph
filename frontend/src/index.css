@@ -1484,10 +1484,6 @@ body {
   max-height: min(56vh, 620px);
 }
 
-.cockpit-modal-shell * {
-  image-rendering: auto;
-}
-
 .cockpit-modal-shell--raised {
   z-index: 230;
 }

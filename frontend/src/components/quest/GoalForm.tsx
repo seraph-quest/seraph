@@ -129,6 +129,17 @@ export function GoalForm({ goal, onClose }: Props) {
 
   const isEdit = !!goal;
 
+  // Unsaved edits are compared with what the editor opened with, so Escape
+  // never throws away typed work without asking (#1368).
+  const formSnapshot = JSON.stringify([title, level, domain, description, dueDate, criterionEnabled, criterionId,
+    criterionDescription, verifierKind, criterionTarget, evidenceRefs, proactiveEnabled, budget]);
+  const openedWith = useRef(formSnapshot);
+  const dirtyRef = useRef(false); dirtyRef.current = formSnapshot !== openedWith.current;
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const confirmDiscardRef = useRef(confirmDiscard); confirmDiscardRef.current = confirmDiscard;
+  const keepEditingRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (confirmDiscard) keepEditingRef.current?.focus(); }, [confirmDiscard]);
+
   const setBudgetField = <K extends keyof GoalAdmissionBudget>(field: K, value: GoalAdmissionBudget[K]) => {
     setBudget((current) => ({ ...current, [field]: value }));
   };
@@ -232,10 +243,16 @@ export function GoalForm({ goal, onClose }: Props) {
   };
 
   // Escape closes the editor, like its backdrop and close button (#1368).
+  // It is ignored while an input method is composing (Escape then cancels the
+  // composition), and with unsaved edits it asks first; Escape again keeps
+  // editing.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
+      if (confirmDiscardRef.current) { setConfirmDiscard(false); return; }
+      if (dirtyRef.current) { setConfirmDiscard(true); return; }
       onClose();
     };
     document.addEventListener("keydown", onKeyDown);
@@ -267,6 +284,13 @@ export function GoalForm({ goal, onClose }: Props) {
           </button>
         </div>
         <div className="cockpit-modal-body cockpit-modal-form cockpit-tone-scope cockpit-goals-scope">
+          {confirmDiscard ? (
+            <div role="alertdialog" aria-label="Discard unsaved changes?" className="cockpit-modal-confirm">
+              <p>You have unsaved changes to this priority.</p>
+              <button type="button" onClick={onClose}>Discard changes</button>
+              <button type="button" ref={keepEditingRef} onClick={() => setConfirmDiscard(false)}>Keep editing</button>
+            </div>
+          ) : null}
           <input
             type="text"
             placeholder="Priority title"

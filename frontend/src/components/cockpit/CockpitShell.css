@@ -861,7 +861,8 @@
      cannot fit, it scrolls. The section takes the remaining height. */
   .cockpit-dock:not(.cockpit-dock--collapsed) { flex: 0 0 auto; max-height: 55vh; overflow-y: auto; }
   .cockpit-dock .cockpit-dock-feed { flex: 1 1 56px; }
-  .cockpit-dock .cockpit-dock-activity-detail { display: none; }
+  /* Only the quiet idle line loses its detail; warnings and errors keep their explanation (#1368). */
+  .cockpit-dock .cockpit-dock-activity:is(.cockpit-dock-activity--neutral, .cockpit-dock-activity--quiet) .cockpit-dock-activity-detail { display: none; }
   .cockpit-dock .cockpit-composer-row { flex-direction: row; }
   .cockpit-main-stage > .cockpit-section-content { flex: 1 1 0; min-height: 0; }
   .cockpit-dock--collapsed { flex-direction: row; padding: 6px; }

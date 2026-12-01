@@ -5845,8 +5845,11 @@ preview with redacted fixtures, not in a live managed cockpit.
   error keeps its explanation visible and in the live region.
 - **Priority editor.** Escape closes the goal editor, like its backdrop and
   close button (#1368). It is ignored while an input method is composing.
-  With unsaved edits it asks first ("Discard changes" or "Keep editing",
-  which has focus); Escape again keeps editing.
+  With unsaved edits (including the programme panel's draft brief, days and
+  notifications), Escape, the backdrop, the close button and **Cancel** all
+  ask first: a modal question with **Discard changes** and **Keep editing**
+  (which has focus; Tab stays on the two answers). Escape again, or **Keep
+  editing**, returns focus to where it was, or to the title.
 - **Status.** One trigger shows the chat model and an overall summary.
   Its popover lists the live link, chat model, tools and approvals, context
   signals, desktop presence, interruption budget and version. Each item names
@@ -5995,8 +5998,10 @@ built.
   `frontend/src/styles/floor.css` lifts the Tailwind arbitrary sizes
   (`text-[8px]` to `text-[11px]`) that older panels still ask for. It sets
   only the size; line height stays with the utilities and components. A test
-  refuses any other size under 12 px in a component and any variant-prefixed
-  small size (such as `sm:text-[10px]`), which the floor would not reach.
+  refuses any other size under 12 px in a component and any small size with
+  anything attached to the class (a variant such as `sm:`, an arbitrary
+  variant such as `[&>p]:`, or the `!` important modifier), which the floor
+  would not reach.
 - **Controls.** A button, input, select or textarea that a component leaves
   without a class takes the cockpit's border, background and text colour
   instead of the browser default. Any component rule or utility class

@@ -134,11 +134,32 @@ export function GoalForm({ goal, onClose }: Props) {
   const formSnapshot = JSON.stringify([title, level, domain, description, dueDate, criterionEnabled, criterionId,
     criterionDescription, verifierKind, criterionTarget, evidenceRefs, proactiveEnabled, budget]);
   const openedWith = useRef(formSnapshot);
-  const dirtyRef = useRef(false); dirtyRef.current = formSnapshot !== openedWith.current;
+  // The programme panel keeps its own draft (brief, days, notifications).
+  const [programmeDraftChanged, setProgrammeDraftChanged] = useState(false);
+  const dirtyRef = useRef(false); dirtyRef.current = formSnapshot !== openedWith.current || programmeDraftChanged;
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const confirmDiscardRef = useRef(confirmDiscard); confirmDiscardRef.current = confirmDiscard;
   const keepEditingRef = useRef<HTMLButtonElement>(null);
+  const discardRef = useRef<HTMLButtonElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const focusBeforeConfirm = useRef<HTMLElement | null>(null);
   useEffect(() => { if (confirmDiscard) keepEditingRef.current?.focus(); }, [confirmDiscard]);
+  /** Every way out (Escape, backdrop, close, Cancel) asks first when there are unsaved edits. */
+  const requestClose = () => {
+    if (!dirtyRef.current) { onClose(); return; }
+    const current = document.activeElement;
+    focusBeforeConfirm.current = current instanceof HTMLElement && current !== document.body ? current : null;
+    setConfirmDiscard(true);
+  };
+  /** Back to editing, with focus where it was before the question, or on the title. */
+  const keepEditing = () => {
+    setConfirmDiscard(false);
+    const previous = focusBeforeConfirm.current;
+    focusBeforeConfirm.current = null;
+    (previous && previous.isConnected ? previous : titleRef.current)?.focus();
+  };
+  const keepEditingRefFn = useRef(keepEditing); keepEditingRefFn.current = keepEditing;
+  const requestCloseRef = useRef(requestClose); requestCloseRef.current = requestClose;
 
   const setBudgetField = <K extends keyof GoalAdmissionBudget>(field: K, value: GoalAdmissionBudget[K]) => {
     setBudget((current) => ({ ...current, [field]: value }));
@@ -251,9 +272,8 @@ export function GoalForm({ goal, onClose }: Props) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
-      if (confirmDiscardRef.current) { setConfirmDiscard(false); return; }
-      if (dirtyRef.current) { setConfirmDiscard(true); return; }
-      onClose();
+      if (confirmDiscardRef.current) { keepEditingRefFn.current(); return; }
+      requestCloseRef.current();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
@@ -264,7 +284,7 @@ export function GoalForm({ goal, onClose }: Props) {
       <button
         type="button"
         className="cockpit-modal-backdrop"
-        onClick={onClose}
+        onClick={requestClose}
         aria-label="Close priority editor"
       />
       <section className="cockpit-modal-card cockpit-modal-card--goal-editor">
@@ -278,20 +298,29 @@ export function GoalForm({ goal, onClose }: Props) {
             className="cockpit-modal-close"
             aria-label="Close priority editor"
             title="Close priority editor"
-            onClick={onClose}
+            onClick={requestClose}
           >
             x
           </button>
         </div>
         <div className="cockpit-modal-body cockpit-modal-form cockpit-tone-scope cockpit-goals-scope">
           {confirmDiscard ? (
-            <div role="alertdialog" aria-label="Discard unsaved changes?" className="cockpit-modal-confirm">
-              <p>You have unsaved changes to this priority.</p>
-              <button type="button" onClick={onClose}>Discard changes</button>
-              <button type="button" ref={keepEditingRef} onClick={() => setConfirmDiscard(false)}>Keep editing</button>
+            <div role="alertdialog" aria-modal="true" aria-label="Discard unsaved changes?" aria-describedby="goal-form-discard-message" className="cockpit-modal-confirm"
+              onKeyDown={(event) => {
+                // Tab stays on the two answers while the question is open.
+                if (event.key !== "Tab") return;
+                event.preventDefault();
+                (document.activeElement === discardRef.current ? keepEditingRef.current : discardRef.current)?.focus();
+              }}>
+              <p id="goal-form-discard-message">You have unsaved changes to this priority.</p>
+              <div className="cockpit-modal-confirm-actions">
+                <button type="button" ref={discardRef} className="cockpit-action" onClick={onClose}>Discard changes</button>
+                <button type="button" ref={keepEditingRef} className="cockpit-action cockpit-action--primary" onClick={keepEditing}>Keep editing</button>
+              </div>
             </div>
           ) : null}
           <input
+            ref={titleRef}
             type="text"
             placeholder="Priority title"
             value={title}
@@ -566,7 +595,7 @@ export function GoalForm({ goal, onClose }: Props) {
             title !== goal.title || description !== (goal.description ?? "") || level !== goal.level
             || domain !== goal.domain || dueDate !== dateInputValue(goal.due_date)
             || criterionTouched || proactiveTouched
-          } /> : <p className="text-xs">Save your priority, then reopen it to configure a finite public programme.</p>}
+          } onDraftChange={setProgrammeDraftChanged} /> : <p className="text-xs">Save your priority, then reopen it to configure a finite public programme.</p>}
 
           {error && <div className="text-[10px] text-rose-400" role="alert">{error}</div>}
 
@@ -579,7 +608,7 @@ export function GoalForm({ goal, onClose }: Props) {
               {saving ? "Saving..." : isEdit ? "Update" : "Create"}
             </button>
             <button
-              onClick={onClose}
+              onClick={requestClose}
               className="cockpit-action cockpit-action--ghost"
             >
               Cancel

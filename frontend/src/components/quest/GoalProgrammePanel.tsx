@@ -3,10 +3,13 @@ import type { GoalInfo } from "../../types";
 import { displayReason, isGoalProgramme, PROGRAMME_PAUSED_NO_ALLOWANCE, PROGRAMME_PAUSED_NO_ALLOWANCE_NOTE, isDiscoveryRun, isResearchPlanning, isResearchRuntime, ProgrammeError, programmeApi } from "./goalProgrammeApi";
 import type { GoalProgramme, ProgrammePreview, ProgrammeRequest, DiscoveryRun, ResearchPlanning, ResearchRuntime } from "./goalProgrammeApi";
 
-export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgrammeId }: { goal: GoalInfo; goalDraftChanged?: boolean; focusProgrammeId?: string | null }) {
+export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgrammeId, onDraftChange }: { goal: GoalInfo; goalDraftChanged?: boolean; focusProgrammeId?: string | null; onDraftChange?: (changed: boolean) => void }) {
   const [brief, setBrief] = useState("");
   const [days, setDays] = useState("7");
   const [notifications, setNotifications] = useState("0");
+  // Tell the editor about an unsaved programme draft, so closing it asks first (#1368).
+  const draftChanged = brief.trim() !== "" || days !== "7" || notifications !== "0";
+  useEffect(() => { onDraftChange?.(draftChanged); }, [draftChanged, onDraftChange]);
   const [programmes, setProgrammes] = useState<GoalProgramme[]>([]);
   const [grantRevision, setGrantRevision] = useState<number | null>(null);
   const [review, setReview] = useState<{ preview: ProgrammePreview; request: ProgrammeRequest } | null>(null);

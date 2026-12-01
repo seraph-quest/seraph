@@ -53,6 +53,56 @@ describe("GoalForm", () => {
     expect(createGoal).not.toHaveBeenCalled();
   });
 
+  it("returns focus to where it was after Keep editing, and holds Tab on the two answers", () => {
+    const onClose = vi.fn();
+    render(<GoalForm onClose={onClose} />);
+    fireEvent.change(screen.getByPlaceholderText("Priority title"), { target: { value: "Half-typed" } });
+    const description = screen.getByPlaceholderText(/description/i);
+    description.focus();
+    fireEvent.keyDown(description, { key: "Escape" });
+    const prompt = screen.getByRole("alertdialog", { name: "Discard unsaved changes?" });
+    expect(prompt).toHaveAttribute("aria-modal", "true");
+    expect(prompt).toHaveAccessibleDescription("You have unsaved changes to this priority.");
+    const keep = within(prompt).getByRole("button", { name: "Keep editing" });
+    const discard = within(prompt).getByRole("button", { name: "Discard changes" });
+    expect(keep).toHaveFocus();
+    fireEvent.keyDown(keep, { key: "Tab" });
+    expect(discard).toHaveFocus();
+    fireEvent.keyDown(discard, { key: "Tab", shiftKey: true });
+    expect(keep).toHaveFocus();
+    fireEvent.click(keep);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(description).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("asks first from the backdrop, the close button and Cancel too, and falls back to the title for focus", () => {
+    const onClose = vi.fn();
+    render(<GoalForm onClose={onClose} />);
+    const title = screen.getByPlaceholderText("Priority title");
+    fireEvent.change(title, { target: { value: "Half-typed" } });
+    const [backdrop, closeButton] = screen.getAllByRole("button", { name: "Close priority editor" });
+    for (const control of [backdrop, closeButton, screen.getByRole("button", { name: "Cancel" })]) {
+      (document.activeElement as HTMLElement | null)?.blur();
+      fireEvent.click(control);
+      expect(onClose).not.toHaveBeenCalled();
+      fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Keep editing" }));
+      expect(title).toHaveFocus();
+    }
+    fireEvent.click(closeButton);
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts an unsaved programme draft as an unsaved edit", async () => {
+    const onClose = vi.fn();
+    render(<GoalForm goal={policyGoal()} onClose={onClose} />);
+    fireEvent.change(await screen.findByLabelText("Public brief"), { target: { value: "Watch the release notes" } });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
+  });
+
   it("ignores Escape while an input method is composing", () => {
     const onClose = vi.fn();
     render(<GoalForm onClose={onClose} />);

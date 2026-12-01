@@ -180,6 +180,19 @@ describe("Home first run and everyday copy", () => {
     expect(String(fetch.mock.calls[1][0])).not.toContain("cursor=");
   });
 
+  it.each(["degraded", "blocked"] as const)("never says nothing needs you while a source is %s", async (state) => {
+    const snapshot = emptySnapshot();
+    snapshot.approvals = { items: [], state, source_as_of: null };
+    fetch.mockResolvedValue(response(snapshot));
+    render(<CockpitHome onOpenSection={vi.fn()} />);
+    const approvals = await screen.findByRole("article", { name: "Pending approvals" });
+    expect(approvals).toHaveTextContent(`Metadata ${state}`);
+    expect(approvals).toHaveTextContent("absence of rows does not confirm empty work");
+    expect(approvals).not.toHaveTextContent("Nothing waiting");
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Nothing was waiting/)).not.toBeInTheDocument();
+  });
+
   it("keeps the section cards when there is work, says an empty section once, and drops the duplicate shortcuts", async () => {
     const snapshot = homeFixture();
     snapshot.approvals = { items: [], state: "empty", source_as_of: null };

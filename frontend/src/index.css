@@ -1488,6 +1488,29 @@ body {
   z-index: 230;
 }
 
+.cockpit-modal-confirm {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--cockpit-tone-warning, var(--cockpit-border));
+  border-left-width: 3px;
+  background: var(--cockpit-panel-bg, var(--cockpit-soft-button-bg));
+  color: var(--cockpit-text);
+  font-size: var(--text-sm);
+}
+
+.cockpit-modal-confirm p {
+  margin: 0;
+  font-weight: 600;
+}
+
+.cockpit-modal-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .cockpit-modal-backdrop {
   position: absolute;
   inset: 0;

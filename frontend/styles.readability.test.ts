@@ -122,12 +122,15 @@ describe("type floor in components (#1368 review)", () => {
     const offenders: string[] = [];
     for (const path of tsxFiles(srcRoot)) {
       const source = readFileSync(path, "utf8");
-      for (const match of source.matchAll(/((?:[\w-]+:)*)text-\[([0-9]*\.?[0-9]+)(px|rem|em)\]/g)) {
+      // The whole class token: anything glued before "text-[" (a variant such as
+      // "sm:", an arbitrary variant such as "[&>p]:", or the "!" important
+      // modifier) or a trailing "!" makes it a different class.
+      for (const match of source.matchAll(/([^\s"'`{}()]*)text-\[([0-9]*\.?[0-9]+)(px|rem|em)\](!?)/g)) {
         const px = match[3] === "px" ? Number(match[2]) : Number(match[2]) * 16;
         if (px >= 12) continue;
         const size = `${match[2]}${match[3]}`;
         // floor.css lifts only the bare class; "sm:text-[10px]" is a different class it never sees.
-        if (match[1] || !LIFTED.has(size)) offenders.push(`${relative(srcRoot, path)} ${match[0]}`);
+        if (match[1] || match[4] || !LIFTED.has(size)) offenders.push(`${relative(srcRoot, path)} ${match[0]}`);
       }
     }
     expect(offenders).toEqual([]);
@@ -159,6 +162,16 @@ describe("type floor in components (#1368 review)", () => {
     const offenders = sheets.flatMap(({ path, css }) =>
       rules(css).filter(({ selector, body }) => /(^|[\s>+~,])\*\s*$/.test(selector) && /image-rendering/.test(body)).map(({ selector }) => `${path} ${selector}`));
     expect(offenders).toEqual([]);
+  });
+});
+
+describe("priority editor discard confirm (#1368 review)", () => {
+  it("is drawn as a panel of its own, not bare text", () => {
+    const confirm = rules(sheet("index.css")).find(({ selector }) => selector === ".cockpit-modal-confirm");
+    expect(confirm).toBeDefined();
+    for (const property of ["border", "background", "padding", "font-size"]) {
+      expect(confirm!.body).toMatch(new RegExp(`(^|;|\\s)${property}:`));
+    }
   });
 });
 

@@ -5681,6 +5681,14 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Onboarding.** While onboarding is active, a one-line banner at the top of
   the dock offers **Skip onboarding** and can be dismissed. Skip onboarding
   stays in the More menu.
+- **More menu.** Holds Start fresh, Skip onboarding (while onboarding is
+  active), Priorities overlay, Capability palette, Extension studio, Show or
+  hide conversation, and **Workspace windows**. Workspace windows is the
+  existing floating pane manager. Its drawer now also holds the
+  Default/Focus/Review layouts, Reset view and Save view. Shortcuts appear in
+  the menu and in tooltips (Ctrl/⌘+K, Shift+1–3, Shift+C, Shift+Q, Shift+S).
+  The four permanent hint chips were removed. The Settings toggle for cockpit
+  hints still controls per-window hints.
 - **Plain names (#1368).** Headings use everyday words; code identifiers, API
   routes, test ids and persisted pane ids are unchanged. The Inbox heading is
   **Decisions** (was "Guardian decisions") and its list is **Waiting for your
@@ -5693,14 +5701,6 @@ preview with redacted fixtures, not in a live managed cockpit.
   **Selected item** (was "Operations inspector"). The Goals empty loop line
   reads "Pick a goal to see what Seraph is doing about it." Elsewhere in this
   guide, "Work Board" names the subsystem behind **Tasks**.
-- **More menu.** Holds Start fresh, Skip onboarding (while onboarding is
-  active), Priorities overlay, Capability palette, Extension studio, Show or
-  hide conversation, and **Workspace windows**. Workspace windows is the
-  existing floating pane manager. Its drawer now also holds the
-  Default/Focus/Review layouts, Reset view and Save view. Shortcuts appear in
-  the menu and in tooltips (Ctrl/⌘+K, Shift+1–3, Shift+C, Shift+Q, Shift+S).
-  The four permanent hint chips were removed. The Settings toggle for cockpit
-  hints still controls per-window hints.
 
 Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 

@@ -2018,9 +2018,10 @@ seams, attaches it after them and detaches it last.
 
 | Consumer | Behaviour |
 | --- | --- |
-| Tool registry (`agent.factory`, `agent.specialists`) | `withhold_spawning_tools` drops `run_command` and `start_process`; `list_processes`, `read_process_output` and `stop_process` stay |
+| Tool registry (`agent.factory`, `agent.specialists`) | `withhold_spawning_tools` drops `run_command`, `start_process` and `execute_code`; `list_processes`, `read_process_output` and `stop_process` stay |
 | `ProcessRuntimeManager.run_command` (tool and capability-pack adapter) | `SandboxCapabilityUnavailable` before `run_owned_argv`; the tool returns `Error: sandbox capability is unavailable (<reason>).` |
 | `ProcessRuntimeManager.start_process` | the same refusal under the manager lock, before the log file or the child exists |
+| `execute_code` (#1366; HTTP code sandbox at `settings.sandbox_url`) | One seam check at the admitting point, declared as the tool's `get_capability_admission`: an approval-wrapped call is checked inside the approval's consuming transaction, so a refusal raises `SandboxCapabilityUnavailable` with the approval still approved and unconsumed; an authority-wrapped call is checked as the last step before the call; an unwrapped call (direct, or the legacy `shell_execute` alias) is checked in `run_sandboxed_code` right before the HTTP request and returns `Error: sandbox capability is unavailable (<reason>).` A refusal sends no request. An admitted call is marked in its invocation's admission scope, not asked again, and runs to the end even if the seam closes |
 | WorkBoard capability preflight for tool packages | `sandbox_capability_unavailable` (a stable reason code) before claim |
 | `tool_package_native.execute` | `ToolPackageBlocked(code="sandbox_capability_unavailable")` after admission and before the claim: the job stays queued with no reservation |
 | `tool_package_runner.execute` | `SupervisorNotStarted` (the same code) before the supervisor `Popen`. After a claim, the native owner resolves it under the same lease and fence: the `tool_package_process` intent is marked not started, a `tool-package:cleanup` checkpoint with `launch_attempted: false` binds the reservation, and the job fails with `sandbox_capability_unavailable`. `cleanup_proven` accepts that proof only while no `tool-package:process` checkpoint exists, so package capacity is released |
@@ -2030,8 +2031,12 @@ processes, and the supervisor's reap and cleanup readback. `run_owned_argv` is
 not gated itself because the GitHub CLI reader (#1335) shares it.
 `/api/runtime/status` reports the seam under `capability_runtime.seams`.
 
-**Not yet built:** the provider stays in Python; the `execute_code` HTTP sandbox
-is outside this seam.
+`execute_code` is a consumer although its provider is the snekbox HTTP service
+rather than a local child: it runs arbitrary code with the same execution
+authority as `run_command`, so a seam that is down must stop it as well (#1366).
+
+**Not yet built:** the provider stays in Python, and the snekbox service itself
+is not managed by the seam (it is started by the compose stack).
 
 ### Repository-work capability seam (#1328)
 

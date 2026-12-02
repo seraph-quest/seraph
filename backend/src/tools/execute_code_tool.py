@@ -2,7 +2,7 @@
 
 from smolagents import tool
 
-from src.tools.shell_tool import run_sandboxed_code
+from src.tools.shell_tool import run_sandboxed_code, sandbox_call_admission
 
 
 @tool
@@ -21,3 +21,8 @@ def execute_code(code: str, language: str = "python") -> str:
         The stdout output or a formatted error string from the sandbox.
     """
     return run_sandboxed_code(code, language=language)
+
+
+# #1366: execute_code consumes the sandbox seam (seraph.sandbox.v1); the approval
+# and authority wrappers find this hook and admit the call through it.
+setattr(execute_code, "get_capability_admission", sandbox_call_admission)

@@ -654,8 +654,11 @@ it after the browser and documents seams. The provider (the process runtime mana
 `run_command` capture and the tool-package supervisor) holds nothing until a
 consumer spawns, so the seam has no start or stop hook. When the seam is not
 active, each refusal happens before any child process exists:
-- the agent and specialist tool sets withhold `run_command` and
-  `start_process`;
+- the agent and specialist tool sets withhold `run_command`,
+  `start_process` and `execute_code`;
+- `execute_code` (#1366) is checked once at its admitting point (inside the
+  approval's consuming transaction, else right before the HTTP sandbox
+  request); a refusal sends no request and consumes no approval;
 - `run_command` and `start_process` (also through capability packs) return
   `Error: sandbox capability is unavailable (<reason>).` before
   `run_owned_argv` or before the log file and child are created;
@@ -679,7 +682,8 @@ are untouched. All 9 sandbox inventory rows are `OWNERS` of
 - the Cordis plugin only reports readiness; the provider stays in Python;
 - `run_owned_argv` itself is not gated, because the GitHub CLI reader (#1335)
   shares it; its `run_command` caller is;
-- the HTTP code sandbox behind `execute_code` is not part of this seam.
+- `execute_code` (the HTTP code sandbox) is admitted by the seam (#1366), but
+  the snekbox service itself is started by the compose stack, not the seam.
 
 See the
 [guide section](./12-current-app-guide.md#sandbox-process-and-tool-package-seam-1329).

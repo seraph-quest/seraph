@@ -8748,6 +8748,12 @@ class RoutineService:
             or int(connection.get("revision") or 0) != int(authority.get("github_connection_revision") or 0)
         ):
             raise RoutineError("github_connection_binding_changed")
+        # #1335: a write-free fast-fail before the parent is reclaimed or the
+        # publication child admitted; the publication's own admission decides
+        # again inside its insert (``GitHubFollowthroughService.prepare``).
+        from src.runtime_plugins.github_seam import UNAVAILABLE_CODE as _GITHUB_UNAVAILABLE, available as _github_available
+        if not _github_available():
+            raise RoutineError(_GITHUB_UNAVAILABLE, status_code=503)
         current = await self._claim_parent_for_recovery(parent, owner_principal_id=owner_principal_id, owner_session_id=owner_session_id)
         await self._require_active_routine(
             routine_id,

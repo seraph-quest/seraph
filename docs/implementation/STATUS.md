@@ -408,12 +408,13 @@ owner contradicts the catalogues. Partial because:
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
   issue: a later A3.3 slice (#1211) or a capability seam issue (#1334
-  calendar, #1335 GitHub). #1327 moved the browser rows to the
+  calendar). #1327 moved the browser rows to the
   `seraph.browser.v1` capability seam, #1330 the documents rows to
   `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
   `seraph.sandbox.v1`, #1328 the repository rows to `seraph.repository.v1`,
-  #1331 the MCP rows to `seraph.external-adapters.v1` and #1333 the mail rows
-  to `seraph.mail.v1`.
+  #1331 the MCP rows to `seraph.external-adapters.v1`, #1333 the mail rows
+  to `seraph.mail.v1` and #1335 the GitHub CLI reader rows to
+  `seraph.github.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -693,9 +694,9 @@ seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
 plugin is a readiness-only facade, optional in `profile.json`; the domain is in
 the cutover manifest but operator-only. It reuses the generic
 `runtime_plugins.capability_seams` gate (`repository_seam`), attached after
-browser, documents and sandbox (the #1331 MCP and #1333 mail seams attach after
-it); the optional-domain order is browser, observer, channels, documents,
-sandbox, repository, external-adapters, mail. The provider is the retained
+browser, documents and sandbox (the #1331 MCP, #1333 mail and #1335 GitHub
+seams attach after it); the optional-domain order is browser, observer,
+channels, documents, sandbox, repository, external-adapters, mail, github. The provider is the retained
 Python repository runtime (repo supervisor, sandbox executors, iteration
 execution, repair proposals, source publication and their recovery), which has
 no process-lifetime start or stop, so the seam has no provider hook.
@@ -856,6 +857,62 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
 
 See the
 [guide section](./12-current-app-guide.md#mail-capability-seam-1333).
+
+**GitHub execution capability seam** from
+[#1335](https://github.com/seraph-quest/seraph/issues/1335) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. One optional `seraph-capabilities` owner row, `seraph.github.v1`,
+added once, audited, by the additive optional-domain rule (last in the optional
+order), and one `CapabilitySeam` in `runtime_plugins/github_seam.py` on the
+shared pattern. Both GitHub CLI reader rows of the #1205 source inventory are
+owned by it; no GitHub gap remains. Its boundary is Seraph's own GitHub API and
+CLI work that is not repository work, in three provider roles that stay the
+unchanged Python mechanism: `activity` (the local `gh` activity reader's login
+check, enable and daily collection), `source` (the read-only GitHub issue/PR
+source sync and a response's item re-read) and `publication` (follow-through
+issue and comment writes, from the cockpit, a WorkBoard task, a guardian routine
+or a project-source response). Repository publication (branch, git objects,
+ready PR) stays with `seraph.repository.v1` and MCP GitHub servers with
+`seraph.external-adapters.v1`, so nothing is gated twice; the GitHub connection,
+its consent and revocation never contact GitHub and stay ungated. Seraph has no
+GitHub webhook receiver or sync service. The seam decides once, as the last step
+before the admitting commit and inside its transaction where there is one: the
+activity run-row insert for a collection; the durable job's admission insert for
+a publication `prepare`; and the approval-consuming awaiting_approval -> queued
+transition for a publication `execute` (a refusal rolls back the approval
+consumption with it, so the approval stays approved and unspent with no lease,
+reservation, intent or contact). The login check, enable, source sync and item
+re-read admit nothing durable before their GitHub read and are refused at
+entry, before any `gh` start or request. A WorkBoard GitHub task's first
+admission and a routine's publication step fast-fail before admitting their own
+work. When the seam is not active:
+- the GitHub-contacting activity, project-source and follow-through routes
+  answer the shared typed 503; reads, the activity revoke and stop, findings,
+  watch views, cancel, capacity close and reconcile keep serving;
+- new GitHub work is refused with a typed 503 `github_capability_unavailable`
+  before any run row, job, approval use, reservation, `gh` start or GitHub
+  contact; an exact replay of admitted work still answers; the end-of-day report
+  names a refused collection as a limitation and uses stored rows.
+
+Consent, exact approvals, at-most-once execution and audit are unchanged. The
+boot cutover never moves the domain; the readiness-only Cordis plugin is
+`required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- admitted work is not interrupted by a later seam loss: an admitted collection
+  keeps reading and an admitted publication still sends and reads back;
+- reconcile and capacity close read GitHub back for an already-recorded effect
+  and stay open as recovery;
+- the WorkBoard and routine fast-fails have no dedicated seam test; their race
+  backstop is the in-transaction check inside `prepare` and `execute`;
+- a guardian routine invocation that is already admitted treats its
+  publication step as new GitHub work: while the seam is down the step is
+  refused before anything is written and the invocation waits, unchanged, until
+  the seam is active again;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#github-execution-capability-seam-1335).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

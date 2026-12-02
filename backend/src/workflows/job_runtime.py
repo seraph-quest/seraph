@@ -4346,8 +4346,13 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         expected_revision: int | None = None,
         reason: str = "operator_approval_resumed",
         _repository_publication_witness=None,
+        queue_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Resume approval-held work through the current authority binding.
+
+        ``queue_authority_check`` (#1335) is a capability's own admission of the
+        resumed attempt: it runs inside the transition writer that consumes the
+        approval, so a refusal rolls the consumption back with the transition.
 
         ``resume_job`` deliberately has no approval capability.  Callers must
         use this typed seam with a fresh authenticated approval receipt.  All
@@ -4419,6 +4424,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             reason=reason,
             approval_resume_receipt=approval_resume_receipt,
             _repository_publication_witness=_repository_publication_witness,
+            queue_authority_check=queue_authority_check,
         )
 
     async def revoke_job(

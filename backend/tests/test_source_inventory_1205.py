@@ -60,9 +60,9 @@ def test_every_gap_cites_a_tracked_issue():
 _OWNER = inventory.Owner("src.pkg.mod:Thing", frozenset({"lifecycle_method"}), "seraph.memory.v1",
                          "seraph-domains", "python", False)
 # A planned seam that is still a gap (#1208 made seraph.http.v1 a domain and #1209 the observer, so the planted
-# gap moved to the GitHub seam).
-_GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.github.v1", "seraph-capabilities",
-                     "python", False, "#1335", "one line")
+# gap moved to the GitHub seam, and #1335 made that a domain, so it moved to the calendar seam).
+_GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.calendar.v1", "seraph-capabilities",
+                     "python", False, "#1334", "one line")
 
 
 @pytest.mark.parametrize(("row", "problem"), [

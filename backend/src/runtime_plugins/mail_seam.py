@@ -148,6 +148,14 @@ async def admission_check(_db: Any, _run: Any) -> None:
     require()
 
 
+async def already_admitted(_db: Any, _run: Any) -> None:
+    """The queue check of a send the Cordis governed job's commit already admitted (#1386).
+
+    That admission is never re-decided (``seam_admitted=True``), so this admits as is.
+    It exists because ``transition_job`` refuses an approved send's paused -> queued
+    transition from any caller that brings no seam-aware ``queue_authority_check``."""
+
+
 def require_native() -> None:
     """The Cordis bound adapter form: ``NativeServiceBlocked(mail_capability_unavailable)``."""
     if mail_seam.evaluate() is not None:
@@ -156,4 +164,4 @@ def require_native() -> None:
 
 
 __all__ = ["ADAPTER_OPERATIONS", "DOMAIN", "EXEMPT_ROUTES", "PROVIDER_ROLES", "ROUTE_PREFIXES", "UNAVAILABLE_CODE",
-           "admission_check", "available", "mail_seam", "require", "require_native"]
+           "admission_check", "already_admitted", "available", "mail_seam", "require", "require_native"]

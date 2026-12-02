@@ -189,6 +189,10 @@ DURABLE_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
     "cancelled": frozenset(),
 }
 DURABLE_JOB_TERMINAL_STATUSES = frozenset({"succeeded", "degraded", "cancelled"})
+# #1386: an approved mail reply send (``mail_reply_send.SEND_KIND``) or calendar
+# reschedule write (``calendar_reschedule.SEND_KIND``) is admitted only by its own
+# seam-aware paused -> queued transition (``execute``'s ``queue_authority_check``).
+SEAM_ADMITTED_SEND_KINDS = frozenset({"mail_reply_send_v1", "calendar_reschedule_v1"})
 UNCERTAIN_EXTERNAL_EFFECT_STATUSES = frozenset({"unknown_external_effect", "cost_liability"})
 UNRESOLVED_EFFECT_STATUSES = frozenset({"unknown", "intent", "dispatched"})
 DEPENDENCY_FAILURE_STATUSES = frozenset({"failed", "cancelled"})
@@ -3824,6 +3828,15 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             current_revision = _revision(run)
             if expected_revision is not None and int(expected_revision) != current_revision:
                 raise DurableJobLeaseError("durable job revision is stale")
+            if (current == "paused" and to_status == "queued"
+                    and run.job_kind in SEAM_ADMITTED_SEND_KINDS and queue_authority_check is None):
+                # #1386: fail closed, as the GitHub publication (#1335). An approved send or
+                # write is queued only by its own ``execute``, whose mail or calendar seam
+                # admits the attempt inside this writer; any other caller is refused before
+                # the deadline rewrite, the lease or the approval is touched.
+                raise DurableJobTransitionError(
+                    "approved send resume requires its capability admission"
+                )
             if current in {"blocked", "failed"} and to_status == "queued" and _cleanup_reservation_pending(run):
                 raise DurableJobTransitionError(
                     "private artifact cleanup is reserved; reconcile the exact cleanup receipt before resume"

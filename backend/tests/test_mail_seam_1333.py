@@ -483,6 +483,55 @@ async def test_a_send_admitted_by_its_caller_runs_with_the_seam_closed(accountin
         await client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
+async def test_a_generic_resume_never_queues_an_approved_reply_around_the_seam(
+        accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """#1386 (parity with #1335): the generic typed workflow control refuses a reply send,
+    and the job ledger refuses its paused -> queued transition from any caller without a
+    seam-aware ``queue_authority_check``. The reply stays paused, its approval approved,
+    with no lease, attempt or contact; the real ``execute`` still sends it once after."""
+    from fastapi import HTTPException
+    from src.api import workflows
+    from src.integrations.mail_reply_send import SEND_KIND
+    from src.workflows.job_runtime import (SEAM_ADMITTED_SEND_KINDS, DurableJobTransitionError,
+                                           durable_job_repository)
+    from tests.test_mail_reply_operator_vertical import prepared_flow
+    assert SEND_KIND in SEAM_ADMITTED_SEND_KINDS
+    client, post, google, _models, preview, _body, _owner = await prepared_flow(accounting_db, real_auth, monkeypatch)
+    factory = accounting_db[2]
+    job_id = preview["job_id"]
+
+    async def row():
+        async with factory.accounting_sessions() as session:
+            run = await session.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == job_id))
+            return (run.status, run.revision, run.attempt_count, run.fencing_token, run.lease_owner,
+                    run.lease_expires_at)
+    try:
+        contacts = len(google.calls)
+        before = await row()
+        current = await durable_job_repository.get_job(job_id)
+        for action in ("resume", "retry", "pause", "revoke"):
+            with pytest.raises(HTTPException) as refused:
+                await workflows._control_typed_workflow_run(
+                    run_identity=job_id, action=action, run={}, principal_id=current["owner"]["principal_id"],
+                    session_id=current["operator_session_id"], operator_context={})
+            assert (refused.value.status_code, refused.value.detail) == (409, "mail_reply_send_controls_required")
+        with pytest.raises(DurableJobTransitionError, match="capability admission"):
+            await durable_job_repository.resume_job(job_id, expected_revision=current["revision"])
+        with pytest.raises(DurableJobTransitionError, match="capability admission"):
+            await durable_job_repository.queue_job(job_id, expected_state="paused",
+                                                   expected_revision=current["revision"])
+        assert await row() == before and before[0] == "paused" and before[4] is None
+        assert await _reply_state(factory, job_id) == ("paused", [], False, "approved")
+        assert len(google.calls) == contacts and _sends(google) == []
+        # The seam-aware owner is unaffected: the same approved reply sends exactly once.
+        sent = await post("reply-sends/" + job_id + "/execute", {})
+        assert sent["outcome"] == "verified_in_sender_sent_mailbox" and len(_sends(google)) == 1
+    finally:
+        await client.aclose()
+
+
 # ------------------------------------------------------------------ Cordis bound adapters
 
 def _cordis():

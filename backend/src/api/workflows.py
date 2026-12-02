@@ -3859,6 +3859,15 @@ async def _load_typed_workflow_run_for_control(
         # admits the approval-consuming transition. A generic resume or retry would
         # queue it, and spend its approval, around that admission.
         raise HTTPException(status_code=409, detail="github_followthrough_controls_required")
+    if durable_run.get("job_kind") == "mail_reply_send_v1":
+        # #1386: an approved reply is sent, cancelled and observed only through its own
+        # owner (``/api/capabilities/mail/reply-sends/*``), where the mail seam admits
+        # the paused -> queued transition. A generic resume would queue it around that.
+        raise HTTPException(status_code=409, detail="mail_reply_send_controls_required")
+    if durable_run.get("job_kind") == "calendar_reschedule_v1":
+        # #1386: likewise an approved reschedule write, through
+        # ``/api/capabilities/calendar/reschedule/operations/*`` and the calendar seam.
+        raise HTTPException(status_code=409, detail="calendar_reschedule_controls_required")
     run = _canonical_workflow_projection_input(durable_run)
     if not isinstance(run, dict):
         return None

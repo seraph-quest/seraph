@@ -65,9 +65,13 @@ Background owners (#1385): two owners in other domains read Calendar. Each keeps
 its owner and is admitted by this seam at its own admitting commit, through
 ``admission_check``: the WorkBoard meeting-prep source read
 (``seraph.dispatch.v1``) inside the ``calendar_meeting_prep`` job's admission
-insert (a refusal discards the pending board claim as proved absent and blocks
-the task with ``calendar_capability_unavailable``; a read-only pre-claim
-fast-fail keeps a closed seam from claiming an attempt), and the governed
+insert (on the direct board path a refusal discards the pending board claim as
+proved absent and blocks the task with ``calendar_capability_unavailable``, and
+a read-only pre-claim fast-fail keeps a closed seam from claiming an attempt; on
+the communications path a fast-fail before publication makes it a visible
+question with nothing published, and a seam that closes after publication is
+refused in the guard and closes the source as ``source_preparation_failed``,
+not re-run), and the governed
 due-event observation (``seraph.scheduler.v1``) inside the transaction that
 reserves and claims the occurrence (a refusal rolls it back; the scheduled run
 ends ``blocked`` and ``background_job_status`` records the block until an

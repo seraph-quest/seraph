@@ -533,7 +533,12 @@ class PreparationAdmission:
         self._seal = _seal
         # #1367/#1385: the source's capability seam (mail or calendar), run as the
         # guard's last step so a refusal rolls the reservation write back too.
-        self.capability_check = capability_check
+        self._capability_check = capability_check
+
+    @property
+    def capability_check(self):
+        """The issuer-fixed seam check (read-only)."""
+        return self._capability_check
 
     async def __call__(self, db, run):
         await verify_preparation_binding(db, self.binding, source_run=run)
@@ -552,8 +557,8 @@ class PreparationAdmission:
         record["phase"] = "admitted"
         # This update and the original native INSERT share admit_job's writer.
         await _write_child_context(db, child, checkpoint, self.binding._physical_witness)
-        if self.capability_check is not None:
-            await self.capability_check(db, run)
+        if self._capability_check is not None:
+            await self._capability_check(db, run)
 
 
 def preparation_admission(binding, *, capability_check=None):
@@ -893,6 +898,17 @@ async def invoke(principal, job_id, fencing_token, inputs, *, dispatcher):
                 raise
             questions.append(CommunicationQuestion(source_id=source_id,
                 reason=error.code, recovery="review_source"))
+            continue
+        # #1367/#1385: a read-only fast-fail before publication. While the
+        # source's mail or calendar seam is closed nothing is published for this
+        # entry (no source task, attempt, reservation or inference); it becomes a
+        # visible question. The seam's decision itself stays inside the source
+        # job's admission guard (``PreparationAdmission``).
+        from src.work_board.dispatcher import _google_source_seam
+        source_seam = _google_source_seam(capability)
+        if not source_seam.available():
+            questions.append(CommunicationQuestion(source_id=source_id,
+                reason=source_seam.UNAVAILABLE_CODE, recovery="review_source"))
             continue
         try:
             reference, value = await _run_source(principal, job_id, fencing_token, ordinal, dispatcher)

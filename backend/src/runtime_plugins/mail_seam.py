@@ -62,11 +62,17 @@ its owner and is admitted by this seam at its own admitting commit, through
 ``admission_check`` (the same last-step rule):
 
 * the WorkBoard reply-draft preparation (``seraph.dispatch.v1``): inside the
-  ``mail_reply_draft`` job's admission insert (after the communications
-  reservation write when it is a communications source). A refusal discards the
-  pending board claim as proved absent and blocks the task with
-  ``mail_capability_unavailable``; a read-only pre-claim fast-fail keeps a
-  closed seam from claiming an attempt at all;
+  ``mail_reply_draft`` job's admission insert. On the direct board path a
+  refusal discards the pending board claim as proved absent and blocks the task
+  with ``mail_capability_unavailable``, and a read-only pre-claim fast-fail
+  keeps a closed seam from claiming an attempt at all. On the communications
+  path a read-only fast-fail before publication turns a closed seam into a
+  visible question with nothing published; the check itself runs in the sealed
+  preparation guard after its reservation write. If the seam closes between
+  that fast-fail and the guard, the guard refuses (no job, lease, inference or
+  contact) but the already published source task is closed as
+  ``source_preparation_failed`` with the seam code and a question naming it;
+  the one-shot producer does not re-run that entry;
 * the governed Gmail metadata watch scan (``seraph.scheduler.v1``): inside the
   transaction that reserves and claims the occurrence. A refusal rolls the
   occurrence, claim and run binding back; the scheduled run ends ``blocked``

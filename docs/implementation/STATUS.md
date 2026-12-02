@@ -854,8 +854,11 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
   and Gmail connection sync keep their own domains' owners; since #1367 each is
   admitted by this seam at its own admitting commit (the job insert, the
   occurrence's reserve-and-claim transaction, the sync root insert), with a
-  visible refusal that spends nothing. Reading a synchronized item and the
-  end-of-day report email (SMTP) are not gated;
+  visible refusal that spends nothing. One residual race remains: on the
+  communications path, a seam that closes after a source is published (past
+  the pre-publication fast-fail) is refused in the admission guard but closes
+  that source as `source_preparation_failed` without re-running it. Reading a
+  synchronized item and the end-of-day report email (SMTP) are not gated;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the
@@ -901,7 +904,8 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
   governed due-event observation (`seraph.scheduler.v1`) keep their owners;
   since #1385 each is admitted by this seam at its own admitting commit (the
   job insert, the occurrence's reserve-and-claim transaction), with a visible
-  refusal that spends nothing. The observer's calendar context source and the
+  refusal that spends nothing (the same communications-path residual race as
+  mail applies). The observer's calendar context source and the
   `calendar_scan` job that reads it are #1360's;
 - the Cordis plugin set is still the one fixed `profile.json`.
 

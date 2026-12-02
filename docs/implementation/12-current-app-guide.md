@@ -2239,7 +2239,7 @@ the last step before it (`mail_seam.admission_check`):
 
 | Owner (domain) | Admitting commit | Refusal |
 | --- | --- | --- |
-| WorkBoard reply-draft preparation (`seraph.dispatch.v1`) | the `mail_reply_draft` job's admission insert; for a communications source, after its sealed reservation write in the same guard | the insert and reservation roll back; the pending board claim is discarded as proved absent and the task is blocked (`block_kind` `capability`, reason `mail_capability_unavailable`, retryable). A read-only pre-claim readiness fast-fail keeps a closed seam from claiming an attempt at all |
+| WorkBoard reply-draft preparation (`seraph.dispatch.v1`) | the `mail_reply_draft` job's admission insert; for a communications source, after its sealed reservation write in the same guard | Direct board path: the insert rolls back, the pending board claim is discarded as proved absent and the task is blocked (`block_kind` `capability`, reason `mail_capability_unavailable`, retryable); a read-only pre-claim readiness fast-fail keeps a closed seam from claiming an attempt at all. Communications path: a read-only fast-fail before publication makes a closed seam a plan question (`mail_capability_unavailable`, `review_source`) with nothing published. Residual race: if the seam closes after publication, the guard refuses (no job, lease, inference or contact), but the published source task is closed as `source_preparation_failed` with the seam code and a question naming its job id; the one-shot producer does not re-run that entry |
 | Governed Gmail metadata watch scan (`seraph.scheduler.v1`) | the transaction that reserves and claims the occurrence and binds the scheduled run | no occurrence, claim or run binding is kept; the scheduled run ends `blocked` with `failure_code`, and the job's `background_job_status` row records the block (source `capability_seam`, one audit event per transition) until an admitted occurrence clears it |
 | Gmail connection sync, `POST .../connections/{id}/sync` (`seraph.connections.v1`) | the sync root's admission insert | the typed 503 with `domain`, `state` and `reason`; no root, reservation or cursor change. `POST .../sync/items/{id}` only decrypts the stored page, so it stays with connections and is not gated |
 
@@ -2309,10 +2309,13 @@ under the seam's prefixes.
 **Background owners (#1385).** The WorkBoard meeting-prep source read
 (`seraph.dispatch.v1`) is admitted inside the `calendar_meeting_prep` job's
 admission insert (after the communications reservation write for a
-communications source); a refusal discards the pending board claim as proved
-absent and blocks the task with `calendar_capability_unavailable`, and a
-read-only pre-claim readiness fast-fail keeps a closed seam from claiming an
-attempt. The governed due-event observation (`seraph.scheduler.v1`) is admitted
+communications source). On the direct board path a refusal discards the pending
+board claim as proved absent and blocks the task with
+`calendar_capability_unavailable`, and a read-only pre-claim readiness
+fast-fail keeps a closed seam from claiming an attempt. On the communications
+path a fast-fail before publication makes a closed seam a plan question with
+nothing published; a seam that closes after publication is refused in the
+guard and closes that source as `source_preparation_failed` (not re-run). The governed due-event observation (`seraph.scheduler.v1`) is admitted
 inside the transaction that reserves and claims its occurrence; a refusal keeps
 no occurrence, claim or run binding, ends the scheduled run `blocked` and
 records the job's `background_job_status` block (source `capability_seam`)

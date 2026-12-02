@@ -2386,8 +2386,8 @@ limitation `github_capability_unavailable` and reads stored rows.
 `github_seam.begin()` at the lifespan's start (after every other seam's
 `begin()`), attached last of the capability seams (after the #1334 calendar
 seam) under the booted profile's bundles, refreshed on an operator transition,
-and detached first in the services' outer shutdown step (before the MCP, mail
-and calendar seams). The optional-domain order is browser, observer,
+and detached last in the services' outer shutdown step (after the MCP, mail
+and calendar seams, nested so each one still detaches if an earlier one fails). The optional-domain order is browser, observer,
 channels, documents, sandbox, repository, external-adapters, mail, calendar,
 github. The boot cutover never moves it
 (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin

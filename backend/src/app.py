@@ -1100,13 +1100,6 @@ async def _lifespan_services(app: FastAPI):
                                 finally:
                                     await repository_seam.detach()  # #1328
     finally:
-        # #1335: the GitHub seam, attached last, is detached first of the outer
-        # capability seams; it closes new admission only, admitted work runs on.
-        from src.runtime_plugins.github_seam import github_seam
-        try:
-            await github_seam.detach()
-        except Exception:
-            logging.getLogger(__name__).exception("GitHub capability seam detach failed")
         # #1331: closed before the services stop; it never disconnects a session
         # (the provider-worker shutdown step does), so no admitted call is cut.
         from src.runtime_plugins.external_adapters import external_adapters_seam
@@ -1118,12 +1111,15 @@ async def _lifespan_services(app: FastAPI):
             try:
                 await mail_seam.detach()
             finally:
-                # #1334: the calendar seam is detached last of the capability seams.
+                # #1334: the calendar seam.
                 from src.runtime_plugins.calendar_seam import calendar_seam
-                await calendar_seam.detach()
-                # #1335: the GitHub seam is detached last of the capability seams.
-                from src.runtime_plugins.github_seam import github_seam
-                await github_seam.detach()
+                try:
+                    await calendar_seam.detach()
+                finally:
+                    # #1335: the GitHub seam, attached last, is detached last of the
+                    # capability seams; it closes new admission only.
+                    from src.runtime_plugins.github_seam import github_seam
+                    await github_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection

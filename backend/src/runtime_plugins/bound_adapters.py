@@ -45,7 +45,7 @@ def require_operation_seam(operation: str) -> None:
     """Refuse (``NativeServiceBlocked``) an operation whose capability seam is not active (#1333).
 
     Each seam module lists the operations it admits in ``ADAPTER_OPERATIONS``;
-    the calendar seam (#1334) adds its module to this tuple.
+    the calendar seam (#1334) admits ``calendar.read_events``.
     """
     module = _operation_seam(operation)
     if module is not None:
@@ -53,8 +53,8 @@ def require_operation_seam(operation: str) -> None:
 
 
 def _operation_seam(operation: str):
-    from . import mail_seam
-    return next((module for module in (mail_seam,) if operation in module.ADAPTER_OPERATIONS), None)
+    from . import calendar_seam, mail_seam
+    return next((module for module in (mail_seam, calendar_seam) if operation in module.ADAPTER_OPERATIONS), None)
 
 
 def operation_admission_check(operation: str):

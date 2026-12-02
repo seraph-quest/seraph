@@ -83,7 +83,6 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.calendar.v1": "seraph-capabilities",
     "seraph.github.v1": "seraph-capabilities",
     None: None,
 })
@@ -92,7 +91,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1334": "calendar capability seam",
     "#1335": "GitHub capability seam",
 })
 
@@ -545,6 +543,23 @@ OWNERS = (*OWNERS,
         f"{_LS}mail_seam.detach]": "lifespan_step"}),
 )
 
+OWNERS = (*OWNERS,
+    # #1334 (ADR-036 §5): the calendar capability seam. Every new Calendar
+    # connection verification, consented event read, calendar connection sync,
+    # exact-reschedule identity verification, preview, write and read-only
+    # observation is admitted only while it is active
+    # (``runtime_plugins.calendar_seam``); connections keeps only the credential
+    # references. The observer's calendar context reads are #1360's.
+    *_owned("seraph.calendar.v1", _CAP, {
+        **{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
+            "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},
+        "src.integrations.calendar_reschedule_runtime:run_owned": "background_task",
+        "src.integrations.calendar_controls:_run_control": "thread",
+        f"{_LS}calendar_seam.begin]": "lifespan_step",
+        f"{_LS}calendar_seam.attach]": "lifespan_step",
+        f"{_LS}calendar_seam.detach]": "lifespan_step"}),
+)
+
 GAPS: tuple[Gap, ...] = (
     # #1208: create_app is still constructed by uvicorn and its lifespan; the
     # http-interface plugin constructs it only with the Node entry (#1210) and
@@ -565,13 +580,8 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    # ADR-036 §4 puts calendar and GitHub (and mail, owned above) in seraph-capabilities; these
+    # ADR-036 §4 puts GitHub (and mail and calendar, owned above) in seraph-capabilities; these
     # owned executors are not the connections domain's credential references.
-    *_gap("seraph.calendar.v1", _CAP, "#1334", "calendar reschedule execution has no seam or domain row yet",
-          {**{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
-               "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},
-           "src.integrations.calendar_reschedule_runtime:run_owned": "background_task",
-           "src.integrations.calendar_controls:_run_control": "thread"}),
     *_gap("seraph.github.v1", _CAP, "#1335", "the GitHub CLI reader has no seam or domain row yet",
           {"src.integrations.github_cli:GhCliReader._run": "background_task thread",
            "src.integrations.github_cli:GhCliReader.alocate": "thread"}),

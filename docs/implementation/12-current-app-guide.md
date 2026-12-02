@@ -1529,13 +1529,13 @@ The gaps, by planned owner:
   both `required: false`;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: calendar (#1334) and GitHub (#1335). Since
+- the `seraph-capabilities` seams: GitHub (#1335). Since
   #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
   seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
   #1329 the sandbox, process and tool-package rows of `seraph.sandbox.v1`,
   since #1328 the repository rows of `seraph.repository.v1`, since #1331 the
-  MCP rows of `seraph.external-adapters.v1`, and since #1333 the mail rows of
-  `seraph.mail.v1`.
+  MCP rows of `seraph.external-adapters.v1`, since #1333 the mail rows of
+  `seraph.mail.v1`, and since #1334 the calendar rows of `seraph.calendar.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -1922,8 +1922,9 @@ cockpit-wide interface banner.
 **Not yet built:** the Gmail and Calendar watchers (governed mail watches and
 the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
 executors stay with the scheduler. The #1333 mail seam does not gate the
-governed Gmail metadata watch scan (see the mail seam section); calendar is
-#1334. Owned by `seraph.observer.v1` in
+governed Gmail metadata watch scan (see the mail seam section), and the #1334
+calendar seam does not gate the governed due-event observation schedule (see
+the calendar seam section). Owned by `seraph.observer.v1` in
 the inventory but **not yet gated** (#1360): the calendar context source
 (`gather_calendar`), `ContextManager.refresh` and the lifespan's context-manager
 refresh and mode-loading steps, and the screen retention job (`screen_cleanup`);
@@ -2165,11 +2166,12 @@ restoring the deferred list with the rest of the snapshot. At boot the
 lifespan calls `external_adapters_seam.begin()` before `load_config`, so every
 enabled server is deferred without contact or audit and connected when the seam
 attaches, after browser, documents, sandbox and repository (only the #1333
-mail seam attaches after it). It is detached in the services' outer shutdown
-step, after every other capability seam except mail, which follows it. Its
+mail and #1334 calendar seams attach after it). It is detached in the services'
+outer shutdown step, after every other capability seam except mail and
+calendar, which follow it. Its
 `begin()` is the only one that runs earlier than the others, because it must
 precede `load_config`. The optional-domain order is browser, observer,
-channels, documents, sandbox, repository, external-adapters, mail.
+channels, documents, sandbox, repository, external-adapters, mail, calendar.
 
 **Tool lists.** While the seam is not active the agent (`agent.factory`) and
 specialist (`agent.specialists`) tool lists offer no MCP tool and no MCP
@@ -2194,7 +2196,7 @@ ADR-036 §5. `seraph.mail.v1` is the mail capability seam on the shared #1327
 pattern (`runtime_plugins.capability_seams`): an optional `seraph-capabilities`
 domain that admits new mail work. Its row is added by the additive
 optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1333"`,
-last in the optional order) as its legacy owner, audited, and changes no
+after external-adapters; only the #1334 calendar row follows it) as its legacy owner, audited, and changes no
 existing row. `seraph.connections.v1` keeps only the connection and credential
 references and its own sync service.
 
@@ -2235,15 +2237,80 @@ changes.
 
 **Activation** is the shared seam's: no provider hook (the runtime has no
 process-lifetime start or stop step), closed by `mail_seam.begin()` at the
-lifespan's start (after the other seams' `begin()`), attached last of the
-capability seams (after the #1331 MCP seam) under the booted profile's bundles,
-refreshed on an operator transition, and detached last, after the MCP seam, in
-the services' outer shutdown step. The optional-domain order is browser,
-observer, channels, documents, sandbox, repository, external-adapters, mail. The boot
+lifespan's start (after the other seams' `begin()`, before the #1334 calendar
+seam's), attached after the #1331 MCP seam (only the calendar seam follows it)
+under the booted profile's bundles, refreshed on an operator transition, and
+detached after the MCP seam (before the calendar seam) in the services' outer
+shutdown step. The optional-domain order is browser, observer, channels,
+documents, sandbox, repository, external-adapters, mail, calendar. The boot
 cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
 (`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
 Authority stays with `seraph-trust`: consent, exact approvals, the send-once
 intent, fencing and the audit trail are unchanged.
+
+### Calendar capability seam (#1334)
+
+ADR-036 §5. `seraph.calendar.v1` is the calendar capability seam on the shared
+#1327 pattern (`runtime_plugins.capability_seams`): an optional
+`seraph-capabilities` domain that admits new Calendar work. Its row is added by
+the additive optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`,
+`introduced_by: "1334"`, last in the optional order) as its legacy owner,
+audited, and changes no existing row. `seraph.connections.v1` keeps only the
+connection and credential references.
+
+**Service definition, providers and consumers** (`runtime_plugins/calendar_seam.py`):
+
+| Role | Provider (unchanged Python mechanism) | Admission point |
+| --- | --- | --- |
+| `control` | `calendar_controls.run_control` for `calendar_connection_verify` (`POST /api/calendar/connections/{id}/verify`) | inside the durable job's admission insert (`admit_job`'s `admission_authority_check`, after its last await); an exact replay is answered before it. Connection and consent revocation controls are local data management and are not gated |
+| `read` | `api.calendar.read_consented_events` (`GET /api/calendar/connections/{id}/events`) | no admitting commit (a bounded read with no job, approval or lease): the route gate is its one check, before any provider contact |
+| `read` (sync) | `ConnectionSyncService.synchronize` for the `calendar` provider (`POST /api/calendar/connections/{id}/sync`) | the same in-insert check on the sync root's admission; Gmail sync stays with `seraph.connections.v1` |
+| `reschedule` | `calendar_reschedule_runtime.verify_pair`, `preview`, `observe` | the same in-insert check in `calendar_reschedule_runtime.admit` |
+| `reschedule` (write) | `calendar_reschedule_runtime.execute` | inside the write attempt's paused -> queued transition (`transition_job`'s `queue_authority_check`, after the writer's last await); a refusal leaves the operation paused, its approval unspent, with no lease or contact. Once queued, the pre-write reads, the write-once intent (`claim_intent`, which consumes the approval) and the conditional PATCH run to the end. A write-free fast-fail at entry comes first |
+| Cordis `calendar.read_events` | `read_consented_events` through `connections.invokeBoundAdapter` | inside the governed job's admission insert (`admit_service_job` -> `admit_job`'s `admission_authority_check`), after a write-free fast-fail at entry; the inner read then runs as admitted work and never re-decides |
+
+**Admission semantics** (as the mail, repository and documents seams): the seam
+decides once, as the last step before the commit that admits the work, inside
+that transaction. Nothing checks the seam between the queued write attempt, its
+write-once intent and the Google PATCH. A refusal therefore never spends an
+approval, holds capacity, quarantines anything or leaves an unknown external
+effect. Work past its admitting commit runs to its end even if the seam closes
+later. A read-only observation of an in-doubt write is new work, so it waits
+until the seam is active again; the unknown effect stays recorded meanwhile.
+
+A refused admission is a 503
+`CalendarCapabilityUnavailable("calendar_capability_unavailable")` (a
+`CalendarControlError`) whose route detail also carries `domain`, `state` and
+`reason` (`NativeServiceBlocked("calendar_capability_unavailable")` for Cordis).
+The `/api/calendar/*` and `/api/capabilities/calendar/*` routes answer the
+shared typed 503 through `CapabilitySeamMiddleware`, except every `GET` other
+than the event-list read, connection and reschedule-profile setup and
+revocation, read and reschedule consent create/revoke, the reschedule approval
+decision and cancel, and the routes other domains own: meeting-prep and
+reschedule tasks (`seraph.dispatch.v1`), calendar schedules
+(`seraph.scheduler.v1`) and sync item reads and reconciliation
+(`seraph.connections.v1`) (`EXEMPT_ROUTES`). `/api/governed-schedules` is not
+under the seam's prefixes.
+
+Not gated by this seam: the WorkBoard meeting-prep source read
+(`seraph.dispatch.v1`) and the governed due-event observation schedule
+(`seraph.scheduler.v1`), which contact Google through their own durable owners,
+and the observer's calendar context source (`gather_calendar`) and the
+`calendar_scan` job that reads it (`seraph.observer.v1`, #1360). There are no
+calendar agent tools, so no tool list changes.
+
+**Activation** is the shared seam's: no provider hook (the runtime has no
+process-lifetime start or stop step), closed by `calendar_seam.begin()` at the
+lifespan's start (after the other seams' `begin()`), attached last of the
+capability seams (after the #1333 mail seam) under the booted profile's
+bundles, refreshed on an operator transition, and detached last, after the mail
+seam, in the services' outer shutdown step. The optional-domain order is
+browser, observer, channels, documents, sandbox, repository,
+external-adapters, mail, calendar. The boot cutover never moves it
+(`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+(`runtime/cordis/src/plugins/calendar`) is readiness-only and
+`required: false`. Authority stays with `seraph-trust`: consent, exact
+approvals, the write-once intent, fencing and the audit trail are unchanged.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

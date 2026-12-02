@@ -47,13 +47,16 @@ def _new_seam() -> CapabilitySeam:
 
 # ------------------------------------------------------------------ tables
 
-def test_the_mail_row_is_the_last_optional_capability_seam_in_the_capabilities_bundle():
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[MAIL_DOMAIN] == "1333" and OPTIONAL_DOMAINS[-1] == MAIL_DOMAIN
+def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
+    # Appended after MCP; only the later #1334 calendar seam follows (the order is additive).
+    from src.runtime_plugins.ownership import CALENDAR_DOMAIN
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[MAIL_DOMAIN] == "1333" and OPTIONAL_DOMAINS[-2:] == (MAIL_DOMAIN, CALENDAR_DOMAIN)
     assert MAIL_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[MAIL_DOMAIN] == BUNDLE == mail_seam.bundle
     assert seam(MAIL_DOMAIN) is mail_seam
     assert seam_for_path("/api/capabilities/mail/messages/scan") is mail_seam
-    assert seam_for_path("/api/capabilities/mailbox") is None and seam_for_path("/api/capabilities/calendar/x") is None
+    assert seam_for_path("/api/capabilities/mailbox") is None
+    assert seam_for_path("/api/capabilities/calendar/x") is not mail_seam  # the #1334 calendar seam serves it
     assert MAIL_DOMAIN in next(bundle for bundle in BUNDLES if bundle.name == BUNDLE).domains
     assert not is_pinned_domain(MAIL_DOMAIN) and DOMAIN_PROVIDERS[MAIL_DOMAIN] == "python"
     assert set(PROVIDER_ROLES) == {"read", "reply"}

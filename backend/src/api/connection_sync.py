@@ -17,6 +17,7 @@ def runtime(request: Request) -> ConnectionSyncService:
 async def handle(request: Request, connection_id: str, provider: str, operation: str, *, opaque_id: str | None = None, job_id: str | None = None):
     from src.api import calendar, mail
     from src.integrations.google_calendar import CalendarIntegrationError
+    from src.integrations.calendar_controls import CalendarCapabilityUnavailable
     from src.workflows.job_runtime import DurableJobError
     from src.work_board.repository import BoardError
     operator = mail._operator(request)
@@ -45,6 +46,9 @@ async def handle(request: Request, connection_id: str, provider: str, operation:
             await mail._json_body(request, SyncReadback)
             return await service.read_item(owner, connection_id, str(opaque_id))
         raise RuntimeError("Unsupported connected-source API operation")
+    except CalendarCapabilityUnavailable as exc:
+        # #1334: a refused calendar sync admission names its seam's domain, state and reason.
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc), "recovery_action": exc.recovery_action, **exc.extra}) from exc
     except (GmailReadError, CalendarIntegrationError, BoardError) as exc:
         raise HTTPException(status_code=int(getattr(exc, "status_code", 409)), detail={"code": getattr(exc, "code", "connection_sync_blocked"), "message": str(exc), "recovery_action": getattr(exc, "recovery_action", "reload_connection")}) from exc
     except DurableJobError as exc:

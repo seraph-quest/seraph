@@ -108,6 +108,19 @@ class CalendarControlError(RuntimeError):
         super().__init__(str(message)[:500])
 
 
+class CalendarCapabilityUnavailable(CalendarControlError):
+    """The calendar capability seam refused new work before it was admitted (#1334).
+
+    Always a 503 with nothing started: no job, lease, approval use, intent or
+    provider contact. ``extra`` names the seam's domain, state and block reason.
+    """
+
+    def __init__(self, message: str, *, recovery_action: str, extra: dict[str, Any]) -> None:
+        super().__init__("calendar_capability_unavailable", message, status_code=503,
+                         recovery_action=recovery_action)
+        self.extra = dict(extra)
+
+
 class CalendarControlReconciliationRequired(CalendarControlError):
     def __init__(self, message: str = "Calendar control requires reconciliation") -> None:
         super().__init__(
@@ -707,7 +720,7 @@ async def _prior_control(request: CalendarControlRequest, *, input_digest: str, 
     return job
 
 
-async def _admit_control(spec: DurableJobSpec) -> Mapping[str, Any]:
+async def _admit_control(spec: DurableJobSpec, *, admission_authority_check=None) -> Mapping[str, Any]:
     """Admit a control, retrying only the known placeholder-session race.
 
     ``DurableJobRepository`` creates a redacted ``Session`` placeholder while
@@ -721,7 +734,9 @@ async def _admit_control(spec: DurableJobSpec) -> Mapping[str, Any]:
 
     for attempt in range(3):
         try:
-            return await durable_job_repository.admit_job(spec)
+            if admission_authority_check is None:
+                return await durable_job_repository.admit_job(spec)
+            return await durable_job_repository.admit_job(spec, admission_authority_check=admission_authority_check)
         except IntegrityError as exc:
             if "sessions.id" not in str(exc) or attempt >= 2:
                 raise
@@ -801,8 +816,15 @@ async def _run_control(request: CalendarControlRequest, execute: ControlExecutor
         raise CalendarControlReconciliationRequired(
             "The same Calendar control key is already pending or requires reconciliation"
         )
+    # #1334: a verification contacts Google, so the calendar capability seam
+    # decides inside its admission insert (the last step before it commits);
+    # the exact replay above is answered before it. Revocations are local data
+    # management and keep running while the seam is down.
+    admission_check = None
+    if request.operation == CONTROL_VERIFY:
+        from src.runtime_plugins.calendar_seam import admission_check
     try:
-        admission = await _admit_control(spec)
+        admission = await _admit_control(spec, admission_authority_check=admission_check)
     except DurableJobAdmissionDenied as exc:
         raise CalendarControlError(
             "calendar_control_admission_blocked",
@@ -1100,6 +1122,7 @@ __all__ = [
     "CONTROL_VERIFY",
     "CONTROL_REVOKE_CONNECTION",
     "CONTROL_REVOKE_CONSENT",
+    "CalendarCapabilityUnavailable",
     "CalendarControlError",
     "CalendarControlExecution",
     "CalendarControlLease",

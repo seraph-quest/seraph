@@ -133,7 +133,10 @@ async def admit(operator, *, kind, request_uuid, goal_id, goal_revision, inputs,
         priority=priority, resource_claims=("calendar-write",), declared_authority=declared,
         deadline_at=deadline, max_attempts=1, max_outstanding_jobs=1,
         run_fingerprint=digest(inputs), budget_microusd=0, budget_digest=digest({"budget_microusd": 0}))
-    admitted = await durable_job_repository.admit_job(spec)
+    # #1334: the calendar capability seam decides inside the admission insert, the
+    # last step before it commits; the exact replay above is answered before it.
+    from src.runtime_plugins.calendar_seam import admission_check
+    admitted = await durable_job_repository.admit_job(spec, admission_authority_check=admission_check)
     # Preserve the generic redacted argument projection. Bind this fixed,
     # body-free input on the SAME canonical run before it can be queued.
     async with writer() as db:
@@ -170,10 +173,11 @@ async def get_run(operator, ident, *, db=None):
     return run
 
 
-async def claim(operator, admitted, *, continuation=False):
+async def claim(operator, admitted, *, continuation=False, queue_check=None):
     ident = admitted["job_id"]
     queued = await durable_job_repository.queue_job(ident,
-        expected_state=admitted["status"], expected_revision=admitted["revision"])
+        expected_state=admitted["status"], expected_revision=admitted["revision"],
+        **({} if queue_check is None else {"queue_authority_check": queue_check}))
     owner = "calendar-reschedule-worker:" + uuid.uuid4().hex
     claimed = await durable_job_repository.claim_job(ident, owner=owner, lease_seconds=120,
         expected_revision=queued["revision"], continue_existing_attempt=continuation)
@@ -742,19 +746,26 @@ async def decide(operator,ident, *, decision,expected_digest):
 
 
 async def execute(operator,ident,**boundary):
+    """#1334: the write attempt is admitted by its paused -> queued transition; the calendar
+    seam decides inside that writer, after its last await. A refusal leaves the operation
+    paused, its approval unspent, no lease and no contact. Once queued, the pre-write reads,
+    the write-once intent and the conditional PATCH run to the end whatever the seam says.
+    The entry check is only a fast-fail with no side effect."""
     original=await get_run(operator,ident)
     if original.status!="paused" or state(original).get("intent"): return await snapshot(operator,ident)
     async with session() as db:
         await authority(db,operator,await get_run(operator,ident,db=db))
         approved=await db.get(ApprovalRequest,state(original)["preview"]["approval_id"])
         if approved is None or approved.status!="approved": fail("approval_required")
+    from src.runtime_plugins.calendar_seam import admission_check as queue_check, require as require_calendar_seam
+    require_calendar_seam()  # fast-fail only: nothing has been written yet
     ref=state(original)["private_artifacts"]["preview"]
     private=await asyncio.to_thread(read_private_draft,ref["path"],ref["digest"])
     frozen=private["frozen"]; validate_resource(frozen)
     staged,typed=await stage_source(operator,arguments(original)["source"]["task_id"])
     if staged!=arguments(original)["source"] or typed["new_start"]!=frozen["resource"]["start"] or typed["new_end"]!=frozen["resource"]["end"]: fail("task_input_changed")
     proposed_times(frozen["resource"]["start"],frozen["resource"]["end"])
-    lease=await claim(operator,_serialize(original),continuation=True); contacts=Contacts(operator,lease)
+    lease=await claim(operator,_serialize(original),continuation=True,queue_check=queue_check); contacts=Contacts(operator,lease)
     try:
         run=await get_run(operator,ident); credentials=await stage_credentials(operator,run)
         async with asyncio.timeout(max(0,(utc(run.deadline_at)-now()).total_seconds())):

@@ -541,7 +541,7 @@ async def test_a_generic_workflow_resume_never_consumes_a_github_approval(client
     # The route does not resolve a GitHub job identity today (it is not a workflow run identity) ...
     response = await client.post(f"/api/workflows/runs/{job_id}/control", headers=ORIGIN,
                                  json={"action": "resume", "operator_context": {"approval_id": approval_id}})
-    assert response.status_code in {404, 409}, response.text
+    assert response.status_code == 404 and response.json()["detail"] == "workflow_run_not_found", response.text
     # ... and its typed control refuses one anyway (as Forgejo's), before any identity check or transition.
     from fastapi import HTTPException
     from src.api import workflows
@@ -608,7 +608,7 @@ class _PacketSession:
         return None
 
 
-def _routine_world(monkeypatch, *, existing_child=None):
+def _routine_world(monkeypatch, *, existing_child=None, real_parent=None):
     """``prepare_publication`` up to its publication step, every collaborator a recording fake."""
     from unittest.mock import AsyncMock
     from src.extensions import github_consent
@@ -634,13 +634,15 @@ def _routine_world(monkeypatch, *, existing_child=None):
         jobs[child_id] = existing_child(invocation)
     packet = SimpleNamespace(status="succeeded", verification_status="passed", goal_id="goal-1", goal_revision=1,
                              dossier_artifact_id="dossier-1", dossier_sha256="a" * 64)
-    install_fake_session(monkeypatch, lambda: _PacketSession(packet))
+    if real_parent is None:
+        install_fake_session(monkeypatch, lambda: _PacketSession(packet))
     calls = {"claim": AsyncMock(return_value=running), "admit_child": AsyncMock(), "transition": AsyncMock()}
     monkeypatch.setattr(service, "_routine", AsyncMock())
     monkeypatch.setattr(service, "_require_active_routine", AsyncMock())
     monkeypatch.setattr(service, "_package_readback", lambda *_args: {"status": "active", "digest": "pkg"})
     monkeypatch.setattr(service, "_version", AsyncMock(return_value=SimpleNamespace(source_provenance_json="{}")))
-    monkeypatch.setattr(service, "_claim_parent_for_recovery", calls["claim"])
+    if real_parent is None:
+        monkeypatch.setattr(service, "_claim_parent_for_recovery", calls["claim"])
     monkeypatch.setattr(service, "_admit_child_job", calls["admit_child"])
     monkeypatch.setattr(service, "_persist_adopted_publication_checkpoints",
                         AsyncMock(side_effect=lambda latest, child, **_kwargs: (latest, child)))
@@ -652,16 +654,20 @@ def _routine_world(monkeypatch, *, existing_child=None):
     monkeypatch.setattr(routines.GitHubFollowthroughService, "_prepare_job_response",
                         AsyncMock(return_value={"status": "awaiting_approval"}))
 
+    request = routines.RoutinePublicationRequest(title="Observed", body="Observed deadline")
+    if real_parent is not None:
+        # The parent, its reclaim and every transition are the real durable ledger.
+        return service, request, calls, child_id, {**parent, "invocation_uuid": invocation, "packet": packet}
+
     async def get_job(job_id):
         return jobs.get(job_id)
     monkeypatch.setattr(routines.durable_job_repository, "get_job", get_job)
     monkeypatch.setattr(routines.durable_job_repository, "transition_job", calls["transition"])
-    request = routines.RoutinePublicationRequest(title="Observed", body="Observed deadline")
     return service, request, calls, child_id
 
 
 @pytest.mark.asyncio
-async def test_a_closed_seam_refuses_a_routine_publication_before_its_child_and_hands_the_parent_back(monkeypatch):
+async def test_a_closed_seam_refuses_a_routine_publication_before_any_reclaim_or_child(monkeypatch):
     from src.workflows.routines import RoutineError
     service, request, calls, _child = _routine_world(monkeypatch)
     github_seam.begin()
@@ -669,10 +675,86 @@ async def test_a_closed_seam_refuses_a_routine_publication_before_its_child_and_
         await service.prepare_publication("routine-1", "routine-parent", request, owner_principal_id="principal-1",
                                           owner_session_id="session-1", external_mutation_granted=True)
     assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+    calls["claim"].assert_not_awaited()
     calls["admit_child"].assert_not_awaited()
-    [transition] = calls["transition"].await_args_list
-    assert transition.args == ("routine-parent", "blocked")
-    assert transition.kwargs["reason"] == UNAVAILABLE_CODE and transition.kwargs["fencing_token"] == 9
+    calls["transition"].assert_not_awaited()
+
+
+async def _blocked_routine_parent(world):
+    """A real routine_invocation parent in the durable ledger, claimed once and blocked."""
+    from src.db.engine import get_session
+    from src.db.models import GuardianDecisionPacket
+    from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec, durable_job_repository
+    packet = world["packet"]
+    async with get_session() as session:
+        session.add(GuardianDecisionPacket(
+            id="packet-1", source_watch_id="watch-1", watch_id="watch-1", goal_id=packet.goal_id,
+            goal_revision=1, run_identity="watch-run", status="succeeded", verification_status="passed",
+            dossier_artifact_id=packet.dossier_artifact_id, dossier_sha256=packet.dossier_sha256))
+    authority = {**world["declared_authority"], "principal": "principal-1", "owner_kind": "user"}
+    admitted = await durable_job_repository.admit_job(DurableJobSpec(
+        identity=DurableJobIdentity(job_id="routine-parent", owner_kind="user", owner_principal_id="principal-1",
+                                    job_kind="routine_invocation", capability_version="1",
+                                    idempotency_scope="routine-invocation", idempotency_key=world["invocation_uuid"]),
+        inputs={"routine_id": "routine-1"}, session_id="session-1", operator_session_id="session-1",
+        goal_id=None, goal_revision=None, plan_revision=None, priority=50, declared_authority=authority,
+        max_attempts=4))
+    queued = await durable_job_repository.queue_job("routine-parent", expected_revision=admitted["revision"])
+    claimed = await durable_job_repository.claim_job("routine-parent", owner="routine:routine-parent",
+                                                     expected_revision=queued["revision"], lease_seconds=120)
+    lease = claimed["lease"]
+    return await durable_job_repository.transition_job(
+        "routine-parent", "blocked", owner=lease["owner"], fencing_token=lease["fencing_token"],
+        expected_revision=claimed["revision"], reason="awaiting_publication")
+
+
+async def _parent_counters():
+    from src.db.engine import get_session
+    async with get_session() as session:
+        run = (await session.execute(select(WorkflowRunState).where(
+            WorkflowRunState.run_identity == "routine-parent"))).scalars().one()
+        return run.status, run.attempt_count, run.revision, run.fencing_token, run.lease_owner
+
+
+@pytest.mark.asyncio
+async def test_a_routine_refusal_spends_no_attempt_of_the_real_parent(db, monkeypatch):
+    """Review B2: the refusal comes before the real ``_claim_parent_for_recovery``, which would
+    queue and claim the parent and so spend one of its attempts. Reopened, the same step does
+    reclaim it (one attempt), so the counters below are the real ones."""
+    from src.workflows import routines
+    from src.workflows.routines import RoutineError
+    await _seed()
+    service, request, calls, _child, world = _routine_world(monkeypatch, real_parent=True)
+    await _blocked_routine_parent(world)
+    real_get_job = routines.durable_job_repository.get_job
+
+    async def get_job(job_id):
+        found = await real_get_job(job_id)
+        if job_id == "routine-parent" and found is not None:
+            # The watch readback checkpoint the publication step reads (provenance only).
+            return {**found, "goal_id": "goal-1", "goal_revision": 1,
+                    "checkpoints": world["checkpoints"]}
+        return {"status": "succeeded"} if job_id == "m1" else found
+    monkeypatch.setattr(routines.durable_job_repository, "get_job", get_job)
+    before = await _parent_counters()
+    assert before[0] == "blocked" and before[1] == 1
+    github_seam.begin()
+    for _ in range(5):  # more refusals than the parent has attempts
+        with pytest.raises(RoutineError) as refused:
+            await service.prepare_publication("routine-1", "routine-parent", request,
+                                              owner_principal_id="principal-1", owner_session_id="session-1",
+                                              external_mutation_granted=True)
+        assert refused.value.code == UNAVAILABLE_CODE
+    assert await _parent_counters() == before
+    calls["admit_child"].assert_not_awaited()
+    # Reopened: the real reclaim runs (one attempt), then the child admission is reached.
+    await _reopen()
+    calls["admit_child"].side_effect = RuntimeError("stop after the reclaim")
+    with pytest.raises(RuntimeError, match="stop after the reclaim"):
+        await service.prepare_publication("routine-1", "routine-parent", request, owner_principal_id="principal-1",
+                                          owner_session_id="session-1", external_mutation_granted=True)
+    status, attempts, *_rest = await _parent_counters()
+    assert (status, attempts) == ("running", 2)
 
 
 @pytest.mark.asyncio

@@ -884,9 +884,10 @@ consumption with it, so the approval stays approved and unspent with no lease,
 reservation, intent or contact). The login check, enable, source sync and item
 re-read admit nothing durable before their GitHub read and are refused at
 entry, before any `gh` start or request. A WorkBoard GitHub task's first
-admission and a routine's publication step (before its publication child; an
-adoption of an already-admitted publication is not refused) fast-fail before
-admitting their own work. The approval of a GitHub publication is consumed only
+admission and a routine's publication step (decided read-only before the parent
+is reclaimed, so a refusal spends none of its attempts; an adoption of an
+already-admitted publication is not refused) fast-fail before admitting their
+own work. The approval of a GitHub publication is consumed only
 through that seam-admitted transition: the job ledger refuses any other
 awaiting_approval -> queued transition of a `github_followthrough_v1` job, and
 the generic workflow controls refuse the kind (as Forgejo's). When the seam is
@@ -910,8 +911,8 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
   and stay open as recovery;
 - a guardian routine invocation that is already admitted treats a not yet
   admitted publication as new GitHub work: while the seam is down that step is
-  refused before its child is admitted and the reclaimed parent is handed back
-  blocked (`github_capability_unavailable`), to resume once the seam is active;
+  refused (`github_capability_unavailable`) before the parent is reclaimed, with
+  nothing written, and the invocation waits unchanged until the seam is active;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the

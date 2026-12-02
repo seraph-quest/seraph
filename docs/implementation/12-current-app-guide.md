@@ -2285,11 +2285,12 @@ Write-free fast-fails come first where a caller would otherwise admit its own
 work around a refused publication: a WorkBoard `work.github-followthrough.v1`
 task's first admission returns blocked (`github_capability_unavailable`,
 `restore_github_capability`) with no root, and a guardian routine's publication
-step is refused right before it admits the publication child (a recovery that
-only adopts an already-admitted publication is not refused); the reclaimed
-parent is handed back blocked with `github_capability_unavailable`, which the
-child results also carry. The in-transaction checks above remain the race
-backstop for both.
+step is refused, read-only, before the parent is reclaimed, so a refusal writes
+nothing and spends none of the parent's attempts; a recovery that only adopts an
+already-admitted publication (an existing child whose prepared or adoption
+checkpoint names an existing M3 job) is not refused. Child results carry the
+typed `github_capability_unavailable` code. The in-transaction checks above
+remain the race backstop for both.
 
 A publication's approval is consumed only by that seam-admitted transition. The
 job ledger fails closed: `transition_job` refuses an awaiting_approval -> queued

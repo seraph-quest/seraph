@@ -59,9 +59,9 @@ that commit's transaction where it has one:
 
 Write-free fast-fails come first where a caller would otherwise admit its own
 work around a refused publication: a WorkBoard GitHub task's first admission
-(blocked with no root) and a guardian routine's publication step (right before
-it admits the publication child; adopting an already-admitted one is never
-refused, and the reclaimed parent is handed back blocked).
+(blocked with no root) and a guardian routine's publication step (decided
+read-only before the parent is reclaimed, so no attempt is spent; adopting an
+already-admitted publication is never refused).
 
 The approval is consumed only through that seam-admitted transition:
 ``transition_job`` refuses any other awaiting_approval -> queued transition of

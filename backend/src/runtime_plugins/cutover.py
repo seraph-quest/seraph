@@ -104,7 +104,7 @@ register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v
 register_cutover_domain("seraph.settings.v1")
 register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
 register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
-# ADR-036 §5 capability seams (#1327 browser, #1330 documents, #1331 MCP external adapters, #1333 mail, #1335 GitHub): optional capability domains with
+# ADR-036 §5 capability seams (#1327 browser, #1330 documents, #1331 MCP external adapters, #1333 mail, #1334 calendar, #1335 GitHub): optional capability domains with
 # no prerequisite. Operator-only like the interfaces: a Cordis-owned seam serves
 # only while the running child proves its plugin, so an automatic boot cutover
 # would let a stale or crashed child switch the capability off unasked. The
@@ -121,6 +121,7 @@ register_cutover_domain("seraph.sandbox.v1")  # #1329
 register_cutover_domain("seraph.repository.v1")  # #1328
 register_cutover_domain("seraph.external-adapters.v1")
 register_cutover_domain("seraph.mail.v1")  # #1333
+register_cutover_domain("seraph.calendar.v1")  # #1334
 register_cutover_domain("seraph.github.v1")  # #1335
 
 
@@ -215,6 +216,8 @@ OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "sera
                                    "seraph.external-adapters.v1",
                                    # #1333 capability seam.
                                    "seraph.mail.v1",
+                                   # #1334 capability seam.
+                                   "seraph.calendar.v1",
                                    # #1335 capability seam.
                                    "seraph.github.v1"})
 

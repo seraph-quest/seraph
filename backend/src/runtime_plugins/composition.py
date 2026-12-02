@@ -103,6 +103,8 @@ BUILD_FILES = (
     'src/plugins/external_adapters/index.ts',
     'src/contracts/mail.ts',
     'src/plugins/mail/index.ts',
+    'src/contracts/calendar.ts',
+    'src/plugins/calendar/index.ts',
     'src/contracts/github.ts',
     'src/plugins/github/index.ts',
     'dist/src/bootstrap.js',
@@ -183,6 +185,8 @@ BUILD_FILES = (
     'dist/src/plugins/external_adapters/index.js',
     'dist/src/contracts/mail.js',
     'dist/src/plugins/mail/index.js',
+    'dist/src/contracts/calendar.js',
+    'dist/src/plugins/calendar/index.js',
     'dist/src/contracts/github.js',
     'dist/src/plugins/github/index.js',
 )
@@ -195,6 +199,7 @@ KNOWN_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'seraph
                  'seraph.repository.v1',
                  'seraph.external-adapters.v1',
                  'seraph.mail.v1',
+                 'seraph.calendar.v1',
                  'seraph.github.v1')
 
 

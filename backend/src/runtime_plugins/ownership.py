@@ -67,6 +67,8 @@ DOCUMENTS_DOMAIN = "seraph.documents.v1"
 EXTERNAL_ADAPTERS_DOMAIN = "seraph.external-adapters.v1"
 # #1333: the mail capability seam.
 MAIL_DOMAIN = "seraph.mail.v1"
+# #1334: the calendar capability seam.
+CALENDAR_DOMAIN = "seraph.calendar.v1"
 # #1335: the GitHub execution capability seam.
 GITHUB_DOMAIN = "seraph.github.v1"
 # The optional adapter interfaces (#1209, design #1026 §2): the observer
@@ -88,6 +90,7 @@ OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     REPOSITORY_DOMAIN: "1328",
     EXTERNAL_ADAPTERS_DOMAIN: "1331",
     MAIL_DOMAIN: "1333",
+    CALENDAR_DOMAIN: "1334",
     GITHUB_DOMAIN: "1335",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
@@ -99,6 +102,7 @@ CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                            REPOSITORY_DOMAIN,  # #1328
                            EXTERNAL_ADAPTERS_DOMAIN,  # #1331
                            MAIL_DOMAIN,  # #1333
+                           CALENDAR_DOMAIN,  # #1334
                            GITHUB_DOMAIN)  # #1335
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):

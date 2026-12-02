@@ -33,6 +33,7 @@ import { createPlugin as sandbox } from "./sandbox/index.js";
 import { createPlugin as repository } from "./repository/index.js";
 import { createPlugin as external_adapters } from "./external_adapters/index.js";
 import { createPlugin as mail } from "./mail/index.js";
+import { createPlugin as calendar } from "./calendar/index.js";
 import { createPlugin as github } from "./github/index.js";
 import { createPlugin as goal_plan } from "../providers/goal-plan.js";
 import { createPlugin as guardian_research } from "./research/guardian.js";
@@ -71,6 +72,7 @@ export const SERVICE_KEYS = [
   "seraphRepository",
   "seraphExternalAdapters",
   "seraphMail",
+  "seraphCalendar",
   "seraphGitHub",
 ] as const;
 /** Literal registry order. ``digests`` are the reviewed per-plugin build digests. */
@@ -109,6 +111,7 @@ export function servicePlugins(client: ScopedRequestClient, digests: Readonly<Re
   "seraph.repository.v1": repository(client),
   "seraph.external-adapters.v1": external_adapters(client),
   "seraph.mail.v1": mail(client),
+  "seraph.calendar.v1": calendar(client),
   "seraph.github.v1": github(client),
 } as const; }
 const invokers: {[M in ServiceMethod]: (ctx: Context, input: Input<ServiceMethod>) => Promise<Result<ServiceMethod>>} = {

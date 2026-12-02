@@ -122,12 +122,13 @@ _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not 
 def test_every_subset_of_optional_rows_converges_in_one_run_and_a_second_adds_nothing(tmp_path, config):
     from itertools import combinations
     if config == "real":
-        # #1330, #1329, #1328, #1331, #1333 and #1335 test their introductions directly (each domain doubles the
+        # #1330, #1329, #1328, #1331, #1333, #1334 and #1335 test their introductions directly (each domain doubles the
         # subsets here), so the real run stays at the 8 subsets of browser, observer and channels.
-        from src.runtime_plugins.ownership import (DOCUMENTS_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, GITHUB_DOMAIN, MAIL_DOMAIN,
+        from src.runtime_plugins.ownership import (CALENDAR_DOMAIN, DOCUMENTS_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, GITHUB_DOMAIN,
+                                                   MAIL_DOMAIN,
                                                    REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
         direct = (DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN,
-                  GITHUB_DOMAIN)
+                  CALENDAR_DOMAIN, GITHUB_DOMAIN)
         base = (*PRE_OPTIONAL_DOMAINS, *direct)
         additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items() if domain not in direct}
         assert len(additive) == 3

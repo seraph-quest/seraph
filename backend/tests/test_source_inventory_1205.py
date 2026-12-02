@@ -59,10 +59,10 @@ def test_every_gap_cites_a_tracked_issue():
 
 _OWNER = inventory.Owner("src.pkg.mod:Thing", frozenset({"lifecycle_method"}), "seraph.memory.v1",
                          "seraph-domains", "python", False)
-# A planned seam that is still a gap (#1208 made seraph.http.v1 a domain and #1209 the observer, so the planted
-# gap moved to the GitHub seam, and #1335 made that a domain, so it moved to the calendar seam).
-_GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.calendar.v1", "seraph-capabilities",
-                     "python", False, "#1334", "one line")
+# A gap of the one planned target left (#1208 made seraph.http.v1 a domain, #1209 the observer, and the
+# #1334 calendar and #1335 GitHub seams the last planned capability seams): the composition bootstrap
+# itself (``None``, bundle ``None``), owned by the #1211 legacy-composition retirement.
+_GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), None, None, "python", False, "#1211", "one line")
 
 
 @pytest.mark.parametrize(("row", "problem"), [
@@ -76,6 +76,8 @@ _GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), "seraph.calenda
     (dataclasses.replace(_OWNER, shapes=frozenset({"teleport"})), "shape_unknown"),
     (dataclasses.replace(_OWNER, key="no-colon"), "key_invalid"),
     (dataclasses.replace(_GAP, bundle="seraph-cockpit"), "gap_bundle_mismatch"),
+    # A gap of a seam that is no longer planned (a domain now, or never one) is refused.
+    (dataclasses.replace(_GAP, target="seraph.nonesuch.v1"), "gap_target_unknown"),
     (dataclasses.replace(_GAP, target="seraph.memory.v1"), "gap_has_owner_domain"),
     (dataclasses.replace(_GAP, owner="#9999"), "gap_owner_unknown"),
     (dataclasses.replace(_GAP, owner="untracked: some seam"), "gap_owner_untracked"),

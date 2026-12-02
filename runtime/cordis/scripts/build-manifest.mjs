@@ -87,6 +87,8 @@ const paths = [
   'src/plugins/external_adapters/index.ts',
   'src/contracts/mail.ts',
   'src/plugins/mail/index.ts',
+  'src/contracts/calendar.ts',
+  'src/plugins/calendar/index.ts',
   'src/contracts/github.ts',
   'src/plugins/github/index.ts',
   'dist/src/bootstrap.js',
@@ -167,6 +169,8 @@ const paths = [
   'dist/src/plugins/external_adapters/index.js',
   'dist/src/contracts/mail.js',
   'dist/src/plugins/mail/index.js',
+  'dist/src/contracts/calendar.js',
+  'dist/src/plugins/calendar/index.js',
   'dist/src/contracts/github.js',
   'dist/src/plugins/github/index.js',
 ];

@@ -124,7 +124,10 @@ async def admit(operator, *, kind, request_uuid, goal_id, goal_revision, inputs,
         priority=priority, resource_claims=("mail-read",), declared_authority=declared,
         deadline_at=now()+timedelta(seconds=120), max_attempts=1, max_outstanding_jobs=1,
         run_fingerprint=digest(inputs), budget_microusd=0, budget_digest=digest({"budget_microusd": 0}))
-    admitted = await durable_job_repository.admit_job(spec)
+    # #1333: the mail capability seam decides inside the admission insert, the
+    # last step before it commits; the exact replay above is answered before it.
+    from src.runtime_plugins.mail_seam import admission_check
+    admitted = await durable_job_repository.admit_job(spec, admission_authority_check=admission_check)
     # Preserve the generic redacted argument projection. Bind this fixed,
     # body-free input on the SAME canonical run before it can be queued.
     async with writer() as db:
@@ -161,10 +164,11 @@ async def get_run(operator, ident, *, db=None):
     return run
 
 
-async def claim(operator, admitted, *, continuation=False):
+async def claim(operator, admitted, *, continuation=False, queue_check=None):
     ident = admitted["job_id"]
     queued = await durable_job_repository.queue_job(ident,
-        expected_state=admitted["status"], expected_revision=admitted["revision"])
+        expected_state=admitted["status"], expected_revision=admitted["revision"],
+        **({} if queue_check is None else {"queue_authority_check": queue_check}))
     owner = "mail-reply-worker:" + uuid.uuid4().hex
     claimed = await durable_job_repository.claim_job(ident, owner=owner, lease_seconds=120,
         expected_revision=queued["revision"], continue_existing_attempt=continuation)
@@ -644,9 +648,17 @@ async def decide(operator, ident, *, decision, expected_digest):
     return await snapshot(operator, ident)
 
 
-async def execute(operator, ident, *, report=None, **boundary):
+async def execute(operator, ident, *, report=None, seam_admitted=False, **boundary):
     """``report`` (optional) learns whether THIS call claimed the send-once intent and under
-    which fence, so a caller never mistakes another caller's send for its own (#1092)."""
+    which fence, so a caller never mistakes another caller's send for its own (#1092).
+
+    #1333: the send attempt is admitted by its paused -> queued transition; the mail
+    seam decides inside that writer, after its last await. A refusal leaves the reply
+    paused, its approval unspent, no lease and no contact. Once queued, the pre-send
+    reads, the send-once intent and the POST run to the end whatever the seam says.
+    The entry check is only a fast-fail with no side effect. A caller whose own commit
+    admitted the send under the seam (the Cordis governed job) passes
+    ``seam_admitted=True``."""
     original = await get_run(operator, ident)
     if original.status != "paused" or state(original).get("intent"):
         return await snapshot(operator, ident)  # Receipt-first replay, never another POST.
@@ -655,11 +667,18 @@ async def execute(operator, ident, *, report=None, **boundary):
         approval = await db.get(ApprovalRequest, state(original)["preview"]["approval_id"])
         if approval is None or approval.status != "approved":
             fail("approval_required")
+    if not seam_admitted:
+        from src.runtime_plugins.mail_seam import require as require_mail_seam
+        require_mail_seam()  # fast-fail only: nothing has been written yet
     # Stage the actual immutable encrypted preview before claiming any writer.
     ref = state(original)["private_artifacts"]["preview"]
     private = await asyncio.to_thread(read_private_draft, ref["path"], ref["digest"])
     validate_resource(private["frozen"])
-    lease = await claim(operator, _serialize(original), continuation=True)
+    if seam_admitted:
+        queue_check = None
+    else:
+        from src.runtime_plugins.mail_seam import admission_check as queue_check
+    lease = await claim(operator, _serialize(original), continuation=True, queue_check=queue_check)
     contacts = Contacts(operator, lease)
     try:
         run = await get_run(operator, ident)

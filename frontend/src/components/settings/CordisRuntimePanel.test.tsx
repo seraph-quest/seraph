@@ -233,3 +233,90 @@ it("holds the chat rollback for an invalid inventory row too", async () => {
   expect(posts()).toEqual([]);
   confirm.mockRestore();
 });
+it("shows the scheduler and dispatch lifecycle with owner, epoch, fix and blocked jobs (#1025)", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot,
+    scheduler_runtime: { domain: "seraph.scheduler.v1", state: "blocked", reason: "cordis_host_unavailable",
+      recovery: "Start the Cordis runtime.", owner: "cordis", owner_epoch: 2, owner_state: "ready", inflight: 0,
+      blocked_jobs: [{ job_id: "goal_check", reason: "cordis_host_unavailable", status: "blocked" }], secret_path: "/private" },
+    dispatch_runtime: { domain: "seraph.dispatch.v1", state: "active", reason: null, recovery: null, owner: "legacy",
+      owner_epoch: 1, live_workers: 0, last_transition: { status: "failed", target: "cordis", reason: "composition_boot_proof_missing" } } }));
+  render(<CordisRuntimePanel />);
+  const list = await screen.findByRole("list", { name: "Scheduler and dispatch lifecycle" });
+  expect(list).toHaveTextContent("Scheduled work: blocked · cordis_host_unavailable · cordis owner epoch 2 · fix: Start the Cordis runtime. · blocked jobs: goal_check (cordis_host_unavailable)");
+  expect(list).toHaveTextContent("Task dispatch: active · legacy owner epoch 1 · last transition failed → cordis (composition_boot_proof_missing)");
+  expect(list).not.toHaveTextContent("/private");
+});
+it("shows a malformed lifecycle row as unavailable and lists no stale job blocks beside a disabled scheduler (#1025)", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot,
+    scheduler_runtime: { domain: "seraph.scheduler.v1", state: "disabled", reason: "scheduler_disabled",
+      recovery: "Enable it.", owner: "legacy", owner_epoch: 1, blocked_jobs: [{ job_id: "goal_check", reason: "cordis_host_unavailable" }] },
+    dispatch_runtime: { domain: "seraph.dispatch.v1", state: "running" } }));
+  render(<CordisRuntimePanel />);
+  const list = await screen.findByRole("list", { name: "Scheduler and dispatch lifecycle" });
+  expect(list).toHaveTextContent("Scheduled work: disabled · scheduler_disabled");
+  expect(list).not.toHaveTextContent("goal_check");
+  expect(list).toHaveTextContent("Task dispatch: unavailable · lifecycle_status_unreadable");
+  expect(list).toHaveTextContent("fix: The runtime status for this domain is missing or unreadable");
+});
+it("rolls Cordis-owned interfaces back to legacy in dependency order (#1208)", async () => {
+  const domains = [
+    { domain: "seraph.settings.v1", owner_kind: "cordis", epoch: 2, state: "ready", reason: null, recovery: null },
+    { domain: "seraph.http.v1", owner_kind: "cordis", epoch: 3, state: "ready", reason: null, recovery: null },
+    { domain: "seraph.websocket.v1", owner_kind: "legacy", epoch: 1, state: "ready", reason: null, recovery: null }];
+  vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => String(input).endsWith("/api/runtime/status")
+    ? response({ cordis_runtime: snapshot, runtime_domains: domains }) : response({ transition: {}, domains: [] }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<CordisRuntimePanel />);
+  fireEvent.click(await screen.findByRole("button", { name: "Roll interfaces back to legacy" }));
+  await waitFor(() => expect(vi.mocked(apiFetch).mock.calls.filter(([url]) => String(url).includes("/owner")).length).toBe(2));
+  const moves = vi.mocked(apiFetch).mock.calls.filter(([url]) => String(url).includes("/owner"))
+    .map(([url, init]) => [String(url).split("/domains/")[1], JSON.parse(String((init as RequestInit).body))]);
+  // HTTP depends on settings, so it rolls back first; a legacy-owned WebSocket is not touched.
+  expect(moves).toEqual([
+    ["seraph.http.v1/owner", { target: "legacy", expected_epoch: 3, confirm_domain: "seraph.http.v1" }],
+    ["seraph.settings.v1/owner", { target: "legacy", expected_epoch: 2, confirm_domain: "seraph.settings.v1" }]]);
+});
+it("offers no interface rollback while every interface is legacy-owned", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, runtime_domains: [
+    { domain: "seraph.http.v1", owner_kind: "legacy", epoch: 1, state: "ready", reason: null, recovery: null }] }));
+  render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");
+  expect(screen.queryByRole("button", { name: "Roll interfaces back to legacy" })).toBeNull();
+});
+it("offers the interface rollback in managed mode without a manual refresh (#1208)", async () => {
+  vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => String(input).endsWith("/api/runtime/status")
+    ? response({ runtime_domains: [
+      { domain: "seraph.http.v1", owner_kind: "cordis", epoch: 4, state: "ready", reason: null, recovery: null }] })
+    : response({ transition: {}, domains: [] }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<CordisRuntimePanel managed metadata={{ ...snapshot }} />);
+  // Host state comes from the parent's metadata; only the owner rows were read.
+  expect(await screen.findByText("blocked · node_unsupported")).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "Roll interfaces back to legacy" }));
+  await waitFor(() => expect(vi.mocked(apiFetch).mock.calls.some(([url]) => String(url).endsWith("/seraph.http.v1/owner"))).toBe(true));
+  const move = vi.mocked(apiFetch).mock.calls.find(([url]) => String(url).endsWith("/seraph.http.v1/owner"))!;
+  expect(JSON.parse(String((move[1] as RequestInit).body))).toEqual({ target: "legacy", expected_epoch: 4, confirm_domain: "seraph.http.v1" });
+});
+it("lists optional adapters that are not running with their fix, without blocking the panel (#1209)", async () => {
+  const adapter_runtime = { managed: true, degraded: true, domains: [], adapters: [
+    { adapter: "daemon_ingest", domain: "seraph.observer.v1", label: "Native daemon context and capture ingest",
+      state: "degraded", reason: "cordis_boot_proof_missing", recovery: "Start the Cordis runtime or roll the domain back." },
+    { adapter: "screenshot_folder", domain: "seraph.observer.v1", label: "Screenshot-folder ingest and analysis",
+      state: "active", reason: null, recovery: null },
+    { adapter: "telegram", domain: "seraph.channels.v1", label: "Telegram channel", state: "inactive",
+      reason: "adapter_consent_missing", recovery: "Pair Telegram and grant the telegram_transit consent from Settings." }] };
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, adapter_runtime }));
+  render(<CordisRuntimePanel />);
+  const list = await screen.findByRole("list", { name: "Optional adapters not running" });
+  expect(list).toHaveTextContent("Native daemon context and capture ingest: degraded · cordis_boot_proof_missing");
+  expect(list).toHaveTextContent("fix: Start the Cordis runtime or roll the domain back.");
+  expect(list).toHaveTextContent("Telegram channel: inactive · adapter_consent_missing");
+  expect(list).not.toHaveTextContent("Screenshot-folder");
+  expect(screen.getByText(/Optional adapters are degraded; chat, goals, tasks and settings keep working/)).toBeInTheDocument();
+  expect(screen.getByText("blocked · node_unsupported")).toBeInTheDocument();
+});
+it("shows no adapter list when every optional adapter is active or the status is malformed", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, adapter_runtime: { managed: true, degraded: false,
+    adapters: [{ adapter: "telegram", domain: "seraph.channels.v1", label: "Telegram channel", state: "bogus", reason: null, recovery: null }] } }));
+  render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");
+  expect(screen.queryByRole("list", { name: "Optional adapters not running" })).toBeNull();
+});

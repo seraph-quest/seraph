@@ -48,6 +48,11 @@ TRUST_SERVICES: tuple[TrustService, ...] = (
     TrustService("execution_guard", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("operator_authentication", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("credential_vault", "seraph.vault.v1", "seraph.vault.v1", True, "#1199"),
+    # ADR-036 §1 keeps the Python provider-worker host in the composition
+    # bootstrap, never a transferable plugin. Its owner row (#1208, design
+    # #1026 §2: mandatory, cannot be transferred) is frozen here so that no
+    # cutover entry point can ever hand the worker process to another owner.
+    TrustService("provider_worker_host", "seraph.python-host.v1", "seraph.python-host.v1", True, "#1208"),
 )
 
 PINNED_DOMAINS = frozenset(item.runtime_domain for item in TRUST_SERVICES
@@ -60,8 +65,8 @@ def is_pinned_domain(runtime_domain: str) -> bool:
 
 
 # ADR-036 §5: the bundle each runtime domain ends up in (its 20, plus the
-# vault row #1199 added under §3). Bundles are declared here only; no bundle
-# loader or profile exists yet.
+# vault row #1199 added under §3, the four #1208 interface rows, the
+# capability seam rows and the two #1209 adapter rows).
 DOMAIN_BUNDLES = {
     "seraph.state.v1": TRUST_BUNDLE, "seraph.authority.v1": TRUST_BUNDLE, "seraph.audit.v1": TRUST_BUNDLE,
     "seraph.tasks.v1": TRUST_BUNDLE, "seraph.inference.v1": TRUST_BUNDLE, "seraph.vault.v1": TRUST_BUNDLE,
@@ -72,6 +77,22 @@ DOMAIN_BUNDLES = {
     "seraph.goals.v1": "seraph-domains", "seraph.memory.v1": "seraph-domains", "seraph.artifacts.v1": "seraph-domains",
     "seraph.conversation.v1": "seraph-domains", "seraph.connections.v1": "seraph-domains",
     "seraph.scheduler.v1": "seraph-lifecycle", "seraph.dispatch.v1": "seraph-lifecycle",
+    # #1208 interface domains: the pinned provider host, and the cockpit's
+    # settings, HTTP and WebSocket interfaces (an app bundle a profile may drop).
+    "seraph.python-host.v1": TRUST_BUNDLE,
+    "seraph.settings.v1": "seraph-cockpit", "seraph.http.v1": "seraph-cockpit",
+    "seraph.websocket.v1": "seraph-cockpit",
+    # ADR-036 §5 capability seams (one slice each): browser (#1327), documents (#1330),
+    # MCP external adapters (#1331), mail (#1333).
+    "seraph.browser.v1": "seraph-capabilities", "seraph.documents.v1": "seraph-capabilities",
+    "seraph.external-adapters.v1": "seraph-capabilities", "seraph.mail.v1": "seraph-capabilities",
+    # #1209 optional adapter interfaces (design #1026 §2): the consented-context
+    # edge (ADR-008) and paired channels; app bundles a profile may drop.
+    # Listed in ADR-036 §4 bundle order (channels before edge), as the dump groups them.
+    "seraph.channels.v1": "seraph-channels", "seraph.observer.v1": "seraph-edge",
+    # The sandbox, process and tool-package seam (#1329).
+    "seraph.sandbox.v1": "seraph-capabilities",
+    "seraph.repository.v1": "seraph-capabilities",  # #1328
 }
 
 

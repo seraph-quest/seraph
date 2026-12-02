@@ -767,8 +767,13 @@ async def _prepare_native_flow(
     low_due: bool = False,
     test_sleep_seconds: float = 0.8,
     nested_marker: Path | None = None,
+    first_pass_only: bool = False,
 ):
-    """Publish two real goals/tasks and pause the selected one for approval."""
+    """Publish two real goals/tasks and pause the selected one for approval.
+
+    ``first_pass_only`` returns right after the first dispatcher pass, before its
+    assertions, for a caller that changes what that pass may do (#1328).
+    """
 
     workspace = tmp_path / "workspace"
     workspace.mkdir(mode=0o700, exist_ok=True)
@@ -902,6 +907,9 @@ async def _prepare_native_flow(
 
     dispatcher = WorkBoardDispatcher(repository=repository, session_provider=async_db)
     first = await dispatcher.run_pass()
+    if first_pass_only:
+        return {"dispatcher": dispatcher, "first": first, "high_task_id": high_task_id,
+                "transport_calls": transport_calls, "owner": owner}
     expected_initial_claims = 2 if low_due else 1
     assert first["claimed"] == expected_initial_claims
     assert first["admitted"] == expected_initial_claims

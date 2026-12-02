@@ -165,6 +165,78 @@
       "required": true,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.python-host.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.settings.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.http.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.websocket.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.browser.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.observer.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.channels.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.documents.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.sandbox.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.repository.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.external-adapters.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.mail.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

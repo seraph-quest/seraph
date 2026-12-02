@@ -1338,6 +1338,9 @@ _STABLE_REASON_CODES = frozenset(
         "browser_input_invalid",
         "browser_policy_blocked",
         "browser_runtime_unavailable",
+        "browser_capability_unavailable",
+        "sandbox_capability_unavailable",
+        "repository_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",
@@ -2995,11 +2998,19 @@ class WorkBoardDispatcher:
             await assert_tick_fence(db)
 
     async def run_pass(self) -> dict[str, Any]:
+        from src.runtime_plugins.lifecycle import fenced_step
         observed_at = self.now()
+        # #1025: every maintenance step checks the live dispatch epoch at its
+        # start and, through ``fenced_step``, again inside each of its own
+        # write transactions before they commit. The claim step's writes are
+        # fenced by ``promote/claim/block`` themselves.
         await self._lifecycle_step()
         try:
-            inbox_expired = await expire_inbox_items(limit=20)
-            inbox_repaired = await repair_inbox_dispositions(limit=20)
+            with fenced_step():
+                inbox_expired = await expire_inbox_items(limit=20)
+                inbox_repaired = await repair_inbox_dispositions(limit=20)
+        except LifecycleBlocked:
+            raise
         except Exception:
             # Inbox projection repair is bounded optional reconciliation. A
             # board dispatch pass must remain available when its DB write is
@@ -3008,16 +3019,23 @@ class WorkBoardDispatcher:
             inbox_expired = 0
             inbox_repaired = 0
         await self._lifecycle_step()
-        expired_reviews = await self._expire_review_windows(now=observed_at)
+        with fenced_step():
+            expired_reviews = await self._expire_review_windows(now=observed_at)
         await self._lifecycle_step()
-        await self.recover_expired_near_finance(now=observed_at)
+        with fenced_step():
+            await self.recover_expired_near_finance(now=observed_at)
         await self._lifecycle_step()
-        reconciled = await self.reconcile_pending_attempts(now=observed_at)
+        with fenced_step():
+            reconciled = await self.reconcile_pending_attempts(now=observed_at)
         await self._lifecycle_step()
-        linked_reconciled = await self.reconcile_linked_attempts(now=observed_at)
+        with fenced_step():
+            linked_reconciled = await self.reconcile_linked_attempts(now=observed_at)
         await self._lifecycle_step()
         try:
-            await self._recover_linked_pipelines()
+            with fenced_step():
+                await self._recover_linked_pipelines()
+        except LifecycleBlocked:
+            raise
         except Exception:
             logger.warning("bounded linked pipeline recovery unavailable")
         source = getattr(self.general_tasks, "repository_source_service", None)
@@ -3027,7 +3045,8 @@ class WorkBoardDispatcher:
             try:
                 from src.workflows.repo_repair_stop import close_expired_repository_roots
                 await self._lifecycle_step()
-                await close_expired_repository_roots(source, self.jobs)
+                with fenced_step():
+                    await close_expired_repository_roots(source, self.jobs)
             except LifecycleBlocked:
                 raise
             except Exception:
@@ -4697,6 +4716,10 @@ class WorkBoardDispatcher:
                         await source_pair(db, task, inputs)
                     return None, None
                 if is_tool_package(capability):
+                    # #1329: no tool-package task is claimed while the sandbox seam is down.
+                    from src.runtime_plugins.sandbox_seam import UNAVAILABLE_CODE, sandbox_seam
+                    if sandbox_seam.evaluate() is not None:
+                        return UNAVAILABLE_CODE, "Process and tool-package execution is unavailable"
                     from src.execution.tool_package_profile import inspect_runtime
                     from src.work_board.tool_package_native import pack_binding, runtime_root
                     pack_binding(task)
@@ -6459,6 +6482,15 @@ class WorkBoardDispatcher:
                             else "mail_reply_board_linked"
                         ),
                     )
+                    if _text(task.capability_id) == "engineering.repo-repair.v1":
+                        from src.runtime_plugins.repository_seam import repository_unavailable
+                        if repository_unavailable():
+                            # #1328: the seam's admission decision, the last step
+                            # before the claim. The linked root stays queued with
+                            # nothing claimed, reserved or contacted; recovery
+                            # claims it once the seam is active.
+                            result["deferred"] = True
+                            return result
                     projection = await self.jobs.claim_job(
                         job_id,
                         owner=(
@@ -7215,6 +7247,16 @@ class WorkBoardDispatcher:
                 inputs,
             )
             input_digest = self._direct_input_digest(task, attempt, inputs)
+            from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE as _REPO_UNAVAILABLE
+            from src.runtime_plugins.repository_seam import repository_unavailable
+            if admission_only and repository_unavailable():
+                # #1328: the repository seam is not active; no durable root is
+                # admitted. A root that exists is decided before each claim (the
+                # link-and-claim step below and linked-attempt recovery), so a
+                # claimed root is admitted work and runs to its own end.
+                return {"status": "blocked", "reason_code": _REPO_UNAVAILABLE,
+                    "recovery_action": "restore_repository_capability", "admission_only": False,
+                    "no_learning": True}
             # Keep the declared authority and the board's independently
             # reconstructed digest on one server-owned schema.  The execution
             # deadline remains the requested finite runtime; ``limits`` is the
@@ -7764,6 +7806,13 @@ class WorkBoardDispatcher:
                 "admission_only": False,
             }
         if capability_id == "engineering.repo-change.v1":
+            from src.runtime_plugins.repository_seam import UNAVAILABLE_CODE as _REPO_UNAVAILABLE
+            from src.runtime_plugins.repository_seam import repository_unavailable
+            if repository_unavailable():
+                # #1328: the repository seam is not active; the preview admits no job.
+                return {"status": "blocked", "reason_code": _REPO_UNAVAILABLE,
+                    "recovery_action": "restore_repository_capability", "admission_only": False,
+                    "no_learning": True}
             from src.api.workflows import (
                 RepoChangePreviewRequest,
                 _preview_repo_change_for_operator,
@@ -12115,6 +12164,14 @@ class WorkBoardDispatcher:
                         logger.info("native task %s retains original wait: %s", task.task_id, type(exc).__name__)
                     recovered.append(job_id)
                     continue
+                if _text(task.capability_id) == "engineering.repo-repair.v1" and status in {"accepted", "queued"}:
+                    # #1328: while the repository seam is down a waiting repair root
+                    # (one the seam deferred, or any other) stays untouched; once the
+                    # seam is active it is claimed below as usual.
+                    from src.runtime_plugins.repository_seam import repository_unavailable
+                    if repository_unavailable():
+                        recovered.append(job_id)
+                        continue
                 if _text(task.capability_id) in {"calendar.meeting-prep.v1", "work.mail-reply-draft.v1"}:
                     resume_check = getattr(self.jobs, "inference_precontact_resume_allowed", None)
                     accounting_resume = bool(resume_check is not None and await resume_check(job_id))

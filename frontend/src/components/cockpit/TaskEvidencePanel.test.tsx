@@ -75,8 +75,8 @@ describe("TaskEvidencePanel", () => {
   it("corrects through the existing canonical API before refreshing evidence", async () => {
     render(<TaskEvidencePanel task={task} ownerSessionId="root-a" />);
     await screen.findByText(claim.text);
-    fireEvent.click(screen.getByRole("button", { name: "Correct canonical memory" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Canonical memory correction" }), { target: { value: "Aurora launches October 25" } });
+    fireEvent.click(screen.getByRole("button", { name: "Correct memory" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Memory correction" }), { target: { value: "Aurora launches October 25" } });
     fireEvent.click(screen.getByRole("button", { name: "Save correction" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/memory/corrections"))).toBe(true));
     const correction = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/memory/corrections"))!;

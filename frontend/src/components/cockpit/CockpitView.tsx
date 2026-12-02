@@ -1,6 +1,6 @@
 import { RuntimeOwnerBanner } from "./RuntimeOwnerBanner";
-import { normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
-import type { GuardianRuntimeStatus, RuntimeDomainStatus } from "../../lib/cordisRuntime";
+import { lifecycleRuntimeOrUnavailable, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
+import type { GuardianRuntimeStatus, LifecycleRuntimeStatus, RuntimeDomainStatus } from "../../lib/cordisRuntime";
 import { HomeMethodInspection } from "./HomeMethodInspection";
 import type { HomeTarget } from "../../lib/homeContinuation";
 import { githubCapacityClosure, githubCapacityClosePending, githubCapacityCloseStored, githubCapacityCloseInspection, type GitHubCapacityCloseInspection } from "../../lib/githubReadback";
@@ -98,7 +98,7 @@ import { SeraphPresencePane } from "./SeraphPresencePane";
 import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./seraphPresence";
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
-import { CockpitConversationDock } from "./CockpitConversationDock";
+import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
 import { CockpitPaneMessage } from "./CockpitPaneMessage";
@@ -7485,10 +7485,10 @@ const COCKPIT_WINDOW_HINTS = {
   operatorTimeline: "Browse what Seraph did, why it did it, and what spent budget across user, guardian, workflow, and system activity.",
   interventions: "Recent proactive nudges, delivery outcomes, and feedback signal.",
   workflowTimeline: "Inspect runs, branch from failures, and resume repaired steps.",
-  workBoard: "Coordinate bounded tasks, inspect verified attempts, and recover blocked work.",
+  workBoard: "Start a task, check what was done, and sort out anything stuck.",
   audit: "Durable tool, memory, workflow, and integration events for the current window.",
   trace: "In-flight routing, tool, and error activity while work is happening.",
-  inspector: "Select a run, approval, intervention, or event to inspect details and recovery actions.",
+  inspector: "Pick a run, approval or event to see its details and what you can do next.",
   presence: "Live guardian state mirror.",
   conversation: "Latest replies, pending drafts, and quick thread context for the current session.",
   desktopShell: "Native continuity, queued notifications, and browser-closed follow-up state.",
@@ -7915,11 +7915,11 @@ function normalizeGitHubFollowthrough(
 }
 
 export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [composer, setComposer] = useState("");
   const [runtimeReceipt, setRuntimeReceipt] = useState<RuntimeReceipt | null>(() => loadStoredRuntimeReceipt());
-  const [runtimeOwners, setRuntimeOwners] = useState<{ guardian: GuardianRuntimeStatus | null; domains: RuntimeDomainStatus[] }>(
-    { guardian: null, domains: [] });
+  const [runtimeOwners, setRuntimeOwners] = useState<{ guardian: GuardianRuntimeStatus | null; domains: RuntimeDomainStatus[];
+    lifecycle: LifecycleRuntimeStatus[] }>({ guardian: null, domains: [], lifecycle: [] });
   const [observerState, setObserverState] = useState<ObserverState | null>(null);
   const [auditEvents, setAuditEvents] = useState<CockpitAuditEvent[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
@@ -7969,7 +7969,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       ? { principalId: operatorAuth.principalId, sessionId: operatorAuth.sessionId } : null;
   const attentionNavigation = useAttentionNavigation(attentionOwner);
   const attentionOwnerKey = attentionOwner ? `${attentionOwner.principalId}:${attentionOwner.sessionId}` : null;
-  const [homeInspection, setHomeInspection] = useState<{ ownerKey: string; target: HomeTarget; focusId: string } | null>(null);
+  const [homeInspection, setHomeInspection] = useState<{ ownerKey: string; target: HomeTarget; focusId: string | null } | null>(null);
   const currentHomeInspection = homeInspection?.ownerKey === attentionOwnerKey ? homeInspection : null;
   const selectedGuardianCandidate = guardianSelection?.ownerKey === attentionOwnerKey ? guardianSelection.item : null;
   const setSelectedGuardianCandidate = useCallback((item: GuardianInboxItem | null) => {
@@ -8464,9 +8464,12 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       ? normalizeRuntimeStatus(runtimeStatusResult.payload)
       : null;
     if (runtimeStatusResult.ok && runtimeStatusResult.payload && typeof runtimeStatusResult.payload === "object") {
-      const raw = runtimeStatusResult.payload as { guardian_runtime?: unknown; runtime_domains?: unknown };
+      const raw = runtimeStatusResult.payload as { guardian_runtime?: unknown; runtime_domains?: unknown;
+        scheduler_runtime?: unknown; dispatch_runtime?: unknown };
       setRuntimeOwners({ guardian: normalizeGuardianRuntime(raw.guardian_runtime ?? null),
-        domains: normalizeRuntimeDomains(raw.runtime_domains ?? null) });
+        domains: normalizeRuntimeDomains(raw.runtime_domains ?? null),
+        lifecycle: [lifecycleRuntimeOrUnavailable(raw.scheduler_runtime, "seraph.scheduler.v1"),
+          lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")] });
     }
     if (ownsShellData && runtimeStatusPayload) {
       storeRuntimeReceipt(runtimeStatusPayload);
@@ -8866,9 +8869,12 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     if (isCancelled() || !claimShellDataWrite(generation)) return;
     const runtimeStatusPayload = runtimeStatusResult.ok ? normalizeRuntimeStatus(runtimeStatusResult.payload) : null;
     if (runtimeStatusResult.ok && runtimeStatusResult.payload && typeof runtimeStatusResult.payload === "object") {
-      const raw = runtimeStatusResult.payload as { guardian_runtime?: unknown; runtime_domains?: unknown };
+      const raw = runtimeStatusResult.payload as { guardian_runtime?: unknown; runtime_domains?: unknown;
+        scheduler_runtime?: unknown; dispatch_runtime?: unknown };
       setRuntimeOwners({ guardian: normalizeGuardianRuntime(raw.guardian_runtime ?? null),
-        domains: normalizeRuntimeDomains(raw.runtime_domains ?? null) });
+        domains: normalizeRuntimeDomains(raw.runtime_domains ?? null),
+        lifecycle: [lifecycleRuntimeOrUnavailable(raw.scheduler_runtime, "seraph.scheduler.v1"),
+          lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")] });
     }
     if (runtimeStatusPayload) {
       storeRuntimeReceipt(runtimeStatusPayload);
@@ -14938,7 +14944,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     if (!selectedInspector) {
       return (
         <div className="cockpit-empty">
-          Select a workflow run, approval, intervention, trace row, audit event, or recent output to inspect it here.
+          Pick a run, approval, event or recent result and its details appear here.
         </div>
       );
     }
@@ -16770,7 +16776,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         </div>
       </header>
 
-      <RuntimeOwnerBanner guardian={runtimeOwners.guardian} domains={runtimeOwners.domains} />
+      <RuntimeOwnerBanner guardian={runtimeOwners.guardian} domains={runtimeOwners.domains} lifecycle={runtimeOwners.lifecycle} />
 
       <div className={`cockpit-main-stage ${chatDockOpen ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
         <CockpitSectionNav
@@ -16821,8 +16827,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         <CockpitHome
           active={activeSection === "home"}
           authenticated={Boolean(attentionOwner)}
+          shellPendingApprovals={approvalLoadState === "ready" ? pendingApprovals.length : null}
           owner={attentionOwner}
           focusAttentionId={currentHomeInspection?.focusId ?? attentionNavigation.homeFocusId}
+          onAttentionFocused={() => {
+            // A focus request is used once; later Home re-reads must not move focus again (#1368).
+            setHomeInspection(current => current && current.focusId !== null ? { ...current, focusId: null } : current);
+            attentionNavigation.clearFocus();
+          }}
           onOpenContinuation={(target, item, focusId) => {
             if (!attentionOwner || !attentionOwnerKey) return;
             setHomeInspection({ ownerKey: attentionOwnerKey, target, focusId });
@@ -16878,8 +16890,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           <div className="cockpit-section-header">
             <div>
               <div className="cockpit-eyebrow">INBOX</div>
-              <h2>Guardian decisions</h2>
-              <p>Review verified source changes and route accepted work into the existing board.</p>
+              <h2>Decisions</h2>
+              <p>Things Seraph noticed that need a decision from you.</p>
             </div>
           </div>
           <div className="cockpit-inbox-layout">
@@ -17925,8 +17937,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         {visibleSections.workBoard && (
           <CockpitWorkspaceWindow
             panelId="work_board_pane"
-            title="Work board"
-            meta="bounded operator tasks"
+            title="Tasks"
+            meta="your tasks"
             hint={COCKPIT_WINDOW_HINTS.workBoard}
             showHint={cockpitHintsEnabled}
             minWidth={640}
@@ -18365,7 +18377,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         {visibleSections.inspector && (
           <CockpitWorkspaceWindow
             panelId="inspector_pane"
-            title="Operations inspector"
+            title="Selected item"
             meta={selectedInspector ? selectedInspector.kind : "nothing selected"}
             hint={COCKPIT_WINDOW_HINTS.inspector}
             showHint={cockpitHintsEnabled}
@@ -18402,7 +18414,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               <CockpitWorkspaceWindow
                 panelId="conversation_pane"
                 title="Conversation"
-                meta={activeSession?.title ?? "fresh thread · saved after first reply"}
+                meta={conversationWindowMeta(activeSession)}
                 hint={COCKPIT_WINDOW_HINTS.conversation}
                 showHint={cockpitHintsEnabled}
                 minWidth={360}
@@ -22308,7 +22320,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         <CockpitConversationDock
           open={chatDockOpen}
           onToggle={() => setChatDockOpen(!chatDockOpen)}
-          sessionTitle={activeSession?.title ?? "New thread · saved after first reply"}
+          sessionTitle={activeSession?.title ?? "New chat"}
           sessions={sessions}
           currentSessionId={sessionId}
           onSwitchSession={(id) => {
@@ -22324,7 +22336,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           onOpenApprovals={openApprovalsPane}
           onboarding={onboardingCompleted === false && onSkipOnboarding && !onboardingNoticeDismissed ? (
             <div className="cockpit-dock-banner" role="group" aria-label="Onboarding actions">
-              <span className="cockpit-dock-banner-text">Setup questions are running in this chat.</span>
+              <span className="cockpit-dock-banner-text">Seraph is asking a few questions to get to know you.</span>
               <button type="button" className="cockpit-dock-banner-action" onClick={() => void handleSkipOnboarding()}>
                 Skip onboarding
               </button>

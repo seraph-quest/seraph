@@ -658,7 +658,10 @@ async def test_cancelled_mail_control_stops_before_second_contact_and_never_publ
         async def get_by_idempotency_binding(self, **_kwargs):
             return None
 
-        async def admit_job(self, spec):
+        async def admit_job(self, spec, *, admission_authority_check=None):
+            # #1333: the mail seam decides inside the admission insert.
+            assert admission_authority_check is not None
+            await admission_authority_check(None, None)
             self.job["job_id"] = spec.identity.job_id
             return {"status": "accepted", "revision": 1, "receipt": {}}
 

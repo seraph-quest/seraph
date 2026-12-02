@@ -571,6 +571,44 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
     return route_status
 
 
+async def _capability_runtime_or_unavailable() -> dict:
+    """Capability seam activation (#1327, #1330, #1331, #1333); never fails the status read."""
+    try:
+        from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
+        from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
+        from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
+        from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
+        from src.runtime_plugins.capability_seams import capability_runtime_status
+        return await capability_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Capability runtime status unavailable", exc_info=True)
+        return {"seams": [], "reason": "capability_runtime_status_unavailable"}
+
+
+async def _interface_runtime_or_unavailable() -> dict:
+    """Interface domain activation (#1208); never fails the status read."""
+    try:
+        from src.runtime_plugins.interfaces import interface_runtime_status
+        return await interface_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Interface runtime status unavailable", exc_info=True)
+        return {"managed": None, "cockpit_selected": None, "python_host": None, "domains": [],
+                "reason": "interface_runtime_status_unavailable"}
+
+
+async def _adapter_runtime_or_unavailable() -> dict:
+    """Optional observer and channel adapter activation (#1209); never fails the status read."""
+    try:
+        from src.runtime_plugins.adapters import adapter_runtime_status
+        return await adapter_runtime_status()
+    except Exception:
+        logging.getLogger(__name__).warning("Adapter runtime status unavailable", exc_info=True)
+        return {"managed": None, "degraded": None, "domains": [], "adapters": [],
+                "reason": "adapter_runtime_status_unavailable"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.runtime_plugins.profiles import CompositionProfileInvalid, boot_profile, recovery_text, release_profile
@@ -612,7 +650,13 @@ async def _provider_worker_lifespan(app: FastAPI):
     try:
         await worker.activate()
         async with _lifespan_services(app):
-            yield
+            try:
+                yield
+            finally:
+                # First teardown step, before the services stop (#1024): a
+                # maintenance step still draining is aborted, never turned into
+                # a backup by the holders shutdown is about to close.
+                worker.begin_shutdown()
     finally:
         try:
             mcp_manager.disconnect_all()
@@ -626,7 +670,12 @@ async def _provider_worker_lifespan(app: FastAPI):
                 shutdown_error = exc
             finally:
                 try:
-                    worker.close_gate()
+                    # A running in-process maintenance step (#1024) ends before the
+                    # gate closes and the lease it runs under is released.
+                    try:
+                        await worker.wait_maintenance()
+                    finally:
+                        worker.close_gate()
                 finally:
                     try:
                         await worker.close_state()
@@ -670,9 +719,17 @@ async def _reconcile_operator_auth_mode() -> None:
 @asynccontextmanager
 async def _lifespan_services(app: FastAPI):
     """Start and stop the services; their ``.stop()`` calls run with the gate open."""
+    # #1209: from here until the adapter gate is attached, an optional adapter's job is refused
+    # in this process (the boot window), never admitted by an undecided gate.
+    from src.runtime_plugins.adapters import adapter_gate as _boot_adapter_gate
+    _boot_adapter_gate.begin()
     # The provider worker's activation already ran init_db (#1024), so the
     # #1161 auth-mode reconcile runs here, against the open state gate.
     await _reconcile_operator_auth_mode()
+    # ADR-036 §6 removal path (#1206): log and audit each deprecated or retired
+    # composition env flag this boot still sees set. Best effort; never blocks boot.
+    from src.runtime_plugins.profiles import record_env_base_layer
+    await record_env_base_layer()
     from src.conversation.task_context import TaskContinuityService
     from src.work_board.repository import WorkBoardRepository
     from src.agent.session import session_manager
@@ -809,6 +866,11 @@ async def _lifespan_services(app: FastAPI):
                 import shutil
                 os.makedirs(os.path.dirname(stdio_proxy_config), exist_ok=True)
                 shutil.copy2(default_proxy_config, stdio_proxy_config)
+        # #1331: the MCP external-adapter seam is closed from here until it attaches
+        # below, so loading the config defers every connection (no contact, no audit
+        # noise); the seam connects them once it serves.
+        from src.runtime_plugins.external_adapters import external_adapters_seam
+        external_adapters_seam.begin()
         mcp_manager.load_config(mcp_config)
         extensions_dir = os.path.join(settings.workspace_dir, "extensions")
         os.makedirs(extensions_dir, exist_ok=True)
@@ -844,15 +906,32 @@ async def _lifespan_services(app: FastAPI):
                     await context_manager.refresh()
                 except Exception:
                     logging.getLogger(__name__).warning("Initial context refresh failed", exc_info=True)
-                from src.browser.sessions import profiled_interaction_sessions
+                # #1327: the browser runtime is the seraph.browser.v1 capability seam's
+                # provider; the seam activates it below, after the interface domains.
+                from src.runtime_plugins.browser_seam import browser_seam
+                # #1330: the documents seam gates every new document read, compare and render launch.
+                from src.runtime_plugins.documents import documents_seam
+                # Closed from here until they attach: nothing browser- or document-shaped runs unmanaged.
+                browser_seam.begin()
+                documents_seam.begin()
+                # #1329: the sandbox seam is closed from here too until it attaches.
+                from src.runtime_plugins.sandbox_seam import sandbox_seam
+                sandbox_seam.begin()
+                # #1328: repository work likewise stays closed until its seam attaches.
+                from src.runtime_plugins.repository_seam import repository_seam
+                repository_seam.begin()
+                # #1333: the mail seam admits every new Gmail read, reply verification, preview and send.
+                from src.runtime_plugins.mail_seam import mail_seam
+                mail_seam.begin()
                 try:
-                    await profiled_interaction_sessions.start()
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
                         if settings.cordis_node_path and cordis_host.node_path is None:
                             cordis_host.node_path = Path(settings.cordis_node_path)
                         # Every (re)start reports what Python hosts to the facades (#1024).
                         cordis_host.provider_reports_source = app.state.provider_worker.current_reports
+                        # ... then asks each Cordis-owned facade domain's facade to activate.
+                        cordis_host.facade_activation_source = app.state.provider_worker.activate_facades
                         await cordis_host.start()
                     except Exception:
                         logging.getLogger(__name__).exception("Optional Cordis lifecycle host unavailable")
@@ -864,6 +943,20 @@ async def _lifespan_services(app: FastAPI):
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
+                    # #1209: the optional observer and channel adapters are decided right after
+                    # the boot cutover and before any scheduler tick can run (the screenshot
+                    # jobs consult this gate), only where consented; a failure degrades them
+                    # and nothing else.
+                    from src.runtime_plugins.adapters import adapter_gate
+                    from src.runtime_plugins.profiles import booted_profile
+                    booted = booted_profile()
+                    adapter_status = await adapter_gate.attach(
+                        cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                    for status in (*adapter_status["domains"], *adapter_status["adapters"]):
+                        if status.get("state") == "degraded":
+                            logging.getLogger(__name__).warning(
+                                "Runtime adapter %s degraded (%s)", status.get("adapter") or status.get("domain"),
+                                status.get("reason"))
                     # #1025: the host started and the boot cutover ran first, so gated
                     # timers start only under the post-cutover epoch. The one scheduler
                     # instance runs retention jobs whatever the owner rows say; the
@@ -877,20 +970,116 @@ async def _lifespan_services(app: FastAPI):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime lifecycle %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
+                    # #1208: the interface domains activate last (design #1026 §3 step 7),
+                    # after the boot cutover, under the booted profile's bundles.
+                    from src.runtime_plugins.interfaces import interface_gate
+                    for status in await interface_gate.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles):
+                        if status.get("state") != "active":
+                            logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
+                                                                status["state"], status.get("reason"))
+                    # #1327/#1330 (ADR-036 §5): the optional capability seams (browser,
+                    # documents) activate under their owner rows and the booted profile's
+                    # bundles. A failure blocks only that capability, never chat, settings
+                    # or management.
+                    try:
+                        seam_status = await browser_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Browser capability seam unavailable")
+                    try:
+                        seam_status = await documents_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Documents capability seam unavailable")
+                    # #1329: the sandbox, process and tool-package seam, the same way.
+                    try:
+                        seam_status = await sandbox_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Sandbox capability seam unavailable")
+                    # #1328 (ADR-036 §5): the optional repository-work seam, the same way.
+                    try:
+                        seam_status = await repository_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Repository capability seam unavailable")
+                    try:
+                        # #1331: attaching connects the MCP servers deferred at load. Last of the
+                        # capability seams (its begin() precedes load_config, see above).
+                        seam_status = await external_adapters_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("MCP external-adapter capability seam unavailable")
+                    try:
+                        # #1333: the mail seam, last of the capability seams.
+                        seam_status = await mail_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Mail capability seam unavailable")
                     yield
                 finally:
+                    from src.runtime_plugins.interfaces import interface_gate
+                    interface_gate.detach()
                     session_manager.bind_task_continuity(None)
                     try:
                         from src.runtime_plugins.lifecycle import runtime_lifecycle
                         await runtime_lifecycle.stop()
                     except Exception:
                         logging.getLogger(__name__).exception("Runtime lifecycle shutdown failed")
+                    # #1209: only after the lifecycle stopped, so no tick ever meets a detached gate.
+                    from src.runtime_plugins.adapters import adapter_gate
+                    adapter_gate.detach()
                     cordis_host.provider_reports_source = None
+                    cordis_host.facade_activation_source = None
                     try:
                         await cordis_host.stop()
                     finally:
-                        await profiled_interaction_sessions.stop()
+                        try:
+                            await browser_seam.detach()
+                        finally:
+                            try:
+                                await documents_seam.detach()
+                            finally:
+                                try:
+                                    # #1329: closes new spawns only; running processes stay stoppable.
+                                    await sandbox_seam.detach()
+                                finally:
+                                    await repository_seam.detach()  # #1328
     finally:
+        # #1331: closed before the services stop; it never disconnects a session
+        # (the provider-worker shutdown step does), so no admitted call is cut.
+        from src.runtime_plugins.external_adapters import external_adapters_seam
+        try:
+            await external_adapters_seam.detach()
+        finally:
+            # #1333: the mail seam is detached last of the capability seams.
+            from src.runtime_plugins.mail_seam import mail_seam
+            await mail_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection
@@ -923,7 +1112,7 @@ def create_app() -> FastAPI:
     validate_auth_configuration()
     app = FastAPI(
         title="Seraph AI Assistant",
-        version="2026.11.23",
+        version="2026.12.1",
         debug=settings.debug,
         lifespan=lifespan,
     )
@@ -945,6 +1134,39 @@ def create_app() -> FastAPI:
     # A route or service that lets an AuthFailure escape answers its typed
     # 4xx/503 with the reason code, never a bare 500 (#1175).
     app.add_exception_handler(AuthFailure, auth_failure_handler)
+    # A closed state gate (maintenance or shutdown, #1024) answers a typed 503.
+    from src.db.engine import StateProviderUnavailable
+
+    from src.auth.middleware import state_provider_unavailable_response
+
+    async def state_provider_unavailable(_request, error):
+        return state_provider_unavailable_response(error.reason_code)
+    app.add_exception_handler(StateProviderUnavailable, state_provider_unavailable)
+
+    # Interface domains (#1208): a route whose HTTP or WebSocket domain is not
+    # activated answers the shared typed 503 (WebSocket: accept, then close
+    # 1013); settings routes are never closed by their owner row. Inside authentication, so
+    # the gate sees whether an operator was admitted: only then does the 503
+    # carry the domain, state, reason and fix (non-/api paths and paired-edge
+    # ingress reach it unauthenticated and get the bare 503). Inside CORS, so
+    # the cockpit can read the body.
+    # Optional adapter domains (#1209): an inactive observer or channel domain
+    # answers the same typed 503 on its adapter routes; added first, so it sits
+    # inside the interface gate (and inside authentication, CORS).
+    from src.runtime_plugins.adapters import AdapterDomainMiddleware
+    app.add_middleware(AdapterDomainMiddleware)
+    # Capability seams (#1327, ADR-036 §5): a route of an inactive seam (browser,
+    # documents) answers the same typed 503; added before the interface gate, so it runs inside it.
+    from src.runtime_plugins.browser_seam import browser_seam as _browser_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.documents import documents_seam as _documents_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.sandbox_seam import sandbox_seam as _sandbox_seam  # noqa: F401 - registers (#1329)
+    from src.runtime_plugins.repository_seam import repository_seam as _repository_seam  # noqa: F401 - #1328
+    from src.runtime_plugins.external_adapters import external_adapters_seam as _mcp_seam  # noqa: F401 - registers
+    from src.runtime_plugins.mail_seam import mail_seam as _mail_seam  # noqa: F401 - registers the seam (#1333)
+    from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
+    app.add_middleware(CapabilitySeamMiddleware)
+    from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
+    app.add_middleware(InterfaceDomainMiddleware)
 
     # Keep the authentication boundary outside API handlers so model and
     # capability authority cannot depend on model discretion. WebSocket
@@ -1030,6 +1252,13 @@ def create_app() -> FastAPI:
             # Which owner runs scheduled work and WorkBoard dispatch, and why not (#1025).
             "scheduler_runtime": await _lifecycle_runtime_or_unavailable("seraph.scheduler.v1"),
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
+            # Which interface domains serve their routes, and why not (#1208).
+            "interface_runtime": await _interface_runtime_or_unavailable(),
+            # Which optional observer and channel adapters run, and the fix when not (#1209).
+            "adapter_runtime": await _adapter_runtime_or_unavailable(),
+            # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328,
+            # MCP #1331, mail #1333) may run, and why not.
+            "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),
             # Keep the historical key for API consumers while exposing the

@@ -42,7 +42,8 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
                             idempotency_key: str, reviewed_composition, goal_id: str | None = None,
                             goal_revision: int | None = None, jobs=None,
                             extra_authority: dict | None = None,
-                            deadline_at: datetime | None = None) -> tuple[dict, bool]:
+                            deadline_at: datetime | None = None,
+                            admission_authority_check=None) -> tuple[dict, bool]:
     """Admit one Cordis-bound job; returns (job, replayed)."""
     from src.auth.ownership import _current_root
     from src.auth.service import authenticate_principal
@@ -121,7 +122,10 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
             run_fingerprint=_digest({"candidate": candidate, "root": operator.session_id, "origin": origin_method,
                                      "branch": native_branch, "deadline": deadline.isoformat()}))
         try:
-            job = await jobs.admit_job(spec)
+            # A capability seam's admission (#1333) decides inside the insert; an
+            # exact retry is answered by admit_job before it.
+            job = await (jobs.admit_job(spec) if admission_authority_check is None
+                         else jobs.admit_job(spec, admission_authority_check=admission_authority_check))
         except DurableJobIdempotencyConflict:
             # A concurrent first admission won with its own cutoff; reread it
             # once and replay exactly. A genuine immutable conflict persists.

@@ -7,6 +7,7 @@ import { CockpitView } from "./components/cockpit/CockpitView";
 import { applyThemePreference } from "./lib/theme";
 import { useChatStore } from "./stores/chatStore";
 import { OperatorAuthGate } from "./components/auth/OperatorAuthGate";
+import { InterfaceDomainBlockBanner } from "./components/InterfaceDomainBlockBanner";
 
 function AuthenticatedApp() {
   const { sendMessage, skipOnboarding } = useWebSocket();
@@ -42,6 +43,7 @@ function AuthenticatedApp() {
 
   return (
     <>
+      <InterfaceDomainBlockBanner />
       <CockpitView onSend={sendMessage} onSkipOnboarding={skipOnboarding} />
       <QuestPanel />
       <SettingsPanel />

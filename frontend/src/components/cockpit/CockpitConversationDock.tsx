@@ -1,5 +1,6 @@
-import { useEffect, useRef, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
+import { Markdown } from "../chat/Markdown";
 import { OpenSettingsButton } from "../chat/OpenSettingsButton";
 import type { ChatMessage } from "../../types";
 
@@ -13,7 +14,7 @@ export interface CockpitConversationDockProps {
   open: boolean;
   onToggle: () => void;
   sessionTitle: string;
-  sessions: Array<{ id: string; title: string }>;
+  sessions: Array<{ id: string; title: string; updated_at?: string | null; last_message?: string | null }>;
   currentSessionId: string | null;
   onSwitchSession: (sessionId: string) => void;
   onNewSession: () => void;
@@ -29,9 +30,56 @@ export interface CockpitConversationDockProps {
   composerValue: string;
   onComposerChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
   placeholder: string;
   submitDisabled: boolean;
+}
+
+/** Starters for an empty thread. Choosing one fills the composer; nothing is sent until the operator sends it. */
+export const STARTER_PROMPTS = [
+  "What can you help me with?",
+  "Help me set my first goal.",
+  "Plan my day with me.",
+] as const;
+
+const UNTITLED = "New Conversation";
+const COMPOSER_MAX_HEIGHT = 200;
+
+/** A thread name the operator can recognise: its title, or when it has none, its date and last line. */
+export function threadLabel(session: { title: string; updated_at?: string | null; last_message?: string | null }): string {
+  const title = session.title?.trim();
+  if (title && title !== UNTITLED) return title;
+  const at = session.updated_at ? new Date(session.updated_at.includes("T") ? session.updated_at : session.updated_at.replace(" ", "T")) : null;
+  const day = at && Number.isFinite(at.getTime()) ? at.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+  const line = session.last_message?.replace(/\s+/g, " ").trim();
+  const snippet = line ? (line.length > 44 ? `${line.slice(0, 43).trimEnd()}…` : line) : "Untitled chat";
+  return day ? `${day} · ${snippet}` : snippet;
+}
+
+/** The Conversation window's subtitle: the thread's recognisable name, or a new thread. */
+export function conversationWindowMeta(session: { title: string; updated_at?: string | null; last_message?: string | null } | null | undefined): string {
+  return session ? threadLabel(session) : "New thread · saved after the first reply";
+}
+
+/** Who a message is from, in plain words. Seraph's unprompted messages are still Seraph's. */
+function speaker(message: ChatMessage, roleLabel: (message: ChatMessage) => string): string {
+  switch (message.role) {
+    case "agent":
+    case "proactive":
+      return "Seraph";
+    case "user":
+      return "You";
+    case "approval":
+      return "Needs your approval";
+    case "clarification":
+      return "Seraph asks";
+    case "error":
+      return "Problem";
+    case "step":
+      return message.toolUsed ? `Step · ${message.toolUsed}` : "Step";
+    default:
+      return roleLabel(message);
+  }
 }
 
 /**
@@ -55,6 +103,36 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
     feed.scrollTop = feed.scrollHeight;
   }, [lastMessageId, isAgentBusy, open]);
 
+  // The composer grows with what is typed, up to a limit, then scrolls.
+  useLayoutEffect(() => {
+    const field = inputRef.current;
+    if (!field || !open) return;
+    field.style.height = "";
+    if (!composerValue) return; // Empty: the stylesheet's one-line height applies.
+    field.style.height = "auto";
+    if (field.scrollHeight > 0) field.style.height = `${Math.min(field.scrollHeight, COMPOSER_MAX_HEIGHT)}px`;
+  }, [composerValue, open, inputRef]);
+
+  // Enter sends; Shift+Enter (or Enter while an input method is composing) adds a line.
+  // Safari reports the Enter that confirms a composition with isComposing
+  // false but keyCode 229, and may fire it after compositionend (#1368).
+  const composing = useRef(false);
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.nativeEvent.keyCode === 229 || composing.current) return;
+    event.preventDefault();
+    if (submitDisabled) return;
+    event.currentTarget.form?.requestSubmit();
+  };
+
+  const fillComposer = (prompt: string) => {
+    onComposerChange(prompt);
+    inputRef.current?.focus();
+  };
+
+  // Idle is not news: one quiet line. Working, waiting, offline and faults keep their explanation.
+  const quietActivity = activity.tone === "neutral";
+
   if (!open) {
     return (
       <aside className="cockpit-dock cockpit-dock--collapsed" aria-label="Conversation">
@@ -62,7 +140,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
           type="button"
           className="cockpit-dock-reopen"
           onClick={onToggle}
-          aria-label="Open conversation"
+          aria-label={activity.tone === "error" || activity.tone === "warning" ? `Open conversation. Seraph · ${activity.label}: ${activity.detail}` : "Open conversation"}
           title="Open conversation (Shift+C)"
         >
           <span className={`cockpit-status-dot cockpit-status-dot--${activity.tone === "error" ? "error" : activity.tone === "warning" ? "warning" : "ok"}`} aria-hidden="true" />
@@ -105,14 +183,22 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
               <option value="">{sessionTitle}</option>
             ) : null}
             {sessions.slice(0, 20).map((session) => (
-              <option key={session.id} value={session.id}>{session.title}</option>
+              <option key={session.id} value={session.id}>{threadLabel(session)}</option>
             ))}
           </select>
         </label>
-        <div className={`cockpit-dock-activity cockpit-dock-activity--${activity.tone}`} role="status" aria-live="polite" data-testid="cockpit-seraph-activity">
-          <span className="cockpit-dock-activity-label">Seraph · {activity.label}</span>
-          <span className="cockpit-dock-activity-detail">{activity.detail}</span>
-        </div>
+        {quietActivity ? (
+          <div className="cockpit-dock-activity cockpit-dock-activity--quiet" role="status" aria-live="polite" data-testid="cockpit-seraph-activity" title={`${activity.label}: ${activity.detail}`}>
+            <span className="cockpit-status-dot cockpit-status-dot--ok" aria-hidden="true" />
+            <span className="cockpit-dock-activity-label">Seraph is ready</span>
+            <span className="sr-only">{`${activity.label}: ${activity.detail}`}</span>
+          </div>
+        ) : (
+          <div className={`cockpit-dock-activity cockpit-dock-activity--${activity.tone}`} role="status" aria-live="polite" data-testid="cockpit-seraph-activity">
+            <span className="cockpit-dock-activity-label">Seraph · {activity.label}</span>
+            <span className="cockpit-dock-activity-detail">{activity.detail}</span>
+          </div>
+        )}
       </header>
 
       {onboarding}
@@ -121,10 +207,14 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
         {messages.map((message) => (
           <article key={message.id} className={`cockpit-dock-message cockpit-dock-message--${message.role}`}>
             <div className="cockpit-dock-message-meta">
-              <span className="cockpit-dock-message-role">{message.role === "agent" ? "Seraph" : message.role === "user" ? "You" : roleLabel(message)}</span>
+              <span className="cockpit-dock-message-role">{speaker(message, roleLabel)}</span>
               <span className="cockpit-dock-message-age">{ageLabel(message.timestamp)}</span>
             </div>
-            <div className="cockpit-dock-message-body">{message.content}</div>
+            {message.role === "agent" || message.role === "proactive" ? (
+              <Markdown className="cockpit-dock-message-body">{message.content}</Markdown>
+            ) : (
+              <div className="cockpit-dock-message-body">{message.content}</div>
+            )}
             <OpenSettingsButton message={message} className="cockpit-dock-message-action" />
             {message.role === "approval" && onOpenApprovals ? (
               <button
@@ -151,8 +241,15 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
         ) : null}
         {messages.length === 0 && !isAgentBusy ? (
           <div className="cockpit-dock-empty">
-            <p>Ask Seraph anything: plan work, capture a goal, or check on a task.</p>
-            <p>New threads are saved after the first reply.</p>
+            <p className="cockpit-dock-empty-title">What would you like to do?</p>
+            <p>Ask in your own words, or start with one of these.</p>
+            <div className="cockpit-dock-starters" role="group" aria-label="Suggested first messages">
+              {STARTER_PROMPTS.map((prompt) => (
+                <button key={prompt} type="button" className="cockpit-dock-starter" onClick={() => fillComposer(prompt)}>
+                  {prompt}
+                </button>
+              ))}
+            </div>
           </div>
         ) : null}
       </div>
@@ -160,16 +257,21 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
       <form className="cockpit-composer" onSubmit={onSubmit}>
         <div className="cockpit-composer-row">
           <label className="cockpit-visually-hidden" htmlFor="cockpit-composer-input">Message Seraph</label>
-          <input
+          <textarea
             id="cockpit-composer-input"
             ref={inputRef}
-            type="text"
+            rows={1}
             value={composerValue}
             onChange={(event) => onComposerChange(event.target.value)}
+            onKeyDown={handleComposerKeyDown}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             placeholder={placeholder}
-            className="cockpit-input"
+            className="cockpit-input cockpit-composer-field"
             disabled={isAgentBusy}
             autoComplete="off"
+            aria-describedby="cockpit-composer-hint"
           />
           <button type="submit" className="cockpit-send" disabled={submitDisabled}>
             {isAgentBusy ? (
@@ -186,6 +288,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             )}
           </button>
         </div>
+        <p id="cockpit-composer-hint" className="cockpit-composer-hint">Enter to send · Shift+Enter for a new line</p>
       </form>
     </aside>
   );

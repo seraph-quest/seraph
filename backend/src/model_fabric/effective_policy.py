@@ -126,6 +126,9 @@ def inference_policy_from_configuration(configured) -> tuple[object, str]:
 
 async def effective_policy_grants(operator) -> list[dict[str, object]]:
     configured = read_model_fabric_configuration()
+    # revoke_effective_policy answers 409 unless the configuration is ready, so
+    # a row offers the revoke control only when it can succeed (#1368).
+    controls = ["revoke"] if configured.status == "ready" else []
     setup = configured.openrouter_setup
     if setup is None and configured.near_text is None and configured.near_tee is None:
         return []
@@ -151,7 +154,7 @@ async def effective_policy_grants(operator) -> list[dict[str, object]]:
         "revision": configured.egress_revision, "expires_at": None,
         "origin": "deployment_policy", "limits": {"scope": "deployment", "request_timeout_seconds": setup.timeout_seconds,
             "accounting_status": accounting["status"]},
-        "affected_jobs": jobs, "controls": ["revoke"], "authority_cache": False})
+        "affected_jobs": jobs, "controls": list(controls), "authority_cache": False})
     near = configured.near_text
     if near is not None:
         grants.append({"kind": "provider_policy", "grant_id": "provider_policy:near_text", "record_id": "near_text",
@@ -162,7 +165,7 @@ async def effective_policy_grants(operator) -> list[dict[str, object]]:
             "limits": {"scope": "deployment", "revoke_scope": "OpenRouter and NEAR",
                 "request_timeout_seconds": near.timeout_seconds,
                 "accounting_status": accounting["status"]}, "affected_jobs": jobs,
-            "controls": ["revoke"], "authority_cache": False})
+            "controls": list(controls), "authority_cache": False})
     tee = configured.near_tee
     if tee is not None:
         from .configuration import NEAR_TEE_IMPLEMENTED_SLOTS, near_tee_slot_block_reason
@@ -175,10 +178,13 @@ async def effective_policy_grants(operator) -> list[dict[str, object]]:
             "state": "blocked_configuration" if configured.status != "ready" else "revoked" if configured.egress_revoked
                 else "active" if any(reason is None for reason in reasons.values()) else "disabled",
             "revision": configured.egress_revision, "expires_at": None, "origin": "deployment_policy",
+            # Limits are flat scalars: the cockpit's grants panel rejects the whole
+            # inventory on a nested value, which hid every grant and its revoke
+            # control once a NEAR TEE slot was configured (#1368).
             "limits": {"scope": "deployment", "revoke_scope": "OpenRouter and NEAR",
-                "slots": {slot: reason or "active" for slot, reason in reasons.items()},
+                **{f"slot_{slot}": reason or "active" for slot, reason in reasons.items()},
                 "accounting_status": accounting["status"]}, "affected_jobs": jobs,
-            "controls": ["revoke"], "authority_cache": False})
+            "controls": list(controls), "authority_cache": False})
     return grants
 
 

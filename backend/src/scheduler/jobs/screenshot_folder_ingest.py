@@ -38,7 +38,8 @@ async def run_screenshot_folder_ingest() -> None:
             },
         )
         return
-    if not settings.screenshot_folder_ingest_enabled:
+    from src.runtime_plugins.profiles import screenshot_folder_ingest_enabled
+    if not screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
         await log_scheduler_job_event(
             job_name="screenshot_folder_ingest",
             outcome="skipped",
@@ -48,6 +49,12 @@ async def run_screenshot_folder_ingest() -> None:
                 "screenshot_folder": str(root),
             },
         )
+        return
+    # #1209: the observer plugin runs this adapter only while seraph.observer.v1 is active
+    # and its consent is current; otherwise the tick is refused and the block is recorded
+    # once in the job status with its fix (degraded, never fenced; no per-tick log).
+    from src.runtime_plugins.adapters import adapter_gate
+    if await adapter_gate.refuse_job("screenshot_folder_ingest", "screenshot_folder") is not None:
         return
 
     if not root.exists() or not root.is_dir():

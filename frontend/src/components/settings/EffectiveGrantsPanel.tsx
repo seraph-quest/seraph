@@ -44,18 +44,27 @@ function validInventory(value: unknown): value is Inventory {
     && grant.affected_jobs.every(job => object(job) && text(job.job_id) && text(job.state) && text(job.kind)));
 }
 
-async function request(path: string, init?: RequestInit) {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 15_000);
+// No clock decides when Seraph is too slow (#1368): a read on a busy host may
+// take a while and still be right. The panel shows that it is waiting and the
+// operator can stop waiting; only that choice aborts the request.
+export const READ_STOPPED = "Stopped waiting for Seraph, so grants are not shown. Nothing was changed. Press Refresh grants to try again.";
+export const REVOKE_STOPPED = "Stopped waiting for Seraph. The revocation is unconfirmed: press Refresh grants first to see whether it took effect, then retry this exact request only if it is still needed.";
+async function request(path: string, controller: AbortController, init?: RequestInit) {
   try {
     const response = await apiFetch(`${API_URL}/api/extensions/effective-grants${path}`, { ...init, signal: controller.signal });
+    // Stopping can also land while the body is still being read.
     const value = await response.json();
     if (!response.ok) throw new Error(`Authority readback failed (${response.status}). Refresh the owning adapter before retrying.`);
     if (path === "" ? !validInventory(value) : !object(value) || !["local_revocation_confirmed", "partial_failure", "already_consumed"].includes(String(value.status)) || !validInventory(value.readback) || (value.status === "partial_failure" && !text(value.local_state))) {
       throw new Error("Authority metadata is incomplete. Last confirmed state is retained; refresh before using controls.");
     }
     return value;
-  } finally { window.clearTimeout(timer); }
+  } catch (cause) {
+    // The browser's own text for an aborted request is "signal is aborted
+    // without reason"; say what happened instead, whichever phase it hit.
+    if (controller.signal.aborted) throw new Error(path === "" ? READ_STOPPED : REVOKE_STOPPED);
+    throw cause;
+  }
 }
 
 export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }) {
@@ -65,11 +74,25 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   const [loading, setLoading] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const generation = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  // Stop waiting disappears when the request ends; if it had focus, focus goes
+  // to Refresh grants rather than being dropped on <body> (#1368).
+  const stopHadFocus = useRef(false);
+  useEffect(() => {
+    if (loading || !stopHadFocus.current) return;
+    stopHadFocus.current = false;
+    const current = document.activeElement;
+    if (!current || current === document.body) refreshButton.current?.focus();
+  }, [loading]);
+  const begin = () => { const controller = new AbortController(); inFlight.current = controller; return controller; };
   const load = useCallback(async () => {
     const version = ++generation.current;
+    inFlight.current?.abort();
+    const controller = new AbortController(); inFlight.current = controller;
     setLoading(true);
     try {
-      const value = await request("") as Inventory;
+      const value = await request("", controller) as Inventory;
       if (version === generation.current) { setInventory(value); setError(null); }
     } catch (e) {
       if (version === generation.current) setError(e instanceof Error ? e.message : "Authority metadata unavailable");
@@ -78,14 +101,14 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
   useEffect(() => {
     setInventory(null); setPending(null); setStatus(null); setError(null);
     void load();
-    return () => { generation.current += 1; };
+    return () => { generation.current += 1; inFlight.current?.abort(); };
   }, [load, sessionId]);
   async function revoke(grant: Grant, retry?: Pending) {
     const version = generation.current;
     const body = retry ?? { grant_id: grant.grant_id, expected_revision: grant.revision, idempotency_key: requestKey() };
     setPending(body); setLoading(true);
     try {
-      const result = await request("/revoke", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const result = await request("/revoke", begin(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (version !== generation.current) return;
       setInventory(result.readback); setError(null);
       if (result.status === "already_consumed") {
@@ -100,10 +123,15 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       if (version === generation.current) setError(e instanceof Error ? e.message : "Revocation readback unavailable; retry the exact request");
     } finally { if (version === generation.current) setLoading(false); }
   }
-  return <section aria-label="Effective permission grants" className="cockpit-panel">
-    <h2>Effective permission grants</h2>
-    <p>Current login scope. Observation, inference transfer and external changes require separate authority. Connected credentials and recovered history grant no permission.</p>
-    <button type="button" disabled={loading} onClick={() => void load()}>Refresh grants</button>
+  return <section aria-label="Permissions" className="cockpit-panel">
+    <h2>Permissions</h2>
+    <p>What Seraph may do for this login. Watching your sources, accounts or devices, sending data to a model, and changing things outside Seraph each need their own permission. Connecting an account or recovering old history grants none.</p>
+    <button type="button" ref={refreshButton} disabled={loading} onClick={() => void load()}>Refresh grants</button>
+    {loading && <button type="button" onFocus={() => { stopHadFocus.current = true; }} onBlur={event => {
+      // Focus went elsewhere on purpose: forget it. A blur with no new target
+      // can be the button being removed, which is exactly when focus must move.
+      if (event.relatedTarget) stopHadFocus.current = false;
+    }} onClick={() => inFlight.current?.abort()}>Stop waiting</button>}
     {error && <p role="alert">{error} {inventory && "Last confirmed view is stale and cannot authorize work."}</p>}
     {status && <p role="status">{status}</p>}
     {inventory?.unavailable.length ? <p role="alert">Unavailable: {inventory.unavailable.join(", ")}. Owner policy must be checked before dispatch.</p> : null}
@@ -120,6 +148,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       {!!Object.keys(grant.limits).length && <p>Limits: {Object.entries(grant.limits).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)).map(([name, value]) => `${name.replace(/_/g, " ")}: ${String(value)}`).join(" · ")}</p>}
       {grant.kind === "approval" && grant.state === "consumed" && <p>Spent one-action receipt. Effect/readback is unconfirmed in this inventory; inspect its owning capability. Revocation cannot undo the action.</p>}
       {grant.controls.includes("host_local_reset") && <p>Host-local reset required before fresh pairing. Stop services and run scripts/reset-node-pairing.py for this adapter and exact revision {grant.revision}; no browser takeover is available.</p>}
+      {grant.state === "blocked_configuration" && !grant.controls.includes("revoke") && <p>No revoke here: this policy's configuration is not ready, so there is nothing active to revoke. Fix it in Settings → Model.</p>}
       {(grant.controls.includes("revoke") || grant.controls.includes("deny")) && <button type="button" disabled={loading || !!error || grant.state === "revoked"} onClick={() => void revoke(grant, pending?.grant_id === grant.grant_id ? pending : undefined)}>
         {pending?.grant_id === grant.grant_id ? "Retry exact revoke" : grant.kind.endsWith("_model") ? "Revoke source consent and transfer" : "Revoke local authority"}
       </button>}

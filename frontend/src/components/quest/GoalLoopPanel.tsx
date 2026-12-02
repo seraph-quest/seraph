@@ -137,9 +137,9 @@ function stateLabel(state: GoalLoopViewState): string {
 
 function stateMessage(state: GoalLoopViewState): string {
   switch (state) {
-    case "empty": return "Select a priority to inspect its governed loop.";
+    case "empty": return "Pick a goal to see what Seraph is doing about it.";
     case "loading": return "Loading loop receipts…";
-    case "awaiting_approval": return "An action is awaiting operator approval. Do not retry it as a new execution.";
+    case "awaiting_approval": return "An action is waiting for your approval. Do not start it again as a new run.";
     case "stale": return "This loop is stale. Refresh and review the current revision before acting.";
     case "degraded": return "Loop metadata is degraded. Last-known evidence is retained; retry after recovery.";
     case "blocked": return "The latest attempt is blocked. No success is claimed without execution and readback.";

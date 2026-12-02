@@ -1,4 +1,5 @@
 import { AUTH_REQUIRED_EVENT } from "./operatorAuthEvents";
+import { announceInterfaceDomainBlock } from "./interfaceDomainBlock";
 
 /**
  * Send an API request with the operator session cookie attached.
@@ -18,6 +19,11 @@ export async function apiFetch(input: RequestInfo | URL, init: ApiFetchInit = {}
   });
   if (authRequired && response.status === 401 && typeof window !== "undefined") {
     window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+  }
+  if (response.status === 503) {
+    // A route whose interface domain is not active answers a typed 503 (#1208);
+    // the cockpit banner renders it. The caller still gets the response unchanged.
+    await announceInterfaceDomainBlock(response);
   }
   return response;
 }

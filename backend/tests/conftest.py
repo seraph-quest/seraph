@@ -231,9 +231,39 @@ async def client(app, async_db, monkeypatch):
     # The synthetic ASGI host ``test`` is in the default allowed hosts. Pin the
     # allowed origins to the single cockpit origin this fixture's tests use.
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
+    # #1208: every request passes through the interface gate, with the legacy
+    # owners active (the Cordis-owned path has its own tests in
+    # test_interface_domains_1208.py). The gate is attached as the lifespan
+    # attaches it, from this test's owner rows
+    # (an unseeded test database counts as its legacy owners, as at boot) with
+    # every bundle selected, so each request passes through its settings, HTTP
+    # or WebSocket domain.
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.interfaces import interface_gate
+    await interface_gate.attach(cordis_host, bundles=None, audit=False)
+    # #1209: and through the optional observer/channel adapter gate, legacy owners active.
+    from src.runtime_plugins.adapters import adapter_gate
+    await adapter_gate.attach(cordis_host, bundles=None, audit=False)
+    # #1330: the documents seam is attached the same way, so every document
+    # route and launch runs through its (legacy, active) owner.
+    from src.runtime_plugins.documents import documents_seam
+    await documents_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1331: and the MCP external-adapter seam, so MCP routes and calls run through it.
+    from src.runtime_plugins.external_adapters import external_adapters_seam
+    await external_adapters_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1333: and the mail seam, so every mail route and admission runs through its legacy owner.
+    from src.runtime_plugins.mail_seam import mail_seam
+    await mail_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        yield ac
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+    finally:
+        await mail_seam.detach()
+        await external_adapters_seam.detach()
+        await documents_seam.detach()
+        adapter_gate.detach()
+        interface_gate.detach()
 
 
 @pytest.fixture

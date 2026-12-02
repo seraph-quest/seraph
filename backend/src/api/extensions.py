@@ -1386,6 +1386,10 @@ async def _test_extension_mcp_connector(connector: dict[str, Any]) -> dict[str, 
             "health": _redact_lifecycle_receipt_value(connector.get("health")),
         }
 
+    # #1331 admission: the last step before the probe contacts the server
+    # (outside the probe's own failure handling, so it answers the typed 503).
+    from src.runtime_plugins.external_adapters import require_http
+    require_http()
     client: MCPClient | None = None
     try:
         params: dict[str, Any] = {"url": url, "transport": "streamable-http"}

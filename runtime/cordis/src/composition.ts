@@ -75,6 +75,30 @@ export const BUILD_FILES = [
   'src/plugins/source_extraction/rss-atom.ts',
   'src/plugins/research/guardian.ts',
   'src/providers/goal-plan.ts',
+  'src/contracts/python_host.ts',
+  'src/plugins/python_host/index.ts',
+  'src/contracts/settings.ts',
+  'src/plugins/settings/index.ts',
+  'src/contracts/http.ts',
+  'src/plugins/http/index.ts',
+  'src/contracts/websocket.ts',
+  'src/plugins/websocket/index.ts',
+  'src/contracts/browser.ts',
+  'src/plugins/browser/index.ts',
+  'src/contracts/observer.ts',
+  'src/plugins/observer/index.ts',
+  'src/contracts/channels.ts',
+  'src/plugins/channels/index.ts',
+  'src/contracts/documents.ts',
+  'src/plugins/documents/index.ts',
+  'src/contracts/sandbox.ts',
+  'src/plugins/sandbox/index.ts',
+  'src/contracts/repository.ts',
+  'src/plugins/repository/index.ts',
+  'src/contracts/external_adapters.ts',
+  'src/plugins/external_adapters/index.ts',
+  'src/contracts/mail.ts',
+  'src/plugins/mail/index.ts',
   'dist/src/bootstrap.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
@@ -129,6 +153,30 @@ export const BUILD_FILES = [
   'dist/src/plugins/source_extraction/rss-atom.js',
   'dist/src/plugins/research/guardian.js',
   'dist/src/providers/goal-plan.js',
+  'dist/src/contracts/python_host.js',
+  'dist/src/plugins/python_host/index.js',
+  'dist/src/contracts/settings.js',
+  'dist/src/plugins/settings/index.js',
+  'dist/src/contracts/http.js',
+  'dist/src/plugins/http/index.js',
+  'dist/src/contracts/websocket.js',
+  'dist/src/plugins/websocket/index.js',
+  'dist/src/contracts/browser.js',
+  'dist/src/plugins/browser/index.js',
+  'dist/src/contracts/observer.js',
+  'dist/src/plugins/observer/index.js',
+  'dist/src/contracts/channels.js',
+  'dist/src/plugins/channels/index.js',
+  'dist/src/contracts/documents.js',
+  'dist/src/plugins/documents/index.js',
+  'dist/src/contracts/sandbox.js',
+  'dist/src/plugins/sandbox/index.js',
+  'dist/src/contracts/repository.js',
+  'dist/src/plugins/repository/index.js',
+  'dist/src/contracts/external_adapters.js',
+  'dist/src/plugins/external_adapters/index.js',
+  'dist/src/contracts/mail.js',
+  'dist/src/plugins/mail/index.js',
 ];
 export const PACKAGE_FILES = [...BUILD_FILES, 'dist/build-manifest.json'];
 export interface PluginSpec { id: string; required: boolean; dependencies: string[]; config: Record<string, Json>; }
@@ -281,6 +329,10 @@ export class Composition {
   }
   assertReady(): void {
     if (this.disposed || this.cordisErrors || this.fibers.some(({ spec, fiber }) => spec.required && (fiber.state !== FiberState.ACTIVE || (SERVICE_KEY_BY_PLUGIN[spec.id] !== undefined && !this.context.get(SERVICE_KEY_BY_PLUGIN[spec.id]!)))) || this.context.get('hostLifecycle')?.ready !== true) throw new ProtocolError('required plugin unavailable');
+  }
+  /** The reviewed digest of a composed, active facade; undefined otherwise. */
+  facadeDigest(id: string): string | undefined {
+    return this.disposed || !Object.hasOwn(SERVICE_KEY_BY_PLUGIN, id) || !this.composed(id) ? undefined : this.pluginDigests[id];
   }
   private composed(id: string): boolean {
     const entry = this.fibers.find(({ spec }) => spec.id === id);

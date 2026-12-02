@@ -25,12 +25,12 @@ const context = vi.hoisted(() => ({
 vi.mock("../auth/OperatorAuthGate", () => ({ useOptionalOperatorAuth: () => context }));
 vi.mock("./WorkBoardPanel", () => ({ WorkBoardPanel: () => <section aria-label="Work board surface">board</section> }));
 
-const BUILD = "SERAPH_PRIME_v2026.11.23";
+const BUILD = "SERAPH_PRIME_v2026.12.1";
 
 // /api/runtime/status as captured on develop @ 0850178d: a stale configured
 // default at the top level, the real chat route in effective_runtime.
 const runtimeStatus = {
-  version: "2026.11.23",
+  version: "2026.12.1",
   build_id: BUILD,
   provider: "openrouter",
   model: "x-ai/grok-4.1-fast",
@@ -245,6 +245,15 @@ describe("cockpit shell (#1172)", () => {
     const chat = screen.getByTestId("cockpit-status-item-chat_model");
     expect(chat).toHaveTextContent("NEAR TEE text slot · DeepSeek-V4.1-Flash-1017");
     expect(chat).toHaveTextContent("Ready");
+    // The endpoint the value came from stays available, folded under Details (#1368).
+    const source = within(chat).getByText("Source: /api/runtime/status · effective_runtime");
+    expect(source.closest("details")).not.toBeNull();
+    expect(source.closest("details")).not.toHaveAttribute("open");
+    expect(within(source.closest("details") as HTMLElement).getByText("Details", { selector: "summary" })).toBeInTheDocument();
+    // Each fold's accessible name says which item it belongs to.
+    expect(within(chat).getByLabelText("Details for Chat model")).toBe(source.closest("details")!.querySelector("summary"));
+    const statusPanel = screen.getByTestId("cockpit-status-panel");
+    expect(within(statusPanel).getAllByLabelText(/^Details for /).length).toBe(within(statusPanel).getAllByText("Details", { selector: "summary" }).length);
     const version = screen.getByTestId("cockpit-status-item-version");
     expect(version).toHaveTextContent(BUILD);
     expect(version).not.toHaveTextContent("2026.4.11");

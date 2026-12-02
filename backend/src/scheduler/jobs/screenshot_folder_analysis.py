@@ -67,7 +67,8 @@ async def run_screenshot_folder_analysis() -> None:
     if _ANALYSIS_LOCK.locked():
         logger.info("screenshot_folder_analysis: skipped; previous analysis still running")
         return
-    if not settings.screenshot_folder_ingest_enabled:
+    from src.runtime_plugins.profiles import screenshot_folder_ingest_enabled
+    if not screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
         logger.info("screenshot_folder_analysis: skipped; screenshot folder ingest disabled")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
@@ -77,6 +78,11 @@ async def run_screenshot_folder_analysis() -> None:
                 "reason": "disabled",
             },
         )
+        return
+    # #1209: only while the observer plugin runs the screenshot-folder adapter; a refusal
+    # is recorded once in the job status with its fix, never logged per tick.
+    from src.runtime_plugins.adapters import adapter_gate
+    if await adapter_gate.refuse_job("screenshot_folder_analysis", "screenshot_folder") is not None:
         return
     timeout_seconds = 0.0
     try:

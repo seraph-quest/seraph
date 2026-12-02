@@ -3,7 +3,8 @@ import test from 'node:test';
 import { Context, FiberState, symbols } from 'cordis';
 import { readFileSync } from 'node:fs';
 import { Composition, MANDATORY_PLUGINS, validateProfile } from '../src/composition.js';
-import { decodeJson, validateFrame, validateProviderReport } from '../src/protocol.js';
+import { decodeJson, validateFacadeRequest, validateFrame, validateProviderReport } from '../src/protocol.js';
+import { facadeActivations } from '../src/plugins/proxy.js';
 import { hostProviderReports } from '../src/plugins/state/index.js';
 import { invokeService, servicePlugins, SERVICE_KEYS } from '../src/plugins/index.js';
 import { SERVICE_METHODS, validateInput, validateResult, type Input, type ServiceMethod } from '../src/contracts/methods.js';
@@ -121,7 +122,8 @@ test('scope disposal and expiry fence retained providers and late native respons
   await new Promise(resolve=>setImmediate(resolve));
   active = false; release?.(blocked);
   await assert.rejects(waiting,/unavailable/);
-  assert.equal(composition.resources.remaining,24); // host22 plugins + logger/lifecycle.
+  // Every reviewed plugin but the host, plus logger/lifecycle (derived, so appended plugins need no edit here).
+  assert.equal(composition.resources.remaining,profile().plugins.length+1);
   await composition.dispose(); assert.equal(composition.resources.remaining,0);
 });
 test('concurrent scopes retain independent original request clients and register no ambient authority', async () => {
@@ -272,4 +274,236 @@ test('the dispatch facade is a readiness-only provider: no method, timer, store 
     assert.equal(order.indexOf('seraph.dispatch.v1'), order.indexOf('seraph.scheduler.v1') + 1);
     assert.equal(SERVICE_KEYS[order.indexOf('seraph.dispatch.v1')], 'seraphDispatch');
   } finally { await composition.dispose(); }
+});
+
+test('the python-host and interface plugins are readiness-only providers in the reviewed profile (#1208)', async () => {
+  const facades = {'seraph.python-host.v1': 'seraphPythonHost', 'seraph.settings.v1': 'seraphSettings',
+    'seraph.http.v1': 'seraphHttp', 'seraph.websocket.v1': 'seraphWebsocket'} as const;
+  for (const prefix of ['python-host.', 'settings.', 'http.', 'websocket.']) {
+    assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith(prefix)), `${prefix} exposes no service method`);
+  }
+  const reviewed = profile();
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    for (const [domain, key] of Object.entries(facades)) {
+      assert.deepEqual((composition.context[key] as {describe(): unknown}).describe(),
+        {domain, timers: false, storage: false, executes: false});
+      assert.ok(composition.states().some(state => state.id === domain && state.state === 'ready'), domain);
+      assert.equal(SERVICE_KEYS[order.indexOf(domain)], key);
+      assert.ok(reviewed.plugins.some(spec => spec.id === domain && spec.required), `${domain} is a required reviewed plugin`);
+    }
+    // The interfaces follow the lifecycle plugins in the literal registry order; settings and HTTP first
+    // (looked up by id, never by position: later slices append their plugins after them).
+    const ids = reviewed.plugins.map(spec => spec.id);
+    const at = (id: string) => ids.indexOf(id);
+    assert.ok(at('seraph.dispatch.v1') < at('seraph.python-host.v1') && at('seraph.python-host.v1') < at('seraph.settings.v1')
+      && at('seraph.settings.v1') < at('seraph.http.v1') && at('seraph.http.v1') < at('seraph.websocket.v1'));
+  } finally { await composition.dispose(); }
+});
+
+test('the browser capability seam is an optional readiness-only provider in the reviewed profile (#1327)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('browser.')), 'browser exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.browser.v1');
+  assert.ok(spec, 'the browser seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the browser seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphBrowser.describe(),
+      {domain: 'seraph.browser.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.browser.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.browser.v1')], 'seraphBrowser');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only browser capability is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.browser.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphBrowser'), undefined); }
+  finally { await without.dispose(); }
+});
+
+test('the observer and channel interfaces are optional readiness-only providers (#1209)', async () => {
+  const facades = {'seraph.observer.v1': 'seraphObserver', 'seraph.channels.v1': 'seraphChannels'} as const;
+  for (const prefix of ['observer.', 'channels.']) {
+    assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith(prefix)), `${prefix} exposes no service method`);
+  }
+  const reviewed = profile();
+  const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+  const ids = reviewed.plugins.map(spec => spec.id);
+  for (const [domain, key] of Object.entries(facades)) {
+    const spec = reviewed.plugins.find(item => item.id === domain);
+    assert.ok(spec && spec.required === false, `${domain} is an optional reviewed plugin`);
+    assert.equal(SERVICE_KEYS[order.indexOf(domain)], key);
+    // After the #1208 interfaces in the literal registry order.
+    assert.ok(ids.indexOf(domain) > ids.indexOf('seraph.websocket.v1'), domain);
+  }
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    for (const [domain, key] of Object.entries(facades)) {
+      assert.deepEqual((composition.context[key] as {describe(): unknown}).describe(),
+        {domain, required: false, timers: false, storage: false, executes: false});
+      assert.ok(composition.states().some(state => state.id === domain && state.state === 'ready'), domain);
+    }
+  } finally { await composition.dispose(); }
+  // Optional means a profile without them still composes and is ready: no core plugin depends on them.
+  const without = {...reviewed, plugins: reviewed.plugins.filter(spec => !(spec.id in facades))};
+  const core = new Composition(validateProfile(without as unknown as Parameters<typeof validateProfile>[0])); await core.start();
+  try {
+    core.assertReady();
+    assert.ok(!core.states().some(state => state.id in facades));
+  } finally { await core.dispose(); }
+});
+
+test('the documents seam is an optional readiness-only provider in the reviewed profile (#1330)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('documents.')), 'documents exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.documents.v1');
+  // Optional: losing it degrades only documents, never the composition's readiness.
+  assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0 && Object.keys(spec.config).length === 0);
+  assert.ok(!MANDATORY_PLUGINS.includes('seraph.documents.v1'));
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.documents.v1')], 'seraphDocuments');
+    assert.deepEqual(composition.context.seraphDocuments.describe(),
+      {domain: 'seraph.documents.v1', roles: ['compare', 'read', 'render'], timers: false, storage: false, executes: false});
+    assert.ok(Object.isFrozen(composition.context.seraphDocuments.describe().roles));
+    assert.ok(composition.states().some(state => state.id === 'seraph.documents.v1' && state.state === 'ready'));
+  } finally { await composition.dispose(); }
+  // A profile without the seam still validates and composes: nothing else depends on it.
+  const without = validateProfile(JSON.parse(JSON.stringify({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.documents.v1')})));
+  const bare = new Composition(without); await bare.start();
+  try {
+    assert.ok(!bare.states().some(state => state.id === 'seraph.documents.v1'));
+    assert.ok(bare.states().every(state => state.state === 'ready'));
+  } finally { await bare.dispose(); }
+});
+
+test('the sandbox capability seam is an optional readiness-only provider in the reviewed profile (#1329)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => /^(sandbox|process|tool[-_]?package)\./.test(String(method))),
+    'the sandbox seam exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.sandbox.v1');
+  assert.ok(spec, 'the sandbox seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the sandbox seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphSandbox.describe(),
+      {domain: 'seraph.sandbox.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.sandbox.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.sandbox.v1')], 'seraphSandbox');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only sandbox capability is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.sandbox.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphSandbox'), undefined); }
+  finally { await without.dispose(); }
+});
+
+test('the repository capability seam is an optional readiness-only provider in the reviewed profile (#1328)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('repository.')), 'repository exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.repository.v1');
+  assert.ok(spec, 'the repository seam is in the reviewed profile');
+  assert.equal(spec.required, false, 'losing the repository seam never fences the composition');
+  assert.deepEqual(spec.dependencies, []);
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    assert.deepEqual(composition.context.seraphRepository.describe(),
+      {domain: 'seraph.repository.v1', timers: false, storage: false, executes: false});
+    assert.ok(composition.states().some(state => state.id === 'seraph.repository.v1' && state.state === 'ready'));
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.repository.v1')], 'seraphRepository');
+  } finally { await composition.dispose(); }
+  // Without the plugin the rest of the reviewed composition still starts: only repository work is lost.
+  const without = new Composition({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.repository.v1')});
+  await without.start();
+  try { without.assertReady(); assert.equal(without.context.get('seraphRepository'), undefined); }
+  finally { await without.dispose(); }
+});
+
+test('the MCP external-adapter seam is an optional readiness-only provider in the reviewed profile (#1331)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => /^(external|mcp)/.test(String(method))), 'the seam exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.external-adapters.v1');
+  // Optional: losing it degrades only MCP adapters, never the composition's readiness.
+  assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0 && Object.keys(spec.config).length === 0);
+  assert.ok(!MANDATORY_PLUGINS.includes('seraph.external-adapters.v1'));
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.external-adapters.v1')], 'seraphExternalAdapters');
+    assert.deepEqual(composition.context.seraphExternalAdapters.describe(),
+      {domain: 'seraph.external-adapters.v1', roles: ['call', 'connect'], timers: false, storage: false, executes: false});
+    assert.ok(Object.isFrozen(composition.context.seraphExternalAdapters.describe().roles));
+    assert.ok(composition.states().some(state => state.id === 'seraph.external-adapters.v1' && state.state === 'ready'));
+  } finally { await composition.dispose(); }
+  // A profile without the seam still validates and composes: nothing else depends on it.
+  const without = validateProfile(JSON.parse(JSON.stringify({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.external-adapters.v1')})));
+  const bare = new Composition(without); await bare.start();
+  try {
+    assert.ok(!bare.states().some(state => state.id === 'seraph.external-adapters.v1'));
+    assert.ok(bare.states().every(state => state.state === 'ready'));
+  } finally { await bare.dispose(); }
+});
+
+test('the mail seam is an optional readiness-only provider in the reviewed profile (#1333)', async () => {
+  assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('mail.')), 'mail exposes no service method');
+  const reviewed = profile();
+  const spec = reviewed.plugins.find(item => item.id === 'seraph.mail.v1');
+  // Optional: losing it degrades only mail, never the composition's readiness.
+  assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0 && Object.keys(spec.config).length === 0);
+  assert.ok(!MANDATORY_PLUGINS.includes('seraph.mail.v1'));
+  const composition = new Composition(reviewed); await composition.start();
+  try {
+    const order = Object.keys(servicePlugins({isActive: () => false, request: async () => blocked}));
+    assert.equal(SERVICE_KEYS[order.indexOf('seraph.mail.v1')], 'seraphMail');
+    assert.deepEqual(composition.context.seraphMail.describe(),
+      {domain: 'seraph.mail.v1', roles: ['read', 'reply'], timers: false, storage: false, executes: false});
+    assert.ok(Object.isFrozen(composition.context.seraphMail.describe().roles));
+    assert.ok(composition.states().some(state => state.id === 'seraph.mail.v1' && state.state === 'ready'));
+  } finally { await composition.dispose(); }
+  // A profile without the seam still validates and composes: nothing else depends on it.
+  const without = validateProfile(JSON.parse(JSON.stringify({...reviewed, plugins: reviewed.plugins.filter(item => item.id !== 'seraph.mail.v1')})));
+  const bare = new Composition(without); await bare.start();
+  try {
+    assert.ok(!bare.states().some(state => state.id === 'seraph.mail.v1'));
+    assert.ok(bare.states().every(state => state.state === 'ready'));
+  } finally { await bare.dispose(); }
+});
+
+test('facade activation frames are closed, never name a pinned domain, and a deactivated facade forwards nothing (#1024)', async () => {
+  const frame = {protocol: 1, boot_nonce: 'a'.repeat(64), request_id: 'r-2', seq: 2, kind: 'request', method: 'provider.activate',
+    invocation_ref: null, composition_epoch: null, composition_digest: 'b'.repeat(64), package_digest: 'c'.repeat(64), deadline_at: 2000000000000,
+    payload: {domain: 'seraph.memory.v1', owner_kind: 'cordis', epoch: 2, composition_digest: 'd'.repeat(64)}};
+  assert.equal(validateFrame(frame as never).method, 'provider.activate');
+  for (const change of [{domain: 'seraph.state.v1'}, {domain: 'seraph.authority.v1'}, {domain: 'seraph.audit.v1'}, {domain: 'seraph.tasks.v1'},
+    {owner_kind: 'legacy'}, {epoch: 0}, {vault_key: 'k'}, {database_handle: 'x'}]) {
+    assert.throws(() => validateFrame({...frame, payload: {...frame.payload, ...change}} as never), /facade|fields|integer/);
+  }
+  assert.ok(validateFacadeRequest({domain: 'seraph.goals.v1', epoch: 3, reason_code: 'host_stopping'}, 'provider.deactivate'));
+  assert.throws(() => validateFrame({...frame, kind: 'response', payload: {domain: 'seraph.memory.v1', state: 'activated', epoch: 2, plugin_digest: null, reason_code: null}} as never), /facade/);
+  assert.ok(validateFrame({...frame, kind: 'response', payload: {domain: 'seraph.memory.v1', state: 'activated', epoch: 2, plugin_digest: 'd'.repeat(64), reason_code: null}} as never));
+  const composition = new Composition(profile()); await composition.start();
+  let contacts = 0;
+  const client: ScopedRequestClient = {isActive: () => true, request: async () => { contacts++; return blocked; }};
+  try {
+    assert.match(composition.facadeDigest('seraph.memory.v1') ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(composition.facadeDigest('seraph.unreviewed.v1'), undefined);
+    // Never asked: a legacy-owned facade keeps forwarding (Python decides).
+    assert.deepEqual(await composition.invoke('memory.retrieve', {query_ref: 'native-1', limit: 1}, client), blocked);
+    assert.equal(contacts, 1);
+    facadeActivations.deactivate('seraph.memory.v1', 2);
+    assert.deepEqual(await composition.invoke('memory.retrieve', {query_ref: 'native-1', limit: 1}, client),
+      {status: 'blocked', reason_code: 'provider_facade_inactive', memory_status: 'no_learning'});
+    assert.equal(contacts, 1, 'a deactivated facade never contacts the native owner');
+    facadeActivations.activate('seraph.memory.v1', 3);
+    assert.deepEqual(await composition.invoke('memory.retrieve', {query_ref: 'native-1', limit: 1}, client), blocked);
+    assert.equal(contacts, 2);
+  } finally { facadeActivations.clear(); await composition.dispose(); }
+  assert.equal(composition.facadeDigest('seraph.memory.v1'), undefined, 'a disposed composition activates nothing');
 });

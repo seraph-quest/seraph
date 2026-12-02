@@ -19,6 +19,8 @@ from config.settings import RepoSandboxSettings, settings
 from src.db.engine import get_session as get_db
 from src.db.models import MemoryEpisode, ScreenObservation, UserProfile
 from src.utils.clock import get_clock
+from src.runtime_plugins.profiles import (END_OF_DAY_REPORT_ROW, SCREENSHOT_FOLDER_INGEST_ROW, end_of_day_report_enabled,
+                                          screenshot_folder_ingest_enabled)
 from src.local_runtime_profile_verifier import (
     PROFILE_VERIFIER_VERSION,
     latest_local_runtime_profile_proof,
@@ -1228,6 +1230,21 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
     return await get_screen_analysis_settings()
 
 
+@router.post("/settings/screen-analysis/disable")
+async def disable_screen_analysis():
+    """Withdraw screen-analysis consent: only ever turns it off (#1209).
+
+    Withdrawing consent never depends on a plugin, so this route is never gated
+    by an interface or adapter domain (``interfaces.is_consent_withdrawal``),
+    unlike ``PUT /settings/screen-analysis``, which can also turn it on.
+    """
+    payload = _read_screen_analysis_settings()
+    payload["enabled"] = False
+    _strip_derived_screen_fields(payload, explicit_provider=False)
+    _write_screen_analysis_settings(payload)
+    return await get_screen_analysis_settings()
+
+
 @router.post("/settings/screen-analysis/screenshot-folder/pick", response_model=ScreenshotFolderPickResponse)
 async def pick_screenshot_folder(request: Request):
     """Open a local native folder picker and persist the selected screenshot folder."""
@@ -1415,7 +1432,8 @@ async def get_artifact_storage_settings():
                 "runtime": vlm_status,
                 **screenshot_pipeline,
             },
-            "auto_ingest_enabled": settings.screenshot_folder_ingest_enabled,
+            # #1206: the effective value (a patch row, else the environment flag).
+            "auto_ingest_enabled": screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled),
             "auto_ingest_interval_min": settings.screenshot_folder_ingest_interval_min,
             "auto_ingest_limit": settings.screenshot_folder_ingest_limit,
             "scan_endpoint": "/api/observer/screenshot-folder/scan",
@@ -1427,6 +1445,7 @@ async def get_artifact_storage_settings():
                 "auto_ingest_interval": "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
                 "auto_ingest_limit": "SCREENSHOT_FOLDER_INGEST_LIMIT",
             },
+            "control_row": {"auto_ingest_enabled": SCREENSHOT_FOLDER_INGEST_ROW},
         },
         "local_runtime": {
             # The legacy provider flag can disable the active cloud phase, but
@@ -1448,7 +1467,7 @@ async def get_artifact_storage_settings():
             ),
         },
         "reports": {
-            "enabled": settings.end_of_day_report_enabled,
+            "enabled": end_of_day_report_enabled(settings.end_of_day_report_enabled),
             "hour": settings.end_of_day_report_hour,
             "analysis_provider": (
                 "llm"
@@ -1467,6 +1486,7 @@ async def get_artifact_storage_settings():
                 "enabled": "END_OF_DAY_REPORT_ENABLED",
                 "llm": "END_OF_DAY_REPORT_LLM_ENABLED",
             },
+            "control_row": {"enabled": END_OF_DAY_REPORT_ROW},
         },
         "email": {
             "enabled": settings.email_reports_enabled,
@@ -1585,7 +1605,7 @@ async def send_end_of_day_report_test_email():
 @router.get("/settings/background-inference")
 async def get_background_inference_settings():
     """Return per-job background inference toggles with call estimates."""
-    return background_inference_status()
+    return await background_inference_status()
 
 
 @router.put("/settings/background-inference")
@@ -1608,7 +1628,7 @@ async def set_background_inference_settings(body: BackgroundInferenceSettingsReq
             status_code=500,
             detail={"code": "background_inference_settings_persist_failed", "message": "Toggles were not saved."},
         ) from exc
-    return background_inference_status()
+    return await background_inference_status()
 
 
 @router.get("/settings/tool-policy-mode")

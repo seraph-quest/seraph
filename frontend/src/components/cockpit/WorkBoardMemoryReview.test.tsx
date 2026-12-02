@@ -213,12 +213,12 @@ describe("WorkBoardMemoryReview", () => {
     fireEvent.change(screen.getByLabelText("Preferred registered capability"), {
       target: { value: "guardian.research-watch.v1" },
     });
-    fireEvent.change(screen.getByLabelText("Existing canonical memory ID to supersede (optional)"), {
+    fireEvent.change(screen.getByLabelText("Existing memory ID to supersede (optional)"), {
       target: { value: "memory-old" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Edit and accept" }));
 
-    expect(await screen.findByText("Accepted canonical memory memory-1")).toBeInTheDocument();
+    expect(await screen.findByText("Accepted memory memory-1")).toBeInTheDocument();
     expect(actionBodies[0]).toMatchObject({
       action: "edit_accept",
       expected_revision: 1,
@@ -370,7 +370,7 @@ describe("WorkBoardMemoryReview", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify source and review again" }));
 
     expect(await screen.findByRole("article", { name: "Memory proposal proposed" })).toBeInTheDocument();
-    expect(screen.getByText(/If accepted, this review will supersede prior canonical memory memory-old/)).toBeInTheDocument();
+    expect(screen.getByText(/If accepted, this review will supersede prior memory memory-old/)).toBeInTheDocument();
     expect(actionBodies[0]).toMatchObject({
       action: "recover",
       expected_revision: 2,

@@ -26,7 +26,7 @@ changes owner only through its fenced `RuntimeCompositionState` epoch. The
 Python/FastAPI backend remains the parent process and the owner of canonical
 state, authority, audit, scheduling and interfaces; A3 ownership of state,
 scheduling and interfaces (#1024–#1026) is not complete (#1025 moves the
-scheduler and dispatcher lifecycle decision to the owner rows, Partial). Without Node or a
+scheduler and dispatcher lifecycle decision to the owner rows, Shipped). Without Node or a
 built package only Cordis-dependent work blocks. Existing extension and
 capability-pack support is separate from this migration.
 
@@ -256,10 +256,24 @@ schema 1 and 2 bindings decode byte-identically, and state, authority and audit
 never move to Cordis. The Cordis state, authority and audit facades are mandatory with fixed
 dependencies and only record closed host-to-child provider reports. Verified
 locally with temporary state and the real reviewed child; external network and
-inference denied. Partial because the Cordis facades only report readiness
-and own no activation of the Python-hosted providers (operator decision on
-#1024), and backup/restore stay with the host CLI with no in-process
-maintenance handoff. See the
+inference denied. Facade activation: while a `goals`, `memory` or
+`artifacts` owner row is Cordis-owned, its provider stays `awaiting_facade`
+until the running child's facade answers a host-sent `provider.activate` for
+exactly that row (epoch and reviewed digest) in the current boot, and every
+dependent callback is checked against that boot's receipt; a deactivated
+facade forwards nothing in the child. The pinned trust facades still only
+report readiness (operator decision on #1024). An in-process maintenance
+handoff takes a workspace backup from the running backend
+(`POST /api/runtime/maintenance/backup`, 202; `GET /api/runtime/maintenance`
+and `POST /api/runtime/maintenance/abort` report and end a draining step;
+shutdown aborts a draining step first): it closes the state gate, drains open
+sessions, disposes the engine, checkpoints the WAL and writes the archive under
+the owner lease the worker already holds, then reruns the mandatory predicates
+and audits the outcome with the gate still closed, reopening it only if they
+pass (otherwise it stays `failed`). Partial because no production path yet moves
+`goals`, `memory` or `artifacts` to Cordis (their cutover is its own ADR-036
+§5 slice), and restore and rollback stay with the host CLI against a stopped
+backend. See the
 [guide section](./12-current-app-guide.md#python-hosted-mandatory-providers-1024).
 
 **Pinned trust domains and composition dump** from
@@ -320,12 +334,12 @@ profile patch, operator patch `<workspace>/composition.patch.json`). It refuses
 to boot with a typed reason and a logged fix when one of these holds:
 - a profile omits or reorders `seraph-trust`, or drops a core bundle;
 - a patch row touches a pinned trust domain, names a security switch (no-login,
-  auth, bind host, deployment environment) or carries a non-catalogued or
-  non-boolean value;
+  auth, bind host, deployment environment, and the #1206 switches) or carries a
+  non-catalogued, non-boolean or (on a disable-only row) `true` value;
 - `prod` meets no-login.
 
 The first composition flag is a row: `seraph.scheduler.v1#enabled`, with
-`SCHEDULER_ENABLED` as its base layer. A patch value changes actual scheduler
+`SCHEDULER_ENABLED` as its base layer (#1206 adds the rest, below). A patch value changes actual scheduler
 activation (the engine, the lifecycle domain and the status/digest gates). The
 composition dump's `profile` (id, source, bundles, digest, patch presence) and
 `effective_patch` are now real, live and offline (`./manage.sh -e dev
@@ -338,39 +352,546 @@ not (the same boundary as `mcp-servers.json`, tracked in #1216).
 Partial because:
 - bundles select no code: the Cordis plugin set is still the one fixed reviewed
   `profile.json`;
-- `headless` excludes `seraph-cockpit` only in the validated tree, since HTTP/WS
-  and the web cockpit are not plugin-owned until
-  [#1208](https://github.com/seraph-quest/seraph/issues/1208);
+- `headless` drops `seraph-cockpit` routes since
+  [#1208](https://github.com/seraph-quest/seraph/issues/1208) (its interface
+  domains stay inactive), but the Cordis child still composes every plugin;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
   `patch_provider_unreviewed`);
 - the patch file is not a declared workspace state path, so backup and restore
   do not carry it;
-- the other composition env flags move in
-  [#1206](https://github.com/seraph-quest/seraph/issues/1206).
+- no env base layer is retired yet: `SCHEDULER_ENABLED` is deprecated (still
+  honoured, logged and audited at boot) and every flag's removal is its own
+  issue ([#1337](https://github.com/seraph-quest/seraph/issues/1337) to
+  [#1341](https://github.com/seraph-quest/seraph/issues/1341)).
+
+**Composition env flags** from
+[#1206](https://github.com/seraph-quest/seraph/issues/1206) (A3.3 slice 3) are
+**Partial**. Every composition flag is a catalogued patch row with a typed
+schema and a removal issue: `SCHEDULER_ENABLED`, `USE_DELEGATION`, and the
+disable-only `SCREENSHOT_FOLDER_INGEST_ENABLED`,
+`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` (a patch
+can turn them off, never on). Each row's readers use the effective
+value, so a patch row changes the actual jobs, delegation and settings payload,
+and an install without a patch file behaves exactly as its environment says.
+Every other boolean setting, launcher flag (`DAEMON_ENABLED`, `PROXY_ENABLED`),
+direct environment read in `backend/src` and screen-analysis selector is a
+classified security switch that stays an environment setting, a classified
+non-flag read (credential, path, platform, server process), or a diagnostic. A
+guard test fails on an unclassified name; string selectors stay review-only. The env base layer has a removal path (supported, deprecated, retired).
+A retired flag that would change behaviour refuses boot with the row to add,
+instead of being dropped silently. The composition dump shows the row
+catalogue and each row's env source. Partial because no flag is retired yet.
 
 See the
 [guide section](./12-current-app-guide.md#bundles-named-profiles-and-the-patch-layer-1204).
 
+**Source inventory** from
+[#1205](https://github.com/seraph-quest/seraph/issues/1205) (A3.3 slice 2 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026), design §5) is
+**Partial**: `runtime_plugins/inventory.py` accounts for every lifecycle shape
+an AST scan of `backend/src` recognises: start/stop owners, lifespan steps,
+scheduler jobs, routers and WebSocket endpoints, background tasks, threads
+(including executors, timers and `to_thread`), subprocess spawns and process
+hooks. Each finding is in exactly one table. `OWNERS` map a responsibility to an
+existing domain row, its A3.3-1 bundle, its provider and whether it is required.
+`GAPS` list responsibilities with no plugin owner yet, each with its planned
+seam, bundle, reason and owning work. `EXCLUSIONS` hold the composition
+bootstrap, pure utilities and test helpers, each with a one-line reason.
+`tests/test_source_inventory_1205.py` fails when a scanned owner is in no table,
+when a row is stale, or when a row's stated domain, bundle, required flag or
+owner contradicts the catalogues. Partial because:
+- the inventory only records ownership: it moves no code and changes no
+  composition;
+- a call reached only dynamically (`getattr`, `importlib`, a stored callable) is
+  not seen by the scan;
+- the remaining gaps are still unowned (#1208 moved the router, WebSocket and
+  request-scoped rows to the interface domains, #1209 the observer and channel
+  rows to their optional domains). Every gap cites a tracked
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1334
+  calendar, #1335 GitHub). #1327 moved the browser rows to the
+  `seraph.browser.v1` capability seam, #1330 the documents rows to
+  `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
+  `seraph.sandbox.v1`, #1328 the repository rows to `seraph.repository.v1`,
+  #1331 the MCP rows to `seraph.external-adapters.v1` and #1333 the mail rows
+  to `seraph.mail.v1`.
+
+See the
+[guide section](./12-current-app-guide.md#source-inventory-1205).
+
+**Passive provider-worker entry** from
+[#1207](https://github.com/seraph-quest/seraph/issues/1207) (A3.3 slice 4 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026), design §7 phase 1)
+is **Partial**. `python -m src.runtime_plugins.worker` (`runtime_plugins/worker_entry.py`)
+runs the #1024 `ProviderWorker` as a passive stdio-framed child:
+- it is spawned through `worker_launch()` with a pinned absolute interpreter,
+  `-I -B`, a fixed argv and a closed environment. Anything else is refused
+  before a setting loads;
+- on Linux it is non-dumpable before any secret is read, and it arms
+  `PR_SET_PDEATHSIG`. On macOS it watches the parent with kqueue instead;
+- it always holds the workspace owner lock and activates the mandatory providers
+  first;
+- it serves a closed control/ordinary method set with 4 reserved control slots and
+  control-first writes;
+- it shuts down in the #1024 order on `worker.shutdown`, SIGTERM/SIGINT, stdin EOF
+  or parent death, with a fixed exit-code table.
+
+Component tests cover lock ownership, the second-worker refusal (exit 73),
+mandatory-first abort (exit 78), closed-env refusals (exit 64) and clean
+shutdown on parent loss (exit 71). The `/proc` unreadability test runs only on
+Linux. Partial because no managed entry spawns it yet: `manage.sh`, compose and
+the uvicorn lifespan are unchanged, the Node `python-provider-host` plugin is
+readiness-only since #1208 (spawning the worker is #1210), and there are no host
+receipts yet.
+
+See the
+[guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
+
+**Interface domains** from
+[#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+Four owner rows are added once, audited, onto the exact post-#1199 inventory:
+the pinned `seraph.python-host.v1` (never transferable) and the `seraph-cockpit`
+interfaces `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`.
+The inventory gains an additive `provider` column (decision D2: `owner_kind`,
+epochs, digests and job bindings are unchanged); every row is `python` today.
+Readiness-only Cordis plugins exist for all four. The three interfaces are in
+the cutover manifest after dispatch (settings, then HTTP, then WebSocket), but
+the boot cutover never moves them: they stay on the legacy Python owner unless
+an operator moves one explicitly. Every `create_app` route passes through its
+interface domain: the booted profile must select `seraph-cockpit`, the owner row
+must be ready and, for a Cordis owner, the running child must prove the plugin
+on that request. A blocked HTTP route answers the shared typed 503 (`code`,
+`automatic_retry`, `recovery_action`, plus `domain`, `state` and `recovery` for
+an authenticated request); a blocked WebSocket is accepted and closed with 1013
+`interface_blocked`. The cockpit renders both in a banner, and the Cordis
+runtime panel (also inside Settings, Diagnostics) can roll Cordis-owned
+interfaces back. The settings owner row never closes its routes: every
+`/api/settings/*`, `/api/user/*` and `/api/vault/*` route, including the ones
+that change settings, onboarding or vault keys, keeps answering whatever that
+row says (reported `degraded`); only the `headless` profile closes them, and
+that wins over any owner-row or inventory reason. `/health`,
+`/api/auth/*` (except ownership `fresh-work`), `/api/runtime/status` and the
+composition and maintenance routes are never gated. The `headless` profile
+serves no cockpit route. `/api/runtime/status` reports `interface_runtime`.
+The existing API, WebSocket and settings suites run through the gate with the
+legacy owners active; the Cordis-owned path, its loss, the settings exception,
+headless over an unreadable inventory and rollback through the authenticated
+composition API have their own tests. Partial because:
+- uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
+  the passive worker from Node, and the `python-host` plugin only reports
+  readiness (the Node entry is #1210, the pure factory #1211);
+- automatic interface cutover waits for the #1210 management-only fallback;
+- the lifespan still starts the home projection and loads the profile settings
+  whatever bundles the profile selects;
+- an open WebSocket is not closed when its domain deactivates; only new
+  handshakes are refused;
+- a live owner transition of an interface does not drain in-flight requests;
+  the gate switches on the next request;
+- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
+  still composes the interface plugins in the child (only their routes stay
+  inactive).
+
+See the
+[guide section](./12-current-app-guide.md#interface-domains-1208).
+
+**Browser capability seam** from
+[#1327](https://github.com/seraph-quest/seraph/issues/1327) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+One optional owner row, `seraph.browser.v1` in `seraph-capabilities`, is added
+once, audited, by the additive optional-domain rule
+(`ownership.introduce_optional_domains_sync`). That rule adds every missing row
+of `OPTIONAL_DOMAIN_INTRODUCTIONS` to any inventory that holds the complete
+post-#1208 base and nothing unknown, so seams that land in any order each get
+their row. An optional-domain row an operator deletes is re-added (as its
+legacy owner, audited) at the next boot. Mandatory domains keep the exact-prefix
+chain. Downgrading after the
+row exists makes the older binary reject the whole inventory
+(`composition_inventory_invalid`). Its Cordis plugin is a readiness-only facade
+and `required: false` in `profile.json`. The domain is in the cutover
+manifest but operator-only: boot never moves it. The generic
+`runtime_plugins.capability_seams` gate has four phases: never attached (open,
+for CLIs and tests), attaching (closed, from the lifespan's start), attached (decided from the owner row,
+the booted bundles and, for a Cordis owner, the child's plugin proof with the
+activation's boot nonce) and detached (closed, `runtime_stopped`). It publishes
+the block before awaiting any provider hook, so an invalid row or a provider
+that fails to start or stop leaves the seam closed, never on its previous
+activation. The provider is the profiled-interaction session registry (formerly
+two lifespan steps); stopping it refuses new pages before its snapshot.
+Activation, deactivation and blocks each write their own audit event, bound to
+the owner epoch, digest and a boot-nonce digest. When the seam is not active:
+- `/api/browser/*`, `/api/capabilities/browser-interactions/*` and
+  `/api/operator/browser-computer-use-control*` answer the shared typed 503,
+  except reading or revoking a download and listing, reconciling or closing a
+  profiled interaction, which keep serving;
+- `browse_webpage` (and `browser_session` capture) returns a typed error and
+  audits an `integration_blocked` event;
+- Forgejo and Moltbook admission refuse with `browser_capability_unavailable`
+  before any authenticated provider read, and Forgejo reports that code instead
+  of `forgejo_sandboxed_browser_unavailable`;
+- every Chromium launch is refused with `browser_capability_unavailable` before
+  `launch_attempted`, a proven pre-child failure, never an unknown effect.
+
+Chat, settings and management keep answering. `/api/runtime/status` reports
+`capability_runtime`. With the default legacy owner nothing changes for the
+operator: the same provider runs, and consent, grants, the at-most-once job
+ledger and the audit trail are untouched. All 16 browser inventory rows are
+`OWNERS` of `seraph.browser.v1`; the pinned transport's blocking lane is an
+exclusion because research shares it. Partial because:
+- the Cordis plugin only reports readiness; the browser provider stays in Python;
+- a Cordis-owned seam whose child restarts stays blocked until an operator
+  transition or a restart re-activates it (the #1024 `provider.activate`
+  handshake is not extended to capability seams);
+- a live owner transition stops the provider, which closes open profiled
+  interactions as at shutdown (`runtime_stopped`); it does not wait for them;
+- the cockpit's interface banner does not render browser blocks; browser views
+  show the 503's code.
+
+See the
+[guide section](./12-current-app-guide.md#browser-capability-seam-1327).
+
+**Optional adapter interfaces** from
+[#1209](https://github.com/seraph-quest/seraph/issues/1209) (A3.3 slice 6 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+Two owner rows are added, audited, by the same additive optional-domain rule
+(`OPTIONAL_DOMAIN_INTRODUCTIONS`); they are adapters, not capability seams:
+`seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
+(`seraph-channels`). Their Cordis plugins are readiness-only and
+`required: false`, and both domains are operator-only in the cutover manifest,
+so boot never moves them. The observer domain fronts native daemon ingest
+(including paired-edge capture ingest under `/api/nodes/edge/`), the
+screenshot-folder ingest and analysis jobs, `/api/observer/*` and the
+selected-text routes; the channel domain fronts `/api/telegram/*`. Status and
+every consent-withdrawal route (Telegram and paired-device revoke, clear and
+expire, `POST /api/settings/screen-analysis/disable`) are never gated, by this
+gate or the #1208 interface gate. An adapter runs only while its domain is active
+(profile bundle, ready owner row, Cordis proof for a Cordis owner) and its own
+durable consent is current: the daemon's paired-edge pairing, the
+screenshot-folder ingest row (on by default, so a default-on toggle), and
+Telegram's pairing and `telegram_transit` consent. Only the screenshot-folder
+jobs call `admit()`; Telegram and daemon consent stay enforced by their
+existing handlers. The gate is pending from the start of the lifespan and
+attached before the scheduler starts, so no tick in the boot window runs an
+undecided adapter; a refused tick is recorded once in the #1025 job status
+with its fix, not logged per tick. Consent is only read, never granted, so a revocation keeps the
+adapter inactive across a restart. A lost Cordis child, a blocked owner row or
+an unreadable consent store degrades only that domain or adapter: its routes
+answer the shared typed 503 and its jobs skip, while chat, settings, the
+scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
+reports `adapter_runtime`, and Settings lists each adapter that is not running
+with its fix. The #1205 inventory rows for these adapters are owned. Partial
+because:
+- the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
+  are not yet adapters of `seraph.channels.v1`;
+- owned in the inventory but **not yet gated** (#1360): the calendar context
+  source (`gather_calendar`), `ContextManager.refresh` and the lifespan's
+  context-manager steps, and the screen retention job (`screen_cleanup`); they
+  run whatever the domain's state;
+- a failure inside a running adapter is recorded by its job, not yet reported
+  in `adapter_runtime`;
+- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
+  still composes the observer plugin in the child (only its adapters stay
+  inactive).
+
+See the
+[guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).
+
+**Documents capability seam** from
+[#1330](https://github.com/seraph-quest/seraph/issues/1330) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. It is the second seam on the shared #1327 pattern: one optional
+`seraph-capabilities` owner row, `seraph.documents.v1`, added once, audited, by
+the additive optional-domain rule, and one `CapabilitySeam` registered in
+`runtime_plugins/documents.py` with the same four phases, fail-closed refresh,
+audit events and `capability_runtime` status entry as the browser seam. Every
+documents row of the #1205 source inventory is owned by it (no documents gap
+remains). The `read`, `compare` and `render` provider roles stay the unchanged
+Python mechanism. The seam uses admission semantics, as the repository seam
+does: it decides once, as the last step before the commit that admits the work
+(inside that transaction where there is one), so every refusal comes before any
+claim, reservation or allowance is spent and nothing is recorded as unknown.
+When the seam is not active:
+- `/api/documents/*` answers the shared typed 503, except every `GET`, retiring
+  a build, deleting a source and reconciling a reader or upload, which keep
+  serving;
+- `DocumentService.read` refuses inside its admitting writer, before the parser
+  attempt, execution deadline or parser writer are spent, and
+  `document_compare_native.execute` refuses a fresh compare child before it is
+  queued and again inside its claim writer, each with a typed 503
+  `documents_capability_unavailable` (its domain, state, reason and fix);
+- a compare retry refuses before any read or write, so the single retry
+  allowance is never spent;
+- a queued `document_build` child is refused inside its claim writer and stays
+  queued as a no-contact wait (no claim, fence, capacity or effect).
+
+The `document_prepare`/`document_build` descriptors stay stable, so no general
+task's tool-set digest changes and the build preview keeps serving.
+
+Recovery, reap and cleanup never ask the seam, and at-most-once execution,
+consent and audit are unchanged. The boot cutover never moves the domain; the
+readiness-only Cordis plugin is `required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- the seam has no provider hook: the `DocumentService` lifecycle is still
+  started by the `/documents` router lifespan (so stopping the seam never reaps
+  a running child), and the upload-profile probe runs whatever the seam says;
+- a live owner transition does not drain a child that is already running (only
+  new launches switch);
+- admitted work is not interrupted by a later seam loss: a build or compare
+  claimed before the seam closed still launches its child and runs to the end;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#documents-capability-seam-1330).
+
+**Sandbox, process and tool-package capability seam** from
+[#1329](https://github.com/seraph-quest/seraph/issues/1329) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+It reuses the #1327 `capability_seams` gate: one optional owner row,
+`seraph.sandbox.v1` in `seraph-capabilities`, added once, audited, by the
+additive optional-domain rule; a readiness-only optional Cordis plugin; an
+operator-only manifest entry. The lifespan closes it at its start and attaches
+it after the browser and documents seams. The provider (the process runtime manager, the
+`run_command` capture and the tool-package supervisor) holds nothing until a
+consumer spawns, so the seam has no start or stop hook. When the seam is not
+active, each refusal happens before any child process exists:
+- the agent and specialist tool sets withhold `run_command` and
+  `start_process`;
+- `run_command` and `start_process` (also through capability packs) return
+  `Error: sandbox capability is unavailable (<reason>).` before
+  `run_owned_argv` or before the log file and child are created;
+- WorkBoard tool-package tasks are blocked by the capability preflight with
+  `sandbox_capability_unavailable`, the native executor refuses before its claim
+  (the job stays queued with no reservation, a proven pre-launch state), and
+  `tool_package_runner.execute` refuses before the supervisor `Popen`. If the
+  seam closes after the claim, that refusal (`SupervisorNotStarted`) is
+  resolved under the same lease and fence: the process intent is marked not
+  started, a `tool-package:cleanup` checkpoint with `launch_attempted: false`
+  binds the reservation, and the job fails with
+  `sandbox_capability_unavailable`, so cleanup is proven and package capacity
+  is released.
+
+Listing, reading, stopping and session cleanup of running processes, and the
+tool-package supervisor's reap and cleanup readback, are never gated, so a lost
+seam orphans no child. With the default legacy owner nothing changes for the
+operator: approvals, consent, the at-most-once job ledger and the audit trail
+are untouched. All 9 sandbox inventory rows are `OWNERS` of
+`seraph.sandbox.v1`. Partial because:
+- the Cordis plugin only reports readiness; the provider stays in Python;
+- `run_owned_argv` itself is not gated, because the GitHub CLI reader (#1335)
+  shares it; its `run_command` caller is;
+- the HTTP code sandbox behind `execute_code` is not part of this seam.
+
+See the
+[guide section](./12-current-app-guide.md#sandbox-process-and-tool-package-seam-1329).
+
+**Repository-work capability seam** from
+[#1328](https://github.com/seraph-quest/seraph/issues/1328) (ADR-036 §5, part
+of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+One optional owner row, `seraph.repository.v1` in `seraph-capabilities`, is
+added once, audited, by the same additive optional-domain rule as the browser
+seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
+plugin is a readiness-only facade, optional in `profile.json`; the domain is in
+the cutover manifest but operator-only. It reuses the generic
+`runtime_plugins.capability_seams` gate (`repository_seam`), attached after
+browser, documents and sandbox (the #1331 MCP and #1333 mail seams attach after
+it); the optional-domain order is browser, observer, channels, documents,
+sandbox, repository, external-adapters, mail. The provider is the retained
+Python repository runtime (repo supervisor, sandbox executors, iteration
+execution, repair proposals, source publication and their recovery), which has
+no process-lifetime start or stop, so the seam has no provider hook.
+
+The seam decides **admission**. Each owner checks it at entry and again as the
+last step before the admitting commit, inside its transaction where it has one:
+the iteration's approval compare-and-set and the consent commit run it inside their own writer transaction; the repo-change and legacy repair resumes and publication `execute` run it immediately before an awaited `resume_approved_job` or `claim_job`, and WorkBoard recovery immediately before its awaited `queue_job`/`claim_job`, so those checks are not inside the commit's transaction. A refusal at any of these comes before any claim,
+reservation, approval use, provider contact, process or GitHub write, and the
+work stays resumable. Work past its admitting commit runs to its own end even
+if the seam closes later: a lost seam never spends an approval, quarantines a
+lane, holds capacity or leaves `unknown_external_effect`. When the seam is not
+active:
+- `POST` repo-repair `code-egress-consent` and `resume`, repo-change `preview`
+  and `resume`, and repo-publication `prepare` and `execute` answer the shared
+  typed 503; reading a job, its source preview or patch, cancel, retry
+  bookkeeping, source recovery, restart recovery, reconcile and capacity close
+  keep serving;
+- the `repository_work` tool is not offered, and General Task creation and
+  planning refuse with `repository_capability_unavailable` (503);
+- a native repository child returns blocked before its claim;
+- WorkBoard `engineering.repo-repair.v1` admission returns blocked with no
+  root; a linked root is decided right before each claim and waits queued and
+  untouched (no claim, reservation or approval use) until the seam returns,
+  then the same root and approval re-dispatch; `engineering.repo-change.v1`
+  returns blocked before its preview admits a job;
+- iteration consent is refused inside its consent writer; iteration execution
+  at entry, before the child wait is woken, before the lane is reserved and
+  inside the approval compare-and-set's writer, with the approval unconsumed;
+- a repo-change resume and the legacy repair resume refuse right before
+  `resume_approved_job`; publication `execute` right before the approval is
+  consumed and right before its claim; publication `prepare` and the native
+  software-engineering fixture at entry;
+- a sandbox job carries `repository_seam_admitted` from its owner; an
+  unadmitted job is refused with the typed `RepositoryCapabilityRefused`
+  (blocked terminal status, before any container, stage or supervisor), which
+  a repo-change records as `blocked` with `retry_or_cancel`. No current owner
+  launches an unadmitted job.
+
+Chat, settings, `/api/settings/repo-sandbox` and management keep answering;
+`/api/runtime/status` reports the seam under `capability_runtime`. With the
+default legacy owner nothing changes for the operator: consent, grants,
+approvals, the at-most-once job ledger and the audit trail are untouched. All 31
+former `#1328` inventory gap rows are `OWNERS` of `seraph.repository.v1`, plus
+its three lifespan steps. Partial because:
+- the Cordis plugin only reports readiness; the repository provider stays in
+  Python;
+- a Cordis-owned seam whose child restarts stays blocked until an operator
+  transition or a restart re-activates it;
+- the seam gates admission only: work past its admitting commit (a claimed
+  WorkBoard root, a committed iteration intent, a claimed publication) is not
+  interrupted by a later seam loss. That includes an already-running repair
+  root whose lease expired: recovery re-enters it while the seam is down, as
+  admitted work;
+- a check that runs just before an awaited commit rather than inside its
+  transaction leaves a window of that one await;
+- the cockpit does not render repository blocks beyond the 503's code.
+
+See the
+[guide section](./12-current-app-guide.md#repository-work-capability-seam-1328).
+
+**MCP external-adapter seam** from
+[#1331](https://github.com/seraph-quest/seraph/issues/1331) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. It is a `seraph-capabilities` seam on the shared #1327 pattern:
+one optional owner row, `seraph.external-adapters.v1`, added once, audited, by
+the additive optional-domain rule, and one seam registered in
+`runtime_plugins/external_adapters.py` with the same phases, fail-closed
+refresh, audit events and `capability_runtime` entry (roles `connect`, `call`;
+configured, connected and deferred server counts). Every MCP row of the #1205
+source inventory is owned by it (no MCP gap remains). MCP servers stay in
+ADR-026's external-adapter trust tier; the seam grants no authority. It uses
+admission semantics: it decides once, as the last step before the commit that
+admits the work, inside that transaction where there is one. When the seam is
+not active:
+- `/api/mcp/*` answers the shared typed 503, except listing, header validation,
+  update (disabling only disconnects; a reconnect an edit triggers is deferred
+  by `connect`) and removal, which contact no server; the two connection tests
+  (MCP and extension connector) refuse with the same typed 503 just before
+  their probe contacts the server;
+- a managed MCP connector's source operations: an evidence read refuses right
+  before its MCP call (`/api/capabilities/source-evidence` answers the typed
+  503), a source mutation is refused inside its approval's consuming
+  transaction (its approval stays unconsumed), and the source inventory reports
+  those operations not executable (`capability_unavailable`);
+- the capability overview reports enabled MCP servers as blocked with
+  `capability_unavailable`;
+- the agent and specialist tool lists offer no MCP tool;
+- a new MCP session (`MCPManager.connect`) is refused before endpoint policy,
+  credential resolution or any contact; the server shows `blocked` with the fix
+  and is connected once the seam serves again (at boot the config loads with
+  every connection deferred until the seam attaches, without audit noise);
+- an MCP tool call without an approval is refused at its wrapper, before the
+  call; one with an approval is refused inside the `consume_approved`
+  transaction, so the approval stays approved and unconsumed. A workflow step
+  that calls an MCP tool is admitted the same way, step by step, so a seam that
+  closes mid-run fails that step cleanly;
+- a fresh WorkBoard general-task MCP step is held inside its claim writer: the
+  child stays queued (no attempt, fence, lease or effect) and its parent keeps
+  its native wait, never Unknown.
+
+Partial because:
+- the provider still runs in Python under either owner; the Cordis plugin only
+  decides readiness;
+- existing MCP sessions are not torn down when the seam closes (an admitted call
+  may be in flight), nor by an extension rollback while it is closed; only new
+  connections and calls are refused, and shutdown still disconnects every
+  client;
+- deferred servers reconnect on a refresh or on the next open `evaluate`
+  (event-driven, scheduled on the event loop, where it may run while another
+  coroutine's transaction is open), not when nothing asks the seam;
+  the handshakes run synchronously on the event loop, as the existing MCP routes
+  and boot load already do;
+- admitted work runs to the end: a WorkBoard MCP step claimed before the seam
+  closed still waits for, consumes its approval and calls the server;
+- the WorkBoard MCP task descriptors are not withheld (that would turn an
+  admitted step into Unknown); the claim holds instead;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#mcp-external-adapter-seam-1331).
+
+**Mail capability seam** from
+[#1333](https://github.com/seraph-quest/seraph/issues/1333) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. One optional `seraph-capabilities` owner row, `seraph.mail.v1`,
+added once, audited, by the additive optional-domain rule, and one
+`CapabilitySeam` in `runtime_plugins/mail_seam.py` on the shared pattern. All
+eight mail rows of the #1205 source inventory (the Gmail source control and the
+exact-reply runtime) are owned by it; no mail gap remains. The `read` and
+`reply` providers stay the unchanged Python mechanism. The seam decides once, as
+the last step before the admitting commit and inside its transaction: the
+durable job's admission insert for source reads, pair verification, preview and
+observation; the send attempt's paused -> queued transition for a send (a
+refusal leaves the reply paused and approved, with no lease or contact); and the
+governed job's admission insert for Cordis `gmail.*` operations. There is no
+separate mail outbox: once queued, the pre-send reads, the send-once intent and
+the Gmail POST run to the end, and nothing is checked between them. When the
+seam is not active:
+- the Gmail-contacting `/api/capabilities/mail/*` routes answer the shared typed
+  503; reads, setup, consent, approval decision, cancel, revocation and the
+  routes other domains own keep serving;
+- new mail work is refused with a typed 503 `mail_capability_unavailable` before
+  any job, lease, approval use, intent or Gmail contact; an exact replay of
+  admitted work still answers.
+
+Consent, exact approvals, at-most-once execution and audit are unchanged. The
+boot cutover never moves the domain; the readiness-only Cordis plugin is
+`required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- admitted work is not interrupted by a later seam loss;
+- a read-only observation of an in-doubt send is new work, so it waits until
+  the seam is active again (the unknown effect stays recorded meanwhile);
+- the WorkBoard reply draft preparation, the governed Gmail metadata watch scan,
+  connection sync and the end-of-day report email are owned by other domains
+  and not gated by this seam;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#mail-capability-seam-1333).
+
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is
-**Partial**: the one Python scheduler and the WorkBoard dispatcher run only
-while their owner rows (`seraph.scheduler.v1`, new `seraph.dispatch.v1`) are
-ready at an epoch and, once cut over to Cordis (at boot only on the running
-reviewed child's proof; otherwise they stay on the identical legacy owner),
-while that child proves the domain's plugin. Retention and cleanup jobs are exempt. Timers keep
-their phase and a non-active domain refuses ticks at entry with a visible
-block; stale epochs are fenced inside the run, occurrence and board
-transactions; deactivation drains within the original bounds, then stops
-leftover attempts through their own cleanup and `cancel_job_tree`, and never
-flips the owner while cleanup is unproven; live operator transitions drain at
-E before the flip; shutdown is bounded and closes admission first. `seraph.dispatch.v1` is
-added once to the exact post-#1024 inventory, forward-only. Verified with
-temporary state and the real reviewed child; external transport and inference
-denied. Partial because per-job blocks still use the background-inference JSON
-status record (the D2 status table is not built), Settings and the cockpit
-banner do not yet render the domain statuses (they are in
-`/api/runtime/status`), and governed-occurrence/board-claim race tests on a
-real board are pending. See the
+**Shipped**: the one Python scheduler and the WorkBoard
+dispatcher run only while their owner rows (`seraph.scheduler.v1`, new
+`seraph.dispatch.v1`) are ready at an epoch and, once cut over to Cordis (at
+boot only on the running reviewed child's proof; otherwise they stay on the
+identical legacy owner), while that child proves the domain's plugin.
+Retention and cleanup jobs are exempt. Timers keep their phase and a
+non-active domain refuses ticks at entry with a visible block; stale epochs
+are fenced inside the run, occurrence and board transactions and inside each
+`run_pass` maintenance step's own write transactions; deactivation drains
+within the original bounds, then stops leftover attempts through their own
+cleanup and `cancel_job_tree`, and never flips the owner while cleanup is
+unproven; live operator transitions drain at E before the flip; shutdown is
+bounded and closes admission first. Per-job and per-domain status is the
+durable `background_job_status` table (monotonic in the epoch, one claimed
+notification per blocked transition; the #1020 JSON status file is folded in
+and removed). Settings and the cockpit banner render the scheduler and
+dispatch domains. `seraph.dispatch.v1` is added once to the exact post-#1024
+inventory, forward-only. Verified with temporary state, races on a real
+governed occurrence and a real board claim, and the real reviewed child for
+cutover (including a pending approval); external transport and inference
+denied. Under a controlled clock, ready-job priority holds and nothing
+starves, both when capacity is freed by settling a running task and when the
+operator cancels it through the real cancel path (#1348): a GoalSnapshot run
+admitted by the real dispatcher pass is cancelled through
+`WorkBoardDispatcher.cancel_task`, which stops the in-flight tick and cancels
+the durable tree, and the next tick claims the waiting tasks in priority
+order. The proof uses the local GoalSnapshot capability only; operator cancel
+for other capabilities rests on their own cleanup tests and the #1171 drain
+tests. Documented limits (not blockers): an older
+binary rejects an inventory with `seraph.dispatch.v1` (downgrade needs the
+pre-upgrade backup), and the blocked notification is claimed in the status
+transaction and delivered after commit rather than written in the native
+outbox's transaction. See the
 [guide section](./12-current-app-guide.md#scheduler-and-dispatcher-lifecycle-1025).
 
 **Cordis guardian research** from
@@ -1508,17 +2029,23 @@ they do not establish real-account or production usefulness. See the
 - [ ] M7 #890 adds a bounded Gmail readonly path: encrypted owner/session-bound setup, explicit source and model consent, opaque message bindings, governed hourly or six-hour metadata watches, finite Goal quiet-hours and period-wide notification caps with visible coverage-blocked recovery, and private reply drafts with two source reads, one governed OpenRouter admission, encrypted artifact/readback, exact-key recovery, and `no_learning`. The bounded reply intent remains a local 0600 plaintext typed-input residual; source bodies and drafts stay encrypted and private, with no provider draft or send operation. This remains **Partial**. Focused SQLite and intercepted-transport receipts cover the mechanics; CPU-only/keyless OpenRouter operation, real Google-account usefulness, and paid-model canaries remain external-unverified. See [Current App Guide](./12-current-app-guide.md#bounded-gmail-source-watch-and-reply-drafting-m7-890-branch-local-target).
 - [ ] Bounded public browser tasks add typed input creation, finite HTTPS navigation/extraction, a single browser-task context lane, durable action and readback receipts, and explicit no-learning outcomes through Work. Current goal budgets narrow the fixed request, action, output, and runtime limits. This remains **Partial**; local browser mechanics and production transport have separate validation receipts; authenticated browsing and general computer use remain excluded from this capability. See [Current App Guide](./12-current-app-guide.md#bounded-public-browser-tasks).
 - [ ] Calm cockpit sections and the canonical-memory inspector provide bounded Home, Inbox, Work, Goals, Library, and Connections navigation. Home adds one authenticated six-section metadata snapshot with 20 items per page, original-cutoff pagination, explicit degraded/Unknown states and exact owning-inspector navigation. Historical method metadata and passive programme digest timing establish no execution readiness; full private-source checks remain in the owning inspector. Focused component and retained authenticated API-consumer receipts verify local bindings, without claiming a new browser journey or live external usefulness. Owner-session-scoped literal memory reads expose redacted provenance and explicit history; canonical controls retain the distinction between ordinary correction, reviewed task learning, archive/redact, and acknowledged deletion. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-navigation-and-canonical-inspector).
+- [ ] Plain cockpit names (#1368): user-visible headings say **Decisions** (Inbox), **Tasks** (Work board), **Memory**, **Permissions** and **Selected item** instead of internal terms, and the status popover folds each item's source endpoint under **Details**. Code identifiers, API routes and test ids are unchanged. Component tests cover the wording; it was checked only in the offline fixture preview. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
 - [ ] Reviewed source-change follow-up is a bounded local capability: the goal budget and source-watch cadence feed an owner-scoped Guardian inbox; verified material packets can become one Triage Work Board task through an explicit, idempotent decision. General autonomous operation and live external/provider usefulness remain Partial; see [Guardian Intelligence](./05-guardian-intelligence.md#reviewed-goals-and-the-source-change-inbox).
 - [ ] Reviewed public opportunity judgments extend that Inbox with finite Goal policy, immutable public excerpts, one governed native strategist request and exact SHA256 citations. Fixed read-only browser/report plans add bounded generation, separately acknowledged automatic Triage staging, exact Work preview and explicit acceptance through existing native execution. Managed receipts cover browser readback, automatic CPU reports, silent staging, verified cancellation and same-workspace Unknown recovery with unchanged liability. Accepted review corrections preserve current authority, original output integrity and cleanup receipts. Judgment, planning and these executions retain `no_learning`; general proactive learning and live external/provider usefulness remain **Partial**. See [Guardian Intelligence](./05-guardian-intelligence.md#reviewed-read-only-opportunity-plans).
 - [ ] Reviewed opportunity feedback and reversible preferences add explicit append-only judgments, one bounded provider-free CPU recommendation, separate literal memory adoption and rollback. Two current verified Helpful outcomes can order eligible blueprint offers for display; two exact-watch Not helpful judgments can suppress optional candidates while source reads continue. Delivery, acknowledgment, unjudged work and task success supply no inferred vote. Current source/outcome/population checks and private-memory retrieval isolation constrain every adopted effect. Generalized learning, measured usefulness and live external/provider usefulness remain **Partial**; see [Guardian Intelligence](./05-guardian-intelligence.md#reviewed-opportunity-feedback-and-reversible-preferences).
+- [ ] Home first run (#1368): when every Home section is confirmed empty on a single-page snapshot and the shell shows no pending approval, one calm state, "Nothing was waiting when Home updated" with the snapshot time, whose action is **Get your first result**; a degraded, blocked or unavailable section is never folded into it. Home reads its first page again each time it becomes active again and when the shell's approvals list shows approvals the snapshot lacks. Confirmed-empty sections among others are one short line, the duplicate **Open …** row appears only when Home could not load, and the header says when Home was updated. Component tests and the offline fixture preview cover it. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
 - [ ] Guided first-result setup is **Partial**, available with the installed reviewed program revision: Home connects a local goal snapshot or public-source baseline plus snapshot to authenticated typed tasks, real dispatcher execution, canonical storage, and explicit verified artifact opening with `no_learning`. Owner/session-scoped activity records retain progress; manual-only public watches start with scheduled jobs disabled and are paused after observation. The managed keyless local journey and disk artifact digest are verified; live public-source usefulness remains externally unverified; see [Guided First Result Setup](./first-result-setup.md).
 - [ ] Unified attention and recovery is **Partial**, available with the installed reviewed program revision: bounded Home attention opens exact task approvals and owning unknown-effect readback in the existing Work inspector, with owner-root-scoped return context and read-only recovered history. Rendered Warsaw approval, denial, cancellation and expiry exercise actual ASGI/SQLite records; same-database app recreation and GET-only readback converge the same original attempt without replay. API timestamps carry UTC offsets. Expiry, revocation and changed goals block task adoption without losing settled-effect truth. These intercepted mechanical receipts use explicit test-only external permission and do not establish production GitHub write-consent creation, managed-host API restart, or live external usefulness; see [Attention and Recovery](./attention-recovery.md).
 - [ ] Stable operator ownership and exact read-only recovery remain **Partial**, available with the installed reviewed program revision: private device continuity can link explicitly selected records across new execution roots, while prior grants, effects and ambiguous legacy ownership remain blocked. Actual authenticated local snapshot execution, selection, fresh empty intent and evidence recall are covered by integrated tests and a managed browser/API/file receipt; prior authority is never restored by availability. See [Operator ownership and recovery](./19-operator-ownership-and-recovery.md).
+- [ ] Conversation dock ease of use (#1368): a multi-line composer (Enter sends, Shift+Enter adds a line), Markdown rendering of Seraph's replies with no HTML injection and http/https/mailto links only, plain speaker labels, starter messages in an empty thread, dated names for untitled threads, a single quiet line when Seraph is idle, and a plain-language welcome. Component tests and the offline fixture preview cover it; no live turn was sent. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
 - [ ] Local task evidence working sets remain **Partial**, available with the installed reviewed program revision: canonical citation references, verified output lineage, exclusion and exact rendered-packet adoption use owner/task/goal/revision checks. Recovered history is read only; private and historic source egress stays blocked for generic strategist use. Focused API, SQLite, artifact and inspector checks establish local mechanics, not live provider usefulness. See [Task Evidence Working Sets](./task-evidence-working-sets.md).
 - [ ] Cockpit shell layout (#1172): an always-visible conversation dock, a "Needs you" rail, one status popover whose non-ready items say why and link to the fix, and a More menu for rarely used controls. Fixes the empty Goals canvas, the stale chat model and version labels (now from `effective_runtime` and a live `build_id`), and shows expected configuration (daemon off, an operator scope the observer has not refreshed yet) as not-a-fault, while `/api/observer/state.data_quality_reason` lets observer source errors raise a warning. Focused component tests cover the fixes; visual checks used an offline fixture preview only. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
+- [ ] Cockpit type and control floor (#1368): one sans type system from local system fonts (no Google Fonts request, no pixel body font), nothing under 12 px, Settings and modals in the same face as the shell, and no browser-default buttons, inputs or selects. A stylesheet test holds the floor; visual checks used the offline fixture preview only. This remains **Partial**: the component kit and the plain-language pass are not built; see [Current App Guide](./12-current-app-guide.md#cockpit-type-and-control-floor-1368).
 - [x] Voice input removed (#1179, operator decision 2026-11-14): the push-to-talk control and the dock's "Voice input" section, `/api/audio/*`, the audio ingress worker, the `audio_ingress_cleanup` job, the audio documentation settings endpoints and UI and the audio effective grants are gone; [ADR-033](./decisions/033-governed-optional-audio-route.md) is retired. The audio tables and their rows are kept unused, with no destructive migration. Startup removes any recordings left in the fixed default quarantine directory `realpath($TMPDIR)/seraph-audio` once, best effort, refusing symlinks. See [Current App Guide](./12-current-app-guide.md#local-cockpit-interaction-boundaries).
+- [ ] Permissions (effective grants) stay readable with a NEAR TEE slot configured (#1368): the `provider_policy:near_tee` row reports flat per-slot limits instead of a nested object that made the cockpit discard the whole inventory, the inventory lists a provider row with a non-scalar limit as unavailable instead of returning it, and the panel says in plain words when a request timed out. Backend and component tests cover it; it was not re-checked in a live cockpit. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#permissions-in-connections).
 - [x] Seraph is usable today as a real guardian workspace with a browser cockpit, memory, screen awareness, proactive behavior, and a real action layer.
 - [x] Public docs target the `v2026.6.30` app era; the published GitHub Pages site updates only after a `main` push touches `docs/**` and the Pages workflow succeeds.
+- [ ] Grants inventory follow-ups (#1368): each provider policy row is checked on its own against the cockpit's bounds, so one bad row is left out (with a logged warning naming the failed check) while the NEAR TEE egress revoke and other grants stay; rows must be the provider owner's own (`provider_policy` kind and id) and offer **Revoke** only when the configuration is ready; the grants panel sets no request time limit and offers **Stop waiting** instead. Backend and component tests cover it; it was not re-checked in a live cockpit. This remains **Partial**; see the Connections grants section of the [Current App Guide](./12-current-app-guide.md).
 - [x] The live truth surface is now `docs/research/` plus `docs/implementation/`, while the GitHub Project, issues, and PRs carry active execution state.
 - [x] Trust Boundaries, Execution Plane, and Runtime Reliability have strong foundations on `develop`.
 - [x] The target product shape is now a power-user guardian workspace, not a village-first shell.

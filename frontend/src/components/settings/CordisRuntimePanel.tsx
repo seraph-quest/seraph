@@ -1,18 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
-import { blockedRuntimeDomains, chatRuntimeLabel, guardianRuntimeLabel, normalizeChatRuntime, normalizeCordisRuntime,
-  normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
-import type { ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, RuntimeDomainStatus } from "../../lib/cordisRuntime";
+import { blockedRuntimeDomains, chatRuntimeLabel, guardianRuntimeLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
+  lifecycleRuntimeOrUnavailable, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime,
+  normalizeRuntimeDomains } from "../../lib/cordisRuntime";
+import { adapterLabel, normalizeAdapterRuntime } from "../../lib/adapterRuntime";
+import type { AdapterRuntime } from "../../lib/adapterRuntime";
+import type { ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, LifecycleRuntimeStatus,
+  RuntimeDomainStatus } from "../../lib/cordisRuntime";
 
 const CHAT_DOMAIN = "seraph.agent-loop.v1";
 const DELEGATION_DOMAIN = "seraph.delegation.v1";
+const INTERFACE_ROLLBACK_ORDER = ["seraph.websocket.v1", "seraph.http.v1", "seraph.settings.v1"];
 
 export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: unknown; managed?: boolean }) {
   const [snapshot, setSnapshot] = useState<CordisRuntimeSnapshot | null>(null);
   const [chat, setChat] = useState<ChatRuntimeStatus | null>(null);
   const [guardian, setGuardian] = useState<GuardianRuntimeStatus | null>(null);
   const [domains, setDomains] = useState<RuntimeDomainStatus[]>([]);
+  const [lifecycle, setLifecycle] = useState<LifecycleRuntimeStatus[]>([]);
+  const [adapters, setAdapters] = useState<AdapterRuntime | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const generation = useRef(0), controller = useRef<AbortController | null>(null);
   async function refresh() {
@@ -28,11 +35,34 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
       const chatStatus = normalizeChatRuntime(value && typeof value === "object" && "chat_runtime" in value ? value.chat_runtime : null);
       const guardianStatus = normalizeGuardianRuntime(value && typeof value === "object" && "guardian_runtime" in value ? value.guardian_runtime : null);
       const domainRows = normalizeRuntimeDomains(value && typeof value === "object" && "runtime_domains" in value ? value.runtime_domains : null);
-      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setDomains(domainRows); setError(null); }
+      const raw = value && typeof value === "object" ? value as Record<string, unknown> : {};
+      const lifecycleRows = [lifecycleRuntimeOrUnavailable(raw.scheduler_runtime, "seraph.scheduler.v1"),
+        lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")];
+      const adapterStatus = normalizeAdapterRuntime(raw.adapter_runtime);
+      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setAdapters(adapterStatus); setError(null); }
     } catch { if (version === generation.current) setError("Cordis runtime metadata is unavailable. Last confirmed state remains visible; refresh after restoring the host. Artifact settings remain usable."); }
     finally { clearTimeout(timeout); if (version === generation.current) setBusy(false); }
   }
   useEffect(() => { if (!managed) void refresh(); return () => { ++generation.current; controller.current?.abort(); }; }, [managed]);
+  // Managed mode (Settings, Diagnostics) gets host metadata from its parent, but the owner rows
+  // the interface rollback (#1208) needs come only from runtime status: read them once on mount,
+  // so the rollback is offered without a manual refresh. Host state stays the parent's.
+  useEffect(() => {
+    if (!managed) return () => {};
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch(`${API_URL}/api/runtime/status`, { signal: abort.signal });
+        if (!response.ok) return;
+        const value: unknown = await response.json();
+        const rows = normalizeRuntimeDomains(value && typeof value === "object" && "runtime_domains" in value ? value.runtime_domains : null);
+        // #1209: and the optional adapters, so a degraded one shows its fix here at once.
+        const adapterStatus = normalizeAdapterRuntime(value && typeof value === "object" && "adapter_runtime" in value ? value.adapter_runtime : null);
+        if (!abort.signal.aborted) { setDomains(current => current.length > 0 ? current : rows); setAdapters(current => current ?? adapterStatus); }
+      } catch { /* the rows stay empty; "Refresh Cordis host" reads them again */ }
+    })();
+    return () => abort.abort();
+  }, [managed]);
   const [moving, setMoving] = useState(false), [moveError, setMoveError] = useState<string | null>(null);
   async function moveDomain(domain: string, target: "legacy" | "cordis", epoch: number): Promise<string | null> {
     const response = await apiFetch(`${API_URL}/api/runtime/composition/domains/${domain}/owner`, {
@@ -80,6 +110,24 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     } catch { setMoveError("Chat loop change failed; refresh and try again."); }
     finally { setMoving(false); void refresh(); }
   }
+  // #1208: interfaces an operator moved to Cordis, rolled back in dependency order
+  // (WebSocket, then HTTP, then settings). The composition API is never gated.
+  const cordisInterfaces = INTERFACE_ROLLBACK_ORDER.flatMap(domain => {
+    const row = domains.find(item => item.domain === domain && item.owner_kind === "cordis" && item.epoch !== null);
+    return row ? [row] : [];
+  });
+  async function rollInterfacesBack() {
+    if (cordisInterfaces.length === 0) return;
+    if (!window.confirm(`Confirm: roll the interfaces back to the legacy owner (${cordisInterfaces.map(item => item.domain).join(", then ")}).`)) return;
+    setMoving(true); setMoveError(null);
+    try {
+      for (const row of cordisInterfaces) {
+        const refused = await moveDomain(row.domain, "legacy", row.epoch as number);
+        if (refused) { setMoveError(`Interface rollback refused: ${refused} (${row.domain}); refresh and try again.`); return; }
+      }
+    } catch { setMoveError("Interface rollback failed; refresh and try again."); }
+    finally { setMoving(false); void refresh(); }
+  }
   const pendingDelegation = chat?.owner_kind === "cordis"
     ? domains.find(item => item.domain === DELEGATION_DOMAIN && item.owner_kind === "legacy" && item.epoch !== null)
     : undefined;
@@ -107,10 +155,25 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     {chat && chat.owner_epoch !== null && (chat.owner_kind === "cordis"
       ? <button type="button" disabled={moving} onClick={() => void moveChat("legacy")}>Roll chat back to legacy</button>
       : chat.owner_kind === "legacy" && <button type="button" disabled={moving} onClick={() => void moveChat("cordis")}>Cut chat over to Cordis</button>)}
+    {cordisInterfaces.length > 0 && <button type="button" disabled={moving} onClick={() => void rollInterfacesBack()}>Roll interfaces back to legacy</button>}
     {pendingDelegation && <button type="button" disabled={moving} onClick={() => void cutDelegationOver()}>Cut delegation over to Cordis</button>}
     {moveError && <p role="status" className="text-yellow-400">{moveError}</p>}
     {guardian && <p role="status" aria-label="Guardian loop">{guardianRuntimeLabel(guardian)}</p>}
     {guardian?.loop === "blocked" && guardian.recovery && <p role="status">Guardian fix: {guardian.recovery}</p>}
+    {lifecycle.length > 0 && <ul aria-label="Scheduler and dispatch lifecycle">
+      {lifecycle.map(item => <li key={item.domain}>
+        <span role="status">{lifecycleRuntimeLabel(item)}</span>
+        {lifecycleNeedsAction(item) && item.recovery && <span> · fix: {item.recovery}</span>}
+        {item.last_transition && <span> · last transition {item.last_transition.status} → {item.last_transition.target}{item.last_transition.reason ? ` (${item.last_transition.reason})` : ""}</span>}
+        {item.blocked_jobs.length > 0 && <span> · blocked jobs: {item.blocked_jobs.map(job => `${job.job_id} (${job.reason})`).join(", ")}</span>}
+      </li>)}
+    </ul>}
+    {adapters?.managed && adapters.adapters.some(item => item.state !== "active") && <ul aria-label="Optional adapters not running">
+      {adapters.adapters.filter(item => item.state !== "active").map(item => <li key={item.adapter}>
+        <span role="status">{adapterLabel(item)}</span>{item.recovery && <span> · fix: {item.recovery}</span>}
+      </li>)}
+    </ul>}
+    {adapters?.degraded && <p role="status">Optional adapters are degraded; chat, goals, tasks and settings keep working.</p>}
     {blockedRuntimeDomains(domains).length > 0 && <ul aria-label="Runtime domains needing action">
       {blockedRuntimeDomains(domains).map(item => <li key={item.domain}>{item.domain}: {item.state}{item.reason ? ` · ${item.reason}` : ""}{item.recovery ? ` · fix: ${item.recovery}` : ""}</li>)}
     </ul>}

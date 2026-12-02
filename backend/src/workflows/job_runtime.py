@@ -379,7 +379,12 @@ def _native_physical_witness(kind: str, witness: Any, binding: NativePhysicalCle
     import uuid
     boot = witness["boot_id"] if kind == "connection_source_sync" else witness["boot_session_id"]
     try:
-        if not isinstance(boot, str) or str(uuid.UUID(boot)) != boot or uuid.UUID(boot).int == 0:
+        # Browser witnesses may carry the upper-case macOS form (#1358); accept
+        # any case but only a well-formed, non-zero UUID. Connection-source
+        # witnesses stay canonical lower-case as before.
+        if (not isinstance(boot, str) or len(boot) != 36 or uuid.UUID(boot).int == 0
+                or (kind == "connection_source_sync" and str(uuid.UUID(boot)) != boot)
+                or str(uuid.UUID(boot)) != boot.lower()):
             raise ValueError()
     except (ValueError, TypeError, AttributeError):
         raise DurableJobTransitionError("native physical boot identity is invalid") from None
@@ -3660,6 +3665,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         approval_resume_receipt: Mapping[str, Any] | None = None,
         terminal_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
         cancellation_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
+        queue_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
         opportunity_preference_witness=None,
         near_text_witness=None,
         near_text_policy_scope=None,
@@ -3730,7 +3736,9 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             await db.rollback()
             near_writer_started = False
             general_writer_started = False
-            if (terminal_authority_check is not None and to_status in {"succeeded", "degraded"}) or dependency_guard or cancellation_authority_check is not None or guardian_queue_guard or preference_guard or near_queue_guard or general_resume_guard or native_writer or repository_publication_guard or _repository_uncertainty_witness is not None:
+            if queue_authority_check is not None and to_status != "queued":
+                raise DurableJobTransitionError("queue authority applies only to queueing")
+            if (terminal_authority_check is not None and to_status in {"succeeded", "degraded"}) or dependency_guard or cancellation_authority_check is not None or queue_authority_check is not None or guardian_queue_guard or preference_guard or near_queue_guard or general_resume_guard or native_writer or repository_publication_guard or _repository_uncertainty_witness is not None:
                 bind = db.get_bind()
                 dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
                 if dialect_name == "sqlite":
@@ -4094,6 +4102,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             if to_status not in {"failed", "cancelled"}:
                 await _verify_native_child_sql_scope(db, run)
                 _append_parent_fence_condition(conditions, run, now=now)
+            if queue_authority_check is not None and to_status == "queued":
+                # A capability's own admission of the queued attempt (#1333), in this
+                # serialized writer after its last await: a refusal rolls the
+                # transition back and leaves the job exactly as it was.
+                await queue_authority_check(db, run)
             result_update = await db.execute(
                 update(WorkflowRunState)
                 .execution_options(synchronize_session=False)
@@ -4904,6 +4917,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             ]
             await _verify_native_child_sql_scope(db, run)
             _append_parent_fence_condition(conditions, run, now=now)
+            if (run.job_kind == "general_task_native_tool_v1" and not continue_existing_attempt
+                    and not run.attempt_count):
+                # #1331 admission: the MCP external-adapter seam decides a fresh MCP
+                # step here, in this writer after its last await and before the claim.
+                # A refusal (``MCPPreclaimHeld``) rolls back with the child queued and
+                # untouched; an admitted step runs to the end.
+                from src.runtime_plugins.external_adapters import hold_native_claim
+                hold_native_claim(run)
             claim_values: dict[str, Any] = {
                 "status": "running",
                 "lease_owner": owner,

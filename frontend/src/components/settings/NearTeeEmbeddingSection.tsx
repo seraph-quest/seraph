@@ -110,7 +110,7 @@ export function NearTeeEmbeddingSection({ setup, stale, revision, policyRevoked 
     return "Embedding capability check passed (mechanics only; it measured the vector dimension; three billed NEAR requests).";
   });
   const startReindex = () => run("reindex", async () => {
-    if (!reindexAck) throw new Error("Acknowledge that canonical memory text is sent to NEAR in plaintext for re-indexing.");
+    if (!reindexAck) throw new Error("Acknowledge that memory text is sent to NEAR in plaintext for re-indexing.");
     const items = number(maxItems, "Maximum memories", index?.max_items ?? 10_000);
     const response = await apiFetch(API_URL + "/api/settings/model-fabric/near-tee/embedding-reindex", { method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -133,7 +133,7 @@ export function NearTeeEmbeddingSection({ setup, stale, revision, policyRevoked 
   const running = job?.status === "running" && job.live;
   return <div className="mt-3 border-t border-retro-text/10 pt-2" aria-label="NEAR TEE embedding slot">
     <div className="flex justify-between gap-2 text-[10px]"><span>NEAR TEE · embedding slot · memory recall</span><span>{stale ? "stale retained" : readable(slot?.status ?? "disabled")}</span></div>
-    <p className="mt-1 text-[9px] text-retro-text/60">Embeddings send canonical memory text to NEAR in plaintext. Vectors are stored locally in a namespace for this provider, model and measured dimension; older vectors are never mixed in. Nothing re-indexes automatically.</p>
+    <p className="mt-1 text-[9px] text-retro-text/60">Embeddings send memory text to NEAR in plaintext. Vectors are stored locally in a namespace for this provider, model and measured dimension; older vectors are never mixed in. Nothing re-indexes automatically.</p>
     {blocked && <p className="mt-1 text-[9px]">{blocked}</p>}
     {slot?.catalog_receipt?.outcome === "passed" && slot.catalog_receipt_current && <p className="mt-1 text-[9px]">{catalogBasisText(slot)}</p>}
     {slot?.catalog_warning && <p role="status" className="mt-1 text-[9px]">Warning: {slot.catalog_warning.message}</p>}
@@ -159,7 +159,7 @@ export function NearTeeEmbeddingSection({ setup, stale, revision, policyRevoked 
     </div>
     <div className="mt-2 grid gap-2 text-[10px] sm:grid-cols-2" aria-label="NEAR TEE embedding re-index">
       <label>Maximum memories this run<input className={inputClass + " mt-1 w-full"} aria-label="Re-index maximum memories" type="number" min={1} value={maxItems} onChange={e => setMaxItems(e.target.value)} /></label>
-      <label className="sm:col-span-2 flex items-start gap-2"><input type="checkbox" aria-label="Acknowledge re-index memory egress" checked={reindexAck} onChange={e => setReindexAck(e.target.checked)} /><span>Send canonical memory text to NEAR in plaintext to rebuild the embedding index. After indexing, new memories and recall queries are sent to NEAR.</span></label>
+      <label className="sm:col-span-2 flex items-start gap-2"><input type="checkbox" aria-label="Acknowledge re-index memory egress" checked={reindexAck} onChange={e => setReindexAck(e.target.checked)} /><span>Send memory text to NEAR in plaintext to rebuild the embedding index. After indexing, new memories and recall queries are sent to NEAR.</span></label>
       {job && <p className="sm:col-span-2 text-[9px]" role="status" aria-label="Re-index progress">Re-index {readable(job.status)}: {job.indexed_items} of {job.planned_items ?? "?"} memories indexed, {job.skipped_existing} already current, spent ${usd(job.spent_microusd)}{job.reason_code ? " · " + readable(job.reason_code) : ""}.</p>}
     </div>
     {error && <div role="alert" className="mt-2 text-[10px] text-red-400">{error}</div>}

@@ -1,0 +1,93 @@
+/**
+ * Typed interface-domain blocks (#1208, design #1026 D4).
+ *
+ * When a cockpit route's interface domain (settings, HTTP or WebSocket) is not
+ * active, the backend answers the shared typed 503
+ * `{detail: {code, automatic_retry, recovery_action, domain, state, recovery}}`
+ * instead of unmounting the route. `apiFetch` reads that body and announces it
+ * with `INTERFACE_DOMAIN_BLOCKED_EVENT`; the cockpit banner renders it. Only
+ * the closed set of interface domains and bounded strings pass; anything else
+ * (including the state gate's own 503, which names no domain) is not a block.
+ */
+export const INTERFACE_DOMAINS = ["seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"] as const;
+export type InterfaceDomain = (typeof INTERFACE_DOMAINS)[number];
+export const INTERFACE_DOMAIN_BLOCKED_EVENT = "seraph:interface-domain-blocked";
+
+export interface InterfaceDomainBlock {
+  domain: InterfaceDomain;
+  state: string;
+  reason: string;
+  recoveryAction: string | null;
+  recovery: string | null;
+}
+
+const CODE = /^[A-Za-z0-9_.:-]{1,96}$/;
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const bounded = (value: unknown, max: number): string | null =>
+  typeof value === "string" && value.length > 0 && value.length <= max ? value : null;
+
+/** The typed block in a response body, or `null` when the body is not one. */
+export function parseInterfaceDomainBlock(status: number, body: unknown): InterfaceDomainBlock | null {
+  if (status !== 503 || !record(body) || !record(body.detail)) return null;
+  const detail = body.detail;
+  const domain = detail.domain;
+  if (typeof domain !== "string" || !(INTERFACE_DOMAINS as readonly string[]).includes(domain)) return null;
+  const reason = bounded(detail.code, 96);
+  const state = bounded(detail.state, 32);
+  if (!reason || !CODE.test(reason) || !state || !CODE.test(state) || detail.automatic_retry !== false) return null;
+  const action = bounded(detail.recovery_action, 96);
+  return {
+    domain: domain as InterfaceDomain,
+    state,
+    reason,
+    recoveryAction: action && CODE.test(action) ? action : null,
+    recovery: bounded(detail.recovery, 600),
+  };
+}
+
+/** Read a 503 response (from a clone) and announce a typed interface block, if it is one. */
+export async function announceInterfaceDomainBlock(response: Response): Promise<InterfaceDomainBlock | null> {
+  if (response.status !== 503 || typeof window === "undefined") return null;
+  let body: unknown;
+  try {
+    body = await response.clone().json();
+  } catch {
+    return null;
+  }
+  const block = parseInterfaceDomainBlock(response.status, body);
+  if (block) window.dispatchEvent(new CustomEvent<InterfaceDomainBlock>(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block }));
+  return block;
+}
+
+/** Operator-facing label for one block. */
+export function interfaceDomainBlockLabel(block: InterfaceDomainBlock): string {
+  const name = block.domain === "seraph.settings.v1" ? "Settings" : block.domain === "seraph.http.v1" ? "Cockpit API" : "Live chat connection";
+  return `${name} unavailable: ${block.state} · ${block.reason}`;
+}
+
+/** The WebSocket close the backend sends for a blocked interface: accepted, then 1013 `interface_blocked`. */
+export const WEBSOCKET_BLOCKED_CODE = 1013;
+export const WEBSOCKET_BLOCKED_REASON = "interface_blocked";
+
+/**
+ * The block a WebSocket close stands for, or `null`. The handshake is not
+ * authenticated when the gate closes it, so the backend names no reason; the
+ * operator finds it in Settings (Diagnostics, Cordis runtime host).
+ */
+export function websocketCloseBlock(code: number, reason: string): InterfaceDomainBlock | null {
+  if (code !== WEBSOCKET_BLOCKED_CODE || reason !== WEBSOCKET_BLOCKED_REASON) return null;
+  return {
+    domain: "seraph.websocket.v1", state: "blocked", reason: WEBSOCKET_BLOCKED_REASON, recoveryAction: null,
+    recovery: "Open Settings, Diagnostics, Cordis runtime host to see why, and roll the interfaces back to legacy there.",
+  };
+}
+
+/** Announce a blocked-interface WebSocket close to the banner; returns whether it was one. */
+export function announceWebSocketClose(code: number, reason: string): boolean {
+  const block = websocketCloseBlock(code, reason);
+  if (block && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<InterfaceDomainBlock>(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block }));
+  }
+  return block !== null;
+}

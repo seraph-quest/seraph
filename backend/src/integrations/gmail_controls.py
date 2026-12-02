@@ -606,8 +606,15 @@ async def _settle_unknown_after_intent(
     return True
 
 
-async def run_mail_source_control(request: MailSourceRequest, execute: MailSourceExecutor) -> dict[str, Any]:
-    """Admit, claim, execute, artifact/read back, and settle one Mail read."""
+async def run_mail_source_control(request: MailSourceRequest, execute: MailSourceExecutor, *,
+                                  seam_admitted: bool = False) -> dict[str, Any]:
+    """Admit, claim, execute, artifact/read back, and settle one Mail read.
+
+    #1333: the mail capability seam decides inside the admission insert (the
+    last step before it commits); an exact replay is answered before it. A
+    caller whose own commit already admitted the work under the seam (the
+    Cordis governed intent) passes ``seam_admitted=True`` and is never re-decided.
+    """
 
     spec, input_digest, authority_digest = _spec(request)
     try:
@@ -620,7 +627,11 @@ async def run_mail_source_control(request: MailSourceRequest, execute: MailSourc
             return result
         raise GmailControlError("mail_read_reconciliation_required", "The same Mail request requires reconciliation", status_code=409, recovery_action="reconcile_existing_read")
     try:
-        admission = await durable_job_repository.admit_job(spec)
+        if seam_admitted:
+            admission = await durable_job_repository.admit_job(spec)
+        else:
+            from src.runtime_plugins.mail_seam import admission_check
+            admission = await durable_job_repository.admit_job(spec, admission_authority_check=admission_check)
     except DurableJobAdmissionDenied as exc:
         raise GmailControlError("mail_read_admission_blocked", "Mail read admission is currently blocked", status_code=409, recovery_action="wait_or_reconcile_existing_work") from exc
     except DurableJobIdempotencyConflict as exc:

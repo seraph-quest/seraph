@@ -14,6 +14,7 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -27,6 +28,22 @@ BROWSER_TASK_LANE_LOCK_NAME = ".browser-task-lane.lock"
 _QUARANTINED_LANES: dict[str, "BrowserTaskLane"] = {}
 
 
+_BOOT_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+
+
+def normalize_boot_session_id(value: object) -> str | None:
+    """Canonical lower-case form of a non-zero UUID, else None (fail closed).
+
+    macOS reports kern.bootsessionuuid upper-case; stored witnesses may be in
+    either case, so every boot-session comparison goes through this.
+    """
+    if not isinstance(value, str) or _BOOT_UUID_RE.fullmatch(value) is None:
+        return None
+    parsed = uuid.UUID(value)
+    return str(parsed) if parsed.int != 0 else None
+
+
 def linux_boot_session_id() -> str | None:
     """Read the kernel's actual Linux boot UUID; no portable approximation."""
     if sys.platform != "linux":
@@ -34,8 +51,7 @@ def linux_boot_session_id() -> str | None:
     try:
         with Path("/proc/sys/kernel/random/boot_id").open(encoding="ascii") as source:
             value = source.read(80).strip()
-        parsed = uuid.UUID(value)
-        return value if str(parsed) == value and parsed.int != 0 else None
+        return normalize_boot_session_id(value)
     except (OSError, UnicodeError, ValueError):
         return None
 
@@ -54,8 +70,7 @@ def darwin_boot_session_id() -> str | None:
         if query(b"kern.bootsessionuuid", buffer, ctypes.byref(size), None, 0) != 0 or size.value != 37:
             return None
         value = buffer.value.decode("ascii")
-        parsed = uuid.UUID(value)
-        return value if str(parsed) == value and parsed.int != 0 else None
+        return normalize_boot_session_id(value)
     except (AttributeError, OSError, UnicodeError, ValueError):
         return None
 
@@ -68,11 +83,8 @@ def native_boot_session() -> tuple[str, str] | None:
         value = darwin_boot_session_id()
     else:
         return None
-    try:
-        parsed = uuid.UUID(value)
-        return (sys.platform, value) if str(parsed) == value and parsed.int != 0 else None
-    except (ValueError, TypeError, AttributeError):
-        return None
+    normalized = normalize_boot_session_id(value)
+    return (sys.platform, normalized) if normalized is not None else None
 
 
 class BrowserTaskLaneError(RuntimeError):
@@ -323,14 +335,13 @@ class BrowserTaskLane:
         if self._positive_proof in {"owned_positive_close", "owned_no_child"}:
             return dict(witness), self._positive_proof
         current = native_boot_session()
-        original = witness.get("boot_session_id")
-        if current is None or current[0] != witness.get("boot_platform") or original == current[1]:
+        original = normalize_boot_session_id(witness.get("boot_session_id"))
+        if current is None or current[0] != witness.get("boot_platform"):
             raise BrowserTaskLaneBusy("browser positive cleanup proof unavailable on this boot")
-        try:
-            if str(uuid.UUID(original)) != original or uuid.UUID(original).int == 0:
-                raise ValueError()
-        except (ValueError, TypeError, AttributeError):
-            raise BrowserTaskLaneError("browser original native boot proof is invalid") from None
+        if original is None:
+            raise BrowserTaskLaneError("browser original native boot proof is invalid")
+        if original == current[1]:
+            raise BrowserTaskLaneBusy("browser positive cleanup proof unavailable on this boot")
         return dict(witness), current[0] + "_boot_changed"
 
     @staticmethod
@@ -529,6 +540,7 @@ __all__ = [
     "BrowserTaskLaneError",
     "browser_task_lane_wait_reason",
     "linux_boot_session_id",
+    "normalize_boot_session_id",
     "browser_cleanup_witness",
     "acquire_browser_cleanup_lane",
     "try_acquire_browser_task_lane",

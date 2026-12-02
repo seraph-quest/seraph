@@ -196,6 +196,9 @@ class ForgejoFormBrowser:
             except ForgejoError:
                 raise
             except Exception as exc:
+                if getattr(exc, "code", None) == "browser_capability_unavailable":
+                    # #1327: a lost browser seam is its own typed block, never a sandbox claim.
+                    raise ForgejoError("browser_capability_unavailable", status_code=503) from exc
                 # The authenticated profile requires Chromium's own sandbox; a host
                 # that cannot provide it blocks before any provider contact.
                 raise ForgejoError("forgejo_sandboxed_browser_unavailable") from exc

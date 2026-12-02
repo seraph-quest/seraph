@@ -4,8 +4,12 @@ export default {
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
+      // Fonts come from src/styles/tokens.css (#1368). "pixel" is kept as a
+      // name for older call sites and no longer loads a pixel face.
       fontFamily: {
-        pixel: ['"Press Start 2P"', "monospace"],
+        sans: ["var(--font-ui)"],
+        mono: ["var(--font-mono)"],
+        pixel: ["var(--font-mono)"],
       },
       colors: {
         retro: {

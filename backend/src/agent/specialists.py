@@ -264,7 +264,9 @@ def list_specialist_descriptors(
                 }
             )
 
-    server_configs = mcp_manager.get_config()
+    # #1331: while the MCP external-adapter seam is not active no MCP specialist is offered.
+    from src.runtime_plugins.external_adapters import agent_tools_available
+    server_configs = mcp_manager.get_config() if agent_tools_available() else []
     for server_info in server_configs:
         name = str(server_info.get("name") or "")
         if not name or not mcp_manager.is_connected(name):
@@ -311,6 +313,9 @@ def build_all_specialists() -> list[ToolCallingAgent]:
         )
     )
     all_tools = [tool for tool in all_tools if tool.name != "delegate_task"]
+    # #1329: while the sandbox seam is down the registry withholds the process-starting tools.
+    from src.runtime_plugins.sandbox_seam import withhold_spawning_tools
+    all_tools = withhold_spawning_tools(all_tools)
     tools_by_name = {t.name: t for t in all_tools}
 
     specialists: list[ToolCallingAgent] = []
@@ -329,7 +334,9 @@ def build_all_specialists() -> list[ToolCallingAgent]:
             specialists.append(agent)
 
     # Tier 2: one specialist per connected MCP server
-    server_configs = mcp_manager.get_config()
+    # #1331: while the MCP external-adapter seam is not active no MCP specialist is offered.
+    from src.runtime_plugins.external_adapters import agent_tools_available
+    server_configs = mcp_manager.get_config() if agent_tools_available() else []
     for server_info in server_configs:
         name = server_info["name"]
         if not mcp_manager.is_connected(name):

@@ -855,9 +855,11 @@ class ProfiledInteractionSessions:
         self.started = True
 
     async def stop(self):
+        # Refuse new pages before taking the snapshot: an ``open`` that registers
+        # after it sees ``started`` false and closes its own page (#1327).
+        self.started = False
         for job_id in list(self.active):
             await self._close(job_id, reason="runtime_stopped")
-        self.started = False
 
     @staticmethod
     async def _root(db, owner):
@@ -999,6 +1001,10 @@ class ProfiledInteractionSessions:
                 "fence": row["lease"]["fencing_token"], "lease_owner": lease_owner, "closing": False,
                 "lock": asyncio.Lock(), "deadline": deadline, "timer": None, "page": None}
             self.active[job_id] = state
+            if not self.started:
+                # The runtime stopped while this open was admitted: no stop() snapshot owns
+                # this page, so it is closed here (the except path) and never left live.
+                raise InteractionError("browser_interaction_runtime_inactive", status_code=503)
             page = ProfiledInteractionPage(authority=lambda: self._authority(owner, job_id),
                 intent=lambda event: self._record(job_id, {**event, "status": "intent"}),
                 result=lambda event: self._record(job_id, event),

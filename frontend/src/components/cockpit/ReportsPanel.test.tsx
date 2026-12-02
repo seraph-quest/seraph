@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -99,6 +100,26 @@ describe("ReportsPanel", () => {
     expect(notice.textContent).toContain("blocked (guardian_owner_unavailable)");
     expect(notice.textContent).toContain("not a report");
     expect(screen.queryByTestId("report-body")).toBeNull();
+  });
+
+  it("loads under React StrictMode, where the first mount is torn down and its request aborted", async () => {
+    // Like the real client: a request whose signal aborts never resolves.
+    const requests: string[] = [];
+    vi.mocked(apiFetch).mockImplementation((input, init) => {
+      requests.push(String(input));
+      const signal = (init as RequestInit | undefined)?.signal;
+      if (signal?.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
+      return new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        queueMicrotask(() => { if (!signal?.aborted) resolve(response({ items: [item()], limit: 30 })); });
+      });
+    });
+    render(<StrictMode><ReportsPanel /></StrictMode>);
+
+    expect(await screen.findByTestId("report-row-episode-ready")).toBeInTheDocument();
+    expect(screen.queryByText("Loading stored reports…")).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh reports" })).toBeEnabled();
+    expect(requests.length).toBeGreaterThanOrEqual(2);
   });
 
   it("explains the empty state and offers no generation control", async () => {

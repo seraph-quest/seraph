@@ -465,6 +465,8 @@ OWNERS = (*OWNERS,
     # supervisor), the native tool-package claim and the tool registry pass the seam
     # (``runtime_plugins.sandbox_seam``); stop, reap and cleanup never do. The
     # bootstrap and supervisor entry points run inside the children it gates.
+    # ``execute_code`` (#1366) is a consumer too, but its HTTP sandbox request is
+    # not a lifecycle shape the scan recognises, so it has no row here.
     *_owned("seraph.sandbox.v1", _CAP, {
         "src.tools.process_limit_bootstrap:main": "subprocess process_hook",
         "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",

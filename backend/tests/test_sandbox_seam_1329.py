@@ -31,6 +31,7 @@ from src.runtime_plugins.sandbox_seam import (SPAWNING_TOOLS, UNAVAILABLE_CODE, 
                                               sandbox_seam, withhold_spawning_tools)
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 from src.tools import process_tools
+from src.tools.execute_code_tool import execute_code
 from src.tools.process_tools import process_runtime_manager
 
 _SANDBOX_ROWS = {
@@ -255,14 +256,14 @@ def test_the_tool_registry_withholds_only_the_process_starting_tools():
     _block()
     kept = [tool.name for tool in withhold_spawning_tools(tools)]
     assert kept == ["list_processes", "read_process_output", "stop_process", "read_file"]
-    assert SPAWNING_TOOLS == {"run_command", "start_process"}
+    assert SPAWNING_TOOLS == {"run_command", "start_process", "execute_code"}
 
 
 def test_the_agent_tool_set_withholds_spawning_tools_while_the_seam_is_down(monkeypatch):
     from src.agent import factory
     from src.tools.policy import filter_tools
     native = [process_tools.run_command, process_tools.start_process, process_tools.stop_process,
-              process_tools.list_processes, process_tools.read_process_output]
+              process_tools.list_processes, process_tools.read_process_output, execute_code]
     monkeypatch.setattr(factory, "discover_tools", lambda: native)
     monkeypatch.setattr(factory, "filter_tools", lambda tools, *args, **kwargs: list(tools)
                         if not kwargs.get("is_mcp") else filter_tools([], "full", is_mcp=True))
@@ -478,7 +479,7 @@ def test_run_owned_argv_has_exactly_the_gated_caller_and_the_github_reader():
 def test_the_specialist_tool_set_withholds_spawning_tools_while_the_seam_is_down(monkeypatch):
     from src.agent import specialists
     native = [process_tools.run_command, process_tools.start_process, process_tools.stop_process,
-              process_tools.list_processes, process_tools.read_process_output]
+              process_tools.list_processes, process_tools.read_process_output, execute_code]
     seen = []
     monkeypatch.setattr(specialists, "discover_tools", lambda: native)
     monkeypatch.setattr(specialists, "filter_tools", lambda tools, *args, **kwargs: list(tools))

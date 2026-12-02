@@ -515,7 +515,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/shell_tool.py",
-        39,
+        82,
         "run_sandboxed_code",
         "client.post",
         "non_model_transport",

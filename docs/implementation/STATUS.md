@@ -884,8 +884,13 @@ consumption with it, so the approval stays approved and unspent with no lease,
 reservation, intent or contact). The login check, enable, source sync and item
 re-read admit nothing durable before their GitHub read and are refused at
 entry, before any `gh` start or request. A WorkBoard GitHub task's first
-admission and a routine's publication step fast-fail before admitting their own
-work. When the seam is not active:
+admission and a routine's publication step (before its publication child; an
+adoption of an already-admitted publication is not refused) fast-fail before
+admitting their own work. The approval of a GitHub publication is consumed only
+through that seam-admitted transition: the job ledger refuses any other
+awaiting_approval -> queued transition of a `github_followthrough_v1` job, and
+the generic workflow controls refuse the kind (as Forgejo's). When the seam is
+not active:
 - the GitHub-contacting activity, project-source and follow-through routes
   answer the shared typed 503; reads, the activity revoke and stop, findings,
   watch views, cancel, capacity close and reconcile keep serving;
@@ -903,12 +908,10 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
   keeps reading and an admitted publication still sends and reads back;
 - reconcile and capacity close read GitHub back for an already-recorded effect
   and stay open as recovery;
-- the WorkBoard and routine fast-fails have no dedicated seam test; their race
-  backstop is the in-transaction check inside `prepare` and `execute`;
-- a guardian routine invocation that is already admitted treats its
-  publication step as new GitHub work: while the seam is down the step is
-  refused before anything is written and the invocation waits, unchanged, until
-  the seam is active again;
+- a guardian routine invocation that is already admitted treats a not yet
+  admitted publication as new GitHub work: while the seam is down that step is
+  refused before its child is admitted and the reclaimed parent is handed back
+  blocked (`github_capability_unavailable`), to resume once the seam is active;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the

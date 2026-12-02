@@ -2285,8 +2285,19 @@ Write-free fast-fails come first where a caller would otherwise admit its own
 work around a refused publication: a WorkBoard `work.github-followthrough.v1`
 task's first admission returns blocked (`github_capability_unavailable`,
 `restore_github_capability`) with no root, and a guardian routine's publication
-step raises before it reclaims the parent or admits the publication child. The
-in-transaction checks above remain the race backstop for both.
+step is refused right before it admits the publication child (a recovery that
+only adopts an already-admitted publication is not refused); the reclaimed
+parent is handed back blocked with `github_capability_unavailable`, which the
+child results also carry. The in-transaction checks above remain the race
+backstop for both.
+
+A publication's approval is consumed only by that seam-admitted transition. The
+job ledger fails closed: `transition_job` refuses an awaiting_approval -> queued
+transition of a `github_followthrough_v1` job that carries no
+`queue_authority_check`, before the approval is touched. The generic workflow
+controls (`/api/workflows/runs/{id}/control`) refuse the kind outright
+(`github_followthrough_controls_required`, as `forgejo_issue_title_v1`); its own
+`/jobs/*` routes resume, cancel and reconcile it.
 
 **Admission semantics** (as the repository and mail seams): work past its
 admitting commit runs to its end even if the seam closes later; nothing asks

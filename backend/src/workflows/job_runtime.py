@@ -3851,6 +3851,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                     raise DurableJobTransitionError(
                         "illegal approval resume requires a current authenticated approval"
                     )
+                if run.job_kind == "github_followthrough_v1" and queue_authority_check is None:
+                    # #1335: fail closed. A GitHub publication's approval is consumed only
+                    # by a transition the GitHub seam admits inside this writer
+                    # (``GitHubFollowthroughService.execute``); any other caller is refused
+                    # before the approval is touched.
+                    raise DurableJobTransitionError(
+                        "github publication approval resume requires its capability admission"
+                    )
                 approval_resume_record = _validate_approval_resume_receipt(
                     run,
                     approval_resume_receipt,

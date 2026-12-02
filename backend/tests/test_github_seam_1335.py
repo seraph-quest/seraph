@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -521,3 +522,201 @@ async def test_an_admitted_publication_runs_to_its_external_call_after_the_seam_
                                         "expected_connection_revision": consent["revision"]}, headers=ORIGIN)
     assert recovered.status_code == 200, recovered.text
     assert github.calls == ["POST", "GET"] and not seam_module.available()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_a_generic_workflow_resume_never_consumes_a_github_approval(client, async_db, monkeypatch, tmp_path):
+    """Review B1: the generic ``/api/workflows/runs/{id}/control`` resume sits outside the GitHub
+    routes. It is refused for a GitHub publication, and the job ledger itself refuses any
+    approval-consuming queue transition of one that the GitHub seam did not admit."""
+    from src.workflows.job_runtime import DurableJobTransitionError, durable_job_repository
+    github, request = await _publication(client, monkeypatch, tmp_path)
+    view = (await client.post("/api/capabilities/github/prepare", json=request, headers=ORIGIN)).json()
+    job_id, approval_id = view["job_id"], view["approval_id"]
+    assert (await client.post(f"/api/approvals/{approval_id}/approve", headers=ORIGIN)).status_code == 200
+    github_seam.begin()
+    [before] = await _publication_jobs()
+    before = (before.status, before.revision, before.effect_receipts_json)
+    # The route does not resolve a GitHub job identity today (it is not a workflow run identity) ...
+    response = await client.post(f"/api/workflows/runs/{job_id}/control", headers=ORIGIN,
+                                 json={"action": "resume", "operator_context": {"approval_id": approval_id}})
+    assert response.status_code in {404, 409}, response.text
+    # ... and its typed control refuses one anyway (as Forgejo's), before any identity check or transition.
+    from fastapi import HTTPException
+    from src.api import workflows
+    current = await durable_job_repository.get_job(job_id)
+    for action in ("resume", "retry", "pause", "revoke"):
+        with pytest.raises(HTTPException) as refused:
+            await workflows._control_typed_workflow_run(
+                run_identity=job_id, action=action, run={}, principal_id=current["owner"]["principal_id"],
+                session_id=current["operator_session_id"], operator_context={"approval_id": approval_id})
+        assert (refused.value.status_code, refused.value.detail) == (409, "github_followthrough_controls_required")
+    # The backstop: a direct resume without the seam's in-writer admission is refused too.
+    current = await durable_job_repository.get_job(job_id)
+    from src.approval.repository import approval_repository
+    approval = await approval_repository.get(approval_id)
+    expires_at = float(json.loads(approval.details_json).get("approval_expires_at", 0))
+    fields = dict(approval_id=approval_id, authority_digest=current["authority_digest"],
+                  goal_id=current["goal_id"], goal_revision=current["goal_revision"],
+                  plan_revision=current["plan_revision"], capability_version=current["capability_version"],
+                  owner_kind="user", owner_principal_id=current["owner"]["principal_id"], service_id=None,
+                  budget_microusd=0, budget_digest=current["budget_digest"],
+                  operator_principal_id=current["owner"]["principal_id"],
+                  operator_session_id=str(approval.operator_session_id or approval.session_id or ""),
+                  expires_at=expires_at)
+    with pytest.raises(DurableJobTransitionError, match="capability admission"):
+        await durable_job_repository.resume_approved_job(
+            job_id, approval_receipt={**fields, "status": "approved", "authenticated": True},
+            expected_revision=current["revision"], **fields)
+    [after] = await _publication_jobs()
+    assert (after.status, after.revision, after.effect_receipts_json) == before and before[0] == "awaiting_approval"
+    assert await _approval(approval_id) == "approved" and github.calls == []
+
+
+# ------------------------------------------------------------------ caller fast-fails (review N1)
+
+@pytest.mark.asyncio
+async def test_a_closed_seam_blocks_a_board_github_task_admission_with_no_root(monkeypatch):
+    from types import SimpleNamespace
+    from src.extensions.github_followthrough import GitHubFollowthroughService as Service
+    from src.work_board.dispatcher import WorkBoardDispatcher
+
+    async def never(*_args, **_kwargs):
+        raise AssertionError("prepare must not run while the GitHub seam is closed")
+    monkeypatch.setattr(Service, "prepare", never)
+    github_seam.begin()
+    task = SimpleNamespace(capability_id="work.github-followthrough.v1", task_id="task-1",
+                           owner_principal_id="principal-1", owner_session_id="session-1")
+    attempt = SimpleNamespace(attempt_id="attempt-1")
+    result = await WorkBoardDispatcher()._execute_direct_adapter(task, attempt, {}, runtime_seconds=60,
+                                                                 admission_only=True)
+    assert result == {"status": "blocked", "reason_code": UNAVAILABLE_CODE,
+                      "recovery_action": "restore_github_capability", "admission_only": False,
+                      "no_learning": True}
+
+
+class _PacketSession:
+    def __init__(self, packet):
+        self.packet = packet
+
+    async def execute(self, _statement):
+        packet = self.packet
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: packet))
+
+    def expunge(self, _row):
+        return None
+
+
+def _routine_world(monkeypatch, *, existing_child=None):
+    """``prepare_publication`` up to its publication step, every collaborator a recording fake."""
+    from unittest.mock import AsyncMock
+    from src.extensions import github_consent
+    from src.workflows import routines
+    from tests.support.db import install_fake_session
+    service = routines.RoutineService()
+    invocation = str(uuid.uuid4())
+    parent = {"job_id": "routine-parent", "job_kind": "routine_invocation", "status": "blocked", "revision": 3,
+              "owner": {"kind": "user", "principal_id": "principal-1"}, "session_id": "session-1",
+              "goal_id": "goal-1", "goal_revision": 1,
+              "declared_authority": {"session_id": "session-1", "routine_revision": 2, "routine_version": 1,
+                                     "package_digest": "pkg", "github_action": "create_issue",
+                                     "github_repository": "acme/example", "github_target": "issue",
+                                     "github_connection_id": "connection-1", "github_connection_revision": 4,
+                                     "invocation_uuid": invocation},
+              "checkpoints": [{"checkpoint_id": "routine:watch_readback_verified",
+                               "payload": {"status": "succeeded", "packet_id": "packet-1", "m1_job_id": "m1"}}]}
+    running = {**parent, "status": "running", "revision": 4, "lease": {"owner": "routine:routine-parent",
+                                                                       "fencing_token": 9}}
+    jobs = {"routine-parent": running, "m1": {"status": "succeeded"}}
+    child_id = routines._child_job_id(invocation, "publication")
+    if existing_child is not None:
+        jobs[child_id] = existing_child(invocation)
+    packet = SimpleNamespace(status="succeeded", verification_status="passed", goal_id="goal-1", goal_revision=1,
+                             dossier_artifact_id="dossier-1", dossier_sha256="a" * 64)
+    install_fake_session(monkeypatch, lambda: _PacketSession(packet))
+    calls = {"claim": AsyncMock(return_value=running), "admit_child": AsyncMock(), "transition": AsyncMock()}
+    monkeypatch.setattr(service, "_routine", AsyncMock())
+    monkeypatch.setattr(service, "_require_active_routine", AsyncMock())
+    monkeypatch.setattr(service, "_package_readback", lambda *_args: {"status": "active", "digest": "pkg"})
+    monkeypatch.setattr(service, "_version", AsyncMock(return_value=SimpleNamespace(source_provenance_json="{}")))
+    monkeypatch.setattr(service, "_claim_parent_for_recovery", calls["claim"])
+    monkeypatch.setattr(service, "_admit_child_job", calls["admit_child"])
+    monkeypatch.setattr(service, "_persist_adopted_publication_checkpoints",
+                        AsyncMock(side_effect=lambda latest, child, **_kwargs: (latest, child)))
+    monkeypatch.setattr(routines, "_verified_readback", lambda _job: True)
+    monkeypatch.setattr(github_consent, "require_followthrough_consent", AsyncMock())
+    monkeypatch.setattr(routines.GitHubFollowthroughService, "get_connection",
+                        AsyncMock(return_value={"mode": "active", "repository": "acme/example",
+                                                "id": "connection-1", "revision": 4}))
+    monkeypatch.setattr(routines.GitHubFollowthroughService, "_prepare_job_response",
+                        AsyncMock(return_value={"status": "awaiting_approval"}))
+
+    async def get_job(job_id):
+        return jobs.get(job_id)
+    monkeypatch.setattr(routines.durable_job_repository, "get_job", get_job)
+    monkeypatch.setattr(routines.durable_job_repository, "transition_job", calls["transition"])
+    request = routines.RoutinePublicationRequest(title="Observed", body="Observed deadline")
+    return service, request, calls, child_id
+
+
+@pytest.mark.asyncio
+async def test_a_closed_seam_refuses_a_routine_publication_before_its_child_and_hands_the_parent_back(monkeypatch):
+    from src.workflows.routines import RoutineError
+    service, request, calls, _child = _routine_world(monkeypatch)
+    github_seam.begin()
+    with pytest.raises(RoutineError) as refused:
+        await service.prepare_publication("routine-1", "routine-parent", request, owner_principal_id="principal-1",
+                                          owner_session_id="session-1", external_mutation_granted=True)
+    assert (refused.value.code, refused.value.status_code) == (UNAVAILABLE_CODE, 503)
+    calls["admit_child"].assert_not_awaited()
+    [transition] = calls["transition"].await_args_list
+    assert transition.args == ("routine-parent", "blocked")
+    assert transition.kwargs["reason"] == UNAVAILABLE_CODE and transition.kwargs["fencing_token"] == 9
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_that_only_adopts_an_admitted_publication_is_not_refused(monkeypatch):
+    from src.workflows import routines
+
+    def adopted(invocation):
+        operation = str(uuid.uuid5(uuid.UUID(invocation), "seraph:guardian-routine:publication"))
+        m3 = routines._expected_publication_job_id("principal-1", operation)
+        return {"job_id": "child", "checkpoints": [{"checkpoint_id": "routine-child:prepared",
+                                                    "payload": {"m3_job_id": m3}}], "m3": m3}
+    service, request, calls, child_id = _routine_world(monkeypatch, existing_child=adopted)
+    jobs_get = routines.durable_job_repository.get_job
+
+    async def with_m3(job_id):
+        found = await jobs_get(job_id)
+        if found is None and job_id.startswith("ghfollow_"):
+            return {"job_id": job_id, "status": "awaiting_approval"}
+        return found
+    monkeypatch.setattr(routines.durable_job_repository, "get_job", with_m3)
+    github_seam.begin()
+    result = await service.prepare_publication("routine-1", "routine-parent", request,
+                                               owner_principal_id="principal-1", owner_session_id="session-1",
+                                               external_mutation_granted=True)
+    assert result["child_job_id"] == child_id and result["status"] == "awaiting_approval"
+    calls["admit_child"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_closed_seam_refuses_a_response_before_its_github_re_read(accounting_db, monkeypatch):
+    from src.integrations.project_source import ProjectSourceRef
+    from tests.test_general_task_planner import prepare
+    from tests.test_project_source import IssuesFixture, connected, github_item, scope
+    _, owner = await prepare(accounting_db, monkeypatch)
+    fixture = IssuesFixture([github_item(1)])
+    source, connection = await connected(owner, fixture, monkeypatch)
+    synced = await source.sync(owner_principal_id=owner.principal_id, owner_session_id=owner.session_id,
+                               scope=scope(connection))
+    reads = len(fixture.calls)
+    github_seam.begin()
+    with pytest.raises(GitHubFollowthroughError) as refused:
+        await source.prepare_response(owner_principal_id=owner.principal_id, owner_session_id=owner.session_id,
+                                      source_ref=ProjectSourceRef.model_validate(synced["items"][0]["source_ref"]),
+                                      kind="blocker", packet_id="packet-1", body="Blocked on review",
+                                      idempotency_key=str(uuid.uuid4()))
+    assert refused.value.code == UNAVAILABLE_CODE
+    assert len(fixture.calls) == reads and fixture.item_reads == 0

@@ -59,8 +59,14 @@ that commit's transaction where it has one:
 
 Write-free fast-fails come first where a caller would otherwise admit its own
 work around a refused publication: a WorkBoard GitHub task's first admission
-(blocked with no root) and a guardian routine's publication step (before it
-reclaims the parent or admits the publication child).
+(blocked with no root) and a guardian routine's publication step (right before
+it admits the publication child; adopting an already-admitted one is never
+refused, and the reclaimed parent is handed back blocked).
+
+The approval is consumed only through that seam-admitted transition:
+``transition_job`` refuses any other awaiting_approval -> queued transition of
+a ``github_followthrough_v1`` job (no ``queue_authority_check``), and the
+generic workflow controls refuse the kind outright.
 
 Work past its admitting commit runs to its own end even if the seam closes
 later. A refusal therefore never spends an approval, holds a reservation,

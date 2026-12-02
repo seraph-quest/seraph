@@ -441,8 +441,9 @@ class ProjectSourceService:
         from src.extensions.github_followthrough import ACTION_CREATE_COMMENT, PrepareRequest as GitHubPrepareRequest
         if kind not in {"blocker", "review_request"}:
             raise ProjectSourceError("project_response_kind_invalid", status_code=422)
-        # #1335: the item re-read below is new GitHub work before the publication's
-        # own admission (inside ``prepare``); the seam decides before that read.
+        # #1335: the GitHub re-read below (``adapter.read_project_item``) is new
+        # GitHub work before the publication's own admission (inside ``prepare``);
+        # the seam decides before it, and before any stored-snapshot read.
         from src.runtime_plugins.github_seam import require
         require()
         item = await self.snapshot_item(owner_principal_id=owner_principal_id, source_ref=source_ref)

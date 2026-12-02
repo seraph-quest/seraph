@@ -675,7 +675,8 @@ async def execute(operator, ident, *, report=None, seam_admitted=False, **bounda
     private = await asyncio.to_thread(read_private_draft, ref["path"], ref["digest"])
     validate_resource(private["frozen"])
     if seam_admitted:
-        queue_check = None
+        # #1386: still a seam-aware caller for transition_job's backstop; never re-decided.
+        from src.runtime_plugins.mail_seam import already_admitted as queue_check
     else:
         from src.runtime_plugins.mail_seam import admission_check as queue_check
     lease = await claim(operator, _serialize(original), continuation=True, queue_check=queue_check)

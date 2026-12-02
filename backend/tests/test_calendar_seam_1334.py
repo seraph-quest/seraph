@@ -473,6 +473,57 @@ async def test_a_seam_closed_during_the_pre_write_reads_still_writes_exactly_onc
         await client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_a_generic_resume_never_queues_an_approved_reschedule_around_the_seam(
+        accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """#1386 (parity with #1335): the generic typed workflow control refuses a reschedule
+    write, and the job ledger refuses its paused -> queued transition from any caller
+    without a seam-aware ``queue_authority_check``. The operation stays paused, its
+    approval approved, with no lease, attempt or contact; the real ``execute`` still
+    writes it once after."""
+    from fastapi import HTTPException
+    from src.api import workflows
+    from src.integrations.calendar_reschedule import SEND_KIND
+    from src.workflows.job_runtime import (SEAM_ADMITTED_SEND_KINDS, DurableJobTransitionError,
+                                           durable_job_repository)
+    from tests.test_calendar_reschedule_native import prepared
+    assert SEND_KIND in SEAM_ADMITTED_SEND_KINDS
+    client, _post, google, preview, *_rest = await prepared(accounting_db, monkeypatch)
+    factory = accounting_db[2]
+    job_id = preview["job_id"]
+
+    async def row():
+        async with factory.accounting_sessions() as session:
+            run = await session.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == job_id))
+            return (run.status, run.revision, run.attempt_count, run.fencing_token, run.lease_owner,
+                    run.lease_expires_at)
+    try:
+        contacts = len(google.calls)
+        before = await row()
+        current = await durable_job_repository.get_job(job_id)
+        for action in ("resume", "retry", "pause", "revoke"):
+            with pytest.raises(HTTPException) as refused:
+                await workflows._control_typed_workflow_run(
+                    run_identity=job_id, action=action, run={}, principal_id=current["owner"]["principal_id"],
+                    session_id=current["operator_session_id"], operator_context={})
+            assert (refused.value.status_code, refused.value.detail) == (409, "calendar_reschedule_controls_required")
+        with pytest.raises(DurableJobTransitionError, match="capability admission"):
+            await durable_job_repository.resume_job(job_id, expected_revision=current["revision"])
+        with pytest.raises(DurableJobTransitionError, match="capability admission"):
+            await durable_job_repository.queue_job(job_id, expected_state="paused",
+                                                   expected_revision=current["revision"])
+        assert await row() == before and before[0] == "paused" and before[4] is None
+        assert await _operation_state(factory, job_id) == ("paused", [], False, "approved")
+        assert len(google.calls) == contacts and _patches(google) == []
+        # The seam-aware owner is unaffected: the same approved operation writes exactly once.
+        written = await client.post("/api/capabilities/calendar/reschedule/operations/" + job_id + "/execute",
+                                    json={})
+        assert written.status_code == 200, written.text
+        assert written.json()["outcome"] == "verified_reschedule" and len(_patches(google)) == 1
+    finally:
+        await client.aclose()
+
+
 # ------------------------------------------------------------------ connection sync
 
 @pytest.mark.asyncio

@@ -2220,6 +2220,16 @@ its admitting commit runs to its end even if the seam closes later. A read-only
 observation of an in-doubt send is new work, so it waits until the seam is
 active again; the unknown effect stays recorded meanwhile.
 
+An approved reply is queued only by that seam-admitted transition (#1386, as the
+#1335 GitHub publication). The job ledger fails closed: `transition_job` refuses
+a paused -> queued transition of a `mail_reply_send_v1` job that carries no
+`queue_authority_check` (`SEAM_ADMITTED_SEND_KINDS`), before the deadline
+rewrite, the lease or the approval is touched. The Cordis governed send, already
+admitted, passes `mail_seam.already_admitted`, which never re-decides. The
+generic workflow controls (`/api/workflows/runs/{id}/control`) refuse the kind
+outright (`mail_reply_send_controls_required`); its own
+`/api/capabilities/mail/reply-sends/*` routes execute, cancel and observe it.
+
 A refused admission is a 503 `GmailReadError("mail_capability_unavailable")`
 whose route detail also carries `domain`, `state` and `reason`
 (`NativeServiceBlocked("mail_capability_unavailable")` for Cordis). The
@@ -2279,6 +2289,15 @@ approval, holds capacity, quarantines anything or leaves an unknown external
 effect. Work past its admitting commit runs to its end even if the seam closes
 later. A read-only observation of an in-doubt write is new work, so it waits
 until the seam is active again; the unknown effect stays recorded meanwhile.
+
+An approved reschedule write is queued only by that seam-admitted transition
+(#1386, as the mail send): `transition_job` refuses a paused -> queued
+transition of a `calendar_reschedule_v1` job that carries no
+`queue_authority_check`, before the deadline rewrite, the lease or the approval
+is touched, and the generic workflow controls refuse the kind outright
+(`calendar_reschedule_controls_required`); its own
+`/api/capabilities/calendar/reschedule/operations/*` routes execute, cancel and
+observe it.
 
 A refused admission is a 503
 `CalendarCapabilityUnavailable("calendar_capability_unavailable")` (a

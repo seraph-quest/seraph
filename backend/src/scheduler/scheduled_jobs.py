@@ -229,12 +229,16 @@ class _OccurrenceSeamRefused(RuntimeError):
 
 
 def _require_occurrence_seam(seam_module: str) -> None:
-    """The occurrence's one seam check: synchronous, the last step before its admitting commit."""
+    """The occurrence's one seam check: synchronous, the last step before its admitting commit.
+
+    It asks the seam module's own ``CapabilitySeam`` (as its ``available()`` does),
+    never the process registry: the decision must not depend on registry state.
+    """
     import importlib
-    from src.runtime_plugins.capability_seams import seam
 
     module = importlib.import_module(seam_module)
-    block = seam(module.DOMAIN).evaluate()
+    item = module.mail_seam if module.DOMAIN == "seraph.mail.v1" else module.calendar_seam
+    block = item.evaluate()
     if block is not None:
         raise _OccurrenceSeamRefused(module.UNAVAILABLE_CODE, block)
 

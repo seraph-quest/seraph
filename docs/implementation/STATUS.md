@@ -407,13 +407,13 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1211) or a capability seam issue (#1334
-  calendar, #1335 GitHub). #1327 moved the browser rows to the
+  issue: a later A3.3 slice (#1211) or a capability seam issue (#1335
+  GitHub). #1327 moved the browser rows to the
   `seraph.browser.v1` capability seam, #1330 the documents rows to
   `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
   `seraph.sandbox.v1`, #1328 the repository rows to `seraph.repository.v1`,
-  #1331 the MCP rows to `seraph.external-adapters.v1` and #1333 the mail rows
-  to `seraph.mail.v1`.
+  #1331 the MCP rows to `seraph.external-adapters.v1`, #1333 the mail rows
+  to `seraph.mail.v1` and #1334 the calendar rows to `seraph.calendar.v1`.
 
 See the
 [guide section](./12-current-app-guide.md#source-inventory-1205).
@@ -693,9 +693,9 @@ seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
 plugin is a readiness-only facade, optional in `profile.json`; the domain is in
 the cutover manifest but operator-only. It reuses the generic
 `runtime_plugins.capability_seams` gate (`repository_seam`), attached after
-browser, documents and sandbox (the #1331 MCP and #1333 mail seams attach after
-it); the optional-domain order is browser, observer, channels, documents,
-sandbox, repository, external-adapters, mail. The provider is the retained
+browser, documents and sandbox (the #1331 MCP, #1333 mail and #1334 calendar
+seams attach after it); the optional-domain order is browser, observer,
+channels, documents, sandbox, repository, external-adapters, mail, calendar. The provider is the retained
 Python repository runtime (repo supervisor, sandbox executors, iteration
 execution, repair proposals, source publication and their recovery), which has
 no process-lifetime start or stop, so the seam has no provider hook.
@@ -856,6 +856,51 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
 
 See the
 [guide section](./12-current-app-guide.md#mail-capability-seam-1333).
+
+**Calendar capability seam** from
+[#1334](https://github.com/seraph-quest/seraph/issues/1334) (ADR-036 §5,
+part of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is
+**Partial**. One optional `seraph-capabilities` owner row,
+`seraph.calendar.v1`, added once, audited, by the additive optional-domain rule
+(last in the optional order), and one `CapabilitySeam` in
+`runtime_plugins/calendar_seam.py` on the shared pattern. All eight calendar
+rows of the #1205 source inventory (the Calendar controls and the exact
+reschedule runtime) are owned by it; no calendar gap remains. The `control`,
+`read` and `reschedule` providers stay the unchanged Python mechanism. The seam
+decides once, as the last step before the admitting commit and inside its
+transaction: the durable job's admission insert for a connection verification,
+a calendar connection sync, pair verification, preview and observation; the
+write attempt's paused -> queued transition for a reschedule write (a refusal
+leaves the operation paused and approved, with no lease or contact); and the
+governed job's admission insert for the Cordis `calendar.read_events`
+operation. The consented event-list read has no admitting commit, so its route
+gate is its one check, before any provider contact. Once queued, the pre-write
+reads, the write-once intent and the conditional Google PATCH run to the end,
+and nothing is checked between them. When the seam is not active:
+- the Google-contacting `/api/calendar/*` and
+  `/api/capabilities/calendar/*` routes answer the shared typed 503; inspection,
+  setup, consent, approval decision, cancel, revocation and the routes other
+  domains own keep serving;
+- new calendar work is refused with a typed 503
+  `calendar_capability_unavailable` before any job, lease, approval use, intent
+  or Google contact; an exact replay of admitted work still answers.
+
+Consent, exact approvals, at-most-once execution and audit are unchanged. The
+boot cutover never moves the domain; the readiness-only Cordis plugin is
+`required: false`. Partial because:
+- the providers still run in Python under either owner; the Cordis plugin only
+  decides readiness;
+- admitted work is not interrupted by a later seam loss;
+- a read-only observation of an in-doubt write is new work, so it waits until
+  the seam is active again (the unknown effect stays recorded meanwhile);
+- the WorkBoard meeting-prep source read (`seraph.dispatch.v1`) and the
+  governed due-event observation schedule (`seraph.scheduler.v1`) still contact
+  Google and are not gated by this seam; the observer's calendar context source
+  and the `calendar_scan` job that reads it are #1360's;
+- the Cordis plugin set is still the one fixed `profile.json`.
+
+See the
+[guide section](./12-current-app-guide.md#calendar-capability-seam-1334).
 
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is

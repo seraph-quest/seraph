@@ -237,6 +237,12 @@
       "required": false,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.calendar.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
     }
   ]
 }

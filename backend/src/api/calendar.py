@@ -29,6 +29,7 @@ from src.integrations.calendar_controls import (
     CONTROL_REVOKE_CONSENT,
     CONTROL_VERIFY,
     CONTROL_MAX_RUNTIME_SECONDS,
+    CalendarCapabilityUnavailable,
     CalendarControlError,
     CalendarControlExecution,
     CalendarControlLease,
@@ -589,12 +590,15 @@ def _verify_reconciliation_error(*, message: str = "Calendar verification requir
 def _control_http_error(exc: CalendarControlError) -> HTTPException:
     """Expose one bounded error envelope for the durable control routes."""
 
+    # #1334: a refused calendar admission also names its seam's domain, state and reason.
+    extra = getattr(exc, "extra", None) if isinstance(exc, CalendarCapabilityUnavailable) else None
     return HTTPException(
         status_code=int(exc.status_code or 409),
         detail={
             "code": str(exc.code)[:128],
             "message": str(exc)[:500],
             "recovery_action": exc.recovery_action,
+            **(extra if isinstance(extra, dict) else {}),
         },
     )
 

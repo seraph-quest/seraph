@@ -530,7 +530,10 @@ OWNERS = (*OWNERS,
     # #1333 (ADR-036 §5): the mail capability seam. Every new Gmail source read
     # and exact-reply identity, preview, send and observation is admitted only
     # while it is active (``runtime_plugins.mail_seam``); connections keeps only
-    # the credential references and its own sync service.
+    # the credential references and its own sync service. The background owners
+    # that read Gmail keep their rows in their own domains (Gmail connection
+    # sync: connections; watch scan: scheduler; reply-draft preparation:
+    # dispatch) and are admitted by this seam at their own commits (#1367).
     *_owned("seraph.mail.v1", _CAP, {
         **{f"src.integrations.mail_reply_runtime:{name}": "thread" for name in (
             "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot")},
@@ -547,7 +550,10 @@ OWNERS = (*OWNERS,
     # exact-reschedule identity verification, preview, write and read-only
     # observation is admitted only while it is active
     # (``runtime_plugins.calendar_seam``); connections keeps only the credential
-    # references. The observer's calendar context reads are #1360's.
+    # references. The meeting-prep source read (dispatch) and the due-event
+    # observation (scheduler) keep their rows in their own domains and are
+    # admitted by this seam at their own commits (#1385). The observer's
+    # calendar context reads are #1360's.
     *_owned("seraph.calendar.v1", _CAP, {
         **{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
             "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},

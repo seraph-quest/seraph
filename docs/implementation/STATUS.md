@@ -850,9 +850,12 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
 - admitted work is not interrupted by a later seam loss;
 - a read-only observation of an in-doubt send is new work, so it waits until
   the seam is active again (the unknown effect stays recorded meanwhile);
-- the WorkBoard reply draft preparation, the governed Gmail metadata watch scan,
-  connection sync and the end-of-day report email are owned by other domains
-  and not gated by this seam;
+- the WorkBoard reply draft preparation, the governed Gmail metadata watch scan
+  and Gmail connection sync keep their own domains' owners; since #1367 each is
+  admitted by this seam at its own admitting commit (the job insert, the
+  occurrence's reserve-and-claim transaction, the sync root insert), with a
+  visible refusal that spends nothing. Reading a synchronized item and the
+  end-of-day report email (SMTP) are not gated;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the
@@ -895,9 +898,11 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
 - a read-only observation of an in-doubt write is new work, so it waits until
   the seam is active again (the unknown effect stays recorded meanwhile);
 - the WorkBoard meeting-prep source read (`seraph.dispatch.v1`) and the
-  governed due-event observation schedule (`seraph.scheduler.v1`) still contact
-  Google and are not gated by this seam; the observer's calendar context source
-  and the `calendar_scan` job that reads it are #1360's;
+  governed due-event observation (`seraph.scheduler.v1`) keep their owners;
+  since #1385 each is admitted by this seam at its own admitting commit (the
+  job insert, the occurrence's reserve-and-claim transaction), with a visible
+  refusal that spends nothing. The observer's calendar context source and the
+  `calendar_scan` job that reads it are #1360's;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the

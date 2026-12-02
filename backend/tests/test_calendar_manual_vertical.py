@@ -64,12 +64,15 @@ def _provider_event() -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("crash_before_contact,related", [(False,False),(True,False),(False,True),(False,"terminal")])
+@pytest.mark.parametrize("crash_before_contact,related,seam_closed", [
+    (False, False, False), (True, False, False), (False, True, False), (False, "terminal", False),
+    (False, False, "before_claim"), (False, False, "inside_admission")])
 async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
     accounting_db,
     monkeypatch,
     crash_before_contact,
     related,
+    seam_closed,
 ):
     """An owned task reaches Done only through the canonical durable root."""
 
@@ -382,6 +385,50 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
                     source.revision += 1
             return await original_transition(job_id, status, **kwargs)
         monkeypatch.setattr(dispatcher.jobs, "transition_job", terminal_source_race)
+    if seam_closed:
+        # #1385: the meeting-prep Calendar read is admitted by seraph.calendar.v1.
+        from src.memory import evidence_dependencies
+        from src.runtime_plugins.calendar_seam import UNAVAILABLE_CODE, calendar_seam
+        goal_row = None
+        async with async_db() as db:
+            goal_row = await db.get(Goal, goal.id)
+        if seam_closed == "before_claim":
+            # The read-only pre-claim fast-fail: no attempt is claimed while closed.
+            calendar_seam.begin()
+            assert await dispatcher._capability_preflight(claim.task, goal_row, typed_input) == (
+                UNAVAILABLE_CODE, UNAVAILABLE_CODE)
+            from src.runtime_plugins.bridge import cordis_host
+            assert (await calendar_seam.attach(cordis_host, bundles=None, audit=False))["state"] == "active"
+            # Reopened, the seam no longer answers (later preflight steps decide as before).
+            assert (await dispatcher._capability_preflight(claim.task, goal_row, typed_input))[0] != UNAVAILABLE_CODE
+            return
+        # The seam closes while the job's admitting insert is open: it refuses from
+        # inside that transaction, after its last await, so nothing is written.
+        real = evidence_dependencies.recheck_run_dependencies
+        inside = []
+
+        async def closing(db_session, run, dependencies):
+            await real(db_session, run, dependencies)
+            if run.job_kind == "calendar_meeting_prep":
+                inside.append(db_session.in_transaction())
+                calendar_seam.begin()
+        monkeypatch.setattr(evidence_dependencies, "recheck_run_dependencies", closing)
+        result = await dispatcher._admit_execute_direct(claim, typed_input, runtime_seconds=120)
+        assert result == {"admitted": False, "completed": False, "blocked": True}
+        assert inside == [True]
+        assert provider_requests == [] and model_calls == []
+        snapshot_after = await DurableJobRepository().inference_accounting_snapshot()
+        assert snapshot_after["operations"] == []
+        async with async_db() as db:
+            assert (await db.execute(select(WorkflowRunState).where(
+                WorkflowRunState.job_kind == "calendar_meeting_prep"))).scalars().all() == []
+            detail = await repository.get_detail(db, owner, mutation.task.task_id)
+        # The pending claim is discarded as proved absent; the task is visibly blocked.
+        assert detail["attempts"] == []
+        task_row = detail["task"]
+        assert task_row.status is WorkBoardStatus.blocked
+        assert (task_row.block_kind, task_row.block_reason) == ("capability", UNAVAILABLE_CODE)
+        return
     if crash_before_contact:
         class WorkerCrash(BaseException):
             pass

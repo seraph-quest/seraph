@@ -1922,10 +1922,10 @@ cockpit-wide interface banner.
 
 **Not yet built:** the Gmail and Calendar watchers (governed mail watches and
 the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
-executors stay with the scheduler. The #1333 mail seam does not gate the
-governed Gmail metadata watch scan (see the mail seam section), and the #1334
-calendar seam does not gate the governed due-event observation schedule (see
-the calendar seam section). Owned by `seraph.observer.v1` in
+executors stay with the scheduler. Each governed Gmail watch occurrence is
+admitted by the #1333 mail seam and each governed due-event observation by the
+#1334 calendar seam, inside the transaction that reserves and claims the
+occurrence (#1367, #1385; see the seam sections). Owned by `seraph.observer.v1` in
 the inventory but **not yet gated** (#1360): the calendar context source
 (`gather_calendar`), `ContextManager.refresh` and the lifespan's context-manager
 refresh and mode-loading steps, and the screen retention job (`screen_cleanup`);
@@ -2212,7 +2212,9 @@ references and its own sync service.
 
 **Admission semantics** (as the repository and documents seams): the seam
 decides once, as the last step before the commit that admits the work, inside
-that transaction. There is no separate mail outbox: the send-once intent is the
+that transaction. In `admit_job` the `admission_authority_check` runs after the
+read-only composition-binding validation (`validate_invocation`), so it is
+strictly the last await before the insert (#1367). There is no separate mail outbox: the send-once intent is the
 at-most-once record of a send, and nothing checks the seam between the queued
 attempt, that intent and the Gmail POST. A refusal therefore never spends an approval, holds
 capacity, quarantines anything or leaves an unknown external effect. Work past
@@ -2231,9 +2233,19 @@ decision and cancel, and the routes other domains own: reply draft tasks
 (`seraph.connections.v1`) (`EXEMPT_ROUTES`). The Cordis send route also
 fast-fails before it records the approval decision.
 
-Not gated by this seam (owned elsewhere, unchanged): the WorkBoard reply draft
-preparation, the governed Gmail metadata watch scan, connection sync and the
-end-of-day report email. There are no mail agent tools, so no tool list
+**Background owners (#1367).** Three owners in other domains read Gmail. Each
+keeps its owner and is admitted by this seam at its own admitting commit, as
+the last step before it (`mail_seam.admission_check`):
+
+| Owner (domain) | Admitting commit | Refusal |
+| --- | --- | --- |
+| WorkBoard reply-draft preparation (`seraph.dispatch.v1`) | the `mail_reply_draft` job's admission insert; for a communications source, after its sealed reservation write in the same guard | the insert and reservation roll back; the pending board claim is discarded as proved absent and the task is blocked (`block_kind` `capability`, reason `mail_capability_unavailable`, retryable). A read-only pre-claim readiness fast-fail keeps a closed seam from claiming an attempt at all |
+| Governed Gmail metadata watch scan (`seraph.scheduler.v1`) | the transaction that reserves and claims the occurrence and binds the scheduled run | no occurrence, claim or run binding is kept; the scheduled run ends `blocked` with `failure_code`, and the job's `background_job_status` row records the block (source `capability_seam`, one audit event per transition) until an admitted occurrence clears it |
+| Gmail connection sync, `POST .../connections/{id}/sync` (`seraph.connections.v1`) | the sync root's admission insert | the typed 503 with `domain`, `state` and `reason`; no root, reservation or cursor change. `POST .../sync/items/{id}` only decrypts the stored page, so it stays with connections and is not gated |
+
+Admitted work runs to its end whatever the seam says later, and an exact replay
+is answered before the check. Not gated: the end-of-day report email (SMTP,
+`seraph.scheduler.v1`). There are no mail agent tools, so no tool list
 changes.
 
 **Activation** is the shared seam's: no provider hook (the runtime has no
@@ -2266,7 +2278,7 @@ connection and credential references.
 | --- | --- | --- |
 | `control` | `calendar_controls.run_control` for `calendar_connection_verify` (`POST /api/calendar/connections/{id}/verify`) | inside the durable job's admission insert (`admit_job`'s `admission_authority_check`, after its last await); an exact replay is answered before it. Connection and consent revocation controls are local data management and are not gated |
 | `read` | `api.calendar.read_consented_events` (`GET /api/calendar/connections/{id}/events`) | no admitting commit (a bounded read with no job, approval or lease): the route gate is its one check, before any provider contact |
-| `read` (sync) | `ConnectionSyncService.synchronize` for the `calendar` provider (`POST /api/calendar/connections/{id}/sync`) | the same in-insert check on the sync root's admission; Gmail sync stays with `seraph.connections.v1` |
+| `read` (sync) | `ConnectionSyncService.synchronize` for the `calendar` provider (`POST /api/calendar/connections/{id}/sync`) | the same in-insert check on the sync root's admission; Gmail sync is admitted by the #1333 mail seam the same way (#1367) |
 | `reschedule` | `calendar_reschedule_runtime.verify_pair`, `preview`, `observe` | the same in-insert check in `calendar_reschedule_runtime.admit` |
 | `reschedule` (write) | `calendar_reschedule_runtime.execute` | inside the write attempt's paused -> queued transition (`transition_job`'s `queue_authority_check`, after the writer's last await); a refusal leaves the operation paused, its approval unspent, with no lease or contact. Once queued, the pre-write reads, the write-once intent (`claim_intent`, which consumes the approval) and the conditional PATCH run to the end. A write-free fast-fail at entry comes first |
 | Cordis `calendar.read_events` | `read_consented_events` through `connections.invokeBoundAdapter` | inside the governed job's admission insert (`admit_service_job` -> `admit_job`'s `admission_authority_check`), after a write-free fast-fail at entry; the inner read then runs as admitted work and never re-decides |
@@ -2294,12 +2306,24 @@ reschedule tasks (`seraph.dispatch.v1`), calendar schedules
 (`seraph.connections.v1`) (`EXEMPT_ROUTES`). `/api/governed-schedules` is not
 under the seam's prefixes.
 
-Not gated by this seam: the WorkBoard meeting-prep source read
-(`seraph.dispatch.v1`) and the governed due-event observation schedule
-(`seraph.scheduler.v1`), which contact Google through their own durable owners,
-and the observer's calendar context source (`gather_calendar`) and the
-`calendar_scan` job that reads it (`seraph.observer.v1`, #1360). There are no
-calendar agent tools, so no tool list changes.
+**Background owners (#1385).** The WorkBoard meeting-prep source read
+(`seraph.dispatch.v1`) is admitted inside the `calendar_meeting_prep` job's
+admission insert (after the communications reservation write for a
+communications source); a refusal discards the pending board claim as proved
+absent and blocks the task with `calendar_capability_unavailable`, and a
+read-only pre-claim readiness fast-fail keeps a closed seam from claiming an
+attempt. The governed due-event observation (`seraph.scheduler.v1`) is admitted
+inside the transaction that reserves and claims its occurrence; a refusal keeps
+no occurrence, claim or run binding, ends the scheduled run `blocked` and
+records the job's `background_job_status` block (source `capability_seam`)
+until an admitted occurrence clears it. `POST /api/calendar/prep` and
+`POST /api/calendar/schedules` only create the task or schedule and stay
+exempt; the work they start is decided at these commits.
+
+Not gated by this seam: the observer's calendar context source
+(`gather_calendar`) and the `calendar_scan` job that reads it
+(`seraph.observer.v1`, #1360). There are no calendar agent tools, so no tool
+list changes.
 
 **Activation** is the shared seam's: no provider hook (the runtime has no
 process-lifetime start or stop step), closed by `calendar_seam.begin()` at the

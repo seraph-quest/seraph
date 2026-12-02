@@ -50,6 +50,8 @@ async def handle(request: Request, connection_id: str, provider: str, operation:
         # #1334: a refused calendar sync admission names its seam's domain, state and reason.
         raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc), "recovery_action": exc.recovery_action, **exc.extra}) from exc
     except (GmailReadError, CalendarIntegrationError, BoardError) as exc:
-        raise HTTPException(status_code=int(getattr(exc, "status_code", 409)), detail={"code": getattr(exc, "code", "connection_sync_blocked"), "message": str(exc), "recovery_action": getattr(exc, "recovery_action", "reload_connection")}) from exc
+        # #1367: a refused Gmail sync admission also names the mail seam's domain, state and reason.
+        extra = getattr(exc, "extra", None) if getattr(exc, "code", None) == "mail_capability_unavailable" else None
+        raise HTTPException(status_code=int(getattr(exc, "status_code", 409)), detail={"code": getattr(exc, "code", "connection_sync_blocked"), "message": str(exc), "recovery_action": getattr(exc, "recovery_action", "reload_connection"), **(extra if isinstance(extra, dict) else {})}) from exc
     except DurableJobError as exc:
         raise HTTPException(status_code=409, detail={"code": "connection_sync_durable_conflict", "message": "The source synchronization requires canonical job recovery", "recovery_action": "reconcile_existing_sync"}) from exc

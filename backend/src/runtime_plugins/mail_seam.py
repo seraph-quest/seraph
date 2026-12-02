@@ -57,11 +57,27 @@ Consumers (a never-attached seam serves as before):
   (``NativeServiceBlocked``); the Cordis send route also fast-fails before it
   records the approval decision.
 
-Not gated (owned elsewhere, unchanged): the WorkBoard reply-draft preparation
-(``seraph.dispatch.v1``), the governed Gmail metadata watch scan
-(``seraph.scheduler.v1``), connection sync (``seraph.connections.v1``) and the
-end-of-day report email (``seraph.scheduler.v1``). There are no mail agent
-tools, so no tool list changes. The boot cutover never moves this domain
+Background owners (#1367): three owners in other domains read Gmail. Each keeps
+its owner and is admitted by this seam at its own admitting commit, through
+``admission_check`` (the same last-step rule):
+
+* the WorkBoard reply-draft preparation (``seraph.dispatch.v1``): inside the
+  ``mail_reply_draft`` job's admission insert (after the communications
+  reservation write when it is a communications source). A refusal discards the
+  pending board claim as proved absent and blocks the task with
+  ``mail_capability_unavailable``; a read-only pre-claim fast-fail keeps a
+  closed seam from claiming an attempt at all;
+* the governed Gmail metadata watch scan (``seraph.scheduler.v1``): inside the
+  transaction that reserves and claims the occurrence. A refusal rolls the
+  occurrence, claim and run binding back; the scheduled run ends ``blocked``
+  and the job's ``background_job_status`` records the block (source
+  ``capability_seam``) until an admitted occurrence clears it;
+* a Gmail connection sync (``seraph.connections.v1``): inside the sync root's
+  admission insert. Reading an already synchronized item only decrypts the
+  stored page, so it is not gated.
+
+Not gated: the end-of-day report email (``seraph.scheduler.v1``, SMTP, not
+Gmail). There are no mail agent tools, so no tool list changes. The boot cutover never moves this domain
 (``cutover.OPERATOR_ONLY_DOMAINS``).
 
 Authority still comes only from ``seraph-trust``: consent, exact approvals, the
@@ -83,7 +99,11 @@ DOMAIN = MAIL_DOMAIN
 UNAVAILABLE_CODE = "mail_capability_unavailable"
 # Service definition: provider role -> the Python entry points that admit its work.
 PROVIDER_ROLES = MappingProxyType({
-    "read": ("src.integrations.gmail_controls:run_mail_source_control",),
+    "read": ("src.integrations.gmail_controls:run_mail_source_control",
+             # #1367: background owners of other domains, admitted here.
+             "src.integrations.connection_sync:ConnectionSyncService.synchronize",
+             "src.scheduler.scheduled_jobs:_run_governed_mail_metadata_scan",
+             "src.work_board.dispatcher:WorkBoardDispatcher._execute_direct_adapter"),
     "reply": ("src.integrations.mail_reply_runtime:verify_pair", "src.integrations.mail_reply_runtime:preview",
               "src.integrations.mail_reply_runtime:execute", "src.integrations.mail_reply_runtime:observe"),
 })
@@ -94,7 +114,9 @@ ROUTE_PREFIXES = ("/api/capabilities/mail/",)
 # Inspection, setup, consent, decisions, cancellation and data management keep
 # serving while the seam is down; none of them contacts Gmail or admits mail
 # work. Draft tasks (dispatch), watches (scheduler) and connection sync
-# (connections) belong to other domains and are not gated here.
+# (connections) belong to other domains: their routes only create the task,
+# watch or sync request, and the work they start is admitted by this seam at
+# its own commit (#1367).
 _M = "/api/capabilities/mail"
 _ID = r"[^/]+"
 EXEMPT_ROUTES = (

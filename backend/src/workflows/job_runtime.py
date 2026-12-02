@@ -3178,17 +3178,6 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             if identity.job_kind == "memory.opportunity-preference.v1":
                 from src.work_board.opportunity_preference_native import recheck_native
                 await recheck_native(db,run,witness=opportunity_preference_witness)
-            if admission_authority_check is not None:
-                # Server-only capability guard shares the canonical Goal and
-                # new-row insert transaction. Exact immutable replay above
-                # performs no new authority-bearing admission or callback.
-                if near_text_policy_scope is not None:
-                    if dialect_name != "sqlite" or not transaction_started:
-                        raise DurableJobAdmissionDenied("near_policy_writer_required")
-                    from src.work_board.near_text_native import enter_native_policy_scope
-                    enter_native_policy_scope(near_text_policy_scope, db=db,
-                        run_or_identity=identity, phase="admit")
-                await admission_authority_check(db, run)
             if spec.composition_binding is not None:
                 from src.runtime_plugins.ownership import (
                     CompositionBindingError, RuntimeCompositionBinding, validate_invocation)
@@ -3199,6 +3188,20 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 except CompositionBindingError as exc:
                     raise DurableJobAdmissionDenied(exc.reason_code) from exc
                 run.composition_binding_json = spec.composition_binding.to_json()
+            if admission_authority_check is not None:
+                # Server-only capability guard shares the canonical Goal and
+                # new-row insert transaction. Exact immutable replay above
+                # performs no new authority-bearing admission or callback.
+                # #1367: it runs after the read-only composition validation,
+                # so it is strictly the last await before the insert; a
+                # capability seam's decision is never followed by another await.
+                if near_text_policy_scope is not None:
+                    if dialect_name != "sqlite" or not transaction_started:
+                        raise DurableJobAdmissionDenied("near_policy_writer_required")
+                    from src.work_board.near_text_native import enter_native_policy_scope
+                    enter_native_policy_scope(near_text_policy_scope, db=db,
+                        run_or_identity=identity, phase="admit")
+                await admission_authority_check(db, run)
             db.add(run)
             try:
                 await db.flush()

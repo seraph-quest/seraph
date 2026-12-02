@@ -126,6 +126,12 @@ class GitHubFollowthroughError(ValueError):
         super().__init__(message or code)
 
 
+async def _github_seam_admission(db: Any, run: Any) -> None:
+    """The GitHub execution seam's in-transaction admission check (#1335)."""
+    from src.runtime_plugins.github_seam import admission_check
+    await admission_check(db, run)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -2501,7 +2507,11 @@ class GitHubFollowthroughService:
                 run_fingerprint=input_digest,
                 budget_microusd=0,
                 routine_publication_admission_guard=routine_publication_admission_guard,
-            )
+            ),
+            # #1335: the GitHub seam decides inside this admission insert, the last
+            # step before it commits; an exact replay is answered before it. A
+            # refusal leaves no job, payload, approval or reservation.
+            admission_authority_check=_github_seam_admission,
         )
         if admitted.get("receipt", {}).get("status") == "deduped" or admitted.get("status") != "accepted":
             return await self._prepare_job_response(admitted)
@@ -3498,6 +3508,12 @@ class GitHubFollowthroughService:
                 operator_session_id=str(approval.operator_session_id or approval.session_id or ""),
                 expires_at=expires_at,
                 expected_revision=current.get("revision"),
+                # #1335: the approval-consuming transition admits the publication.
+                # The GitHub seam decides inside its writer, after the approval
+                # consumption it would roll back: a refusal leaves the job awaiting
+                # approval with the approval unspent, no lease, intent or contact.
+                # Past it the claim, reservation, intent, POST and readback run to the end.
+                queue_authority_check=_github_seam_admission,
             )
             current = await durable_job_repository.get_job(job_id) or resumed
             # Approval consumption only moves the durable job to the queue; it
@@ -4315,7 +4331,10 @@ github_followthrough_router = APIRouter(prefix="/capabilities/github", tags=["gi
 
 
 def _raise_http(exc: GitHubFollowthroughError) -> HTTPException:
-    return HTTPException(status_code=exc.status_code, detail={"code": exc.code})
+    # #1335: a refused GitHub admission also names its seam's domain, state and reason.
+    extra = getattr(exc, "extra", None) if exc.code == "github_capability_unavailable" else None
+    return HTTPException(status_code=exc.status_code,
+                         detail={"code": exc.code, **(extra if isinstance(extra, dict) else {})})
 
 
 @github_followthrough_router.get("/connection")

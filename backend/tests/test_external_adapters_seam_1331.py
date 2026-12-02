@@ -62,9 +62,9 @@ async def _open():
 def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOMAIN] == "1331"
     assert DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAIN in OPTIONAL_DOMAINS
-    # Appended after repository; only the later #1333 mail and #1334 calendar seams follow (the order is additive).
-    from src.runtime_plugins.ownership import CALENDAR_DOMAIN, MAIL_DOMAIN
-    assert OPTIONAL_DOMAINS[-3:] == (DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN) and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
+    # Appended after repository; only the later #1333 mail, #1334 calendar and #1335 GitHub seams follow (the order is additive).
+    from src.runtime_plugins.ownership import CALENDAR_DOMAIN, GITHUB_DOMAIN, MAIL_DOMAIN
+    assert OPTIONAL_DOMAINS[-4:] == (DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN) and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[DOMAIN] == BUNDLE == external_adapters_seam.bundle
     assert seam(DOMAIN) is external_adapters_seam
     assert seam_for_path("/api/mcp/servers") is external_adapters_seam and seam_for_path("/api/mcpx") is None

@@ -105,6 +105,8 @@ BUILD_FILES = (
     'src/plugins/mail/index.ts',
     'src/contracts/calendar.ts',
     'src/plugins/calendar/index.ts',
+    'src/contracts/github.ts',
+    'src/plugins/github/index.ts',
     'dist/src/bootstrap.js',
     'dist/src/composition.js',
     'dist/src/protocol.js',
@@ -185,6 +187,8 @@ BUILD_FILES = (
     'dist/src/plugins/mail/index.js',
     'dist/src/contracts/calendar.js',
     'dist/src/plugins/calendar/index.js',
+    'dist/src/contracts/github.js',
+    'dist/src/plugins/github/index.js',
 )
 PACKAGE_FILES = (*BUILD_FILES, "dist/build-manifest.json")
 # Child gets no PATH/HOME/config or credentials. Absolute argv needs no lookup.
@@ -195,7 +199,8 @@ KNOWN_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'seraph
                  'seraph.repository.v1',
                  'seraph.external-adapters.v1',
                  'seraph.mail.v1',
-                 'seraph.calendar.v1')
+                 'seraph.calendar.v1',
+                 'seraph.github.v1')
 
 
 # Python always hosts state, authority and audit (#1024); their facades and the

@@ -3853,6 +3853,12 @@ async def _load_typed_workflow_run_for_control(
         return None
     if durable_run.get("job_kind") == "forgejo_issue_title_v1":
         raise HTTPException(status_code=409, detail="forgejo_fixed_private_controls_required")
+    if durable_run.get("job_kind") == "github_followthrough_v1":
+        # #1335: a GitHub publication is resumed, cancelled and reconciled only through
+        # its own owner (``/api/capabilities/github/jobs/*``), where the GitHub seam
+        # admits the approval-consuming transition. A generic resume or retry would
+        # queue it, and spend its approval, around that admission.
+        raise HTTPException(status_code=409, detail="github_followthrough_controls_required")
     run = _canonical_workflow_projection_input(durable_run)
     if not isinstance(run, dict):
         return None

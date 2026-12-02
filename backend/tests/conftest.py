@@ -257,11 +257,15 @@ async def client(app, async_db, monkeypatch):
     # #1334: and the calendar seam, so every calendar route and admission runs through its legacy owner.
     from src.runtime_plugins.calendar_seam import calendar_seam
     await calendar_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1335: and the GitHub seam, so every GitHub route and admission runs through its legacy owner.
+    from src.runtime_plugins.github_seam import github_seam
+    await github_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        await github_seam.detach()
         await calendar_seam.detach()
         await mail_seam.detach()
         await external_adapters_seam.detach()

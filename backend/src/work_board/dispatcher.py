@@ -1341,6 +1341,7 @@ _STABLE_REASON_CODES = frozenset(
         "browser_capability_unavailable",
         "sandbox_capability_unavailable",
         "repository_capability_unavailable",
+        "github_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",
@@ -7849,6 +7850,16 @@ class WorkBoardDispatcher:
             # board links the immutable root before any later resume path.
             return {**prepared, "admission_only": admission_only}
         if capability_id == "work.github-followthrough.v1":
+            from src.runtime_plugins.github_seam import RECOVERY_ACTION as _GITHUB_RECOVERY
+            from src.runtime_plugins.github_seam import UNAVAILABLE_CODE as _GITHUB_UNAVAILABLE
+            from src.runtime_plugins.github_seam import available as _github_available
+            if admission_only and not _github_available():
+                # #1335: the GitHub seam is not active; no durable root is admitted.
+                # A re-entry of an admitted root is an exact replay inside prepare;
+                # the publication itself is decided inside prepare's insert.
+                return {"status": "blocked", "reason_code": _GITHUB_UNAVAILABLE,
+                    "recovery_action": _GITHUB_RECOVERY, "admission_only": False,
+                    "no_learning": True}
             from src.extensions.github_followthrough import GitHubFollowthroughService, PrepareRequest
 
             attempt_uuid = uuid.uuid5(

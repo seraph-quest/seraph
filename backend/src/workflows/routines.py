@@ -150,6 +150,12 @@ BOARD_ROUTINE_INPUT_SCHEMA_VERSION = 1
 _ROUTINE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$"
 
 
+def _routine_reason_code(exc: BaseException) -> str:
+    """A child's blocked reason: the exception type, except the typed GitHub seam refusal (#1335)."""
+    from src.runtime_plugins.github_seam import UNAVAILABLE_CODE
+    return UNAVAILABLE_CODE if getattr(exc, "code", None) == UNAVAILABLE_CODE else type(exc).__name__
+
+
 class RoutineError(ValueError):
     def __init__(self, code: str, message: str | None = None, *, status_code: int = 409):
         self.code = code
@@ -8552,7 +8558,7 @@ class RoutineService:
                 external_mutation_granted=context.external_mutation_granted,
             )
         except Exception as exc:
-            result = {"status": "blocked", "reason_code": type(exc).__name__, "job_id": m3_job_id}
+            result = {"status": "blocked", "reason_code": _routine_reason_code(exc), "job_id": m3_job_id}
         status = str(result.get("status") or "blocked")
         child_status = {
             "succeeded": "succeeded",
@@ -8669,6 +8675,26 @@ class RoutineService:
         except Exception:
             return None
 
+    async def _publication_adoptable(self, invocation_uuid: str) -> bool:
+        """Whether this invocation's publication step would only adopt an admitted M3 job (read-only, #1335).
+
+        Mirrors the adoption branches of ``prepare_publication``: an existing
+        publication child whose prepared or adoption checkpoint names an M3 job
+        that exists. Reads only; a malformed binding is left to those branches.
+        """
+        try:
+            child_id = _child_job_id(invocation_uuid, "publication")
+        except (TypeError, ValueError):
+            return False
+        child = await durable_job_repository.get_job(child_id)
+        if child is None:
+            return False
+        for checkpoint in (_job_checkpoint(child, "routine-child:prepared"), _publication_binding_checkpoint(child)):
+            m3_job_id = str((checkpoint or {}).get("m3_job_id") or "")
+            if m3_job_id and await durable_job_repository.get_job(m3_job_id):
+                return True
+        return False
+
     async def prepare_publication(
         self,
         routine_id: str,
@@ -8748,6 +8774,15 @@ class RoutineService:
             or int(connection.get("revision") or 0) != int(authority.get("github_connection_revision") or 0)
         ):
             raise RoutineError("github_connection_binding_changed")
+        # #1335: new GitHub work needs the GitHub seam. Decided read-only, before the
+        # parent is reclaimed (which would spend one of its attempts): a recovery
+        # that only adopts an already-admitted publication is never refused; any
+        # other publication step is refused here with nothing written. The
+        # publication's own admission decides again inside its insert (``prepare``).
+        from src.runtime_plugins.github_seam import UNAVAILABLE_CODE as _GITHUB_UNAVAILABLE, available as _github_available
+        if not _github_available() and not await self._publication_adoptable(
+                str(authority.get("invocation_uuid") or "")):
+            raise RoutineError(_GITHUB_UNAVAILABLE, status_code=503)
         current = await self._claim_parent_for_recovery(parent, owner_principal_id=owner_principal_id, owner_session_id=owner_session_id)
         await self._require_active_routine(
             routine_id,
@@ -8899,7 +8934,7 @@ class RoutineService:
                 request=publication_request,
             )
         except Exception as exc:
-            await self._settle_child(child, result={"status": "blocked", "reason_code": type(exc).__name__}, status="blocked", reason="publication_prepare_blocked")
+            await self._settle_child(child, result={"status": "blocked", "reason_code": _routine_reason_code(exc)}, status="blocked", reason="publication_prepare_blocked")
             latest_parent = await durable_job_repository.get_job(job_id) or current
             if latest_parent.get("status") == "running":
                 parent_lease = latest_parent.get("lease") or {}
@@ -8910,7 +8945,7 @@ class RoutineService:
                     fencing_token=parent_lease.get("fencing_token"),
                     expected_revision=latest_parent.get("revision"),
                     reason="publication_prepare_blocked",
-                    result={"learning": "no_learning", "publication_child_job_id": publication_child_id, "reason_code": type(exc).__name__},
+                    result={"learning": "no_learning", "publication_child_job_id": publication_child_id, "reason_code": _routine_reason_code(exc)},
                     result_summary="publication preparation is blocked",
                 )
             if isinstance(exc, GitHubFollowthroughError):

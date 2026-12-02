@@ -885,6 +885,9 @@ class GitHubActivityService:
 
     async def check_gh_login(self, *, gh_entry_path: str | None = None) -> dict[str, Any]:
         """One operator-permitted use: gh --version and GET /user. Stores nothing."""
+        # #1335: it admits nothing durable, so the GitHub seam decides before any gh starts.
+        from src.runtime_plugins.github_seam import require_activity
+        require_activity()
         binary = await self._locate_or_raise(gh_entry_path)
 
         async def permitted(op: str, repository: str | None) -> None:
@@ -914,6 +917,10 @@ class GitHubActivityService:
                             expected_gh_entry_path: str, allow_model_context: bool) -> dict[str, Any]:
         if acknowledged is not True:
             raise GitHubActivityError("gh_ambient_login_acknowledgement_required", status_code=422)
+        # #1335: the enable reads GET /user before its consent row is written; the
+        # GitHub seam decides before any gh starts and before anything is stored.
+        from src.runtime_plugins.github_seam import require_activity
+        require_activity()
         binary = await self._locate_or_raise(expected_gh_entry_path)
 
         async def permitted(op: str, repository: str | None) -> None:
@@ -1009,6 +1016,12 @@ class GitHubActivityService:
                                 identity_id=source.identity_id, identity_login=source.identity_login,
                                 started_at=now)
         async with db_engine.get_session() as db:
+            # #1335: the run-row insert admits the collection. The GitHub seam
+            # decides here, the last step before that commit (nothing is awaited
+            # between them): a refusal leaves no run row and starts no gh. An
+            # admitted run collects to its end whatever the seam says later.
+            from src.runtime_plugins.github_seam import require_activity
+            require_activity()
             db.add(run)
             await db.flush()
             run_id = run.id
@@ -1297,6 +1310,13 @@ async def collect_github_activity_for_report(report_day: date, tz: ZoneInfo, *,
             return {"status": "skipped", "skipped": code}
         return await _service().collect_day(owner_identity_id=source.owner_identity_id, report_day=report_day,
                                             tz=tz, trigger=trigger, requested_by=requested_by)
+    except GitHubActivityError as exc:
+        if exc.code != "github_capability_unavailable":
+            logger.warning("GitHub activity collection for the report failed (%s)", type(exc).__name__)
+            return None
+        # #1335: the GitHub seam refused the collection before its run row; the
+        # report uses the stored rows and names the refusal as a limitation.
+        return {"status": "skipped", "skipped": exc.code}
     except Exception as exc:
         logger.warning("GitHub activity collection for the report failed (%s)", type(exc).__name__)
         return None
@@ -1410,7 +1430,10 @@ def request_lineage(request: Request) -> RequestLineage | None:
 
 
 def _http(exc: GitHubActivityError) -> HTTPException:
-    return HTTPException(status_code=exc.status_code, detail={"code": exc.code})
+    # #1335: a refused GitHub admission also names its seam's domain, state and reason.
+    extra = getattr(exc, "extra", None) if exc.code == "github_capability_unavailable" else None
+    return HTTPException(status_code=exc.status_code,
+                         detail={"code": exc.code, **(extra if isinstance(extra, dict) else {})})
 
 
 class GhLoginCheckRequest(BaseModel):

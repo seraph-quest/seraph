@@ -3851,6 +3851,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                     raise DurableJobTransitionError(
                         "illegal approval resume requires a current authenticated approval"
                     )
+                if run.job_kind == "github_followthrough_v1" and queue_authority_check is None:
+                    # #1335: fail closed. A GitHub publication's approval is consumed only
+                    # by a transition the GitHub seam admits inside this writer
+                    # (``GitHubFollowthroughService.execute``); any other caller is refused
+                    # before the approval is touched.
+                    raise DurableJobTransitionError(
+                        "github publication approval resume requires its capability admission"
+                    )
                 approval_resume_record = _validate_approval_resume_receipt(
                     run,
                     approval_resume_receipt,
@@ -4346,8 +4354,13 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         expected_revision: int | None = None,
         reason: str = "operator_approval_resumed",
         _repository_publication_witness=None,
+        queue_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Resume approval-held work through the current authority binding.
+
+        ``queue_authority_check`` (#1335) is a capability's own admission of the
+        resumed attempt: it runs inside the transition writer that consumes the
+        approval, so a refusal rolls the consumption back with the transition.
 
         ``resume_job`` deliberately has no approval capability.  Callers must
         use this typed seam with a fresh authenticated approval receipt.  All
@@ -4419,6 +4432,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             reason=reason,
             approval_resume_receipt=approval_resume_receipt,
             _repository_publication_witness=_repository_publication_witness,
+            queue_authority_check=queue_authority_check,
         )
 
     async def revoke_job(

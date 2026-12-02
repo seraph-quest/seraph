@@ -83,7 +83,6 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.github.v1": "seraph-capabilities",
     None: None,
 })
 # The tracked issue expected to own a gap: an A3.3 slice (#1026 slicing plan)
@@ -91,7 +90,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1335": "GitHub capability seam",
 })
 
 
@@ -558,6 +556,17 @@ OWNERS = (*OWNERS,
         f"{_LS}calendar_seam.begin]": "lifespan_step",
         f"{_LS}calendar_seam.attach]": "lifespan_step",
         f"{_LS}calendar_seam.detach]": "lifespan_step"}),
+    # #1335 (ADR-036 §5): the GitHub execution capability seam. Every new gh
+    # activity read, GitHub issue/PR source read and follow-through issue or
+    # comment publication is admitted only while it is active
+    # (``runtime_plugins.github_seam``); repository publication stays with
+    # seraph.repository.v1 and connections keeps only the credential references.
+    *_owned("seraph.github.v1", _CAP, {
+        "src.integrations.github_cli:GhCliReader._run": "background_task thread",
+        "src.integrations.github_cli:GhCliReader.alocate": "thread",
+        f"{_LS}github_seam.begin]": "lifespan_step",
+        f"{_LS}github_seam.attach]": "lifespan_step",
+        f"{_LS}github_seam.detach]": "lifespan_step"}),
 )
 
 GAPS: tuple[Gap, ...] = (
@@ -580,11 +589,6 @@ GAPS: tuple[Gap, ...] = (
            "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    # ADR-036 §4 puts GitHub (and mail and calendar, owned above) in seraph-capabilities; these
-    # owned executors are not the connections domain's credential references.
-    *_gap("seraph.github.v1", _CAP, "#1335", "the GitHub CLI reader has no seam or domain row yet",
-          {"src.integrations.github_cli:GhCliReader._run": "background_task thread",
-           "src.integrations.github_cli:GhCliReader.alocate": "thread"}),
 )
 
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "

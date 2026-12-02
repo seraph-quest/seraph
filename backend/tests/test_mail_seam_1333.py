@@ -48,9 +48,10 @@ def _new_seam() -> CapabilitySeam:
 # ------------------------------------------------------------------ tables
 
 def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
-    # Appended after MCP; only the later #1334 calendar seam follows (the order is additive).
-    from src.runtime_plugins.ownership import CALENDAR_DOMAIN
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[MAIL_DOMAIN] == "1333" and OPTIONAL_DOMAINS[-2:] == (MAIL_DOMAIN, CALENDAR_DOMAIN)
+    # Appended after the MCP seam; only the later #1334 calendar and #1335 GitHub seams follow (the order is additive).
+    from src.runtime_plugins.ownership import CALENDAR_DOMAIN, GITHUB_DOMAIN
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[MAIL_DOMAIN] == "1333"
+    assert OPTIONAL_DOMAINS[-3:] == (MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN)
     assert MAIL_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[MAIL_DOMAIN] == BUNDLE == mail_seam.bundle
     assert seam(MAIL_DOMAIN) is mail_seam

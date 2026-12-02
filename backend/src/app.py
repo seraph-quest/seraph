@@ -572,7 +572,7 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
 
 
 async def _capability_runtime_or_unavailable() -> dict:
-    """Capability seam activation (#1327, #1330, #1331, #1333, #1334); never fails the status read."""
+    """Capability seam activation (#1327, #1330, #1331, #1333, #1334, #1335); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
@@ -581,6 +581,7 @@ async def _capability_runtime_or_unavailable() -> dict:
         from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
         from src.runtime_plugins.calendar_seam import calendar_seam  # noqa: F401 - registers the seam (#1334)
+        from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam (#1335)
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -927,6 +928,10 @@ async def _lifespan_services(app: FastAPI):
                 # #1334: the calendar seam admits every new verification, event read, sync and reschedule.
                 from src.runtime_plugins.calendar_seam import calendar_seam
                 calendar_seam.begin()
+                # #1335: the GitHub seam admits every new gh activity read, GitHub source
+                # read and follow-through issue or comment publication.
+                from src.runtime_plugins.github_seam import github_seam
+                github_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -1046,7 +1051,7 @@ async def _lifespan_services(app: FastAPI):
                     except Exception:
                         logging.getLogger(__name__).exception("Mail capability seam unavailable")
                     try:
-                        # #1334: the calendar seam, last of the capability seams.
+                        # #1334: the calendar seam, after the mail seam.
                         seam_status = await calendar_seam.attach(
                             cordis_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
@@ -1055,6 +1060,16 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Calendar capability seam unavailable")
+                    try:
+                        # #1335: the GitHub execution seam, last of the capability seams.
+                        seam_status = await github_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("GitHub capability seam unavailable")
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -1096,9 +1111,15 @@ async def _lifespan_services(app: FastAPI):
             try:
                 await mail_seam.detach()
             finally:
-                # #1334: the calendar seam is detached last of the capability seams.
+                # #1334: the calendar seam.
                 from src.runtime_plugins.calendar_seam import calendar_seam
-                await calendar_seam.detach()
+                try:
+                    await calendar_seam.detach()
+                finally:
+                    # #1335: the GitHub seam, attached last, is detached last of the
+                    # capability seams; it closes new admission only.
+                    from src.runtime_plugins.github_seam import github_seam
+                    await github_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection
@@ -1277,7 +1298,7 @@ def create_app() -> FastAPI:
             # Which optional observer and channel adapters run, and the fix when not (#1209).
             "adapter_runtime": await _adapter_runtime_or_unavailable(),
             # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328,
-            # MCP #1331, mail #1333, calendar #1334) may run, and why not.
+            # MCP #1331, mail #1333, calendar #1334, GitHub #1335) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),

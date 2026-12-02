@@ -1529,13 +1529,14 @@ The gaps, by planned owner:
   both `required: false`;
 - the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
   #1210 Node entry);
-- the `seraph-capabilities` seams: GitHub (#1335). Since
+- no `seraph-capabilities` seam remains a gap. Since
   #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
   seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
   #1329 the sandbox, process and tool-package rows of `seraph.sandbox.v1`,
   since #1328 the repository rows of `seraph.repository.v1`, since #1331 the
   MCP rows of `seraph.external-adapters.v1`, since #1333 the mail rows of
-  `seraph.mail.v1`, and since #1334 the calendar rows of `seraph.calendar.v1`.
+  `seraph.mail.v1`, since #1334 the calendar rows of `seraph.calendar.v1`, and
+  since #1335 the GitHub CLI reader rows of `seraph.github.v1`.
 
 Every gap cites a tracked issue listed in `GAP_OWNERS`; the guard fails on a gap
 whose owner is not one, and on a `GAP_OWNERS` entry no gap uses.
@@ -2052,10 +2053,10 @@ execution and recovery), `repo_repair` (proposals), `repo_repair_stop`,
 `repo_publication` and the repo-change helpers in `src/api/workflows.py`. It has
 no process-lifetime start or stop, so `repository_seam` has no provider hook.
 The lifespan calls `repository_seam.begin()` after the browser, documents and
-sandbox seams', attaches it after them (the #1331 MCP and #1333 mail seams
-attach after it) and detaches it last in the inner shutdown step. The
-optional-domain order is browser, observer, channels, documents, sandbox,
-repository, external-adapters, mail.
+sandbox seams', attaches it after them (the #1331 MCP, #1333 mail and #1335
+GitHub seams attach after it) and detaches it last in the inner shutdown step.
+The optional-domain order is browser, observer, channels, documents, sandbox,
+repository, external-adapters, mail, github.
 
 **Admission, not interruption.** The seam decides whether new repository work
 is admitted. Each owner checks it at entry and again as the last step before
@@ -2166,9 +2167,9 @@ restoring the deferred list with the rest of the snapshot. At boot the
 lifespan calls `external_adapters_seam.begin()` before `load_config`, so every
 enabled server is deferred without contact or audit and connected when the seam
 attaches, after browser, documents, sandbox and repository (only the #1333
-mail and #1334 calendar seams attach after it). It is detached in the services'
-outer shutdown step, after every other capability seam except mail and
-calendar, which follow it. Its
+mail, #1334 calendar and #1335 GitHub seams attach after it). It is detached in
+the services' outer shutdown step after the #1335 GitHub seam and before the
+mail and calendar seams. Its
 `begin()` is the only one that runs earlier than the others, because it must
 precede `load_config`. The optional-domain order is browser, observer,
 channels, documents, sandbox, repository, external-adapters, mail, calendar.
@@ -2238,11 +2239,12 @@ changes.
 **Activation** is the shared seam's: no provider hook (the runtime has no
 process-lifetime start or stop step), closed by `mail_seam.begin()` at the
 lifespan's start (after the other seams' `begin()`, before the #1334 calendar
-seam's), attached after the #1331 MCP seam (only the calendar seam follows it)
-under the booted profile's bundles, refreshed on an operator transition, and
-detached after the MCP seam (before the calendar seam) in the services' outer
-shutdown step. The optional-domain order is browser, observer, channels,
-documents, sandbox, repository, external-adapters, mail, calendar. The boot
+and #1335 GitHub seams'), attached after the #1331 MCP seam (only the calendar
+and GitHub seams follow it) under the booted profile's bundles, refreshed on
+an operator transition, and detached after the MCP seam (before the calendar
+seam) in the services' outer shutdown step. The optional-domain order is
+browser, observer, channels, documents, sandbox, repository,
+external-adapters, mail, calendar, github. The boot
 cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
 (`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
 Authority stays with `seraph-trust`: consent, exact approvals, the send-once
@@ -2254,7 +2256,7 @@ ADR-036 §5. `seraph.calendar.v1` is the calendar capability seam on the shared
 #1327 pattern (`runtime_plugins.capability_seams`): an optional
 `seraph-capabilities` domain that admits new Calendar work. Its row is added by
 the additive optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`,
-`introduced_by: "1334"`, last in the optional order) as its legacy owner,
+`introduced_by: "1334"`, after mail; only the #1335 GitHub seam follows) as its legacy owner,
 audited, and changes no existing row. `seraph.connections.v1` keeps only the
 connection and credential references.
 
@@ -2301,16 +2303,97 @@ calendar agent tools, so no tool list changes.
 
 **Activation** is the shared seam's: no provider hook (the runtime has no
 process-lifetime start or stop step), closed by `calendar_seam.begin()` at the
-lifespan's start (after the other seams' `begin()`), attached last of the
-capability seams (after the #1333 mail seam) under the booted profile's
-bundles, refreshed on an operator transition, and detached last, after the mail
-seam, in the services' outer shutdown step. The optional-domain order is
-browser, observer, channels, documents, sandbox, repository,
-external-adapters, mail, calendar. The boot cutover never moves it
+lifespan's start (after the other seams' `begin()`, before the GitHub seam's),
+attached after the #1333 mail seam (only the #1335 GitHub seam follows) under
+the booted profile's bundles, refreshed on an operator transition, and
+detached last, after the mail seam, in the services' outer shutdown step. The
+optional-domain order is browser, observer, channels, documents, sandbox,
+repository, external-adapters, mail, calendar, github. The boot cutover never moves it
 (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
 (`runtime/cordis/src/plugins/calendar`) is readiness-only and
 `required: false`. Authority stays with `seraph-trust`: consent, exact
 approvals, the write-once intent, fencing and the audit trail are unchanged.
+
+### GitHub execution capability seam (#1335)
+
+ADR-036 §5. `seraph.github.v1` is the GitHub execution capability seam on the
+shared #1327 pattern (`runtime_plugins.capability_seams`): an optional
+`seraph-capabilities` domain that admits new GitHub work. Its row is added by
+the additive optional-domain rule (`OPTIONAL_DOMAIN_INTRODUCTIONS`,
+`introduced_by: "1335"`, last in the optional order) as its legacy owner,
+audited, and changes no existing row.
+
+**Boundary.** GitHub execution is Seraph's own GitHub API and CLI work that is
+not repository work. Not this seam, so nothing is gated twice:
+
+- repository publication (`/api/capabilities/github/repo-publication/*`: branch,
+  git objects and the ready PR) is repository work admitted only at the
+  `seraph.repository.v1` points, although it reaches GitHub through the same
+  follow-through transport (`request_repo_publication`) and re-reads its
+  project-source item (`project_source_publication_binding`);
+- MCP GitHub servers are external adapters (`seraph.external-adapters.v1`);
+- the GitHub connection (`/api/capabilities/github/connection*`), its finite
+  consent and revocation never contact GitHub and stay with trust and
+  connections;
+- Seraph has no GitHub webhook receiver and no GitHub sync service.
+
+**Service definition, providers and consumers** (`runtime_plugins/github_seam.py`):
+
+| Role | Provider (unchanged Python mechanism) | Admission point |
+| --- | --- | --- |
+| `activity` (collection) | `GitHubActivityService.collect_day` over `GhCliReader` (operator, manual-report and scheduled end-of-day triggers) | inside the run-row insert's session, immediately before the insert commits (nothing is awaited between); a refusal leaves no run row and starts no `gh` |
+| `activity` (login check, enable) | `GitHubActivityService.check_gh_login`, `enable_source` (`gh --version`, `GET /user`) | at entry, before any `gh` starts and, for the enable, before its consent row; neither admits durable work |
+| `source` | `ProjectSourceService.sync` and the item re-read of `prepare_response` | at entry, before the first GitHub read; a sync's snapshot is written only after its reads |
+| `publication` (prepare) | `GitHubFollowthroughService.prepare` | inside the durable job's admission insert (`admit_job`'s `admission_authority_check`); an exact replay is answered before it. A refusal leaves no job, payload, approval or reservation |
+| `publication` (execute) | `GitHubFollowthroughService.execute` | inside the approval-consuming awaiting_approval -> queued transition (`resume_approved_job`'s new `queue_authority_check`, in the same writer as `consume_approved_for_resume`); a refusal rolls the consumption back, leaving the approval approved and unspent with no lease, reservation, intent or contact. Once queued, the claim, reservation, intent, POST and readback run to the end |
+
+Write-free fast-fails come first where a caller would otherwise admit its own
+work around a refused publication: a WorkBoard `work.github-followthrough.v1`
+task's first admission returns blocked (`github_capability_unavailable`,
+`restore_github_capability`) with no root, and a guardian routine's publication
+step is refused, read-only, before the parent is reclaimed, so a refusal writes
+nothing and spends none of the parent's attempts; a recovery that only adopts an
+already-admitted publication (an existing child whose prepared or adoption
+checkpoint names an existing M3 job) is not refused. Child results carry the
+typed `github_capability_unavailable` code. The in-transaction checks above
+remain the race backstop for both.
+
+A publication's approval is consumed only by that seam-admitted transition. The
+job ledger fails closed: `transition_job` refuses an awaiting_approval -> queued
+transition of a `github_followthrough_v1` job that carries no
+`queue_authority_check`, before the approval is touched. The generic workflow
+controls (`/api/workflows/runs/{id}/control`) refuse the kind outright
+(`github_followthrough_controls_required`, as `forgejo_issue_title_v1`); its own
+`/jobs/*` routes resume, cancel and reconcile it.
+
+**Admission semantics** (as the repository and mail seams): work past its
+admitting commit runs to its end even if the seam closes later; nothing asks
+the seam between admission and the GitHub call. A refusal therefore never
+spends an approval, holds a reservation, quarantines anything or leaves an
+unknown external effect.
+
+A refused admission is a 503 `github_capability_unavailable`
+(`GitHubFollowthroughError` or `GitHubActivityError`) whose route detail also
+carries `domain`, `state`, `reason` and `recovery_action`. The activity,
+project-source, `/prepare` and `/jobs/*` routes answer the shared typed 503
+through `CapabilitySeamMiddleware`, except every `GET`, the activity revoke and
+other-identity stop, project-source findings and watch views (stored snapshots
+only), and the follow-through cancel, capacity close and reconcile
+(`EXEMPT_ROUTES`). The end-of-day report treats a refused collection as the
+limitation `github_capability_unavailable` and reads stored rows.
+
+**Activation** is the shared seam's: no provider hook, closed by
+`github_seam.begin()` at the lifespan's start (after every other seam's
+`begin()`), attached last of the capability seams (after the #1334 calendar
+seam) under the booted profile's bundles, refreshed on an operator transition,
+and detached last in the services' outer shutdown step (after the MCP, mail
+and calendar seams, nested so each one still detaches if an earlier one fails). The optional-domain order is browser, observer,
+channels, documents, sandbox, repository, external-adapters, mail, calendar,
+github. The boot cutover never moves it
+(`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+(`runtime/cordis/src/plugins/github`, service `seraphGitHub`) is readiness-only
+and `required: false`. Authority stays with `seraph-trust`: consent, grants,
+exact approvals, the durable job ledger and the audit trail are unchanged.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

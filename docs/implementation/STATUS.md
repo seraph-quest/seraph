@@ -998,6 +998,21 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
 See the
 [guide section](./12-current-app-guide.md#github-execution-capability-seam-1335).
 
+**Connector SDK seam** from
+[#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
+**Partial** (slice 1 of 7). One optional `seraph-capabilities` owner row,
+`seraph.connectors.v1` (additive optional-domain rule, last in the optional
+order), a readiness-only `required: false` Cordis plugin whose closed config
+maps reviewed connector ids to manifest digests, the closed
+`seraph-connector-manifest.v1` validator, the composition refusals
+(`connector_manifest_missing`, `connector_manifest_invalid`,
+`connector_manifest_changed`, and the patch-row refusal for a connector with no
+reviewed manifest) and a secret-free `connectors` dump block. Partial because no
+connector provider is reviewed yet: the seam admits no work, gates no route and
+nothing changes for the operator; connections, grants, the read/draft/send
+runner, routes and the Accounts card are later slices. See the
+[guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
+
 **Scheduler and dispatcher lifecycle** from
 [#1025](https://github.com/seraph-quest/seraph/issues/1025) (A3.2) is
 **Shipped**: the one Python scheduler and the WorkBoard

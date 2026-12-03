@@ -107,6 +107,8 @@ BUILD_FILES = (
     'src/plugins/calendar/index.ts',
     'src/contracts/github.ts',
     'src/plugins/github/index.ts',
+    'src/contracts/connectors.ts',
+    'src/plugins/connectors/index.ts',
     'dist/src/bootstrap.js',
     'dist/src/composition.js',
     'dist/src/protocol.js',
@@ -189,6 +191,8 @@ BUILD_FILES = (
     'dist/src/plugins/calendar/index.js',
     'dist/src/contracts/github.js',
     'dist/src/plugins/github/index.js',
+    'dist/src/contracts/connectors.js',
+    'dist/src/plugins/connectors/index.js',
 )
 PACKAGE_FILES = (*BUILD_FILES, "dist/build-manifest.json")
 # Child gets no PATH/HOME/config or credentials. Absolute argv needs no lookup.
@@ -200,7 +204,8 @@ KNOWN_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'seraph
                  'seraph.external-adapters.v1',
                  'seraph.mail.v1',
                  'seraph.calendar.v1',
-                 'seraph.github.v1')
+                 'seraph.github.v1',
+                 'seraph.connectors.v1')
 
 
 # Python always hosts state, authority and audit (#1024); their facades and the
@@ -216,9 +221,13 @@ PLUGIN_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     'seraph.artifacts.v1': ('seraph.state.v1', 'seraph.authority.v1'),
     'seraph.memory.v1': ('seraph.state.v1', 'seraph.authority.v1', 'seraph.audit.v1'),
 }
-# Closed per-plugin configuration fields; only source extraction is configurable.
+# Closed per-plugin configuration fields; only source extraction and connectors are configurable.
 PLUGIN_CONFIG_FIELDS: dict[str, frozenset[str]] = {identifier: frozenset() for identifier in KNOWN_PLUGINS}
 PLUGIN_CONFIG_FIELDS["seraph.source-extraction.v1"] = frozenset({"formats"})
+# #1309: reviewed connector id -> the sha256 of its manifest file.
+CONNECTORS_PLUGIN = "seraph.connectors.v1"
+PLUGIN_CONFIG_FIELDS[CONNECTORS_PLUGIN] = frozenset({"providers"})
+_SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 # Mirror of runtime/cordis/src/plugins/source_extraction/index.ts.
 SOURCE_MEDIA_TYPES = ("text/plain", "text/html", "application/rss+xml", "application/atom+xml",
                       "application/xml", "text/xml")
@@ -229,6 +238,8 @@ EXTRA_PLUGIN_FILES = {
                                     "src/plugins/source_extraction/rss-atom.ts"),
     "seraph.goal-plan.v1": ("src/providers/goal-plan.ts", "src/contracts/research.ts"),
     "seraph.guardian-research.v1": ("src/plugins/research/guardian.ts", "src/contracts/research.ts"),
+    # #1309: each reviewed connector's manifest (``connectors/<id>.json``); JSON has no compiled twin.
+    CONNECTORS_PLUGIN: (),
 }
 
 
@@ -255,7 +266,41 @@ class ReviewedComposition:
         return self.root / "dist/src/bootstrap.js"
 
 
-def validate_profile(value: Any) -> dict[str, Any]:
+def validate_connector_providers(providers: Any, *, root: Path) -> dict[str, str]:
+    """#1309: each composed connector must be reviewed and its manifest present, valid and unchanged.
+
+    Raises ``ProtocolError("unknown connector provider")`` for a shape or
+    registry refusal, else ``CompositionBlocked`` with
+    ``connector_manifest_missing``, ``connector_manifest_invalid`` or
+    ``connector_manifest_changed``. Reads only the reviewed package files.
+    """
+    from src.connectors.manifest import (CONNECTOR_PROVIDERS, MAX_MANIFEST_BYTES, ConnectorManifestInvalid,
+                                         load_manifest, manifest_digest)
+    if type(providers) is not dict or len(providers) > len(CONNECTOR_PROVIDERS):
+        raise ProtocolError("unknown connector provider")
+    for connector_id, digest in providers.items():
+        entry = CONNECTOR_PROVIDERS.get(connector_id)
+        if entry is None or type(digest) is not str or not _SHA256.fullmatch(digest):
+            raise ProtocolError("unknown connector provider")
+        if entry.manifest_path not in EXTRA_PLUGIN_FILES[CONNECTORS_PLUGIN] or not entry.manifest_path.endswith(".json"):
+            raise CompositionBlocked("connector_manifest_missing")
+        path = root / entry.manifest_path
+        try:
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise CompositionBlocked("connector_manifest_missing")
+            data = path.read_bytes()[:MAX_MANIFEST_BYTES + 1]
+        except OSError as exc:
+            raise CompositionBlocked("connector_manifest_missing") from exc
+        try:
+            load_manifest(data, connector_id=connector_id)
+        except ConnectorManifestInvalid as exc:
+            raise CompositionBlocked("connector_manifest_invalid") from exc
+        if manifest_digest(data) != digest:
+            raise CompositionBlocked("connector_manifest_changed")
+    return providers
+
+
+def validate_profile(value: Any, *, root: Path = PACKAGE_ROOT) -> dict[str, Any]:
     profile = closed(value, {"protocol", "profile_id", "plugins"})
     if type(profile["protocol"]) is not int or profile["protocol"] != 1 or profile["profile_id"] != "seraph-cordis-bootstrap-v1":
         raise ProtocolError("invalid reviewed profile")
@@ -283,6 +328,8 @@ def validate_profile(value: Any) -> dict[str, Any]:
                     or any(key not in SOURCE_MEDIA_TYPES or value not in SOURCE_FORMAT_PROVIDERS
                            for key, value in formats.items())):
                 raise ProtocolError("invalid source formats")
+        if spec["id"] == CONNECTORS_PLUGIN:
+            validate_connector_providers(spec["config"]["providers"], root=root)
     if plugins[0]["id"] != KNOWN_PLUGIN or plugins[0]["required"] is not True:
         raise ProtocolError("required host plugin missing")
     required = {spec["id"] for spec in plugins if spec["required"] is True}
@@ -305,7 +352,7 @@ def plugin_files(identifier: str) -> tuple[str, ...]:
     common = ("src/plugins/proxy.ts", "dist/src/plugins/proxy.js", "src/contracts/methods.ts",
               "dist/src/contracts/methods.js", "src/contracts/schema.ts", "dist/src/contracts/schema.js")
     extra = tuple(item for path in EXTRA_PLUGIN_FILES.get(identifier, ())
-                  for item in (path, "dist/" + path[:-3] + ".js"))
+                  for item in ((path,) if path.endswith(".json") else (path, "dist/" + path[:-3] + ".js")))
     if identifier in {"seraph.goal-plan.v1", "seraph.guardian-research.v1"}:
         return (*extra, *common)
     name = match[1].replace("-", "_", 1)
@@ -370,7 +417,7 @@ def reviewed_composition(*, node_path: Path | None = None, root: Path = PACKAGE_
         if not (root / "node_modules/cordis/package.json").is_file():
             # Locked dependencies were never installed (npm ci from the lockfile).
             raise CompositionBlocked("build_dependencies_missing")
-        profile = validate_profile(decode_json((root / "profile.json").read_bytes()))
+        profile = validate_profile(decode_json((root / "profile.json").read_bytes()), root=root)
         manifest = decode_json((root / "package.json").read_bytes())
         lock = decode_json((root / "package-lock.json").read_bytes())
         installed_path = root / "node_modules/cordis/package.json"

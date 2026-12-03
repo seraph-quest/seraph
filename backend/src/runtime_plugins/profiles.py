@@ -179,6 +179,41 @@ SECURITY_SETTINGS = frozenset({
     "seraph_preserve_screen_captures",
 })
 _ROW_ID = re.compile(r"(seraph\.[a-z0-9-]+\.v[0-9]+)#([a-z][a-z0-9_]{0,63})\Z")
+# #1309 (ADR-036 §6 "a row that names a reviewed provider for an existing seam"):
+# ``seraph.connectors.v1#provider_<connector_id>`` turns one reviewed connector
+# provider on or off. It grants nothing (turning it on only lets its Connect
+# button appear) and has no environment base layer, so it is not in PATCH_ROWS.
+CONNECTORS_DOMAIN = "seraph.connectors.v1"
+CONNECTOR_ROW_PREFIX = "provider_"
+
+
+def connector_row_id(connector_id: str) -> str:
+    return f"{CONNECTORS_DOMAIN}#{CONNECTOR_ROW_PREFIX}{connector_id}"
+
+
+def composed_connectors() -> frozenset[str]:
+    """The connector ids the reviewed Cordis profile composes with a pinned manifest digest.
+
+    Only these may be turned on or off by a patch row: a row can never add a
+    connector the reviewed profile did not pin. ``composition.validate_profile``
+    checks each pinned manifest before boot. An unreadable profile composes none
+    (fail closed).
+    """
+    from .composition import CONNECTORS_PLUGIN, PACKAGE_ROOT
+    try:
+        profile = decode_json((PACKAGE_ROOT / "profile.json").read_bytes())
+        spec = next((item for item in profile["plugins"] if item.get("id") == CONNECTORS_PLUGIN), None)
+        providers = {} if spec is None else spec["config"]["providers"]
+    except (OSError, ProtocolError, KeyError, TypeError, AttributeError):
+        return frozenset()
+    return frozenset(providers) if type(providers) is dict else frozenset()
+
+
+def _connector_row(domain: str, field: str) -> str | None:
+    """The connector id a provider row names, or None when the row is not a connector provider row."""
+    if domain != CONNECTORS_DOMAIN or not field.startswith(CONNECTOR_ROW_PREFIX):
+        return None
+    return field[len(CONNECTOR_ROW_PREFIX):]
 
 
 @dataclass(frozen=True)
@@ -309,6 +344,24 @@ def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...]) -> list[t
             raise CompositionProfileInvalid("patch_provider_unreviewed", row_id=row_id)
         if set(row) != {"id", "value"}:
             raise CompositionProfileInvalid("patch_row_invalid", row_id=row_id)
+        connector_id = _connector_row(domain, match[2])
+        if connector_id is not None:
+            from src.connectors.manifest import CONNECTOR_PROVIDERS
+            if connector_id not in CONNECTOR_PROVIDERS:
+                # No reviewed provider, so no reviewed manifest: the row can name nothing.
+                raise CompositionProfileInvalid("connector_manifest_missing", row_id=row_id)
+            if connector_id not in composed_connectors():
+                # Reviewed, but the reviewed profile pins no manifest digest for it.
+                raise CompositionProfileInvalid("connector_provider_not_composed", row_id=row_id)
+            if DOMAIN_BUNDLES.get(CONNECTORS_DOMAIN) not in bundles:
+                raise CompositionProfileInvalid("patch_row_bundle_not_selected", row_id=row_id)
+            if type(row["value"]) is not bool:
+                raise CompositionProfileInvalid("patch_value_invalid", row_id=row_id)
+            if row_id in seen:
+                raise CompositionProfileInvalid("patch_row_duplicate", row_id=row_id)
+            seen.add(row_id)
+            applied.append((row_id, row["value"], layer))
+            continue
         spec = PATCH_ROWS.get(row_id)
         if spec is None:
             raise CompositionProfileInvalid("patch_row_unknown", row_id=row_id)
@@ -580,6 +633,16 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
         return (f"Composition refused: {spec.env_name} was removed ({spec.removal_issue}). Add the row "
                 f'{{"id": "{spec.row_id}", "value": ...}} to <workspace>/{OPERATOR_PATCH_FILE} with the value '
                 f"you set, or delete {spec.env_name} from the environment file, then restart.")
+    if error.reason == "connector_manifest_missing":
+        from src.connectors.manifest import CONNECTOR_PROVIDERS
+        reviewed = ", ".join(connector_row_id(item) for item in sorted(CONNECTOR_PROVIDERS)) or "none yet"
+        return (f"Composition refused: connector_manifest_missing. A {CONNECTORS_DOMAIN}#provider_* row names a "
+                f"connector with no reviewed manifest; remove it from <workspace>/{OPERATOR_PATCH_FILE} "
+                f"(reviewed connector rows: {reviewed}), then restart.")
+    if error.reason == "connector_provider_not_composed":
+        return (f"Composition refused: connector_provider_not_composed. A {CONNECTORS_DOMAIN}#provider_* row names "
+                f"a connector the reviewed profile does not compose; remove it from <workspace>/{OPERATOR_PATCH_FILE}, "
+                "then restart.")
     if error.reason.startswith("operator_patch") or error.reason.startswith("patch_"):
         # Only a catalogued row id is echoed; operator file text never reaches the log.
         where = "" if error.row_id is None else f" (row {error.row_id if error.row_id in PATCH_ROWS else 'redacted'})"
@@ -592,7 +655,7 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
 __all__ = ["BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
            "ENV_IGNORED_EVENT", "ENV_STAGES", "Bundle", "ComposedProfile", "CompositionProfileInvalid", "EnvBase",
            "OPERATOR_PATCH_FILE", "PATCH_ROWS", "PATCH_SCHEMA", "PROFILES", "PatchRow", "Profile",
-           "SCHEDULER_ROW", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
+           "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
            "SECURITY_SETTINGS", "boot_profile", "booted_profile", "compose_profile", "decode_operator_patch",
            "delegation_enabled", "effective_row", "end_of_day_report_enabled", "env_base_layer",
            "env_base_notices", "explicit_env_values", "load_operator_patch", "record_env_base_layer",

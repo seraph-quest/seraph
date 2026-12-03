@@ -155,6 +155,9 @@ OWNERS: tuple[Owner, ...] = (
         f"{_PW}worker.wait_maintenance]": "lifespan_step", f"{_PW}worker.begin_shutdown]": "lifespan_step",
         # The worker-owned backup task (#1024 in-process maintenance handoff).
         "src.runtime_plugins.worker:ProviderWorker.start_backup": "background_task",
+        # #1344: the one restart of a boot whose handshake met a maintenance window, scheduled
+        # when the window ends with the gate open; refused once the worker shuts down.
+        "src.runtime_plugins.worker:ProviderWorker._schedule_handshake_recovery": "background_task",
         f"{_PW}worker.close_state]": "lifespan_step", f"{_PW}worker.release_workspace]": "lifespan_step",
         f"{_PW}worker.detach]": "lifespan_step",
         # #1024 in-process maintenance handoff: the backup step runs on one executor thread.
@@ -609,7 +612,8 @@ GAPS: tuple[Gap, ...] = (
     *_gap(None, None, "#1211",
           "Python spawns the Cordis child from the lifespan; #1210 inverts the parent and #1211 removes this host",
           {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",
-           "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
+           # The spawn runs in the shared start body (start and the #1344 deferred restart).
+           "src.runtime_plugins.bridge:CordisHost._start_locked": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
            f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
 )

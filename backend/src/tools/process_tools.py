@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextvars
 import json
 import logging
 import os
+import queue
 import selectors
 import shlex
 import signal
@@ -15,17 +17,24 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from smolagents import Tool
 
 from config.settings import settings
 from src.approval.runtime import get_current_session_id
+from src.execution import process_isolation as process_sandbox
 from src.tools.policy import get_tool_execution_boundaries, get_tool_risk_level
-from src.workspace import AgentAccessIndex, AgentWorkspaceAccess
+from src.workspace import (
+    AgentAccessIndex,
+    AgentWorkspaceAccess,
+    WorkspaceStateError,
+    agent_workspace_view_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +118,11 @@ _COMMAND_TIMEOUT_MAX = 300
 # resource ceilings are the hard local profile carried by every child. The
 # lower display limit remains an intentional operator/UI bound.
 _PROCESS_CPU_SECONDS = 300
-_PROCESS_MEMORY_BYTES = 512 * 1024 * 1024
+# RLIMIT_AS bounds virtual reservations, not resident memory: V8 reserves
+# more than 512 MiB before running any script, so node/npm could not start
+# under the earlier value (#1103).  The fixed ceiling matches #1065's
+# repository sandbox (repo_isolation.ADDRESS_SPACE_BYTES).
+_PROCESS_MEMORY_BYTES = 8 * 1024 * 1024 * 1024
 _PROCESS_PID_LIMIT = 64
 _PROCESS_OUTPUT_BYTES = 1 * 1024 * 1024
 _PROCESS_PIPE_CHUNK_BYTES = 64 * 1024
@@ -374,6 +387,8 @@ def _normalize_cwd(raw_cwd: str | None) -> Path:
         raise ValueError("cwd must stay within the workspace.") from exc
     if not resolved.exists() or not resolved.is_dir():
         raise ValueError("cwd must point to an existing workspace directory.")
+    if AgentAccessIndex(_workspace_root()).access(resolved) is AgentWorkspaceAccess.DENIED:
+        raise ValueError("cwd cannot target runtime-owned workspace state.")
     return resolved
 
 
@@ -1190,14 +1205,254 @@ def _tail_text(path: Path, *, max_chars: int) -> tuple[str, bool]:
 
 
 def _process_launch_argv(executable: str, args: list[str]) -> list[str]:
-    """Apply the fixed profile after exec, never in a threaded fork child."""
+    """Apply the fixed profile after exec, never in a threaded fork child.
+
+    Every agent command runs in the OS sandbox (#1103): ``executable`` is
+    bubblewrap and ``args`` its sandbox argv, so the managed leader keeps the
+    bootstrap's PID, session and process group, and ``--sandbox-monitor``
+    lets the bwrap monitor survive a group SIGTERM while the target stops.
+    """
     argv = [executable, *args]
     if os.name != "posix":
         return argv
     bootstrap = Path(__file__).absolute().with_name("process_limit_bootstrap.py")
-    return [sys.executable, "-I", "-S", "-B", str(bootstrap),
+    return [sys.executable, "-I", "-S", "-B", str(bootstrap), "--sandbox-monitor",
             str(_PROCESS_CPU_SECONDS), str(_PROCESS_MEMORY_BYTES),
             str(_PROCESS_PID_LIMIT), str(_PROCESS_OUTPUT_BYTES), "--", *argv]
+
+
+# ---------------------------------------------------------------- OS sandbox (#1103)
+#
+# ``run_command`` and ``start_process`` run every command in a bubblewrap
+# sandbox whose workspace is an OS-enforced view (``execution.process_isolation``,
+# ADR-038). There is no unprotected mode: a host that cannot provide the
+# sandbox (macOS, Windows, a container, Linux without bwrap or user
+# namespaces) answers ``process_isolation_unavailable:<reason>``.
+
+# Commands may not take the maintenance fence (#1103 design decision): the
+# lock file is DENIED inside the process view even though file tools may read it.
+_SANDBOX_DENIED_NAMES = frozenset({".seraph-workspace-maintenance.lock"})
+
+
+def _sandbox_runtime() -> tuple[Any, dict[str, Path]]:
+    """(runtime, executables) for the allowlisted commands on this host.
+
+    Resolved per launch (a few ``which`` lookups), so a changed binary or
+    version-manager selection changes the runtime identity and re-probes.
+    """
+    names = sorted(_COMMAND_NAME_ALLOWLIST - {"python", "python3"})
+    executables = process_sandbox.resolve_executables(names, _command_env()["PATH"])
+    executables = {"python": Path(sys.executable).absolute(), **executables}
+    return process_sandbox.process_runtime(executables, interpreter=sys.executable), executables
+
+
+def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
+    """The probed sandbox posture (cached per bwrap binary and runtime); never raises a block."""
+    if sys.platform != "linux":
+        # Decided before resolving any runtime: nothing to probe here.
+        return process_sandbox.ProcessIsolationPosture(
+            "unavailable", reason="platform_unsupported", in_container=process_sandbox.in_container()
+        )
+    runtime, _executables = _sandbox_runtime()
+    hidden, ancestors, trees = process_sandbox.host_probe_inputs(_workspace_root())
+    return process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors, forbidden_trees=trees)
+
+
+def process_sandbox_report() -> dict[str, Any]:
+    """This host's agent-command sandbox posture for status readers; never blocks or raises.
+
+    The native production preflight (#1138) and runtime status read it: an
+    unavailable host reports its typed ``process_isolation_unavailable`` code
+    and remedy (``platform_unsupported`` on macOS) instead of refusing.
+    """
+    try:
+        posture = _sandbox_posture()
+    except Exception:
+        logger.warning("Process sandbox probe raised", exc_info=True)
+        posture = process_sandbox.ProcessIsolationPosture("unavailable", reason="probe_failed")
+    return process_sandbox.host_report(posture)
+
+
+def _approved_posture_digest() -> str | None:
+    """The sandbox posture digest the consumed approval was bound to, if any."""
+    from src.extensions.capability_execution import current_approved_context
+
+    context = current_approved_context()
+    if not isinstance(context, dict):
+        return None
+    value = context.get("process_isolation_posture_sha256")
+    return value if isinstance(value, str) else None
+
+
+def _require_sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
+    """Fail closed unless the OS sandbox is available and matches the approval."""
+    posture = _sandbox_posture()
+    if not posture.isolated:
+        raise process_sandbox.blocked(posture.reason or "probe_failed")
+    approved = _approved_posture_digest()
+    if approved is not None and approved != posture.digest:
+        raise process_sandbox.ProcessIsolationBlocked(
+            process_sandbox.POSTURE_CHANGED,
+            "the sandbox posture changed after approval; request the command again",
+        )
+    return posture
+
+
+def _sandbox_view_policy() -> tuple[Path, list[tuple[str, str]], Callable[[str], str]]:
+    try:
+        root, protected, access = agent_workspace_view_policy(_workspace_root())
+    except WorkspaceStateError as exc:
+        raise process_sandbox.blocked("workspace_view_unsafe:root_unbindable") from exc
+    entries = {logical: item.value for logical, item in protected}
+    for name in _SANDBOX_DENIED_NAMES:
+        entries[name] = process_sandbox.DENIED
+
+    def access_for(logical: str) -> str:
+        if logical in _SANDBOX_DENIED_NAMES:
+            return process_sandbox.DENIED
+        return access(logical).value
+
+    return root, sorted(entries.items()), access_for
+
+
+def _sandbox_protected_counts() -> dict[str, int]:
+    try:
+        _root, protected, _access = _sandbox_view_policy()
+    except ValueError:
+        return {}
+    return {
+        "denied": sum(1 for _, access in protected if access == process_sandbox.DENIED),
+        "read_only": sum(1 for _, access in protected if access == process_sandbox.READ_ONLY),
+    }
+
+
+@dataclass
+class _PreparedSandbox:
+    launch: process_sandbox.SandboxLaunch
+    env: dict[str, str]
+    view_summary: dict[str, Any]
+
+
+def _prepare_sandbox(
+    executable: str,
+    args: list[str],
+    cwd: Path,
+    worker_root: Path,
+    *,
+    network: str,
+    posture: process_sandbox.ProcessIsolationPosture,
+) -> _PreparedSandbox:
+    """Build this launch's workspace view and argv (bootstrap -> bwrap -> guard -> target)."""
+    root, protected, access_for = _sandbox_view_policy()
+    runtime, executables = _sandbox_runtime()
+    _hidden, ancestors, trees = process_sandbox.host_probe_inputs(root)
+    extra = process_sandbox.workspace_venv_runtime_paths(
+        cwd, root, forbidden_ancestors=ancestors, forbidden_trees=trees
+    )
+    view = process_sandbox.build_workspace_view(root, protected, access_for)
+    try:
+        launch = process_sandbox.sandbox_launch(
+            [executable, *args],
+            posture=posture,
+            runtime=runtime,
+            view=view,
+            cwd=cwd,
+            writable=(worker_root,),
+            network=network,
+            extra_runtime_paths=extra,
+        )
+    except BaseException:
+        view.close()
+        raise
+    launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
+    env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
+    summary = {
+        **view.summary(),
+        "process_isolation": "bwrap_userns_workspace_view",
+        "network_namespace": "loopback_only" if network == "none" else "host_shared",
+        "host_paths_outside_workspace_visible": False,
+        "workspace_view_stale_inode_note": process_sandbox.STALE_INODE_NOTE,
+    }
+    return _PreparedSandbox(launch=launch, env=env, view_summary=summary)
+
+
+class _LauncherThread:
+    """One long-lived thread that forks every sandbox (#1103).
+
+    bubblewrap's ``--die-with-parent`` is PR_SET_PDEATHSIG, which fires when
+    the *thread* that forked the child exits, not the process.  Tool calls
+    run on short-lived worker threads, so forking there would kill a
+    background ``start_process`` sandbox as soon as its launching call
+    returned.  This daemon thread never exits while the backend runs, so a
+    sandbox dies with the backend and not before.
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+
+    def run(self, function: Callable[[], Any]) -> Any:
+        if threading.current_thread() is self._thread:
+            return function()
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name="seraph-process-launcher", daemon=True)
+                self._thread.start()
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        self._queue.put((function, future))
+        return future.result()
+
+    def _loop(self) -> None:
+        while True:
+            function, future = self._queue.get()
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(function())
+            except BaseException as exc:  # handed back to the caller
+                future.set_exception(exc)
+
+
+_launcher = _LauncherThread()
+
+
+def _spawn_sandboxed(argv: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+    """The one sandbox launch site: forked on the launcher thread (``--die-with-parent``)."""
+    return _launcher.run(lambda: subprocess.Popen(argv, **kwargs))
+
+
+class _SandboxStartupFailed(Exception):
+    """bwrap or the guard stopped before the target ran; never a command result."""
+
+    def __init__(self, reason: str, diagnostic: str):
+        super().__init__(reason)
+        self.reason = reason
+        self.diagnostic = diagnostic
+
+
+def _sandbox_startup_failure(reason: str, diagnostic: str) -> process_sandbox.ProcessIsolationBlocked:
+    """Map a launch that never reached the guard's sentinel to its typed block."""
+    if reason.startswith("workspace_view_mismatch:"):
+        return process_sandbox.blocked(reason)
+    if "Race condition" in diagnostic:
+        # bwrap re-checks each fd bind's inode after mounting.
+        return process_sandbox.blocked("workspace_view_unsafe:entry_changed_during_launch")
+    # The host may have changed under the cached probe; re-probe next time.
+    process_sandbox.clear_probe_cache()
+    typed = process_sandbox.classify_startup_failure(diagnostic)
+    code = reason if typed == "probe_failed" else f"{reason}:{typed}"
+    # bwrap's own diagnostic line; never command output, because the guard
+    # had not reported and the target never ran.
+    bwrap_lines = [line.strip() for line in diagnostic.splitlines() if line.strip().startswith("bwrap:")]
+    return process_sandbox.blocked(code, bwrap_lines[-1][:240] if bwrap_lines else "")
+
+
+_FENCE_STOPPED_MESSAGE = "workspace maintenance stopped this command before it started; nothing ran."
+_READ_ONLY_LEVEL_HINT = (
+    "(note: the workspace top level, artifacts/ and artifacts/mail/ are read-only for commands; "
+    "write inside a subfolder or use the file tools)"
+)
 
 
 def _display_command(argv: list[str]) -> str:
@@ -1254,7 +1509,38 @@ def _process_approval_context(
         context["confirmation_scope"] = "bounded_command_execution"
     if tool_name in {"run_command", "start_process"}:
         context["command"] = _sanitized_process_arguments(arguments).get("command")
+        context.update(_sandbox_approval_context(network="host" if tool_name == "start_process" else "none"))
     return context
+
+
+def _sandbox_approval_context(*, network: str) -> dict[str, Any]:
+    """Sandbox posture bound into the approval fingerprint (#1103).
+
+    A posture change after approval changes the fingerprint, so the earlier
+    approval no longer matches; the manager also compares the consumed
+    approval's digest at launch (``process_isolation_posture_changed``).
+    """
+    posture = _sandbox_posture()
+    if not posture.isolated:
+        return {"process_isolation_variant": posture.variant,
+                "process_isolation_unavailable_reason": posture.reason}
+    counts = _sandbox_protected_counts()
+    return {
+        **posture.approval_fields(),
+        "workspace_view": "os_enforced",
+        "workspace_view_read_only_levels": [".", "artifacts", "artifacts/mail"],
+        "host_paths_outside_workspace_visible": False,
+        "network_namespace": "loopback_only" if network == "none" else "host_shared",
+        "approval_notes": process_sandbox.approval_lines(network, counts),
+    }
+
+
+def _sandbox_preflight_error() -> str | None:
+    """The typed block to answer before any approval is created, or None."""
+    posture = _sandbox_posture()
+    if posture.isolated:
+        return None
+    return f"Error: {process_sandbox.blocked(posture.reason or 'probe_failed')}"
 
 
 @dataclass(frozen=True)
@@ -1960,6 +2246,8 @@ def run_owned_argv(
     stderr_limit: int = _PROCESS_OUTPUT_BYTES,
     stdin: int | None = None,
     cleanup: OwnedRunCleanup | None = None,
+    sandbox: process_sandbox.SandboxLaunch | None = None,
+    on_spawn: Callable[[subprocess.Popen[bytes], _ProcessLeaderIdentity | None], None] | None = None,
 ) -> OwnedRunResult:
     """Run one argv as an owned child: bounded capture, group kill and reap.
 
@@ -1969,6 +2257,13 @@ def run_owned_argv(
     captures; a timeout or ``cancel_event`` stops the verified process group
     and reaps it; a capture setup failure stops the child and re-raises
     (#1255). ``cleanup`` receives the cleanup status on every path.
+
+    ``sandbox`` (#1103, ``run_command`` only) forks the child on the sandbox
+    launcher thread with the view's fds, then waits for the in-sandbox guard's
+    sentinel: a launch that never reached the target is stopped, reaped and
+    raised as ``_SandboxStartupFailed``, never returned as a command result.
+    ``on_spawn`` sees the leader as soon as it exists (the manager's launch
+    fence registers it there).
     """
     state = cleanup if cleanup is not None else OwnedRunCleanup()
     process: subprocess.Popen[bytes] | None = None
@@ -1978,21 +2273,38 @@ def run_owned_argv(
     if stdin is not None:
         popen_kwargs["stdin"] = stdin
     try:
-        process = subprocess.Popen(
-            argv,
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=False,
-            shell=False,
-            env=env,
-            start_new_session=True,
-            **popen_kwargs,
-        )
+        if sandbox is None:
+            process = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=False,
+                shell=False,
+                env=env,
+                start_new_session=True,
+                **popen_kwargs,
+            )
+        else:
+            process = _spawn_sandboxed(
+                argv,
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=False,
+                shell=False,
+                env=env,
+                start_new_session=True,
+                pass_fds=sandbox.pass_fds,
+                **popen_kwargs,
+            )
+            sandbox.close_child_fds()
         # start_new_session makes the child PID the process-group leader.
         # Retain its start time and PGID so a later timeout cannot signal a
         # recycled PID's process group.
         leader_identity = _capture_process_identity(process)
+        if on_spawn is not None:
+            on_spawn(process, leader_identity)
         stdout_capture: _BoundedPipeCapture | None = None
         try:
             stdout_capture = _BoundedPipeCapture(process.stdout, limit=stdout_limit)
@@ -2019,6 +2331,21 @@ def run_owned_argv(
                 )
             raise
         deadline = time.monotonic() + timeout_seconds
+        if sandbox is not None:
+            startup = process_sandbox.await_startup(
+                process,
+                sandbox.status_read_fd,
+                deadline=min(deadline, time.monotonic() + process_sandbox.STARTUP_TIMEOUT_SECONDS),
+            )
+            if startup is not None:
+                termination = _kill_process_group(
+                    process,
+                    leader_identity=leader_identity,
+                    descendant_identities=_snapshot_process_descendants(process, leader_identity),
+                )
+                state.status, state.remaining_descendants = _termination_cleanup_status(termination)
+                _stdout, diagnostic = _bounded_reap_process(process, captures=captures)
+                raise _SandboxStartupFailed(startup, diagnostic)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2092,7 +2419,7 @@ def run_owned_argv(
     )
 
 
-def _command_env(*, worker_root: Path | None = None) -> dict[str, str]:
+def _command_env(*, worker_root: Path | None = None, path: str | None = None) -> dict[str, str]:
     env = {
         key: value
         for key, value in os.environ.items()
@@ -2107,7 +2434,7 @@ def _command_env(*, worker_root: Path | None = None) -> dict[str, str]:
     # points through a symlink into a shared interpreter installation, while
     # sibling entry points such as ``pytest`` live beside the wrapper itself.
     interpreter_bin = str(Path(sys.executable).absolute().parent)
-    caller_path = env.get("PATH", "")
+    caller_path = env.get("PATH", "") if path is None else path
     env["PATH"] = os.pathsep.join(
         entry for entry in (interpreter_bin, caller_path) if entry
     )
@@ -2205,10 +2532,37 @@ class SessionCleanupInProgressError(RuntimeError):
     """Raised when a direct process stop races session teardown."""
 
 
+@dataclass
+class _LaunchTicket:
+    """One launch inside the manager's launch fence (#1103).
+
+    Open from admission to the fence until the leader is registered; a fence
+    (workspace swap, shutdown) waits only for open tickets, a window that
+    holds no blocking wait. ``fenced`` records that a fence stopped this
+    launch before it reported, so the caller says so instead of a startup failure.
+    """
+
+    owner_session_id: str | None = None
+    open: bool = True
+    fenced: bool = False
+    process: subprocess.Popen[Any] | None = None
+    identity: _ProcessLeaderIdentity | None = field(default=None, repr=False)
+
+
 class ProcessRuntimeManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._processes: dict[str, ManagedProcess] = {}
+        # In-flight sandboxed commands not (yet) in ``_processes``: every
+        # run_command, and a start_process until its guard reported (#1103).
+        self._inflight: dict[int, _LaunchTicket] = {}
+        # Launch fence (#1103): workspace swaps and shutdown refuse new
+        # launches and wait until every launch that already passed the fence
+        # has registered its leader, so a stop-all cannot miss a process
+        # forked meanwhile.
+        self._launch_idle = threading.Condition(self._lock)
+        self._launches_blocked = 0
+        self._launching = 0
         self._stopping_sessions: set[str] = set()
         self._last_session_cleanup_receipt: dict[str, Any] | None = None
 
@@ -2348,6 +2702,105 @@ class ProcessRuntimeManager:
             if descendant_identities is not None:
                 process.descendant_identities = descendant_identities
 
+    def _enter_launch(self, owner_session_id: str | None = None) -> _LaunchTicket:
+        with self._lock:
+            if self._launches_blocked:
+                raise ValueError("workspace maintenance is in progress; agent commands are temporarily unavailable.")
+            if owner_session_id is not None and owner_session_id in self._stopping_sessions:
+                raise ValueError("session cleanup is in progress; start_process is temporarily unavailable.")
+            self._launching += 1
+            return _LaunchTicket(owner_session_id=owner_session_id)
+
+    def _close_ticket_locked(self, ticket: _LaunchTicket) -> None:
+        if ticket.open:
+            ticket.open = False
+            self._launching -= 1
+            self._launch_idle.notify_all()
+
+    def _spawned(self, ticket: _LaunchTicket, process: subprocess.Popen[Any],
+                 identity: _ProcessLeaderIdentity | None) -> None:
+        """Register a just-forked leader and leave the launch window."""
+        with self._lock:
+            ticket.process, ticket.identity = process, identity
+            self._inflight[process.pid] = ticket
+            self._close_ticket_locked(ticket)
+
+    def _finish_launch(self, ticket: _LaunchTicket) -> None:
+        with self._lock:
+            self._close_ticket_locked(ticket)
+            if ticket.process is not None and self._inflight.get(ticket.process.pid) is ticket:
+                del self._inflight[ticket.process.pid]
+
+    @contextmanager
+    def launches_blocked(self):
+        """Refuse new launches and wait for in-flight launch windows to register.
+
+        The window between the fence and the leader's registration builds the
+        view and forks; it never waits on the child, so this wait ends
+        without a deadline. Reentrant; launches resume when the outermost
+        block exits.
+        """
+        with self._lock:
+            self._launches_blocked += 1
+            while self._launching:
+                self._launch_idle.wait()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._launches_blocked -= 1
+
+    def stop_all_processes(self) -> dict[str, int]:
+        """Force-stop and reap every process-tool child (shutdown, workspace swap; #1103).
+
+        Call under ``launches_blocked``. Background processes are stopped like
+        a session teardown; in-flight commands are killed through their
+        verified group (their callers then report the stop). The receipt
+        counts what could not be proven stopped.
+        """
+        with self._lock:
+            claimed = [process for process in self._processes.values() if not process.stop_claimed]
+            conflicts = len(self._processes) - len(claimed)
+            for process in claimed:
+                process.stop_claimed = True
+                process.stop_requested = True
+            inflight = list(self._inflight.values())
+            for ticket in inflight:
+                ticket.fenced = True
+        stopped = unknown = failed = 0
+        for ticket in inflight:
+            popen, identity = ticket.process, ticket.identity
+            try:
+                termination = _kill_process_group(
+                    popen,
+                    leader_identity=identity,
+                    descendant_identities=_snapshot_process_descendants(popen, identity),
+                )
+                status, _remaining = _termination_cleanup_status(termination)
+            except Exception:
+                logger.exception("In-flight command stop failed for pid %s", getattr(popen, "pid", None))
+                status = "failed"
+            stopped += status == "stopped"
+            unknown += status == "unknown"
+            failed += status not in {"stopped", "unknown"}
+        for process in claimed:
+            try:
+                status = self._stop_managed_process(process, force=True)["cleanup_status"]
+                if status == "stopped" and not self._delete_process_artifacts(process):
+                    status = "failed"
+            except Exception:
+                logger.exception("Managed process stop failed for %s", process.process_id)
+                status = "failed"
+            with self._lock:
+                process.stop_claimed = False
+                if status == "stopped":
+                    self._processes.pop(process.process_id, None)
+            stopped += status == "stopped"
+            unknown += status == "unknown"
+            failed += status not in {"stopped", "unknown"}
+        return {"requested": len(claimed) + len(inflight) + conflicts, "stopped": stopped,
+                "unknown": unknown, "failed": failed, "conflict": conflicts}
+
     def begin_session_cleanup(self, session_id: str) -> bool:
         with self._lock:
             if session_id in self._stopping_sessions:
@@ -2374,8 +2827,16 @@ class ProcessRuntimeManager:
             cwd=cwd,
         )
         timeout = _normalize_timeout_seconds(timeout_seconds)
-        worker_root = _worker_runtime_root(uuid.uuid4().hex)
+        # #1103: fail closed before any worker state exists: no OS sandbox, no command.
+        posture = _require_sandbox_posture()
+        ticket = self._enter_launch()
+        try:
+            worker_root = _worker_runtime_root(uuid.uuid4().hex)
+        except BaseException:
+            self._finish_launch(ticket)
+            raise
         cleanup = OwnedRunCleanup()
+        sandbox: _PreparedSandbox | None = None
         try:
             if cancel_event is not None and cancel_event.is_set():
                 return {
@@ -2389,22 +2850,38 @@ class ProcessRuntimeManager:
                     "cwd": str(resolved_cwd),
                     "timeout_seconds": timeout,
                 }
-            # #1329: the sandbox seam gates the spawn; a refusal raises before any child exists.
+            # #1103: run_command gets an unshared network namespace (loopback
+            # only): local endpoints trust 127.0.0.1, so a shared one would reach them.
+            sandbox = _prepare_sandbox(
+                executable, args, resolved_cwd, worker_root, network="none", posture=posture
+            )
+            # #1329: the sandbox seam gates the spawn; its one check is the last
+            # step before the child exists, and a refusal raises with nothing run.
             from src.runtime_plugins.sandbox_seam import require_sandbox
             require_sandbox()
             result = run_owned_argv(
-                _process_launch_argv(executable, args),
+                sandbox.launch.argv,
                 cwd=resolved_cwd,
-                env=_command_env(worker_root=worker_root),
+                env=sandbox.env,
                 timeout_seconds=timeout,
                 cancel_event=cancel_event,
+                stdin=subprocess.DEVNULL,
                 cleanup=cleanup,
+                sandbox=sandbox.launch,
+                on_spawn=lambda process, identity: self._spawned(ticket, process, identity),
             )
+        except _SandboxStartupFailed as exc:
+            if ticket.fenced:
+                raise ValueError(_FENCE_STOPPED_MESSAGE) from None
+            raise _sandbox_startup_failure(exc.reason, exc.diagnostic) from None
         except BaseException:
             if cleanup.status not in {"not_requested", "stopped"}:
                 logger.warning("Command cleanup is %s, retaining worker root %s", cleanup.status, worker_root)
             raise
         finally:
+            self._finish_launch(ticket)
+            if sandbox is not None:
+                sandbox.launch.close()
             # Preserve the worker root when cleanup is unknown or failed so an
             # operator can inspect the retained state while the detached
             # descendant remains alive.  Successful bounded cleanup reclaims
@@ -2412,6 +2889,7 @@ class ProcessRuntimeManager:
             if cleanup.status in {"not_requested", "stopped"}:
                 _delete_runtime_dir(worker_root)
 
+        view_summary = sandbox.view_summary if sandbox is not None else {}
         if result.cancelled or result.timed_out:
             return {
                 "ok": False,
@@ -2430,7 +2908,13 @@ class ProcessRuntimeManager:
                     if result.cleanup_status not in {"not_requested", "stopped"}
                     else None
                 ),
+                **view_summary,
             }
+        hint = (
+            {"workspace_view_hint": _READ_ONLY_LEVEL_HINT}
+            if result.exit_code != 0 and "Read-only file system" in result.stderr
+            else {}
+        )
         return {
             "ok": result.exit_code == 0,
             "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
@@ -2448,6 +2932,8 @@ class ProcessRuntimeManager:
                 if result.cleanup_status not in {"not_requested", "stopped"}
                 else None
             ),
+            **view_summary,
+            **hint,
         }
 
     def start_process(
@@ -2462,47 +2948,116 @@ class ProcessRuntimeManager:
             args_json=args_json,
             cwd=cwd,
         )
+        # #1103: no OS sandbox, no process; decided before any state exists.
+        posture = _require_sandbox_posture()
         owner_session_id = get_current_session_id()
-        with self._lock:
-            if owner_session_id is not None and owner_session_id in self._stopping_sessions:
-                raise ValueError("session cleanup is in progress; start_process is temporarily unavailable.")
-            # #1329: the sandbox seam gates the spawn, before the log file or the child exists.
-            from src.runtime_plugins.sandbox_seam import require_sandbox
-            require_sandbox()
+        # The sandbox is built and started outside the manager lock (startup
+        # reads the guard's report); the launch fence and the registration
+        # re-check keep session teardown and workspace swaps from missing it.
+        ticket = self._enter_launch(owner_session_id)
+        try:
             process_id = uuid.uuid4().hex
             output_path = _process_runtime_root() / f"{process_id}.log"
             worker_root = _worker_runtime_root(process_id)
-            output_fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(output_fd, "w", encoding="utf-8", errors="replace") as output_stream:
-                popen = subprocess.Popen(
-                    _process_launch_argv(executable, args),
-                    cwd=str(resolved_cwd),
-                    stdout=output_stream,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    text=True,
-                    shell=False,
-                    env=_command_env(worker_root=worker_root),
-                    start_new_session=True,
+            try:
+                # Background servers share the host network namespace so other
+                # process-tool invocations can reach them; the approval says so.
+                sandbox = _prepare_sandbox(
+                    executable, args, resolved_cwd, worker_root, network="host", posture=posture
                 )
-            leader_identity = _capture_process_identity(popen)
-            descendant_identities = _snapshot_process_descendants(popen, leader_identity)
-            managed = ManagedProcess(
-                process_id=process_id,
-                popen=popen,
-                command=executable,
-                args=args,
-                cwd=str(resolved_cwd),
-                output_path=output_path,
-                worker_root=worker_root,
-                started_at=_utc_now(),
-                owner_session_id=owner_session_id,
-                process_group_id=leader_identity.process_group_id if leader_identity else None,
-                leader_identity=leader_identity,
-                descendant_identities=descendant_identities,
-            )
-            self._processes[process_id] = managed
-        return managed.status_payload()
+            except BaseException:
+                _delete_runtime_dir(worker_root)
+                raise
+            try:
+                # #1329: the sandbox seam gates the spawn; its one check is
+                # the last step, before the log file or the child exists.
+                from src.runtime_plugins.sandbox_seam import require_sandbox
+                require_sandbox()
+                output_fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(output_fd, "w", encoding="utf-8", errors="replace") as output_stream:
+                    popen = _spawn_sandboxed(
+                        sandbox.launch.argv,
+                        cwd=str(resolved_cwd),
+                        stdout=output_stream,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        shell=False,
+                        env=sandbox.env,
+                        start_new_session=True,
+                        pass_fds=sandbox.launch.pass_fds,
+                    )
+                sandbox.launch.close_child_fds()
+                leader_identity = _capture_process_identity(popen)
+                self._spawned(ticket, popen, leader_identity)
+                startup = process_sandbox.await_startup(
+                    popen,
+                    sandbox.launch.status_read_fd,
+                    deadline=time.monotonic() + process_sandbox.STARTUP_TIMEOUT_SECONDS,
+                )
+            except BaseException:
+                if ticket.process is None:
+                    # Nothing was forked: reclaim the log file and worker root.
+                    try:
+                        output_path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Failed to delete process log %s", output_path, exc_info=True)
+                    _delete_runtime_dir(worker_root)
+                raise
+            finally:
+                sandbox.launch.close()
+            refusal: Exception | None = None
+            if startup is not None:
+                if ticket.fenced:
+                    refusal = ValueError(_FENCE_STOPPED_MESSAGE)
+                else:
+                    diagnostic, _truncated = _tail_text(output_path, max_chars=4000)
+                    refusal = _sandbox_startup_failure(startup, diagnostic)
+            else:
+                descendant_identities = _snapshot_process_descendants(popen, leader_identity)
+                managed = ManagedProcess(
+                    process_id=process_id,
+                    popen=popen,
+                    command=executable,
+                    args=args,
+                    cwd=str(resolved_cwd),
+                    output_path=output_path,
+                    worker_root=worker_root,
+                    started_at=_utc_now(),
+                    owner_session_id=owner_session_id,
+                    process_group_id=leader_identity.process_group_id if leader_identity else None,
+                    leader_identity=leader_identity,
+                    descendant_identities=descendant_identities,
+                )
+                with self._lock:
+                    if ticket.fenced:
+                        refusal = ValueError(_FENCE_STOPPED_MESSAGE)
+                    elif owner_session_id is not None and owner_session_id in self._stopping_sessions:
+                        refusal = ValueError(
+                            "session cleanup is in progress; start_process is temporarily unavailable."
+                        )
+                    else:
+                        # Registered and out of the in-flight set in one step,
+                        # so a stop-all sees it in exactly one of them.
+                        self._processes[process_id] = managed
+                        self._inflight.pop(popen.pid, None)
+            if refusal is not None:
+                termination = _kill_process_group(
+                    popen,
+                    leader_identity=leader_identity,
+                    descendant_identities=_snapshot_process_descendants(popen, leader_identity),
+                )
+                cleanup_status, _remaining = _termination_cleanup_status(termination)
+                if cleanup_status == "stopped":
+                    try:
+                        output_path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Failed to delete process log %s", output_path, exc_info=True)
+                    _delete_runtime_dir(worker_root)
+                raise refusal
+        finally:
+            self._finish_launch(ticket)
+        return {**managed.status_payload(), **sandbox.view_summary}
 
     def list_processes(self) -> list[dict[str, Any]]:
         session_id = get_current_session_id()
@@ -2626,6 +3181,7 @@ class ProcessRuntimeManager:
             self._delete_process_artifacts(process)
         with self._lock:
             self._processes.clear()
+            self._inflight.clear()
             self._stopping_sessions.clear()
             self._last_session_cleanup_receipt = None
 
@@ -2757,7 +3313,7 @@ class RunCommandTool(Tool):
         super().__init__()
         self.name = "run_command"
         self.description = (
-            "Run an approved workspace-scoped command inside the Seraph runtime container and return its output."
+            "Run an approved workspace-scoped command inside Seraph's OS process sandbox and return its output."
         )
         self.inputs = {
             "command": {"type": "string", "description": "Allowlisted executable name; workspace scripts must be interpreter arguments."},
@@ -2783,6 +3339,8 @@ class RunCommandTool(Tool):
         if result["stderr"]:
             output = output + ("\n" if output and not output.endswith("\n") else "") + "--- stderr ---\n" + result["stderr"]
         rendered_output, truncated = _truncate_output(output)
+        if result.get("workspace_view_hint"):
+            rendered_output = rendered_output + ("\n" if rendered_output else "") + result["workspace_view_hint"]
 
         _run_command_audit_payload.set((
             f"run_command finished with exit_code={result['exit_code'] if result['exit_code'] is not None else 'timeout'}",
@@ -2797,6 +3355,8 @@ class RunCommandTool(Tool):
                 "stdout_chars": len(result["stdout"]),
                 "stderr_chars": len(result["stderr"]),
                 "output_truncated": truncated,
+                "workspace_view_sha256": result.get("workspace_view_sha256"),
+                "network_namespace": result.get("network_namespace"),
             },
         ))
 
@@ -2844,6 +3404,9 @@ class RunCommandTool(Tool):
             persistent_background_execution=False,
         )
 
+    def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
+        return _sandbox_preflight_error()
+
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):
             payload = dict(args[0])
@@ -2863,7 +3426,7 @@ class StartProcessTool(Tool):
     def __init__(self) -> None:
         super().__init__()
         self.name = "start_process"
-        self.description = "Start an approved workspace-scoped background process inside the Seraph runtime container."
+        self.description = "Start an approved workspace-scoped background process inside Seraph's OS process sandbox."
         self.inputs = {
             "command": {"type": "string", "description": "Allowlisted executable name; workspace scripts must be interpreter arguments."},
             "args_json": {"type": "string", "description": "JSON array of command arguments.", "nullable": True},
@@ -2919,6 +3482,9 @@ class StartProcessTool(Tool):
             arguments,
             persistent_background_execution=True,
         )
+
+    def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
+        return _sandbox_preflight_error()
 
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):

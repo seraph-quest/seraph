@@ -107,7 +107,10 @@ runs:
         path: ~/.cache/ms-playwright
         key: ${{ steps.browser-cache.outputs.cache-primary-key }}
 
-    - name: Enable bubblewrap for repository isolation tests (#1065)
+    # The repository sandbox (#1065) and the agent command sandbox (#1103,
+    # ADR-038) tests use real bwrap. Once it works here, the flag below makes
+    # a host that cannot provide either sandbox fail those tests, not skip them.
+    - name: Enable bubblewrap for repository and agent command sandbox tests (#1065, #1103)
       shell: bash
       working-directory: backend
       run: |

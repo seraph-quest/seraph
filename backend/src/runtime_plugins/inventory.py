@@ -483,7 +483,7 @@ OWNERS = (*OWNERS,
 )
 OWNERS = (*OWNERS,
     # #1329 (ADR-036 §5): the sandbox, process and tool-package seam. Every spawn
-    # (run_command before ``run_owned_argv``, start_process, the tool-package
+    # (run_command before ``run_owned_argv``, start_process before ``_spawn_sandboxed``, the tool-package
     # supervisor), the native tool-package claim and the tool registry pass the seam
     # (``runtime_plugins.sandbox_seam``); stop, reap and cleanup never do. The
     # bootstrap and supervisor entry points run inside the children it gates.
@@ -491,7 +491,6 @@ OWNERS = (*OWNERS,
     # not a lifecycle shape the scan recognises, so it has no row here.
     *_owned("seraph.sandbox.v1", _CAP, {
         "src.tools.process_limit_bootstrap:main": "subprocess process_hook",
-        "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
         "src.tools.process_tools:run_owned_argv": "subprocess",
         "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
         "src.execution.tool_package_runner:execute": "subprocess",
@@ -499,6 +498,17 @@ OWNERS = (*OWNERS,
         "src.execution.tool_package_supervisor:run_isolated": "subprocess",
         "src.execution.tool_package_supervisor:main": "process_hook",
         "src.work_board.tool_package_native:execute": "background_task",
+        # #1103 (ADR-038): the OS process sandbox under run_command/start_process.
+        # Every sandbox forks on the one long-lived launcher thread (bwrap's
+        # --die-with-parent is thread-scoped), the probe runs bwrap self-tests,
+        # and shutdown stops every command before the owner lease is released.
+        "src.tools.process_tools:_LauncherThread.run": "thread",
+        "src.tools.process_tools:_spawn_sandboxed": "subprocess",
+        "src.execution.process_isolation:bwrap_flags": "subprocess",
+        "src.execution.process_isolation:_run_probe": "subprocess",
+        "src.app:_stop_agent_processes": "thread",
+        f"{_PW}_stop_agent_processes]": "lifespan_step",
+        f"{_PW}_log_agent_command_host]": "lifespan_step",
         f"{_LS}sandbox_seam.begin]": "lifespan_step",
         f"{_LS}sandbox_seam.attach]": "lifespan_step",
         f"{_LS}sandbox_seam.detach]": "lifespan_step"}),

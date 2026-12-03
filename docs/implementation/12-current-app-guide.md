@@ -2130,7 +2130,8 @@ readiness-only Cordis plugin
 operator-only manifest entry with no prerequisite. It owns no route.
 
 **Provider.** `ProcessRuntimeManager` (`run_command` through `run_owned_argv`,
-`start_process`, both launched by `process_limit_bootstrap`) and the
+`start_process`, both launched by `process_limit_bootstrap` into the OS
+sandbox described in the next section) and the
 tool-package controller (`tool_package_runner`, `tool_package_supervisor`). It
 holds nothing until a consumer spawns, so the seam has no activate or deactivate
 hook. The lifespan calls `sandbox_seam.begin()` next to the browser and documents
@@ -2141,8 +2142,8 @@ seams, attaches it after them and detaches it last.
 | Consumer | Behaviour |
 | --- | --- |
 | Tool registry (`agent.factory`, `agent.specialists`) | `withhold_spawning_tools` drops `run_command`, `start_process` and `execute_code`; `list_processes`, `read_process_output` and `stop_process` stay |
-| `ProcessRuntimeManager.run_command` (tool and capability-pack adapter) | `SandboxCapabilityUnavailable` before `run_owned_argv`; the tool returns `Error: sandbox capability is unavailable (<reason>).` |
-| `ProcessRuntimeManager.start_process` | the same refusal under the manager lock, before the log file or the child exists |
+| `ProcessRuntimeManager.run_command` (tool and capability-pack adapter) | `SandboxCapabilityUnavailable` after the OS sandbox posture and workspace view and before `run_owned_argv`, as the last step; the tool returns `Error: sandbox capability is unavailable (<reason>).` |
+| `ProcessRuntimeManager.start_process` | the same refusal as the last step, after the posture and view and before the log file or the child exists |
 | `execute_code` (#1366; HTTP code sandbox at `settings.sandbox_url`) | One seam check at the admitting point, declared as the tool's `get_capability_admission`: an approval-wrapped call is checked inside the approval's consuming transaction, so a refusal raises `SandboxCapabilityUnavailable` with the approval still approved and unconsumed; an authority-wrapped call is checked as the last step before the call; an unwrapped call (direct, or the legacy `shell_execute` alias) is checked in `run_sandboxed_code` right before the HTTP request and returns `Error: sandbox capability is unavailable (<reason>).` A refusal sends no request. An admitted call is marked in its invocation's admission scope, not asked again, and runs to the end even if the seam closes |
 | WorkBoard capability preflight for tool packages | `sandbox_capability_unavailable` (a stable reason code) before claim |
 | `tool_package_native.execute` | `ToolPackageBlocked(code="sandbox_capability_unavailable")` after admission and before the claim: the job stays queued with no reservation |
@@ -2159,6 +2160,93 @@ authority as `run_command`, so a seam that is down must stop it as well (#1366).
 
 **Not yet built:** the provider stays in Python, and the snekbox service itself
 is not managed by the seam (it is started by the compose stack).
+
+### Agent command OS sandbox (#1103)
+
+`run_command` and `start_process` always run in a bubblewrap sandbox whose
+workspace is a kernel-enforced view
+([ADR-038](./decisions/038-agent-process-sandbox.md),
+`backend/src/execution/process_isolation.py`). The launch is
+`process_limit_bootstrap` → `bwrap` → guard → command. The command sees the
+workspace like this:
+
+- **DENIED state:** an unopenable placeholder. This covers `.vault-key`,
+  `seraph.db` and its sidecars, `mcp-servers.json`, `stdio-proxies.json`,
+  `google_calendar_token.json`, `artifacts/mail/private` and
+  `.seraph-workspace-maintenance.lock`.
+- **READ_ONLY state:** read-only. This covers `extensions/`,
+  `extensions-state.json`, caches and derived state.
+- **Read-only levels:** the workspace top level, `artifacts/` and
+  `artifacts/mail/` are read-only, so commands cannot create, rename or
+  delete entries there (for example `sed -i soul.md`, or `./out.txt` with
+  `cwd` at the root). In-place writes to existing files work. A failed
+  command that hit this gets a hint line.
+- **Everything else:** subfolders such as `notes/`, `plans/` and projects are
+  unchanged.
+
+This holds whatever the script does: python and node file opens, `sed w`,
+`sed -i` and shell redirection are refused by the kernel. The agent file
+tools are unaffected.
+
+`run_command` has a loopback-only network. `start_process` shares the host
+network, and its approval says it can reach localhost services, including
+Seraph's own API. Every launch drops all capabilities and hides host files
+outside the workspace and the runtime; hard-coded `/tmp` writes go to a
+private tmpfs. A stop, timeout, cancel or exit tears down the command's pid
+namespace, so double-forked and `setsid` children cannot outlive it. Every
+sandbox is forked from one long-lived launcher thread, so a background
+process ends when stopped or when the backend process exits, never when the
+tool call that started it returns. A signal death is reported as exit code
+128 + signal. The per-process address-space limit is 8 GiB (it was 512 MiB,
+under which `node` and `npm` could not start); it bounds virtual
+reservations, not resident memory. A command inherits no backend descriptor
+other than the ones its sandbox names, so it can never hold the workspace
+owner lease.
+
+The order of checks keeps the seam's contract: arguments, then the host
+posture, then the launch fence, then the workspace view, and the
+`seraph.sandbox.v1` seam last, right before the child exists. A refusal at
+any step leaves no child, worker root or log file.
+
+A top-level file is bound by inode at launch. If Seraph replaces it by rename
+while a command runs, the command keeps the old file. Workspace restore,
+recovery and rollback refuse new agent commands for the whole operation and
+stop every process-tool child before the first root swap. Backend shutdown
+does the same as its first provider-worker teardown step, before the
+workspace owner lease is released.
+
+On a host without the sandbox these tools return
+`process_isolation_unavailable:<reason>` before any approval is created, and
+there is no unprotected mode. The reasons include `platform_unsupported`
+(macOS and Windows; decided without probing), `container_unsupported` (any
+container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
+(bubblewrap older than the flags it needs), `userns_denied` (for example
+Ubuntu's AppArmor user-namespace restriction; the remedy names the
+`bwrap-userns-restrict` profile), `openat2_unavailable`, `probe_failed`,
+`probe_mismatch` and `runtime_root_unsafe`. The backend logs the macOS,
+Windows and container cases once at startup. A launch is also blocked with
+`workspace_view_unsafe:<reason>` when:
+- a top-level symlink points outside the workspace;
+- a DENIED file has another hard link;
+- there are more than 512 entries at a level.
+
+The approval binds the sandbox posture digest, so a posture change requires a
+new approval (`process_isolation_posture_changed`).
+`process_tools.process_sandbox_report()` returns the posture as data
+(`status` is `ready` or the typed code, with its remedy) and never refuses;
+the native host production mode planned in #1138 reads it.
+
+**Agent commands and Docker.** Agent command tools need the native host
+install (`./manage.sh -e dev local up`). In the Docker Compose deployments
+the backend and every other capability run normally, and these two tools
+return `process_isolation_unavailable:container_unsupported` with that
+remedy. Running the sandbox inside the container needs custom seccomp and
+AppArmor profiles, an unmasked `/proc` and a non-root image; that work is
+tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
+A macOS adapter is tracked in
+[#1129](https://github.com/seraph-quest/seraph/issues/1129) and a network
+policy for `start_process` in
+[#1130](https://github.com/seraph-quest/seraph/issues/1130).
 
 ### Repository-work capability seam (#1328)
 

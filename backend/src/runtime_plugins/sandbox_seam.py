@@ -9,7 +9,11 @@ has no service method, timer, queue or store.
 Provider: the retained Python process sandbox. ``ProcessRuntimeManager``
 (``src.tools.process_tools``) owns ``run_command`` (``run_owned_argv``: bounded
 pipe capture, process-group kill and reap) and ``start_process`` children, both
-launched through ``process_limit_bootstrap``; ``tool_package_runner`` owns the
+launched through ``process_limit_bootstrap`` into the OS-enforced bubblewrap
+workspace view (#1103, ADR-038, ``execution.process_isolation``). A host that
+cannot provide that view refuses with ``process_isolation_unavailable:<reason>``
+before the seam is asked (and before any approval is created), so the seam's
+one check stays the last step before the child exists; ``tool_package_runner`` owns the
 isolated tool-package supervisor (``tool_package_supervisor``). The provider
 has no start or stop step of its own: it holds no resource until a consumer
 spawns, so the seam has no activate or deactivate hook.
@@ -21,7 +25,7 @@ each refusal raised before any child process exists:
   ``start_process`` and ``execute_code`` from the agent and specialist tool sets;
 * ``ProcessRuntimeManager.run_command`` (the ``run_command`` tool and the
   capability-pack adapter), refused before ``run_owned_argv``;
-* ``ProcessRuntimeManager.start_process``, refused under the manager lock before
+* ``ProcessRuntimeManager.start_process``, refused after its view is built and before
   the log file or the child is created;
 * WorkBoard tool-package dispatch: the capability preflight and the native
   executor before its claim (the job stays queued with no reservation, a proven

@@ -86,6 +86,56 @@ server-captured base and the tested tree. It must also reproduce the tested byte
 when applied to a fresh base copy outside the workspace, so a test that commits or
 configures Git textconv cannot misreport its change.
 
+Agent command sandbox ([#1103](https://github.com/seraph-quest/seraph/issues/1103),
+[ADR-038](./decisions/038-agent-process-sandbox.md)) is **Partial**. On Linux
+hosts where bubblewrap user namespaces work, every `run_command` and
+`start_process` runs in an OS sandbox whose workspace is a kernel-enforced
+view:
+
+- **DENIED state:** unreadable through any channel, including interpreter
+  file opens, `sed w`, `sed -i` and shell redirection from scripts. This
+  covers `.vault-key`, `seraph.db` and its sidecars, credential-bearing
+  settings, `artifacts/mail/private` and the maintenance lock file.
+- **READ_ONLY state:** read-only.
+- **Read-only levels:** commands cannot create, rename or delete entries at
+  the workspace top level, `artifacts/` or `artifacts/mail/`.
+- **Network:** loopback only for `run_command`; shared for `start_process`,
+  whose approval says so.
+
+All capabilities are dropped, host files outside the workspace and runtime
+are not visible, and detached children end with the command's pid
+namespace. Every sandbox is forked from one long-lived launcher thread, so it
+ends when stopped or with the backend process. Workspace restore, recovery,
+rollback and backend shutdown stop every command under a launch fence first;
+shutdown does it before the workspace owner lease is released, and no
+command inherits a backend descriptor. The `seraph.sandbox.v1` seam check
+stays the last step before the child exists.
+
+Hosts without the sandbox, including macOS and Windows
+(`platform_unsupported`) and any container (`container_unsupported`; the
+remedy is to run Seraph on the host), are **blocked**: these tools return
+`process_isolation_unavailable:<reason>` before any approval, and there is no
+unprotected mode. Every other backend capability runs.
+`process_tools.process_sandbox_report()` reports the posture without
+blocking, for the native host production mode planned in
+[#1138](https://github.com/seraph-quest/seraph/issues/1138). The process-tool
+`RLIMIT_AS` is now 8 GiB (it was 512 MiB, under which `node` and `npm` could
+not start).
+
+Proof and limits:
+- the real-bwrap tests are Linux-only and run in CI, where a host that cannot
+  provide the sandbox fails them instead of skipping; elsewhere they skip
+  with the typed reason, and the blocked-path tests run on every host;
+- a pre-existing hard-link alias of a READ_ONLY file stays writable through
+  that alias;
+- top-level files are bound by inode for the length of a command;
+- agent commands inside containers
+  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS
+  Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
+  and a `start_process` network policy
+  ([#1130](https://github.com/seraph-quest/seraph/issues/1130)) are follow-up
+  work.
+
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50
 items over 3 pages, newest updates first, with no webhooks, comments, reviews or
@@ -698,8 +748,9 @@ Listing, reading, stopping and session cleanup of running processes, and the
 tool-package supervisor's reap and cleanup readback, are never gated, so a lost
 seam orphans no child. With the default legacy owner nothing changes for the
 operator: approvals, consent, the at-most-once job ledger and the audit trail
-are untouched. All 9 sandbox inventory rows are `OWNERS` of
-`seraph.sandbox.v1`. Partial because:
+are untouched. All 13 sandbox inventory rows (since #1103 they include the OS
+sandbox's launcher thread, its spawn site and probe, and the shutdown stop)
+and the seam's lifespan steps are `OWNERS` of `seraph.sandbox.v1`. Partial because:
 - the Cordis plugin only reports readiness; the provider stays in Python;
 - `run_owned_argv` itself is not gated, because the GitHub CLI reader (#1335)
   shares it; its `run_command` caller is;

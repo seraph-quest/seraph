@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse, urlsplit, urlunsplit
@@ -629,6 +630,51 @@ async def lifespan(app: FastAPI):
         release_profile()
 
 
+def _log_agent_command_host() -> None:
+    """Say once at startup when agent command tools are blocked on this host (#1103, ADR-038).
+
+    Decided without probing: macOS, Windows and containers never provide the
+    process sandbox, so their typed reason is known. A Linux host is probed at
+    its first command and reports its own reason then.
+    """
+    from src.execution.process_isolation import CONTAINER_REMEDY, in_container
+
+    if sys.platform != "linux":
+        logging.getLogger(__name__).warning(
+            "Agent command tools are blocked on this host (process_isolation_unavailable:platform_unsupported): "
+            "they need the Linux bubblewrap sandbox")
+    elif in_container():
+        logging.getLogger(__name__).warning(
+            "Agent command tools are blocked in this container (process_isolation_unavailable:container_unsupported): "
+            "%s", CONTAINER_REMEDY)
+
+
+async def _stop_agent_processes() -> None:
+    """Stop and reap every sandboxed agent command before the owner lease is released (#1103).
+
+    New launches are refused first, launches already past the fence are
+    awaited until registered, then every child is stopped. Sandboxes also
+    die with this process (``--die-with-parent``), so none outlives the
+    backend; this step makes that happen while the lease is still held, so a
+    maintenance command can never observe a live command's writes.
+    """
+    module = sys.modules.get("src.tools.process_tools")
+    if module is None:
+        return  # no command was ever started by this process
+
+    def stop_all() -> None:
+        manager = module.process_runtime_manager
+        with manager.launches_blocked():
+            receipt = manager.stop_all_processes()
+        if receipt["unknown"] or receipt["failed"] or receipt["conflict"]:
+            logging.getLogger(__name__).warning("Agent commands not proven stopped at shutdown: %s", receipt)
+
+    try:
+        await asyncio.to_thread(stop_all)
+    except Exception:
+        logging.getLogger(__name__).exception("Agent command shutdown cleanup failed")
+
+
 @asynccontextmanager
 async def _provider_worker_lifespan(app: FastAPI):
     # Python hosts the mandatory providers (#1024): the worker takes the
@@ -638,6 +684,7 @@ async def _provider_worker_lifespan(app: FastAPI):
     # generation), then activates state, authority, audit and tasks or aborts.
     from src.runtime_plugins.worker import ProviderWorker, attach
 
+    _log_agent_command_host()
     worker = attach(ProviderWorker(
         hold_workspace_lock=settings.deployment_environment.strip().lower() in {"prod", "production"}))
     app.state.provider_worker = worker
@@ -661,6 +708,9 @@ async def _provider_worker_lifespan(app: FastAPI):
                 worker.begin_shutdown()
     finally:
         try:
+            # #1103: sandboxed agent commands stop first, long before the
+            # workspace owner lease is released below.
+            await _stop_agent_processes()
             mcp_manager.disconnect_all()
         finally:
             try:

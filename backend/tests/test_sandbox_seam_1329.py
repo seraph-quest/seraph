@@ -35,7 +35,8 @@ from src.tools.execute_code_tool import execute_code
 from src.tools.process_tools import process_runtime_manager
 
 _SANDBOX_ROWS = {
-    "src.tools.process_limit_bootstrap:main", "src.tools.process_tools:ProcessRuntimeManager.start_process",
+    # #1103: start_process forks through the sandbox launcher (``_spawn_sandboxed``).
+    "src.tools.process_limit_bootstrap:main", "src.tools.process_tools:_spawn_sandboxed",
     "src.tools.process_tools:run_owned_argv", "src.tools.process_tools:_BoundedPipeCapture.__init__",
     "src.execution.tool_package_runner:execute", "src.execution.tool_package_runner:_reap_in_owner",
     "src.execution.tool_package_supervisor:run_isolated", "src.execution.tool_package_supervisor:main",
@@ -67,6 +68,28 @@ def _no_spawn(monkeypatch, *modules):
     for module in modules:
         monkeypatch.setattr(module.subprocess, "Popen", lambda *args, **kwargs: spawned.append(args))
     return spawned
+
+
+def _sandbox_prepared(monkeypatch) -> list[str]:
+    """A host whose OS process sandbox (#1103) is available and whose view builds.
+
+    The seam's one check is the last step before the child: the posture and
+    the view come first, so these tests stand them in (on every host) and
+    record the order.
+    """
+    from src.execution import process_isolation
+    steps: list[str] = []
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+
+    def prepared(*args, **kwargs):
+        steps.append("view_built")
+        launch = SimpleNamespace(argv=["bwrap"], pass_fds=[], status_read_fd=-1,
+                                 close=lambda: steps.append("view_closed"), close_child_fds=lambda: None)
+        return process_tools._PreparedSandbox(launch=launch, env={}, view_summary={})
+
+    monkeypatch.setattr(process_tools, "_require_sandbox_posture", lambda: steps.append("posture") or posture)
+    monkeypatch.setattr(process_tools, "_prepare_sandbox", prepared)
+    return steps
 
 
 # ------------------------------------------------------------------ tables
@@ -277,6 +300,7 @@ def test_the_agent_tool_set_withholds_spawning_tools_while_the_seam_is_down(monk
 
 def test_run_command_is_refused_before_any_child_exists(monkeypatch):
     spawned = _no_spawn(monkeypatch, process_tools)
+    steps = _sandbox_prepared(monkeypatch)
     _block()
     with pytest.raises(SandboxCapabilityUnavailable) as refused:
         process_runtime_manager.run_command(command="python3", args_json=_script())
@@ -285,6 +309,8 @@ def test_run_command_is_refused_before_any_child_exists(monkeypatch):
     result = process_tools.run_command(command="python3", args_json=_script())
     assert result == "Error: sandbox capability is unavailable (capability_owner_blocked)."
     assert spawned == []
+    # #1103: the seam is asked after the sandbox posture and view, as the last step; the view is released.
+    assert steps == ["posture", "view_built", "view_closed"] * 2
     # The invocation-scoped worker root is reclaimed: the refusal leaves no runtime state behind.
     workers = process_tools._runtime_root() / "workers"
     assert not workers.exists() or not any(workers.iterdir())
@@ -292,12 +318,16 @@ def test_run_command_is_refused_before_any_child_exists(monkeypatch):
 
 def test_start_process_is_refused_before_its_log_file_or_child_exists(monkeypatch):
     spawned = _no_spawn(monkeypatch, process_tools)
+    steps = _sandbox_prepared(monkeypatch)
     _block("cordis_boot_proof_missing")
     result = process_tools.start_process(command="python3", args_json=_script())
     assert result == "Error: sandbox capability is unavailable (cordis_boot_proof_missing)."
     assert spawned == [] and process_runtime_manager.list_all_processes() == []
+    assert steps == ["posture", "view_built", "view_closed"]
     logs = process_tools._process_runtime_root()
     assert not any(logs.glob("*.log"))
+    workers = process_tools._runtime_root() / "workers"
+    assert not workers.exists() or not any(workers.iterdir())
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"),

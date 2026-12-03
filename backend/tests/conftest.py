@@ -439,6 +439,72 @@ def apply_openrouter_legacy_marker(request):
 @pytest.fixture(autouse=True)
 def ensure_test_workspace_dir():
     Path(os.environ["WORKSPACE_DIR"]).mkdir(parents=True, exist_ok=True)
+
+
+_HOST_PROCESS_SANDBOX: list = []
+
+
+@pytest.fixture
+def real_process_sandbox_gate():
+    """Opt a test out of the host skip below: it asserts the real blocked path (#1103)."""
+    yield
+
+
+@pytest.fixture(autouse=True)
+def skip_agent_commands_without_the_process_sandbox(request, monkeypatch):
+    """Agent commands always run in the OS sandbox (#1103).
+
+    On a host that cannot provide it (macOS, a container, Linux without bwrap
+    or user namespaces), a test that reaches a real launch skips with the
+    typed reason (or fails under SERAPH_REQUIRE_REPO_ISOLATION_TESTS=1, which
+    CI sets once bwrap works) instead of failing on the product's blocked
+    result; argument validation still runs, because it precedes the launch.
+    A test that requests ``real_process_sandbox_gate`` sees the product gate.
+    """
+    if "real_process_sandbox_gate" in request.fixturenames:
+        yield
+        return
+    from src.tools import process_tools
+
+    if not _HOST_PROCESS_SANDBOX:
+        try:
+            _HOST_PROCESS_SANDBOX.append(process_tools._sandbox_posture())
+        except Exception as exc:  # a broken probe must not break unrelated tests
+            from src.execution.process_isolation import ProcessIsolationPosture
+
+            _HOST_PROCESS_SANDBOX.append(ProcessIsolationPosture("unavailable", reason=f"probe_error_{type(exc).__name__}"))
+    posture = _HOST_PROCESS_SANDBOX[0]
+    if posture.isolated:
+        yield
+        return
+    from tests.repo_isolation_support import isolation_unavailable
+
+    original = process_tools._require_sandbox_posture
+    original_preflight = process_tools._sandbox_preflight_error
+
+    def skip_on_the_host_posture():
+        try:
+            current = process_tools._sandbox_posture()
+        except Exception:
+            current = posture
+        if current == posture:
+            isolation_unavailable(f"agent process sandbox: {posture.code}")
+
+    def require_or_skip():
+        skip_on_the_host_posture()
+        return original()
+
+    def preflight_or_skip():
+        # The approval wrapper answers the typed block before any approval:
+        # a test that reaches it on this host skips the same way.
+        skip_on_the_host_posture()
+        return original_preflight()
+
+    monkeypatch.setattr(process_tools, "_require_sandbox_posture", require_or_skip)
+    monkeypatch.setattr(process_tools, "_sandbox_preflight_error", preflight_or_skip)
+    yield
+
+
 @pytest.fixture
 def mocked_canonical_inference_context(monkeypatch):
     """Keep legacy caller tests focused while adoption tests exercise real identity binding."""

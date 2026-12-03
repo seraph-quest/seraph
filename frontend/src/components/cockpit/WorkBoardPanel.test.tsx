@@ -305,6 +305,34 @@ describe("WorkBoardPanel", () => {
     ]);
   });
 
+  it("waits for the operator's Reconnect after a blocked-interface close instead of a timed retry (#1352)", async () => {
+    const currentTask = task({ status: "ready", dispatch_rank: 1 });
+    taskResponse(fetchMock, currentTask, 42);
+    const { INTERFACE_DOMAIN_BLOCKED_EVENT, requestInterfaceDomainRetry } = await import("../../lib/interfaceDomainBlock");
+    const announced: string[] = [];
+    const onBlock = (event: Event) => announced.push((event as CustomEvent<{ domain: string }>).detail.domain);
+    window.addEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+    try {
+      render(<WorkBoardPanel />);
+      await waitFor(() => expect(TestBoardSocket.instances).toHaveLength(1));
+      vi.useFakeTimers();
+      act(() => TestBoardSocket.instances[0]?.close(1013, "interface_blocked"));
+      await act(async () => {
+        vi.advanceTimersByTime(10 * 60_000);
+        await Promise.resolve();
+      });
+      expect(TestBoardSocket.instances).toHaveLength(1);
+      expect(announced).toEqual(["seraph.websocket.v1"]);
+      vi.useRealTimers();
+      // The banner's Reconnect (or Dismiss) reconnects once, from a fresh snapshot.
+      act(() => requestInterfaceDomainRetry("seraph.websocket.v1"));
+      await waitFor(() => expect(TestBoardSocket.instances).toHaveLength(2));
+      expect(TestBoardSocket.instances[1]?.url).toContain("/ws/work-board/events?after=42");
+    } finally {
+      window.removeEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+    }
+  });
+
   it("takes a fresh snapshot when a live event detail cannot be read", async () => {
     const currentTask = task({ status: "ready" });
     let taskListCalls = 0;

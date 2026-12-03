@@ -1742,9 +1742,44 @@ Reasons: `interface_bundle_not_selected` (headless),
 `interface_owner_draining`/`interface_owner_blocked`,
 `cordis_boot_proof_missing`, `composition_dependency_missing`,
 `composition_inventory_invalid` and `composition_inventory_unavailable`.
-An operator owner transition of an interface domain refreshes the gate. A
-process that never attaches the gate (host CLIs, a bare `create_app()`) serves
-every route, as before.
+A process that never attaches the gate (host CLIs, a bare `create_app()`)
+serves every route, as before.
+
+**Open WebSockets close when their domain stops being served (#1352).** The
+gate tracks every admitted `/ws/*` connection. When the WebSocket domain is no
+longer served (a gate refresh that blocks it, or the drain of its owner
+transition), each open socket is closed with the same 1013
+`interface_blocked`, at its next receive: an idle socket at once (its pending
+read is woken), a socket running a chat turn only after that turn sent its
+final frame, so admitted work is never cut. The endpoint sees an ordinary
+`websocket.disconnect` and runs its own disconnect path; frames it sends after
+the close are not written. A client message that arrives on a socket whose
+domain is no longer served is refused by that close and never processed; this
+is also how a lost Cordis child is noticed on an open socket (at its next
+message, since the gate keeps no timer).
+
+**A live owner transition drains its domain first (#1353).** An operator
+transition of an interface domain (`POST /api/runtime/composition/domains/<domain>/owner`)
+first checks `expected_epoch` (a stale request is refused before anything
+drains), then closes admission: new HTTP requests get the typed 503
+`interface_owner_draining` (state `draining`, recovery `finish_owner_transition`),
+new handshakes the 1013 close, and the domain's open sockets are asked to
+close. It then waits until every request and socket admitted *before* it has
+ended, and only then moves the owner row and refreshes the gate, so no request
+that began under the old owner finishes after the switch. The draining block
+stays until that refresh has read the new row, so nothing is admitted under the
+old activation in between. Settings keep their
+D3 floor: settings requests arriving during the drain are served (reported
+`degraded`) and are not waited for. The wait has no timer; it ends on a real
+signal: the last admitted request or socket ending (each bounded by its own
+handler, a chat turn by its turn deadline), the operator's transition request
+going away (`interface_drain_aborted`), or shutdown (`interface_drain_shutdown`,
+the lifespan's `detach`). Either abort happens before the flip: the row is
+unchanged, admission reopens and the API answers 409. A second transition of
+the same domain while one drains answers 409 `composition_transition_in_progress`.
+`interface_runtime.last_drain` reports each domain's last transition
+(`transitioned`, `refused`, `failed` or `aborted`, the reason, and how many
+admitted requests and sockets it waited for).
 
 **Management stays reachable (D3).** `/health`, `/api/auth/*`,
 `/api/runtime/status`, `/api/runtime/composition/*` and
@@ -1757,8 +1792,17 @@ which creates new WorkBoard triage intent, is an HTTP-domain route.
 **Cockpit.** `apiFetch` reads a typed interface 503, and `useWebSocket` reads a
 1013 `interface_blocked` close; both raise `seraph:interface-domain-blocked`.
 `InterfaceDomainBlockBanner` renders each blocked interface with the server's
-state, reason and fix until dismissed (the WebSocket reconnect keeps its
-bounded backoff). Settings, Diagnostics, Cordis runtime host offers "Roll
+state, reason and fix until dismissed. A blocked WebSocket close is never
+retried on a timer (#1352; the block says `automatic_retry: false`), neither by
+live chat (`useWebSocket`) nor by the work-board event stream
+(`WorkBoardPanel`): the banner's Reconnect, and its Dismiss, ask for exactly
+one new connection each (the work board reconnects from a fresh snapshot), so
+dismissing never leaves chat disconnected; a still blocked interface closes the
+new connection again and shows the banner again. Any other close keeps its
+bounded backoff reconnect. Even a *successful* WebSocket-domain owner
+transition disconnects the open sockets (they were admitted under the old
+owner): the cockpit shows the block and the operator reconnects with Reconnect
+or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
@@ -1766,9 +1810,9 @@ settings order; in Settings, Diagnostics it reads the owner rows from
 **Not yet built:** automatic interface cutover (after the #1210
 management-only fallback); Node does not spawn the worker (#1210); uvicorn still builds
 `create_app` and runs the lifespan, which still starts the home projection and
-loads profile settings whatever the profile (#1211); an open WebSocket is not
-closed when its domain deactivates; a live transition does not drain in-flight
-requests; and the Cordis child still composes every plugin under `headless`.
+loads profile settings whatever the profile (#1211); a lost Cordis child closes
+an idle open WebSocket only at its next client message (no timer, no child-exit
+signal yet); and the Cordis child still composes every plugin under `headless`.
 
 ### Browser capability seam (#1327)
 

@@ -319,6 +319,9 @@ OWNERS = (*OWNERS,
         "src.api.profile:router": "router", "src.api.vault:router": "router",
         "src.api.runtime_composition:router": "router", "src.app:create_app.runtime_status": "router",
         "src.api.runtime_composition:transition_domain_owner": "background_task",
+        # #1353: the drain wait (and its operator-cancel watcher) runs only inside
+        # an admitted owner-transition request.
+        "src.runtime_plugins.interfaces:InterfaceGate._wait_drained": "background_task",
         "src.api.settings:_choose_screenshot_folder_with_native_dialog": "subprocess",
         "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
         "src.api.settings:_report_receipt_summary_fast": "thread",
@@ -357,7 +360,9 @@ OWNERS = (*OWNERS,
         "src.api.ws:router": "router", "src.api.ws:websocket_chat": "websocket background_task thread",
         "src.api.ws:websocket_work_board_events": "websocket background_task",
         "src.api.ws:_authorized_with_timeout": "background_task",
-        "src.api.ws:_await_authorized": "background_task"}),
+        "src.api.ws:_await_authorized": "background_task",
+        # #1352: the gate's per-socket receive wrapper, live only while its socket is admitted.
+        "src.runtime_plugins.interfaces:_LiveSocket.wrap.gated_receive": "background_task"}),
 )
 # #1209 optional adapter interfaces (``runtime_plugins.adapters``): required: false.
 # Gated: these rows are served (routes) or run (the screenshot-folder jobs) only

@@ -93,6 +93,54 @@ def _active_observer_definitions() -> list[tuple[str, str]]:
     ]
 
 
+_INACTIVE_PREFIX = "observer_inactive:"
+
+
+def _observer_inactive(context: CurrentContext, reason: str) -> CurrentContext:
+    """``context`` with every observation-derived field neutralised while the observer is blocked (#1360).
+
+    Time, calendar, git, the active project and screen content are cleared to
+    their unknown or empty values, and the assessment is re-derived from those
+    cleared inputs with ``data_quality: stale`` (so confidence is ``degraded``,
+    the lowest). Operator and policy fields (the policy, interruption and
+    capture modes, the attention budget, the last interaction), the user state
+    and the scope's goals summary are kept. Nothing is fetched.
+    """
+    cleared = replace(
+        context,
+        time_of_day="unknown",
+        day_of_week="unknown",
+        is_working_hours=False,
+        upcoming_events=[],
+        current_event=None,
+        recent_git_activity=None,
+        active_project=None,
+        active_window=None,
+        screen_context=None,
+        data_quality="stale",
+        data_quality_reason=reason,
+    )
+    assessment = derive_observer_assessment(
+        current_event=None,
+        upcoming_events=[],
+        recent_git_activity=None,
+        active_goals_summary=cleared.active_goals_summary,
+        active_window=None,
+        screen_context=None,
+        data_quality="stale",
+        user_state=cleared.user_state,
+        interruption_mode=cleared.interruption_mode,
+        attention_budget_remaining=cleared.attention_budget_remaining,
+    )
+    return replace(
+        cleared,
+        observer_confidence=assessment.observer_confidence,
+        salience_level=assessment.salience_level,
+        salience_reason=assessment.salience_reason,
+        interruption_cost=assessment.interruption_cost,
+    )
+
+
 class ContextManager:
     def __init__(self) -> None:
         self._context = CurrentContext()
@@ -125,25 +173,43 @@ class ContextManager:
         owner_session_id: str | None = None,
         service_id: str | None = None,
     ) -> CurrentContext:
-        """Return a snapshot without allowing an unscoped caller to see goals."""
+        """Return a snapshot without allowing an unscoped caller to see goals.
+
+        While ``seraph.observer.v1`` is blocked (#1360) the snapshot read is the
+        neutral one (``_observer_inactive``) even before a blocked refresh has
+        run, so chat turns that only read never see pre-block observations. The
+        check is synchronous and in memory (the adapters module's own gate
+        object, no registry), and this read stores and writes nothing.
+        """
         key = self._scope_key(
             owner_principal_id=owner_principal_id,
             owner_session_id=owner_session_id,
             service_id=service_id,
         )
         if key is None:
-            return self._context
-        scoped = self._scoped_contexts.get(key)
-        if scoped is not None:
-            return scoped
-        # A scoped refresh may not have completed yet. Preserve harmless
-        # operator state, but never carry an unrelated goal summary forward.
-        return replace(
-            self._context,
-            active_goals_summary="",
-            data_quality="degraded",
-            data_quality_reason="unscoped_fallback",
-        )
+            context = self._context
+        else:
+            scoped = self._scoped_contexts.get(key)
+            if scoped is not None:
+                context = scoped
+            else:
+                # A scoped refresh may not have completed yet. Preserve harmless
+                # operator state, but never carry an unrelated goal summary forward.
+                context = replace(
+                    self._context,
+                    active_goals_summary="",
+                    data_quality="degraded",
+                    data_quality_reason="unscoped_fallback",
+                )
+        if (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
+            return context
+        from src.runtime_plugins.adapters import adapter_gate
+        from src.runtime_plugins.ownership import OBSERVER_DOMAIN
+
+        block = adapter_gate.check(OBSERVER_DOMAIN)
+        if block is None:
+            return context
+        return _observer_inactive(context, f"{_INACTIVE_PREFIX}{block.reason}")
 
     def is_daemon_connected(
         self,
@@ -175,7 +241,41 @@ class ContextManager:
         Preserves externally-managed fields (screen_context, last_interaction).
         Each source is wrapped in try/except so one failure doesn't block others.
         After gathering sources, derives user state and checks for transitions.
+
+        Runs only while ``seraph.observer.v1`` is active (#1360). Otherwise it
+        gathers nothing, records the visible block and fails closed: every
+        stored snapshot is neutralised (``_observer_inactive``) and the
+        caller's scope is returned, so no caller or later ``get_context`` read
+        sees source-derived data from before the block.
         """
+        from src.runtime_plugins.adapters import CONTEXT_REFRESH_STATUS_KEY, refuse_observer_owner
+
+        refusal = await refuse_observer_owner(CONTEXT_REFRESH_STATUS_KEY)
+        if refusal is not None:
+            async with self._lock:
+                reason = f"{_INACTIVE_PREFIX}{refusal.reason}"
+                self._context = _observer_inactive(self._context, reason)
+                self._scoped_contexts = {
+                    key: _observer_inactive(scoped, reason) for key, scoped in self._scoped_contexts.items()
+                }
+                scope_key = self._scope_key(
+                    owner_principal_id=owner_principal_id,
+                    owner_session_id=owner_session_id,
+                    service_id=service_id,
+                )
+                if scope_key is not None and scope_key not in self._scoped_contexts:
+                    # Like an admitted scoped refresh, this scope now holds its own (neutral) snapshot;
+                    # the unscoped fallback already drops another scope's goals.
+                    self._scoped_contexts[scope_key] = _observer_inactive(self.get_context(
+                        owner_principal_id=owner_principal_id,
+                        owner_session_id=owner_session_id,
+                        service_id=service_id,
+                    ), reason)
+                return self.get_context(
+                    owner_principal_id=owner_principal_id,
+                    owner_session_id=owner_session_id,
+                    service_id=service_id,
+                )
         try:
             async with self._lock:
                 scope_key = self._scope_key(
@@ -305,16 +405,20 @@ class ContextManager:
                     interruption_cost=assessment.interruption_cost,
                 )
                 observer_transition_count = 0
-                try:
-                    from src.memory.observer_episodes import record_observer_transition_episodes
+                # #1360 review B2: the first admitted refresh after a block compares against the
+                # neutral snapshot, so every difference is the block itself, not an observed change.
+                # No transition episode is written for it; the next admitted refresh compares live data.
+                if not (old.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
+                    try:
+                        from src.memory.observer_episodes import record_observer_transition_episodes
 
-                    observer_transition_count = await record_observer_transition_episodes(
-                        old_context=old,
-                        new_context=new_context,
-                        active_project=active_project,
-                    )
-                except Exception:
-                    logger.debug("Failed to persist observer transition episodes", exc_info=True)
+                        observer_transition_count = await record_observer_transition_episodes(
+                            old_context=old,
+                            new_context=new_context,
+                            active_project=active_project,
+                        )
+                    except Exception:
+                        logger.debug("Failed to persist observer transition episodes", exc_info=True)
 
                 triggered_bundle_delivery = False
 

@@ -377,14 +377,28 @@ OWNERS = (*OWNERS,
            "src.workflows.selected_context_runtime:upload": "background_task thread",
            "src.workflows.selected_context_runtime:discard": "thread",
            "src.workflows.selected_context_runtime:inspect": "thread"}),
-    # Owned, NOT YET GATED (#1360): these run whatever seraph.observer.v1's state
-    # (a headless or degraded boot still runs them): the calendar context source
-    # (gather_calendar), ContextManager.refresh and the lifespan's context-manager
-    # refresh and mode-loading steps, and the screen retention job (screen_cleanup).
+    # Gated (#1360, ``adapters.refuse_observer_owner``): no consent of their own,
+    # so only the domain decides. While seraph.observer.v1 is not active the
+    # context refresh gathers nothing and neutralises every stored snapshot
+    # (no time, calendar, git or screen data; stale, confidence degraded),
+    # and the calendar context source returns no events; each records its block
+    # (``observer:context_refresh`` / ``observer:calendar_context``) and the next
+    # admitted run clears it. The calendar source also contacts Google only while
+    # the seraph.calendar.v1 seam admits it. The lifespan's initial refresh runs
+    # after the adapter gate and every capability seam attached.
     *_owned("seraph.observer.v1", "seraph-edge", {
            "src.observer.sources.calendar_source:gather_calendar": "thread",
            "src.observer.manager:ContextManager.refresh": "background_task",
-           f"{_LS}context_manager.refresh]": "lifespan_step",
+           f"{_LS}context_manager.refresh]": "lifespan_step"}),
+    # Owned, deliberately NOT gated (#1360):
+    # * the lifespan's context-manager mode-loading steps restore the operator's
+    #   persisted interruption, capture, tool, MCP and approval policy; skipping
+    #   them on a blocked domain would silently widen tool/MCP policy to "full"
+    #   and approvals to "high_risk" (fail open), so they always run;
+    # * the screen retention job only deletes data that already exists
+    #   (observations past retention, capture files past age or size): deleting
+    #   data never depends on a plugin. Its receipt names the domain's block.
+    *_owned("seraph.observer.v1", "seraph-edge", {
            **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
               for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")},
            f"{_JOB}screen_cleanup]": "scheduler_job",
@@ -555,7 +569,8 @@ OWNERS = (*OWNERS,
     # references. The meeting-prep source read (dispatch) and the due-event
     # observation (scheduler) keep their rows in their own domains and are
     # admitted by this seam at their own commits (#1385). The observer's
-    # calendar context reads are #1360's.
+    # calendar context source keeps its observer owner and contacts Google only
+    # while this seam admits it (#1360).
     *_owned("seraph.calendar.v1", _CAP, {
         **{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
             "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},

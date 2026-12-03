@@ -903,11 +903,6 @@ async def _lifespan_services(app: FastAPI):
         with current_task_service():
             from src.guardian.goal_discovery import current_goal_discovery
             async with current_goal_discovery():
-                try:
-                    from src.observer.manager import context_manager
-                    await context_manager.refresh()
-                except Exception:
-                    logging.getLogger(__name__).warning("Initial context refresh failed", exc_info=True)
                 # #1327: the browser runtime is the seraph.browser.v1 capability seam's
                 # provider; the seam activates it below, after the interface domains.
                 from src.runtime_plugins.browser_seam import browser_seam
@@ -1070,6 +1065,15 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("GitHub capability seam unavailable")
+                    # #1360: the initial observer context refresh runs once the adapter gate and
+                    # every capability seam have attached, so seraph.observer.v1 (and, for the
+                    # calendar context source, seraph.calendar.v1) decide it; it is never
+                    # refused by a boot window. A blocked domain records its visible block.
+                    try:
+                        from src.observer.manager import context_manager
+                        await context_manager.refresh()
+                    except Exception:
+                        logging.getLogger(__name__).warning("Initial context refresh failed", exc_info=True)
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate

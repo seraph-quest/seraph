@@ -141,6 +141,95 @@ describe("onboarding acknowledgement", () => {
   });
 });
 
+describe("blocked interface close (#1352)", () => {
+  it("does not reconnect on its own after a 1013 interface_blocked close; Reconnect opens one connection", async () => {
+    vi.useFakeTimers();
+    const instances: MockWebSocket[] = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        instances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+    const { INTERFACE_DOMAIN_BLOCKED_EVENT, requestInterfaceDomainRetry } = await import("../lib/interfaceDomainBlock");
+    const announced: string[] = [];
+    const onBlock = (event: Event) => announced.push((event as CustomEvent<{ domain: string }>).detail.domain);
+    window.addEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+    const store = await import("../stores/chatStore");
+    const original = store.useChatStore.getState();
+    store.useChatStore.setState({
+      fetchProfile: vi.fn(async () => {}),
+      fetchToolRegistry: vi.fn(async () => {}),
+      restoreLastSession: vi.fn(async () => {}),
+    });
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      const { unmount } = renderHook(() => useWebSocket());
+      await act(async () => {
+        instances[0].readyState = MockWebSocket.OPEN;
+        instances[0].onopen?.();
+      });
+      // The open socket is closed because its interface domain left ready.
+      await act(async () => {
+        instances[0].readyState = MockWebSocket.CLOSED;
+        instances[0].onclose?.({ code: 1013, reason: "interface_blocked" });
+      });
+      expect(announced).toEqual(["seraph.websocket.v1"]);
+      await act(async () => {
+        vi.advanceTimersByTime(10 * 60_000);
+      });
+      expect(instances).toHaveLength(1);
+      // The operator's Reconnect: exactly one new connection.
+      await act(async () => {
+        requestInterfaceDomainRetry("seraph.websocket.v1");
+        requestInterfaceDomainRetry("seraph.websocket.v1");
+      });
+      expect(instances).toHaveLength(2);
+      // Still blocked: closed again, announced again, and again no automatic retry.
+      await act(async () => {
+        instances[1].readyState = MockWebSocket.OPEN;
+        instances[1].onopen?.();
+        instances[1].readyState = MockWebSocket.CLOSED;
+        instances[1].onclose?.({ code: 1013, reason: "interface_blocked" });
+        vi.advanceTimersByTime(10 * 60_000);
+      });
+      expect(announced).toEqual(["seraph.websocket.v1", "seraph.websocket.v1"]);
+      expect(instances).toHaveLength(2);
+      // Any other close keeps the bounded backoff reconnect.
+      await act(async () => {
+        requestInterfaceDomainRetry("seraph.websocket.v1");
+      });
+      expect(instances).toHaveLength(3);
+      await act(async () => {
+        instances[2].readyState = MockWebSocket.CLOSED;
+        instances[2].onclose?.({ code: 1006, reason: "" });
+        vi.advanceTimersByTime(WS_RECONNECT_DELAY_MS);
+      });
+      expect(instances).toHaveLength(4);
+      unmount();
+    } finally {
+      window.removeEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+      store.useChatStore.setState({
+        fetchProfile: original.fetchProfile,
+        fetchToolRegistry: original.fetchToolRegistry,
+        restoreLastSession: original.restoreLastSession,
+      });
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("exponential backoff logic", () => {
   const WS_BACKOFF_MAX_MS = 30_000;
 

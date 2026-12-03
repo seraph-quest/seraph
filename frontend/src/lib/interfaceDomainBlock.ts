@@ -12,6 +12,13 @@
 export const INTERFACE_DOMAINS = ["seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"] as const;
 export type InterfaceDomain = (typeof INTERFACE_DOMAINS)[number];
 export const INTERFACE_DOMAIN_BLOCKED_EVENT = "seraph:interface-domain-blocked";
+/**
+ * The operator asks a blocked interface to be tried again (#1352). A blocked
+ * WebSocket close (1013 `interface_blocked`, `automatic_retry: false`) never
+ * schedules a reconnect on its own; this event, sent by the banner's
+ * Reconnect action, opens exactly one new connection.
+ */
+export const INTERFACE_DOMAIN_RETRY_EVENT = "seraph:interface-domain-retry";
 
 export interface InterfaceDomainBlock {
   domain: InterfaceDomain;
@@ -90,4 +97,10 @@ export function announceWebSocketClose(code: number, reason: string): boolean {
     window.dispatchEvent(new CustomEvent<InterfaceDomainBlock>(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block }));
   }
   return block !== null;
+}
+
+/** Ask for one new attempt at a blocked interface (the banner's Reconnect action). */
+export function requestInterfaceDomainRetry(domain: InterfaceDomain): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<InterfaceDomain>(INTERFACE_DOMAIN_RETRY_EVENT, { detail: domain }));
 }

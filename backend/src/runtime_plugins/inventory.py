@@ -379,7 +379,8 @@ OWNERS = (*OWNERS,
            "src.workflows.selected_context_runtime:inspect": "thread"}),
     # Gated (#1360, ``adapters.refuse_observer_owner``): no consent of their own,
     # so only the domain decides. While seraph.observer.v1 is not active the
-    # context refresh gathers nothing and returns the last snapshot marked stale,
+    # context refresh gathers nothing and neutralises every stored snapshot
+    # (no time, calendar, git or screen data; stale, confidence degraded),
     # and the calendar context source returns no events; each records its block
     # (``observer:context_refresh`` / ``observer:calendar_context``) and the next
     # admitted run clears it. The calendar source also contacts Google only while

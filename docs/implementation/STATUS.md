@@ -580,8 +580,9 @@ scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
 reports `adapter_runtime`, and Settings lists each adapter that is not running
 with its fix. The #1205 inventory rows for these adapters are owned. Since
 #1360 the observer's context refresh and calendar context source run only
-while `seraph.observer.v1` is active (otherwise the refresh returns the last
-snapshot marked stale and the source returns no events, each recording a
+while `seraph.observer.v1` is active (otherwise the refresh fails closed,
+neutralising every stored snapshot's time, calendar, git and screen data, and
+the source returns no events, each recording a
 visible `background_job_status` block that the next admitted run clears), and
 the calendar source contacts Google only while the calendar seam admits it.
 The screen retention job (it only deletes existing data) and the lifespan's

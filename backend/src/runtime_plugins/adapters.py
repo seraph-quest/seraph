@@ -74,7 +74,10 @@ them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
 * ``ContextManager.refresh`` (every caller: the lifespan's initial refresh, the
   guardian state, the observer route and the briefing, review, goal-check and
   calendar-scan jobs) gathers no source while the domain is not active. It
-  returns the scope's last snapshot marked ``stale`` with the block reason and
+  fails closed: every stored snapshot (so every later ``get_context`` read,
+  delivery included) and the returned one drop their observation-derived
+  fields (time, calendar, git, active project, screen) and are marked
+  ``stale`` with confidence ``degraded``; operator and policy fields stay. It
   records the block under ``observer:context_refresh``;
 * the calendar context source ``gather_calendar`` likewise, under
   ``observer:calendar_context``; it also contacts Google only while the

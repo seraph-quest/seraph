@@ -1927,10 +1927,21 @@ owners have no consent of their own, so only the domain decides them
 - `ContextManager.refresh`, for every caller (the lifespan's initial refresh,
   the guardian state, `/api/observer/*`, and the daily briefing, evening
   review, goal check and `calendar_scan` jobs). While the domain is not active
-  it gathers no source and stores nothing; it returns the scope's last
-  snapshot marked `data_quality: stale` with
-  `data_quality_reason: observer_inactive:<reason>`, so chat and the jobs keep
-  working on stale context.
+  it gathers no source and fails closed. Every stored snapshot, so every later
+  `get_context()` read (delivery included), and the one it returns lose their
+  observation-derived fields: time and day become `unknown`, and there are no
+  events, current event, git activity, active project or screen content. They
+  are marked `data_quality: stale` with
+  `data_quality_reason: observer_inactive:<reason>`, and confidence is
+  `degraded`. Operator and policy fields (the policy, interruption and capture
+  modes, the attention budget, the user state, the scope's goals) are kept.
+  `to_prompt_block()` says the observer is inactive. Chat and the jobs keep
+  running without observations: `calendar_scan` skips with reason
+  `observer_inactive`, and the briefing and evening review see no events.
+  While blocked, nothing derives user-state transitions, so a bundle queued for
+  the end of a blocked state is not delivered and the attention budget's daily
+  reset does not run; both resume with the next admitted refresh. Screen
+  context returns when the daemon next posts.
 - The calendar context source `gather_calendar` returns no events, marked
   degraded. It also contacts Google only while the `seraph.calendar.v1` seam
   admits Calendar contact, checked through `calendar_seam.evaluate()` right

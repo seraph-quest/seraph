@@ -82,6 +82,12 @@ class CurrentContext:
             f"Time: {self.time_of_day} ({self.day_of_week})",
             f"Working hours: {'yes' if self.is_working_hours else 'no'}",
         ]
+        if (self.data_quality_reason or "").startswith("observer_inactive:"):
+            # #1360: the observer is blocked, so there is no live time, calendar, git or screen context.
+            lines.append(
+                "Observer: inactive "
+                f"({self.data_quality_reason.split(':', 1)[1]}); no live time, calendar, git or screen context"
+            )
 
         if self.current_event:
             lines.append(f"Current event: {self.current_event}")

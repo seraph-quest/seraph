@@ -13,6 +13,7 @@ child is started, and nothing waits on time.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import inspect
 
@@ -93,6 +94,43 @@ def _recorded_events(monkeypatch):
     return events
 
 
+def _assert_neutralised(ctx, reason):
+    assert (ctx.data_quality, ctx.data_quality_reason) == ("stale", f"observer_inactive:{reason}")
+    assert (ctx.time_of_day, ctx.day_of_week, ctx.is_working_hours) == ("unknown", "unknown", False)
+    assert (ctx.upcoming_events, ctx.current_event, ctx.recent_git_activity) == ([], None, None)
+    assert (ctx.active_project, ctx.active_window, ctx.screen_context) == (None, None, None)
+    assert ctx.observer_confidence == "degraded"  # the lowest
+    assert ctx.salience_reason != "upcoming_event" and ctx.salience_reason != "current_event"
+    block = ctx.to_prompt_block()
+    assert "Upcoming events" not in block and "Standup" not in block
+    assert f"Observer: inactive ({reason})" in block
+
+
+async def _admitted_context_with_a_soon_event(monkeypatch):
+    """One admitted refresh holding an event 10 minutes out, then the observer's Cordis child is lost."""
+    soon = (datetime.now() + timedelta(minutes=10)).isoformat()
+    calls: list[str] = []
+
+    async def calendar(**_kwargs):
+        calls.append("calendar")
+        return {"upcoming_events": [{"summary": "Standup", "start": soon}], "current_event": None}
+
+    async def time(**_kwargs):
+        calls.append("time")
+        return {"time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True}
+    monkeypatch.setattr(manager_module, "_active_observer_definitions",
+                        lambda: [("time", "time"), ("calendar", "calendar")])
+    monkeypatch.setattr(manager_module, "_OBSERVER_SOURCE_RUNNERS", {"time": time, "calendar": calendar})
+    mgr = ContextManager()
+    mgr.update_approval_mode("always")
+    mgr.update_tool_policy_mode("safe")
+    admitted = await mgr.refresh()  # the gate is not attached yet: admitted
+    assert admitted.upcoming_events and admitted.salience_reason == "upcoming_event"
+    monkeypatch.setattr(manager_module, "context_manager", mgr)
+    await _attach_lost_cordis_child()
+    return mgr, calls
+
+
 # ------------------------------------------------------------------ ContextManager.refresh
 
 @pytest.mark.asyncio
@@ -121,12 +159,11 @@ async def test_a_blocked_observer_skips_the_refresh_visibly_and_the_next_admitte
     await _attach_lost_cordis_child()
     for _ in range(3):
         skipped = await mgr.refresh()
-    # No source ran; the last snapshot comes back marked stale with the reason, and is not stored.
+    # No source ran, and it fails closed: the returned and the stored snapshot both drop every
+    # observation-derived field (review B1 on #1394), so no later get_context() read claims "good".
     assert calls == ["time", "calendar"]
-    assert skipped.upcoming_events == [{"summary": "Standup"}] and skipped.time_of_day == "morning"
-    assert (skipped.data_quality, skipped.data_quality_reason) == (
-        "stale", "observer_inactive:cordis_boot_proof_missing")
-    assert mgr.get_context().data_quality == "good"
+    for ctx in (skipped, mgr.get_context()):
+        _assert_neutralised(ctx, "cordis_boot_proof_missing")
     row = await job_status.status_row(CONTEXT_REFRESH_STATUS_KEY)
     assert (row["state"], row["reason"], row["source"]) == ("blocked", "cordis_boot_proof_missing", "adapter")
     assert f"/api/runtime/composition/domains/{OBSERVER_DOMAIN}/owner" in row["recovery"]
@@ -137,6 +174,11 @@ async def test_a_blocked_observer_skips_the_refresh_visibly_and_the_next_admitte
     await _roll_observer_back_to_legacy()
     refreshed = await mgr.refresh()
     assert calls == ["time", "calendar"] * 2 and refreshed.data_quality == "good"
+    # The admitted refresh restores normal data, in what it returns and in what it stores.
+    for ctx in (refreshed, mgr.get_context()):
+        assert (ctx.time_of_day, ctx.upcoming_events, ctx.observer_confidence) == (
+            "morning", [{"summary": "Standup"}], "grounded")
+        assert "Observer: inactive" not in ctx.to_prompt_block()
     row = await job_status.status_row(CONTEXT_REFRESH_STATUS_KEY)
     assert (row["state"], row["reason"], row["recovery"]) == ("ok", "", None)
     assert len(events) == 1
@@ -151,6 +193,78 @@ async def test_a_scoped_refresh_never_returns_another_scopes_goals_while_blocked
     ctx = await mgr.refresh(owner_principal_id="principal", owner_session_id="session")
     assert ctx.active_goals_summary == ""
     assert (ctx.data_quality, ctx.data_quality_reason) == ("stale", "observer_inactive:cordis_boot_proof_missing")
+
+
+@pytest.mark.asyncio
+async def test_calendar_scan_sends_no_alert_from_a_stale_snapshot_while_the_observer_is_blocked(monkeypatch):
+    mgr, calls = await _admitted_context_with_a_soon_event(monkeypatch)
+    delivered: list[str] = []
+
+    async def deliver(message, **_kwargs):
+        delivered.append(message.content)
+    import src.observer.delivery as delivery
+    monkeypatch.setattr(delivery, "deliver_or_queue", deliver)
+    from src.scheduler.jobs import calendar_scan
+    events: list[dict] = []
+
+    async def record(**kwargs):
+        events.append(kwargs)
+    monkeypatch.setattr(calendar_scan, "log_scheduler_job_event", record)
+    await calendar_scan.run_calendar_scan()
+    assert calls == ["time", "calendar"]  # only the admitted refresh gathered
+    assert delivered == []
+    assert [(item["outcome"], item["details"]["reason"], item["details"]["observer_reason"]) for item in events] == [
+        ("skipped", "observer_inactive", "cordis_boot_proof_missing")]
+    # What delivery and every other reader see afterwards is neutralised too.
+    _assert_neutralised(mgr.get_context(), "cordis_boot_proof_missing")
+
+    # Admitted again: the scan sees the live event and alerts.
+    await _roll_observer_back_to_legacy()
+    await calendar_scan.run_calendar_scan()
+    assert calls == ["time", "calendar"] * 2
+    assert len(delivered) == 1 and "Standup" in delivered[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mocked_canonical_inference_context")
+async def test_briefing_and_guardian_inputs_carry_no_stale_observations_while_blocked(monkeypatch):
+    mgr, _calls = await _admitted_context_with_a_soon_event(monkeypatch)
+    # The daily briefing's prompt: captured at the inference boundary, which then times out (no call made).
+    from src.scheduler.jobs import daily_briefing
+    from src.memory.hybrid_retrieval import HybridMemoryRetrievalResult
+    prompts: list[str] = []
+
+    def guardian_completion_fn(_name, _fn):
+        async def complete(*, messages, **_kwargs):
+            prompts.append(messages[0]["content"])
+            raise asyncio.TimeoutError
+        return complete
+
+    async def no_memories(*_args, **_kwargs):
+        return HybridMemoryRetrievalResult(context="", buckets={}, degraded=False, hits=(), diagnostics=())
+
+    async def ignore(**_kwargs):
+        return None
+    monkeypatch.setattr(daily_briefing, "guardian_completion_fn", guardian_completion_fn)
+    monkeypatch.setattr(daily_briefing, "retrieve_hybrid_memory", no_memories)
+    monkeypatch.setattr(daily_briefing, "log_scheduler_job_event", ignore)
+    monkeypatch.setattr("src.memory.soul.read_soul", lambda: "# Soul")
+    await daily_briefing.run_daily_briefing()
+    assert len(prompts) == 1
+    assert "Standup" not in prompts[0] and "No events scheduled." in prompts[0]
+    assert "Observer: inactive (cordis_boot_proof_missing)" in prompts[0]
+    assert "Time: unknown (unknown)" in prompts[0]
+
+    # The guardian state's observer input, refreshed (scoped) and read (unscoped and scoped).
+    scope = {"owner_principal_id": "principal", "owner_session_id": "session"}
+    for ctx in (await mgr.refresh(**scope), mgr.get_context(**scope), mgr.get_context(),
+                await mgr.refresh(service_id="guardian")):
+        assert (ctx.data_quality, ctx.upcoming_events, ctx.current_event, ctx.time_of_day) == (
+            "stale", [], None, "unknown")
+        assert ctx.observer_confidence == "degraded" and "Standup" not in ctx.to_prompt_block()
+    # Operator policy is never neutralised.
+    stored = mgr.get_context()
+    assert (stored.approval_mode, stored.tool_policy_mode) == ("always", "safe")
 
 
 @pytest.mark.asyncio

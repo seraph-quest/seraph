@@ -31,6 +31,19 @@ async def run_calendar_scan() -> None:
         from src.observer.manager import context_manager
         ctx = await context_manager.refresh()
 
+        if (ctx.data_quality_reason or "").startswith("observer_inactive:"):
+            # #1360: the observer is blocked; the refresh recorded the block and holds no events.
+            await log_scheduler_job_event(
+                job_name="calendar_scan",
+                outcome="skipped",
+                details={
+                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "reason": "observer_inactive",
+                    "observer_reason": ctx.data_quality_reason.split(":", 1)[1],
+                },
+            )
+            return
+
         if not ctx.upcoming_events:
             logger.debug("calendar_scan: no upcoming events")
             await log_scheduler_job_event(

@@ -93,6 +93,51 @@ def _active_observer_definitions() -> list[tuple[str, str]]:
     ]
 
 
+def _observer_inactive(context: CurrentContext, reason: str) -> CurrentContext:
+    """``context`` with every observation-derived field neutralised while the observer is blocked (#1360).
+
+    Time, calendar, git, the active project and screen content are cleared to
+    their unknown or empty values, and the assessment is re-derived from those
+    cleared inputs with ``data_quality: stale`` (so confidence is ``degraded``,
+    the lowest). Operator and policy fields (the policy, interruption and
+    capture modes, the attention budget, the last interaction), the user state
+    and the scope's goals summary are kept. Nothing is fetched.
+    """
+    cleared = replace(
+        context,
+        time_of_day="unknown",
+        day_of_week="unknown",
+        is_working_hours=False,
+        upcoming_events=[],
+        current_event=None,
+        recent_git_activity=None,
+        active_project=None,
+        active_window=None,
+        screen_context=None,
+        data_quality="stale",
+        data_quality_reason=reason,
+    )
+    assessment = derive_observer_assessment(
+        current_event=None,
+        upcoming_events=[],
+        recent_git_activity=None,
+        active_goals_summary=cleared.active_goals_summary,
+        active_window=None,
+        screen_context=None,
+        data_quality="stale",
+        user_state=cleared.user_state,
+        interruption_mode=cleared.interruption_mode,
+        attention_budget_remaining=cleared.attention_budget_remaining,
+    )
+    return replace(
+        cleared,
+        observer_confidence=assessment.observer_confidence,
+        salience_level=assessment.salience_level,
+        salience_reason=assessment.salience_reason,
+        interruption_cost=assessment.interruption_cost,
+    )
+
+
 class ContextManager:
     def __init__(self) -> None:
         self._context = CurrentContext()
@@ -177,22 +222,39 @@ class ContextManager:
         After gathering sources, derives user state and checks for transitions.
 
         Runs only while ``seraph.observer.v1`` is active (#1360). Otherwise it
-        gathers nothing, records the visible block and returns this scope's
-        last snapshot marked ``stale`` with the reason; nothing is stored.
+        gathers nothing, records the visible block and fails closed: every
+        stored snapshot is neutralised (``_observer_inactive``) and the
+        caller's scope is returned, so no caller or later ``get_context`` read
+        sees source-derived data from before the block.
         """
         from src.runtime_plugins.adapters import CONTEXT_REFRESH_STATUS_KEY, refuse_observer_owner
 
         refusal = await refuse_observer_owner(CONTEXT_REFRESH_STATUS_KEY)
         if refusal is not None:
-            return replace(
-                self.get_context(
+            async with self._lock:
+                reason = f"observer_inactive:{refusal.reason}"
+                self._context = _observer_inactive(self._context, reason)
+                self._scoped_contexts = {
+                    key: _observer_inactive(scoped, reason) for key, scoped in self._scoped_contexts.items()
+                }
+                scope_key = self._scope_key(
                     owner_principal_id=owner_principal_id,
                     owner_session_id=owner_session_id,
                     service_id=service_id,
-                ),
-                data_quality="stale",
-                data_quality_reason=f"observer_inactive:{refusal.reason}",
-            )
+                )
+                if scope_key is not None and scope_key not in self._scoped_contexts:
+                    # Like an admitted scoped refresh, this scope now holds its own (neutral) snapshot;
+                    # the unscoped fallback already drops another scope's goals.
+                    self._scoped_contexts[scope_key] = _observer_inactive(self.get_context(
+                        owner_principal_id=owner_principal_id,
+                        owner_session_id=owner_session_id,
+                        service_id=service_id,
+                    ), reason)
+                return self.get_context(
+                    owner_principal_id=owner_principal_id,
+                    owner_session_id=owner_session_id,
+                    service_id=service_id,
+                )
         try:
             async with self._lock:
                 scope_key = self._scope_key(

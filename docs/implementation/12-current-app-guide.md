@@ -1237,9 +1237,12 @@ ends with the gate reopened (a passing resume, or an abort while draining),
 each recorded boot is restarted once through the host's normal start path
 (`CordisHost.restart_deferred`), so it sends fresh reports and gets facade
 receipts for its new boot nonce. If the window had already ended, the restart
-is scheduled at once. The restart runs only if the host is still that blocked
-boot (same nonce and reason, clean cleanup); a host stopped, restarted, fenced
-or shut down since is left alone. There is no retry loop and no timer. A
+is scheduled at once, but only when that window left the gate open. The
+restart runs only if the host is still that blocked boot (same nonce and
+reason, clean cleanup) and, checked under the host's lifecycle lock, still has
+the provider sources that boot had and a worker that is not shutting down; a
+host stopped, restarted, fenced or torn down since is left alone, so a restart
+never admits without its reports and facade answers. There is no retry loop and no timer. A
 failed resume leaves the boot blocked and typed, and a shutting-down worker
 refuses the handshake outright. A child that keeps running through the window
 keeps its facade receipts. In-process child restarts are not reachable on

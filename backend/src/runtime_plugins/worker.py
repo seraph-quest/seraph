@@ -57,6 +57,7 @@ import logging
 import os
 from pathlib import Path
 import stat
+import weakref
 
 from src.db.engine import close_db, init_db
 
@@ -375,11 +376,12 @@ class ProviderWorker:
         # Maintenance windows opened so far: a provider handshake (reports, then facade
         # activation) must see one unchanged count from its reports to its activation (#1344).
         self._maintenance_windows = 0
-        # The window count each host's in-flight handshake reported under.
-        self._handshake_windows: dict = {}
+        # (boot nonce, window count) each host's in-flight handshake reported under. Weak:
+        # the worker never keeps a host alive.
+        self._handshake_windows: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         # Hosts whose boot handshake met a window, with that boot's nonce: restarted once,
         # through the normal start path, when the window ends with the gate open (#1344).
-        self._deferred_hosts: dict = {}
+        self._deferred_hosts: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._handshake_recovery: asyncio.Task | None = None
 
     # ---------------------------------------------------------------- lock
@@ -492,7 +494,9 @@ class ProviderWorker:
             if not self._activated or self._closed:
                 return []
             reported = self._handshake_windows.pop(host, None)
-            if self._maintenance is not None or (reported is not None and reported != self._maintenance_windows):
+            if reported is not None and reported[0] != getattr(host, "boot_nonce", None):
+                reported = None  # left by an earlier boot that failed before activation
+            if self._maintenance is not None or (reported is not None and reported[1] != self._maintenance_windows):
                 # A window is open, or opened after this boot's reports: never activate on
                 # stale reports. The boot is refused and restarted when the window ends.
                 self._defer_handshake(host)
@@ -634,7 +638,7 @@ class ProviderWorker:
             if self._maintenance is not None or (expected is not None and expected != self._maintenance_windows):
                 self._defer_handshake(host)
             if record and host is not None:
-                self._handshake_windows[host] = self._maintenance_windows
+                self._handshake_windows[host] = (getattr(host, "boot_nonce", None), self._maintenance_windows)
             return self._maintenance_windows
 
     def _defer_handshake(self, host):
@@ -642,32 +646,40 @@ class ProviderWorker:
 
         Called under the status lock. If the window already ended (it opened and
         closed during this boot's handshake), the trigger has happened: the
-        restart is scheduled now.
+        restart is scheduled now, but only if that window left the gate open; a
+        failed resume keeps the boot blocked and typed, as when it ends later.
         """
+        from src.db.engine import state_gate
         from .bridge import ProviderHandshakeDeferred
         if host is not None:
+            self._handshake_windows.pop(host, None)
             self._deferred_hosts[host] = getattr(host, "boot_nonce", None)
-            if self._maintenance is None:
+            if self._maintenance is None and state_gate()[0] == "active":
                 self._schedule_handshake_recovery(self._take_deferred_hosts())
         raise ProviderHandshakeDeferred()
 
     def _take_deferred_hosts(self) -> dict:
-        deferred, self._deferred_hosts = self._deferred_hosts, {}
+        deferred = dict(self._deferred_hosts)
+        self._deferred_hosts.clear()
         return deferred
+
+    def _may_restart(self) -> bool:
+        return not (self._closed or self._shutting_down)
 
     def _schedule_handshake_recovery(self, deferred: dict) -> None:
         from src.utils.background import track_task
-        if deferred and not (self._closed or self._shutting_down):
+        if deferred and self._may_restart():
             self._handshake_recovery = track_task(self._recover_deferred_hosts(deferred),
                                                   name="provider-handshake-recovery")
 
     async def _recover_deferred_hosts(self, deferred: dict) -> None:
         """One restart per deferred boot, through the host's normal start path; no retry loop."""
         for host, boot_nonce in deferred.items():
-            if self._closed or self._shutting_down:
+            if not self._may_restart():
                 return
             try:
-                started = await host.restart_deferred(boot_nonce)
+                # The host re-checks this (and its sources) under its own lifecycle lock.
+                started = await host.restart_deferred(boot_nonce, may_start=self._may_restart)
             except Exception:  # noqa: BLE001 - the host's own state and reason report the outcome
                 logger.exception("Deferred Cordis runtime restart failed")
                 continue

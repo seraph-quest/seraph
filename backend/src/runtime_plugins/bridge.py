@@ -132,6 +132,8 @@ class CordisHost:
         self.facade_activation_source: Any = None
         # Facade domains this boot activated: deactivated (best effort) at stop.
         self._facade_activations: dict[str, dict[str, Any]] = {}
+        # (reports source set, activation source set) for the current boot (#1344).
+        self._boot_sources: tuple[bool, bool] = (False, False)
 
     @property
     def admitting(self) -> bool:
@@ -205,19 +207,28 @@ class CordisHost:
         async with self._lifecycle_lock:
             return await self._start_locked()
 
-    async def restart_deferred(self, boot_nonce: str | None) -> bool:
+    async def restart_deferred(self, boot_nonce: str | None, *, may_start: Any = None) -> bool:
         """Start again through the normal start path, only for the boot the worker deferred (#1344).
 
         Keyed to identity, never to time: the host must still be the blocked boot
         whose provider handshake met the maintenance window (same boot nonce, same
         typed reason). A host that was stopped, restarted, fenced or left with
-        unknown cleanup since is not touched.
+        unknown cleanup since is not touched. Under the lifecycle lock (so a
+        teardown that ran while this waited is seen), the provider sources the
+        deferred boot had must still be set and ``may_start`` (the owner's own
+        predicate, e.g. "not shutting down") must still hold: a restart never
+        becomes a boot that admits without its reports and facade answers.
         """
         if self._cleanup_task is not None and not self._cleanup_task.done():
             await asyncio.shield(self._cleanup_task)
         async with self._lifecycle_lock:
             if (boot_nonce is None or self.boot_nonce != boot_nonce or self.state != "blocked"
                     or self.reason != PROVIDER_HANDSHAKE_DEFERRED or self._cleanup_state != "clean"):
+                return False
+            if self._boot_sources != (self.provider_reports_source is not None,
+                                      self.facade_activation_source is not None):
+                return False
+            if may_start is not None and not may_start():
                 return False
             return await self._start_locked()
 
@@ -246,6 +257,8 @@ class CordisHost:
         # Read once per boot: a source cleared mid-start (shutdown) never turns this
         # boot into one that admits without its reports and facade answers.
         reports_source, activation_source = self.provider_reports_source, self.facade_activation_source
+        # Which sources this boot ran with: a deferred restart needs the same ones (#1344).
+        self._boot_sources = (reports_source is not None, activation_source is not None)
         self.state, self.reason = "starting", None
         self.boot_nonce = secrets.token_hex(32)
         self._provider_reports = {}

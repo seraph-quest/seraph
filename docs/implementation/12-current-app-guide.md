@@ -2593,8 +2593,11 @@ provider, gates no route and changes nothing for the operator.
   profile composes `{}`.
 - **Manifest:** `src/connectors/manifest.py` validates the closed
   `seraph-connector-manifest.v1` schema: closed auth kinds (`local_cli` only for
-  `github`), every capability scope declared and every declared scope used,
-  exact HTTPS egress hosts with no wildcard, a closed data-class vocabulary
+  `github`), every capability scope declared and every declared scope and
+  auth method used, exact HTTPS egress host names (no wildcard, no IP literal
+  in any notation since the top-level label must start with a letter, no
+  `localhost`), free text without control, format or bidi-override
+  characters, a closed data-class vocabulary
   (declared and used), closed grant selectors, and every send or write declares
   `effect: external_write`, `approval: exact`, `at_most_once: true` and a
   `readback` naming an `effect_readback` read. A manifest grants nothing.
@@ -2609,12 +2612,16 @@ provider, gates no route and changes nothing for the operator.
   (`connector_manifest_invalid`) or no longer matches its pinned digest
   (`connector_manifest_changed`). `profiles.compose_profile` accepts the patch
   row `seraph.connectors.v1#provider_<id>` (boolean, no env base layer) only for
-  a reviewed connector, and refuses any other with `connector_manifest_missing`
-  and the row id.
+  a reviewed connector that `profile.json` composes with a pinned digest. It
+  refuses a row for an unreviewed connector with `connector_manifest_missing`,
+  and one for a reviewed but uncomposed connector with
+  `connector_provider_not_composed`, each with the row id.
 - **Dump:** `./manage.sh -e dev composition dump` and
   `/api/runtime/composition/dump` carry a `connectors` block: id, manifest
-  digest, enabled and the layer that set it, capability ids, scopes and data
-  classes. It never carries a connection id, account, vault key or token.
+  digest, the manifest state (the dump re-checks the pinned digest: `valid`,
+  `changed`, `invalid` or `missing`, names shown only when `valid`), enabled
+  and the layer that set it, capability ids, scopes and data classes. It never
+  carries a connection id, account, vault key or token.
 
 Providers, connections, grants, admission, routes and the Accounts card are
 later slices.

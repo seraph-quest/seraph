@@ -48,12 +48,14 @@ def _scope(value: Any) -> str:
 def connector_facts(profile: dict[str, Any] | None, root: Path) -> list[dict[str, Any]] | None:
     """#1309: the composed connector providers from a validated reviewed profile; None when it is unknown.
 
-    Each manifest was already checked against its pinned digest when the
-    profile was validated; this reads only its fixed names.
+    The manifest is re-read here, so its digest is compared with the pinned
+    one again: a file changed since boot shows as ``changed`` and none of its
+    names are shown.
     """
     if profile is None:
         return None
-    from src.connectors.manifest import CONNECTOR_PROVIDERS, ConnectorManifestInvalid, load_manifest
+    from src.connectors.manifest import (CONNECTOR_PROVIDERS, MAX_MANIFEST_BYTES, ConnectorManifestInvalid,
+                                         load_manifest, manifest_digest)
     from .composition import CONNECTORS_PLUGIN
     spec = next((item for item in profile.get("plugins") or () if item.get("id") == CONNECTORS_PLUGIN), None)
     if spec is None:
@@ -61,13 +63,20 @@ def connector_facts(profile: dict[str, Any] | None, root: Path) -> list[dict[str
     facts = []
     for connector_id, digest in sorted(spec["config"]["providers"].items()):
         entry = CONNECTOR_PROVIDERS.get(connector_id)
-        summary = None
+        summary, state = None, "missing"
         if entry is not None:
             try:
-                summary = load_manifest((root / entry.manifest_path).read_bytes(), connector_id=connector_id).summary()
-            except (OSError, ConnectorManifestInvalid):
-                summary = None
-        facts.append({"connector_id": connector_id, "manifest_digest": digest,
+                data = (root / entry.manifest_path).read_bytes()[:MAX_MANIFEST_BYTES + 1]
+            except OSError:
+                data = None
+            if data is not None and manifest_digest(data) != digest:
+                state = "changed"
+            elif data is not None:
+                try:
+                    summary, state = load_manifest(data, connector_id=connector_id).summary(), "valid"
+                except ConnectorManifestInvalid:
+                    state = "invalid"
+        facts.append({"connector_id": connector_id, "manifest_digest": digest, "manifest_state": state,
                       "default_enabled": bool(entry is not None and entry.default_enabled), "manifest": summary})
     return facts
 
@@ -89,7 +98,7 @@ def _connectors_payload(facts: list[dict[str, Any]] | None,
         providers.append({
             "connector_id": _code(item["connector_id"]),
             "manifest_digest": _digest(item["manifest_digest"]),
-            "manifest_state": "valid" if item["manifest"] else "unavailable",
+            "manifest_state": _code(item["manifest_state"]),
             "enabled": enabled, "enabled_by": layer,
             "row_id": row_id if _code(item["connector_id"]) == item["connector_id"] else "redacted",
             "capabilities": [_code(value) for value in manifest.get("capabilities", ())],

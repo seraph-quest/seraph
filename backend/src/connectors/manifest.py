@@ -11,8 +11,10 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * ``provider_kind`` is ``native`` or ``mcp``; ``mcp_server`` auth exactly for ``mcp``;
 * auth kinds are a closed set; ``local_cli`` only for ``LOCAL_CLI_CONNECTORS``;
 * every scope a capability names is declared under its auth method, and every
-  declared scope is used (no unused scopes);
-* ``egress`` holds exact HTTPS host names: no wildcard, scheme, port or path;
+  declared scope and auth method is used (no unused scopes or auth methods);
+* ``egress`` holds exact HTTPS host names: no wildcard, scheme, port, path,
+  IP literal in any notation (the top-level label starts with a letter) or
+  ``localhost``;
 * data classes come from a closed vocabulary; every class a capability names is
   declared and every declared class is used;
 * a read has no effect or approval and picks grant selectors from a closed set;
@@ -20,7 +22,8 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * a send or write declares ``effect: external_write``, ``approval: exact``,
   ``at_most_once: true`` and a ``readback`` naming a read marked
   ``effect_readback``; a send without all four is refused;
-* free text is only ``display_name`` and each scope's ``why``, length-bounded.
+* free text is only ``display_name`` and each scope's ``why``, length-bounded,
+  with no control, format (bidi override) or separator characters.
 
 This module is pure: no I/O beyond reading the bytes it is handed, no clock,
 no network and no process-wide mutable state.
@@ -32,6 +35,7 @@ import hashlib
 import json
 import re
 from types import MappingProxyType
+import unicodedata
 from typing import Any, Mapping
 
 SCHEMA = "seraph-connector-manifest.v1"
@@ -67,7 +71,15 @@ _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _CAPABILITY_ID = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+\Z")
 _SCOPE = re.compile(r"[\x21-\x7e]{1,256}\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# The top-level label starts with a letter, so no numeric or hex IP form
+# (``127.0.0.0x1``, ``169.254.169.0xfe``) that getaddrinfo would resolve passes.
+_TOP_LABEL = re.compile(r"[a-z][a-z0-9-]*\Z")
+# Hosts that always resolve to this machine.
+_LOOPBACK_NAMES = frozenset({"localhost"})
+# Unicode categories refused in free text: C0/C1 controls (Cc), format characters
+# such as bidi overrides (Cf), line/paragraph separators, surrogates, private use
+# and unassigned code points.
+_REFUSED_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
 MAX_DISPLAY_NAME = 64
 MAX_WHY = 200
 MAX_ITEMS = 64
@@ -163,7 +175,8 @@ def _names(value: Any, pattern: re.Pattern[str], *, where: str, empty: bool = Tr
 
 
 def _text(value: Any, limit: int, *, where: str) -> str:
-    if type(value) is not str or not value.strip() or len(value) > limit or _CONTROL.search(value):
+    if (type(value) is not str or not value.strip() or len(value) > limit
+            or any(unicodedata.category(char) in _REFUSED_TEXT_CATEGORIES for char in value)):
         _fail(f"{where}_invalid")
     return value
 
@@ -175,8 +188,9 @@ def _host(value: Any) -> str:
         _fail("egress_wildcard")
     labels = value.split(".")
     if (len(value) > 253 or len(labels) < 2 or not all(_HOST_LABEL.fullmatch(label) for label in labels)
-            or labels[-1].isdigit()):
-        # Lowercase DNS names only: no scheme, port, path, user info or IP literal.
+            or not _TOP_LABEL.fullmatch(labels[-1]) or labels[-1] in _LOOPBACK_NAMES):
+        # Lowercase DNS names only: no scheme, port, path, user info, IP literal
+        # in any notation, or loopback name.
         _fail("egress_invalid")
     return value
 
@@ -193,7 +207,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
         _fail("version_invalid")
     display_name = _text(top["display_name"], MAX_DISPLAY_NAME, where="display_name")
     provider_kind = top["provider_kind"]
-    if provider_kind not in PROVIDER_KINDS:
+    if type(provider_kind) is not str or provider_kind not in PROVIDER_KINDS:
         _fail("provider_kind_unknown")
 
     egress_items = _list(top["egress"], where="egress")
@@ -218,7 +232,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             _fail("auth_method_invalid")
         if method["id"] in auth_scopes:
             _fail("auth_method_duplicate")
-        if kind not in AUTH_KINDS:
+        if type(kind) is not str or kind not in AUTH_KINDS:
             _fail("auth_kind_unknown")
         if kind == "local_cli" and connector_id not in LOCAL_CLI_CONNECTORS:
             _fail("local_cli_not_reviewed")
@@ -256,9 +270,10 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     capabilities: list[ConnectorCapability] = []
     used_scopes: set[tuple[str, str]] = set()
     used_classes: set[str] = set()
+    used_methods: set[str] = set()
     for capability_id, raw in by_id.items():
         kind = raw.get("kind")
-        if kind not in CAPABILITY_KINDS:
+        if type(kind) is not str or kind not in CAPABILITY_KINDS:
             _fail("capability_kind_unknown")
         if kind in EFFECT_KINDS:
             # The authority fields are checked before closure so a send that drops one is named for it.
@@ -311,10 +326,13 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             _fail("data_class_undeclared")
         if len(set(classes)) != len(classes):
             _fail("capability_data_classes_duplicate")
+        used_methods.add(auth_method)
         used_scopes.update((auth_method, scope) for scope in scopes)
         used_classes.update(classes)
         capabilities.append(ConnectorCapability(capability_id, kind, auth_method, scopes, tuple(classes)))
 
+    if set(auth_scopes) - used_methods:
+        _fail("auth_method_unused")
     if any((method_id, scope) not in used_scopes for method_id, scopes in auth_scopes.items() for scope in scopes):
         _fail("scope_unused")
     if set(declared_classes) - used_classes:

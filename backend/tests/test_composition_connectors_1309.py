@@ -31,7 +31,7 @@ from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAI
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, CONNECTORS_DOMAIN, DOMAIN_PROVIDERS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS)
 from src.runtime_plugins.profiles import (PROFILES, CompositionProfileInvalid, Profile, compose_profile,
-                                          connector_row_id, recovery_text)
+                                          composed_connectors, connector_row_id, recovery_text)
 from src.runtime_plugins.protocol import ProtocolError, decode_json
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 from tests.support.network import deny_sockets  # noqa: F401 - fixture
@@ -201,7 +201,13 @@ def test_a_profile_patch_row_is_refused_by_the_same_rule():
     assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", connector_row_id("gmail"))
 
 
-def test_a_row_for_a_reviewed_connector_turns_it_on_or_off(package):
+def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(package, monkeypatch):
+    # The reviewed profile composes the connector with its pinned digest first.
+    profile = _with_providers({"test_connector": _digest(package)})
+    assert validate_profile(profile, root=package)
+    (package / "profile.json").write_text(json.dumps(profile))
+    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
+    assert composed_connectors() == frozenset({"test_connector"})
     row_id = connector_row_id("test_connector")
     composed = _operator([{"id": row_id, "value": True}])
     assert composed.value(row_id) == (True, True)
@@ -212,6 +218,26 @@ def test_a_row_for_a_reviewed_connector_turns_it_on_or_off(package):
     with pytest.raises(CompositionProfileInvalid) as caught:
         _operator([{"id": row_id, "value": True}, {"id": row_id, "value": False}])
     assert caught.value.reason == "patch_row_duplicate"
+
+
+def test_a_row_for_a_reviewed_connector_the_profile_does_not_compose_is_refused(package):
+    # The reviewed connector has a manifest, but profile.json pins no digest for it,
+    # so a patch row cannot add it (and the dump would never show it).
+    assert "test_connector" not in composed_connectors()
+    row_id = connector_row_id("test_connector")
+    for value in (True, False):
+        with pytest.raises(CompositionProfileInvalid) as caught:
+            _operator([{"id": row_id, "value": value}])
+        assert (caught.value.reason, caught.value.row_id) == ("connector_provider_not_composed", row_id)
+    text = recovery_text(caught.value)
+    assert "connector_provider_not_composed" in text and "test_connector" not in text
+
+
+def test_an_unreadable_profile_composes_no_connector(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", tmp_path)
+    assert composed_connectors() == frozenset()
+    (tmp_path / "profile.json").write_text("{not json")
+    assert composed_connectors() == frozenset()
 
 
 def test_other_connectors_rows_stay_unknown():
@@ -231,7 +257,7 @@ def _dump(profile, composed=None, *, root):
                                   source="offline", profile=composed)
 
 
-def test_the_dump_lists_composed_connectors_with_fixed_names_and_no_secret_shaped_values(package):
+def test_the_dump_lists_composed_connectors_with_fixed_names_and_no_secret_shaped_values(package, monkeypatch):
     digest = _digest(package)
     profile = _with_providers({"test_connector": digest})
     dump = _dump(profile, root=package)
@@ -244,10 +270,32 @@ def test_the_dump_lists_composed_connectors_with_fixed_names_and_no_secret_shape
         "data_classes": ["channel_list", "channel_message"]}]}
     printed = json.dumps(dump["connectors"]).lower()
     assert not any(word in printed for word in _SECRET_SHAPED)
-    # An operator row decides, and the dump names its layer.
+    # An operator row decides, and the dump names its layer (this profile composes the connector).
+    monkeypatch.setattr("src.runtime_plugins.profiles.composed_connectors", lambda: frozenset({"test_connector"}))
     composed = _operator([{"id": connector_row_id("test_connector"), "value": True}])
     entry = _dump(profile, composed, root=package)["connectors"]["providers"][0]
     assert (entry["enabled"], entry["enabled_by"]) == (True, "operator")
+
+
+@pytest.mark.parametrize(("change", "state"), [
+    ("edit", "changed"), ("delete", "missing"), ("break", "invalid")])
+def test_the_dump_rechecks_the_pinned_digest_and_shows_no_names_for_a_bad_manifest(package, change, state):
+    digest = _digest(package)
+    profile = _with_providers({"test_connector": digest})
+    path = package / MANIFEST_PATH
+    manifest = json.loads(FIXTURE.read_text())
+    if change == "edit":
+        manifest["display_name"] = "Edited after boot"
+        path.write_text(json.dumps(manifest))
+    elif change == "delete":
+        path.unlink()
+    else:
+        manifest["egress"].append("*.connector.test")
+        path.write_text(json.dumps(manifest))
+        profile = _with_providers({"test_connector": _digest(package)})
+    entry = _dump(profile, root=package)["connectors"]["providers"][0]
+    assert entry["manifest_state"] == state
+    assert entry["capabilities"] == entry["scopes"] == entry["data_classes"] == []
 
 
 def test_the_dump_of_the_reviewed_profile_has_an_empty_connectors_block():

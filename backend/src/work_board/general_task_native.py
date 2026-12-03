@@ -716,6 +716,13 @@ async def _execute_interpreter_child(service, jobs, binding, *, child_owner, pri
             waiting = await external_adapters.queued_wait_result(jobs, binding, error)
             if waiting is not None:
                 return waiting, None, None
+        from src.runtime_plugins import browser_seam
+        if type(error) is browser_seam.BrowserPreclaimHeld:
+            # #1327: a fresh browse step the browser seam did not admit stays a
+            # queued, no-contact native wait, continued once the seam serves again.
+            waiting = await browser_seam.queued_wait_result(jobs, binding, error)
+            if waiting is not None:
+                return waiting, None, None
         retained = await retain_native_failure(service, jobs, binding, child_owner=child_owner)
         if isinstance(retained, str):
             # Proven no contact: a blocked step with its stable route reason.

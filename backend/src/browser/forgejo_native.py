@@ -304,6 +304,8 @@ class ForgejoNative:
                 raise ForgejoError("forgejo_no_change_read_only_preview")
             payload["preview_job_id"]=preview_job_id;payload["preview_digest"]=preview_digest
         ref,cipher_digest,_=stage(job_id,"input",payload)
+        from src.runtime_plugins.browser_seam import require as require_browser_seam
+        from src.browser.forgejo_profile import browser_seam_refusal
         async with engine.get_session() as db:
             if operation=="provision":await writer(db)
             root=await original_root(db,owner)
@@ -339,12 +341,16 @@ class ForgejoNative:
             if form_operation(operation):authority.update(form_profile=form_profile,
                 form_profiles_revision=row.form_profiles_revision,form_provider_version=PROVIDER_VERSION,
                 form_source_manifest_digest=SOURCE_MANIFEST_DIGEST,goal_id=goal_id,goal_revision=goal_revision)
-        from src.runtime_plugins.browser_seam import require as require_browser_seam
-        from src.browser.forgejo_profile import browser_seam_refusal
+            if operation=="provision":
+                # #1327: a provision's writer clears the active form profiles, which
+                # starts its admission; the browser seam decides here too, as this
+                # writer's last step, so a refusal leaves the connection unchanged.
+                require_browser_seam(browser_seam_refusal)
         async def guard(db,candidate):
             await self.current(db,owner,candidate,admission=True)
-            # #1327: the browser seam decides last, inside the admission insert.
-            require_browser_seam(browser_seam_refusal)
+            # #1327: the browser seam decides last, inside the admission insert
+            # (a provision was already admitted by its connection writer above).
+            if operation!="provision":require_browser_seam(browser_seam_refusal)
         admitted=await self.jobs.admit_job(DurableJobSpec(identity=DurableJobIdentity(job_id=job_id,
             owner_kind="user",owner_principal_id=owner.principal_id,job_kind=FORM_JOB_KIND if form_operation(operation) else JOB_KIND,capability_version="1",
             idempotency_scope="forgejo-forms" if form_operation(operation) else "forgejo-title",idempotency_key=request_key),

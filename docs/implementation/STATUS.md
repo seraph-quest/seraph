@@ -545,9 +545,11 @@ the owner epoch, digest and a boot-nonce digest. When the seam is not active:
   routine task-root insert (plus a read-only pre-claim fast-fail), the profiled
   interaction insert, the download request record, Forgejo `prepare`'s guard
   and `execute`'s execution-request writer, Moltbook private `prepare`'s
-  connection writer and `execute`'s one-attempt claim, and the browse tools'
+  connection writer and `execute`'s one-attempt claim, a general-task
+  `browse_webpage` step's first child claim (held queued and untouched, a
+  no-contact wait, beside the MCP seam's hold), and the browse tools'
   `get_capability_admission` hook (inside an approval's consuming
-  transaction). A refusal spends no root, attempt, lease, lane, approval or
+  transaction; its audit event is written once that writer rolled back). A refusal spends no root, attempt, lease, lane, approval or
   staged input, and is visible (a blocked task, a 503, an `integration_blocked`
   audit event);
 - admitted work runs to its end even if the seam closes later: the Chromium

@@ -75,13 +75,16 @@ async def execute_private_read(service, owner, job_id, *, execution):
         if credential is None or credential.binding_digest != authority["vault_binding_digest"]:
             raise MoltbookError("moltbook_credential_changed")
         # #1327: the browser seam admits this execution inside its one-attempt
-        # claim (the last step before the claim commits). A refusal spends no
+        # claim (``claim_job``'s last step before the claim). A refusal spends no
         # attempt: the job stays queued with no lease, and the lane is released.
-        from src.browser.moltbook_private_read import browser_seam_refusal
-        from src.runtime_plugins.browser_seam import admission_check
-        projected = await service.jobs.claim_job(job_id,owner="moltbook-private:"+uuid.uuid4().hex,
-            expected_revision=projected["revision"],expected_fencing_token=projected["lease"]["fencing_token"],
-            lease_seconds=120,claim_authority_check=admission_check(browser_seam_refusal))
+        from src.runtime_plugins.browser_seam import BrowserCapabilityUnavailable
+        try:
+            projected = await service.jobs.claim_job(job_id,owner="moltbook-private:"+uuid.uuid4().hex,
+                expected_revision=projected["revision"],expected_fencing_token=projected["lease"]["fencing_token"],
+                lease_seconds=120)
+        except BrowserCapabilityUnavailable as refused:
+            from src.browser.moltbook_private_read import browser_seam_refusal
+            raise browser_seam_refusal(refused.block) from None
         lease = (projected["lease"]["owner"],projected["lease"]["fencing_token"])
         async with engine.get_session() as db:
             await writer(db)

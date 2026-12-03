@@ -38,7 +38,7 @@ effect and never strands a lease, a lane or an approval.
   refusal leaves the job accepted and replayable and the approval approved.
 * Moltbook private Home read: ``prepare`` inside the writer that binds the
   connection's active job; ``execute`` inside its one-attempt claim
-  (``claim_authority_check``), so a refusal spends no attempt.
+  (``claim_job``'s last step before the claim), so a refusal spends no attempt.
 * the ``browse_webpage`` and ``browser_session`` tools: the tool's
   ``get_capability_admission`` hook, which ``ApprovalTool`` runs inside the
   approval's consuming transaction (a refusal leaves the approval approved and
@@ -47,8 +47,13 @@ effect and never strands a lease, a lane or an approval.
   (``source_operations`` evidence collection, a direct call) is checked right
   before the browser starts. A refusal raises the typed
   ``BrowserCapabilityUnavailable`` (or returns the typed error string when
-  unwrapped); outside a transaction it also writes a ``blocked`` integration
-  audit event (nothing else is written inside an approval's consuming writer).
+  unwrapped) and writes a ``blocked`` integration audit event; inside an
+  approval's consuming writer the wrapper writes that event once the writer
+  rolled back (``after_refusal``). A general-task ``browse_webpage`` step is
+  admitted at its child's first claim instead (``hold_native_claim``, in the
+  claim writer next to the MCP seam's): a refusal leaves the child queued and
+  untouched as a no-contact queued wait, and the admitted call runs under
+  ``admitted_task_call`` so no wrapper asks again.
 
 Configuration that admits nothing (Moltbook private consent, Forgejo form
 profile activation) keeps its write-free entry check; the routes keep the
@@ -63,7 +68,9 @@ job ledger (at-most-once claims and fencing) and the audit trail are unchanged.
 """
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Awaitable, Callable, Iterator
 
 from .capability_seams import CapabilitySeam, CapabilityUnavailable, SeamBlock, register_seam
 from .ownership import BROWSER_DOMAIN
@@ -137,5 +144,73 @@ def admission_check(error: ErrorFactory | None = None) -> Callable[[Any, Any], A
     return check
 
 
-__all__ = ["DOMAIN", "EXEMPT_ROUTES", "ROUTE_PREFIXES", "UNAVAILABLE_CODE", "BrowserCapabilityUnavailable",
-           "admission_check", "available", "browser_seam", "require"]
+# General-task native tools that start a browser (``native_tools.task_adapters``).
+TASK_TOOLS = frozenset({"browse_webpage"})
+# Set only by the WorkBoard native owner around a browser step its claim admitted.
+_admitted_task_call: ContextVar[bool] = ContextVar("browser_admitted_task_call", default=False)
+
+
+@contextmanager
+def admitted_task_call() -> Iterator[None]:
+    """Mark the browser call of a general-task step whose claim the seam already admitted."""
+    token = _admitted_task_call.set(True)
+    try:
+        yield
+    finally:
+        _admitted_task_call.reset(token)
+
+
+def task_call_admitted() -> bool:
+    """Whether this call runs inside a general-task step the seam admitted at its claim."""
+    return _admitted_task_call.get()
+
+
+class BrowserPreclaimHeld(Exception):
+    """A fresh browser native child the seam did not admit; raised inside the claim writer, so nothing changed."""
+
+    def __init__(self, job_id: str, reason: str):
+        super().__init__(UNAVAILABLE_CODE)
+        self.job_id = job_id
+        self.code = UNAVAILABLE_CODE
+        self.reason = reason
+
+
+def hold_native_claim(run: Any) -> None:
+    """Inside the claim writer, after its last await: hold a fresh browser native child the seam does not admit.
+
+    The general-task twin of the task-root insert check: a ``browse_webpage``
+    step is admitted at its child's first claim, so a refusal spends no attempt,
+    lease or effect and leaves the child queued and untouched.
+    """
+    import json
+    try:
+        tool_id = json.loads(run.arguments_json).get("tool_id")
+    except (TypeError, ValueError, AttributeError):
+        return
+    if tool_id not in TASK_TOOLS:
+        return
+    block = browser_seam.evaluate()
+    if block is not None:
+        raise BrowserPreclaimHeld(str(run.run_identity), block.reason)
+
+
+async def queued_wait_result(jobs: Any, binding: Any, error: BaseException) -> dict[str, Any] | None:
+    """The no-contact queued wait of a held browser child, or ``None`` unless the child is provably untouched."""
+    if type(error) is not BrowserPreclaimHeld or error.job_id != binding.invocation_id:
+        return None
+    import json
+    from src.workflows.general_task_guard import assert_general_task_child_phase_current
+    async with jobs._session() as db:
+        child = await jobs._fetch(db, binding.invocation_id)
+        if (child.status != "queued" or child.attempt_count or child.fencing_token or child.lease_owner
+                or child.lease_expires_at or json.loads(child.effect_receipts_json or "[]")
+                or json.loads(child.arguments_json).get("tool_id") not in TASK_TOOLS):
+            return None
+        await assert_general_task_child_phase_current(db, child)
+    return {"verified": False, "status": "queued", "reason": UNAVAILABLE_CODE, "seam_reason": error.reason,
+            "unknown_effect": False, "no_learning": True, "native_execution": True}
+
+
+__all__ = ["DOMAIN", "EXEMPT_ROUTES", "ROUTE_PREFIXES", "TASK_TOOLS", "UNAVAILABLE_CODE", "BrowserCapabilityUnavailable",
+           "BrowserPreclaimHeld", "admission_check", "admitted_task_call", "available", "browser_seam",
+           "hold_native_claim", "queued_wait_result", "require", "task_call_admitted"]

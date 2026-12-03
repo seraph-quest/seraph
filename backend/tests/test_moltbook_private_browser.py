@@ -40,11 +40,18 @@ def home_document():
         "what_to_do_next":["POST /notifications/read-by-post/forbidden"]}
 
 
+def _browser_block():
+    from src.runtime_plugins.capability_seams import SeamBlock
+    return SeamBlock("seraph.browser.v1", "Browser capability", "blocked", "capability_owner_blocked")
+
+
+_BROWSER_BLOCK = _browser_block()
+
+
 def _close_browser_seam():
     from src.runtime_plugins.browser_seam import browser_seam
-    from src.runtime_plugins.capability_seams import SeamBlock
     browser_seam.phase = "attached"
-    browser_seam.block = SeamBlock("seraph.browser.v1", "Browser capability", "blocked", "capability_owner_blocked")
+    browser_seam.block = _BROWSER_BLOCK
 
 
 def _open_browser_seam():
@@ -217,8 +224,14 @@ async def test_actual_private_home_chromium_owner_job_readback_restart(accountin
                 # #1327: the browser seam refuses inside the writer that binds the
                 # connection's active job; nothing is bound, admitted or staged.
                 staged_before=sorted((root/"artifacts/moltbook").glob("*"))
-                _close_browser_seam()
+                # The write-free entry fast-fail admits; the writer's last step refuses.
+                from src.runtime_plugins.browser_seam import browser_seam as _seam
+                original_evaluate=_seam.evaluate
+                decisions=iter([None,_BROWSER_BLOCK])
+                monkeypatch.setattr(_seam,"evaluate",lambda:next(decisions))
                 refused=await client.post("/api/capabilities/moltbook/reads",json=request)
+                assert next(decisions,"spent") == "spent"
+                monkeypatch.setattr(_seam,"evaluate",original_evaluate)
                 assert refused.status_code == 503 and refused.json()["detail"]["code"] == "browser_capability_unavailable",refused.text
                 async with factory.accounting_sessions() as db:
                     assert (await db.scalar(select(WorkflowRunState).where(

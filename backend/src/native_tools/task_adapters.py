@@ -722,8 +722,12 @@ class ToolRegistry:
             # #1331: the MCP seam admitted this step at its claim (``claim_job``);
             # an admitted step runs to the end, so the wrappers do not decide again.
             from src.runtime_plugins.external_adapters import admitted_task_call
+            # #1327: likewise the browser seam admitted a browse step at its claim.
+            from src.runtime_plugins import browser_seam as _browser_seam
+            browser_step = descriptor.tool_id in _browser_seam.TASK_TOOLS
             try:
-                with output_scope, (admitted_task_call() if is_mcp else nullcontext()):
+                with output_scope, (admitted_task_call() if is_mcp else nullcontext()), (
+                        _browser_seam.admitted_task_call() if browser_step else nullcontext()):
                     raw = wrapper(**inputs)
             except ApprovalRequired as approval:
                 # Adopted native effects dispatch through the durable host,

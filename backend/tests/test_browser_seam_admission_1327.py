@@ -316,12 +316,22 @@ async def test_forgejo_prepare_and_execute_are_refused_inside_their_admitting_wr
                 return block
             return evaluate
 
-        # prepare: the write-free entry fast-fail admits, the admission guard refuses.
+        async def connection_row():
+            from src.db.models import ForgejoConnection
+            async with factory.accounting_sessions() as session:
+                row = await session.scalar(select(ForgejoConnection).where(
+                    ForgejoConnection.owner_principal_id == principal))
+                return (row.revision, row.form_profiles_revision, row.reviewed_form_profiles_json, row.updated_at)
+
+        # prepare (provision): the write-free entry fast-fail admits; the provision's
+        # connection writer (which clears the form profiles) refuses as its last step.
+        before = await connection_row()
         decisions = iter([None, _BLOCK])
         monkeypatch.setattr(browser_seam, "evaluate", lambda: (seen_in_writer.append(bool(writers)), next(decisions))[1])
         refused = await client.post(base + "/jobs", json=body)
         assert refused.status_code == 503 and refused.json()["detail"]["code"] == UNAVAILABLE_CODE, refused.text
         assert seen_in_writer == [False, True] and await run_count() == 0
+        assert await connection_row() == before
 
         monkeypatch.setattr(browser_seam, "evaluate", record_writer(None))
         prepared = await client.post(base + "/jobs", json={**body, "request_key": str(uuid.uuid4())})
@@ -419,6 +429,10 @@ def test_an_approved_browse_refused_inside_the_consume_transaction_keeps_its_app
         with pytest.raises(BrowserCapabilityUnavailable):
             wrapped(url="https://example.com/docs")
         assert asyncio.run(_approval_status(approval_id)) == "approved" and browse == []
+        # The refusal is audited once the consuming writer rolled back.
+        events = asyncio.run(_blocked_events())
+        assert [item["details"]["error"] for item in events] == ["capability_owner_blocked"]
+        assert events[0]["details"]["hostname"] == "example.com"
         _open()
         assert wrapped(url="https://example.com/docs") == "page text"
         assert asyncio.run(_approval_status(approval_id)) == "consumed" and browse == ["https://example.com/docs"]
@@ -477,6 +491,6 @@ def test_the_seam_module_docstring_names_every_admission_point():
     from src.runtime_plugins import browser_seam as module
     doc = module.__doc__
     for point in ("BrowserTaskRunner._admit", "ProfiledInteractionSessions.open", "run_download_request",
-                  "get_capability_admission", "claim_authority_check", "_capability_preflight"):
+                  "get_capability_admission", "hold_native_claim", "_capability_preflight"):
         assert point in doc, point
     assert Path(module.__file__).exists()

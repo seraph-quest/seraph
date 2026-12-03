@@ -4653,7 +4653,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 elif run.job_kind == "general_task_native_tool_v1":
                     from src.work_board.document_build_native import validate_claim
                     validate_claim(self, run, claim_authority_check)
-                elif run.job_kind not in {"readonly_research_child", "document_invoice_compare_v1", "local_authored_json", "forgejo_issue_title_v1", "forgejo_form_transaction_v1", "guardian_opportunity_assess", "inference.near-text.v1", "browser_interact_v2", "goal_public_discovery_v1", "moltbook_private_home_v1"}:
+                elif run.job_kind not in {"readonly_research_child", "document_invoice_compare_v1", "local_authored_json", "forgejo_issue_title_v1", "forgejo_form_transaction_v1", "guardian_opportunity_assess", "inference.near-text.v1", "browser_interact_v2", "goal_public_discovery_v1"}:
                     raise DurableJobLeaseError("phase-bound claims require a fixed native capability")
                 await claim_authority_check(db, run)
             await _assert_canonical_goal_fence(
@@ -4955,6 +4955,16 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 # untouched; an admitted step runs to the end.
                 from src.runtime_plugins.external_adapters import hold_native_claim
                 hold_native_claim(run)
+                # #1327: the browser seam decides a fresh browse step the same way
+                # (``BrowserPreclaimHeld``): refused with the child queued and untouched.
+                from src.runtime_plugins.browser_seam import hold_native_claim as hold_browser_claim
+                hold_browser_claim(run)
+            if run.job_kind == "moltbook_private_home_v1" and not continue_existing_attempt:
+                # #1327: a Moltbook private Home read is admitted by the browser seam at
+                # its one-attempt claim, here as the writer's last step before the claim:
+                # a refusal (``BrowserCapabilityUnavailable``) spends no attempt or lease.
+                from src.runtime_plugins.browser_seam import require as require_browser_seam
+                require_browser_seam()
             claim_values: dict[str, Any] = {
                 "status": "running",
                 "lease_owner": owner,

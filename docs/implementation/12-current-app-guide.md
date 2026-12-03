@@ -1222,9 +1222,28 @@ it is left `failed` until restart (`state_maintenance_resume_failed` for an
 untyped failure, raised typed), the outcome and archive receipt are kept in
 `last_maintenance` but not audited. Shutdown waits for a step that is already
 copying before it closes the gate and releases the lease; that copy's gate
-stays closed for the shutdown. Facade receipts are kept across the window. A
-child restarted during it would block at its provider reports with no
-recovery (not reachable today; tracked in #1344). Restore and rollback replace
+stays closed for the shutdown. Facade receipts are kept across the window.
+
+A Cordis child (re)started during a window
+([#1344](https://github.com/seraph-quest/seraph/issues/1344)) never runs its
+provider handshake against it. The worker counts windows: the reports step
+(`current_reports`, given the starting host) and the facade activation step
+both refuse a boot while a window is open, and the activation step also
+refuses a boot whose reports were read before a window that has since opened.
+That boot is `blocked` with `provider_handshake_deferred_maintenance` (with
+its recovery text), admits nothing and its child is stopped; no job, effect
+or callback is touched. The worker records the boot's nonce. When the window
+ends with the gate reopened (a passing resume, or an abort while draining),
+each recorded boot is restarted once through the host's normal start path
+(`CordisHost.restart_deferred`), so it sends fresh reports and gets facade
+receipts for its new boot nonce. If the window had already ended, the restart
+is scheduled at once. The restart runs only if the host is still that blocked
+boot (same nonce and reason, clean cleanup); a host stopped, restarted, fenced
+or shut down since is left alone. There is no retry loop and no timer. A
+failed resume leaves the boot blocked and typed, and a shutting-down worker
+refuses the handshake outright. A child that keeps running through the window
+keeps its facade receipts. In-process child restarts are not reachable on
+`develop` today (only backend startup starts the child). Restore and rollback replace
 the live workspace root and stay with the host CLI against a stopped backend.
 Residual risk: a sync writer that bypasses `get_session` during the copy is
 caught only by the backup's own checks, which compare the database's size,

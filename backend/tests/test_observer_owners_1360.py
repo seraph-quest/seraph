@@ -268,6 +268,65 @@ async def test_briefing_and_guardian_inputs_carry_no_stale_observations_while_bl
 
 
 @pytest.mark.asyncio
+async def test_an_unblock_records_no_transition_episodes_but_a_real_change_still_does(monkeypatch):
+    """Review B2 on #1394: the first admitted refresh after a block compares against the neutral snapshot."""
+    from src.db.engine import get_session
+    import src.memory.observer_episodes as episodes
+    async with get_session() as session:
+        session.add(ScreenObservation(id="seraph", app_name="Editor", project="Seraph", duration_s=60))
+
+    async def time(**_kwargs):
+        return {"time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True}
+    monkeypatch.setattr(manager_module, "_active_observer_definitions", lambda: [("time", "time")])
+    monkeypatch.setattr(manager_module, "_OBSERVER_SOURCE_RUNNERS", {"time": time})
+    recorded: list[list[str]] = []
+    original = episodes.memory_repository.create_episode_batch
+
+    async def capture(*, items):
+        recorded.append([item["summary"] for item in items])
+        return await original(items=items)
+    monkeypatch.setattr(episodes.memory_repository, "create_episode_batch", capture)
+    mgr = ContextManager()
+    await mgr.refresh()
+    await mgr.refresh()  # steady: the project is already Seraph
+    steady = list(recorded)
+    assert mgr.get_context().active_project == "Seraph"
+
+    for _ in range(2):  # two block/unblock cycles
+        await _attach_lost_cordis_child()
+        assert (await mgr.refresh()).active_project is None
+        await _roll_observer_back_to_legacy()
+        restored = await mgr.refresh()
+        assert (restored.active_project, restored.data_quality) == ("Seraph", "good")
+    assert recorded == steady  # no episode from either unblock
+
+    # A genuine change between two admitted refreshes is still remembered.
+    async with get_session() as session:
+        session.add(ScreenObservation(id="other", app_name="Editor", project="Atlas", duration_s=600))
+    assert (await mgr.refresh()).active_project == "Atlas"
+    assert len(recorded) == len(steady) + 1
+    assert "Observer project shifted to Atlas" in recorded[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_turn_sees_the_neutral_snapshot_before_any_blocked_refresh(monkeypatch):
+    """Chat reads ``get_context()`` without refreshing: it never sees pre-block observations."""
+    mgr, calls = await _admitted_context_with_a_soon_event(monkeypatch)
+    # No refresh has run since the block: the stored snapshot still holds the admitted data ...
+    assert mgr._context.upcoming_events and mgr._context.data_quality == "good"
+    # ... but every read is neutral, unscoped and scoped, and the read stores nothing.
+    for ctx in (mgr.get_context(), mgr.get_context(owner_principal_id="p", owner_session_id="s")):
+        _assert_neutralised(ctx, "cordis_boot_proof_missing")
+    assert mgr._context.upcoming_events and mgr._scoped_contexts == {}
+    assert (mgr.get_context().approval_mode, mgr.get_context().tool_policy_mode) == ("always", "safe")
+    assert calls == ["time", "calendar"]
+    assert await job_status.status_row(CONTEXT_REFRESH_STATUS_KEY) is None  # a read records nothing
+    # Admitted again: reads return the stored live data unchanged.
+    await _roll_observer_back_to_legacy()
+    assert mgr.get_context() is mgr._context and mgr.get_context().upcoming_events
+
+
+@pytest.mark.asyncio
 async def test_a_profile_without_the_edge_bundle_records_the_refresh_as_disabled_not_blocked(monkeypatch):
     calls = _counting_sources(monkeypatch)
     events = _recorded_events(monkeypatch)

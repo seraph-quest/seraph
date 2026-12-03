@@ -1942,6 +1942,15 @@ owners have no consent of their own, so only the domain decides them
   the end of a blocked state is not delivered and the attention budget's daily
   reset does not run; both resume with the next admitted refresh. Screen
   context returns when the daemon next posts.
+- `get_context()` also returns the neutral snapshot while the domain is
+  blocked, before any blocked refresh has run. REST and WebSocket chat read it
+  without refreshing, so they never see pre-block observations. This check is
+  synchronous and in memory (the adapters module's own `adapter_gate`), and the
+  read stores and writes nothing.
+- The first admitted refresh after a block writes no observer transition
+  episodes, because it compares against the neutral snapshot, so every
+  difference is the block rather than an observed change. The next admitted
+  refresh compares live data as before.
 - The calendar context source `gather_calendar` returns no events, marked
   degraded. It also contacts Google only while the `seraph.calendar.v1` seam
   admits Calendar contact, checked through `calendar_seam.evaluate()` right

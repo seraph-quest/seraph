@@ -77,8 +77,11 @@ them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
   fails closed: every stored snapshot (so every later ``get_context`` read,
   delivery included) and the returned one drop their observation-derived
   fields (time, calendar, git, active project, screen) and are marked
-  ``stale`` with confidence ``degraded``; operator and policy fields stay. It
-  records the block under ``observer:context_refresh``;
+  ``stale`` with confidence ``degraded``; operator and policy fields stay.
+  ``get_context`` reads return that neutral form while the domain is blocked
+  even before a blocked refresh (a synchronous in-memory ``check``, no
+  write), and the first admitted refresh after a block writes no observer
+  transition episodes. It records the block under ``observer:context_refresh``;
 * the calendar context source ``gather_calendar`` likewise, under
   ``observer:calendar_context``; it also contacts Google only while the
   ``seraph.calendar.v1`` seam admits Calendar contact (its own refusal is

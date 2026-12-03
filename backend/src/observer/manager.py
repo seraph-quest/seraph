@@ -93,6 +93,9 @@ def _active_observer_definitions() -> list[tuple[str, str]]:
     ]
 
 
+_INACTIVE_PREFIX = "observer_inactive:"
+
+
 def _observer_inactive(context: CurrentContext, reason: str) -> CurrentContext:
     """``context`` with every observation-derived field neutralised while the observer is blocked (#1360).
 
@@ -170,25 +173,43 @@ class ContextManager:
         owner_session_id: str | None = None,
         service_id: str | None = None,
     ) -> CurrentContext:
-        """Return a snapshot without allowing an unscoped caller to see goals."""
+        """Return a snapshot without allowing an unscoped caller to see goals.
+
+        While ``seraph.observer.v1`` is blocked (#1360) the snapshot read is the
+        neutral one (``_observer_inactive``) even before a blocked refresh has
+        run, so chat turns that only read never see pre-block observations. The
+        check is synchronous and in memory (the adapters module's own gate
+        object, no registry), and this read stores and writes nothing.
+        """
         key = self._scope_key(
             owner_principal_id=owner_principal_id,
             owner_session_id=owner_session_id,
             service_id=service_id,
         )
         if key is None:
-            return self._context
-        scoped = self._scoped_contexts.get(key)
-        if scoped is not None:
-            return scoped
-        # A scoped refresh may not have completed yet. Preserve harmless
-        # operator state, but never carry an unrelated goal summary forward.
-        return replace(
-            self._context,
-            active_goals_summary="",
-            data_quality="degraded",
-            data_quality_reason="unscoped_fallback",
-        )
+            context = self._context
+        else:
+            scoped = self._scoped_contexts.get(key)
+            if scoped is not None:
+                context = scoped
+            else:
+                # A scoped refresh may not have completed yet. Preserve harmless
+                # operator state, but never carry an unrelated goal summary forward.
+                context = replace(
+                    self._context,
+                    active_goals_summary="",
+                    data_quality="degraded",
+                    data_quality_reason="unscoped_fallback",
+                )
+        if (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
+            return context
+        from src.runtime_plugins.adapters import adapter_gate
+        from src.runtime_plugins.ownership import OBSERVER_DOMAIN
+
+        block = adapter_gate.check(OBSERVER_DOMAIN)
+        if block is None:
+            return context
+        return _observer_inactive(context, f"{_INACTIVE_PREFIX}{block.reason}")
 
     def is_daemon_connected(
         self,
@@ -232,7 +253,7 @@ class ContextManager:
         refusal = await refuse_observer_owner(CONTEXT_REFRESH_STATUS_KEY)
         if refusal is not None:
             async with self._lock:
-                reason = f"observer_inactive:{refusal.reason}"
+                reason = f"{_INACTIVE_PREFIX}{refusal.reason}"
                 self._context = _observer_inactive(self._context, reason)
                 self._scoped_contexts = {
                     key: _observer_inactive(scoped, reason) for key, scoped in self._scoped_contexts.items()
@@ -384,16 +405,20 @@ class ContextManager:
                     interruption_cost=assessment.interruption_cost,
                 )
                 observer_transition_count = 0
-                try:
-                    from src.memory.observer_episodes import record_observer_transition_episodes
+                # #1360 review B2: the first admitted refresh after a block compares against the
+                # neutral snapshot, so every difference is the block itself, not an observed change.
+                # No transition episode is written for it; the next admitted refresh compares live data.
+                if not (old.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
+                    try:
+                        from src.memory.observer_episodes import record_observer_transition_episodes
 
-                    observer_transition_count = await record_observer_transition_episodes(
-                        old_context=old,
-                        new_context=new_context,
-                        active_project=active_project,
-                    )
-                except Exception:
-                    logger.debug("Failed to persist observer transition episodes", exc_info=True)
+                        observer_transition_count = await record_observer_transition_episodes(
+                            old_context=old,
+                            new_context=new_context,
+                            active_project=active_project,
+                        )
+                    except Exception:
+                        logger.debug("Failed to persist observer transition episodes", exc_info=True)
 
                 triggered_bundle_delivery = False
 

@@ -480,7 +480,9 @@ composition API have their own tests. When the WebSocket domain stops being
 served, every open socket is closed with 1013 `interface_blocked` at its next
 receive, after any running turn's final frame
 ([#1352](https://github.com/seraph-quest/seraph/issues/1352)); the cockpit
-shows the banner and reconnects only on its Reconnect action. A live operator
+shows the banner, and live chat and the work-board stream reconnect only on its
+Reconnect or Dismiss action (also after a successful WebSocket-domain
+transition, which disconnects the sockets admitted under the old owner). A live operator
 owner transition of an interface domain closes admission (typed 503
 `interface_owner_draining`; settings keep their floor), waits for every request
 and socket admitted before it, and only then moves the row; the wait ends on

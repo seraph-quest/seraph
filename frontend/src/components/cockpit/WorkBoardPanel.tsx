@@ -8,6 +8,7 @@ import { createPortal } from "react-dom";
 import { API_URL, WS_URL } from "../../config/constants";
 import { resolveWebSocketUrl } from "../../hooks/useWebSocket";
 import { apiFetch } from "../../lib/api";
+import { announceWebSocketClose, INTERFACE_DOMAIN_RETRY_EVENT } from "../../lib/interfaceDomainBlock";
 import { fetchGuardianInboxItem, normalizeOpportunityPlanReference, normalizeOpportunityPlanPreview, planReferenceMatchesPreview, retainOpportunityBrowserAcceptance } from "../../lib/guardianInbox";
 import { BrowserTaskForm } from "./BrowserTaskForm";
 import type { BrowserTaskSubmissionReceipt, PendingBrowserSubmission } from "./BrowserTaskForm";
@@ -1054,6 +1055,9 @@ function WorkBoardPanel({
   const socketRef = useRef<WebSocket | null>(null);
   const socketEventControllerRef = useRef<AbortController | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  // The live socket was closed because its interface domain is not served (#1352):
+  // no timed retry; the operator's Reconnect (or Dismiss) in the banner retries once.
+  const interfaceBlockedRef = useRef(false);
   const stoppedRef = useRef(false);
   const boardGenerationRef = useRef(0);
   const syncingRef = useRef(false);
@@ -1412,7 +1416,10 @@ function WorkBoardPanel({
     }
     socketRef.current = socket;
     socket.onopen = () => {
-      if (isCurrentBoardGeneration(boardGeneration) && generation === socketGenerationRef.current) setConnectionState("connected");
+      if (isCurrentBoardGeneration(boardGeneration) && generation === socketGenerationRef.current) {
+        interfaceBlockedRef.current = false;
+        setConnectionState("connected");
+      }
     };
     socket.onmessage = (message) => {
       if (!isCurrentBoardGeneration(boardGeneration) || generation !== socketGenerationRef.current) return;
@@ -1476,6 +1483,11 @@ function WorkBoardPanel({
       if (event.code === 4000) return;
       setConnectionState("disconnected");
       setStale(true);
+      if (announceWebSocketClose(event.code, event.reason)) {
+        interfaceBlockedRef.current = true;
+        setBoardError("Live board events are unavailable while the WebSocket interface is blocked. Use Reconnect in the banner once it is fixed.");
+        return;
+      }
       if (reconnectTimerRef.current === null) {
         reconnectTimerRef.current = window.setTimeout(() => {
           reconnectTimerRef.current = null;
@@ -1487,6 +1499,18 @@ function WorkBoardPanel({
       if (isCurrentBoardGeneration(boardGeneration) && generation === socketGenerationRef.current) setConnectionState("disconnected");
     };
   }, [isCurrentBoardGeneration, reloadEventTasks]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return () => {};
+    const onRetry = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== "seraph.websocket.v1" || !interfaceBlockedRef.current) return;
+      interfaceBlockedRef.current = false;
+      setBoardError(null);
+      void reconnectRef.current?.();
+    };
+    window.addEventListener(INTERFACE_DOMAIN_RETRY_EVENT, onRetry);
+    return () => window.removeEventListener(INTERFACE_DOMAIN_RETRY_EVENT, onRetry);
+  }, []);
 
   const reconnectFromSnapshot = useCallback(async (
     boardGeneration = boardGenerationRef.current,

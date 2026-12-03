@@ -260,11 +260,15 @@ class _LiveSocket:
         self.close_requested.set()
 
     async def _close(self, send) -> dict[str, Any]:
+        # Marked first, so a concurrent send from the endpoint is never written after the close.
+        self.closed_by_gate = True
         if not self.closed:
             self.closed = True
-            await send({"type": "websocket.close", "code": WEBSOCKET_BLOCKED_CODE,
-                        "reason": WEBSOCKET_BLOCKED_REASON})
-        self.closed_by_gate = True
+            # A client that already went away (uvicorn's ``ClientDisconnected`` is an OSError)
+            # needs no close frame; the endpoint still gets its disconnect below.
+            with suppress(OSError):
+                await send({"type": "websocket.close", "code": WEBSOCKET_BLOCKED_CODE,
+                            "reason": WEBSOCKET_BLOCKED_REASON})
         return {"type": "websocket.disconnect", "code": WEBSOCKET_BLOCKED_CODE, "reason": WEBSOCKET_BLOCKED_REASON}
 
     def wrap(self, receive, send):
@@ -471,14 +475,18 @@ class InterfaceGate:
                 outcome.update(outcome="failed", reason="transition_failed")
             raise
         finally:
-            self.draining.pop(domain, None)
             self._drain_abort.pop(domain, None)
             if self._drain_wake.get(domain) is wake:
                 self._drain_wake.pop(domain, None)
             self.last_drain[domain] = outcome
-            if self.attached:
-                # Serve (or block) under whatever the row says now: moved, or unchanged after an abort.
-                await self.refresh()
+            try:
+                if self.attached:
+                    # Serve (or block) under whatever the row says now: moved, or unchanged after an
+                    # abort. The draining block stays until that refresh has replaced the old
+                    # activation, so no request is admitted under the old owner in between.
+                    await self.refresh()
+            finally:
+                self.draining.pop(domain, None)
 
     async def _wait_drained(self, domain: str, previous: _Admitted, wake: asyncio.Event,
                             until_cancelled: Callable[[], Awaitable[Any]] | None) -> None:
@@ -491,15 +499,28 @@ class InterfaceGate:
             cancelled = asyncio.ensure_future(until_cancelled())
             waiters.add(cancelled)
         try:
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            while True:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                if cancelled is None or not cancelled.done() or cancelled.cancelled():
+                    break
+                if cancelled.exception() is None:
+                    if previous.count > 0:
+                        self._drain_abort.setdefault(domain, DRAIN_ABORTED_REASON)
+                    break
+                # A failed watcher is not a cancellation: its error is retrieved and logged, and the
+                # drain keeps waiting on completion or shutdown.
+                logger.warning("Interface %s drain cancellation watcher failed", domain,
+                               exc_info=cancelled.exception())
+                waiters.discard(cancelled)
+                cancelled = None
+                if emptied.done() or woken.done():
+                    break
         finally:
             for waiter in waiters:
                 if not waiter.done():
                     waiter.cancel()
                     with suppress(asyncio.CancelledError):
                         await waiter
-        if previous.count > 0 and cancelled is not None and cancelled.done() and not cancelled.cancelled():
-            self._drain_abort.setdefault(domain, DRAIN_ABORTED_REASON)
 
     def check(self, domain: str) -> InterfaceBlock | None:
         """``None`` when ``domain`` may serve this request now; else the typed block."""

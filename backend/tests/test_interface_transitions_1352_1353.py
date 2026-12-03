@@ -71,11 +71,14 @@ class Peer:
         self.inbox.put_nowait(first)
         self.sent: list[dict] = []
         self.closed = asyncio.Event()
+        self.client_gone = False  # the client vanished: a close frame fails like uvicorn's
 
     async def receive(self):
         return await self.inbox.get()
 
     async def send(self, message):
+        if self.client_gone and message.get("type") == "websocket.close":
+            raise OSError("client disconnected")  # uvicorn's ClientDisconnected is an OSError
         self.sent.append(message)
         if message.get("type") == "websocket.close":
             self.closed.set()
@@ -556,6 +559,86 @@ async def test_the_composition_api_drains_in_flight_http_requests_before_the_own
     finally:
         interface_gate.detach()
         _reset_login_throttle_for_tests()
+
+
+@pytest.mark.parametrize("path", ["transitioned", "aborted"])
+@pytest.mark.asyncio
+async def test_no_request_is_admitted_under_the_old_activation_while_the_post_flip_refresh_reads(db, path):
+    """Review B1 on #1396: the draining block lasts until the refresh replaced the activation."""
+    await _seed()
+    gate = await _attached_gate()
+    seen = []
+    original = gate.refresh
+
+    async def observed_refresh():
+        # What a request arriving during the refresh's own inventory read is told.
+        seen.append(gate.check(HTTP_DOMAIN))
+        return await original()
+    gate.refresh = observed_refresh
+    gone = asyncio.Event()
+    app = HeldApp()
+
+    async def flip():
+        await _set_row(HTTP_DOMAIN, state="blocked", epoch=2)  # the new row blocks the domain
+        return {"moved": True}
+    if path == "transitioned":
+        await gate.transition(HTTP_DOMAIN, flip)
+        assert gate.check(HTTP_DOMAIN).reason == "interface_owner_blocked"
+    else:
+        _, held = _request(gate, app, "/api/tools")
+        await _entered(app, "/api/tools")
+        waiting = _observe_drain(gate)
+        transition = asyncio.ensure_future(gate.transition(HTTP_DOMAIN, flip, until_cancelled=gone.wait))
+        await waiting.wait()
+        gone.set()
+        with pytest.raises(CompositionBindingError):
+            await transition
+        app.release["/api/tools"].set()
+        await held
+        assert gate.check(HTTP_DOMAIN) is None, "the unchanged row serves again after the refresh"
+    assert [block.reason for block in seen] == [DRAINING_REASON]
+    assert not gate.draining
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cancellation_watcher_is_logged_and_the_drain_keeps_waiting(db, caplog):
+    await _seed()
+    gate = await _attached_gate()
+    app = HeldApp()
+    _, held = _request(gate, app, "/api/tools")
+    await _entered(app, "/api/tools")
+    watcher_failed = asyncio.Event()
+    flips = []
+
+    async def broken_watcher():
+        watcher_failed.set()
+        raise RuntimeError("receive channel broke")
+
+    async def flip():
+        flips.append(gate.admitted.get(HTTP_DOMAIN))
+        return {"moved": True}
+    transition = asyncio.ensure_future(gate.transition(HTTP_DOMAIN, flip, until_cancelled=broken_watcher))
+    await watcher_failed.wait()
+    assert not transition.done() and flips == [], "a failed watcher is not a cancellation"
+    app.release["/api/tools"].set()
+    await held
+    assert await transition == {"moved": True}
+    assert any("cancellation watcher failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_close_to_a_client_that_already_went_away_still_ends_the_endpoint(db):
+    await _seed()
+    gate = await _attached_gate()
+    endpoint = TurnEndpoint()
+    peer, task = _connect(gate, endpoint)
+    await endpoint.accepted.wait()
+    peer.client_gone = True
+    await _set_row(WEBSOCKET_DOMAIN, state="blocked", epoch=2)
+    await gate.refresh()
+    await task
+    assert endpoint.disconnects == [{"type": "websocket.disconnect", "code": 1013, "reason": "interface_blocked"}]
+    assert gate.admitted[WEBSOCKET_DOMAIN].count == 0
 
 
 def test_the_close_reason_the_cockpit_renders_is_the_handshake_reason():

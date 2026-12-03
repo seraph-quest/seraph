@@ -1744,7 +1744,9 @@ drains), then closes admission: new HTTP requests get the typed 503
 new handshakes the 1013 close, and the domain's open sockets are asked to
 close. It then waits until every request and socket admitted *before* it has
 ended, and only then moves the owner row and refreshes the gate, so no request
-that began under the old owner finishes after the switch. Settings keep their
+that began under the old owner finishes after the switch. The draining block
+stays until that refresh has read the new row, so nothing is admitted under the
+old activation in between. Settings keep their
 D3 floor: settings requests arriving during the drain are served (reported
 `degraded`) and are not waited for. The wait has no timer; it ends on a real
 signal: the last admitted request or socket ending (each bounded by its own
@@ -1769,10 +1771,16 @@ which creates new WorkBoard triage intent, is an HTTP-domain route.
 1013 `interface_blocked` close; both raise `seraph:interface-domain-blocked`.
 `InterfaceDomainBlockBanner` renders each blocked interface with the server's
 state, reason and fix until dismissed. A blocked WebSocket close is never
-retried automatically (#1352; the block says `automatic_retry: false`): the
-banner offers Reconnect, which opens exactly one new connection, and a still
-blocked interface closes it again and shows the banner again. Any other close
-keeps the bounded backoff reconnect. Settings, Diagnostics, Cordis runtime host offers "Roll
+retried on a timer (#1352; the block says `automatic_retry: false`), neither by
+live chat (`useWebSocket`) nor by the work-board event stream
+(`WorkBoardPanel`): the banner's Reconnect, and its Dismiss, ask for exactly
+one new connection each (the work board reconnects from a fresh snapshot), so
+dismissing never leaves chat disconnected; a still blocked interface closes the
+new connection again and shows the banner again. Any other close keeps its
+bounded backoff reconnect. Even a *successful* WebSocket-domain owner
+transition disconnects the open sockets (they were admitted under the old
+owner): the cockpit shows the block and the operator reconnects with Reconnect
+or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.

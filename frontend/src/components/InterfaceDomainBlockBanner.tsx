@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   INTERFACE_DOMAIN_BLOCKED_EVENT,
   interfaceDomainBlockLabel,
+  requestInterfaceDomainRetry,
   type InterfaceDomain,
   type InterfaceDomainBlock,
 } from "../lib/interfaceDomainBlock";
@@ -10,7 +11,9 @@ import {
  * Persistent banner for a blocked interface domain (#1208, D4): the settings,
  * HTTP or WebSocket interface answered its typed 503. It shows the server's own
  * state, reason and fix, one entry per domain (the latest block wins), and the
- * operator dismisses it. Status, sign-in and composition repair stay reachable
+ * operator dismisses it. A blocked live chat connection is never retried
+ * automatically (#1352): Reconnect opens one new connection, and a still
+ * blocked interface closes it again and shows here again. Status, sign-in and composition repair stay reachable
  * on the backend, so the fix it names can always be carried out.
  */
 export function InterfaceDomainBlockBanner({ initial = [] }: { initial?: InterfaceDomainBlock[] }) {
@@ -31,6 +34,14 @@ export function InterfaceDomainBlockBanner({ initial = [] }: { initial?: Interfa
     {entries.map(block => <span key={block.domain} className="cockpit-hint-chip">
       {interfaceDomainBlockLabel(block)}{block.recovery ? ` · fix: ${block.recovery}` : ""}
     </span>)}
+    {blocks["seraph.websocket.v1"] ? <button type="button" className="cockpit-hint-chip" onClick={() => {
+      setBlocks(current => {
+        const next = { ...current };
+        delete next["seraph.websocket.v1"];
+        return next;
+      });
+      requestInterfaceDomainRetry("seraph.websocket.v1");
+    }}>Reconnect</button> : null}
     <button type="button" className="cockpit-hint-chip" onClick={() => setBlocks({})}>Dismiss</button>
   </section>;
 }

@@ -476,17 +476,25 @@ serves no cockpit route. `/api/runtime/status` reports `interface_runtime`.
 The existing API, WebSocket and settings suites run through the gate with the
 legacy owners active; the Cordis-owned path, its loss, the settings exception,
 headless over an unreadable inventory and rollback through the authenticated
-composition API have their own tests. Partial because:
+composition API have their own tests. When the WebSocket domain stops being
+served, every open socket is closed with 1013 `interface_blocked` at its next
+receive, after any running turn's final frame
+([#1352](https://github.com/seraph-quest/seraph/issues/1352)); the cockpit
+shows the banner and reconnects only on its Reconnect action. A live operator
+owner transition of an interface domain closes admission (typed 503
+`interface_owner_draining`; settings keep their floor), waits for every request
+and socket admitted before it, and only then moves the row; the wait ends on
+completion, the operator's request going away or shutdown, never a timer, and
+an abort leaves the row unchanged
+([#1353](https://github.com/seraph-quest/seraph/issues/1353)). Partial because:
 - uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
   the passive worker from Node, and the `python-host` plugin only reports
   readiness (the Node entry is #1210, the pure factory #1211);
 - automatic interface cutover waits for the #1210 management-only fallback;
 - the lifespan still starts the home projection and loads the profile settings
   whatever bundles the profile selects;
-- an open WebSocket is not closed when its domain deactivates; only new
-  handshakes are refused;
-- a live owner transition of an interface does not drain in-flight requests;
-  the gate switches on the next request;
+- a lost Cordis child (with no gate refresh) closes an idle open WebSocket
+  only at its next client message: there is no child-exit signal into the gate;
 - the Cordis plugin set is still the one fixed `profile.json`, so `headless`
   still composes the interface plugins in the child (only their routes stay
   inactive).

@@ -225,7 +225,7 @@ async def test_a_boot_without_provider_reports_never_admits_and_stops_its_child(
               "state_gate": StateProviderUnavailable("state_provider_deactivating"),
               "unexpected": RuntimeError("anything else")}
 
-    async def source():
+    async def source(host):
         if failure in errors:
             raise errors[failure]
         if failure == "invalid":

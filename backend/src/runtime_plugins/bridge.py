@@ -53,6 +53,10 @@ def _local_recovery(state: str, reason: str | None) -> str:
                 "./manage.sh -e dev local up, which builds the package.")
     if reason in BUILD_REASONS:
         return "Run ./manage.sh -e dev cordis build, then restart with ./manage.sh -e dev local up."
+    if reason == PROVIDER_HANDSHAKE_DEFERRED:
+        return ("An in-process maintenance step is running; this runtime starts again through the normal "
+                "start path when the step resumes successfully. If the step failed, restart with "
+                "./manage.sh -e dev local up.")
     if state == "cleanup_unknown":
         return "Reconcile the unknown Cordis cleanup, then restart with ./manage.sh -e dev local up."
     return "Restart with ./manage.sh -e dev local up; if it stays blocked run ./manage.sh -e dev cordis probe."
@@ -62,9 +66,23 @@ class HostBlocked(RuntimeError):
     """Only Cordis-dependent work is blocked; current Python core remains usable."""
 
 
+# A boot that met an in-process maintenance window during its provider handshake (#1344).
+PROVIDER_HANDSHAKE_DEFERRED = "provider_handshake_deferred_maintenance"
+
+
+class ProviderHandshakeDeferred(HostBlocked):
+    """The provider worker refused this boot's handshake because a maintenance window
+    is (or was, since its reports) open. The boot never admits and its child stops;
+    the worker restarts it once, through ``restart_deferred``, when the window ends."""
+
+    def __init__(self) -> None:
+        super().__init__(PROVIDER_HANDSHAKE_DEFERRED)
+
+
 # A boot whose provider reports cannot be produced or acknowledged never admits (#1024).
 _PROVIDER_REPORT_BLOCKS = frozenset({"provider_reports_unavailable", "provider_report_invalid",
-                                     "provider_report_not_acknowledged", "provider_activation_unavailable"})
+                                     "provider_report_not_acknowledged", "provider_activation_unavailable",
+                                     PROVIDER_HANDSHAKE_DEFERRED})
 
 
 @dataclass
@@ -114,6 +132,8 @@ class CordisHost:
         self.facade_activation_source: Any = None
         # Facade domains this boot activated: deactivated (best effort) at stop.
         self._facade_activations: dict[str, dict[str, Any]] = {}
+        # (reports source set, activation source set) for the current boot (#1344).
+        self._boot_sources: tuple[bool, bool] = (False, False)
 
     @property
     def admitting(self) -> bool:
@@ -185,96 +205,131 @@ class CordisHost:
         if self._cleanup_task is not None and not self._cleanup_task.done():
             await asyncio.shield(self._cleanup_task)
         async with self._lifecycle_lock:
-            if self.admitting:
-                return True
-            if self._cleanup_state == "unknown":
-                self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
+            return await self._start_locked()
+
+    async def restart_deferred(self, boot_nonce: str | None, *, may_start: Any = None) -> bool:
+        """Start again through the normal start path, only for the boot the worker deferred (#1344).
+
+        Keyed to identity, never to time: the host must still be the blocked boot
+        whose provider handshake met the maintenance window (same boot nonce, same
+        typed reason). A host that was stopped, restarted, fenced or left with
+        unknown cleanup since is not touched. Under the lifecycle lock (so a
+        teardown that ran while this waited is seen), the provider sources the
+        deferred boot had must still be set and ``may_start`` (the owner's own
+        predicate, e.g. "not shutting down") must still hold: a restart never
+        becomes a boot that admits without its reports and facade answers.
+        """
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            await asyncio.shield(self._cleanup_task)
+        async with self._lifecycle_lock:
+            if (boot_nonce is None or self.boot_nonce != boot_nonce or self.state != "blocked"
+                    or self.reason != PROVIDER_HANDSHAKE_DEFERRED or self._cleanup_state != "clean"):
                 return False
-            if self.process is not None and not self._reaped:
-                await self._stop_owned(preserve_blocked=False)
-                if self._cleanup_state != "clean":
-                    return False
-            try:
-                self.reviewed = (reviewed_composition(node_path=self.node_path) if self.package_root is None
-                                 else reviewed_composition(node_path=self.node_path, root=self.package_root))
-            except CompositionBlocked as exc:
-                self.state, self.reason = "blocked", exc.reason
-                self._plugins = []
+            if self._boot_sources != (self.provider_reports_source is not None,
+                                      self.facade_activation_source is not None):
                 return False
-            if self._native_services and self.service_dispatch is None:
-                # Construction has no DB/contact side effects. Resolve the fixed
-                # owner only after the reviewed package preflight.
-                from .dispatch import NativeServiceDispatcher
-                self.service_dispatch = NativeServiceDispatcher()
-            self.state, self.reason = "starting", None
-            self.boot_nonce = secrets.token_hex(32)
-            self._provider_reports = {}
-            self._facade_activations = {}
-            self._readiness_checked_at = None
-            self._in_seq = self._out_seq = 0
-            self._pending.clear()
-            self._tasks.clear()
-            self._cleanup_state, self._cordis_disposal = "pending", "not_started"
-            self._reaped, self.stderr_bytes = False, 0
-            self.process = None
-            # Reserve process ownership before subprocess creation. Shield creation
-            # so cancellation cannot lose the returned trusted child handle.
-            spawn = self._task("spawn", asyncio.create_subprocess_exec(
-                str(self.reviewed.node), str(self.reviewed.entrypoint),
-                cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=1_048_580,
-            ))
-            try:
-                self.process = await asyncio.shield(spawn)
-                # The loop that owns the child's pipes; other loops must hop onto it (#1020).
-                self.owner_loop = asyncio.get_running_loop()
-                self._task("stdout", self._read_loop())
-                self._task("stderr", self._stderr_loop())
-                response = await self._rpc("bootstrap.hello", internal=True)
-                self._plugins = response["payload"]["plugins"]
-                self._verify_plugins(self._plugins)
-                if self.provider_reports_source is not None:
-                    # Every boot's facades learn what Python currently hosts
-                    # before the host admits anything (#1024); a source or
-                    # report failure blocks this boot and stops the child.
-                    try:
-                        reports = await self.provider_reports_source()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
-                        raise HostBlocked("provider_reports_unavailable") from exc
-                    from .protocol import validate_provider_report
-                    try:
-                        reports = [validate_provider_report(dict(report), "provider.readiness") for report in reports]
-                    except (ProtocolError, TypeError, ValueError) as exc:
-                        raise HostBlocked("provider_report_invalid") from exc
-                    await self._send_provider_reports(reports)
-                if self.facade_activation_source is not None:
-                    try:
-                        await self.facade_activation_source(self)
-                    except asyncio.CancelledError:
-                        raise
-                    except ProtocolError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
-                        raise HostBlocked("provider_activation_unavailable") from exc
-                self.state, self.reason = "ready", None
-                return True
-            except asyncio.CancelledError:
-                self.process = await spawn
-                self.state, self.reason = "blocked", "startup_cancelled"
-                await self._stop_owned(preserve_blocked=True)
-                raise
-            except HostBlocked as exc:
-                self.state, self.reason = "blocked", self.reason or (
-                    exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
-                await self._stop_owned(preserve_blocked=True)
+            if may_start is not None and not may_start():
                 return False
-            except (OSError, ProtocolError, asyncio.TimeoutError):
-                self.state, self.reason = "blocked", self.reason or "child_failed"
-                await self._stop_owned(preserve_blocked=True)
+            return await self._start_locked()
+
+    async def _start_locked(self) -> bool:
+        if self.admitting:
+            return True
+        if self._cleanup_state == "unknown":
+            self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
+            return False
+        if self.process is not None and not self._reaped:
+            await self._stop_owned(preserve_blocked=False)
+            if self._cleanup_state != "clean":
                 return False
+        try:
+            self.reviewed = (reviewed_composition(node_path=self.node_path) if self.package_root is None
+                             else reviewed_composition(node_path=self.node_path, root=self.package_root))
+        except CompositionBlocked as exc:
+            self.state, self.reason = "blocked", exc.reason
+            self._plugins = []
+            return False
+        if self._native_services and self.service_dispatch is None:
+            # Construction has no DB/contact side effects. Resolve the fixed
+            # owner only after the reviewed package preflight.
+            from .dispatch import NativeServiceDispatcher
+            self.service_dispatch = NativeServiceDispatcher()
+        # Read once per boot: a source cleared mid-start (shutdown) never turns this
+        # boot into one that admits without its reports and facade answers.
+        reports_source, activation_source = self.provider_reports_source, self.facade_activation_source
+        # Which sources this boot ran with: a deferred restart needs the same ones (#1344).
+        self._boot_sources = (reports_source is not None, activation_source is not None)
+        self.state, self.reason = "starting", None
+        self.boot_nonce = secrets.token_hex(32)
+        self._provider_reports = {}
+        self._facade_activations = {}
+        self._readiness_checked_at = None
+        self._in_seq = self._out_seq = 0
+        self._pending.clear()
+        self._tasks.clear()
+        self._cleanup_state, self._cordis_disposal = "pending", "not_started"
+        self._reaped, self.stderr_bytes = False, 0
+        self.process = None
+        # Reserve process ownership before subprocess creation. Shield creation
+        # so cancellation cannot lose the returned trusted child handle.
+        spawn = self._task("spawn", asyncio.create_subprocess_exec(
+            str(self.reviewed.node), str(self.reviewed.entrypoint),
+            cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=1_048_580,
+        ))
+        try:
+            self.process = await asyncio.shield(spawn)
+            # The loop that owns the child's pipes; other loops must hop onto it (#1020).
+            self.owner_loop = asyncio.get_running_loop()
+            self._task("stdout", self._read_loop())
+            self._task("stderr", self._stderr_loop())
+            response = await self._rpc("bootstrap.hello", internal=True)
+            self._plugins = response["payload"]["plugins"]
+            self._verify_plugins(self._plugins)
+            if reports_source is not None:
+                # Every boot's facades learn what Python currently hosts
+                # before the host admits anything (#1024); a source or
+                # report failure blocks this boot and stops the child. The
+                # source is given this host so a handshake that meets a
+                # maintenance window is deferred for this boot (#1344).
+                try:
+                    reports = await reports_source(self)
+                except (asyncio.CancelledError, ProviderHandshakeDeferred):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
+                    raise HostBlocked("provider_reports_unavailable") from exc
+                from .protocol import validate_provider_report
+                try:
+                    reports = [validate_provider_report(dict(report), "provider.readiness") for report in reports]
+                except (ProtocolError, TypeError, ValueError) as exc:
+                    raise HostBlocked("provider_report_invalid") from exc
+                await self._send_provider_reports(reports)
+            if activation_source is not None:
+                try:
+                    await activation_source(self)
+                except (asyncio.CancelledError, ProviderHandshakeDeferred):
+                    raise
+                except ProtocolError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
+                    raise HostBlocked("provider_activation_unavailable") from exc
+            self.state, self.reason = "ready", None
+            return True
+        except asyncio.CancelledError:
+            self.process = await spawn
+            self.state, self.reason = "blocked", "startup_cancelled"
+            await self._stop_owned(preserve_blocked=True)
+            raise
+        except HostBlocked as exc:
+            self.state, self.reason = "blocked", self.reason or (
+                exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
+            await self._stop_owned(preserve_blocked=True)
+            return False
+        except (OSError, ProtocolError, asyncio.TimeoutError):
+            self.state, self.reason = "blocked", self.reason or "child_failed"
+            await self._stop_owned(preserve_blocked=True)
+            return False
 
     def _verify_plugins(self, plugins: list[dict[str, Any]]) -> None:
         assert self.reviewed is not None

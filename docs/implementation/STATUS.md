@@ -270,7 +270,14 @@ shutdown aborts a draining step first): it closes the state gate, drains open
 sessions, disposes the engine, checkpoints the WAL and writes the archive under
 the owner lease the worker already holds, then reruns the mandatory predicates
 and audits the outcome with the gate still closed, reopening it only if they
-pass (otherwise it stays `failed`). Partial because no production path yet moves
+pass (otherwise it stays `failed`). A Cordis child (re)started during a
+window ([#1344](https://github.com/seraph-quest/seraph/issues/1344)) is refused
+typed (`provider_handshake_deferred_maintenance`) before it admits anything,
+including when its reports predate a window, and is restarted once through
+the normal start path when the window ends with the gate open, with fresh
+reports and facade receipts for the new boot nonce (verified with the real
+reviewed child; no timer or retry loop; not reachable on `develop` until the
+child can restart in process). Partial because no production path yet moves
 `goals`, `memory` or `artifacts` to Cordis (their cutover is its own ADR-036
 §5 slice), and restore and rollback stay with the host CLI against a stopped
 backend. See the

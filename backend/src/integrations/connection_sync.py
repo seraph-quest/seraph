@@ -311,14 +311,16 @@ class ConnectionSyncService:
             raise SyncError("connection_sync_reconciliation_required", "The existing sync root requires reconciliation", recovery_action="reconcile_existing_sync")
         authority = {"capability_id": "mail.messages.read" if value.source_scope.provider == "gmail" else "calendar.events.read", "owner_kind": "user", "principal": owner.principal_id, "session_id": owner.session_id, "operator_session_id": owner.session_id, "goal_id": value.goal_ref.id, "goal_revision": value.goal_ref.revision, "connection_id": value.connection_ref.id, "connection_revision": value.connection_ref.revision, "grant_digest": original.snapshot_digest, "scope_digest": scope_digest(value), "finite_authority": True, "budget_microusd": 0}
         spec = DurableJobSpec(identity=DurableJobIdentity(job_id=job_id, owner_kind="user", owner_principal_id=owner.principal_id, job_kind=SYNC_KIND, capability_version="connection-sync-v1", idempotency_scope="connection-sync:" + value.connection_ref.id, idempotency_key=request.request_uuid), inputs={"request_digest": exact_digest, "authority_digest": original.snapshot_digest, "provider": value.source_scope.provider, "connection_id": value.connection_ref.id}, session_id=owner.session_id, operator_session_id=owner.session_id, conversation_id=owner.session_id, goal_id=value.goal_ref.id, goal_revision=value.goal_ref.revision, priority=60, resource_claims=("connection-sync:" + value.connection_ref.id,), declared_authority=authority, deadline_at=min(now() + timedelta(seconds=SYNC_SECONDS), original.expires_at), max_attempts=1, budget_microusd=0, budget_digest=digest({"budget_microusd": 0}), run_fingerprint=exact_digest)
+        # A sync contacts Google, so its capability seam decides inside the sync
+        # root's admission insert: calendar (#1334) or mail (#1367). The exact
+        # replay above is answered before it. Reading a synchronized item
+        # (``read_item``) only decrypts the stored page, so it stays with
+        # seraph.connections.v1 and is not gated.
         if value.source_scope.provider == "calendar":
-            # #1334: a calendar sync contacts Google, so the calendar capability seam
-            # decides inside its admission insert; the exact replay above is answered
-            # before it. Gmail sync stays with the connections domain (#1333).
             from src.runtime_plugins.calendar_seam import admission_check
-            admission = await durable_job_repository.admit_job(spec, admission_authority_check=admission_check)
         else:
-            admission = await durable_job_repository.admit_job(spec)
+            from src.runtime_plugins.mail_seam import admission_check
+        admission = await durable_job_repository.admit_job(spec, admission_authority_check=admission_check)
         queued = await durable_job_repository.queue_job(job_id, expected_revision=admission["revision"])
         lease_owner = "connection-sync:" + owner.principal_id + ":" + job_id
         claimed = await durable_job_repository.claim_job(job_id, owner=lease_owner, lease_seconds=SYNC_SECONDS, expected_revision=queued["revision"])

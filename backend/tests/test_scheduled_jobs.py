@@ -374,10 +374,19 @@ async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async
         mock_settings.activity_digest_hour = 20
         mock_settings.weekly_review_hour = 18
         mock_settings.user_timezone = "UTC"
+        # #1361: these gates arm an immediate startup run (no delay). A MagicMock
+        # attribute is truthy, so the digest/ingest jobs fired on this test's loop
+        # and were still pending (an aiosqlite connect) when it closed. The jobs
+        # this test checks never depend on them, so they stay unarmed here.
+        mock_settings.screenshot_folder_ingest_enabled = False
+        mock_settings.screenshot_observation_digest_enabled = False
 
         scheduler = init_scheduler()
         assert scheduler is not None
         try:
+            # No job is armed to run before the test's own work: both startup runs are unarmed.
+            for job_id in ("screenshot_folder_ingest", "screenshot_folder_analysis", "screenshot_observation_digest"):
+                assert scheduler.get_job(job_id).next_run_time is None, job_id
             async with async_db() as db:
                 db.add(Session(id="s1", title="Test session"))
                 await db.flush()

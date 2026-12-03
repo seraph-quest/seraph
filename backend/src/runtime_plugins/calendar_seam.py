@@ -61,10 +61,26 @@ Consumers (a never-attached seam serves as before):
   and the write-free fast-fails ``require`` and ``require_native``
   (``NativeServiceBlocked``).
 
-Not gated (owned elsewhere, unchanged): the WorkBoard meeting-prep source read
-(``seraph.dispatch.v1``), the governed due-event observation schedule
-(``seraph.scheduler.v1``), connection revocation and consent revocation
-(local data management), and the observer's calendar context source and the
+Background owners (#1385): two owners in other domains read Calendar. Each keeps
+its owner and is admitted by this seam at its own admitting commit, through
+``admission_check``: the WorkBoard meeting-prep source read
+(``seraph.dispatch.v1``) inside the ``calendar_meeting_prep`` job's admission
+insert (on the direct board path a refusal discards the pending board claim as
+proved absent and blocks the task with ``calendar_capability_unavailable``, and
+a read-only pre-claim fast-fail keeps a closed seam from claiming an attempt; on
+the communications path a fast-fail before publication makes it a visible
+question with nothing published, and a seam that closes after publication is
+refused in the guard and closes the source as ``source_preparation_failed``,
+not re-run), and the governed
+due-event observation (``seraph.scheduler.v1``) inside the transaction that
+reserves and claims the occurrence (a refusal rolls it back; the scheduled run
+ends ``blocked`` and ``background_job_status`` records the block until an
+admitted occurrence clears it). ``POST /api/calendar/prep`` and
+``POST /api/calendar/schedules`` only create the task or schedule, so they stay
+exempt.
+
+Not gated: connection revocation and consent revocation (local data
+management), and the observer's calendar context source and the
 ``calendar_scan`` job that reads it (``seraph.observer.v1``; #1360). There are
 no calendar agent tools, so no tool list changes. The boot cutover never moves
 this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
@@ -90,7 +106,10 @@ UNAVAILABLE_CODE = "calendar_capability_unavailable"
 PROVIDER_ROLES = MappingProxyType({
     "control": ("src.integrations.calendar_controls:run_control",),
     "read": ("src.api.calendar:read_consented_events",
-             "src.integrations.connection_sync:ConnectionSyncService.synchronize"),
+             "src.integrations.connection_sync:ConnectionSyncService.synchronize",
+             # #1385: background owners of other domains, admitted here.
+             "src.scheduler.scheduled_jobs:_run_governed_calendar_observation",
+             "src.work_board.dispatcher:WorkBoardDispatcher._execute_direct_adapter"),
     "reschedule": ("src.integrations.calendar_reschedule_runtime:verify_pair",
                    "src.integrations.calendar_reschedule_runtime:preview",
                    "src.integrations.calendar_reschedule_runtime:execute",

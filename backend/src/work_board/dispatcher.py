@@ -1330,6 +1330,44 @@ def _safe_error_code(exc: BaseException) -> str:
     return type(exc).__name__[:128] or "adapter_blocked"
 
 
+# #1367/#1385: the WorkBoard capabilities that read Google, and the capability
+# seam that admits each one's durable job.
+_GOOGLE_SOURCE_SEAMS = {
+    "work.mail-reply-draft.v1": "src.runtime_plugins.mail_seam",
+    "calendar.meeting-prep.v1": "src.runtime_plugins.calendar_seam",
+}
+
+
+def _google_source_seam(capability_id: str):
+    """The mail or calendar seam module that admits this capability's Google read, or None."""
+    module = _GOOGLE_SOURCE_SEAMS.get(capability_id)
+    if module is None:
+        return None
+    import importlib
+    return importlib.import_module(module)
+
+
+def _google_source_admission(capability_id: str, communication_binding):
+    """``admit_job``'s ``admission_authority_check`` for a Google-reading board job (#1367, #1385).
+
+    The seam's own ``admission_check`` runs as the guard's last step inside the
+    insert transaction. A communications source keeps its sealed preparation
+    guard and runs the seam check after its reservation write, so a refusal
+    rolls both back.
+    """
+    from src.work_board.communication_preparation import preparation_admission
+    check = _google_source_seam(capability_id).admission_check
+    if communication_binding is not None:
+        return preparation_admission(communication_binding, capability_check=check)
+    return check
+
+
+def _google_seam_refusal_code(exc: BaseException) -> str | None:
+    """The stable code of a mail or calendar seam refusal raised inside a job admission."""
+    code = getattr(exc, "code", None)
+    return code if code in {"mail_capability_unavailable", "calendar_capability_unavailable"} else None
+
+
 _STABLE_REASON_CODES = frozenset(
     {
         "adapter_blocked",
@@ -1342,6 +1380,8 @@ _STABLE_REASON_CODES = frozenset(
         "sandbox_capability_unavailable",
         "repository_capability_unavailable",
         "github_capability_unavailable",
+        "mail_capability_unavailable",
+        "calendar_capability_unavailable",
         "browser_slot_busy",
         "browser_lane_unavailable",
         "browser_unknown_effect",
@@ -4695,6 +4735,12 @@ class WorkBoardDispatcher:
                     # route stays blocked before claim. The stable code is the
                     # operator-visible reason; the cockpit renders its text.
                     return route_block, route_block
+            google_seam = _google_source_seam(capability)
+            if google_seam is not None and not google_seam.available():
+                # #1367/#1385: a read-only fast-fail before claim, so no attempt
+                # is spent while the mail or calendar seam is closed. The seam's
+                # decision itself is made inside the job's admission insert.
+                return google_seam.UNAVAILABLE_CODE, google_seam.UNAVAILABLE_CODE
             try:
                 if capability == "agent.task.v1":
                     from src.work_board.contracts import GeneralTaskEnvelope
@@ -6387,6 +6433,15 @@ class WorkBoardDispatcher:
                 job_id = None
                 projection = None
         except Exception as exc:
+            seam_code = _google_seam_refusal_code(exc)
+            if seam_code is not None and _google_source_seam(_text(task.capability_id)) is not None:
+                # #1367/#1385: the mail or calendar seam refused inside the job's
+                # admission insert, which rolled back: no durable root, lease or
+                # budget exists. The pending claim is discarded as proved absent
+                # and the task is blocked with the seam's stable code (retryable).
+                await self._close_unadmitted_or_block(claim, seam_code, retryable_input=True)
+                result["blocked"] = True
+                return result
             # A service may fail after durable admission but before returning
             # its receipt.  Resolve the exact common binding before deciding
             # whether this claim can be discarded.
@@ -7061,7 +7116,7 @@ class WorkBoardDispatcher:
         capability_id = _text(task.capability_id)
         if communication_binding is not None:
             from src.work_board.communication_preparation import (
-                binding_authority, preparation_admission, verify_preparation_binding,
+                binding_authority, verify_preparation_binding,
                 assert_current_preparation_policy,
             )
             if procedure_binding is not None or capability_id not in {"work.mail-reply-draft.v1", "calendar.meeting-prep.v1"}:
@@ -8155,7 +8210,9 @@ class WorkBoardDispatcher:
                     budget_microusd=int(ceiling),
                     budget_digest=_durable_digest({"budget_microusd": int(ceiling)}),
                 )
-                admitted = await self.jobs.admit_job(spec, **({"admission_authority_check": preparation_admission(communication_binding)} if communication_binding is not None else {}))
+                # #1367: the Gmail source read is admitted by the mail seam, inside this insert.
+                admitted = await self.jobs.admit_job(
+                    spec, admission_authority_check=_google_source_admission(capability_id, communication_binding))
                 admitted_job = _text(admitted.get("job_id") or admitted.get("run_identity")) or job_id
                 if admitted_job != job_id:
                     raise DurableJobIdempotencyConflict("Mail reply admission returned a different durable root")
@@ -8663,7 +8720,9 @@ class WorkBoardDispatcher:
                     budget_microusd=int(ceiling),
                     budget_digest=_durable_digest({"budget_microusd": int(ceiling)}),
                 )
-                admitted = await self.jobs.admit_job(spec, **({"admission_authority_check": preparation_admission(communication_binding)} if communication_binding is not None else {}))
+                # #1385: the Calendar source read is admitted by the calendar seam, inside this insert.
+                admitted = await self.jobs.admit_job(
+                    spec, admission_authority_check=_google_source_admission(capability_id, communication_binding))
                 admitted_job = _text(admitted.get("job_id") or admitted.get("run_identity")) or job_id
                 if admitted_job != job_id:
                     raise DurableJobIdempotencyConflict("Calendar admission returned a different durable root")

@@ -175,7 +175,24 @@ class ContextManager:
         Preserves externally-managed fields (screen_context, last_interaction).
         Each source is wrapped in try/except so one failure doesn't block others.
         After gathering sources, derives user state and checks for transitions.
+
+        Runs only while ``seraph.observer.v1`` is active (#1360). Otherwise it
+        gathers nothing, records the visible block and returns this scope's
+        last snapshot marked ``stale`` with the reason; nothing is stored.
         """
+        from src.runtime_plugins.adapters import CONTEXT_REFRESH_STATUS_KEY, refuse_observer_owner
+
+        refusal = await refuse_observer_owner(CONTEXT_REFRESH_STATUS_KEY)
+        if refusal is not None:
+            return replace(
+                self.get_context(
+                    owner_principal_id=owner_principal_id,
+                    owner_session_id=owner_session_id,
+                    service_id=service_id,
+                ),
+                data_quality="stale",
+                data_quality_reason=f"observer_inactive:{refusal.reason}",
+            )
         try:
             async with self._lock:
                 scope_key = self._scope_key(

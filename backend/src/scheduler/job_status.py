@@ -299,7 +299,13 @@ async def clear_source(job_id: str, source: str, *, states: tuple[str, ...] = ("
 
     Unlike ``record_ok`` it never stamps a success: an optional adapter (#1209)
     clears only its own block when its tick is admitted, before the job runs.
+    A lock-free read first: with nothing of ``source`` to clear (the common,
+    unblocked case, e.g. every admitted observer context refresh, #1360) it
+    takes no writer lock and writes nothing; the write re-checks under the lock.
     """
+    current = await _peek(job_id)
+    if current is None or current.state not in states or current.source != source:
+        return False
     now = _iso(_now())
     async with _Write(job_id, None) as write:
         row = write.row

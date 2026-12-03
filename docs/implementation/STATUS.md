@@ -578,14 +578,17 @@ an unreadable consent store degrades only that domain or adapter: its routes
 answer the shared typed 503 and its jobs skip, while chat, settings, the
 scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
 reports `adapter_runtime`, and Settings lists each adapter that is not running
-with its fix. The #1205 inventory rows for these adapters are owned. Partial
-because:
+with its fix. The #1205 inventory rows for these adapters are owned. Since
+#1360 the observer's context refresh and calendar context source run only
+while `seraph.observer.v1` is active (otherwise the refresh returns the last
+snapshot marked stale and the source returns no events, each recording a
+visible `background_job_status` block that the next admitted run clears), and
+the calendar source contacts Google only while the calendar seam admits it.
+The screen retention job (it only deletes existing data) and the lifespan's
+policy-mode loading (skipping it would widen policy to the defaults) are owned
+but deliberately not gated. Partial because:
 - the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
   are not yet adapters of `seraph.channels.v1`;
-- owned in the inventory but **not yet gated** (#1360): the calendar context
-  source (`gather_calendar`), `ContextManager.refresh` and the lifespan's
-  context-manager steps, and the screen retention job (`screen_cleanup`); they
-  run whatever the domain's state;
 - a failure inside a running adapter is recorded by its job, not yet reported
   in `adapter_runtime`;
 - the Cordis plugin set is still the one fixed `profile.json`, so `headless`
@@ -909,8 +912,9 @@ boot cutover never moves the domain; the readiness-only Cordis plugin is
   since #1385 each is admitted by this seam at its own admitting commit (the
   job insert, the occurrence's reserve-and-claim transaction), with a visible
   refusal that spends nothing (the same communications-path residual race as
-  mail applies). The observer's calendar context source and the
-  `calendar_scan` job that reads it are #1360's;
+  mail applies). The observer's calendar context source (read by
+  `calendar_scan` through the context refresh) keeps its observer owner and,
+  since #1360, contacts Google only while this seam admits it;
 - the Cordis plugin set is still the one fixed `profile.json`.
 
 See the

@@ -5,6 +5,12 @@ older than the shorter of the observation retention and
 ``archive_retention_days`` go first, then the oldest files until the store is
 at or under ``archive_max_mb`` (``0`` keeps no size cap). These local files
 are not backed up by this job; private capture backup is tracked in #1141.
+
+Deliberately not gated by ``seraph.observer.v1`` (#1360), although the domain
+owns it: every step here deletes data that already exists, and retention
+deletion never depends on a plugin. It runs whatever the domain's state; its
+receipt names the domain's block (``observer_domain_block``) when it ran while
+the domain was not active, so that exemption is visible.
 """
 
 import asyncio
@@ -55,9 +61,22 @@ async def _cleanup_capture_uploads() -> tuple[CaptureStorePruneResult, int | Non
         return CaptureStorePruneResult(skipped_reason="prune_failed"), max_mb, retention_days
 
 
+def _observer_domain_block() -> str | None:
+    """The observer domain's block reason now, or ``None`` when it is active (read only)."""
+    try:
+        from src.runtime_plugins.adapters import adapter_gate
+        from src.runtime_plugins.ownership import OBSERVER_DOMAIN
+
+        block = adapter_gate.check(OBSERVER_DOMAIN)
+    except Exception:  # noqa: BLE001 - a receipt field never stops retention
+        return "unknown"
+    return None if block is None else block.reason
+
+
 async def run_screen_cleanup() -> None:
     """Delete screen observations older than the configured retention period."""
     started_at = perf_counter()
+    observer_domain_block = _observer_domain_block()
     try:
         from src.observer.screen_repository import screen_observation_repo
 
@@ -76,6 +95,7 @@ async def run_screen_cleanup() -> None:
                     "retention_days": settings.screen_observation_retention_days,
                     "capture_prune_over_cap": capture_prune.over_cap,
                     "capture_prune_skipped_reason": capture_prune.skipped_reason,
+                    "observer_domain_block": observer_domain_block,
                 },
             )
             return
@@ -94,6 +114,7 @@ async def run_screen_cleanup() -> None:
                 "capture_prune_over_cap": capture_prune.over_cap,
                 "capture_prune_skipped_reason": capture_prune.skipped_reason,
                 "retention_days": settings.screen_observation_retention_days,
+                "observer_domain_block": observer_domain_block,
             },
         )
         logger.info(

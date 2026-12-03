@@ -1920,16 +1920,52 @@ audit event. Settings, Diagnostics, Cordis runtime host lists the adapters that
 are not running with their fix; an optional adapter never raises the
 cockpit-wide interface banner.
 
+**Observer-owned runtime owners (#1360).** Three more `seraph.observer.v1`
+owners have no consent of their own, so only the domain decides them
+(`adapters.refuse_observer_owner`, through the module's own `adapter_gate`):
+
+- `ContextManager.refresh`, for every caller (the lifespan's initial refresh,
+  the guardian state, `/api/observer/*`, and the daily briefing, evening
+  review, goal check and `calendar_scan` jobs). While the domain is not active
+  it gathers no source and stores nothing; it returns the scope's last
+  snapshot marked `data_quality: stale` with
+  `data_quality_reason: observer_inactive:<reason>`, so chat and the jobs keep
+  working on stale context.
+- The calendar context source `gather_calendar` returns no events, marked
+  degraded. It also contacts Google only while the `seraph.calendar.v1` seam
+  admits Calendar contact, checked through `calendar_seam.evaluate()` right
+  before the fetch; a refused contact makes the refreshed context `degraded`
+  (`source_degraded:calendar`).
+- The lifespan's initial refresh now runs after the adapter gate and every
+  capability seam have attached, just before the app serves, so it is decided
+  rather than refused by a boot window.
+
+Each refusal is recorded in `background_job_status` under
+`observer:context_refresh` or `observer:calendar_context`: a fault as
+`blocked` (source `adapter`, or `capability_seam` with
+`calendar_capability_unavailable` for the calendar seam), with one Activity
+entry per transition into it, and a profile without `seraph-edge` as
+`disabled`. The next admitted run clears it. The boot windows (the adapter
+gate pending, the calendar seam attaching) skip and record nothing.
+
+Deliberately not gated, though owned by the domain:
+
+- the screen retention job `screen_cleanup`. Everything it does deletes data
+  that already exists (observations past retention, capture files past age or
+  size), and deleting data never depends on a plugin. It runs whatever the
+  domain's state; its audit receipt carries `observer_domain_block` when it ran
+  while the domain was not active.
+- the lifespan's `context_manager.update_*_mode` steps. They restore the
+  operator's persisted interruption, capture, tool, MCP and approval modes.
+  Skipping them would silently widen tool and MCP policy to `full` and
+  approvals to `high_risk`, so they always run.
+
 **Not yet built:** the Gmail and Calendar watchers (governed mail watches and
 the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
 executors stay with the scheduler. Each governed Gmail watch occurrence is
 admitted by the #1333 mail seam and each governed due-event observation by the
 #1334 calendar seam, inside the transaction that reserves and claims the
-occurrence (#1367, #1385; see the seam sections). Owned by `seraph.observer.v1` in
-the inventory but **not yet gated** (#1360): the calendar context source
-(`gather_calendar`), `ContextManager.refresh` and the lifespan's context-manager
-refresh and mode-loading steps, and the screen retention job (`screen_cleanup`);
-they run whatever the domain's state. A failure inside a running adapter (for example a scan error)
+occurrence (#1367, #1385; see the seam sections). A failure inside a running adapter (for example a scan error)
 is recorded by its job, not yet reported in `adapter_runtime`. Audio observer
 adapters do not exist yet.
 
@@ -2347,10 +2383,14 @@ until an admitted occurrence clears it. `POST /api/calendar/prep` and
 `POST /api/calendar/schedules` only create the task or schedule and stay
 exempt; the work they start is decided at these commits.
 
-Not gated by this seam: the observer's calendar context source
-(`gather_calendar`) and the `calendar_scan` job that reads it
-(`seraph.observer.v1`, #1360). There are no calendar agent tools, so no tool
-list changes.
+The observer's calendar context source (`gather_calendar`, read by the
+context refresh and so by the `calendar_scan` job) keeps its
+`seraph.observer.v1` owner and, since #1360, also contacts Google only while
+this seam admits it. It has no admitting commit, so the check right before the
+fetch is its one check; a refusal returns no events and records
+`calendar_capability_unavailable` under `observer:calendar_context` (source
+`capability_seam`) until an admitted contact clears it. There are no calendar
+agent tools, so no tool list changes.
 
 **Activation** is the shared seam's: no provider hook (the runtime has no
 process-lifetime start or stop step), closed by `calendar_seam.begin()` at the

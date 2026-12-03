@@ -79,10 +79,17 @@ admitted occurrence clears it). ``POST /api/calendar/prep`` and
 ``POST /api/calendar/schedules`` only create the task or schedule, so they stay
 exempt.
 
+The observer's calendar context source (``gather_calendar``, read by the
+context refresh and so by the ``calendar_scan`` job) keeps its
+``seraph.observer.v1`` owner, which decides whether it runs at all, and also
+contacts Google only while this seam admits it (#1360): it asks
+``calendar_seam.evaluate()`` right before the fetch, returns no events on a
+refusal and records the block under ``observer:calendar_context`` until an
+admitted contact clears it. It has no admitting commit (a bounded read with no
+job, approval or lease), so that check is its one check.
+
 Not gated: connection revocation and consent revocation (local data
-management), and the observer's calendar context source and the
-``calendar_scan`` job that reads it (``seraph.observer.v1``; #1360). There are
-no calendar agent tools, so no tool list changes. The boot cutover never moves
+management). There are no calendar agent tools, so no tool list changes. The boot cutover never moves
 this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
 
 Authority still comes only from ``seraph-trust``: consent, exact approvals, the

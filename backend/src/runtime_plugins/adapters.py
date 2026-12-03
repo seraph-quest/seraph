@@ -67,6 +67,31 @@ route (``interfaces.is_consent_withdrawal``: Telegram and paired-device
 revocation, expiry and clearing, turning screen analysis off) are never gated:
 withdrawing consent never depends on the plugin that the consent governs.
 
+**Observer-owned runtime owners (#1360).** Three more owners of
+``seraph.observer.v1`` are not consented adapters, so only the domain decides
+them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
+
+* ``ContextManager.refresh`` (every caller: the lifespan's initial refresh, the
+  guardian state, the observer route and the briefing, review, goal-check and
+  calendar-scan jobs) gathers no source while the domain is not active. It
+  returns the scope's last snapshot marked ``stale`` with the block reason and
+  records the block under ``observer:context_refresh``;
+* the calendar context source ``gather_calendar`` likewise, under
+  ``observer:calendar_context``; it also contacts Google only while the
+  ``seraph.calendar.v1`` seam admits Calendar contact (its own refusal is
+  recorded under the same key with source ``capability_seam``);
+* the lifespan's initial refresh runs after this gate and every capability
+  seam has attached, so it is decided, never refused by a boot window.
+
+A fault records ``blocked`` (one Activity entry per transition), a profile
+without ``seraph-edge`` records ``disabled``, and the next admitted run clears
+it. Deliberately not gated: the screen retention job ``screen_cleanup`` only
+deletes data that already exists (observations past retention, capture files
+past age or size), and deletion never depends on a plugin; and the lifespan's
+``context_manager.update_*_mode`` steps restore the operator's persisted tool,
+MCP and approval policy (and interruption and capture modes), so skipping them
+would silently widen policy to the defaults.
+
 The gate is process-local. The lifespan marks it ``pending`` first
 (``begin``): until it is attached, ``admit`` refuses, so a scheduler tick in
 the boot window can never run an adapter the gate has not yet decided. It is
@@ -437,6 +462,46 @@ class AdapterGate:
             logger.warning("Could not record the %s adapter block for %s", adapter_id, job_id, exc_info=True)
         return refusal
 
+    async def refuse_owner(self, status_key: str, domain: str = OBSERVER_DOMAIN) -> Refusal | None:
+        """Admit one run of a domain-owned runtime owner that is not a consented adapter (#1360).
+
+        The observer's context refresh and calendar context source belong to
+        ``domain`` but have no consent of their own, so only the domain gate
+        decides. A refusal is recorded like ``refuse_job``'s, under
+        ``status_key`` and source ``adapter``: a fault as ``blocked`` (one
+        Activity entry per transition), a choice (a profile without the
+        bundle) as ``disabled``. An admitted run clears this source's record
+        (a lock-free read first, so an unblocked owner writes nothing). The
+        boot window refuses and records nothing; a never-begun gate admits
+        and touches nothing.
+        """
+        if self.pending and not self.attached:
+            return Refusal("adapter_gate_pending", "Seraph is still starting; this runs once the domain is "
+                           "activated.", False)
+        if not self.attached:
+            return None
+        block = self.check(domain)
+        try:
+            from src.scheduler import job_status
+            if block is None:
+                await job_status.clear_source(status_key, JOB_STATUS_SOURCE)
+                return None
+            if block.fault:
+                state = await job_status.record_blocked(status_key, block.reason, block.recovery,
+                                                        source=JOB_STATUS_SOURCE)
+                if state["notify"]:
+                    from src.audit.runtime import log_scheduler_job_event
+                    await log_scheduler_job_event(job_name=status_key, outcome="blocked", details={
+                        "domain": domain, "reason": block.reason, "recovery": block.recovery})
+            else:
+                await job_status.record_disabled(status_key, block.reason, block.recovery,
+                                                 source=JOB_STATUS_SOURCE)
+        except Exception:  # noqa: BLE001 - the decision stands; adapter_runtime still shows the domain block
+            logger.warning("Could not record the %s block for %s", domain, status_key, exc_info=True)
+        if block is None:
+            return None
+        return Refusal(block.reason, block.recovery, block.fault)
+
     async def status(self) -> dict[str, Any]:
         """Per domain and per adapter: active, inactive (a choice) or degraded (a fault), with the fix."""
         if not self.attached:
@@ -500,6 +565,19 @@ class AdapterGate:
 
 adapter_gate = AdapterGate()
 
+# #1360: the ``background_job_status`` keys of the observer-owned runtime owners
+# that run only while ``seraph.observer.v1`` is active.
+CONTEXT_REFRESH_STATUS_KEY = "observer:context_refresh"
+CALENDAR_CONTEXT_STATUS_KEY = "observer:calendar_context"
+
+
+async def refuse_observer_owner(status_key: str) -> Refusal | None:
+    """``None`` when an observer-owned runtime owner may run now; else the recorded ``Refusal``.
+
+    Decided by this module's own ``adapter_gate`` object, never a registry lookup.
+    """
+    return await adapter_gate.refuse_owner(status_key, OBSERVER_DOMAIN)
+
 
 async def adapter_runtime_status() -> dict[str, Any]:
     """The ``adapter_runtime`` block of ``/api/runtime/status``."""
@@ -547,6 +625,7 @@ class AdapterDomainMiddleware:
 
 
 __all__ = ["ACTIVATED_EVENT", "ADAPTERS", "ADAPTER_IDS", "ALWAYS_REACHABLE_PATHS", "Adapter", "AdapterBlock",
-           "AdapterDomainMiddleware", "AdapterGate", "CHANNEL_PREFIXES", "CONSENT_READERS", "Consent",
+           "AdapterDomainMiddleware", "AdapterGate", "CALENDAR_CONTEXT_STATUS_KEY", "CHANNEL_PREFIXES",
+           "CONSENT_READERS", "CONTEXT_REFRESH_STATUS_KEY", "Consent",
            "DOMAIN_BUNDLES", "JOB_STATUS_SOURCE", "OBSERVER_PATHS", "OBSERVER_PREFIXES", "Refusal", "UNAUTHENTICATED_CODE", "adapter_gate", "adapter_recovery",
-           "adapter_runtime_status", "read_consent", "route_adapter_domain"]
+           "adapter_runtime_status", "read_consent", "refuse_observer_owner", "route_adapter_domain"]

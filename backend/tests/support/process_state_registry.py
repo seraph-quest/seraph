@@ -224,6 +224,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.mail_seam:mail_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.calendar_seam:calendar_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.github_seam:github_seam": Entry("singleton", RESTORE),
+    "src.runtime_plugins.connectors_seam:connectors_seam": Entry("singleton", RESTORE),
     "src.scheduler.connection_manager:ws_manager": Entry("singleton", RESTORE),
     "src.scheduler.scheduled_jobs:scheduled_job_repository": Entry("singleton", RESTORE),
     "src.skills.manager:skill_manager": Entry("singleton", RESTORE),

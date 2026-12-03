@@ -91,6 +91,8 @@ const paths = [
   'src/plugins/calendar/index.ts',
   'src/contracts/github.ts',
   'src/plugins/github/index.ts',
+  'src/contracts/connectors.ts',
+  'src/plugins/connectors/index.ts',
   'dist/src/bootstrap.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
@@ -173,12 +175,14 @@ const paths = [
   'dist/src/plugins/calendar/index.js',
   'dist/src/contracts/github.js',
   'dist/src/plugins/github/index.js',
+  'dist/src/contracts/connectors.js',
+  'dist/src/plugins/connectors/index.js',
 ];
 // Discovery can only reject extras; the trusted hash inventory above is literal.
 for (const root of ['src', 'dist/src']) {
   const discovered = [];
   const visit = (directory, depth = 0) => {
-    if (depth > 4 || discovered.length > 80) throw new Error('runtime file inventory exceeds reviewed bounds');
+    if (depth > 4 || discovered.length > 128) throw new Error('runtime file inventory exceeds reviewed bounds');
     const entries = readdirSync(directory);
     if (entries.length > 80) throw new Error('runtime directory exceeds reviewed bounds');
     for (const name of entries) {

@@ -249,6 +249,14 @@
       "required": false,
       "dependencies": [],
       "config": {}
+    },
+    {
+      "id": "seraph.connectors.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {
+        "providers": {}
+      }
     }
   ]
 }

@@ -4653,7 +4653,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 elif run.job_kind == "general_task_native_tool_v1":
                     from src.work_board.document_build_native import validate_claim
                     validate_claim(self, run, claim_authority_check)
-                elif run.job_kind not in {"readonly_research_child", "document_invoice_compare_v1", "local_authored_json", "forgejo_issue_title_v1", "forgejo_form_transaction_v1", "guardian_opportunity_assess", "inference.near-text.v1", "browser_interact_v2", "goal_public_discovery_v1"}:
+                elif run.job_kind not in {"readonly_research_child", "document_invoice_compare_v1", "local_authored_json", "forgejo_issue_title_v1", "forgejo_form_transaction_v1", "guardian_opportunity_assess", "inference.near-text.v1", "browser_interact_v2", "goal_public_discovery_v1", "moltbook_private_home_v1"}:
                     raise DurableJobLeaseError("phase-bound claims require a fixed native capability")
                 await claim_authority_check(db, run)
             await _assert_canonical_goal_fence(

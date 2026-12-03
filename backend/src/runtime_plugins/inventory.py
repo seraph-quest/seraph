@@ -425,10 +425,12 @@ _CAP = "seraph-capabilities"
 OWNERS = (*OWNERS,
     # #1327 (ADR-036 §5): the browser capability seam. The seam activates its
     # provider (the profiled-interaction session registry) in place of the
-    # former lifespan steps; every Chromium launch (task runner, downloads,
-    # Forgejo, Moltbook, profiled pages), the browse tool and the browser routes
-    # pass the seam (``runtime_plugins.browser_seam``). The pinned transport's
-    # blocking lane is shared with research, so it is an exclusion, not a row here.
+    # former lifespan steps. Browser work (task runner roots, routine leaves,
+    # downloads, Forgejo, Moltbook, profiled pages, the browse tools) is admitted
+    # by the seam inside each admitting commit, and the browser routes answer its
+    # typed 503 (``runtime_plugins.browser_seam``); admitted work runs to its end.
+    # The pinned transport's blocking lane is shared with research, so it is an
+    # exclusion, not a row here.
     *_owned("seraph.browser.v1", _CAP, {
         "src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
         "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",

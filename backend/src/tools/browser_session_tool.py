@@ -268,3 +268,16 @@ def browser_session(
         return f"Closed browser session {session_id}."
 
     return "Error: Unsupported browser_session action. Use providers, open, list, read, snapshot, or close."
+
+
+def _browser_session_admission(arguments: dict):
+    """#1327: the browser seam admits only the actions that start a browser (open, snapshot)."""
+    if str(arguments.get("action") or "list").strip().lower() not in {"open", "snapshot"}:
+        return None
+    from src.tools.browser_tool import browser_call_admission
+    return browser_call_admission(arguments)
+
+
+# #1327: browser_session consumes the browser seam through browse_webpage; the
+# approval and authority wrappers admit its browsing actions through this hook.
+setattr(browser_session, "get_capability_admission", _browser_session_admission)

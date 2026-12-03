@@ -540,13 +540,18 @@ the owner epoch, digest and a boot-nonce digest. When the seam is not active:
   `/api/operator/browser-computer-use-control*` answer the shared typed 503,
   except reading or revoking a download and listing, reconciling or closing a
   profiled interaction, which keep serving;
-- `browse_webpage` (and `browser_session` capture) returns a typed error and
-  audits an `integration_blocked` event;
-- Forgejo and Moltbook admission refuse with `browser_capability_unavailable`
-  before any authenticated provider read, and Forgejo reports that code instead
-  of `forgejo_sandboxed_browser_unavailable`;
-- every Chromium launch is refused with `browser_capability_unavailable` before
-  `launch_attempted`, a proven pre-child failure, never an unknown effect.
+- new browser work is refused with `browser_capability_unavailable` at its
+  admitting commit, inside that commit's transaction: the WorkBoard and v2
+  routine task-root insert (plus a read-only pre-claim fast-fail), the profiled
+  interaction insert, the download request record, Forgejo `prepare`'s guard
+  and `execute`'s execution-request writer, Moltbook private `prepare`'s
+  connection writer and `execute`'s one-attempt claim, and the browse tools'
+  `get_capability_admission` hook (inside an approval's consuming
+  transaction). A refusal spends no root, attempt, lease, lane, approval or
+  staged input, and is visible (a blocked task, a 503, an `integration_blocked`
+  audit event);
+- admitted work runs to its end even if the seam closes later: the Chromium
+  launch no longer asks the seam.
 
 Chat, settings and management keep answering. `/api/runtime/status` reports
 `capability_runtime`. With the default legacy owner nothing changes for the
@@ -561,7 +566,9 @@ exclusion because research shares it. Partial because:
 - a live owner transition stops the provider, which closes open profiled
   interactions as at shutdown (`runtime_stopped`); it does not wait for them;
 - the cockpit's interface banner does not render browser blocks; browser views
-  show the 503's code.
+  show the 503's code;
+- a v2 routine whose browser leaf is refused ends `blocked` with the seam code
+  (nothing admitted for the leaf) rather than waiting unchanged.
 
 See the
 [guide section](./12-current-app-guide.md#browser-capability-seam-1327).

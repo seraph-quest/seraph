@@ -118,23 +118,39 @@ async def run_in_tracked_thread(function, *args, name: str):
     no shutdown or test teardown waits for. This runs ``function`` on a
     ``start_tracked_thread`` thread instead, so ``join_tracked_threads`` waits
     for it (and for any tracked thread it starts) however its caller ended.
+
+    Shutdown is unchanged: the thread is a daemon and the shutdown join keeps
+    its liveness bound. An effect still running when the interpreter exits is
+    cut off exactly like a crash; the owner's durable intent and its
+    unknown-effect ledger, not this thread, are what recover it. A result or
+    exception that arrives after the caller was cancelled has no awaiter; an
+    exception is logged rather than dropped.
     """
     loop = asyncio.get_running_loop()
     future = loop.create_future()
 
-    def deliver(setter, value) -> None:
-        if not future.done():
-            setter(value)
+    def deliver(outcome) -> None:
+        kind, value = outcome
+        if future.done():
+            if kind == "error":
+                logger.error("Tracked thread %s failed after its caller was cancelled", name,
+                             exc_info=(type(value), value, value.__traceback__))
+            return
+        future.set_exception(value) if kind == "error" else future.set_result(value)
 
     def run() -> None:
         try:
-            outcome = (future.set_result, function(*args))
+            outcome = ("result", function(*args))
         except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller
-            outcome = (future.set_exception, exc)
+            outcome = ("error", exc)
         try:
-            loop.call_soon_threadsafe(deliver, *outcome)
+            loop.call_soon_threadsafe(deliver, outcome)
         except RuntimeError:
-            pass  # The caller's loop already closed; the join still owns this thread.
+            # The caller's loop already closed; the join still owns this thread.
+            if outcome[0] == "error":
+                exc = outcome[1]
+                logger.error("Tracked thread %s failed after its caller's loop closed", name,
+                             exc_info=(type(exc), exc, exc.__traceback__))
 
     start_tracked_thread(run, name=name)
     return await future

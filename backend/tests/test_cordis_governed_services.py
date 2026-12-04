@@ -546,6 +546,11 @@ async def test_late_and_cancelled_capability_results_are_settled_and_recoverable
         with pytest.raises(asyncio.CancelledError):
             await cancelled
         gate.set()
+        # #1345: the abandoned effect stays a tracked thread; the join, not luck, waits for it.
+        from src.utils.background import join_tracked_threads
+        assert await asyncio.to_thread(join_tracked_threads) == []
+        assert not [thread for thread in threading.enumerate()
+                    if thread.name == "cordis-governed-capability" and thread.is_alive()]
         job = (await _governed_jobs(jobs))[-1]
         assert job["status"] == "blocked" and job["failure_reason"] == "native_governed_cancelled"
         async with jobs._session() as db:

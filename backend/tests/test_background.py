@@ -3,6 +3,7 @@ import threading
 
 import pytest
 
+from src.utils import background
 from src.utils.background import (
     background_task_scope,
     drain_tracked_tasks,
@@ -142,8 +143,33 @@ async def test_cancelled_caller_leaves_its_thread_owned_until_the_join(monkeypat
     with pytest.raises(asyncio.CancelledError):
         await caller
     assert not finished.is_set()
-    assert "tracked-cancelled-effect" in {thread.name for thread in threading.enumerate()}
+    assert "tracked-cancelled-effect" in {thread.name for thread in background._threads if thread.is_alive()}
     gate.set()
     # The ordering the cancelled caller cannot control: the join waits for the effect.
     assert await asyncio.to_thread(join_tracked_threads) == []
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_exception_after_the_caller_was_cancelled_is_logged(caplog):
+    entered, gate = threading.Event(), threading.Event()
+
+    def effect():
+        entered.set()
+        gate.wait()
+        raise ValueError("late fixture failure")
+
+    caller = asyncio.create_task(run_in_tracked_thread(effect, name="tracked-late-failure"))
+    await asyncio.to_thread(entered.wait)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    with caplog.at_level("ERROR", logger="src.utils.background"):
+        gate.set()
+        assert await asyncio.to_thread(join_tracked_threads) == []
+        # The thread handed its exception to the loop; one loop turn delivers it.
+        delivered = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(delivered.set_result, None)
+        await delivered
+    failures = [record for record in caplog.records if "tracked-late-failure" in record.getMessage()]
+    assert len(failures) == 1 and failures[0].exc_info[0] is ValueError

@@ -714,7 +714,18 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
             previous_boot = boot_nonce
             assert process.returncode == 0
             with pytest.raises(ProcessLookupError): os.kill(process.pid, 0)
-            assert (await client.get("/api/capabilities/browser-interactions/jobs")).json()["jobs"] == []
+            # The browser seam is detached after the lifespan: its routes answer the typed 503.
+            stopped = await client.get("/api/capabilities/browser-interactions/jobs")
+            assert stopped.status_code == 503, stopped.text
+            assert stopped.json()["detail"]["code"] == "runtime_stopped"
+            # No browser job was ever written (#1390: read through the repository, not the gated route).
+            from sqlmodel import select
+            from src.browser.interaction_contracts import JOB_KIND as BROWSER_JOB_KIND
+            from src.db.engine import get_session as _browser_jobs_session
+            from src.db.models import WorkflowRunState
+            async with _browser_jobs_session() as db:
+                assert (await db.execute(select(WorkflowRunState.run_identity).where(
+                    WorkflowRunState.job_kind == BROWSER_JOB_KIND))).scalars().all() == []
             lane = BrowserTaskLane(tmp_path).acquire()
             lane.release()
             receipts.append({"host_failure":"cancel", "process_exit_code":process.returncode,

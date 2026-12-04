@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from datetime import date
 from src.utils.clock import get_clock
 
 from config.settings import settings
@@ -72,7 +71,7 @@ async def run_activity_digest() -> None:
         from src.observer.screen_repository import screen_observation_repo
         from src.memory.soul import read_soul
 
-        summary = await screen_observation_repo.get_daily_summary(date.today())
+        summary = await screen_observation_repo.get_daily_summary(get_clock().now().date())
 
         if summary.get("total_observations", 0) == 0:
             await log_scheduler_job_event(

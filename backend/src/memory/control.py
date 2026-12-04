@@ -25,7 +25,7 @@ from src.memory.repository import (
     _CANONICAL_MEMORY_REDACTED_STATE,
     DERIVED_VECTOR_PURGE_KEY,
     DERIVED_VECTOR_PURGE_NOT_COVERED,
-    DERIVED_VECTOR_PURGE_PENDING,
+    mark_derived_vector_purge_pending,
     _canonical_memory_deletion_marker,
     _recovery_authority,
     memory_repository,
@@ -822,7 +822,7 @@ async def forget_memory(
         update_kwargs["content"] = "[forgotten by operator]"
         update_kwargs["summary"] = "[forgotten by operator]"
         # The canonical text is gone, so its derived vector must go too (#1119).
-        update_kwargs["metadata_updates"][DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
+        mark_derived_vector_purge_pending(update_kwargs["metadata_updates"])
     memory = await memory_repository.update_memory_control_metadata(memory_id, **update_kwargs)
     if normalized_mode == "redact":
         purge = await memory_repository.purge_pending_derived_vectors(

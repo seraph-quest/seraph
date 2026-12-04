@@ -163,7 +163,34 @@ DERIVED_VECTOR_PURGE_KEY = "derived_vector_purge"
 DERIVED_VECTOR_PURGE_PENDING = "pending"
 DERIVED_VECTOR_PURGE_COVERED = "covered"
 DERIVED_VECTOR_PURGE_NOT_COVERED = "not_covered"
-_DERIVED_VECTOR_PURGE_PENDING_JSON = json.dumps({DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_PENDING})[1:-1]
+# Each pending mark carries a fresh token; the purge marks a row covered only
+# if the token it read is still current, so a row marked pending again
+# meanwhile (a restore reapply) is never closed by an older purge.
+DERIVED_VECTOR_PURGE_TOKEN_KEY = "derived_vector_purge_token"
+
+
+def mark_derived_vector_purge_pending(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Set the durable pending marker (with a new token) on ``metadata``."""
+    metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
+    metadata[DERIVED_VECTOR_PURGE_TOKEN_KEY] = os.urandom(16).hex()
+    return metadata
+
+
+def _metadata_json_field(path: str):
+    """``json_extract`` that yields NULL, never an error, on malformed JSON."""
+    return case(
+        (func.json_valid(Memory.metadata_json) == 1, func.json_extract(Memory.metadata_json, path)),
+        else_=None,
+    )
+
+
+def _derived_vector_purge_pending_clause():
+    # The LIKE is a cheap prefilter on the key name (json.dumps always
+    # quotes keys); the JSON-path comparison is the exact, spacing-free test.
+    return and_(
+        col(Memory.metadata_json).contains(f'"{DERIVED_VECTOR_PURGE_KEY}"'),
+        _metadata_json_field(f"$.{DERIVED_VECTOR_PURGE_KEY}") == DERIVED_VECTOR_PURGE_PENDING,
+    )
 _EMPTY_TOMBSTONE_REVISION = hashlib.sha256(b"[]").hexdigest()
 _MEMORY_EXPORT_SCHEMA_VERSION = "guardian.memory.export.v1"
 _MEMORY_INDEX_SCHEMA_VERSION = "guardian.memory.derived_index.v1"
@@ -5985,7 +6012,7 @@ class MemoryRepository:
                 "source": "canonical_tombstone_ledger",
                 "recorded_at": _recovery_timestamp(tombstone.created_at),
             }
-            metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
+            mark_derived_vector_purge_pending(metadata)
             memory.status = MemoryStatus.archived
             memory.content = _CANONICAL_MEMORY_DELETE_CONTENT
             memory.summary = _CANONICAL_MEMORY_DELETE_CONTENT
@@ -7115,7 +7142,7 @@ class MemoryRepository:
         metadata.update(updates)
         metadata["canonical_tombstone_id"] = tombstone.id
         metadata["archived_reason"] = _CANONICAL_MEMORY_DELETE_EXPORT_REASON
-        metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
+        mark_derived_vector_purge_pending(metadata)
         memory.status = MemoryStatus.archived
         memory.content = _CANONICAL_MEMORY_DELETE_CONTENT
         memory.summary = _CANONICAL_MEMORY_DELETE_CONTENT
@@ -7185,6 +7212,11 @@ class MemoryRepository:
             if receipt.get("reapplied_count"):
                 purge = await self.purge_pending_derived_vectors(owner_session_id=normalized_owner or None)
                 receipt[DERIVED_VECTOR_PURGE_KEY] = purge[DERIVED_VECTOR_PURGE_KEY]
+        # Any purge still pending (a failed purge, a crash after commit, a
+        # task-method delete) is finished here, for every owner: reconcile
+        # runs at startup and on reads.  One SELECT when nothing
+        # is pending; the receipt is not widened, so owners see nothing new.
+        await self.purge_pending_derived_vectors()
         if scope is not None:
             scope[normalized_owner] = dict(receipt)
         return receipt
@@ -7285,7 +7317,7 @@ class MemoryRepository:
                 if needs_reapply or source_redaction.rowcount > 0:
                     # The restored row may have been re-embedded; its
                     # derived vector must go too (#1119).
-                    metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
+                    mark_derived_vector_purge_pending(metadata)
                     memory.status = MemoryStatus.archived
                     memory.content = _CANONICAL_MEMORY_DELETE_CONTENT
                     memory.summary = _CANONICAL_MEMORY_DELETE_CONTENT
@@ -7331,16 +7363,21 @@ class MemoryRepository:
         """
 
         normalized_owner = str(owner_session_id or "").strip()
-        pending_clause = col(Memory.metadata_json).contains(_DERIVED_VECTOR_PURGE_PENDING_JSON)
+        pending_clause = _derived_vector_purge_pending_clause()
+        token_field = _metadata_json_field(f"$.{DERIVED_VECTOR_PURGE_TOKEN_KEY}")
         async with get_session() as db:
-            statement = select(Memory.id, Memory.embedding_id).where(pending_clause)
+            statement = select(Memory.id, Memory.embedding_id, token_field).where(pending_clause)
             if normalized_owner:
                 statement = statement.where(Memory.source_session_id == normalized_owner)
-            pending = [(str(row[0]), str(row[1] or "").strip()) for row in (await db.execute(statement)).all()]
+            pending = [
+                (str(row[0]), str(row[1] or "").strip(), row[2])
+                for row in (await db.execute(statement)).all()
+            ]
         if not pending:
             return {DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_COVERED}
-        pending_ids = {memory_id for memory_id, _ in pending}
-        embedding_ids = {embedding_id for _, embedding_id in pending if embedding_id}
+        tokens = {memory_id: token for memory_id, _, token in pending}
+        pending_ids = set(tokens)
+        embedding_ids = {embedding_id for _, embedding_id, _ in pending if embedding_id}
         try:
             from src.memory import vector_store
 
@@ -7363,12 +7400,18 @@ class MemoryRepository:
                     select(Memory).where(col(Memory.id).in_(pending_ids)).where(pending_clause)
                 )
             ).scalars().all()
+            still_pending = False
             for memory in rows:
                 try:
                     metadata = json.loads(memory.metadata_json or "{}")
                 except (TypeError, json.JSONDecodeError):
                     continue
                 if not isinstance(metadata, dict):
+                    continue
+                if metadata.get(DERIVED_VECTOR_PURGE_TOKEN_KEY) != tokens.get(memory.id):
+                    # Marked pending again after the read: this purge may
+                    # predate a restored vector, so the row stays pending.
+                    still_pending = True
                     continue
                 metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_COVERED
                 memory.metadata_json = json.dumps(metadata, sort_keys=True)
@@ -7390,6 +7433,11 @@ class MemoryRepository:
             from src.memory.near_embedding_reindex import note_canonical_memory_change
 
             note_canonical_memory_change("near_tee_index_vector_purged")
+        if still_pending:
+            return {
+                DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_NOT_COVERED,
+                "reason_code": "derived_vector_purge_marked_again",
+            }
         return {DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_COVERED}
 
     async def list_memories_for_reindex(self, *, limit: int = 10_000) -> list[Memory]:

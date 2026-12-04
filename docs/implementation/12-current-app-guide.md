@@ -4463,13 +4463,23 @@ restore (#1074); one guardian-state build checks once, and its snapshot cache
 write waits at most 250 ms. Forgetting a memory's text (delete/export
 tombstone, redacting forget, restore redaction or tombstone reapply) also
 removes its rows from the `<workspace>/lance` vector store at rest: the rows
-keyed by the memory id and its `embedding_id` are deleted in every namespace,
-and the tables are compacted and their older versions pruned, so no data file
-keeps the text (#1119). The canonical row carries a durable
-`derived_vector_purge` marker, `pending` in the forgetting transaction and
-`covered` only after the purge; a failed purge stays `pending`, is reported as
-`not_covered`, and is finished by the next purge. Forget receipts report this
-field; an archive-only forget keeps restorable text and reports `not_covered`. Expired queued insights and pending approvals are
+keyed by the memory id and its `embedding_id` are removed from every
+namespace by writing the remaining rows as a new table version and pruning
+every older version, so no data file keeps the text (#1119). Every lance
+write in the backend process (add, re-index upsert, delete, purge) is
+serialised by one lock, so the purge's cleanup never removes the data file of
+an add in progress. The canonical row carries a durable `derived_vector_purge`
+marker with a per-mark token: `pending` in the forgetting transaction, and
+`covered` only after the purge, and only if the token is unchanged (a row
+marked again meanwhile stays `pending`). A failed purge stays `pending`, is
+reported as `not_covered`, and is finished by the next forget, restore,
+reconcile (which runs at startup and on reads, for every owner) or NEAR
+re-index. Forget receipts report this field; an archive-only forget keeps
+restorable text and reports `not_covered`. Side effect: `add_memory` stores
+near-identical text once and gives later memories the same `embedding_id`,
+so forgetting one of them also deletes the vector the others share. Their
+canonical text is untouched, but their semantic recall falls back to lexical
+recall (the NEAR namespace is marked incomplete) until a re-index. Expired queued insights and pending approvals are
 never shown as active; their cleanup is best-effort on read. Diagnostic audits
 emitted by reads and idle daemon polls wait at most 250 ms and are otherwise
 retried in the background, not dropped (empty polls are audited once per worker

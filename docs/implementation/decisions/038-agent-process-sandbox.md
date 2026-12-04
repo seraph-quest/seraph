@@ -331,7 +331,8 @@ Why (operator decision, 2026-10-16, on #1103):
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS Seatbelt adapter
   ([#1129](https://github.com/seraph-quest/seraph/issues/1129)), and the network policy of
   [ADR-039](./039-agent-session-network.md) ([#1130](https://github.com/seraph-quest/seraph/issues/1130)),
-  whose internet and allow-list slices are still to come.
+  whose operator allow-list slice is still to come (internet through `pasta`
+  is built).
 
 ## Verification
 

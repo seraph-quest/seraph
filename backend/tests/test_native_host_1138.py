@@ -570,6 +570,21 @@ def test_blocked_sandbox_and_cordis_are_degraded_but_start_is_allowed(tmp_path):
     assert "process_isolation_unavailable:probe_failed" in checks["process_sandbox"]["detail"]
 
 
+def test_the_sandbox_line_states_agent_internet(tmp_path):
+    """#1130 slice 2: the process_sandbox line says whether agent commands have internet, and why not."""
+    online = {"available": True, "status": "ready", "agent_network": {"egress": "pasta"}}
+    _report, checks = _checks(_native_env(tmp_path), _ready_probes(process_sandbox=lambda: online))
+    assert checks["process_sandbox"]["status"] == "ready"
+    assert "internet: allowed through pasta" in checks["process_sandbox"]["detail"]
+    offline = {"available": True, "status": "ready", "agent_network": {
+        "egress": "none", "egress_code": "agent_egress_unavailable:pasta_missing",
+        "egress_remedy": "install the passt package (apt install passt) to give agent commands internet access."}}
+    _report, checks = _checks(_native_env(tmp_path), _ready_probes(process_sandbox=lambda: offline))
+    assert checks["process_sandbox"]["status"] == "ready"
+    assert ("internet: off (agent_egress_unavailable:pasta_missing); fix: install the passt package"
+            in checks["process_sandbox"]["detail"])
+
+
 def test_a_crashing_lease_reader_is_never_a_free_lease(tmp_path):
     def raises(env):
         raise OSError("boom")

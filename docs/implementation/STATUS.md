@@ -1000,7 +1000,7 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slice 1 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 and 2 of 7). One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
@@ -1009,8 +1009,13 @@ maps reviewed connector ids to manifest digests, the closed
 `connector_manifest_changed`, and the patch-row refusal for a connector with no
 reviewed manifest) and a secret-free `connectors` dump block. Partial because no
 connector provider is reviewed yet: the seam admits no work, gates no route and
-nothing changes for the operator; connections, grants, the read/draft/send
-runner, routes and the Accounts card are later slices. See the
+nothing changes for the operator. Slice 2 adds the `ConnectorConnection` table
+(vault references only), the provider-scoped credential handle (manifest
+egress hosts only; re-checks the connection and reads the credential in one
+transaction before each call), PKCE connect with no timer on the login, and
+audited Disconnect that stops the next call, including the next page of a
+read in progress; proven on fakes only, with no route or UI. Grants, the
+read/draft/send runner, routes and the Accounts card are later slices. See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from

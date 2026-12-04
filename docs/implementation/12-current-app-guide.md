@@ -2623,7 +2623,62 @@ provider, gates no route and changes nothing for the operator.
   and the layer that set it, capability ids, scopes and data classes. It never
   carries a connection id, account, vault key or token.
 
-Providers, connections, grants, admission, routes and the Accounts card are
+Slice 2 adds connections, the credential handle, connect and Disconnect, as
+backend owners only. No provider is reviewed, no route or UI calls them, and
+the existing Gmail, Calendar, GitHub and Forgejo connections are untouched, so
+nothing changes for the operator yet.
+
+- **Connection rows:** `ConnectorConnection` (`connector_connections`, owned by
+  `seraph.connections.v1`, created additively by `init_db`'s `create_all`)
+  holds references only: connector, manifest digest, auth method, account
+  label, the scopes the provider granted, the vault key prefix
+  (`connector/<connector_id>/<connection_id>`), a credential fingerprint, state
+  (`preparing`, `ready`, `revoking`, `revoked`, `needs_reconnect`) and
+  revision. Tokens and the PKCE code verifier live only in the vault.
+  `connectors.connections.project` (and `ConnectionDirectory`) is the only
+  projection; it never carries the vault key, fingerprint or login digest.
+- **Binding:** `connectors.sdk.resolve_binding` builds a connector's
+  binding from the booted composition only: reviewed, pinned by the booted
+  profile, turned on (its `provider_<id>` row, else its reviewed default) and
+  its manifest still matching the pinned digest. Disconnect resolves without
+  the "turned on" check.
+- **Connect (PKCE, S256):** `begin_connect` writes a `preparing` row bound to
+  the operator session with only the sha256 of the one-time `state` value,
+  stores the verifier in the vault and returns the authorize URL; it contacts
+  nothing. `finish_connect` consumes the login once in one writer
+  transaction whose last step is the connectors seam check
+  (`connectors_seam.evaluate()`); a refusal consumes nothing and is recorded
+  under `background_job_status` key `connector:<connector_id>` (source
+  `capability_seam`). It then makes one token request, stores the tokens in
+  the vault and marks the row `ready` after re-checking it. The login has no
+  timer: it ends by use, `cancel_connect` or Disconnect. OAuth endpoint hosts
+  must be the manifest's `authorize_host`/`token_host`; a revoke URL only when
+  `revoke.supported`.
+- **Credential handle:** `connectors.credentials.CredentialHandle` is what a
+  provider gets; it never exposes a vault key or token. Each `send` refuses
+  any host outside the manifest `egress`, then re-checks the connection
+  (`ready`, expected revision, manifest digest) and reads the credential in
+  the same transaction (`VaultRepository.read_in`) before the one contact. A
+  token is refreshed only when the provider's own `expires_in` has passed; a
+  refused refresh sets `needs_reconnect`. There is no background refresh.
+- **Disconnect:** one writer transaction moves the row to `revoking`
+  (revision + 1) with audit `connector_connection_revoked`; from that commit
+  the next call of any handle, including the next page of a read in
+  progress, refuses with `connector_credential_revoked` before contact. Then
+  every vault key under the connection is deleted, the provider is asked once
+  to revoke when the manifest supports it (a failure is reported in plain
+  words), and the row ends `revoked` with audit
+  `connector_connection_revoke_completed`. `adopt_result` persists a read's
+  result only while the connection is still `ready` at the admitted revision,
+  else drops and purges it. Evidence purge on Disconnect arrives with the
+  slice 3 evidence store.
+- `profiles.composed_connectors()` now reads the booted, validated
+  composition (`ComposedProfile.connectors`) instead of re-reading
+  `profile.json`; `compose_profile` reads and validates the pins once
+  (`reviewed_connector_pins`). The manifest validator also refuses the
+  multicast-DNS `local` top-level label.
+
+Grants, the read runner, the send path, routes and the Accounts card are
 later slices.
 
 ### Scheduler and dispatcher lifecycle (#1025)

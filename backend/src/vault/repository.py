@@ -157,6 +157,18 @@ class VaultRepository:
             await _log_vault_event("failed", "get", error=str(exc))
             raise
 
+    async def read_in(self, db, key: str, *, owner_principal_id: str) -> Optional[str]:
+        """Decrypt one owner-scoped secret inside the caller's open transaction (#1309).
+
+        For a caller that must read a credential in the same transaction that
+        re-checks the row referencing it, so a committed revocation can never
+        be read past. Writes nothing; the caller's transaction owns the audit.
+        """
+        secret = (await db.execute(select(Secret).where(
+            Secret.key == key, Secret.owner_principal_id == owner_principal_id,
+            Secret.revoked_at.is_(None)))).scalars().first()
+        return None if secret is None else decrypt(secret.encrypted_value)
+
     async def list_keys(self, *, owner_principal_id: str | None = None) -> list[dict]:
         """List all secret keys with metadata (never values)."""
         try:

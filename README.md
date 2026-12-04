@@ -121,6 +121,14 @@ This quick start is for local development; see the
 [Current App Guide](docs/implementation/12-current-app-guide.md) for
 authentication, optional adapters, recovery, and production requirements.
 
+For production, the recommended install is the native host
+(`./manage.sh -e prod host build`, then `./manage.sh -e prod host up`): the
+backend runs on loopback behind your own HTTPS ingress on the same host,
+serves the built cockpit, and runs agent commands in the bubblewrap sandbox
+on Linux. Docker (`./manage.sh -e prod up -d`) stays supported without agent
+commands until #1135. See
+[Native host production](docs/implementation/12-current-app-guide.md#native-host-production-1138).
+
 </details>
 
 ## The Self-Improving Guardian Vision

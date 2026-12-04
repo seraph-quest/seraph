@@ -89,8 +89,8 @@ HOST_REASONS = frozenset({
     "platform_unsupported", "bwrap_missing", "bwrap_unsupported", "openat2_unavailable", "userns_denied",
     "probe_failed", "probe_mismatch", "runtime_root_unsafe", "container_unsupported", "agent_network_unavailable",
 })
-CONTAINER_REMEDY = ("run Seraph on the host (./manage.sh -e dev local up) for agent commands; "
-                    "running them inside a container is tracked in #1135")
+CONTAINER_REMEDY = ("run Seraph on the host for agent commands (production: ./manage.sh -e prod host up; "
+                    "development: ./manage.sh -e dev local up); running them inside a container is tracked in #1135")
 _REMEDIES = {
     "platform_unsupported": "agent command tools need the Linux bubblewrap sandbox; macOS and Windows are not supported yet",
     "bwrap_missing": "install bubblewrap (apt install bubblewrap)",
@@ -1338,7 +1338,7 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
     """A JSON-safe description of the host's sandbox posture; reports, never blocks.
 
     For readers that must not refuse anything themselves (runtime status, the
-    native-mode preflight planned in #1138): ``available`` is whether agent
+    native-mode preflight, #1138): ``available`` is whether agent
     command tools can run here, and an unavailable host names its typed code
     and remedy (``platform_unsupported`` on macOS and Windows).
     """

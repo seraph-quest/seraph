@@ -24,10 +24,13 @@ for the current access token has passed (``access_expires_at``, read on the
 clock seam), once, before contact. A refresh the provider refuses
 (HTTP 400/401) sets ``needs_reconnect`` (revision + 1, audited); a transport
 failure or other answer refuses the call with ``connector_refresh_failed`` and
-changes nothing. If the refusal is only because another call refreshed first
-(the credential fingerprint or expiry changed since this call read them, as a
-rotating provider causes), nothing is marked and this call re-admits once from
-the vault; it never asks the provider again. Seraph adds no timer, background refresh or expiry of its
+changes nothing. Refreshes of one connection are serialised in this process
+(an ``asyncio.Lock`` per connection while in use; a waiter re-admits from the
+vault and refreshes only if still due). If a refusal is only because another
+refresh rotated the credential first (the row's fingerprint or expiry moved,
+or the vault's refresh token is no longer the one this call sent, as a
+refresh in another process causes), nothing is marked and this call
+re-admits once from the vault; it never asks the provider again. Seraph adds no timer, background refresh or expiry of its
 own. The connectors seam is not asked here: a read is admitted once, at its
 own admitting commit (slice 3); past it, only revocation stops it.
 
@@ -35,6 +38,8 @@ Importing this module creates nothing: no task, timer, session or file.
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import hashlib
@@ -111,6 +116,36 @@ def refusal_for(row: Any, owner: ConnectorOwner, binding: ConnectorBinding, expe
     return None
 
 
+@dataclass
+class _RefreshGate:
+    lock: asyncio.Lock
+    users: int = 0
+
+
+# connection id -> its in-process refresh lock, only while a call holds or waits for it.
+_REFRESH_LOCKS: dict[str, _RefreshGate] = {}
+
+
+@asynccontextmanager
+async def _refresh_lock(connection_id: str):
+    """Serialise one connection's refreshes in this process; no timer, no retry.
+
+    The entry is removed when its last user leaves, so the map holds only
+    connections with a refresh in progress.
+    """
+    gate = _REFRESH_LOCKS.get(connection_id)
+    if gate is None:
+        gate = _REFRESH_LOCKS[connection_id] = _RefreshGate(asyncio.Lock())
+    gate.users += 1
+    try:
+        async with gate.lock:
+            yield
+    finally:
+        gate.users -= 1
+        if gate.users == 0 and _REFRESH_LOCKS.get(connection_id) is gate:
+            del _REFRESH_LOCKS[connection_id]
+
+
 class CredentialHandle:
     """Signs and sends one connection's requests; never exposes a vault key or token to its caller."""
 
@@ -142,13 +177,15 @@ class CredentialHandle:
         signed = replace(request, headers={**request.headers, "Authorization": f"Bearer {token}"})
         return await self._transport(signed)
 
-    async def _admit(self, *, allow_refresh: bool) -> str:
-        """Re-check the row and read the credential in one writer transaction; refresh first when the provider says.
+    async def _read(self, *, with_refresh: bool) -> tuple[str, str, bool, tuple[Any, Any], str | None]:
+        """Re-check the row and read the credential in one writer transaction.
 
         ``BEGIN IMMEDIATE`` makes the row check and the vault read one
         serialised unit: Disconnect's first transaction commits either before
         it (this call is refused) or after it (this call was admitted first),
-        never between the two reads.
+        never between the two reads. Returns the access token, the vault
+        prefix, whether the provider's expiry says refresh, what this read saw
+        of the credential (fingerprint, expiry) and, on request, the refresh token.
         """
         from src.db.engine import get_session
         from src.vault.repository import vault_repository
@@ -165,22 +202,35 @@ class CredentialHandle:
                 raise ConnectorRefused("connector_credential_revoked")
             expires_at = aware(row.access_expires_at)
             due = expires_at is not None and now() >= expires_at
-            seen = (row.credential_fingerprint, expires_at)
             refresh = None
-            if due and allow_refresh:
+            if due and with_refresh:
                 refresh = await vault_repository.read_in(db, vault_key(prefix, REFRESH_TOKEN),
                                                          owner_principal_id=self._owner.principal_id)
+            return access, prefix, due, (row.credential_fingerprint, expires_at), refresh
+
+    async def _admit(self, *, allow_refresh: bool) -> str:
+        """Admit one call; refresh first only when the provider's own expiry says so.
+
+        Refreshes of one connection are serialised in this process
+        (``_refresh_lock``): a caller that waited re-admits from the vault
+        after the lock and refreshes only if the token is still due.
+        """
+        access, _prefix, due, _seen, _refresh = await self._read(with_refresh=False)
         if not due:
             return access
         if not allow_refresh:
-            # Re-admitted after another call's refresh, and still due: refuse; never a second refresh.
+            # Re-admitted after another refresh, and still due: refuse; never a second refresh.
             raise ConnectorRefused("connector_connection_changed")
-        return await self._refresh(prefix, refresh, seen)
+        async with _refresh_lock(self._connection_id):
+            access, prefix, due, seen, refresh = await self._read(with_refresh=True)
+            if not due:
+                return access  # another call refreshed while this one waited
+            return await self._refresh(prefix, refresh, seen)
 
     async def _refresh(self, prefix: str, refresh_token: str | None, seen: tuple[Any, Any]) -> str:
         from src.vault.repository import vault_repository
         if refresh_token is None:
-            if await self._needs_reconnect("no_refresh_token", seen):
+            if await self._needs_reconnect("no_refresh_token", seen, None):
                 return await self._admit(allow_refresh=False)
             raise ConnectorRefused("connector_needs_reconnect")
         request = ConnectorRequest("POST", checked_url(self._endpoints.token_url, self._binding.manifest.egress),
@@ -191,7 +241,7 @@ class CredentialHandle:
         except Exception:  # noqa: BLE001 - an unclear answer changes nothing; the call is refused
             raise ConnectorRefused("connector_refresh_failed") from None
         if isinstance(response, ConnectorResponse) and response.status in {400, 401}:
-            if await self._needs_reconnect("refresh_refused", seen):
+            if await self._needs_reconnect("refresh_refused", seen, refresh_token):
                 # Another call refreshed meanwhile (a rotating provider refuses the old refresh
                 # token): this call reads the new credential from the vault. No provider retry.
                 return await self._admit(allow_refresh=False)
@@ -220,20 +270,28 @@ class CredentialHandle:
             await vault_repository.delete(vault_key(prefix, name), owner_principal_id=owner)
         raise ConnectorRefused(code)
 
-    async def _needs_reconnect(self, reason: str, seen: tuple[Any, Any]) -> bool:
+    async def _needs_reconnect(self, reason: str, seen: tuple[Any, Any], sent_refresh: str | None) -> bool:
         """Mark ``needs_reconnect`` unless the credential changed since this call read it.
 
-        Returns True when another call refreshed the credential meanwhile (the
+        Changed means the row's fingerprint or expiry moved, or the vault's
+        refresh token is no longer the one this call sent: another refresh
+        (possibly in another process, which stores the new tokens before it
+        updates the row) rotated it. Returns True when it changed (the
         connection is healthy; nothing is written), False when this call
         marked it or it was already not admitting.
         """
         from src.db.engine import get_session
+        from src.vault.repository import vault_repository
         async with get_session() as db:
             await begin_write(db)
             row = await load_row(db, self._connection_id)
             if refusal_for(row, self._owner, self._binding, self._revision) is not None:
                 return False
             if (row.credential_fingerprint, aware(row.access_expires_at)) != seen:
+                return True
+            current = await vault_repository.read_in(db, vault_key(row.vault_secret_key, REFRESH_TOKEN),
+                                                     owner_principal_id=self._owner.principal_id)
+            if current != sent_refresh:
                 return True
             old = row.revision
             row.state, row.revision, row.updated_at = "needs_reconnect", old + 1, now()

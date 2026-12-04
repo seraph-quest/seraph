@@ -38,6 +38,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.auth.service:_AUTH_TOUCH_LOCKS": Entry("container", RESTORE),
     "src.auth.service:_LOCAL_ROOT_LOCKS": Entry("container", RESTORE),
     "src.browser.task_lane:_QUARANTINED_LANES": Entry("container", RESTORE),
+    "src.connectors.credentials:_REFRESH_LOCKS": Entry("container", RESTORE),
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),
     "src.db.engine:_MAINTENANCE_CONTROL_OPEN": Entry("container", RESTORE),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS": Entry("container", RESTORE),

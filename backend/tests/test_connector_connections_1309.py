@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -674,18 +675,16 @@ async def test_the_row_check_and_the_credential_read_hold_the_writer_lock_togeth
     assert (await _row(connection["connection_id"])).state == "ready"
 
 
-async def test_concurrent_refreshes_on_a_rotating_provider_keep_the_connection_healthy(db, provider, fake_clock):
-    """B2: the second refresh's invalid_grant is another call's rotation, not a dead key."""
-    provider.expires_in = 60
-    connection = await _connect(provider)
-    latest = {"refresh": "refresh-1-secret"}
-    gate, entered = asyncio.Event(), asyncio.Event()
-
-    async def rotating(request: ConnectorRequest) -> ConnectorResponse:
+def _rotating(provider: FakeProvider, latest: dict, *, gate: asyncio.Event | None = None,
+              entered: asyncio.Event | None = None, between=None):
+    """A provider that rotates refresh tokens: an old refresh token gets 400 invalid_grant."""
+    async def transport(request: ConnectorRequest) -> ConnectorResponse:
         if request.form and request.form.get("grant_type") == "refresh_token":
-            if not entered.is_set():
+            if entered is not None and not entered.is_set():
                 entered.set()
                 await gate.wait()
+            if between is not None:
+                await between()
             if request.form["refresh_token"] != latest["refresh"]:
                 provider.calls.append(request)
                 return ConnectorResponse(400, {"error": "invalid_grant"})
@@ -693,21 +692,73 @@ async def test_concurrent_refreshes_on_a_rotating_provider_keep_the_connection_h
             latest["refresh"] = response.body["refresh_token"]
             return response
         return await provider(request)
+    return transport
 
+
+def _make(connection, transport) -> CredentialHandle:
+    return CredentialHandle(owner=OWNER, binding=BINDING, connection_id=connection["connection_id"],
+                            expected_revision=2, transport=transport, endpoints=ENDPOINTS)
+
+
+async def test_concurrent_refreshes_of_one_connection_are_serialised(db, provider, fake_clock):
+    """B2: a call waiting on another's refresh re-admits from the vault and does not refresh again."""
+    from src.connectors import credentials
+    provider.expires_in = 60
+    connection = await _connect(provider)
+    latest = {"refresh": "refresh-1-secret"}
+    gate, entered = asyncio.Event(), asyncio.Event()
+    transport = _rotating(provider, latest, gate=gate, entered=entered)
     fake_clock.advance(60)
-    make = lambda: CredentialHandle(owner=OWNER, binding=BINDING, connection_id=connection["connection_id"],  # noqa: E731
-                                    expected_revision=2, transport=rotating, endpoints=ENDPOINTS)
-    first = asyncio.create_task(make().send(ConnectorRequest("GET", API)))
+    first = asyncio.create_task(_make(connection, transport).send(ConnectorRequest("GET", API)))
     await entered.wait()
-    second = await make().send(ConnectorRequest("GET", API))
+    second = asyncio.create_task(_make(connection, transport).send(ConnectorRequest("GET", API)))
     gate.set()
-    first_response = await first
-    assert second.body["auth"] == first_response.body["auth"] == "Bearer access-2-secretvalue"
-    assert provider.count("/oauth/token") == 3  # the code exchange, one rotation, one refused old token
-    assert provider.count("/v1/messages") == 2
+    responses = await asyncio.gather(first, second)
+    assert [item.body["auth"] for item in responses] == ["Bearer access-2-secretvalue"] * 2
+    assert provider.count("/oauth/token") == 2  # the code exchange and exactly one refresh
     row = await _row(connection["connection_id"])
     assert (row.state, row.revision) == ("ready", 2)
     assert "connector_connection_needs_reconnect" not in [event for event, _ in await _audits()]
+    assert credentials._REFRESH_LOCKS == {}  # no entry outlives its users
+
+
+async def test_a_refusal_landing_between_another_refreshs_vault_store_and_row_update_is_not_a_dead_key(
+        db, provider, fake_clock):
+    """B2 window: the winner (another process) rotated and stored the new tokens but has not updated the row."""
+    provider.expires_in = 60
+    connection = await _connect(provider)
+    prefix = f"connector/test_connector/{connection['connection_id']}"
+    latest = {"refresh": "refresh-1-secret"}
+
+    async def winner_rotates_and_stores_only():
+        if latest["refresh"] != "refresh-1-secret":
+            return
+        # The other process's refresh reaches the provider first and stores its tokens in the vault...
+        response = await provider(ConnectorRequest("POST", ENDPOINTS.token_url, form={
+            "grant_type": "refresh_token", "refresh_token": "refresh-1-secret", "client_id": "seraph-test-client"}))
+        latest["refresh"] = response.body["refresh_token"]
+        for name in ("access_token", "refresh_token"):
+            await vault_repository.store(f"{prefix}/{name}", response.body[name],
+                                         owner_principal_id=OWNER.principal_id)
+        # ...and is paused before its row update: this call's 400 lands in that gap.
+
+    fake_clock.advance(60)
+    transport = _rotating(provider, latest, between=winner_rotates_and_stores_only)
+    with pytest.raises(ConnectorRefused) as caught:
+        await _make(connection, transport).send(ConnectorRequest("GET", API))
+    # The row still shows the old expiry, so this call cannot use the token yet; it is refused, not marked dead.
+    assert caught.value.code == "connector_connection_changed" and provider.count("/v1/messages") == 0
+    row = await _row(connection["connection_id"])
+    assert (row.state, row.revision) == ("ready", 2)
+    assert "connector_connection_needs_reconnect" not in [event for event, _ in await _audits()]
+    assert await _vault_keys() == [f"{prefix}/access_token", f"{prefix}/refresh_token"]
+    # The winner finishes its row update; the next call uses the new token.
+    async with get_session() as session:
+        await session.execute(update(ConnectorConnection).where(
+            ConnectorConnection.connection_id == connection["connection_id"]).values(
+                access_expires_at=fake_clock.now(timezone.utc) + timedelta(seconds=60), credential_fingerprint="new"))
+    response = await _make(connection, transport).send(ConnectorRequest("GET", API))
+    assert response.body["auth"] == "Bearer access-2-secretvalue"
 
 
 async def test_every_admitted_credential_read_is_in_the_vault_log(db, provider):

@@ -2666,9 +2666,13 @@ nothing changes for the operator yet.
   admission. A transport never follows redirects (a 3xx is returned as is),
   and signed headers never appear in a `repr`. A token is refreshed only when
   the provider's own `expires_in` has passed; a refused refresh sets
-  `needs_reconnect`, unless another call refreshed first (a rotating
-  provider), in which case this call re-admits once from the vault without
-  asking the provider again. There is no background refresh.
+  `needs_reconnect`, unless another refresh rotated the credential first (the
+  row's fingerprint or expiry moved, or the vault's refresh token is no
+  longer the one this call sent), in which case this call re-admits once from
+  the vault without asking the provider again. Refreshes of one connection are
+  serialised in-process (a per-connection `asyncio.Lock`, held only while in
+  use; a waiter re-admits and refreshes only if still due). There is no
+  background refresh.
 - **Disconnect:** one writer transaction moves the row to `revoking`
   (revision + 1) with audit `connector_connection_revoked`; from that commit
   the next call of any handle, including the next page of a read in

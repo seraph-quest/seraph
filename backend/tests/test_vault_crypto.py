@@ -148,3 +148,90 @@ class TestCipherFollowsKeyMaterial:
 
         with pytest.raises(ValueError):
             mod.encrypt("never stored under a broken key")
+
+
+class TestKeyFileSafety:
+    """#1133 review: never silently mint a second key; read the key file safely."""
+
+    @pytest.fixture
+    def workspace(self, tmp_path, monkeypatch):
+        import src.vault.crypto as mod
+
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", "")
+        monkeypatch.setattr(mod.settings, "workspace_dir", str(tmp_path))
+        monkeypatch.setattr(mod, "_fernet", None)
+        return tmp_path
+
+    def test_deleted_key_file_after_load_is_a_typed_error_not_a_new_key(self, workspace):
+        import src.vault.crypto as mod
+
+        ciphertext = mod.encrypt("stored under the first key")
+        (workspace / ".vault-key").unlink()
+
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.encrypt("must not be sealed under a fresh key")
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.decrypt(ciphertext)
+        assert not (workspace / ".vault-key").exists()
+        assert sorted(path.name for path in workspace.iterdir()) == []
+
+    def test_racing_first_generation_agrees_on_one_key(self, workspace, monkeypatch):
+        import threading
+
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        # Both threads generate before either publishes: the race is forced,
+        # not timed.
+        both_generated = threading.Barrier(2)
+        real_new_key = mod._new_key
+
+        def gated_new_key():
+            key = real_new_key()
+            both_generated.wait()
+            return key
+
+        monkeypatch.setattr(mod, "_new_key", gated_new_key)
+        results: dict[int, bytes] = {}
+        errors: list[BaseException] = []
+
+        def first_use(index: int) -> None:
+            try:
+                results[index] = mod._vault_key()
+            except BaseException as exc:  # surfaced below
+                errors.append(exc)
+                both_generated.abort()
+
+        threads = [threading.Thread(target=first_use, args=(index,)) for index in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert errors == []
+        on_disk = (workspace / ".vault-key").read_bytes().strip()
+        assert results[0] == results[1] == on_disk
+        Fernet(on_disk)
+        assert oct((workspace / ".vault-key").stat().st_mode & 0o777) == "0o600"
+        assert [path.name for path in workspace.iterdir()] == [".vault-key"]
+
+    def test_symlinked_key_file_is_refused(self, workspace, tmp_path_factory):
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        elsewhere = tmp_path_factory.mktemp("elsewhere") / "key"
+        elsewhere.write_bytes(Fernet.generate_key())
+        (workspace / ".vault-key").symlink_to(elsewhere)
+
+        with pytest.raises(OSError):
+            mod.encrypt("never sealed through a symlinked key")
+
+    def test_oversized_key_file_is_refused(self, workspace):
+        import src.vault.crypto as mod
+
+        (workspace / ".vault-key").write_bytes(b"A" * 4097)
+
+        with pytest.raises(OSError):
+            mod.encrypt("never sealed under an unbounded key file")

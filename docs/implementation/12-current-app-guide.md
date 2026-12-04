@@ -3059,18 +3059,22 @@ the operator until one is (Slack is #1310).
   changes nothing. **Stop reading** does not use it: it revokes each grant
   through the plain, never-gated revoke, so it works after an upgrade changed
   the manifest.
-- **Nothing hidden in a payload:** a draft whose payload strings carry
-  control, format (bidi controls, zero-width spaces), separator, surrogate or
-  private-use characters is refused (`connector_draft_invalid`); line breaks,
-  tabs, carriage returns, the zero-width joiner and the emoji variation
-  selectors are allowed (at most one selector after a character), so ordinary
-  emoji and CRLF text work. Invisible carriers in otherwise allowed categories
-  are refused too: the other variation selectors (U+FE00 to U+FE0D, U+E0100
-  to U+E01EF), U+034F, the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0)
-  and U+2800. Unassigned code points are not refused (that would depend on
-  the Python Unicode version). Address-like payload field names (`recipient`,
-  `to`, `cc`, `bcc`, `email`, `user`, `thread`, any `*_id`) must be declared
-  targets, which a manifest cannot do, so they are refused.
+- **Nothing hidden in a payload:** payload strings pass an allowlist
+  (`sender._visible_text`), else `connector_draft_invalid`. Allowed: letters,
+  numbers, punctuation and symbols, the plain space, tab, line feed and CR LF;
+  combining marks only right after a letter or number, at most two in a row;
+  U+FE0E/FE0F only right after a visible character; the zero-width joiner only
+  between two pictographic characters (the left one may carry one U+FE0F or a
+  skin tone); skin-tone modifiers only after a pictographic character;
+  regional indicators only in pairs. Everything else is refused, including
+  other spaces (no-break, em), invisible marks (U+034F, Khmer U+17B4/17B5,
+  Mongolian U+180B to U+180F, every variation selector elsewhere), the Hangul
+  fillers, U+2800, tags, controls and format characters, and a space or tab
+  at the end of a line. Python has no Extended_Pictographic property, so a
+  small documented range table stands in for it.
+  Address-like payload field names (`recipient`, `to`, `cc`, `bcc`, `email`,
+  `user`, `thread`, any `*_id`) must be declared targets, which a manifest
+  cannot do, so they are refused.
 - **Unknown sends follow the owner:** listing a send, its state, "check
   again" and the verdict work from any session of the same principal, so a
   new sign-in never strands an unknown send. Reading the payload to approve

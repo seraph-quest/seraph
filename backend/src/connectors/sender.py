@@ -271,41 +271,120 @@ def _checked_draft_request(request: Any) -> DraftRequest:
     return request
 
 
-# Characters a payload string may not carry (the manifest's free-text rule): C0/C1 controls,
-# format characters (bidi controls, zero-width spaces), line/paragraph separators, surrogates
-# and private use.
-# Unassigned code points (Cn) are not refused: that depends on the Python Unicode version.
-_HIDDEN_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co"})
-# Allowed despite their category: line breaks, tabs, carriage returns (CRLF text), and the
-# zero-width joiner and text/emoji variation selectors that ordinary emoji are built from.
-_ALLOWED_CONTROLS = frozenset({"\n", "\t", "\r", "\u200d", "\ufe0e", "\ufe0f"})
+# What a payload string may hold (review of #1411): an allowlist, so the operator reads on the
+# approve surface exactly what is sent and nothing can ride along invisibly.
+#
+# * Letters, numbers, punctuation and symbols (categories L*, N*, P*, S*), the plain space,
+#   tab, line feed, and carriage return only as part of CR LF. No other space or control.
+# * Combining marks (Mn, Mc, Me) only directly after a letter or number, at most two in a row
+#   (accents in decomposed form, e + U+0301). Never the invisible marks below.
+# * U+FE0E / U+FE0F only directly after a visible base character (letter, number, punctuation
+#   or symbol), never after a joiner, another selector or a mark.
+# * U+200D (zero-width joiner) only between two pictographic characters; the left one may carry
+#   one U+FE0F or one skin-tone modifier (as in a heart on fire, or a family with skin tones).
+# * Skin-tone modifiers U+1F3FB..U+1F3FF only directly after a pictographic character.
+# * Regional indicators U+1F1E6..U+1F1FF only in pairs (flags).
+# * Refused even though their category would pass: the Hangul fillers and the blank Braille
+#   pattern (they render as nothing), and the tag characters.
+# * No space or tab at the end of a line: the approve view renders it as nothing, so it could
+#   carry data unseen.
+#
+# Python's ``unicodedata`` has no Extended_Pictographic property, so ``_PICTOGRAPHIC`` is a
+# small explicit table of the Unicode 15 Extended_Pictographic ranges (emoji-data.txt), coarse
+# where whole blocks are pictographic. Characters outside it are still allowed as ordinary
+# symbols; the table only decides where a joiner or a skin tone may go.
+_PICTOGRAPHIC = (
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122),
+    (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B), (0x2328, 0x2328),
+    (0x2388, 0x2388), (0x23CF, 0x23CF), (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2),
+    (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x27BF),
+    (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
+    (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299),
+    (0x1F000, 0x1F0FF), (0x1F10D, 0x1F10F), (0x1F12F, 0x1F12F), (0x1F16C, 0x1F171),
+    (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F1AD, 0x1F1E5),
+    (0x1F201, 0x1F20F), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A),
+    (0x1F23C, 0x1F23F), (0x1F249, 0x1F3FA), (0x1F400, 0x1F53D), (0x1F546, 0x1F64F),
+    (0x1F680, 0x1F6FF), (0x1F774, 0x1F77F), (0x1F7D5, 0x1F7FF), (0x1F80C, 0x1F80F),
+    (0x1F848, 0x1F84F), (0x1F85A, 0x1F85F), (0x1F888, 0x1F88F), (0x1F8AE, 0x1F8FF),
+    (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1FAFF), (0x1FC00, 0x1FFFD),
+)
+_ZWJ = 0x200D
+_SELECTORS = frozenset({0xFE0E, 0xFE0F})
+_SKIN_TONES = range(0x1F3FB, 0x1F400)
+_REGIONAL = range(0x1F1E6, 0x1F200)
+# Letters and symbols by category that render as nothing.
+_BLANK = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
+MAX_MARKS = 2
 
 
-# Invisible characters in categories the rule above allows (review of #1411): the other
-# variation selectors (U+FE00..FE0D, U+E0100..E01EF), the combining grapheme joiner
-# (U+034F), the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille
-# pattern (U+2800). Only U+FE0E and U+FE0F are allowed, at most one after a base character.
-_INVISIBLE = frozenset({*map(chr, range(0xFE00, 0xFE0E)), *map(chr, range(0xE0100, 0xE01F0)),
-                        *map(chr, (0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800))})
-_EMOJI_SELECTORS = frozenset(map(chr, (0xFE0E, 0xFE0F)))
+def _pictographic(point: int) -> bool:
+    return any(low <= point <= high for low, high in _PICTOGRAPHIC)
 
 
 def _visible_text(value: str) -> bool:
-    """What the operator reads on the approve surface is exactly what is sent: nothing hidden or reordered."""
+    """True when every character of ``value`` is one the operator can see (the allowlist above)."""
     import unicodedata
-    previous_selector = False
-    for char in value:
-        if char in _INVISIBLE:
-            return False
-        if char in _EMOJI_SELECTORS:
-            if previous_selector:
-                return False  # a run of selectors can carry hidden data
-            previous_selector = True
+    previous = None  # what came before: "base", "pict", "symbol", "mark", "selector", "zwj", "tone", "space", "line"
+    selector_on_pict = False
+    marks = 0
+    open_flag = False
+    length = len(value)
+    for index, char in enumerate(value):
+        point = ord(char)
+        if open_flag and point not in _REGIONAL:
+            return False  # a lone regional indicator
+        if char == "\n" or char == "\r":
+            if previous == "space":
+                return False  # trailing space or tab before a line break
+            if char == "\r" and (index + 1 >= length or value[index + 1] != "\n"):
+                return False  # a bare carriage return
+            previous, marks = "line", 0
             continue
-        previous_selector = False
-        if char not in _ALLOWED_CONTROLS and unicodedata.category(char) in _HIDDEN_TEXT_CATEGORIES:
+        if char == " " or char == "\t":
+            previous, marks = "space", 0
+            continue
+        if point in _SELECTORS:
+            if previous not in {"base", "pict", "symbol"}:
+                return False
+            selector_on_pict = previous == "pict" and point == 0xFE0F
+            previous, marks = "selector", 0
+            continue
+        if point == _ZWJ:
+            left = previous in {"pict", "tone"} or (previous == "selector" and selector_on_pict)
+            if not left or index + 1 >= length or not _pictographic(ord(value[index + 1])):
+                return False
+            previous, marks = "zwj", 0
+            continue
+        if point in _SKIN_TONES:
+            if previous != "pict":
+                return False
+            previous, marks = "tone", 0
+            continue
+        if point in _REGIONAL:
+            open_flag = not open_flag
+            previous, marks = "symbol", 0
+            continue
+        if point in _BLANK:
             return False
-    return True
+        category = unicodedata.category(char)
+        if category[0] == "M":
+            # Never the invisible marks: U+034F, the Khmer U+17B4/17B5, the Mongolian free
+            # variation selectors (U+180B..180F) and every variation selector.
+            if (point in {0x034F, 0x17B4, 0x17B5} or 0x180B <= point <= 0x180F or 0xFE00 <= point <= 0xFE0F
+                    or 0xE0100 <= point <= 0xE01EF):
+                return False
+            if previous not in {"base", "mark"} or marks >= MAX_MARKS:
+                return False
+            previous, marks = "mark", marks + 1
+            continue
+        if category[0] in {"L", "N"}:
+            previous, marks = "base", 0
+            continue
+        if category[0] in {"P", "S"}:
+            previous, marks = ("pict" if _pictographic(point) else "symbol"), 0
+            continue
+        return False  # other spaces, controls, format characters, tags, private use, unassigned
+    return not open_flag and previous != "space"  # no lone flag half, no trailing space or tab
 
 
 def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:

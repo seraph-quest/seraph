@@ -589,3 +589,50 @@ async def test_invisible_characters_in_allowed_categories_are_refused(client, co
     for key, ordinary in (("family", "Team " + family), ("heart", "Thanks " + chr(0x2764) + chr(0xFE0F)),
                           ("crlf", "Line one" + chr(13) + chr(10) + "Line two")):
         assert (await _draft(client, connection, grant, key=key, text=ordinary))["status"] == "accepted"
+
+
+ZWJ, VS15, VS16 = chr(0x200D), chr(0xFE0E), chr(0xFE0F)
+
+
+@pytest.mark.parametrize("text_value", [
+    "Ship it on Friday." + ZWJ * 4,                              # a joiner run after text
+    "Ship it on Friday." + ZWJ + VS16 + ZWJ + VS15 + ZWJ + VS16,  # joiners and selectors interleaved
+    "Ship" + ZWJ + "it",                                           # a joiner between letters
+    *("Ship" + chr(point) + "it" for point in (0x180B, 0x180C, 0x180D, 0x180F, 0x17B4, 0x17B5)),
+    "Ship it   " + chr(10) + "on Friday.",                         # trailing spaces before a line break
+    "Ship it on Friday." + chr(9),                                 # a trailing tab
+    "Ship" + chr(0xA0) + "it",                                     # a no-break space
+    "Ship" + chr(0x2003) + "it",                                   # an em space
+    "Ship it" + chr(13) + "on Friday.",                            # a bare carriage return
+    chr(0x1F1EB) + " half a flag",
+    "e" + chr(0x301) * 3,                                          # more than two marks in a row
+    "Ship" + chr(0xE0041) + "it",                                  # a tag character
+])
+async def test_the_payload_allowlist_refuses_every_reviewer_probe(client, composed, api, text_value):
+    """Review of #1411: an allowlist, so nothing invisible rides along with what the operator approves."""
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    response = await client.post(f"/api/connectors/connections/{connection['connection_id']}/drafts", json={
+        "capability_id": DRAFT, "grant_id": grant["grant_id"], "expected_connection_revision": connection["revision"],
+        "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
+        "request_key": "probe"}, headers=ORIGIN)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
+
+
+async def test_the_payload_allowlist_keeps_ordinary_text_and_emoji(client, composed, api):
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    family = chr(0x1F468) + ZWJ + chr(0x1F469) + ZWJ + chr(0x1F467)
+    accepted = {
+        "family": "Team " + family,
+        "heart": "Thanks " + chr(0x2764) + VS16,
+        "heart-on-fire": chr(0x2764) + VS16 + ZWJ + chr(0x1F525),
+        "thumbs-up": "Done " + chr(0x1F44D) + chr(0x1F3FD),
+        "flag": "Paris " + chr(0x1F1EB) + chr(0x1F1F7),
+        "crlf": "Line one" + chr(13) + chr(10) + "Line two",
+        "composed": "caf" + chr(0xE9) + " cr" + chr(0xE8) + "me br" + chr(0xFB) + "l" + chr(0xE9) + "e",
+        "decomposed": "cafe" + chr(0x301),
+        "punctuation": "Price: $5, 10% off! (Really?) " + chr(0x20AC) + "3 & co. -- \"quoted\" 'single' [x] {y} #team @nat",
+    }
+    for key, text_value in accepted.items():
+        assert (await _draft(client, connection, grant, key=key, text=text_value))["status"] == "accepted", key

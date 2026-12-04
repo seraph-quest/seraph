@@ -2190,11 +2190,18 @@ tools are unaffected.
 
 `run_command` has a loopback-only network. `start_process` shares the host
 network, and its approval says it can reach the internet, the local network
-and localhost services, including Seraph's own API; in the local no-login
-mode it also says the process can act as the operator through that API.
+and localhost services, including Seraph's own API, and that it can reach
+your desktop session (X11) and other local services through abstract Unix
+sockets, so it may be able to type into or read your desktop; hidden host
+files do not contain it. In the local no-login mode the approval also says
+the process can act as the operator through Seraph's API. Isolating these
+needs a separate network namespace, tracked in #1130.
 Every launch drops all capabilities. Outside the workspace a command sees
 only read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and
-`/dev`, a private `/tmp` and its own worker folder. Nothing is bound from
+`/dev`, a private `/tmp` and its own worker folder (every component of
+the worker folder under the temp directory is checked to be a real
+directory owned by Seraph's user before it is bound; anything else refuses
+with `worker_root_unsafe`). Nothing is bound from
 agent-writable state: a workspace `.venv` runs when its base interpreter is
 the bound runtime, and other interpreters are absent. A stop, timeout, cancel or exit tears down the command's pid
 namespace, so double-forked and `setsid` children cannot outlive it. Every
@@ -2218,7 +2225,11 @@ maintenance, a changed workspace entry) refuses after consumption. A launch
 has no startup deadline: it ends on the guard's report or when bwrap and the
 guard are gone. `run_command` interrupts it only with its own timeout or
 cancellation; a `start_process` launch that never reports is ended by the
-launch fence or its session's teardown.
+launch fence or its session's teardown. Teardown also reaches a launch of
+that session that has not forked yet: it refuses before its fork, or stops
+its own child if the teardown lands between its last check and its
+registration. Any error after the fork, in either tool, stops and reaps the
+child before it propagates.
 
 A top-level file is bound by inode at launch. If Seraph replaces it by rename
 while a command runs, the command keeps the old file. Workspace restore,

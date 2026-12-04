@@ -78,7 +78,12 @@ workspace, at its resolved path, is a view:
   - read-only `/usr` and `/etc`;
   - a fresh `/proc` and `/dev`;
   - a bounded private `/tmp`;
-  - the per-invocation worker root (writable; HOME, TMPDIR and caches);
+  - the per-invocation worker root (writable; HOME, TMPDIR and caches).
+    It is bound by path, so every component from `<tmp>/seraph_runtime`
+    down is created 0700 or verified with `lstat` to be a real directory
+    owned by Seraph's user (a loose one of ours is tightened); a symlink or
+    another user's directory refuses with `worker_root_unsafe`. Runtime
+    folder cleanup never follows a symlink;
   - read-only runtime files: the interpreter's library trees and the
     allowlisted executables. Version-manager shims are resolved to their
     real binary. Nothing is ever bound from agent-writable state: #1136
@@ -115,7 +120,15 @@ workspace, at its resolved path, is a view:
   Seraph's own API. When the local no-login mode is on, any loopback client
   is treated as the operator, so the approval also says plainly that the
   process can act as the operator through Seraph's API (approve actions,
-  change settings, read the vault).
+  change settings, read the vault). Abstract Unix sockets belong to the
+  network namespace, so the approval also says the process can reach the
+  desktop session (X11, `@/tmp/.X11-unix/X0`) and other local services
+  through them, and may be able to type into or read the desktop. A
+  seccomp filter cannot tell an abstract `connect()` from a filesystem one
+  (BPF cannot read the address), and refusing every `AF_UNIX` socket would
+  also need io_uring and per-architecture handling and break workspace
+  servers on filesystem sockets, so the containment is left to a network
+  namespace for `start_process` (#1130).
   `--share-net` is not used, because it requires `--unshare-all`, which also
   creates a cgroup namespace. Omitting `--unshare-net` shares the network.
 - **Sessions and signals.** There is no `--new-session`, so the leader (the
@@ -155,12 +168,16 @@ workspace, at its resolved path, is a view:
   group as for any timeout or cancel (reported as that timeout or
   cancellation; the target never ran). A `start_process` launch ends only
   when it starts, fails, or is stopped by the launch fence or its session's
-  teardown, which stop in-flight launches too; a stop by the manager is
+  teardown, which stop in-flight launches too. Teardown also marks the
+  session's launches that have not forked yet (tickets are tracked from
+  issue): such a launch refuses before its fork, or, when the mark lands
+  between its last check and its registration, stops its own child. A stop by the manager is
   reported as that stop and keeps the cached host probe (only a failure of
   bwrap itself clears it). The probe and `bwrap --help` have no deadline
   either: they are fixed programs.
-  Any exception after the fork stops and reaps the child before the call
-  returns, so no unregistered sandbox outlives it.
+  Any exception after the fork, in `start_process` and in `run_command`'s
+  `run_owned_argv`, stops and reaps the child before the call returns, so
+  no unregistered sandbox outlives it.
 - **Workspace swaps and shutdown.** Restore, interrupted-restore recovery
   and rollback hold a launch fence for the whole operation: new launches are
   refused (`workspace maintenance is in progress`), launches already past
@@ -303,8 +320,9 @@ Why (operator decision, 2026-10-16, on #1103):
   - `/etc` is visible read-only, including anything world-readable there;
   - `start_process` shares the host network: internet and LAN egress, cloud
     metadata endpoints, localhost services including Seraph's API (operator
-    authority in no-login mode) and abstract Unix sockets such as X11's,
-    tracked by [#1130](https://github.com/seraph-quest/seraph/issues/1130);
+    authority in no-login mode) and abstract Unix sockets such as X11's
+    (a host escape through the operator's desktop where X11 authorises the
+    local user), tracked by [#1130](https://github.com/seraph-quest/seraph/issues/1130);
   - a refusal that only appears between an approval's admission and the
     launch (see above) consumes that approval.
 - **Follow-ups:** agent commands inside containers

@@ -138,7 +138,9 @@ Proof and limits:
 - top-level files are bound by inode for the length of a command;
 - `start_process` shares the host network (internet, LAN, cloud metadata,
   localhost including Seraph's API, which is operator authority in no-login
-  mode, and abstract Unix sockets); its approval says so;
+  mode, and abstract Unix sockets, which reach the desktop session through
+  X11); its approval says so, and isolating it is
+  [#1130](https://github.com/seraph-quest/seraph/issues/1130);
 - agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS
   Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))

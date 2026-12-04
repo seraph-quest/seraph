@@ -26,7 +26,9 @@ through the cockpit's own callback.
 **Disconnect** (design §2.2, questions 10 and 14):
 
 1. one writer transaction: ``revoking``, revision + 1, every active read
-   grant on it ``revoked`` (slice 3), audit ``connector_connection_revoked``.
+   grant on it ``revoked`` (slice 3), every draft and unclaimed send on it
+   ``cancelled`` with its approval denied unspent (slice 4), audit
+   ``connector_connection_revoked``.
    From this commit every credential handle bound to the connection refuses
    its next call, and no read can be admitted or adopted;
 2. every vault key under the connection is deleted;
@@ -381,9 +383,13 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
                 old = row.revision
                 row.state, row.revision, row.login_state_digest, row.updated_at = "revoking", old + 1, None, now()
                 revoked_grants = await revoke_connection_grants_in(db, connection_id)
+                from .sender import cancel_connection_sends_in
+                # Drafts and unclaimed sends are cancelled and their approvals denied unspent (slice 4).
+                cancelled_sends = await cancel_connection_sends_in(db, connection_id)
                 add_audit(db, "connector_connection_revoked", f"Connector {row.connector_id}: disconnected",
                           audit_details(row, old_revision=old, new_revision=row.revision, actor=actor,
-                                        grants_revoked=revoked_grants), actor=actor)
+                                        grants_revoked=revoked_grants, sends_cancelled=cancelled_sends),
+                          actor=actor)
             revision = row.revision
         recorded = row.provider_revoke or "not_attempted"
     from .evidence import purge_connection

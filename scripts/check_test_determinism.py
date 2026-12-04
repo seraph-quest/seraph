@@ -154,6 +154,7 @@ CLOCK_SEAM_MODULES = (
     "connectors/evidence.py",
     "connectors/grants.py",
     "connectors/runner.py",
+    "connectors/sender.py",
     "connectors/store.py",
     "conversation/identity.py",
     "integrations/connection_sync.py",

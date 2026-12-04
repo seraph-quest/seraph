@@ -1093,7 +1093,7 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 to 3 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 4 of 7). One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
@@ -1115,8 +1115,13 @@ provenance and dedupe (`ConnectorEvidence`, text and an HMAC digest under a
 per-connection data key, items held to the admitted selectors); a read's
 validity follows its owner and fencing token, never the lease's wall clock;
 Disconnect revokes the connection's grants, shreds the data key and purges
-evidence text, keeping provenance. The
-draft/send path, routes and the Accounts card are later slices. See the
+evidence text, keeping provenance. Slice 4 adds local drafts, exact approval
+bound to the payload digest (consumed in the transaction that admits the send,
+with the seam as its last step; a refusal spends nothing), the send-once intent
+in the job ledger (no outbox table), one fenced contact that Disconnect, a
+grant revoke or a takeover stops before it leaves, and an explicit unknown
+effect resolved by one `effect_readback` read, never by a resend. Routes and
+the Accounts card are later slices. See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from

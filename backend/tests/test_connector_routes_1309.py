@@ -564,3 +564,28 @@ async def test_a_readback_that_finishes_after_the_verdict_is_kept_and_changes_no
                     and item["details"].get("after_settlement")]
     assert len(late_records) == 1 and late_records[0]["status"] == "succeeded"
     assert api.count("POST") == 1 and sender.sends == 1
+
+
+INVISIBLE_CODE_POINTS = (0xFE00, 0xFE0D, 0xE0100, 0xE01EF, 0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800)
+
+
+@pytest.mark.parametrize("text_value", [
+    # A variation-selector-smuggled payload: data hidden in a run of selectors after the text.
+    "Ship it on Friday." + "".join(chr(0xE0100 + n) for n in (5, 17, 3, 42)),
+    "Ship it on Friday." + chr(0xFE0F) * 4,
+    "Ship it" + chr(0xFE0E) + chr(0xFE0F),
+    *("Ship" + chr(point) + " it" for point in INVISIBLE_CODE_POINTS),
+])
+async def test_invisible_characters_in_allowed_categories_are_refused(client, composed, api, text_value):
+    """Review of #1411: what the operator reads is what is sent, with no invisible carrier characters."""
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    response = await client.post(f"/api/connectors/connections/{connection['connection_id']}/drafts", json={
+        "capability_id": DRAFT, "grant_id": grant["grant_id"], "expected_connection_revision": connection["revision"],
+        "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
+        "request_key": "invisible"}, headers=ORIGIN)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
+    family = chr(0x1F468) + chr(0x200D) + chr(0x1F469) + chr(0x200D) + chr(0x1F467)
+    for key, ordinary in (("family", "Team " + family), ("heart", "Thanks " + chr(0x2764) + chr(0xFE0F)),
+                          ("crlf", "Line one" + chr(13) + chr(10) + "Line two")):
+        assert (await _draft(client, connection, grant, key=key, text=ordinary))["status"] == "accepted"

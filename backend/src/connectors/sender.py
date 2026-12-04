@@ -281,11 +281,31 @@ _HIDDEN_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co"})
 _ALLOWED_CONTROLS = frozenset({"\n", "\t", "\r", "\u200d", "\ufe0e", "\ufe0f"})
 
 
+# Invisible characters in categories the rule above allows (review of #1411): the other
+# variation selectors (U+FE00..FE0D, U+E0100..E01EF), the combining grapheme joiner
+# (U+034F), the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille
+# pattern (U+2800). Only U+FE0E and U+FE0F are allowed, at most one after a base character.
+_INVISIBLE = frozenset({*map(chr, range(0xFE00, 0xFE0E)), *map(chr, range(0xE0100, 0xE01F0)),
+                        *map(chr, (0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800))})
+_EMOJI_SELECTORS = frozenset(map(chr, (0xFE0E, 0xFE0F)))
+
+
 def _visible_text(value: str) -> bool:
     """What the operator reads on the approve surface is exactly what is sent: nothing hidden or reordered."""
     import unicodedata
-    return all(char in _ALLOWED_CONTROLS or unicodedata.category(char) not in _HIDDEN_TEXT_CATEGORIES
-               for char in value)
+    previous_selector = False
+    for char in value:
+        if char in _INVISIBLE:
+            return False
+        if char in _EMOJI_SELECTORS:
+            if previous_selector:
+                return False  # a run of selectors can carry hidden data
+            previous_selector = True
+            continue
+        previous_selector = False
+        if char not in _ALLOWED_CONTROLS and unicodedata.category(char) in _HIDDEN_TEXT_CATEGORIES:
+            return False
+    return True
 
 
 def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:

@@ -3063,8 +3063,12 @@ the operator until one is (Slack is #1310).
   control, format (bidi controls, zero-width spaces), separator, surrogate or
   private-use characters is refused (`connector_draft_invalid`); line breaks,
   tabs, carriage returns, the zero-width joiner and the emoji variation
-  selectors are allowed, so ordinary emoji and CRLF text work. Unassigned code
-  points are not refused (that would depend on the Python Unicode version). Address-like payload field names (`recipient`,
+  selectors are allowed (at most one selector after a character), so ordinary
+  emoji and CRLF text work. Invisible carriers in otherwise allowed categories
+  are refused too: the other variation selectors (U+FE00 to U+FE0D, U+E0100
+  to U+E01EF), U+034F, the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0)
+  and U+2800. Unassigned code points are not refused (that would depend on
+  the Python Unicode version). Address-like payload field names (`recipient`,
   `to`, `cc`, `bcc`, `email`, `user`, `thread`, any `*_id`) must be declared
   targets, which a manifest cannot do, so they are refused.
 - **Unknown sends follow the owner:** listing a send, its state, "check

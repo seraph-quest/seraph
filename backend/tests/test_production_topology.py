@@ -8,6 +8,8 @@ import shlex
 import subprocess
 import sys
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
@@ -108,6 +110,25 @@ def test_near_receipt_stays_unverified_and_names_every_extra_route(tmp_path):
     assert report["inference"]["reasons"] == ["fallback_route_configured", "local_inference_configured",
                                               "openrouter_only_mode_disabled", "openrouter_fallbacks_enabled"]
     assert report["inference"]["probe_performed"] is False
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"OPENROUTER_DATA_COLLECTION": "allow"}, "openrouter_data_policy_not_deny"),
+    ({"OPENROUTER_REQUIRE_PARAMETERS": "false"}, "openrouter_parameter_requirement_disabled"),
+    ({"LLM_API_BASE": "https://example.test/v1"}, "openrouter_api_base_not_canonical"),
+    ({"LLM_API_BASE": "http://openrouter.ai/api/v1"}, "openrouter_route_not_https"),
+])
+def test_loosened_retired_route_pins_stay_reported(tmp_path, change, reason):
+    """#1398 keeps the receipt exactly as strict for every pin that weakens the route."""
+    env = _production_env(tmp_path)
+    env.update(change)
+    report = build_preflight_report(env)
+    assert reason in report["inference"]["reasons"]
+    assert report["inference"]["configuration_status"] == "configuration_required"
+    # The canonical base, set explicitly as Compose does, is not a reason.
+    env = _production_env(tmp_path)
+    env["LLM_API_BASE"] = "https://openrouter.ai/api/v1"
+    assert build_preflight_report(env)["inference"]["reasons"] == []
 
 
 def test_no_default_model_is_invented_for_the_settings_owned_slots(tmp_path):

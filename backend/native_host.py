@@ -9,7 +9,7 @@ the standard library and the workspace owner-lease code.
   source tree, and the reviewed Cordis package inputs, so ``host up`` can tell
   that the installed environment and the built cockpit match this checkout.
   Nothing in the stamp is a time.
-- ``lease``: whether the workspace owner lease (the lock that a running backend
+- ``lease``: exit 0 when free, 3 when held, 4 when unresolvable: whether the workspace owner lease (the lock that a running backend
   and backup/restore/rollback share) is free right now. A non-blocking try,
   released at once; it never waits.
 - ``unit``: the systemd user unit text that ``host unit`` prints.
@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 from typing import Iterable, Mapping, Sequence
 
@@ -134,26 +135,39 @@ def workspace_lease_free(env: Mapping[str, str], *, base_dir: Path = REPO_ROOT) 
     return True, "free"
 
 
-def unit_text(repo_root: Path = REPO_ROOT) -> str:
+def _systemd_quote(value: str) -> str:
+    """One systemd command-line word: double-quoted, with ``\\``, ``"`` and ``%`` escaped."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def unit_text(repo_root: Path = REPO_ROOT, *, node_path: str | None = None) -> str:
     """The systemd user unit for ``host run``: no secrets, no environment lines.
 
     ``manage.sh`` reads ``.env.prod`` itself. Seraph adds no restart or stop
     timing of its own; systemd's defaults (stop timeout, start rate limit)
-    stay in force.
+    stay in force. The repository path is quoted, so a path with spaces or
+    ``%`` works. systemd's user ``PATH`` is short, so the header names the
+    Node the Cordis runtime would use and how to pin it.
     """
     root = str(repo_root)
+    node_line = (f"# Node found now: {node_path}. Pin it with CORDIS_NODE_PATH={node_path} in .env.prod."
+                 if node_path else
+                 "# No Node was found on PATH: set CORDIS_NODE_PATH (absolute) in .env.prod for the Cordis runtime.")
     return "\n".join((
         f"# Seraph native production host (#1138). Save as ~/.config/systemd/user/{UNIT_NAME},",
         f"# then: systemctl --user daemon-reload && systemctl --user enable --now {UNIT_NAME}",
         "# Start on boot without a login also needs: loginctl enable-linger \"$USER\" (Seraph never runs it).",
+        "# systemd's user PATH may not include your Node (asdf, nvm, Homebrew): the Cordis runtime then",
+        "# stays blocked. Set CORDIS_NODE_PATH in .env.prod; manage.sh reads it there.",
+        node_line,
         "[Unit]",
         "Description=Seraph (native production host)",
         "After=network-online.target",
         "",
         "[Service]",
         "Type=exec",
-        f"WorkingDirectory={root}",
-        f"ExecStart={root}/manage.sh -e prod host run",
+        f"WorkingDirectory={root.replace('%', '%%')}",
+        f"ExecStart={_systemd_quote(root + '/manage.sh')} -e prod host run",
         "KillMode=control-group",
         "KillSignal=SIGTERM",
         "Restart=on-failure",
@@ -184,8 +198,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "lease":
         free, reason = workspace_lease_free(os.environ, base_dir=args.repo_root)
         print(json.dumps({"free": free, "reason": reason}, sort_keys=True))
-        return 0 if free else 3
-    sys.stdout.write(unit_text(args.repo_root))
+        # 3: another owner holds it; 4: the workspace cannot be checked.
+        return 0 if free else 3 if reason == "production_workspace_owner_busy" else 4
+    node = os.environ.get("CORDIS_NODE_PATH") or shutil.which("node")
+    sys.stdout.write(unit_text(args.repo_root, node_path=node))
     return 0
 
 

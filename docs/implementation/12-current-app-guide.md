@@ -4197,8 +4197,10 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   `npm ci && npm run build` in `frontend/` with only `VITE_API_URL=/api`, and
   the reviewed Cordis build, then writes a content stamp
   (`frontend/dist/.seraph-host-build.json`: hashes of the lockfiles, the
-  frontend sources and the Cordis package, no time). It refuses while the
-  backend runs. It installs into this checkout's `backend/.venv` without dev
+  frontend sources and the Cordis package, no time). It refuses while any
+  production backend runs (its PID file, the systemd unit, or a held workspace
+  owner lease), and while `frontend/.env*` files other than `*.example` exist,
+  since Vite would build their values into the cockpit. It installs into this checkout's `backend/.venv` without dev
   dependencies, so use a separate checkout for production rather than a
   development one.
 - **One process.** uvicorn with `src.app:create_app` on `127.0.0.1` and
@@ -4206,8 +4208,8 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not
   configurable; the backend starts its Cordis child and agent-command
   sandboxes itself. Its environment is built with `env -i`: `PATH`, `HOME`,
-  `USER`, `LANG`, `TZ`, the keys `.env.prod` defines (never `LD_*`, `DYLD_*`
-  or `PYTHON*`), then the same overrides Compose forces plus
+  `USER`, `LANG`, `TZ`, the keys `.env.prod` defines (never `LD_*`, `DYLD_*`,
+  `PYTHON*`, `NODE_OPTIONS` or `GCONV_PATH`), then the same overrides Compose forces plus
   `SERAPH_SETTINGS_ENV_FILE=` (so `.env.dev` never loads), `SERAPH_HOST_MODE=native`,
   `SERAPH_FRONTEND_DIST`, loopback `BACKEND_BIND_HOST`,
   `OPERATOR_AUTH_TRUSTED_PROXY_IPS` and `FORWARDED_ALLOW_IPS`. Logs go to
@@ -4218,7 +4220,8 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   `/health` and the API docs. No login is needed and these routes sit outside
   the interface gate, so the cockpit loads while the HTTP interface domain is
   blocked; the Host allowlist still applies; dot files and symlinks are never
-  served. On any `https:` page the cockpit uses a same-origin API and
+  served. Cockpit responses forbid framing (`Content-Security-Policy:
+  frame-ancestors 'none'`, `X-Frame-Options: DENY`). On any `https:` page the cockpit uses a same-origin API and
   `wss://<host>/ws/chat`; the `:8004` shortcut is only for plain-HTTP
   loopback pages (the dev stack).
 - **HTTPS ingress.** Seraph never terminates TLS. Run an ingress on the same
@@ -4228,8 +4231,9 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   native mode the backend refuses `/api` and `/ws` requests that did not come
   through it with `403 https_ingress_required` (a WebSocket is closed with
   1008); `/health` and the paired-edge daemon ingress (POST, no cookie, node
-  credential) are exempt. The forwarded client address replaces the loopback
-  peer, so a remote browser is never "local". An ingress on another machine is
+  credential) are exempt. A forwarded request without `X-Forwarded-For` is
+  refused with `ingress_forwarded_for_required`; the forwarded client address
+  replaces the loopback peer, so a remote browser is never "local". An ingress on another machine is
   not supported in this version.
 - **Preflight.** `host up`, `host run` and `host preflight` first refresh the
   bind identity, then run `production_preflight.py` with exactly the backend's
@@ -4261,8 +4265,10 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   `--force` SIGKILLs the whole process tree.
 - **Backup, restore, rollback.** The `-e prod backup|restore|rollback|
   accounting-*` commands are unchanged and work on the same
-  `BACKEND_DATA_PATH_PROD`. While the native backend runs they refuse with
-  "stop it with `host down` first"; for a backup while it runs, use the
+  `BACKEND_DATA_PATH_PROD`. While any production backend holds the workspace
+  (the native PID file, the systemd unit, or a held owner lease, which also
+  covers Compose) they refuse with "stop it first"; `host status` reports the
+  same three signals; for a backup while it runs, use the
   running backend's in-process backup (`POST /api/runtime/maintenance/backup`).
   After a restore or rollback the next `host up` re-derives the bind identity.
   Upgrade: `host down`, `backup`, check out the release, `host build`,
@@ -4271,9 +4277,12 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   `BACKEND_DATA_PATH_PROD`. The Docker backend runs as root, so the preflight
   may report a foreign-owned workspace; it prints the exact `chown` for the
   operator to run. `manage.sh` never runs `sudo` or `chown`.
-- **systemd (Linux).** `host unit` prints a user unit (`ExecStart=<repo>/manage.sh
-  -e prod host run`, `KillMode=control-group`, `Restart=on-failure`, no
-  environment lines; it writes and enables nothing). Start on boot needs
+- **systemd (Linux).** `host unit` prints a user unit (`ExecStart="<repo>/manage.sh"
+  -e prod host run`, quoted so a path with spaces works, `KillMode=control-group`,
+  `Restart=on-failure`, no environment lines; it writes and enables nothing).
+  systemd's user `PATH` often lacks the Node the Cordis runtime needs (asdf,
+  nvm, Homebrew), so set an absolute `CORDIS_NODE_PATH` in `.env.prod`; the
+  unit header names the Node found when it was printed. Start on boot needs
   `loginctl enable-linger`, which Seraph never runs. Seraph adds no restart or
   stop timing; systemd's defaults apply. There is no launchd file yet.
 

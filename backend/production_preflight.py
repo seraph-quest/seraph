@@ -42,6 +42,9 @@ from src.workspace.production import (
 
 SCHEMA = "seraph.cpu-host-preflight.v1"
 NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
+# The retired route's canonical base (ADR-035): checked only so it is never
+# loosened, never required to be configured.
+OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 NATIVE_HOST_MODE = "native"
 LOOPBACK_ADDRESSES = frozenset({"127.0.0.1", "::1"})
 DEFAULT_WORKSPACE = "/app/data"
@@ -176,8 +179,10 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     operator Settings, not deployment env, so this offline check reports them
     as Settings-owned and never as live. It still fails the static
     configuration on every env value that could add a route besides NEAR TEE:
-    a fallback route, a local model or VLM endpoint, or the retired
-    OpenRouter route's fallback and provider-only pins being loosened.
+    a fallback route, a local model or VLM endpoint, or any of the retired
+    OpenRouter route's pins being loosened (provider-only, fallbacks,
+    required parameters, data collection, API base). It no longer requires
+    OpenRouter to be configured (#1398).
     """
     reasons: list[str] = []
     if _value(env, "FALLBACK_MODEL") or _value(env, "FALLBACK_MODELS") or _value(env, "FALLBACK_LLM_API_BASE"):
@@ -191,6 +196,22 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
         reasons.append("openrouter_only_mode_disabled")
     if _bool(_value(env, "OPENROUTER_ALLOW_FALLBACKS"), default=False):
         reasons.append("openrouter_fallbacks_enabled")
+    if not _bool(_value(env, "OPENROUTER_REQUIRE_PARAMETERS"), default=True):
+        reasons.append("openrouter_parameter_requirement_disabled")
+    if (_value(env, "OPENROUTER_DATA_COLLECTION") or "deny").lower() != "deny":
+        reasons.append("openrouter_data_policy_not_deny")
+    # LLM_API_BASE still names the retired route's base; unset is the
+    # canonical default, anything else is an unreviewed endpoint.
+    api_base = _value(env, "LLM_API_BASE")
+    if api_base and api_base.rstrip("/") != OPENROUTER_API_BASE:
+        reasons.append("openrouter_api_base_not_canonical")
+    if api_base:
+        try:
+            parsed = urlsplit(api_base)
+            if parsed.scheme != "https" or parsed.netloc != "openrouter.ai":
+                reasons.append("openrouter_route_not_https")
+        except ValueError:
+            reasons.append("openrouter_api_base_invalid")
 
     deduped_reasons = list(dict.fromkeys(reasons))
     # This offline check cannot establish a live provider receipt.  Keep the

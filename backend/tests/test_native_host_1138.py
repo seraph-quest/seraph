@@ -27,7 +27,7 @@ sys.path.insert(0, str(BACKEND))
 
 import native_host  # noqa: E402
 from production_preflight import NativeProbes, build_preflight_report, native_host_checks  # noqa: E402
-from src.native_host import (ASSET_CACHE, HTTPS_INGRESS_REQUIRED, INDEX_CACHE, CockpitStaticMiddleware,  # noqa: E402
+from src.native_host import (ASSET_CACHE, FORWARDED_FOR_REQUIRED, HTTPS_INGRESS_REQUIRED, INDEX_CACHE, CockpitStaticMiddleware,  # noqa: E402
                              HttpsIngressMiddleware, install_native_host)
 from src.workspace.production import ProductionWorkspace, runtime_workspace_owner  # noqa: E402
 
@@ -61,6 +61,8 @@ def _env_file(tmp_path: Path, workspace: Path, **extra: str) -> Path:
         "LD_PRELOAD": "/should/not/pass",
         "PYTHONPATH": "/should/not/pass",
         "LOCAL_LLM_API_BASE": "http://should-be-emptied",
+        "NODE_OPTIONS": "--require=/should/not/pass.js",
+        "GCONV_PATH": "/should/not/pass",
         **extra,
     }
     path = tmp_path / "env.prod.fixture"
@@ -163,6 +165,7 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
     environment = json.loads(result.stdout)
     assert "AMBIENT_SHELL_ONLY" not in environment
     assert "LD_PRELOAD" not in environment and "PYTHONPATH" not in environment
+    assert "NODE_OPTIONS" not in environment and "GCONV_PATH" not in environment
     assert environment["OPERATOR_AUTH_SECRET"] == "<set>"
     assert environment["SERAPH_SETTINGS_ENV_FILE"] == ""
     assert environment["SERAPH_HOST_MODE"] == "native"
@@ -289,15 +292,110 @@ def test_host_down_refuses_while_the_systemd_unit_is_active(tmp_path):
     assert "systemctl --user stop seraph-host.service" in result.stderr
 
 
+_HOLDER_SCRIPT = r'''
+import signal, sys
+sys.path.insert(0, sys.argv[2])
+from src.workspace.production import runtime_workspace_owner
+with runtime_workspace_owner(sys.argv[1]):
+    print("held", flush=True)
+    signal.pause()
+'''
+
+
+def _held_lease(tmp_path: Path, workspace: Path, body: str) -> str:
+    """Bash that holds the real owner lease in a child (like `host run` under systemd), runs body, then releases."""
+    holder = tmp_path / "lease_holder.py"
+    holder.write_text(_HOLDER_SCRIPT, encoding="utf-8")
+    fifo = tmp_path / "lease.fifo"
+    return "\n".join((
+        f"mkfifo {shlex.quote(str(fifo))}",
+        f"{shlex.quote(sys.executable)} {shlex.quote(str(holder))} {shlex.quote(str(workspace))} "
+        f"{shlex.quote(str(BACKEND))} > {shlex.quote(str(fifo))} &",
+        "holder=$!",
+        f"read -r line < {shlex.quote(str(fifo))}",
+        "[ \"$line\" = held ] || exit 9",
+        "set +e",
+        body,
+        "result=$?",
+        "kill -KILL \"$holder\"; wait \"$holder\" 2>/dev/null",
+        "exit $result",
+    ))
+
+
 @POSIX_ONLY
-def test_lifecycle_commands_refuse_while_the_native_backend_runs(tmp_path):
+@pytest.mark.parametrize("command", ["backup", "restore", "rollback", "accounting-reconcile", "accounting-rebind"])
+def test_lifecycle_commands_refuse_while_a_backend_holds_the_workspace(tmp_path, command):
+    workspace = tmp_path / "ws"
+    workspace.mkdir(mode=0o700)
+    env_file = _env_file(tmp_path, workspace)
+    # A systemd-managed `host run` writes no PID file: the unit alone refuses.
+    result = _manage(tmp_path, f"host_unit_active() {{ return 0; }}\nhost_lifecycle_guard {command}", env_file=env_file)
+    assert result.returncode == 1
+    assert "a production backend is running (systemd unit seraph-host.service)" in result.stderr
+    assert "stop it first" in result.stderr
+    assert ("POST /api/runtime/maintenance/backup" in result.stderr) == (command == "backup")
+    # A held owner lease alone refuses too.
+    result = _manage(tmp_path, _held_lease(tmp_path, workspace, f"host_lifecycle_guard {command}"),
+                     env_file=env_file)
+    assert result.returncode == 1, result
+    assert "(workspace owner lease held)" in result.stderr
+    # Read-only commands and a free workspace pass.
+    for free in (f"host_lifecycle_guard {command}", "host_unit_active() { return 0; }\nhost_lifecycle_guard status",
+                 "host_unit_active() { return 0; }\nhost_lifecycle_guard identity"):
+        assert _manage(tmp_path, free, env_file=env_file).returncode == 0, free
     manage = (ROOT / "manage.sh").read_text()
-    assert "POST /api/runtime/maintenance/backup" in manage
-    assert "holds the workspace; stop it with '$PROG_NAME -e prod host down' first." in manage
-    # The guard runs before the CLI for every mutating lifecycle command.
     guard = manage[manage.index('if [ "$COMMAND" = "backup" ] || [ "$COMMAND" = "restore" ]'):]
-    guard = guard[:guard.index("production_workspace_lifecycle \"$COMMAND\"")]
-    assert 'host_backend_running' in guard and '"$COMMAND" != "status"' in guard
+    assert guard.index('host_lifecycle_guard "$COMMAND" || exit 1') < guard.index('production_workspace_lifecycle "$COMMAND"')
+
+
+@POSIX_ONLY
+def test_host_build_and_status_see_a_unit_or_lease_backend_without_a_pid_file(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir(mode=0o700)
+    env_file = _env_file(tmp_path, workspace)
+    synced = tmp_path / "synced"
+    stub = f"uv() {{ : > {shlex.quote(str(synced))}; return 1; }}\n"
+    result = _manage(tmp_path, stub + "host_unit_active() { return 0; }\nhost_command build", env_file=env_file)
+    assert result.returncode == 1 and "(systemd unit seraph-host.service)" in result.stderr
+    result = _manage(tmp_path, _held_lease(tmp_path, workspace, stub + "host_command build"), env_file=env_file)
+    assert result.returncode == 1 and "(workspace owner lease held)" in result.stderr, result
+    assert not synced.exists()
+    status = _manage(tmp_path, _held_lease(tmp_path, workspace, "curl() { return 7; }\nhost_command status"),
+                     env_file=env_file)
+    assert "Backend: running (workspace owner lease held)" in status.stdout, status
+    status = _manage(tmp_path, "curl() { return 7; }\nhost_command status", env_file=env_file)
+    assert "Backend: stopped" in status.stdout
+
+
+@POSIX_ONLY
+def test_host_build_refuses_frontend_env_files(tmp_path):
+    fake = tmp_path / "repo"
+    (fake / "frontend").mkdir(parents=True)
+    (fake / "frontend" / ".env.production.local").write_text("VITE_X=1\n")
+    (fake / "frontend" / ".env.example").write_text("VITE_X=\n")
+    synced = tmp_path / "synced"
+    body = "\n".join((f"SCRIPT_DIR={shlex.quote(str(fake))}", "host_backend_active() { return 1; }",
+                      f"uv() {{ : > {shlex.quote(str(synced))}; return 1; }}", "host_command build"))
+    result = _manage(tmp_path, body)
+    assert result.returncode == 1
+    assert ".env.production.local" in result.stderr and ".env.example" not in result.stderr
+    assert "only VITE_API_URL=/api" in result.stderr
+    assert not synced.exists()
+
+
+@POSIX_ONLY
+def test_env_file_cannot_redirect_the_fixed_host_paths(tmp_path):
+    env_file = _env_file(tmp_path, tmp_path / "ws", HOST_VENV_PYTHON="/evil/python",
+                         HOST_BACKEND_PID_FILE="/evil/pid", HOST_FRONTEND_DIST="/evil/dist",
+                         HOST_LOOPBACK_TRUST="0.0.0.0")
+    result = _manage(tmp_path, "host_constants\nprintf '%s\\n' \"$HOST_VENV_PYTHON\" \"$HOST_BACKEND_PID_FILE\" "
+                     "\"$HOST_FRONTEND_DIST\" \"$HOST_LOOPBACK_TRUST\"", env_file=env_file)
+    assert result.stdout.splitlines() == [str(ROOT / "backend/.venv/bin/python"),
+                                          str(ROOT / "pids/seraph-host-backend.pid"),
+                                          str(ROOT / "frontend/dist"), "127.0.0.1,::1"]
+    manage = (ROOT / "manage.sh").read_text()
+    sourced = manage.index('source "$ENV_FILE"\nset +a')
+    assert manage.index("\nhost_constants\n", sourced) < manage.index('if [ "$COMMAND" = "host" ]')
 
 
 @POSIX_ONLY
@@ -585,7 +683,7 @@ def test_owner_lease_is_free_once_a_killed_owner_is_gone(tmp_path):
 
 def test_systemd_unit_runs_host_run_with_no_secrets_or_environment_lines():
     unit = native_host.unit_text(Path("/srv/seraph"))
-    assert "ExecStart=/srv/seraph/manage.sh -e prod host run" in unit
+    assert 'ExecStart="/srv/seraph/manage.sh" -e prod host run' in unit
     assert "WorkingDirectory=/srv/seraph" in unit
     assert "KillMode=control-group" in unit and "KillSignal=SIGTERM" in unit
     assert "Restart=on-failure" in unit and "WantedBy=default.target" in unit
@@ -594,13 +692,22 @@ def test_systemd_unit_runs_host_run_with_no_secrets_or_environment_lines():
     for directive in ("RestartSec", "TimeoutStopSec", "StartLimitIntervalSec", "StartLimitBurst", "WatchdogSec"):
         assert directive not in unit
     assert "loginctl enable-linger" in unit
+    assert "set CORDIS_NODE_PATH (absolute) in .env.prod" in unit
+
+
+def test_systemd_unit_quotes_paths_with_spaces_and_percent_and_names_the_node():
+    unit = native_host.unit_text(Path("/srv/my seraph/100%"), node_path="/opt/node/bin/node")
+    assert 'ExecStart="/srv/my seraph/100%%/manage.sh" -e prod host run' in unit
+    assert "WorkingDirectory=/srv/my seraph/100%%" in unit
+    assert "CORDIS_NODE_PATH=/opt/node/bin/node in .env.prod" in unit
+    assert "Environment" not in unit
 
 
 @POSIX_ONLY
 def test_host_unit_prints_only_on_linux(tmp_path):
     result = _manage(tmp_path, "host_command unit", extra_path=_python_shim(tmp_path))
     if sys.platform == "linux":
-        assert result.returncode == 0 and f"ExecStart={ROOT}/manage.sh -e prod host run" in result.stdout
+        assert result.returncode == 0 and f'ExecStart="{ROOT}/manage.sh" -e prod host run' in result.stdout
     else:
         assert result.returncode == 1 and "launchd" in result.stderr
 
@@ -646,9 +753,10 @@ def _http(app, path: str, *, method: str = "GET", scheme: str = "http", host: st
     return start["status"], {k.decode().lower(): v.decode() for k, v in start.get("headers", [])}, body
 
 
-def _websocket(app, path: str, *, scheme: str) -> list[dict]:
+def _websocket(app, path: str, *, scheme: str, headers: list[tuple[bytes, bytes]] = ()) -> list[dict]:
     scope = {"type": "websocket", "asgi": {"version": "3.0"}, "scheme": scheme, "path": path,
-             "raw_path": path.encode(), "query_string": b"", "root_path": "", "headers": [(b"host", b"seraph.test")],
+             "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"seraph.test"), *headers],
              "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8003), "subprotocols": []}
     sent: list[dict] = []
     incoming = [{"type": "websocket.connect"}, {"type": "websocket.disconnect", "code": 1000}]
@@ -707,6 +815,10 @@ def test_cockpit_server_serves_index_assets_and_spa_fallback(dist, allowed_hosts
     assert (status, body, headers["content-length"]) == (200, b"", str(len(b"<html>cockpit</html>")))
     assert _http(app, "/")[1]["content-type"] == "text/html; charset=utf-8"
     assert _http(app, "/assets/app-abc123.js")[1]["x-content-type-options"] == "nosniff"
+    for route in ("/", "/assets/app-abc123.js", "/work-board"):
+        headers = _http(app, route)[1]
+        assert headers["content-security-policy"] == "frame-ancestors 'none'", route
+        assert headers["x-frame-options"] == "DENY", route
 
 
 def test_cockpit_server_never_shadows_api_ws_health_or_docs(dist, allowed_hosts):
@@ -730,7 +842,7 @@ def test_https_gate_refuses_api_and_ws_that_bypassed_the_ingress():
     app = HttpsIngressMiddleware(inner)
     status, _headers, body = _http(app, "/api/runtime/status")
     assert status == 403 and json.loads(body)["detail"]["code"] == HTTPS_INGRESS_REQUIRED
-    assert _http(app, "/api/runtime/status", scheme="https")[2] == b"inner"
+    assert _http(app, "/api/runtime/status", scheme="https", headers={"x-forwarded-for": "203.0.113.9"})[2] == b"inner"
     # Health, the cockpit and the paired-edge daemon ingress stay reachable on loopback.
     assert _http(app, "/health")[2] == b"inner"
     assert _http(app, "/")[2] == b"inner"
@@ -741,7 +853,12 @@ def test_https_gate_refuses_api_and_ws_that_bypassed_the_ingress():
     assert _http(app, "/api/nodes/edge/heartbeat")[0] == 403
     refused = _websocket(app, "/ws/chat", scheme="ws")
     assert refused == [{"type": "websocket.close", "code": 1008, "reason": HTTPS_INGRESS_REQUIRED}]
-    accepted = _websocket(app, "/ws/chat", scheme="wss")
+    # A secure scheme alone is not enough: the ingress must name the client.
+    status, _headers, body = _http(app, "/api/runtime/status", scheme="https", headers={})
+    assert status == 403 and json.loads(body)["detail"]["code"] == FORWARDED_FOR_REQUIRED
+    assert _websocket(app, "/ws/chat", scheme="wss") == [
+        {"type": "websocket.close", "code": 1008, "reason": FORWARDED_FOR_REQUIRED}]
+    accepted = _websocket(app, "/ws/chat", scheme="wss", headers=[(b"x-forwarded-for", b"203.0.113.9")])
     assert accepted[0] == {"type": "websocket.accept"}
 
 
@@ -757,6 +874,9 @@ def test_https_gate_trusts_forwarded_proto_only_from_the_loopback_ingress():
     assert _http(app, "/api/auth/session", headers=forwarded, client=("10.0.0.5", 4000))[0] == 403
     # Direct loopback access without the ingress header is refused.
     assert _http(app, "/api/auth/session")[0] == 403
+    # X-Forwarded-Proto without X-Forwarded-For: the peer would stay loopback ("local"), so refused.
+    status, _headers, body = _http(app, "/api/auth/session", headers={"x-forwarded-proto": "https"})
+    assert status == 403 and json.loads(body)["detail"]["code"] == FORWARDED_FOR_REQUIRED
 
 
 def test_install_native_host_adds_the_middlewares_only_when_configured(dist):

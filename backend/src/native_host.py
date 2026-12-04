@@ -12,8 +12,12 @@ Two pure ASGI middlewares, installed outermost by :func:`install_native_host`:
 - :class:`HttpsIngressMiddleware` (``SERAPH_HOST_MODE=native``): ``/api`` and
   ``/ws`` requests that did not come through the HTTPS ingress are refused with
   the typed ``https_ingress_required``, so "no plain-HTTP production" holds in
-  the server, not only in configuration. ``/health`` and the paired-edge daemon
-  ingress (which authenticates with its node credential) are exempt.
+  the server, not only in configuration. A forwarded request without
+  ``X-Forwarded-For`` is refused with ``ingress_forwarded_for_required``, so a
+  remote browser is never seen as the loopback peer. ``/health`` and the
+  paired-edge daemon ingress (which authenticates with its node credential)
+  are exempt. Cockpit responses forbid framing (CSP ``frame-ancestors`` and
+  ``X-Frame-Options``).
 - :class:`CockpitStaticMiddleware` (``SERAPH_FRONTEND_DIST``): serves
   ``index.html`` at ``/``, files under ``/assets/`` and other top-level files of
   the build, and ``index.html`` for any other ``GET`` outside ``/api``, ``/ws``,
@@ -38,6 +42,11 @@ ASGIApp = Callable[[dict, Callable[[], Awaitable[dict]], Callable[[dict], Awaita
 
 NATIVE_HOST_MODE = "native"
 HTTPS_INGRESS_REQUIRED = "https_ingress_required"
+# A forwarded request must name its client: without X-Forwarded-For uvicorn
+# keeps the loopback peer, and loopback-only routes would treat a remote
+# browser as local.
+FORWARDED_FOR_REQUIRED = "ingress_forwarded_for_required"
+FRAME_HEADERS = ((b"content-security-policy", b"frame-ancestors 'none'"), (b"x-frame-options", b"DENY"))
 # Paths the cockpit server never answers: the API, sockets, health and docs.
 RESERVED_PREFIXES = ("/api/", "/ws/", "/docs/")
 RESERVED_PATHS = frozenset({"/api", "/ws", "/health", "/docs", "/redoc", "/openapi.json"})
@@ -73,17 +82,25 @@ class HttpsIngressMiddleware:
         if kind not in {"http", "websocket"} or not _gated_path(scope.get("path", "")):
             return await self.app(scope, receive, send)
         secure = scope.get("scheme") in {"https", "wss"}
-        if secure or _paired_edge_exempt(scope):
+        if _paired_edge_exempt(scope):
             return await self.app(scope, receive, send)
+        code = HTTPS_INGRESS_REQUIRED
+        if secure:
+            forwarded_for = [value for name, value in scope.get("headers") or () if name == b"x-forwarded-for"]
+            if any(value.strip() for value in forwarded_for):
+                return await self.app(scope, receive, send)
+            code = FORWARDED_FOR_REQUIRED
         if kind == "websocket":
             message = await receive()
             if message.get("type") == "websocket.connect":
                 # Closing before accept reaches the client as an HTTP 403.
-                await send({"type": "websocket.close", "code": 1008, "reason": HTTPS_INGRESS_REQUIRED})
+                await send({"type": "websocket.close", "code": 1008, "reason": code})
             return None
+        message = ("Native production serves the API only through the configured HTTPS ingress."
+                   if code == HTTPS_INGRESS_REQUIRED else
+                   "The HTTPS ingress must set X-Forwarded-For so the backend sees the real client.")
         body = json.dumps({"detail": {
-            "code": HTTPS_INGRESS_REQUIRED, "automatic_retry": False, "recovery_action": "use_https_origin",
-            "message": "Native production serves the API only through the configured HTTPS ingress."}},
+            "code": code, "automatic_retry": False, "recovery_action": "use_https_origin", "message": message}},
             separators=(",", ":")).encode()
         await send({"type": "http.response.start", "status": 403,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
@@ -150,7 +167,7 @@ class CockpitStaticMiddleware:
             content_type += "; charset=utf-8"
         await send({"type": "http.response.start", "status": 200, "headers": [
             (b"content-type", content_type.encode()), (b"content-length", str(len(body)).encode()),
-            (b"cache-control", cache.encode()), (b"x-content-type-options", b"nosniff")]})
+            (b"cache-control", cache.encode()), (b"x-content-type-options", b"nosniff"), *FRAME_HEADERS]})
         await send({"type": "http.response.body", "body": b"" if scope.get("method") == "HEAD" else body})
         return None
 
@@ -174,5 +191,5 @@ def install_native_host(app: Any, *, host_mode: str, frontend_dist: str) -> dict
     return installed
 
 
-__all__ = ["ASSET_CACHE", "CockpitStaticMiddleware", "HTTPS_INGRESS_REQUIRED", "HttpsIngressMiddleware",
+__all__ = ["ASSET_CACHE", "FORWARDED_FOR_REQUIRED", "FRAME_HEADERS", "CockpitStaticMiddleware", "HTTPS_INGRESS_REQUIRED", "HttpsIngressMiddleware",
            "INDEX_CACHE", "NATIVE_HOST_MODE", "install_native_host"]

@@ -696,12 +696,17 @@ function refresh_production_bind_identity() {
 # own HTTPS ingress on the same host. It serves the built cockpit itself.
 # Only `host build` installs anything. No step waits on a clock: `up` waits
 # for /health or for the process to exit, `down` waits for the process to exit.
-HOST_BACKEND_PID_FILE="$PID_DIR/seraph-host-backend.pid"
-HOST_BACKEND_LOG_FILE="$LOG_DIR/seraph-host-backend.log"
-HOST_VENV_PYTHON="$SCRIPT_DIR/backend/.venv/bin/python"
-HOST_FRONTEND_DIST="$SCRIPT_DIR/frontend/dist"
-HOST_UNIT_NAME="seraph-host.service"
-HOST_LOOPBACK_TRUST="127.0.0.1,::1"
+# Fixed locations. The main script re-asserts them right after sourcing the
+# env file, so a value in .env.prod can never redirect them.
+function host_constants() {
+    HOST_BACKEND_PID_FILE="$SCRIPT_DIR/pids/seraph-host-backend.pid"
+    HOST_BACKEND_LOG_FILE="$SCRIPT_DIR/logs/seraph-host-backend.log"
+    HOST_VENV_PYTHON="$SCRIPT_DIR/backend/.venv/bin/python"
+    HOST_FRONTEND_DIST="$SCRIPT_DIR/frontend/dist"
+    HOST_UNIT_NAME="seraph-host.service"
+    HOST_LOOPBACK_TRUST="127.0.0.1,::1"
+}
+host_constants
 
 # The backend's own interpreter once `host build` made it, else python3.
 function host_python() {
@@ -758,7 +763,7 @@ function host_backend_env() {
     while IFS= read -r name; do
         case "$name" in
             # Loader and interpreter injection, and the base set above, never come from the env file.
-            PATH|HOME|USER|LANG|TZ|ENV|BASH_ENV|IFS|LD_*|DYLD_*|PYTHON*) continue ;;
+            PATH|HOME|USER|LANG|TZ|ENV|BASH_ENV|IFS|LD_*|DYLD_*|PYTHON*|NODE_OPTIONS|GCONV_PATH) continue ;;
         esac
         HOST_BACKEND_ENV+=("$name=${!name-}")
     done < <(host_env_file_keys)
@@ -805,6 +810,30 @@ function host_backend_argv() {
 
 function host_backend_running() {
     pid_is_running "$HOST_BACKEND_PID_FILE" "src.app:create_app"
+}
+
+# Whether the workspace owner lease is held right now (by any backend: this
+# PID file's, the systemd unit's `host run`, Compose, or a maintenance command).
+function host_lease_held() {
+    host_backend_env
+    local status=0
+    env -i "${HOST_BACKEND_ENV[@]}" "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" lease >/dev/null 2>&1 || status=$?
+    [ "$status" -eq 3 ]
+}
+
+# Prints why a production backend is active ("pid <n>", "systemd unit", "owner
+# lease held") and succeeds, or fails when none is. `host run` under systemd
+# writes no PID file, so the unit and the lease are checked too.
+function host_backend_active() {
+    if host_backend_running; then
+        echo "PID $(cat "$HOST_BACKEND_PID_FILE")"
+    elif host_unit_active; then
+        echo "systemd unit $HOST_UNIT_NAME"
+    elif host_lease_held; then
+        echo "workspace owner lease held"
+    else
+        return 1
+    fi
 }
 
 function host_inside_container() {
@@ -977,8 +1006,9 @@ function host_status() {
     local port
     port="$(host_backend_port)"
     echo "Environment: prod (native host)"
-    if host_backend_running; then
-        echo "Backend: running (PID $(cat "$HOST_BACKEND_PID_FILE")) -> http://127.0.0.1:$port"
+    local active
+    if active="$(host_backend_active)"; then
+        echo "Backend: running ($active) -> http://127.0.0.1:$port"
     else
         echo "Backend: stopped"
     fi
@@ -1022,8 +1052,15 @@ function host_unit() {
 # a content stamp that `host up` checks; never runs while the backend runs.
 function host_build() {
     reject_non_prod_host || return 1
-    if host_backend_running; then
-        echo "Error: the native production backend is running; stop it with '$PROG_NAME -e prod host down' before 'host build'." >&2
+    local active
+    if active="$(host_backend_active)"; then
+        echo "Error: a production backend is running ($active); stop it first ('$PROG_NAME -e prod host down', 'systemctl --user stop $HOST_UNIT_NAME' or '$PROG_NAME -e prod down') before 'host build'." >&2
+        return 1
+    fi
+    local stray
+    stray="$(cd "$SCRIPT_DIR/frontend" && ls -1a 2>/dev/null | grep -E '^\.env' | grep -vE '\.example$' | tr '\n' ' ')"
+    if [ -n "$stray" ]; then
+        echo "Error: frontend env file(s) present: ${stray}; Vite would build their values into the cockpit. Remove them; the production build passes only VITE_API_URL=/api." >&2
         return 1
     fi
     local base_env=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
@@ -1038,6 +1075,23 @@ function host_build() {
         echo "Warning: the Cordis build did not complete; chat and goal discovery stay blocked with the operator message until it does (see '$PROG_NAME -e prod cordis status')." >&2
     fi
     "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
+}
+
+# Mutating lifecycle commands refuse while any production backend holds the
+# workspace (#1138, operator decision Q7): the CLI would refuse anyway.
+function host_lifecycle_guard() {
+    local lifecycle_command="$1" active
+    if [ "$ENV" != "prod" ] || [ "$lifecycle_command" = "status" ] || [ "$lifecycle_command" = "identity" ]; then
+        return 0
+    fi
+    if active="$(host_backend_active)"; then
+        echo "Error: a production backend is running ($active) and holds the workspace; stop it first ('$PROG_NAME -e prod host down', 'systemctl --user stop $HOST_UNIT_NAME' or '$PROG_NAME -e prod down')." >&2
+        if [ "$lifecycle_command" = "backup" ]; then
+            echo "To back up while it runs, use the in-process backup of the running backend (POST /api/runtime/maintenance/backup)." >&2
+        fi
+        return 1
+    fi
+    return 0
 }
 
 function host_command() {
@@ -1469,6 +1523,7 @@ if [ "$TRACE_WAS_ENABLED" = true ]; then
     set -x
 fi
 
+host_constants
 LOCAL_BACKEND_PORT="${LOCAL_BACKEND_PORT:-8004}"
 LOCAL_FRONTEND_PORT="${LOCAL_FRONTEND_PORT:-3001}"
 resolve_local_workspace_paths
@@ -1562,15 +1617,7 @@ if [ "$ENV" = "prod" ] && [ "$COMMAND" = "up" ]; then
 fi
 
 if [ "$COMMAND" = "backup" ] || [ "$COMMAND" = "restore" ] || [ "$COMMAND" = "status" ] || [ "$COMMAND" = "identity" ] || [ "$COMMAND" = "rollback" ] || [ "$COMMAND" = "accounting-reconcile" ] || [ "$COMMAND" = "accounting-rebind" ]; then
-    if [ "$ENV" = "prod" ] && [ "$COMMAND" != "status" ] && [ "$COMMAND" != "identity" ] && host_backend_running; then
-        # The running backend holds the workspace owner lease, so the CLI
-        # would refuse anyway (#1138, operator decision Q7).
-        echo "Error: the native production backend is running (PID $(cat "$HOST_BACKEND_PID_FILE")) and holds the workspace; stop it with '$PROG_NAME -e prod host down' first." >&2
-        if [ "$COMMAND" = "backup" ]; then
-            echo "To back up while it runs, use the in-process backup of the running backend (POST /api/runtime/maintenance/backup)." >&2
-        fi
-        exit 1
-    fi
+    host_lifecycle_guard "$COMMAND" || exit 1
     production_workspace_lifecycle "$COMMAND" "$@"
     exit $?
 fi

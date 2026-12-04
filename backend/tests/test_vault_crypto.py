@@ -88,3 +88,63 @@ class TestAutoKeyGeneration:
                 # Second call should reuse the same key and decrypt correctly
                 assert mod.decrypt(ciphertext) == "reuse-test"
                 mod._fernet = None
+
+
+class TestCipherFollowsKeyMaterial:
+    """#1133: the cached cipher is keyed on the key bytes, with no restart."""
+
+    @pytest.fixture
+    def workspace(self, tmp_path, monkeypatch):
+        import src.vault.crypto as mod
+
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", "")
+        monkeypatch.setattr(mod.settings, "workspace_dir", str(tmp_path))
+        monkeypatch.setattr(mod, "_fernet", None)
+        return tmp_path
+
+    def test_swapped_key_file_decrypts_with_the_new_key_without_a_restart(self, workspace):
+        from cryptography.fernet import Fernet, InvalidToken
+
+        import src.vault.crypto as mod
+
+        old_ciphertext = mod.encrypt("before-rotation")
+        old_cipher = mod._get_fernet()
+        new_key = Fernet.generate_key()
+        (workspace / ".vault-key").write_bytes(new_key)
+
+        # The same process, no reset: the new key is used at once.
+        new_ciphertext = mod.encrypt("after-rotation")
+        assert Fernet(new_key).decrypt(new_ciphertext.encode()) == b"after-rotation"
+        assert mod.decrypt(new_ciphertext) == "after-rotation"
+        assert mod._get_fernet() is not old_cipher
+        # Ciphertext from the replaced key is a typed, visible failure.
+        with pytest.raises(InvalidToken):
+            mod.decrypt(old_ciphertext)
+
+    def test_changed_configured_key_selects_a_new_cipher(self, workspace, monkeypatch):
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        first, second = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", first)
+        first_ciphertext = mod.encrypt("first")
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", second)
+        second_ciphertext = mod.encrypt("second")
+
+        assert Fernet(first.encode()).decrypt(first_ciphertext.encode()) == b"first"
+        assert Fernet(second.encode()).decrypt(second_ciphertext.encode()) == b"second"
+
+    def test_unchanged_key_reuses_one_cipher(self, workspace):
+        import src.vault.crypto as mod
+
+        assert mod._get_fernet() is mod._get_fernet()
+
+    def test_malformed_replacement_key_is_a_typed_error_not_a_placeholder(self, workspace):
+        import src.vault.crypto as mod
+
+        mod.encrypt("valid key first")
+        (workspace / ".vault-key").write_text("not-a-fernet-key")
+
+        with pytest.raises(ValueError):
+            mod.encrypt("never stored under a broken key")

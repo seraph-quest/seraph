@@ -1,5 +1,7 @@
 """Fernet-based encryption for the agent vault."""
 
+import hashlib
+import hmac
 import logging
 import os
 import stat
@@ -15,21 +17,34 @@ from src.workspace import (
 
 logger = logging.getLogger(__name__)
 
-_fernet: Fernet | None = None
+# (sha256 of the key bytes, cipher). The cipher is reused only while the key
+# material it was built from is unchanged (#1133): a rotated, restored or
+# swapped key gives a new cipher on the next call, with no restart and no
+# time-based expiry.
+_fernet: tuple[bytes, Fernet] | None = None
 
 
 def _get_fernet() -> Fernet:
-    """Lazy-initialise Fernet cipher.
+    """Return the Fernet cipher for the current vault key.
 
     Key resolution order:
     1. ``settings.vault_encryption_key`` (explicit env/config)
     2. Key file at ``{workspace_dir}/.vault-key`` (auto-generated on first use)
+
+    The key is resolved on every call and the cached cipher is keyed on a
+    digest of its bytes. A malformed key raises ``ValueError`` from
+    ``Fernet``; ciphertext from a previous key raises ``InvalidToken``.
     """
     global _fernet
-    if _fernet is not None:
-        return _fernet
-    _fernet = Fernet(_vault_key(announce=True))
-    return _fernet
+    key = _vault_key()
+    fingerprint = hashlib.sha256(key).digest()
+    cached = _fernet
+    if cached is not None and hmac.compare_digest(cached[0], fingerprint):
+        return cached[1]
+    cipher = Fernet(key)
+    logger.info("Vault cipher initialised for the current vault key")
+    _fernet = (fingerprint, cipher)
+    return cipher
 
 
 def vault_key_material() -> bytes:
@@ -39,12 +54,12 @@ def vault_key_material() -> bytes:
     workspace key file, generated on first use). Raises when the key is
     unreadable or malformed so callers fail closed; never log the value.
     """
-    key = _vault_key(announce=False)
+    key = _vault_key()
     Fernet(key)
     return key
 
 
-def _vault_key(*, announce: bool) -> bytes:
+def _vault_key() -> bytes:
     key = settings.vault_encryption_key
 
     if not key:
@@ -56,8 +71,6 @@ def _vault_key(*, announce: bool) -> bytes:
         if os.path.exists(key_path):
             with open(key_path, "r") as f:
                 key = f.read().strip()
-            if announce:
-                logger.info("Vault key loaded from %s", key_path)
         else:
             key = Fernet.generate_key().decode()
             os.makedirs(os.path.dirname(key_path), exist_ok=True)

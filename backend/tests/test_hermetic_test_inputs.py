@@ -20,7 +20,7 @@ from config.settings import (
     settings,
 )
 import conftest as root_conftest
-from tests.conftest import TABLE_MODEL_MODULES, restore_settings, snapshot_settings
+from tests.conftest import CAPABILITY_SEAM_MODULES, TABLE_MODEL_MODULES, restore_settings, snapshot_settings
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -215,3 +215,27 @@ def _table_model_modules_in_src() -> set[str]:
 def test_conftest_registers_every_table_model_before_create_all():
     assert set(TABLE_MODEL_MODULES) == _table_model_modules_in_src()
     assert all(module in sys.modules for module in TABLE_MODEL_MODULES)
+
+
+def _capability_seam_modules_in_src() -> set[str]:
+    owners: set[str] = set()
+    for path in sorted((BACKEND_ROOT / "src").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name) and node.value.func.id == "register_seam"):
+                owners.add(".".join(path.relative_to(BACKEND_ROOT).with_suffix("").parts))
+                break
+    return owners
+
+
+def test_conftest_registers_every_capability_seam_before_any_test():
+    """A seam first imported inside a test must not vanish for the tests after it (#1390)."""
+    from src.runtime_plugins import capability_seams
+    from src.runtime_plugins.ownership import CAPABILITY_SEAM_DOMAINS
+
+    assert set(CAPABILITY_SEAM_MODULES) == _capability_seam_modules_in_src()
+    assert all(module in sys.modules for module in CAPABILITY_SEAM_MODULES)
+    # The per-test snapshot (taken before this test ran) already holds every seam,
+    # so the restore after any test keeps them all registered.
+    assert set(capability_seams._SEAMS) == set(CAPABILITY_SEAM_DOMAINS)

@@ -1114,9 +1114,10 @@ SUBPROCESS_CALLS = frozenset({
 _OS_SPAWN = ("os.fork", "os.forkpty", "os.spawn", "os.exec", "os.posix_spawn")
 # Loop methods that spawn a child: ``loop.subprocess_exec``/``subprocess_shell``.
 _LOOP_SUBPROCESS = frozenset({"subprocess_exec", "subprocess_shell"})
-# Canonical thread forms, plus any ``.run_in_executor(...)``.
+# Canonical thread forms, plus any ``.run_in_executor(...)``. ``run_in_tracked_thread``
+# is the tracked ``to_thread`` (#1345), so its caller stays an inventoried thread owner.
 THREAD_CALLS = frozenset({"threading.Thread", "threading.Timer", "concurrent.futures.ThreadPoolExecutor",
-                          "asyncio.to_thread"})
+                          "asyncio.to_thread", "src.utils.background.run_in_tracked_thread"})
 # Process-wide hooks: exit handlers and signal handlers, plus any ``.add_signal_handler(...)``.
 PROCESS_HOOK_CALLS = frozenset({"atexit.register", "signal.signal"})
 # Calls inside the lifespan that are plumbing, not steps: logging, paths, files.

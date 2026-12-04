@@ -110,6 +110,36 @@ def start_tracked_thread(target, *, name: str) -> threading.Thread:
     return thread
 
 
+async def run_in_tracked_thread(function, *args, name: str):
+    """``asyncio.to_thread`` whose thread stays owned when the caller is cancelled (#1345).
+
+    A thread cannot be cancelled: a cancelled ``to_thread`` caller abandons a
+    worker that keeps running its effect in the loop's default executor, which
+    no shutdown or test teardown waits for. This runs ``function`` on a
+    ``start_tracked_thread`` thread instead, so ``join_tracked_threads`` waits
+    for it (and for any tracked thread it starts) however its caller ended.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(setter, value) -> None:
+        if not future.done():
+            setter(value)
+
+    def run() -> None:
+        try:
+            outcome = (future.set_result, function(*args))
+        except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller
+            outcome = (future.set_exception, exc)
+        try:
+            loop.call_soon_threadsafe(deliver, *outcome)
+        except RuntimeError:
+            pass  # The caller's loop already closed; the join still owns this thread.
+
+    start_tracked_thread(run, name=name)
+    return await future
+
+
 def join_tracked_threads(*, timeout_seconds: float | None = None) -> list[str]:
     """Join the threads started by ``start_tracked_thread``.
 

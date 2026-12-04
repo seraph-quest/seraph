@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from time import perf_counter
 from zoneinfo import ZoneInfo
 
 from config.settings import settings
@@ -36,6 +35,7 @@ from src.llm_runtime import (
     set_current_llm_request_id,
 )
 from src.models.schemas import WSResponse
+from src.utils.clock import get_clock
 from src.workflows.job_runtime import (
     DurableJobIdentity,
     DurableJobLeaseError,
@@ -64,7 +64,7 @@ def _notification_budget_binding(goal: Goal, budget: object) -> dict[str, object
     if isinstance(period_started_at, datetime):
         period_key = period_started_at.astimezone(timezone.utc).isoformat()
     else:
-        period_key = datetime.now(timezone.utc).date().isoformat()
+        period_key = get_clock().now(timezone.utc).date().isoformat()
     return {
         "goal_id": str(goal.id),
         "goal_revision": max(int(getattr(goal, "revision", 1) or 1), 1),
@@ -97,7 +97,7 @@ async def _goal_notifications_used(goal: Goal, *, period_started_at: datetime | 
         return 0
     from src.workflows.job_runtime import get_session
 
-    started = period_started_at or (datetime.now(timezone.utc) - timedelta(days=1))
+    started = period_started_at or (get_clock().now(timezone.utc) - timedelta(days=1))
     try:
         async with get_session() as db:
             result = await db.execute(
@@ -155,7 +155,7 @@ async def _goal_budget_admission(goal: Goal, *, capability_id: str) -> dict[str,
             "operator_visible": True,
             **owner_binding,
         }
-    now = datetime.now(timezone.utc)
+    now = get_clock().now(timezone.utc)
     if budget.period_expires_at is not None and budget.period_expires_at <= now:
         reason = "goal_budget_period_expired"
     elif budget.period_started_at is not None and budget.period_started_at > now:
@@ -347,7 +347,7 @@ def _service_principal_id() -> str:
 
 def _occurrence_identity(now: datetime | None = None) -> str:
     """Return a stable idempotency identity for one scheduler interval."""
-    observed_at = now or datetime.now(timezone.utc)
+    observed_at = now or get_clock().now(timezone.utc)
     interval_minutes = max(int(settings.strategist_interval_min or 1), 1)
     interval_seconds = interval_minutes * 60
     bucket = int(observed_at.timestamp()) // interval_seconds
@@ -687,8 +687,8 @@ async def _run_opted_in_goal_web_brief(
             max_attempts=budget.max_attempts if budget is not None else 1,
             max_outstanding_jobs=budget.max_outstanding_jobs if budget is not None else None,
             deadline_at=(
-                datetime.now(timezone.utc) + timedelta(seconds=budget.max_runtime_seconds)
-                if budget is not None else datetime.now(timezone.utc) + timedelta(seconds=300)
+                get_clock().now(timezone.utc) + timedelta(seconds=budget.max_runtime_seconds)
+                if budget is not None else get_clock().now(timezone.utc) + timedelta(seconds=300)
             ),
         )
         try:
@@ -914,8 +914,8 @@ async def _run_opted_in_goal_snapshot(
         max_attempts=budget.max_attempts if budget is not None else 1,
         max_outstanding_jobs=budget.max_outstanding_jobs if budget is not None else None,
         deadline_at=(
-            datetime.now(timezone.utc) + timedelta(seconds=budget.max_runtime_seconds)
-            if budget is not None else datetime.now(timezone.utc) + timedelta(seconds=300)
+            get_clock().now(timezone.utc) + timedelta(seconds=budget.max_runtime_seconds)
+            if budget is not None else get_clock().now(timezone.utc) + timedelta(seconds=300)
         ),
     )
     try:
@@ -1012,8 +1012,8 @@ async def _run_opted_in_goal_snapshot(
 
 async def run_strategist_tick() -> None:
     """Review context and decide if proactive intervention is warranted."""
-    started_at = perf_counter()
-    observed_at = datetime.now(timezone.utc)
+    started_at = get_clock().perf_counter()
+    observed_at = get_clock().now(timezone.utc)
     durable_job_id: str | None = None
     durable_fencing_token: int | None = None
     durable_failure_persisted: bool | None = None
@@ -1109,7 +1109,7 @@ async def run_strategist_tick() -> None:
                 job_name="strategist_tick",
                 outcome="blocked",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     **fence_details,
                     "durable_job_id": durable_job_id,
                 },
@@ -1191,7 +1191,7 @@ async def run_strategist_tick() -> None:
                 job_name="strategist_tick",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": decision.reasoning,
                     "request_id": llm_request_id,
                     "durable_job_id": durable_job_id,
@@ -1304,7 +1304,7 @@ async def run_strategist_tick() -> None:
             job_name="strategist_tick",
             outcome="unknown_external_effect",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "intervention_type": decision.intervention_type,
                 "urgency": decision.urgency,
                 "delivery": _delivery_value(result),
@@ -1353,7 +1353,7 @@ async def run_strategist_tick() -> None:
             job_name="strategist_tick",
             outcome="timed_out",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "timeout_seconds": settings.agent_strategist_timeout,
                 "request_id": llm_request_id,
                 "durable_job_id": durable_job_id,
@@ -1378,7 +1378,7 @@ async def run_strategist_tick() -> None:
             job_name="strategist_tick",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
                 "request_id": llm_request_id,
                 "durable_job_id": durable_job_id,

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from typing import Callable
 from urllib.parse import urlparse, urlunparse
 
 from smolagents import tool
@@ -143,6 +144,66 @@ async def _browse(url: str, action: str) -> str:
             await browser.close()
 
 
+# #1327: set in the wrapper's admission scope once the browser seam admitted this call.
+_ADMITTED_KEY = "browser_seam_admitted"
+
+
+def _audit_seam_block(reason: str, details: dict) -> None:
+    log_integration_event_sync(
+        integration_type="browser",
+        name="playwright",
+        outcome="blocked",
+        details={**details, "error": reason},
+    )
+
+
+def browser_call_admission(arguments: dict) -> Callable[[], None] | None:
+    """The browser seam admission of one browse call (#1327, ``get_capability_admission``).
+
+    The approval wrapper runs the returned check inside the approval's consuming
+    transaction (a refusal leaves the approval approved and unconsumed); the
+    authority wrapper runs it as the last step before the call. An admitted call
+    is marked in its own invocation's admission scope, so ``browse_webpage``
+    does not ask the seam again: a seam that closes after admission cannot stop
+    admitted work. The scope is captured here because the check may run in the
+    consuming transaction's thread. A refusal raises ``BrowserCapabilityUnavailable``
+    carrying its ``blocked`` audit as ``after_refusal``, which the wrapper writes
+    after the refusal left any transaction.
+    """
+    from src.runtime_plugins.browser_seam import BrowserCapabilityUnavailable, require, task_call_admitted
+    from src.tools.approval import current_admission_scope
+    if task_call_admitted():
+        # A general-task step its claim admitted (``hold_native_claim``) runs to the end.
+        return None
+    scope = current_admission_scope()
+    url = str(arguments.get("url") or "")
+    action = str(arguments.get("action") or arguments.get("capture") or "extract")
+
+    def admit() -> None:
+        try:
+            require()
+        except BrowserCapabilityUnavailable as exc:
+            # This check may run inside an approval's consuming writer, where nothing
+            # else is written: the wrapper runs the audit once the refusal has left
+            # every transaction (``tools.approval._after_admission_refusal``).
+            reason = exc.reason
+            exc.after_refusal = lambda: _audit_seam_block(reason, _browser_details(url, action))
+            raise
+        if scope is not None:
+            scope[_ADMITTED_KEY] = True
+    return admit
+
+
+def _seam_admitted() -> bool:
+    """Whether a wrapper or a general-task claim already admitted this call (consumes a wrapper mark)."""
+    from src.runtime_plugins.browser_seam import task_call_admitted
+    if task_call_admitted():
+        return True
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+    return scope is not None and bool(scope.pop(_ADMITTED_KEY, False))
+
+
 def _run_browse_sync(url: str, action: str) -> str:
     """Bridge the async browser implementation into the thread pool."""
     return asyncio.run(_browse(url, action))
@@ -182,18 +243,16 @@ def browse_webpage(url: str, action: str = "extract") -> str:
     if action not in ("extract", "html", "screenshot"):
         return f"Error: action must be 'extract', 'html', or 'screenshot', got '{action}'"
 
-    # #1327: browser capability runs only while its seam is active; losing it
-    # blocks this tool before any browser starts, and nothing else.
-    from src.runtime_plugins.browser_seam import browser_seam
-    block = browser_seam.evaluate()
-    if block is not None:
-        log_integration_event_sync(
-            integration_type="browser",
-            name="playwright",
-            outcome="blocked",
-            details={**_browser_details(url, action, decision), "error": block.reason},
-        )
-        return f"Error: browser capability is unavailable ({block.reason})."
+    # #1327: browser capability runs only while its seam is active. A call a
+    # wrapper already admitted runs on; any other call (unwrapped, or a direct
+    # caller such as evidence collection) is decided here, right before the
+    # browser starts. A refusal blocks this tool and nothing else.
+    if not _seam_admitted():
+        from src.runtime_plugins.browser_seam import browser_seam
+        block = browser_seam.evaluate()
+        if block is not None:
+            _audit_seam_block(block.reason, _browser_details(url, action, decision))
+            return f"Error: browser capability is unavailable ({block.reason})."
 
     try:
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -235,3 +294,8 @@ def browse_webpage(url: str, action: str = "extract") -> str:
         )
         logger.exception("Browser automation failed for %s", _safe_url_for_error(url))
         return f"Error: browsing {_safe_url_for_error(url)} failed."
+
+
+# #1327: browse_webpage consumes the browser seam (seraph.browser.v1); the approval
+# and authority wrappers find this hook and admit the call through it.
+setattr(browse_webpage, "get_capability_admission", browser_call_admission)

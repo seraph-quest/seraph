@@ -1877,9 +1877,32 @@ nonce. An attach failure is logged and never fails the lifespan.
 | --- | --- |
 | `/api/browser/*`, `/api/capabilities/browser-interactions/*`, `/api/operator/browser-computer-use-control*` | `CapabilitySeamMiddleware` (inside the interface gate) answers the shared typed 503; an unauthenticated request gets only `capability_unavailable` |
 | Exempt: `GET`/`DELETE /api/browser/downloads/{id}`, `GET .../jobs/cleanup-candidates`, `POST .../jobs/{id}/cleanup`, `POST .../jobs/{id}/close` | keep serving: data management and recovery |
-| `browse_webpage`, `browser_session` capture | `Error: browser capability is unavailable (<reason>).` plus an `integration_blocked` audit event |
-| Forgejo and Moltbook admission (`require_available`) | `browser_capability_unavailable` (503) before any authenticated provider read |
-| `BrowserTaskRunner._launch_session` (WorkBoard browser tasks, downloads, Forgejo, Moltbook, profiled pages) | `BrowserTaskError(code="browser_capability_unavailable")` before `launch_attempted`: a proven pre-child failure; Forgejo reports it under that code |
+
+**Admission, not interruption.** Like the repository, mail and GitHub seams,
+the browser seam decides once, as the last step before the commit that admits
+browser work, inside that commit's transaction where it has one. A refusal
+spends nothing and is visible; admitted work runs to its end even if the seam
+closes later, so the Chromium launch (`BrowserTaskRunner._launch_session`) no
+longer asks the seam. Decisions use the module's own `CapabilitySeam`
+(`browser_seam.available()`/`require()`/`admission_check()`), never the shared
+registry.
+
+| Browser work | Admitting commit | Refusal |
+| --- | --- | --- |
+| WorkBoard public browser task (`BrowserTaskRunner._admit`) | `browser_public_task` admission insert (`admit_job`'s `admission_authority_check`) | no root; the dispatcher discards the pending claim as proved absent and blocks the task with `browser_capability_unavailable` (retryable). A read-only pre-claim fast-fail in `_capability_preflight` blocks it before any attempt is spent |
+| v2 routine browser leaf (`_admit_v2_browser_leaf`) | the same insert | an admission denial (`DurableJobAdmissionDenied`): the leaf's board child is settled as never admitted and the routine ends `blocked` with `browser_capability_unavailable`, never an unknown effect |
+| Profiled interaction open | `browser_interact_v2` admission insert | 503 `browser_capability_unavailable`; no root, the staged lane witness is confirmed clean and the lane released |
+| Public download (`run_download_request`) | the request record write, under the quarantine job lock (`DownloadQuarantine.begin_job(admit=...)`) | 503; no record, so the request key stays unused; no launch, lane released |
+| Forgejo `prepare` | the native admission guard's last step | 503; no job (a write-free fast-fail before input staging comes first; exact replays are answered before it) |
+| Forgejo `execute` | the writer that journals the original execution request, before the queue, the claim and the approval's consumption | 503; the job stays `accepted` and replayable, the approval approved, no lease or contact |
+| Moltbook private Home `prepare` | the writer that binds the connection's active job | 503; no active job, root or staged input |
+| Moltbook private Home `execute` | its one-attempt claim (`claim_job`'s last step before the claim update) | 503; no attempt or lease, the job stays queued, the lane is released |
+| `browse_webpage`, `browser_session` open/snapshot | the tool's `get_capability_admission` hook: inside the approval's consuming transaction (`ApprovalTool`) or the last step before the call (`AuthorityTool`); an unwrapped call (evidence collection, a direct call) right before the browser starts | `BrowserCapabilityUnavailable` (or the `Error: browser capability is unavailable (<reason>).` string unwrapped) and an `integration_blocked` audit event, written by the wrapper after the refusal left the approval's consuming writer; the approval stays approved and unconsumed |
+| General-task `browse_webpage` step (also as a routine's task leaf) | the child's first claim (`claim_job`, `browser_seam.hold_native_claim`, beside the MCP seam's hold) | the child stays queued with no attempt, lease or effect: a no-contact queued wait (`queued_wait_result`), continued once the seam serves; the admitted call runs under `admitted_task_call` |
+
+Configuration that admits no work (Moltbook private consent, Forgejo form
+profile activation) keeps its write-free entry check. Admitted Forgejo and
+Moltbook work checks only production acceptance (`require_production`).
 
 Reasons: `capability_bundle_not_selected`, `capability_not_activated`,
 `runtime_stopped`, `capability_owner_draining`, `capability_owner_blocked`,

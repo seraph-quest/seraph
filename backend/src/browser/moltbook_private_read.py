@@ -186,6 +186,12 @@ def validate_read_result(payload, *, expected_job=None):
     validate_projection(payload)
 
 
+def browser_seam_refusal(_block):
+    """#1327: the typed Moltbook refusal of a closed browser seam (HTTP 503)."""
+    from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE
+    return MoltbookError(UNAVAILABLE_CODE, status_code=503)
+
+
 class MoltbookPrivateBrowserReader:
     def __init__(self, *, local_transport=None, resolver=default_resolver):
         self.local_transport = local_transport
@@ -195,18 +201,25 @@ class MoltbookPrivateBrowserReader:
     def production_blocked(self):
         return self.local_transport is None
 
-    def require_available(self):
+    def require_production(self):
         if self.production_blocked:
             raise MoltbookError("moltbook_private_production_acceptance_required")
-        # #1327: checked at admission too, so no authenticated provider read runs while
-        # the browser seam is down.
-        from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
-        if browser_seam.evaluate() is not None:
-            raise MoltbookError(UNAVAILABLE_CODE, status_code=503)
+
+    def require_available(self):
+        """Entry check of work or consent that admits a private browser read.
+
+        #1327: also a write-free browser seam fast-fail. The seam's decision
+        itself is made inside the admitting commits (``_prepare``'s connection
+        writer and the one-attempt claim); admitted work only needs
+        ``require_production``, so a later seam loss never interrupts it.
+        """
+        self.require_production()
+        from src.runtime_plugins.browser_seam import require
+        require(browser_seam_refusal)
 
     async def read(self, *, credential, expected_id, expected_name, deadline,
                    check_current, contact, observe, cleanup_observer):
-        self.require_available()
+        self.require_production()
         from src.browser.task_runner import BrowserTaskRunner, _BrowserLaunchResources
         runner = BrowserTaskRunner(workspace_root=settings.workspace_dir)
         resources = _BrowserLaunchResources()

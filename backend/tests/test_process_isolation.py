@@ -1435,13 +1435,17 @@ def test_a_dead_anchor_is_rebuilt_only_when_nothing_runs_in_its_network(workspac
     refused with agent_network_lost and that process is left alone."""
     assert run_command_raw("git", "--version")["exit_code"] == 0
     first = process_runtime_manager._networks[None]
-    first_inode = os.fstat(first.netns_fd).st_ino
+    # Held open so the old namespace (and its inode number) cannot be freed and reused.
+    first_netns = os.dup(first.netns_fd)
     first.anchor.kill()
     first.anchor.wait()
-    assert run_command_raw("git", "--version")["exit_code"] == 0
-    second = process_runtime_manager._networks[None]
-    assert second is not first and first.stopped
-    assert os.fstat(second.netns_fd).st_ino != first_inode
+    try:
+        assert run_command_raw("git", "--version")["exit_code"] == 0
+        second = process_runtime_manager._networks[None]
+        assert second is not first and first.stopped
+        assert os.fstat(second.netns_fd).st_ino != os.fstat(first_netns).st_ino
+    finally:
+        os.close(first_netns)
     relative = _script(workspace, "idle.py", "import signal\nsignal.pause()\n")
     payload = process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
     second.anchor.kill()

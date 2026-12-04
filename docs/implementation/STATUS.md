@@ -92,8 +92,9 @@ hosts where bubblewrap user namespaces work, every `run_command` and
 `start_process` runs in an OS sandbox whose workspace is a kernel-enforced
 view:
 
-- **DENIED state:** unreadable through any channel, including interpreter
-  file opens, `sed w`, `sed -i` and shell redirection from scripts. This
+- **DENIED state:** an unopenable placeholder, so interpreter file opens,
+  `sed w`, `sed -i` and shell redirection from scripts cannot read or write
+  it (a hard-link alias elsewhere blocks the launch). This
   covers `.vault-key`, `seraph.db` and its sidecars, credential-bearing
   settings, `artifacts/mail/private` and the maintenance lock file.
 - **READ_ONLY state:** read-only.
@@ -102,9 +103,15 @@ view:
 - **Network:** loopback only for `run_command`; shared for `start_process`,
   whose approval says so.
 
-All capabilities are dropped, host files outside the workspace and runtime
-are not visible, and detached children end with the command's pid
-namespace. Every sandbox is forked from one long-lived launcher thread, so it
+All capabilities are dropped. Outside the workspace a command sees only
+read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and `/dev`,
+a private `/tmp` and its worker folder; nothing is bound from agent-writable
+state. Detached children end with the command's pid namespace, so
+`run_command` can no longer leave a daemon running after it returns. No
+startup deadline applies: a launch ends on the guard's report or when bwrap
+and the guard are gone. Approved calls are admitted (posture, fence, view
+and seam) inside the approval's consuming transaction, so those refusals
+leave the approval unconsumed. Every sandbox is forked from one long-lived launcher thread, so it
 ends when stopped or with the backend process. Workspace restore, recovery,
 rollback and backend shutdown stop every command under a launch fence first;
 shutdown does it before the workspace owner lease is released, and no
@@ -129,6 +136,9 @@ Proof and limits:
 - a pre-existing hard-link alias of a READ_ONLY file stays writable through
   that alias;
 - top-level files are bound by inode for the length of a command;
+- `start_process` shares the host network (internet, LAN, cloud metadata,
+  localhost including Seraph's API, which is operator authority in no-login
+  mode, and abstract Unix sockets); its approval says so;
 - agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS
   Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))

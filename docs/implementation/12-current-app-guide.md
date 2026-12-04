@@ -2189,10 +2189,14 @@ This holds whatever the script does: python and node file opens, `sed w`,
 tools are unaffected.
 
 `run_command` has a loopback-only network. `start_process` shares the host
-network, and its approval says it can reach localhost services, including
-Seraph's own API. Every launch drops all capabilities and hides host files
-outside the workspace and the runtime; hard-coded `/tmp` writes go to a
-private tmpfs. A stop, timeout, cancel or exit tears down the command's pid
+network, and its approval says it can reach the internet, the local network
+and localhost services, including Seraph's own API; in the local no-login
+mode it also says the process can act as the operator through that API.
+Every launch drops all capabilities. Outside the workspace a command sees
+only read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and
+`/dev`, a private `/tmp` and its own worker folder. Nothing is bound from
+agent-writable state: a workspace `.venv` runs when its base interpreter is
+the bound runtime, and other interpreters are absent. A stop, timeout, cancel or exit tears down the command's pid
 namespace, so double-forked and `setsid` children cannot outlive it. Every
 sandbox is forked from one long-lived launcher thread, so a background
 process ends when stopped or when the backend process exits, never when the
@@ -2206,7 +2210,15 @@ owner lease.
 The order of checks keeps the seam's contract: arguments, then the host
 posture, then the launch fence, then the workspace view, and the
 `seraph.sandbox.v1` seam last, right before the child exists. A refusal at
-any step leaves no child, worker root or log file.
+any step leaves no child, worker root or log file. For an approved call the
+same checks run first as the tool's capability admission, inside the
+approval's consuming transaction, so those refusals leave the approval
+unconsumed; only a change between admission and launch (posture,
+maintenance, a changed workspace entry) refuses after consumption. A launch
+has no startup deadline: it ends on the guard's report or when bwrap and the
+guard are gone. `run_command` interrupts it only with its own timeout or
+cancellation; a `start_process` launch that never reports is ended by the
+launch fence or its session's teardown.
 
 A top-level file is bound by inode at launch. If Seraph replaces it by rename
 while a command runs, the command keeps the old file. Workspace restore,

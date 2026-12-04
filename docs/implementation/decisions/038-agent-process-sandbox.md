@@ -81,9 +81,14 @@ workspace, at its resolved path, is a view:
   - the per-invocation worker root (writable; HOME, TMPDIR and caches);
   - read-only runtime files: the interpreter's library trees and the
     allowlisted executables. Version-manager shims are resolved to their
-    real binary. The external base interpreter of a workspace `.venv` is
-    included when it is a real Python installation outside the forbidden
-    trees; otherwise the launch is blocked with `runtime_root_unsafe`.
+    real binary. Nothing is ever bound from agent-writable state: #1136
+    bound the base interpreter a workspace `.venv/pyvenv.cfg` named, and
+    the #1399 review showed that a planted `bin/python3` symlink (for
+    example in a background command's worker root) could bind any host
+    file, directory or socket (`~/.netrc`, `/run/docker.sock`, the D-Bus
+    session bus) into the next command. That binding is removed: a
+    workspace venv runs only when its base interpreter is the bound
+    runtime, and any other venv's interpreter is simply absent.
 - **Launch-time blocks.** These block the launch with
   `process_isolation_unavailable:workspace_view_unsafe:<reason>`:
   - a DENIED regular file with `st_nlink > 1`, anywhere in a DENIED tree
@@ -105,8 +110,12 @@ workspace, at its resolved path, is a view:
   `--cap-drop ALL`, `--disable-userns --assert-userns-disabled`.
 - **Network.** `run_command` also gets `--unshare-net` (loopback only).
   Local endpoints trust 127.0.0.1, so a shared namespace would reach them.
-  `start_process` shares the host network, and its approval says: "This
-  process can reach localhost services, including Seraph's own API."
+  `start_process` shares the host network, and its approval says it can
+  reach the internet, the local network and localhost services, including
+  Seraph's own API. When the local no-login mode is on, any loopback client
+  is treated as the operator, so the approval also says plainly that the
+  process can act as the operator through Seraph's API (approve actions,
+  change settings, read the vault).
   `--share-net` is not used, because it requires `--unshare-all`, which also
   creates a cgroup namespace. Omitting `--unshare-net` shares the network.
 - **Sessions and signals.** There is no `--new-session`, so the leader (the
@@ -138,6 +147,20 @@ workspace, at its resolved path, is a view:
   and SIGXFSZ dispositions before `exec`. A launch without that
   sentinel maps to `process_isolation_unavailable:*` and is never reported
   as a command result.
+- **No startup deadline.** The wait for the guard has no wall-clock bound
+  (the operator rejects time-based gates; #1136 had a 15 s one). The status
+  pipe's write end is held only by bwrap and the guard, so the wait ends on
+  the guard's line or on EOF, which means the launch is over. `run_command`
+  interrupts it only with its own deadline and cancellation, then stops the
+  group as for any timeout or cancel (reported as that timeout or
+  cancellation; the target never ran). A `start_process` launch ends only
+  when it starts, fails, or is stopped by the launch fence or its session's
+  teardown, which stop in-flight launches too; a stop by the manager is
+  reported as that stop and keeps the cached host probe (only a failure of
+  bwrap itself clears it). The probe and `bwrap --help` have no deadline
+  either: they are fixed programs.
+  Any exception after the fork stops and reaps the child before the call
+  returns, so no unregistered sandbox outlives it.
 - **Workspace swaps and shutdown.** Restore, interrupted-restore recovery
   and rollback hold a launch fence for the whole operation: new launches are
   refused (`workspace maintenance is in progress`), launches already past
@@ -158,21 +181,37 @@ workspace, at its resolved path, is a view:
 
 ### Fit with the sandbox capability seam
 
-The `seraph.sandbox.v1` seam keeps its contract: one check, the last step
-before the child exists; admitted work runs to the end; a refusal consumes
-nothing. The OS sandbox sits in front of it, so it never adds a check after
-admission:
+The `seraph.sandbox.v1` seam keeps its contract: one check (at the
+approval's admission, or as the last step before the child exists);
+admitted work runs to the end; a refusal consumes nothing. The OS sandbox sits in front of it, so it never adds a check after
+admission.
+
+**Approved calls.** `run_command` and `start_process` declare
+`get_capability_admission` (as `execute_code` does since #1389). The
+approval wrapper runs it inside the approval's consuming transaction, and
+the authority wrapper as the last step before the call. It checks, in
+order: the arguments, the host posture, the launch fence, the workspace
+view (built and released) and, last, the seam. A refusal there leaves the
+approval approved and unconsumed. An admitted call is marked in its
+invocation's admission scope, so the manager does not ask the seam again.
+
+**At launch**, the manager repeats what can change between admission and
+launch:
 
 1. arguments are validated;
 2. the host posture is required (`process_isolation_unavailable:<reason>`,
    or `process_isolation_posture_changed` against the consumed approval);
 3. the launch fence is entered (refused during maintenance or shutdown);
 4. the workspace view and argv are built (`workspace_view_unsafe:<reason>`);
-5. the seam is asked, as the last step;
+5. the seam is asked, as the last step, unless this invocation was admitted;
 6. the child is forked.
 
 A refusal at any step leaves nothing behind: the view's descriptors are
-closed, and the worker root and log file are reclaimed. After step 6 the
+closed, and the worker root and log file are reclaimed. For an approved
+call, a refusal at steps 2 to 4 after admission consumes the approval. That
+happens only when the state changed in between: a posture change,
+maintenance starting, or a workspace entry changed so that the rebuilt view
+is unsafe. The operator then approves again. After step 6 the
 only failures are execution failures of the admitted command itself (bwrap
 or the guard stopping before the target, reported as a typed block and
 never as a command result). The seam's state is read through its own module
@@ -247,17 +286,27 @@ Why (operator decision, 2026-10-16, on #1103):
 - **Stale inodes.** A top-level file is bound by inode at launch. If Seraph
   replaces it by rename while a command runs, the command keeps the old file,
   and its writes to it are lost.
-- **Host files and processes.** Host files outside the workspace and the
-  runtime are not visible. Hard-coded `/tmp` writes go to a private tmpfs.
-  `PYTHONPATH` entries outside the bound runtimes stop resolving. Other host
-  processes are not visible.
+- **Host files and processes.** Outside the workspace a command sees only
+  read-only `/usr` and `/etc`, the read-only command runtime, a fresh `/proc`
+  and `/dev`, a private `/tmp` and its own worker folder. The home directory
+  and other host files are not visible. `PYTHONPATH` entries outside the
+  bound runtimes stop resolving. Other host processes are not visible.
+- **No lingering daemons.** `run_command` can no longer leave a daemon
+  running after it returns: the command's pid namespace ends with it.
 - **Residual risks:**
   - a pre-existing hard-link alias of a READ_ONLY file, made outside Seraph,
     stays writable through that alias;
   - a protected path created on the host during a run is invisible inside
     that run;
   - correctness depends on `agent_protected_paths()` declaring every
-    protected name.
+    protected name;
+  - `/etc` is visible read-only, including anything world-readable there;
+  - `start_process` shares the host network: internet and LAN egress, cloud
+    metadata endpoints, localhost services including Seraph's API (operator
+    authority in no-login mode) and abstract Unix sockets such as X11's,
+    tracked by [#1130](https://github.com/seraph-quest/seraph/issues/1130);
+  - a refusal that only appears between an approval's admission and the
+    launch (see above) consumes that approval.
 - **Follow-ups:** agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS Seatbelt adapter
   ([#1129](https://github.com/seraph-quest/seraph/issues/1129)), and a network policy for

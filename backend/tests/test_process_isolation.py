@@ -633,6 +633,11 @@ def test_start_process_outlives_its_short_lived_launching_thread(workspace, monk
         os.close(reader)
 
 
+# Liveness watchdog only (no decision rests on it): a stand-in backend imports the
+# backend and runs the host probe (two bwrap runs and a probe anchor) before it is
+# ready, which under the stress lane's CPU contention can exceed the default 30 s.
+_STAND_IN_READY_WATCHDOG = 180.0
+
 _BACKEND_STAND_IN = """
 import json, os, signal, sys
 from config.settings import settings
@@ -662,7 +667,7 @@ def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
         [sys.executable, "-c", _BACKEND_STAND_IN, str(workspace), relative, str(ready.child_fd)],
         ready=ready, cwd=str(Path(__file__).resolve().parents[1]),
     )
-    ready.wait()
+    ready.wait(watchdog_seconds=_STAND_IN_READY_WATCHDOG)
     reader = _liveness(workspace)
     # #1130: the agent network's anchor is forked on the same launcher thread.
     anchor = os.pidfd_open(json.loads((workspace / "notes" / "anchor.json").read_text())["anchor"])
@@ -707,7 +712,7 @@ def test_the_anchor_dies_with_its_backend_even_while_its_pipe_stays_open(workspa
     ready = spawned.ready_pipe()
     backend = spawned.popen([sys.executable, "-c", _ANCHOR_STAND_IN, str(workspace), str(ready.child_fd)],
                             ready=ready, cwd=str(Path(__file__).resolve().parents[1]))
-    ready.wait()
+    ready.wait(watchdog_seconds=_STAND_IN_READY_WATCHDOG)
     pids = json.loads((workspace / "anchor.json").read_text())
     anchor, holder = os.pidfd_open(pids["anchor"]), os.pidfd_open(pids["holder"])
     try:

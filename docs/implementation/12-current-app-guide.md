@@ -3063,15 +3063,19 @@ the operator until one is (Slack is #1310).
   (`sender._visible_text`), else `connector_draft_invalid`. Allowed: letters,
   numbers, punctuation and symbols, the plain space, tab, line feed and CR LF;
   combining marks only right after a letter or number, at most two in a row;
-  U+FE0E/FE0F only right after a visible character; the zero-width joiner only
+  U+FE0E/FE0F only right after a pictographic character, and U+FE0F after 0-9,
+  `#` or `*` only when the keycap U+20E3 follows; the zero-width joiner only
   between two pictographic characters (the left one may carry one U+FE0F or a
-  skin tone); skin-tone modifiers only after a pictographic character;
-  regional indicators only in pairs. Everything else is refused, including
-  other spaces (no-break, em), invisible marks (U+034F, Khmer U+17B4/17B5,
-  Mongolian U+180B to U+180F, every variation selector elsewhere), the Hangul
-  fillers, U+2800, tags, controls and format characters, and a space or tab
-  at the end of a line. Python has no Extended_Pictographic property, so a
-  small documented range table stands in for it.
+  skin tone), at most seven parts; skin-tone modifiers only after a
+  pictographic character; regional indicators only in pairs. Everything else
+  is refused, including other spaces (no-break, em), every
+  Default_Ignorable_Code_Point (Unicode 15.1 table in the code), U+16FE4,
+  U+2D7F, U+1D159, the Hangul fillers, U+2800, controls and format
+  characters, and a space or tab at the end of a line. Python has no
+  Extended_Pictographic property, so a small documented range table stands
+  in for it. Known residual, about one bit per visible emoji: an optional
+  joiner between two emoji that do not form one glyph, and a redundant
+  U+FE0F after an emoji that already shows as emoji.
   Address-like payload field names (`recipient`, `to`, `cc`, `bcc`, `email`,
   `user`, `thread`, any `*_id`) must be declared targets, which a manifest
   cannot do, so they are refused.

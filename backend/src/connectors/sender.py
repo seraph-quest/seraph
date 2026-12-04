@@ -278,14 +278,15 @@ def _checked_draft_request(request: Any) -> DraftRequest:
 #   tab, line feed, and carriage return only as part of CR LF. No other space or control.
 # * Combining marks (Mn, Mc, Me) only directly after a letter or number, at most two in a row
 #   (accents in decomposed form, e + U+0301). Never the invisible marks below.
-# * U+FE0E / U+FE0F only directly after a visible base character (letter, number, punctuation
-#   or symbol), never after a joiner, another selector or a mark.
+# * U+FE0E / U+FE0F only directly after a pictographic character, and U+FE0F after 0-9, # or *
+#   only when the keycap U+20E3 follows. Never after a letter, a joiner, another selector or a mark.
 # * U+200D (zero-width joiner) only between two pictographic characters; the left one may carry
 #   one U+FE0F or one skin-tone modifier (as in a heart on fire, or a family with skin tones).
 # * Skin-tone modifiers U+1F3FB..U+1F3FF only directly after a pictographic character.
 # * Regional indicators U+1F1E6..U+1F1FF only in pairs (flags).
-# * Refused even though their category would pass: the Hangul fillers and the blank Braille
-#   pattern (they render as nothing), and the tag characters.
+# * Refused even though their category would pass: every Default_Ignorable_Code_Point (table
+#   below), the Hangul fillers, the blank Braille pattern and a few other blank characters.
+# * A ZWJ sequence has at most seven parts.
 # * No space or tab at the end of a line: the approve view renders it as nothing, so it could
 #   carry data unseen.
 #
@@ -314,25 +315,57 @@ _SKIN_TONES = range(0x1F3FB, 0x1F400)
 _REGIONAL = range(0x1F1E6, 0x1F200)
 # Letters and symbols by category that render as nothing.
 _BLANK = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
+# Unicode Default_Ignorable_Code_Point (DerivedCoreProperties.txt, Unicode 15.1.0): characters
+# that render as nothing. All are refused, except where a rule above allows one exactly
+# (U+200D between pictographs, U+FE0E/FE0F after a pictograph or in a keycap).
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+    (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
+    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
+# Further characters that render as nothing but are not Default_Ignorable (review of #1411):
+# U+16FE4 (Khitan small script filler), U+2D7F (Tifinagh consonant joiner) and U+1D159
+# (musical symbol null notehead).
+_ALSO_INVISIBLE = frozenset({0x16FE4, 0x2D7F, 0x1D159})
 MAX_MARKS = 2
+# A ZWJ sequence (pictograph, joiner, pictograph...) has at most this many parts.
+MAX_ZWJ_PARTS = 7
+_KEYCAP_BASES = frozenset(map(ord, "0123456789#*"))
+_KEYCAP = 0x20E3
 
 
 def _pictographic(point: int) -> bool:
     return any(low <= point <= high for low, high in _PICTOGRAPHIC)
 
 
+def _ignorable(point: int) -> bool:
+    return point in _ALSO_INVISIBLE or any(low <= point <= high for low, high in _DEFAULT_IGNORABLE)
+
+
 def _visible_text(value: str) -> bool:
-    """True when every character of ``value`` is one the operator can see (the allowlist above)."""
+    """True when every character of ``value`` is one the operator can see (the allowlist above).
+
+    Residual, by design: an optional U+200D between two emoji that do not form one glyph, and a
+    redundant U+FE0F after an emoji that already shows as emoji, are visible-text no-ops and can
+    carry about one bit per visible emoji. Everything else hidden is refused.
+    """
     import unicodedata
-    previous = None  # what came before: "base", "pict", "symbol", "mark", "selector", "zwj", "tone", "space", "line"
+    # What came before: "base", "pict", "symbol", "mark", "selector", "keycap_selector", "zwj",
+    # "tone", "space", "line".
+    previous = None
+    previous_point = None
     selector_on_pict = False
     marks = 0
+    zwj_parts = 0
     open_flag = False
     length = len(value)
     for index, char in enumerate(value):
         point = ord(char)
         if open_flag and point not in _REGIONAL:
             return False  # a lone regional indicator
+        if previous == "keycap_selector" and point != _KEYCAP:
+            return False  # U+FE0F after 0-9, # or * belongs to a keycap only
         if char == "\n" or char == "\r":
             if previous == "space":
                 return False  # trailing space or tab before a line break
@@ -344,47 +377,62 @@ def _visible_text(value: str) -> bool:
             previous, marks = "space", 0
             continue
         if point in _SELECTORS:
-            if previous not in {"base", "pict", "symbol"}:
-                return False
-            selector_on_pict = previous == "pict" and point == 0xFE0F
-            previous, marks = "selector", 0
-            continue
+            if previous == "pict":
+                selector_on_pict = point == 0xFE0F
+                previous, marks = "selector", 0
+                continue
+            if point == 0xFE0F and previous_point in _KEYCAP_BASES and previous == "base_keycap":
+                previous, marks = "keycap_selector", 0
+                previous_point = point
+                continue
+            return False  # after a letter, digit, mark, joiner or another selector
+        if point == _KEYCAP:
+            if previous == "keycap_selector" or (previous == "base_keycap" and previous_point in _KEYCAP_BASES):
+                previous, marks, previous_point = "symbol", 0, point
+                continue
+            return False
         if point == _ZWJ:
             left = previous in {"pict", "tone"} or (previous == "selector" and selector_on_pict)
             if not left or index + 1 >= length or not _pictographic(ord(value[index + 1])):
                 return False
-            previous, marks = "zwj", 0
+            if zwj_parts >= MAX_ZWJ_PARTS:
+                return False
+            previous, marks, previous_point = "zwj", 0, point
             continue
         if point in _SKIN_TONES:
             if previous != "pict":
                 return False
-            previous, marks = "tone", 0
+            previous, marks, previous_point = "tone", 0, point
             continue
         if point in _REGIONAL:
             open_flag = not open_flag
-            previous, marks = "symbol", 0
+            previous, marks, previous_point = "symbol", 0, point
             continue
-        if point in _BLANK:
+        if point in _BLANK or _ignorable(point):
             return False
         category = unicodedata.category(char)
         if category[0] == "M":
-            # Never the invisible marks: U+034F, the Khmer U+17B4/17B5, the Mongolian free
-            # variation selectors (U+180B..180F) and every variation selector.
-            if (point in {0x034F, 0x17B4, 0x17B5} or 0x180B <= point <= 0x180F or 0xFE00 <= point <= 0xFE0F
-                    or 0xE0100 <= point <= 0xE01EF):
+            if previous not in {"base", "base_keycap", "mark"} or marks >= MAX_MARKS:
                 return False
-            if previous not in {"base", "mark"} or marks >= MAX_MARKS:
-                return False
-            previous, marks = "mark", marks + 1
+            previous, marks, previous_point = "mark", marks + 1, point
             continue
-        if category[0] in {"L", "N"}:
-            previous, marks = "base", 0
+        if category[0] in {"L", "N"} or point in _KEYCAP_BASES:
+            # "base_keycap": a digit, # or * that may start a keycap (it is also a plain base).
+            previous = "base_keycap" if point in _KEYCAP_BASES else "base"
+            marks, previous_point = 0, point
             continue
         if category[0] in {"P", "S"}:
-            previous, marks = ("pict" if _pictographic(point) else "symbol"), 0
+            if _pictographic(point):
+                zwj_parts = zwj_parts + 1 if previous == "zwj" else 1
+                if zwj_parts > MAX_ZWJ_PARTS:
+                    return False
+                previous = "pict"
+            else:
+                previous = "symbol"
+            marks, previous_point = 0, point
             continue
-        return False  # other spaces, controls, format characters, tags, private use, unassigned
-    return not open_flag and previous != "space"  # no lone flag half, no trailing space or tab
+        return False  # other spaces, controls, format characters, private use, unassigned
+    return not open_flag and previous not in {"space", "keycap_selector"}
 
 
 def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:

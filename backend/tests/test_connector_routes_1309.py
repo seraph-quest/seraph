@@ -636,3 +636,34 @@ async def test_the_payload_allowlist_keeps_ordinary_text_and_emoji(client, compo
     }
     for key, text_value in accepted.items():
         assert (await _draft(client, connection, grant, key=key, text=text_value))["status"] == "accepted", key
+
+
+KEYCAP = chr(0x20E3)
+DEFAULT_IGNORABLE_SAMPLES = (0x00AD, 0x061C, 0x200B, 0x200E, 0x202A, 0x2060, 0x2064, 0xFEFF, 0xFFF0, 0x1BCA0,
+                             0x1D173, 0xE0001, 0xE0FFF)
+
+
+@pytest.mark.parametrize("text_value", [
+    "Ship it" + VS16, "Ship it" + VS15, "Order 12" + VS16 + " now", "7" + VS16,   # selectors after letters or digits
+    "x" + VS16 + KEYCAP,                                                        # a keycap needs 0-9, # or *
+    *("Ship" + chr(point) + "it" for point in (*DEFAULT_IGNORABLE_SAMPLES, 0x16FE4, 0x2D7F, 0x1D159)),
+    ZWJ.join([chr(0x1F600)] * 8),                                               # a ZWJ sequence of eight parts
+])
+async def test_selectors_need_a_pictograph_and_ignorable_characters_are_refused(client, composed, api, text_value):
+    """Review of #1411: no hidden bits in selectors after letters, nor in Default_Ignorable characters."""
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    response = await client.post(f"/api/connectors/connections/{connection['connection_id']}/drafts", json={
+        "capability_id": DRAFT, "grant_id": grant["grant_id"], "expected_connection_revision": connection["revision"],
+        "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
+        "request_key": "selectors"}, headers=ORIGIN)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
+
+
+async def test_keycaps_and_seven_part_sequences_are_accepted(client, composed, api):
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    accepted = {"keycap-one": "Step 1" + VS16 + KEYCAP, "keycap-hash": "#" + VS16 + KEYCAP,
+                "seven": ZWJ.join([chr(0x1F600)] * 7)}
+    for key, text_value in accepted.items():
+        assert (await _draft(client, connection, grant, key=key, text=text_value))["status"] == "accepted", key

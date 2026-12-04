@@ -184,9 +184,7 @@ def main() -> None:
     _serve_tcp(loopback, b"host-loopback")
     service_port, loopback_port = every_address.getsockname()[1], loopback.getsockname()[1]
 
-    from config.settings import settings
-
-    settings.workspace_dir = spec["workspace"]
+    # The workspace comes in as WORKSPACE_DIR (set by the test for this process only).
     from src.tools.process_tools import process_runtime_manager, process_sandbox_report
 
     report = process_sandbox_report()

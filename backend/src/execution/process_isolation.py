@@ -1492,23 +1492,31 @@ class AgentNetwork:
             else:
                 ready, _, _ = select.select(watched, [], [])
             if self.pasta_pidfd is not None and self.pasta_pidfd in ready:
-                diagnostic = self._pasta_diagnostic()
-                raise AgentNetworkFailed(diagnostic or "pasta exited", egress=classify_pasta_failure(diagnostic))
+                lines = self._pasta_diagnostic()
+                raise AgentNetworkFailed((lines[-1] if lines else "pasta exited")[:240],
+                                         egress=classify_pasta_failure("\n".join(lines)))
             if out_read in ready:
                 chunk = os.read(out_read, 512)
                 if not chunk:
                     return buffer
                 buffer += chunk
 
-    def _pasta_diagnostic(self) -> str:
-        """pasta's last stderr line, after it exited (reaped here: pasta belongs to this network)."""
+    def _pasta_diagnostic(self) -> list[str]:
+        """pasta's stderr lines after it exited (reaped here: pasta belongs to this network).
+
+        pasta also logs to syslog; without one it adds "Failed to send ... to
+        syslog" lines, which are dropped.
+        """
         if self.pasta is None or self.pasta_stderr_fd is None:
-            return ""
+            return []
         try:
             self.pasta.wait()
+            os.lseek(self.pasta_stderr_fd, 0, os.SEEK_SET)
+            text = os.read(self.pasta_stderr_fd, 65536).decode(errors="replace")
         except OSError:
-            return ""
-        return _last_line(self.pasta_stderr_fd)
+            return []
+        return [line.strip() for line in text.splitlines()
+                if line.strip() and not (line.startswith("Failed to send") and "syslog" in line)]
 
     def alive(self) -> bool:
         """Whether the anchor (and pasta, in internet mode) still runs: seen at a launch, no watcher, no clock."""

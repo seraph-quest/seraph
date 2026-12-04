@@ -555,7 +555,7 @@ def test_internet_reaches_a_public_stand_in_and_nothing_local(internet_workspace
     completed = subprocess.run(
         [unshare, "--user", "--map-root-user", "--net", "--mount", sys.executable, "-m",
          "tests.support.agent_egress_world", json.dumps({"workspace": str(workspace)})],
-        cwd=str(_BACKEND), capture_output=True, text=True)
+        cwd=str(_BACKEND), capture_output=True, text=True, env={**os.environ, "WORKSPACE_DIR": str(workspace)})
     assert completed.returncode == 0, completed.stderr[-4000:]
     world = json.loads(completed.stdout.strip().splitlines()[-1])
     assert world["report"]["agent_network"]["egress"] == "pasta", world["report"]

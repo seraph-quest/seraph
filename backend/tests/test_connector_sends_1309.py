@@ -26,7 +26,7 @@ from src.connectors.manifest import ConnectorProviderEntry
 from src.connectors.runner import ReadRequest, ReadResult, job_id_for as read_job_id_for, run_read
 from src.connectors.sdk import ConnectorBinding, ConnectorRefused, ConnectorRequest, ConnectorResponse, OAuthEndpoints
 from src.connectors.sender import (APPROVAL_TOOL, Draft, DraftRequest, SendReceipt, approval_id_for, create_draft,
-                                   discard_draft, effect_id_for, job_id_for, payload_digest, readback_send,
+                                   discard_draft, draft_payload, effect_id_for, job_id_for, payload_digest, readback_send,
                                    send_draft)
 from src.connectors.store import ConnectorOwner
 from src.db.engine import get_session
@@ -121,7 +121,7 @@ class FakeSender:
         content = request.content
         payload = {"channel": content["channel"], "text": content["text"]}
         payload.update(content.get("extra", {}))
-        return Draft(payload, {"channel": [content["channel"]]})
+        return Draft(payload, {"channel": [content.get("readback_channel", content["channel"])]})
 
     async def send(self, ctx, intent):
         self.sends += 1
@@ -207,8 +207,10 @@ async def _setup(api: FakeAPI, *, channels=("C1", "C2")) -> tuple[dict, dict]:
 
 
 def _draft_request(connection, grant, *, key="draft-1", channel="C1", text="Ship it on Friday.", extra=None,
-                   connection_revision=None, grant_revision=None) -> DraftRequest:
+                   connection_revision=None, grant_revision=None, readback_channel=None) -> DraftRequest:
     content = {"channel": channel, "text": text}
+    if readback_channel is not None:
+        content["readback_channel"] = readback_channel
     if extra:
         content["extra"] = extra
     return DraftRequest(connection_id=connection["connection_id"], capability_id=DRAFT, grant_id=grant["grant_id"],
@@ -226,7 +228,9 @@ async def _send(api, sender, job_id):
 
 
 async def _approve(draft) -> None:
-    row = await approval_repository.resolve(draft.approval_id, "approved")
+    # The operator approves the exact payload they were shown: its digest comes back with the decision.
+    view = await draft_payload(OWNER, draft.job_id)
+    row = await approval_repository.resolve(draft.approval_id, "approved", expected_payload_digest=view.payload_digest)
     assert row.status == "approved"
 
 
@@ -319,6 +323,8 @@ DRAFT_REFUSALS = {
     "readback_outside_grant": "connector_selectors_outside_grant",
     "stale_connection_revision": "connector_connection_changed",
     "payload_field_not_declared": "connector_draft_invalid",
+    # Review of #1406 (S2): the post would go to C9 while its readback watches the granted C1.
+    "payload_target_outside_grant": "connector_payload_outside_grant",
 }
 
 
@@ -342,6 +348,8 @@ async def test_every_draft_refusal_leaves_no_job_approval_or_key(case, db, api, 
         request = _draft_request(connection, grant, connection_revision=1)
     elif case == "payload_field_not_declared":
         request = _draft_request(connection, grant, extra={"attachments": "x"})
+    elif case == "payload_target_outside_grant":
+        request = _draft_request(connection, grant, channel="C9", readback_channel="C1")
     before, calls = await _counts(), len(api.calls)
     with pytest.raises(ConnectorRefused) as caught:
         await _draft(sender, request)
@@ -815,3 +823,81 @@ async def test_targeted_recovery_of_an_undispatched_send_settles_failed(db, api,
     with pytest.raises(ConnectorRefused):
         await task
     assert api.count("POST") == 0
+
+
+# ------------------------------------------------------------------ review of #1406
+
+async def test_a_connector_send_is_never_approved_blind(db, api, sender, package):
+    """S1: approving needs the digest of the exact payload the operator was shown; a refusal leaves it pending."""
+    from src.approval.repository import approval_decision_digest
+    connection, grant = await _setup(api)
+    draft = await _draft(sender, _draft_request(connection, grant))
+    view = await draft_payload(OWNER, draft.job_id)
+    assert view.payload == {"channel": "C1", "text": "Ship it on Friday."}
+    assert (view.payload_digest, view.approval_id) == (draft.payload_digest, draft.approval_id)
+    with pytest.raises(ConnectorRefused):
+        await draft_payload(ConnectorOwner("other", "s"), draft.job_id)
+    for given, code in ((None, "connector_send_payload_digest_required"),
+                        ("0" * 64, "connector_send_payload_digest_mismatch")):
+        with pytest.raises(ValueError) as caught:
+            await approval_repository.resolve(draft.approval_id, "approved", expected_payload_digest=given)
+        assert str(caught.value) == code
+        row = await _approval(draft.approval_id)
+        async with get_session() as session:
+            with pytest.raises(ValueError) as caught:
+                await approval_repository.resolve_exact_in_session(
+                    session, draft.approval_id, "approved", expected_digest=approval_decision_digest(row),
+                    expected_payload_digest=given)
+        assert str(caught.value) == code
+        assert (await _approval(draft.approval_id)).status == "pending"
+    with pytest.raises(ConnectorRefused) as refused:
+        await _send(api, sender, draft.job_id)
+    assert refused.value.code == "connector_send_not_approved" and api.count("POST") == 0
+    async with get_session() as session:
+        row = await session.get(ApprovalRequest, draft.approval_id)
+        resolved = await approval_repository.resolve_exact_in_session(
+            session, draft.approval_id, "approved", expected_digest=approval_decision_digest(row),
+            expected_payload_digest=view.payload_digest)
+        assert resolved.status == "approved"
+    assert (await _send(api, sender, draft.job_id)).status == "succeeded"
+
+
+async def test_the_generic_approve_route_refuses_a_blind_connector_send(client):
+    """S1 at the route: without the payload digest, or with another one, the approval stays pending."""
+    request = await approval_repository.get_or_create_pending(
+        session_id="test-auth-bypass", tool_name=APPROVAL_TOOL, risk_level="high", summary="Send?",
+        fingerprint="f" * 64, details={"payload_digest": "d" * 64})
+    resp = await client.post(f"/api/approvals/{request.id}/approve")
+    assert resp.status_code == 409 and resp.json()["detail"]["code"] == "connector_send_payload_digest_required"
+    resp = await client.post(f"/api/approvals/{request.id}/approve", json={"payload_digest": "e" * 64})
+    assert resp.status_code == 409 and resp.json()["detail"]["code"] == "connector_send_payload_digest_mismatch"
+    assert (await _approval(request.id)).status == "pending"
+    resp = await client.post(f"/api/approvals/{request.id}/approve", json={"payload_digest": "d" * 64})
+    assert resp.status_code == 200 and resp.json()["status"] == "approved"
+
+
+@pytest.mark.parametrize("change", ["cancelled", "failed", "blocked", "reconcile"])
+async def test_an_uncertain_send_cannot_be_hidden_by_a_generic_transition(change, db, api, sender, package):
+    """S4: outside the sender, no cancel, fail, block or reconciliation takes a send out of unknown."""
+    from src.workflows.job_runtime import DurableJobTransitionError
+    connection, grant, draft = await _approved_draft(api, sender)
+    api.post_fault = "before"
+    assert (await _send(api, sender, draft.job_id)).status == "unknown_external_effect"
+    run = await _run(draft.job_id)
+    effect = _effect(run)
+    # Otherwise a well-formed receipt for exactly this effect: only the connector guard refuses it.
+    with pytest.raises(DurableJobTransitionError, match="resolved only by its readback"):
+        if change == "reconcile":
+            await durable_job_repository.reconcile_external_effect(
+                draft.job_id, owner_kind="user", owner_principal_id=OWNER.principal_id,
+                reconciliation_receipt={"effect_id": effect["effect_id"], "status": "read_back",
+                                        "effect_type": "connector_send", "outcome": "not_applied",
+                                        "target_path": effect["target_path"],
+                                        "target_digest": effect["target_digest"]},
+                target_status="cancelled")
+        else:
+            await durable_job_repository.transition_job(draft.job_id, change, expected_revision=run.revision,
+                                                        reason="operator")
+    after = await _run(draft.job_id)
+    assert (after.status, after.revision, _effect(after)["status"]) == ("unknown_external_effect", run.revision,
+                                                                         "unknown")

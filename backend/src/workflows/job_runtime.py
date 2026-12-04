@@ -3882,6 +3882,13 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 raise DurableJobTransitionError(
                     "approved send resume requires its capability admission"
                 )
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND and current == "unknown_external_effect":
+                # #1309 slice 4: an uncertain connector send leaves that state only through its
+                # readback (``connectors.sender.readback_send``); no generic cancel, block or fail
+                # may hide that it may have been sent.
+                raise DurableJobTransitionError(
+                    "an uncertain connector send is resolved only by its readback"
+                )
             if to_status == "queued" and run.job_kind == CONNECTOR_SEND_JOB_KIND and queue_authority_check is None:
                 # #1309 slice 4: a connector send is queued only by ``connectors.sender``, whose check
                 # consumes the exact approval, claims the send-once intent and asks the connectors seam
@@ -8195,6 +8202,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 session_id=getattr(run, "session_id", None),
                 authority=getattr(run, "declared_authority_json", None),
             )
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+                # #1309 slice 4: likewise no generic reconciliation hides an uncertain connector send.
+                raise DurableJobTransitionError(
+                    "an uncertain connector send is resolved only by its readback"
+                )
             effects = _effect_ledger_or_raise(run.effect_receipts_json)
             can_reconcile_failed = run.status == "failed" and _job_has_unsafe_effects(effects)
             can_reconcile_blocked = run.status == "blocked" and _job_has_unsafe_effects(effects)

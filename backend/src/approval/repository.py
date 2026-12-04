@@ -448,9 +448,26 @@ def _select_exact_approval_rows(
     ]
 
 
+# #1309 slice 4: a connector send approval is decided only by a caller that showed the
+# operator the exact payload and passes its digest back (no blind approvals).
+CONNECTOR_SEND_TOOL = "connector.send"
+
+
+def _check_connector_send_decision(row: ApprovalRequest, decision: str, expected_payload_digest: str | None) -> None:
+    """Refuse approving a connector send without the exact payload digest the operator was shown."""
+    if decision != "approved" or row.tool_name != CONNECTOR_SEND_TOOL:
+        return
+    if not isinstance(expected_payload_digest, str) or not expected_payload_digest:
+        raise ValueError("connector_send_payload_digest_required")
+    bound = _approval_details(row).get("payload_digest")
+    if not isinstance(bound, str) or not hmac.compare_digest(bound, expected_payload_digest):
+        raise ValueError("connector_send_payload_digest_mismatch")
+
+
 class ApprovalRepository:
     async def resolve_exact_in_session(
         self, db, approval_id: str, decision: str, *, expected_digest: str,
+        expected_payload_digest: str | None = None,
     ) -> ApprovalRequest | None:
         """Resolve the exact inspected approval in the caller's writer transaction.
 
@@ -467,6 +484,7 @@ class ApprovalRepository:
             raise ValueError("approval_binding_changed")
         if row.status != "pending":
             return row
+        _check_connector_send_decision(row, decision, expected_payload_digest)
         now = get_clock().now(timezone.utc)
         state = "expired" if _approval_is_expired(row.expires_at, now=now) else decision
         transition = await db.execute(update(ApprovalRequest)
@@ -511,7 +529,8 @@ class ApprovalRepository:
         return consumed.rowcount == 1
 
     async def resolve_exact(self, approval_id: str, decision: str, *, expected_digest: str,
-                            owner_principal_id: str, operator_session_id: str):
+                            owner_principal_id: str, operator_session_id: str,
+                            expected_payload_digest: str | None = None):
         from src.work_board.repository import _begin_sqlite_immediate
         from src.auth.service import authenticate_principal, AuthFailure
         async with get_session() as db:
@@ -523,7 +542,8 @@ class ApprovalRepository:
             if operator.session_id != operator_session_id:
                 raise ValueError("approval_authority_changed")
             row = await self.resolve_exact_in_session(db, approval_id, decision,
-                                                     expected_digest=expected_digest)
+                                                     expected_digest=expected_digest,
+                                                     expected_payload_digest=expected_payload_digest)
             if row is not None:
                 db.expunge(row)
             return row
@@ -920,7 +940,8 @@ class ApprovalRepository:
             db.expunge(request)
             return request
 
-    async def resolve(self, approval_id: str, decision: str) -> ApprovalRequest | None:
+    async def resolve(self, approval_id: str, decision: str, *,
+                      expected_payload_digest: str | None = None) -> ApprovalRequest | None:
         async with get_session() as db:
             result = await db.execute(
                 select(ApprovalRequest).where(ApprovalRequest.id == approval_id)
@@ -931,6 +952,7 @@ class ApprovalRepository:
             if request.status != "pending":
                 db.expunge(request)
                 return request
+            _check_connector_send_decision(request, decision, expected_payload_digest)
             now = get_clock().now(timezone.utc)
             if _approval_is_expired(request.expires_at, now=now):
                 transition = await db.execute(

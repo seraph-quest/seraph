@@ -2784,7 +2784,18 @@ route or UI calls them).
   the connectors seam. A refusal leaves no job, approval or key. The draft
   stays local (design question 11): the job waits `accepted`. Changing one
   character makes a new draft, digest and approval. `discard_draft` cancels
-  it and denies its approval.
+  it and denies its approval. Every payload field named like an item selector
+  (`channel`, `label`, `conversation`, `calendar`, `repository`) must be one
+  of the readback selectors, so a send can only target what the grant covers
+  (`connector_payload_outside_grant`).
+- **No blind approvals:** `draft_payload` decrypts a draft's exact payload for
+  its owner. Approving a `connector.send` approval, through
+  `approval_repository.resolve`, `resolve_exact` or the generic
+  `POST /api/approvals/{id}/approve` (body `{"payload_digest": ...}`), needs
+  the digest of that payload; without it the decision is refused
+  (`connector_send_payload_digest_required`, or `..._mismatch`) and the
+  approval stays pending. The Accounts surface (slice 5) shows the payload and
+  passes its digest.
 - **Admission of the send:** `send_draft` queues the job (accepted ->
   queued) with a `queue_authority_check` that re-checks the binding,
   connection, grant and the sealed payload's digest, consumes the approval
@@ -2811,7 +2822,10 @@ route or UI calls them).
   provider answers `effect_observed`. If observed, the send job becomes
   `succeeded` inside the read's own adoption transaction; otherwise the
   observation is appended and the job stays `unknown_external_effect` for the
-  operator. `send_draft` runs it once after an unknown outcome.
+  operator. `send_draft` runs it once after an unknown outcome. No generic
+  transition (cancel, fail, block) or `reconcile_external_effect` takes a
+  send out of `unknown_external_effect`, so an uncertain send cannot be
+  hidden.
 - **Recovery:** a taken-over send whose intent was never `dispatched` made no
   contact and settles `failed` (`stale_lease_connector_send_not_contacted`,
   intent `not_sent`); a `dispatched` one settles `unknown_external_effect` and

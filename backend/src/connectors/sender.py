@@ -19,9 +19,16 @@ ledger entry is the send-once intent (design question 5).
    capability, connection and grant revisions, manifest digest) and, **last**,
    asks the connectors seam. A refusal leaves no job, approval, key or contact.
    The job stays ``accepted``: that is the draft. The approval has no expiry.
-2. **Approval.** The operator approves the exact payload through the normal
-   approval decision (``approval_repository``). Changing one character is a
-   new draft, a new digest and a new approval.
+2. **Approval, never blind.** ``draft_payload`` decrypts the exact payload
+   for the owner to read. Approving a ``connector.send`` approval through any
+   ``approval_repository`` decision (and so the generic approve route) needs
+   that payload's digest back (``expected_payload_digest``); without it, or
+   with another one, the approval stays pending. Denying needs nothing.
+   Changing one character is a new draft, a new digest and a new approval.
+   Every payload field named like an item selector (for example ``channel``)
+   must be one of the readback selectors, which the grant covers
+   (``connector_payload_outside_grant``), at draft time and again at send
+   admission.
 3. **Admission of the send** (``send_draft``). The accepted -> queued
    transition (``transition_job``'s ``queue_authority_check``, one writer
    transaction) re-checks the binding, connection, grant and payload digest,
@@ -47,7 +54,8 @@ ledger entry is the send-once intent (design question 5).
    ``send-readback:<job>``, so it runs once). If the provider observes the
    effect, the send job becomes ``succeeded`` in the read's own adoption
    transaction; otherwise the observation is appended and the job stays
-   ``unknown_external_effect`` for the operator.
+   ``unknown_external_effect`` for the operator. No generic transition or
+   reconciliation takes a send out of ``unknown_external_effect``.
 
 A crash after the intent but before the dispatch mark never sent anything:
 boot recovery settles such a running job ``failed`` (intent ``not_sent``),
@@ -72,7 +80,7 @@ import uuid
 from src.utils.clock import get_clock
 
 from .credentials import CredentialHandle, refusal_for
-from .grants import canonical_selectors, grant_refusal, load_grant, within
+from .grants import ITEM_SELECTORS, canonical_selectors, grant_refusal, load_grant, within
 from .runner import EffectProbe, ReadRequest, _binding_for, job_id_for as read_job_id_for, run_read
 from .sdk import ConnectorBinding, ConnectorRefused, ConnectorTransport, OAuthEndpoints, resolve_binding
 from .store import ConnectorOwner, begin_write, load_row, now
@@ -273,6 +281,20 @@ def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
     return checked
 
 
+def _payload_within(payload: Mapping[str, Any], readback_selectors: Mapping[str, Any]) -> None:
+    """Where the payload goes must be inside what the readback (and so the grant) covers.
+
+    Every payload field named like an item selector (``channel``, ``label``,
+    ``conversation``, ``calendar``, ``repository``) must be one of the draft's
+    readback selector values; the readback selectors are in turn checked
+    against the grant inside the admitting transaction. A payload aimed at a
+    place the operator never granted is refused (``connector_payload_outside_grant``).
+    """
+    for name, value in payload.items():
+        if name in ITEM_SELECTORS and (name not in readback_selectors or value not in readback_selectors[name]):
+            raise ConnectorRefused("connector_payload_outside_grant")
+
+
 def _effects(run: Any) -> list[dict[str, Any]]:
     try:
         value = json.loads(run.effect_receipts_json or "[]")
@@ -401,6 +423,7 @@ async def create_draft(owner: ConnectorOwner, connector_id: str, request: DraftR
         raise ConnectorRefused("connector_draft_invalid")
     payload = _checked_payload(send_capability, draft.payload)
     readback_selectors = canonical_selectors(readback_capability, draft.readback_selectors)
+    _payload_within(payload, readback_selectors)
     digest = payload_digest(connector_id, send_capability.capability_id, payload)
 
     job_id = job_id_for(owner, request.connection_id, request.request_key)
@@ -496,6 +519,38 @@ async def _cancel_unsent_in(db: Any, run: Any, reason: str) -> bool:
     return cancelled
 
 
+@dataclass(frozen=True)
+class DraftView:
+    """What an approve surface shows the operator: the exact payload and the digest it must pass back."""
+    job_id: str
+    approval_id: str
+    capability_id: str
+    payload_digest: str
+    payload: Mapping[str, Any] = field(repr=False)
+
+
+async def draft_payload(owner: ConnectorOwner, job_id: str) -> DraftView:
+    """Decrypt one owned draft's exact payload for display (no blind approvals); contacts nothing.
+
+    The approve decision for a ``connector.send`` approval must carry this
+    ``payload_digest`` (``approval_repository.resolve*``'s
+    ``expected_payload_digest``), so the operator approves only what was shown.
+    Refuses another owner's job (``connector_send_not_found``) and a draft
+    whose key Disconnect shredded (``connector_credential_revoked``).
+    """
+    from src.db.engine import get_session
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, cipher = _state(run)
+        row = await load_row(db, inputs["connection_id"])
+        if row is None or row.owner_principal_id != owner.principal_id:
+            raise ConnectorRefused("connector_send_not_found")
+        payload = await _payload_in(db, owner, row, job_id, cipher, inputs)
+    return DraftView(job_id, inputs["approval_id"], inputs["capability_id"], inputs["payload_digest"], payload)
+
+
 async def discard_draft(owner: ConnectorOwner, job_id: str) -> SendOutcome:
     """The operator drops a draft that was not sent; its approval is denied unspent. Contacts nothing."""
     from src.db.engine import get_session
@@ -561,7 +616,8 @@ async def _admit_send(owner: ConnectorOwner, connector_id: str, binding: Connect
             code = _authority_refusal(row, grant, owner, binding, inputs)
         if code is not None:
             raise ConnectorRefused(code)
-        await _payload_in(db, owner, row, job_id, cipher, inputs)  # the sealed payload still has its digest
+        # The sealed payload still has its digest, and still aims inside the grant.
+        _payload_within(await _payload_in(db, owner, row, job_id, cipher, inputs), inputs["readback_selectors"])
         approval = await db.get(ApprovalRequest, inputs["approval_id"], populate_existing=True)
         if approval is None or approval.tool_name != APPROVAL_TOOL:
             raise ConnectorRefused("connector_send_approval_unavailable")
@@ -850,6 +906,6 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
 
 
 __all__ = ["APPROVAL_TOOL", "CAPABILITY_VERSION", "ClaimedIntent", "ConnectorSender", "Draft", "DraftContext",
-           "DraftOutcome", "DraftRequest", "JOB_KIND", "JOB_LEASE_SECONDS", "SendContext", "SendOutcome",
+           "DraftOutcome", "DraftRequest", "DraftView", "JOB_KIND", "JOB_LEASE_SECONDS", "SendContext", "SendOutcome",
            "SendReceipt", "approval_fingerprint", "approval_id_for", "cancel_connection_sends_in", "create_draft",
-           "discard_draft", "effect_id_for", "job_id_for", "payload_digest", "readback_send", "send_draft"]
+           "discard_draft", "draft_payload", "effect_id_for", "job_id_for", "payload_digest", "readback_send", "send_draft"]

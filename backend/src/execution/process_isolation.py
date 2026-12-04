@@ -753,53 +753,6 @@ def process_runtime(executables: Mapping[str, Path], *, interpreter: str | os.Pa
     return IsolationRuntime(Path(interpreter), tuple(sorted(paths)), identity)
 
 
-def workspace_venv_runtime_paths(cwd: Path, workspace_root: Path, *, forbidden_ancestors: Sequence[str],
-                                 forbidden_trees: Sequence[str]) -> tuple[Path, ...]:
-    """Base interpreters of workspace virtualenvs (uv/venv ``pyvenv.cfg``).
-
-    A workspace ``.venv`` symlinks to an interpreter outside the workspace;
-    its prefix is bound read-only when it is a real Python installation that
-    lies outside the forbidden trees, otherwise the launch is blocked
-    (``runtime_root_unsafe``).
-    """
-    candidates: list[Path] = []
-    current = Path(cwd)
-    while True:
-        candidates += [current / ".venv" / "pyvenv.cfg", current / "pyvenv.cfg"]
-        if current == workspace_root or workspace_root not in current.parents:
-            break
-        current = current.parent
-    paths: set[Path] = set()
-    for config in candidates:
-        try:
-            if config.is_symlink() or not config.is_file() or config.stat().st_size > 4096:
-                continue
-            lines = config.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
-        home = next((line.split("=", 1)[1].strip() for line in lines
-                     if line.split("=", 1)[0].strip() == "home" and "=" in line), "")
-        if not home.startswith("/"):
-            continue
-        bin_dir = Path(os.path.normpath(home))
-        if bin_dir == workspace_root or workspace_root in bin_dir.parents:
-            continue  # inside the workspace: already visible through the view
-        prefix = bin_dir.parent
-        libraries = _prefix_library_paths(prefix)
-        if not any((library / name / "os.py").is_file() for library in libraries if library.is_dir()
-                   for name in (os.listdir(library) if library.is_dir() else ()) if name.startswith("python3")):
-            continue  # not a Python installation
-        found: set[Path] = set(libraries)
-        for name in ("python3", "python"):
-            if (bin_dir / name).exists():
-                found.update(_executable_paths(bin_dir / name))
-        found = {path for path in found if not _under_usr(path)}
-        if runtime_root_problem(sorted(found), forbidden_ancestors=forbidden_ancestors, forbidden_trees=forbidden_trees):
-            raise blocked("runtime_root_unsafe")
-        paths.update(found)
-    return tuple(sorted(paths))
-
-
 # ------------------------------------------------------- command assembly
 
 @dataclass
@@ -844,7 +797,7 @@ def _runtime_args(runtime_paths: Iterable[Path]) -> list[str]:
 
 def sandbox_launch(target: Sequence[str], *, posture: ProcessIsolationPosture, runtime: IsolationRuntime,
                    view: WorkspaceView, cwd: Path, writable: Sequence[Path] = (), network: Literal["none", "host"],
-                   extra_runtime_paths: Sequence[Path] = (), bootstrap: Sequence[str] = ()) -> SandboxLaunch:
+                   bootstrap: Sequence[str] = ()) -> SandboxLaunch:
     """The argv (bootstrap -> bwrap -> guard -> target) and fds for one launch."""
     if not posture.isolated:
         raise blocked(posture.reason or "probe_failed")
@@ -862,7 +815,10 @@ def sandbox_launch(target: Sequence[str], *, posture: ProcessIsolationPosture, r
             args += ["--symlink", os.readlink("/" + name).lstrip("/"), "/" + name]
     args += ["--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev",
              "--size", str(SANDBOX_TMP_BYTES), "--tmpfs", "/tmp"]
-    args += _runtime_args([*runtime.read_only_paths, *extra_runtime_paths])
+    # Only the probed runtime is bound: never a path read from agent-writable
+    # state (#1399 review B1: a workspace .venv's pyvenv.cfg named arbitrary
+    # host files and sockets through its interpreter symlink).
+    args += _runtime_args(runtime.read_only_paths)
     for path in sorted({Path(os.path.normpath(item)) for item in writable}, key=lambda item: len(item.parts)):
         if _under_usr(path) or path == view.root or view.root in path.parents:
             raise ValueError("writable sandbox paths must lie outside /usr and the workspace")

@@ -398,44 +398,66 @@ def test_real_uv_and_npm_extension_installs_do_not_false_positive(workspace, tmp
     assert result["stdout"].split() == ["VALUE", "=", "1", str(errno.EROFS)]
 
 
-def test_workspace_venv_uses_its_external_interpreter_read_only(workspace):
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("uv is required to create a uv-managed workspace venv")
+def _fake_python_prefix(prefix: Path, target: Path) -> None:
+    """A prefix that passes for a Python installation whose ``bin/python3`` points at ``target``."""
+    (prefix / "lib" / "python3.12").mkdir(parents=True)
+    (prefix / "lib" / "python3.12" / "os.py").write_text("")
+    (prefix / "bin").mkdir()
+    (prefix / "bin" / "python3").symlink_to(target)
+
+
+def test_a_workspace_venv_never_binds_host_paths_into_the_sandbox(workspace, tmp_path_factory):
+    """#1399 review B1: an agent-written pyvenv.cfg must not name host paths for the sandbox.
+
+    Each fake prefix's ``bin/python3`` symlinks to a host file, a host
+    directory or a host Unix socket, and one prefix lives inside a writable
+    worker root (where a background command could plant it). None of them,
+    nor anything they point at, is bound into the next command.
+    """
+    import socket as socket_module
+
+    host = tmp_path_factory.mktemp("host-secrets").resolve()
+    (host / "token").write_text("s3cret")
+    (host / "dir").mkdir()
+    (host / "dir" / "inner").write_text("s3cret")
+    listener = socket_module.socket(socket_module.AF_UNIX)
+    listener.bind(str(host / "agent.sock"))
+    worker_prefix = process_tools_module._worker_runtime_root("planted") / "fake"
+    prefixes = {"file": host / "file-prefix", "dir": host / "dir-prefix", "socket": host / "socket-prefix",
+                "worker_root": worker_prefix}
+    targets = {"file": host / "token", "dir": host / "dir", "socket": host / "agent.sock",
+               "worker_root": host / "token"}
+    try:
+        for name, prefix in prefixes.items():
+            _fake_python_prefix(prefix, targets[name])
+            project = workspace / "projects" / f"venv-{name}"
+            (project / ".venv").mkdir(parents=True)
+            (project / ".venv" / "pyvenv.cfg").write_text(f"home = {prefix / 'bin'}\n")
+            result = _python(workspace, f"""
+                import json, os
+                print(json.dumps([os.path.lexists(path) for path in {[str(prefix), str(host)]!r}]))
+            """, cwd=f"projects/venv-{name}")
+            assert result["exit_code"] == 0, result
+            assert json.loads(result["stdout"]) == [False, False], f"{name}: a host path was bound"
+    finally:
+        listener.close()
+        process_tools_module._delete_runtime_dir(worker_prefix.parent)
+
+
+def test_a_venv_of_the_runtime_interpreter_runs_inside_the_view(workspace):
+    """A workspace venv works when its base interpreter is the bound runtime; nothing else is bound."""
     project = workspace / "projects" / "venv-app"
     project.mkdir(parents=True)
-    created = subprocess.run([uv, "venv", "--offline", "--no-config", str(project / ".venv")], capture_output=True,
-                             text=True)
-    if created.returncode != 0:
-        pytest.skip("no interpreter uv can use offline: " + created.stderr[-200:])
-    home = next(line.split("=", 1)[1].strip() for line in (project / ".venv" / "pyvenv.cfg").read_text().splitlines()
-                if line.startswith("home"))
+    created = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(project / ".venv")],
+                             capture_output=True, text=True)
+    assert created.returncode == 0, created.stderr
     result = _python(workspace, """
         import subprocess
-        completed = subprocess.run([".venv/bin/python", "-c", "import sys; print(sys.base_prefix)"],
+        completed = subprocess.run([".venv/bin/python", "-c", "import sys; print(sys.prefix != sys.base_prefix)"],
                                    capture_output=True, text=True)
-        print(completed.returncode, completed.stdout.strip())
+        print(completed.returncode, completed.stdout.strip(), completed.stderr.strip()[-200:])
     """, cwd="projects/venv-app")
-    code, base_prefix = result["stdout"].split()
-    assert code == "0" and str(Path(home).parent) == base_prefix
-
-
-def test_workspace_venv_inside_a_forbidden_tree_is_refused(tmp_path):
-    forbidden = tmp_path / "private"
-    install = forbidden / "python"
-    (install / "bin").mkdir(parents=True)
-    (install / "lib" / "python3.12").mkdir(parents=True)
-    (install / "lib" / "python3.12" / "os.py").write_text("")
-    (install / "bin" / "python3").write_text("")
-    workspace = tmp_path / "workspace"
-    (workspace / ".venv").mkdir(parents=True)
-    (workspace / ".venv" / "pyvenv.cfg").write_text(f"home = {install / 'bin'}\n")
-    with pytest.raises(process_isolation.ProcessIsolationBlocked, match="runtime_root_unsafe"):
-        process_isolation.workspace_venv_runtime_paths(workspace, workspace, forbidden_ancestors=(),
-                                                       forbidden_trees=(str(forbidden),))
-    found = process_isolation.workspace_venv_runtime_paths(workspace, workspace, forbidden_ancestors=(),
-                                                           forbidden_trees=())
-    assert install / "lib" in found
+    assert result["stdout"].split()[:2] == ["0", "True"], result
 
 
 def test_no_command_inherits_a_backend_descriptor(workspace):

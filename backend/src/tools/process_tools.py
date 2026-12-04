@@ -1344,11 +1344,10 @@ def _prepare_sandbox(
 ) -> _PreparedSandbox:
     """Build this launch's workspace view and argv (bootstrap -> bwrap -> guard -> target)."""
     root, protected, access_for = _sandbox_view_policy()
+    # Only the probed runtime is bound read-only. Nothing is derived from
+    # agent-writable state (a workspace .venv's pyvenv.cfg, a worker root):
+    # a workspace venv runs when its base interpreter is the bound runtime.
     runtime, executables = _sandbox_runtime()
-    _hidden, ancestors, trees = process_sandbox.host_probe_inputs(root)
-    extra = process_sandbox.workspace_venv_runtime_paths(
-        cwd, root, forbidden_ancestors=ancestors, forbidden_trees=trees
-    )
     view = process_sandbox.build_workspace_view(root, protected, access_for)
     try:
         launch = process_sandbox.sandbox_launch(
@@ -1359,7 +1358,6 @@ def _prepare_sandbox(
             cwd=cwd,
             writable=(worker_root,),
             network=network,
-            extra_runtime_paths=extra,
         )
     except BaseException:
         view.close()

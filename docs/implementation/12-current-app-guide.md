@@ -2684,16 +2684,66 @@ nothing changes for the operator yet.
   `connector_connection_revoke_completed`. Calling Disconnect again on a
   revoked connection deletes any key still under it. `adopt_result` persists a read's
   result only while the connection is still `ready` at the admitted revision,
-  else drops and purges it. Evidence purge on Disconnect arrives with the
-  slice 3 evidence store.
+  else drops and purges it. Slice 3 adds grant revocation (step 1) and the
+  evidence purge (step 3) below.
 - `profiles.composed_connectors()` now reads the booted, validated
   composition (`ComposedProfile.connectors`) instead of re-reading
   `profile.json`; `compose_profile` reads and validates the pins once
   (`reviewed_connector_pins`). The manifest validator also refuses the
   multicast-DNS `local` top-level label.
 
-Grants, the read runner, the send path, routes and the Accounts card are
-later slices.
+Slice 3 adds read grants, the read runner and connector evidence, as backend
+owners only (fakes only; no provider is reviewed, no route or UI calls them).
+
+- **Grants:** `ConnectorGrant` (`connector_grants`, owned by
+  `seraph.authority.v1`, `connectors.grants`) names one `kind: read`
+  capability of one connection at its current revision, the selector values
+  the operator picked and the "may send this text to the NEAR model" tick. A
+  grant must name a value for every selector its capability declares (item
+  selectors as distinct provider ids, `how_far_back` as whole days), so it can
+  never mean "all"; it needs the capability's scopes when the provider
+  reported its granted scopes. **No expiry**: it ends by `revoke_grant`, by
+  Disconnect (every active grant of the connection is revoked in Disconnect's
+  first transaction, counted in its audit row as `grants_revoked`) or when the
+  connection revision moves. Creating and revoking are audited
+  (`connector_grant_created`, `connector_grant_revoked`) and never seam-gated.
+- **Read runner:** `connectors.runner.run_read` admits one durable job
+  (`connector_read_v1`) through `durable_job_repository.admit_job`. Its
+  `admission_authority_check` runs inside the admitting writer transaction:
+  the composed binding (turned on, manifest unchanged), the connection
+  (`ready`, expected revision, manifest digest), the grant (active, expected
+  revision, this connection revision and capability), the requested selectors
+  (a subset of the grant's), and, as the last step, the connectors seam
+  (`connectors_seam.evaluate()`). Every refusal leaves no job, lease, session
+  placeholder, evidence or contact; a seam refusal is recorded
+  (`connector:<connector_id>`, source `capability_seam`). An exact replay of
+  the same request key is answered from the ledger with no contact. The
+  provider's `read` gets a `ReadContext` (grant snapshot, selectors, clock,
+  credential handle). Before each provider call the handle renews the job
+  lease and re-checks the grant next to the connection in its writer
+  transaction, so a grant revoke or Disconnect stops the next page. Past
+  admission the seam is not asked again.
+- **Evidence:** a read capability with `evidence` in its manifest stores its
+  items as `ConnectorEvidence` (`connector_evidence`, `connectors.evidence`):
+  exactly the manifest's provenance fields, the dedupe digest (unique per
+  connection and capability, so re-reading adds no row), the data class, the
+  sha256 of the text and the text encrypted with the vault cipher. Rows are
+  written only inside the job ledger's readback writer transaction
+  (`record_readback`'s `readback_authority_check`), which re-checks the lease,
+  connection and grant; a change since admission drops the result and fails
+  the job with the refusal code. A capability without `evidence` returns its
+  items to the caller and stores none.
+- **Disconnect purges evidence text** (design question 14): step 3 sets
+  `body_cipher` to NULL and `purged_at` on every evidence row of the
+  connection; provenance and digests stay (`evidence_purged` in the
+  completion audit). A resumed or repeated Disconnect purges again.
+- **Vault access log:** the credential handle records its access-token read
+  once per handle, that is once per admitted read job (its first page), not
+  once per page (`VaultRepository.read_in(..., audit=False)` for later
+  pages; a missing secret is always recorded). Every page still re-checks the
+  rows.
+
+The send path, routes and the Accounts card are later slices.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

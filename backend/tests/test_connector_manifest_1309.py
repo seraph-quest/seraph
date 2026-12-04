@@ -363,3 +363,18 @@ async def test_deny_sockets_refuses_asyncio_streams_and_datagrams(deny_sockets):
     with pytest.raises(SocketDenied):
         await asyncio.open_connection("api.connector.test", 443)
     assert [operation for operation, _address in deny_sockets.take()] == ["connect", "connect", "getaddrinfo"]
+
+
+def test_a_read_capability_carries_its_selectors_and_evidence_fields():
+    """#1309 slice 3: grants and evidence read these from the validated manifest, never from raw JSON."""
+    from src.connectors.manifest import load_manifest
+    manifest = load_manifest(FIXTURE.read_bytes())
+    read = manifest.capability("test.messages.read")
+    assert read.grant_selectors == ("channel", "how_far_back")
+    assert (read.evidence_provenance, read.evidence_dedupe_key) == (("workspace", "channel", "ts"),) * 2
+    assert read.stores_evidence and not read.effect_readback
+    observe = manifest.capability("test.message.observe")
+    assert observe.effect_readback and not observe.stores_evidence
+    post = manifest.capability("test.message.post")
+    assert post.grant_selectors == () and not post.stores_evidence
+    assert manifest.capability("test.unknown") is None

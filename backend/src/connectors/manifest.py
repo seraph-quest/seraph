@@ -102,6 +102,16 @@ class ConnectorCapability:
     auth_method: str
     scopes: tuple[str, ...]
     data_classes: tuple[str, ...]
+    # ``kind: read`` only (slice 3): the selectors a grant must name, and, for a
+    # read whose result becomes evidence, its provenance fields and dedupe key.
+    grant_selectors: tuple[str, ...] = ()
+    evidence_provenance: tuple[str, ...] = ()
+    evidence_dedupe_key: tuple[str, ...] = ()
+    effect_readback: bool = False
+
+    @property
+    def stores_evidence(self) -> bool:
+        return bool(self.evidence_provenance)
 
 
 @dataclass(frozen=True)
@@ -131,6 +141,9 @@ class ConnectorManifest:
 
     def auth_method(self, method_id: str) -> ConnectorAuthMethod | None:
         return next((item for item in self.auth_methods if item.method_id == method_id), None)
+
+    def capability(self, capability_id: str) -> ConnectorCapability | None:
+        return next((item for item in self.capabilities if item.capability_id == capability_id), None)
 
     @property
     def scopes(self) -> tuple[str, ...]:
@@ -298,6 +311,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
         kind = raw.get("kind")
         if type(kind) is not str or kind not in CAPABILITY_KINDS:
             _fail("capability_kind_unknown")
+        read_fields: dict[str, Any] = {}
         if kind in EFFECT_KINDS:
             # The authority fields are checked before closure so a send that drops one is named for it.
             if raw.get("effect") != "external_write":
@@ -323,12 +337,14 @@ def validate_manifest(value: Any) -> ConnectorManifest:
                 _fail("grant_selector_unknown")
             if "effect_readback" in raw and raw["effect_readback"] is not True:
                 _fail("effect_readback_invalid")
+            read_fields = {"grant_selectors": tuple(selectors), "effect_readback": raw.get("effect_readback") is True}
             if "evidence" in raw:
                 evidence = _fields(raw["evidence"], frozenset({"provenance", "dedupe_key"}), where="evidence")
                 provenance = _names(evidence["provenance"], _NAME, where="evidence_provenance", empty=False)
                 dedupe = _names(evidence["dedupe_key"], _NAME, where="evidence_dedupe_key", empty=False)
                 if not set(dedupe) <= set(provenance):
                     _fail("evidence_dedupe_key_invalid")
+                read_fields.update(evidence_provenance=tuple(provenance), evidence_dedupe_key=tuple(dedupe))
         else:  # draft
             if _EFFECT_ONLY & set(raw):
                 _fail("draft_has_effect")
@@ -352,7 +368,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
         used_methods.add(auth_method)
         used_scopes.update((auth_method, scope) for scope in scopes)
         used_classes.update(classes)
-        capabilities.append(ConnectorCapability(capability_id, kind, auth_method, scopes, tuple(classes)))
+        capabilities.append(ConnectorCapability(capability_id, kind, auth_method, scopes, tuple(classes), **read_fields))
 
     if set(auth_scopes) - used_methods:
         _fail("auth_method_unused")

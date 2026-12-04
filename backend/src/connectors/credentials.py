@@ -17,7 +17,15 @@ A provider never receives a vault key name or a token. It receives a
 
 So every page of a paginated read is admitted on its own: after Disconnect
 commits, the next page makes zero contacts. A call admitted before the commit
-finishes (it is one request already on its way).
+finishes (it is one request already on its way). The read runner (slice 3)
+adds its own per-call checks: ``before_call`` (renews the read job's lease)
+runs before the transaction, ``row_check`` (the grant is still active at its
+revision) inside it, next to the connection check.
+
+Vault access log (slice 3): one handle serves one admitted read job, so the
+access-token read records one vault access event for the handle (its first
+admitted call), not one per page; every page still re-checks the rows in its
+own writer transaction. Refresh-token reads are recorded every time.
 
 Token refresh (design question 9): only when the provider's own ``expires_in``
 for the current access token has passed (``access_expires_at``, read on the
@@ -43,7 +51,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import hashlib
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from .sdk import (ACCESS_TOKEN, REFRESH_TOKEN, ConnectorBinding, ConnectorRefused, ConnectorRequest,
                   ConnectorResponse, ConnectorTransport, OAuthEndpoints, checked_url, vault_key)
@@ -150,7 +158,13 @@ class CredentialHandle:
     """Signs and sends one connection's requests; never exposes a vault key or token to its caller."""
 
     def __init__(self, *, owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str,
-                 expected_revision: int, transport: ConnectorTransport, endpoints: OAuthEndpoints) -> None:
+                 expected_revision: int, transport: ConnectorTransport, endpoints: OAuthEndpoints,
+                 before_call: Callable[[], Awaitable[None]] | None = None,
+                 row_check: Callable[[Any], Awaitable[str | None]] | None = None) -> None:
+        self._before_call = before_call
+        self._row_check = row_check
+        # Whether this handle's access-token read was already recorded in the vault log.
+        self._access_audited = False
         self._owner = owner
         self._binding = binding
         self._connection_id = connection_id
@@ -173,6 +187,8 @@ class CredentialHandle:
         checked_url(request.url, self._binding.manifest.egress)
         if any(type(name) is not str or name.lower() == "authorization" for name in request.headers):
             raise ConnectorRefused("connector_request_invalid")
+        if self._before_call is not None:
+            await self._before_call()
         token = await self._admit(allow_refresh=True)
         signed = replace(request, headers={**request.headers, "Authorization": f"Bearer {token}"})
         return await self._transport(signed)
@@ -193,11 +209,14 @@ class CredentialHandle:
             await begin_write(db)
             row = await load_row(db, self._connection_id)
             code = refusal_for(row, self._owner, self._binding, self._revision)
+            if code is None and self._row_check is not None:
+                code = await self._row_check(db)
             if code is not None:
                 raise ConnectorRefused(code)
             prefix = row.vault_secret_key
             access = await vault_repository.read_in(db, vault_key(prefix, ACCESS_TOKEN),
-                                                    owner_principal_id=self._owner.principal_id)
+                                                    owner_principal_id=self._owner.principal_id,
+                                                    audit=not self._access_audited)
             if access is None:
                 raise ConnectorRefused("connector_credential_revoked")
             expires_at = aware(row.access_expires_at)
@@ -206,7 +225,10 @@ class CredentialHandle:
             if due and with_refresh:
                 refresh = await vault_repository.read_in(db, vault_key(prefix, REFRESH_TOKEN),
                                                          owner_principal_id=self._owner.principal_id)
-            return access, prefix, due, (row.credential_fingerprint, expires_at), refresh
+            seen = (row.credential_fingerprint, expires_at)
+        # Committed: this handle's access read is in the vault log; later pages skip the event.
+        self._access_audited = True
+        return access, prefix, due, seen, refresh
 
     async def _admit(self, *, allow_refresh: bool) -> str:
         """Admit one call; refresh first only when the provider's own expiry says so.

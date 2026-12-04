@@ -3038,8 +3038,8 @@ the operator until one is (Slack is #1310).
   (`connector_payload_outside_grant`), at draft and again at send admission.
 - **Accounts card** (`AccountsConnectorCard.tsx`, the #1280 pattern): a status
   line and at most one button above the fold, the §6 copy: "Not connected." /
-  **Connect <name>**; "Connected as <account>. Seraph can't read anything
-  yet." / **Choose channels**; "Reading 3 channels." / **Change**; "<name>
+  **Connect Slack**; "Connected as nat@acme. Seraph can't read anything
+  yet." / **Choose channels**; "Reading 3 channels." / **Change**; "Slack
   stopped accepting Seraph's key." / **Reconnect**; "Disconnecting…"; "Disconnected.
   Seraph deleted its key." / **Connect again** (or the plain "may still list
   the app" line when the provider-side revoke failed); "Off in this setup."

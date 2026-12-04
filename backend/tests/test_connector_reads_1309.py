@@ -90,7 +90,8 @@ class FakeReader:
         self.manifest_value = BINDING.manifest
         # page number -> gate awaited after that page was read (before the next call).
         self.after_page: dict[int, asyncio.Event] = {}
-        self.page_read = asyncio.Event()
+        # page number -> set once that page's every provider response has been returned to the reader.
+        self.page_read: dict[int, asyncio.Event] = {}
         self.on_page = None
         self.raise_on_page: int | None = None
         self.items_override = None
@@ -98,6 +99,9 @@ class FakeReader:
 
     def manifest(self):
         return self.manifest_value
+
+    def reached(self, page: int) -> asyncio.Event:
+        return self.page_read.setdefault(page, asyncio.Event())
 
     async def read(self, ctx, request):
         self.contexts.append(ctx)
@@ -113,7 +117,7 @@ class FakeReader:
                 items.extend(EvidenceItem({"workspace": "W1", "channel": channel, "ts": message["ts"]},
                                           "channel_message", message["text"])
                              for message in response.body["messages"])
-            self.page_read.set()
+            self.reached(page).set()
             if self.on_page is not None:
                 await self.on_page(page)
             gate = self.after_page.get(page)
@@ -546,11 +550,12 @@ async def test_past_its_admitting_commit_a_read_runs_to_its_end_when_the_seam_cl
 # ------------------------------------------------------------------ revocation races
 
 async def _gated_read(api, reader, request, page=1):
+    """Start a read and return once page ``page`` was fully read; the reader then waits on ``gate``."""
     gate = asyncio.Event()
     reader.after_page[page] = gate
-    reader.page_read.clear()
+    reached = reader.reached(page)
     task = asyncio.create_task(_read(api, reader, request))
-    await reader.page_read.wait()
+    await reached.wait()
     return task, gate
 
 
@@ -736,14 +741,7 @@ async def test_a_takeover_by_boot_recovery_stops_the_reader(after_page, db, api,
     grant = await _grant(connection)
     request = _request(connection, grant)
     reader = FakeReader(pages=2)
-    reached = asyncio.Event()
-
-    async def mark(page):
-        if page == after_page:
-            reached.set()
-    reader.on_page = mark
     task, gate = await _gated_read(api, reader, request, page=after_page)
-    await reached.wait()
     calls = api.count("/v1/messages")
     assert calls == after_page
     await _take_over_by_recovery(fake_clock)

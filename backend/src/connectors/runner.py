@@ -50,7 +50,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-from typing import Any, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Mapping, Protocol
 import uuid
 
 from src.utils.clock import get_clock
@@ -86,6 +86,22 @@ class ReadRequest:
 
 
 @dataclass(frozen=True)
+class EffectProbe:
+    """What an ``effect_readback`` read looks for (slice 4): one send whose effect is unknown.
+
+    The provider's ``read`` answers ``ReadResult.effect_observed``: True when it
+    sees exactly this payload's effect, False when it can tell it is not there.
+    """
+    job_id: str
+    effect_id: str
+    capability_id: str
+    payload_digest: str
+    payload: Mapping[str, Any] = field(repr=False)
+    # The provider's own reference from the send's receipt, when it gave one.
+    provider_ref: str | None = None
+
+
+@dataclass(frozen=True)
 class ReadContext:
     """What a provider's ``read`` gets: no vault key, token, row or session."""
     connector_id: str
@@ -93,6 +109,8 @@ class ReadContext:
     grant: GrantSnapshot
     selectors: Mapping[str, Any]
     credential: CredentialHandle = field(repr=False)
+    # Only for the readback of an unknown send (slice 4).
+    effect: EffectProbe | None = field(default=None, repr=False)
 
     def now(self) -> datetime:
         return get_clock().now(timezone.utc)
@@ -101,6 +119,8 @@ class ReadContext:
 @dataclass(frozen=True)
 class ReadResult:
     items: tuple[EvidenceItem, ...] = ()
+    # An ``effect_readback`` read with an ``EffectProbe`` answers True or False; any other read None.
+    effect_observed: bool | None = None
 
 
 class ConnectorReader(Protocol):
@@ -122,6 +142,8 @@ class ReadOutcome:
     deduped: int = 0
     # A capability without ``evidence`` returns its items to the caller instead of storing them.
     items: tuple[EvidenceItem, ...] = field(default=(), repr=False)
+    # The answer of an effect readback (slice 4); None for any other read and for a replay.
+    effect_observed: bool | None = None
 
 
 class _SeamRefused(Exception):
@@ -163,8 +185,17 @@ def _digest(value: Any) -> str:
 
 
 async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadRequest, *, provider: ConnectorReader,
-                   transport: ConnectorTransport, endpoints: OAuthEndpoints) -> ReadOutcome:
-    """Admit one read job, run the provider's read and adopt its items as evidence."""
+                   transport: ConnectorTransport, endpoints: OAuthEndpoints,
+                   effect: EffectProbe | None = None,
+                   effect_adoption: Callable[[Any, bool], Awaitable[None]] | None = None) -> ReadOutcome:
+    """Admit one read job, run the provider's read and adopt its items as evidence.
+
+    ``effect`` (slice 4, the send runner only) makes this the readback of one
+    send: the capability must be marked ``effect_readback`` and the provider
+    must answer ``effect_observed``. ``effect_adoption`` records that answer on
+    the send's own job inside this read's adoption transaction, so the
+    readback and its resolution commit together or not at all.
+    """
     from src.runtime_plugins.connectors_seam import UNAVAILABLE_CODE, connectors_seam
     from src.workflows.job_runtime import (DurableJobError, DurableJobIdempotencyConflict, DurableJobIdentity,
                                            DurableJobSpec, durable_job_repository)
@@ -175,6 +206,9 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
     capability = binding.manifest.capability(request.capability_id)
     if capability is None or capability.kind != "read":
         raise ConnectorRefused("connector_capability_not_readable")
+    if (effect is None) != (effect_adoption is None) or (
+            effect is not None and (not isinstance(effect, EffectProbe) or not capability.effect_readback)):
+        raise ConnectorRefused("connector_read_request_invalid")
     selectors = canonical_selectors(capability, request.selectors)
 
     job_id = job_id_for(owner, request)
@@ -183,6 +217,9 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
               "connection_revision": request.expected_connection_revision,
               "grant_revision": request.expected_grant_revision, "selectors": selectors,
               "manifest_digest": binding.digest}
+    if effect is not None:
+        inputs["effect"] = {"job_id": effect.job_id, "effect_id": effect.effect_id,
+                            "payload_digest": effect.payload_digest}
     fingerprint = _digest(inputs)
     authority = {"capability_id": request.capability_id, "owner_kind": "user", "principal": owner.principal_id,
                  "session_id": owner.session_id, "operator_session_id": owner.session_id,
@@ -280,10 +317,12 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
     handle = CredentialHandle(owner=owner, binding=binding, connection_id=request.connection_id,
                               expected_revision=request.expected_connection_revision, transport=transport,
                               endpoints=endpoints, before_call=renew_lease, row_check=still_granted)
-    context = ReadContext(connector_id, request.capability_id, grant_snapshot, selectors, handle)
+    context = ReadContext(connector_id, request.capability_id, grant_snapshot, selectors, handle, effect)
     try:
         result = await provider.read(context, request)
-        if not isinstance(result, ReadResult):
+        if (not isinstance(result, ReadResult)
+                or (effect is not None and type(result.effect_observed) is not bool)
+                or (effect is None and result.effect_observed is not None)):
             raise ConnectorRefused("connector_read_result_invalid")
         items = validate_items(capability, result.items, selectors)
     except ConnectorRefused as refused:
@@ -312,6 +351,9 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
             stored[:] = [await store_in(db, items, owner_principal_id=owner.principal_id, connector_id=connector_id,
                                         connection=row, capability=capability, grant=grant,
                                         manifest_digest=binding.digest, job_id=job_id)]
+        if effect_adoption is not None:
+            # Last: the send job takes the answer in this same commit (slice 4).
+            await effect_adoption(db, result.effect_observed)
 
     try:
         # A slow provider never costs the result: the lease is re-taken while the fence is unchanged.
@@ -341,9 +383,11 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
         logger.warning("Connector read job %s was taken over after its adoption", job_id)
         raise ConnectorRefused("connector_read_lease_lost") from None
     if outcome is None:
-        return ReadOutcome(job_id, "succeeded", items=items)
-    return ReadOutcome(job_id, "succeeded", evidence_ids=outcome.stored, deduped=outcome.deduped)
+        return ReadOutcome(job_id, "succeeded", items=items, effect_observed=result.effect_observed)
+    return ReadOutcome(job_id, "succeeded", evidence_ids=outcome.stored, deduped=outcome.deduped,
+                       effect_observed=result.effect_observed)
 
 
-__all__ = ["CAPABILITY_VERSION", "ConnectorReader", "JOB_KIND", "JOB_LEASE_SECONDS", "ReadContext", "ReadOutcome",
+__all__ = ["CAPABILITY_VERSION", "ConnectorReader", "EffectProbe", "JOB_KIND", "JOB_LEASE_SECONDS", "ReadContext",
+           "ReadOutcome",
            "ReadRequest", "ReadResult", "job_id_for", "run_read"]

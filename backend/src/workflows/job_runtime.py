@@ -136,7 +136,11 @@ DURABLE_JOB_STATUSES = (
 # an expired lease while the job is still ``running`` under the same owner and
 # fence. Another claim or boot recovery bumps the fence, which is the real change
 # that ends the owner's right to write. Every other job kind keeps its lease rules.
-FENCED_LEASE_JOB_KINDS = frozenset({"connector_read_v1"})
+# Slice 4 adds the connector send (``connectors.sender``): no wall-clock gate may
+# drop or duplicate a send.
+CONNECTOR_READ_JOB_KIND = "connector_read_v1"
+CONNECTOR_SEND_JOB_KIND = "connector_send_v1"
+FENCED_LEASE_JOB_KINDS = frozenset({CONNECTOR_READ_JOB_KIND, CONNECTOR_SEND_JOB_KIND})
 
 DURABLE_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
     "accepted": frozenset({
@@ -758,6 +762,37 @@ def _effect_recovery_state(effects: list[dict[str, Any]]) -> tuple[str, str]:
     """
     del effects
     return "unknown_external_effect", "unknown_external_effect"
+
+
+def _restart_recovery_plan(run: WorkflowRunState) -> tuple[str, str, list[dict[str, Any]] | None]:
+    """``_restart_recovery_state`` plus the connector SDK's settled cases (#1309).
+
+    * A taken-over connector read (``max_attempts=1``, never resumed) has no
+      external effect to reconcile: it settles ``failed``, so replaying its
+      request key answers ``failed`` instead of ``blocked`` forever.
+    * A taken-over connector send whose send-once intent was never marked
+      ``dispatched`` never made its contact (the dispatch mark commits under
+      the fence before the request leaves, and this recovery moves the fence):
+      it settles ``failed`` with the intent ``not_sent``. A ``dispatched``
+      intent may have reached the provider and stays ``unknown_external_effect``
+      for its readback.
+    Returns the status, the reason and, when changed, the new effect ledger.
+    """
+    status, reason = _restart_recovery_state(run)
+    if run.job_kind == CONNECTOR_READ_JOB_KIND and (status, reason) == ("blocked", "stale_lease_requires_reconciliation"):
+        return "failed", "stale_lease_connector_read_not_finished", None
+    if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+        try:
+            effects = _effect_ledger_or_raise(getattr(run, "effect_receipts_json", None))
+        except DurableJobTransitionError:
+            return status, reason, None
+        if (len(effects) == 1 and isinstance(effects[0], dict)
+                and effects[0].get("effect_id") == f"{run.run_identity}:send-once"
+                and effects[0].get("status") == "claimed"):
+            details = effects[0].get("details") if isinstance(effects[0].get("details"), dict) else {}
+            settled = {**effects[0], "status": "not_sent", "details": {**details, "never_contacted": True}}
+            return "failed", "stale_lease_connector_send_not_contacted", [settled]
+    return status, reason, None
 
 
 def _restart_recovery_state(run: WorkflowRunState) -> tuple[str, str]:
@@ -3846,6 +3881,20 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 # the deadline rewrite, the lease or the approval is touched.
                 raise DurableJobTransitionError(
                     "approved send resume requires its capability admission"
+                )
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND and current == "unknown_external_effect":
+                # #1309 slice 4: an uncertain connector send leaves that state only through its
+                # readback (``connectors.sender.readback_send``); no generic cancel, block or fail
+                # may hide that it may have been sent.
+                raise DurableJobTransitionError(
+                    "an uncertain connector send is resolved only by its readback"
+                )
+            if to_status == "queued" and run.job_kind == CONNECTOR_SEND_JOB_KIND and queue_authority_check is None:
+                # #1309 slice 4: a connector send is queued only by ``connectors.sender``, whose check
+                # consumes the exact approval, claims the send-once intent and asks the connectors seam
+                # inside this writer. Any other queueing (a generic resume or queue) is refused here.
+                raise DurableJobTransitionError(
+                    "connector send queueing requires its capability admission"
                 )
             if current in {"blocked", "failed"} and to_status == "queued" and _cleanup_reservation_pending(run):
                 raise DurableJobTransitionError(
@@ -7899,6 +7948,9 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 )
             if run.status != "failed":
                 raise DurableJobTransitionError(f"only failed jobs may be retried (current={run.status})")
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+                # #1309 slice 4: a failed send never queues again; a new send is a new draft and approval.
+                raise DurableJobTransitionError("connector sends are never retried")
             current_revision = _revision(run)
             if expected_revision is not None and int(expected_revision) != current_revision:
                 raise DurableJobLeaseError("durable job revision is stale")
@@ -8160,6 +8212,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 session_id=getattr(run, "session_id", None),
                 authority=getattr(run, "declared_authority_json", None),
             )
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+                # #1309 slice 4: likewise no generic reconciliation hides an uncertain connector send.
+                raise DurableJobTransitionError(
+                    "an uncertain connector send is resolved only by its readback"
+                )
             effects = _effect_ledger_or_raise(run.effect_receipts_json)
             can_reconcile_failed = run.status == "failed" and _job_has_unsafe_effects(effects)
             can_reconcile_blocked = run.status == "blocked" and _job_has_unsafe_effects(effects)
@@ -8392,8 +8449,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                                 ),
                             ]
                         else:
-                            recovered_status, recovery_reason = _restart_recovery_state(run)
-                            recovery_effects = None
+                            recovered_status, recovery_reason, recovery_effects = _restart_recovery_plan(run)
                 recovery_values: dict[str, Any] = {
                     "status": recovered_status,
                     "failure_reason": recovery_reason,
@@ -8504,10 +8560,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 deadline = _as_utc(run.deadline_at)
             except ValueError:
                 deadline = None
+            recovery_effects = None
             if deadline is not None and deadline <= observed_at:
                 recovery_status, recovery_reason = "failed", "deadline_expired"
             else:
-                recovery_status, recovery_reason = _restart_recovery_state(run)
+                recovery_status, recovery_reason, recovery_effects = _restart_recovery_plan(run)
             expected_revision = _revision(run)
             expected_fence = int(run.fencing_token or 0)
             conditions = [
@@ -8531,6 +8588,8 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                     updated_at=observed_at,
                     heartbeat_at=observed_at,
                     finished_at=(observed_at if recovery_status == "failed" else None),
+                    **({"effect_receipts_json": _canonical(_job_effect_ledger(run, recovery_effects))}
+                       if recovery_effects is not None else {}),
                 )
             )
             if not _rowcount_is_one(updated):

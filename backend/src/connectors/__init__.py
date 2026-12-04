@@ -9,6 +9,8 @@
 * ``connectors.grants``: read grants (scoped, no expiry).
 * ``connectors.runner``: the read runner, admitted through ``admit_job``.
 * ``connectors.evidence``: evidence rows with provenance, dedupe and purge.
+* ``connectors.sender``: local drafts, exact approval, the send-once intent,
+  the send and its readback (slice 4).
 
-The send path, routes and UI are later slices.
+Routes and UI are later slices.
 """

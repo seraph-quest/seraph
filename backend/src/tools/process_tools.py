@@ -11,6 +11,7 @@ import queue
 import selectors
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -344,26 +345,41 @@ def _workspace_root() -> Path:
     return Path(settings.workspace_dir).resolve()
 
 
+def _private_runtime_dir(path: Path) -> Path:
+    """Create or verify every component of ``path`` below the temp dir as this user's private directory.
+
+    The worker root is bound read-write into the sandbox by path (#1399
+    re-review S4). Each component from ``<tmp>/seraph_runtime`` down must be a
+    real directory (``lstat``: never a symlink) owned by this user; a
+    group/other-accessible one of ours is tightened to 0700. Anything else
+    (another local user created it first, or planted a symlink) fails closed
+    with ``worker_root_unsafe``. Once the top component is ours and 0700,
+    nobody else can swap a component, so the path stays what was checked.
+    """
+    base = Path(tempfile.gettempdir())
+    current = base
+    uid = os.geteuid()
+    for part in path.relative_to(base).parts:
+        current = current / part
+        try:
+            os.mkdir(current, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(current)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            raise process_sandbox.blocked("worker_root_unsafe", str(current))
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            os.chmod(current, 0o700)
+    return path
+
+
 def _runtime_root() -> Path:
     workspace_tag = uuid.uuid5(uuid.NAMESPACE_URL, str(_workspace_root()))
-    path = Path(tempfile.gettempdir()) / "seraph_runtime" / str(workspace_tag)
-    path.mkdir(parents=True, exist_ok=True)
-    for candidate in (path.parent, path):
-        try:
-            candidate.chmod(0o700)
-        except OSError:
-            logger.debug("Failed to tighten permissions on %s", candidate, exc_info=True)
-    return path
+    return _private_runtime_dir(Path(tempfile.gettempdir()) / "seraph_runtime" / str(workspace_tag))
 
 
 def _prepare_runtime_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    for candidate in (path.parent, path):
-        try:
-            candidate.chmod(0o700)
-        except OSError:
-            logger.debug("Failed to tighten permissions on %s", candidate, exc_info=True)
-    return path
+    return _private_runtime_dir(path)
 
 
 def _process_runtime_root() -> Path:
@@ -1864,20 +1880,41 @@ def _kill_parent_if_verified(
 
 
 def _delete_runtime_dir(path: Path) -> bool:
-    if not path.exists():
-        return True
-    removed = True
-    for candidate in sorted(path.rglob("*"), reverse=True):
-        try:
-            if candidate.is_dir():
-                candidate.rmdir()
-            else:
-                candidate.unlink(missing_ok=True)
-        except OSError:
-            removed = False
-            logger.debug("Failed to delete runtime artifact %s", candidate, exc_info=True)
+    """Remove a runtime directory tree; never follows a symlink (#1399 re-review S3).
+
+    Every entry is classified with ``lstat``: a symlink (to a directory or
+    anything else) is unlinked itself, never its target.
+    """
     try:
-        path.rmdir()
+        top = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        logger.debug("Failed to inspect runtime directory %s", path, exc_info=True)
+        return False
+    if not stat.S_ISDIR(top.st_mode):
+        try:
+            os.unlink(path)
+            return True
+        except OSError:
+            logger.debug("Failed to delete runtime entry %s", path, exc_info=True)
+            return False
+    removed = True
+    for current, directories, files in os.walk(path, topdown=False, followlinks=False):
+        for name in [*files, *directories]:
+            candidate = os.path.join(current, name)
+            try:
+                if stat.S_ISDIR(os.lstat(candidate).st_mode):
+                    os.rmdir(candidate)
+                else:
+                    os.unlink(candidate)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                removed = False
+                logger.debug("Failed to delete runtime artifact %s", candidate, exc_info=True)
+    try:
+        os.rmdir(path)
     except OSError:
         removed = False
         logger.debug("Failed to delete runtime directory %s", path, exc_info=True)
@@ -2351,6 +2388,8 @@ def run_owned_argv(
     process: subprocess.Popen[bytes] | None = None
     leader_identity: _ProcessLeaderIdentity | None = None
     captures: tuple[_BoundedPipeCapture, _BoundedPipeCapture] | None = None
+    # Set once a path below has already stopped the child before raising.
+    child_stopped = False
     popen_kwargs: dict[str, Any] = {}
     if stdin is not None:
         popen_kwargs["stdin"] = stdin
@@ -2411,6 +2450,7 @@ def run_owned_argv(
                     "Pipe capture setup failed; command cleanup is %s, retaining caller state",
                     state.status,
                 )
+            child_stopped = True
             raise
         deadline = time.monotonic() + timeout_seconds
         if sandbox is not None:
@@ -2431,6 +2471,7 @@ def run_owned_argv(
                 )
                 state.status, state.remaining_descendants = _termination_cleanup_status(termination)
                 _stdout, diagnostic = _bounded_reap_process(process, captures=captures)
+                child_stopped = True
                 raise _SandboxStartupFailed(startup, diagnostic)
         while True:
             remaining = deadline - time.monotonic()
@@ -2491,6 +2532,25 @@ def run_owned_argv(
             cleanup_status=state.status,
             remaining_descendants=state.remaining_descendants,
         )
+    except BaseException:
+        # Any other exception after the fork (identity capture, ``on_spawn``,
+        # the startup wait, the wait loop itself) stops and reaps the child
+        # before it propagates (#1399 re-review S2): a run never leaves an
+        # unowned command behind.
+        if process is not None and not child_stopped:
+            state.status = "failed"
+            try:
+                stopped = _stop_unregistered_child(process, leader_identity)
+                if captures is not None:
+                    _bounded_reap_process(process, captures=captures)
+                else:
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            stream.close()
+                state.status = "stopped" if stopped else "unknown"
+            except Exception:
+                logger.warning("Failed to stop a command after an error past its fork", exc_info=True)
+        raise
 
     return OwnedRunResult(
         exit_code=process.returncode,
@@ -2626,13 +2686,18 @@ class _LaunchTicket:
     (workspace swap, shutdown) waits only for open tickets, a window that
     holds no blocking wait. ``fenced`` records that a fence stopped this
     launch before it reported, so the caller says so instead of a startup failure;
-    ``session_stopped`` records the same for the owning session's teardown.
+    ``session_stopped`` records the same for the owning session's teardown,
+    from the moment the ticket is issued: a launch marked before its fork
+    never forks, and one marked between its last check and its registration
+    stops its own child. ``manager_stopping`` says the fence or teardown took
+    the forked leader and is stopping it (the launch waits on ``stop_done``).
     """
 
     owner_session_id: str | None = None
     open: bool = True
     fenced: bool = False
     session_stopped: bool = False
+    manager_stopping: bool = False
     # The cleanup status of that manager stop; ``stop_done`` is set once it ran.
     stop_status: str | None = None
     stop_done: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -2677,6 +2742,9 @@ class ProcessRuntimeManager:
         self._launch_idle = threading.Condition(self._lock)
         self._launches_blocked = 0
         self._launching = 0
+        # Open tickets (issued, not yet registered), so a session teardown
+        # also reaches a launch of that session that has not forked yet.
+        self._open_tickets: dict[int, _LaunchTicket] = {}
         self._stopping_sessions: set[str] = set()
         self._last_session_cleanup_receipt: dict[str, Any] | None = None
 
@@ -2827,21 +2895,38 @@ class ProcessRuntimeManager:
             if owner_session_id is not None and owner_session_id in self._stopping_sessions:
                 raise ValueError("session cleanup is in progress; start_process is temporarily unavailable.")
             self._launching += 1
-            return _LaunchTicket(owner_session_id=owner_session_id)
+            ticket = _LaunchTicket(owner_session_id=owner_session_id)
+            self._open_tickets[id(ticket)] = ticket
+            return ticket
 
     def _close_ticket_locked(self, ticket: _LaunchTicket) -> None:
         if ticket.open:
             ticket.open = False
             self._launching -= 1
+            self._open_tickets.pop(id(ticket), None)
             self._launch_idle.notify_all()
 
+    def _require_launch_not_stopped(self, ticket: _LaunchTicket) -> None:
+        """Refuse, before the fork, a launch whose session teardown already began."""
+        with self._lock:
+            if ticket.session_stopped:
+                raise ValueError(_SESSION_STOPPED_MESSAGE)
+
     def _spawned(self, ticket: _LaunchTicket, process: subprocess.Popen[Any],
-                 identity: _ProcessLeaderIdentity | None) -> None:
-        """Register a just-forked leader and leave the launch window."""
+                 identity: _ProcessLeaderIdentity | None) -> bool:
+        """Register a just-forked leader and leave the launch window.
+
+        False when the session's teardown marked the launch after its last
+        check and before this registration: the teardown never saw the
+        leader, so the caller stops it.
+        """
         with self._lock:
             ticket.process, ticket.identity = process, identity
-            self._inflight[process.pid] = ticket
             self._close_ticket_locked(ticket)
+            if ticket.session_stopped:
+                return False
+            self._inflight[process.pid] = ticket
+            return True
 
     def _finish_launch(self, ticket: _LaunchTicket) -> None:
         with self._lock:
@@ -2885,6 +2970,7 @@ class ProcessRuntimeManager:
             inflight = list(self._inflight.values())
             for ticket in inflight:
                 ticket.fenced = True
+                ticket.manager_stopping = True
         stopped = unknown = failed = 0
         for ticket in inflight:
             status = _stop_inflight_launch(ticket)
@@ -3083,6 +3169,7 @@ class ProcessRuntimeManager:
                 # the last step, before the log file or the child exists (or
                 # it already ran in the approval's admission and is not asked again).
                 _require_sandbox_unless_admitted()
+                self._require_launch_not_stopped(ticket)
                 output_fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(output_fd, "w", encoding="utf-8", errors="replace") as output_stream:
                     popen = _spawn_sandboxed(
@@ -3099,7 +3186,8 @@ class ProcessRuntimeManager:
                     )
                 sandbox.launch.close_child_fds()
                 leader_identity = _capture_process_identity(popen)
-                self._spawned(ticket, popen, leader_identity)
+                if not self._spawned(ticket, popen, leader_identity):
+                    raise ValueError(_SESSION_STOPPED_MESSAGE)
                 # No deadline: the launch ends on the guard's report, or on
                 # EOF once bwrap and the guard are gone (a stop, the fence or
                 # a failed start all end it that way).
@@ -3150,7 +3238,7 @@ class ProcessRuntimeManager:
                 # Anything after the fork that did not register the process
                 # stops it here (#1399 review S3): an unregistered child must
                 # never outlive this call. Nothing forked: just reclaim.
-                if ticket.fenced or ticket.session_stopped:
+                if ticket.manager_stopping:
                     # The manager's own stop of this launch is in progress;
                     # its outcome decides the cleanup (it ends: the stop is
                     # bounded by the group kill's own reap bound).
@@ -3335,6 +3423,7 @@ class ProcessRuntimeManager:
         processes: list[ManagedProcess] = []
         claimed: list[ManagedProcess] = []
         inflight: list[_LaunchTicket] = []
+        unforked: list[_LaunchTicket] = []
         conflicts = 0
         stopped_count = 0
         unknown_count = 0
@@ -3354,6 +3443,14 @@ class ProcessRuntimeManager:
                             if ticket.owner_session_id == session_id]
                 for ticket in inflight:
                     ticket.session_stopped = True
+                    ticket.manager_stopping = True
+                # Launches of this session that have not forked yet: marked
+                # here, they refuse before their fork or stop their own child
+                # if the mark lands after their last check (#1399 re-review).
+                unforked = [ticket for ticket in self._open_tickets.values()
+                            if ticket.owner_session_id == session_id]
+                for ticket in unforked:
+                    ticket.session_stopped = True
                 for process in processes:
                     if process.stop_claimed:
                         conflicts += 1
@@ -3362,6 +3459,7 @@ class ProcessRuntimeManager:
                     process.stop_requested = True
                     claimed.append(process)
 
+            stopped_count += len(unforked)
             for ticket in inflight:
                 status = _stop_inflight_launch(ticket)
                 stopped_count += status == "stopped"
@@ -3413,7 +3511,7 @@ class ProcessRuntimeManager:
                         process.stop_claimed = False
                 receipt = {
                     "session_id": session_id,
-                    "requested": len(processes) + len(inflight),
+                    "requested": len(processes) + len(inflight) + len(unforked),
                     "stopped": stopped_count,
                     "unknown": unknown_count,
                     "failed": failed_count,
@@ -3424,7 +3522,7 @@ class ProcessRuntimeManager:
                 self.end_session_cleanup(session_id)
         if fail_closed and (unknown_count or failed_count or conflicts):
             raise SessionProcessCleanupError(receipt)
-        return len(processes) + len(inflight)
+        return len(processes) + len(inflight) + len(unforked)
 
 
 process_runtime_manager = ProcessRuntimeManager()

@@ -2129,3 +2129,166 @@ def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monk
     assert result.cancelled is True and result.timed_out is False, result
     assert result.cleanup_status == "stopped", result
     assert len(children) == 1 and children[0].poll() is not None
+
+
+def _unforked_launch_stand_ins(monkeypatch, spawned, *, prepare_gate=None, on_fork=None):
+    """A sandbox stand-in whose child reports ``ok`` at once; returns the forked children."""
+    from src.execution import process_isolation
+
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    status_read, status_write = os.pipe()
+    closed = []
+
+    def close_child_fds():
+        if not closed:
+            closed.append(True)
+            os.close(status_write)
+
+    def prepare(*a, **k):
+        if prepare_gate is not None:
+            prepare_gate()
+        return process_tools_module._PreparedSandbox(
+            launch=SimpleNamespace(argv=["bwrap"], pass_fds=[status_write], status_read_fd=status_read,
+                                   close=lambda: os.close(status_read), close_child_fds=close_child_fds),
+            env={}, view_summary={})
+
+    children = []
+
+    def fork(argv, **kwargs):
+        child = spawned.popen([sys.executable, "-c",
+                               f"import os, signal; os.write({status_write}, b'ok\\n'); signal.pause()"],
+                              start_new_session=True, pass_fds=(status_write,),
+                              stdout=kwargs["stdout"], stderr=kwargs["stderr"])
+        children.append(child)
+        if on_fork is not None:
+            on_fork()
+        return child
+
+    monkeypatch.setattr(process_tools_module, "_prepare_sandbox", prepare)
+    monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", fork)
+    return children
+
+
+def test_session_teardown_reaches_a_start_process_that_has_not_forked_yet(monkeypatch, spawned):
+    """#1399 re-review S1 (the reviewer's scenario): teardown runs while a start_process of the
+    session is still building its sandbox; the launch must never fork afterwards."""
+    in_prepare, release = threading.Event(), threading.Event()
+
+    def gate():
+        in_prepare.set()
+        assert release.wait(60), "liveness watchdog: the test never released the launch"
+
+    children = _unforked_launch_stand_ins(monkeypatch, spawned, prepare_gate=gate)
+    outcome = {}
+    script = _write_script("orphan.py", "print(1)")
+
+    def launch():
+        tokens = set_runtime_context("session-gone", "high_risk")
+        try:
+            outcome["result"] = process_runtime_manager.start_process(command="python3", args_json=f'["{script}"]')
+        except Exception as exc:  # the expected refusal, asserted below
+            outcome["error"] = exc
+        finally:
+            reset_runtime_context(tokens)
+
+    worker = threading.Thread(target=launch, daemon=True)
+    worker.start()
+    assert in_prepare.wait(60), "liveness watchdog: the launch never reached its sandbox build"
+    assert process_runtime_manager.stop_processes_for_session("session-gone") == 1
+    release.set()
+    worker.join(60)
+    assert not worker.is_alive()
+    assert "session cleanup stopped this process before it started" in str(outcome.get("error")), outcome
+    assert children == [], "a launch of a torn-down session forked"
+    assert process_runtime_manager.list_all_processes() == []
+    assert not any(process_tools_module._process_runtime_root().glob("*.log"))
+
+
+def test_a_teardown_mark_between_the_last_check_and_registration_stops_the_child(monkeypatch, spawned):
+    """#1399 re-review S1: when teardown marks the launch after its pre-fork check and before
+    its registration, teardown never sees the leader; the launch stops its own child."""
+    children = _unforked_launch_stand_ins(
+        monkeypatch, spawned,
+        on_fork=lambda: process_runtime_manager.stop_processes_for_session("session-race"))
+    tokens = set_runtime_context("session-race", "high_risk")
+    try:
+        with pytest.raises(ValueError, match="session cleanup stopped this process before it started"):
+            process_runtime_manager.start_process(
+                command="python3", args_json=f'["{_write_script("race.py", "print(1)")}"]')
+    finally:
+        reset_runtime_context(tokens)
+    assert len(children) == 1 and children[0].poll() is not None, "the unregistered child was left running"
+    assert process_runtime_manager.list_all_processes() == [] and process_runtime_manager._inflight == {}
+    assert process_runtime_manager._open_tickets == {}
+    assert not any(process_tools_module._process_runtime_root().glob("*.log"))
+
+
+def test_run_owned_argv_stops_its_child_on_any_error_after_the_fork(tmp_path):
+    """#1399 re-review S2: an exception past the fork (here ``on_spawn``) stops and reaps the
+    child before it propagates, and the cleanup state says so."""
+    forked = []
+
+    def on_spawn(process, identity):
+        forked.append(process)
+        raise RuntimeError("registration failed")
+
+    state = process_tools_module.OwnedRunCleanup()
+    with pytest.raises(RuntimeError, match="registration failed"):
+        process_tools_module.run_owned_argv(
+            [sys.executable, "-c", "import signal; signal.pause()"], cwd=tmp_path, env={},
+            timeout_seconds=600, on_spawn=on_spawn, cleanup=state)
+    assert len(forked) == 1 and forked[0].poll() is not None, "the child outlived the failed run"
+    assert state.status == "stopped"
+
+
+def test_runtime_dir_cleanup_unlinks_symlinks_and_never_follows_them(tmp_path):
+    """#1399 re-review S3: a symlink to a directory (or file) in a worker root is removed as a
+    link; its target outside the worker root is untouched."""
+    outside = tmp_path / "outside"
+    (outside / "keep").mkdir(parents=True)
+    (outside / "keep" / "file.txt").write_text("keep")
+    worker = tmp_path / "worker"
+    (worker / "nested").mkdir(parents=True)
+    (worker / "nested" / "data.txt").write_text("x")
+    (worker / "dir-link").symlink_to(outside / "keep", target_is_directory=True)
+    (worker / "nested" / "file-link").symlink_to(outside / "keep" / "file.txt")
+    (worker / "dangling").symlink_to(tmp_path / "missing")
+    assert process_tools_module._delete_runtime_dir(worker) is True
+    assert not os.path.lexists(worker)
+    assert (outside / "keep" / "file.txt").read_text() == "keep"
+    top_link = tmp_path / "top-link"
+    top_link.symlink_to(outside / "keep", target_is_directory=True)
+    assert process_tools_module._delete_runtime_dir(top_link) is True
+    assert not os.path.lexists(top_link) and (outside / "keep" / "file.txt").is_file()
+
+
+def test_worker_roots_must_be_private_directories_of_this_user(monkeypatch, tmp_path):
+    """#1399 re-review S4: the worker root is bound read-write by path, so every component
+    below the temp dir must be a real directory owned by this user; otherwise fail closed."""
+    from src.execution import process_isolation
+
+    runtime_root = process_tools_module._runtime_root()
+    workers = runtime_root / "workers"
+    workers.mkdir(exist_ok=True)
+    workers.chmod(0o777)
+    created = process_tools_module._worker_runtime_root("private")
+    assert stat.S_IMODE(workers.stat().st_mode) == 0o700, "a loose component of ours is tightened"
+    assert stat.S_IMODE(created.stat().st_mode) == 0o700
+    process_tools_module._delete_runtime_dir(created)
+
+    elsewhere = tmp_path / "redirect"
+    elsewhere.mkdir()
+    planted = workers / "planted"
+    planted.symlink_to(elsewhere, target_is_directory=True)
+    try:
+        with pytest.raises(process_isolation.ProcessIsolationBlocked, match="worker_root_unsafe"):
+            process_tools_module._worker_runtime_root("planted")
+    finally:
+        planted.unlink()
+    assert list(elsewhere.iterdir()) == []
+
+    real_uid = os.geteuid()
+    monkeypatch.setattr(process_tools_module.os, "geteuid", lambda: real_uid + 1)
+    with pytest.raises(process_isolation.ProcessIsolationBlocked, match="worker_root_unsafe"):
+        process_tools_module._worker_runtime_root("not-ours")

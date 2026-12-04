@@ -92,6 +92,8 @@ _REMEDIES = {
     "sandbox_startup_failed": "bubblewrap exited before the command started; the host is re-probed on the next command",
     "workspace_view_mismatch": "the in-sandbox guard found the workspace view weaker than built; nothing ran",
     "workspace_view_unsafe": "the workspace cannot be represented safely in the sandbox view; fix the named entry",
+    "worker_root_unsafe": ("a command's private runtime folder under the temp directory is not a directory "
+                           "owned by this user (another user or a symlink got there first); remove it"),
 }
 NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only /usr, /etc and the command "
                     "runtime, a fresh /proc and /dev, a private /tmp and its own worker folder; "

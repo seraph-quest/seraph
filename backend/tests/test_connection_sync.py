@@ -29,16 +29,16 @@ from src.integrations import connection_sync as sync
 from src.integrations.gmail_read import GMAIL_READONLY_SCOPE, GoogleGmailReadonlyAdapter, message_key
 from tests.support.clock import fake_clock  # noqa: F401
 from tests.support.sync import Signal, settle, within
+from src.integrations.google_calendar import GoogleCalendarReadonlyAdapter, canonical_event_key
+from src.vault import crypto, encrypt, vault_repository
+from src.work_board.contracts import WorkBoardOwner
+from src.workflows.job_runtime import durable_job_repository
 
 # The Linux process witness is /proc's start ticks in one PID namespace (#1393).
 # Darwin has its own witness (boot session and proc_pidinfo start time), tested
 # natively by the darwin tests next to the Linux ones.
 LINUX_PROC_IDENTITY = pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc process identity witness")
 DARWIN_PROCESS_IDENTITY = pytest.mark.skipif(sys.platform != "darwin", reason="Darwin proc_pidinfo process identity witness")
-from src.integrations.google_calendar import GoogleCalendarReadonlyAdapter, canonical_event_key
-from src.vault import crypto, encrypt, vault_repository
-from src.work_board.contracts import WorkBoardOwner
-from src.workflows.job_runtime import durable_job_repository
 
 OWNER = WorkBoardOwner(principal_id="operator:test-bypass", session_id="test-auth-bypass")
 
@@ -977,10 +977,12 @@ async def test_darwin_dead_original_process_keeps_the_physical_slot_unknown(sour
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     result = await asyncio.to_thread(subprocess.run, [sys.executable, str(Path(__file__).parent / "fixtures" / "connection_sync_process.py"), database_url, str(workspace), str(input_path), "unknown-owner"], capture_output=True, text=True, timeout=30, env=environment)
     assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1])["external_contacts"] == 0
     async with db_factory() as db:
         connection = await db.get(GoogleServiceConnection, "connection")
         job_id = connection.sync_active_job_id
     root = await durable_job_repository.get_job(job_id)
+    assert root["status"] == "unknown_external_effect" and job_id not in runtime._physical_owners.callbacks
     reservation = next(item for item in root["checkpoints"] if item["checkpoint_id"] == "native-physical-resource-reservation")
     assert reservation["payload"]["witness"]["platform"] == "darwin"
     with pytest.raises(sync.SyncError, match="quiescence is not proven"):

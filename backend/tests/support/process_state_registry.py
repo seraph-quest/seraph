@@ -42,6 +42,11 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),
     "src.db.engine:_MAINTENANCE_CONTROL_OPEN": Entry("container", RESTORE),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS": Entry("container", RESTORE),
+    "src.execution.process_isolation:_cache": Entry("container", Shared(
+        "#1103 probe posture keyed by the bwrap digest, runtime identity and hidden paths; a test that needs "
+        "another posture patches the probe or clears the cache, never relies on a cached entry")),
+    "src.execution.process_isolation:_help_cache": Entry("container", Shared(
+        "#1103 bwrap --help flag set per resolved binary path; a pure function of that binary")),
     "src.execution.repo_isolation:_cache": Entry("container", RESTORE),
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
     "src.execution.repo_original_producer:_COMMANDS": Entry("container", RESTORE),
@@ -110,6 +115,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.specialist_lifecycle:_WAIT_SOURCES": Entry("container", RESTORE),
     # ── rebound ───────────────────────────────────────────
     "src.agent.context_window:_encoding_failure_logged": Entry("rebound", RESTORE),
+    "src.execution.process_isolation:_libc": Entry("rebound", Shared(
+        "#1103 the process's own libc handle for the openat2 syscall, loaded once; holds no test input")),
     "src.agent.context_window:completion_with_fallback_sync": Entry("rebound", RESTORE),
     "src.api.extension_metadata:_pending": Entry("rebound", RESTORE),
     "src.auth.service:_auth_touch_retry_after": Entry("rebound", RESTORE),
@@ -156,6 +163,7 @@ PROCESS_STATE: dict[str, Entry] = {
         "the process-wide two-slot blocking transport lane by design; a caller that times out cancels "
         "its queued work, and a call already running is bounded by its own OS/library timeout")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS_GUARD": Entry("primitive", RESTORE),
+    "src.execution.process_isolation:_cache_lock": Entry("primitive", RESTORE),
     "src.execution.repo_isolation:_cache_lock": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS_GUARD": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts_lock": Entry("primitive", RESTORE),

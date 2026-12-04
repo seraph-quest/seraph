@@ -125,6 +125,11 @@ PROCESS_LIFETIME_THREADS: tuple[ProcessLifetimeThread, ...] = (
         "for the process by design",
     ),
     ProcessLifetimeThread(
+        "seraph-process-launcher", "src.tools.process_tools._launcher",
+        "#1103 the one thread that forks every agent-command sandbox; bwrap's --die-with-parent is "
+        "thread-scoped, so it must live for the process by design (started on the first sandboxed launch)",
+    ),
+    ProcessLifetimeThread(
         "DDGS_", "ddgs.DDGS.get_executor (src.tools.web_search_tool)",
         "the ddgs library caches one class-level ThreadPoolExecutor per process on first use",
     ),

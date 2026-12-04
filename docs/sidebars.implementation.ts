@@ -28,6 +28,7 @@ const sidebars: SidebarsConfig = {
             'decisions/near-tee-hosted-inference-only',
             'decisions/dsh-style-plugin-structure',
             'decisions/no-local-cost-limits',
+            'decisions/agent-process-sandbox',
           ],
         },
         'docs-contract',

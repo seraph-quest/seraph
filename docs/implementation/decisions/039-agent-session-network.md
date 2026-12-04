@@ -65,8 +65,13 @@ The namespaces are created by a tiny **anchor** sandbox
   `/etc` and the command runtime, running a fixed pause program that reads
   from a pipe Seraph holds. It gets no workspace, no agent argv and no agent
   input.
-- It is forked from the sandbox launcher thread, so `--die-with-parent` ties
-  it to the backend process like every command sandbox (ADR-038).
+- It is forked from the sandbox launcher thread through
+  `process_limit_bootstrap --parent-death-signal`, which arms
+  `PR_SET_PDEATHSIG(SIGKILL)` before exec of bwrap and refuses to start if
+  its parent is already gone. bwrap's own `--die-with-parent` is armed only
+  once bwrap is running, so a backend that died during the anchor's creation
+  could otherwise leave an anchor behind. The anchor dies with the backend
+  process like every command sandbox (ADR-038).
 - bwrap's `--info-fd` reports the namespace init's PID and its network
   namespace inode. Seraph takes a pidfd for that init, opens its `ns/net`,
   checks the inode against bwrap's report and against the backend's own
@@ -208,13 +213,15 @@ that have no session. Commands on it can reach each other's servers on
     even bind that port);
   - a command cannot take a link down, set an address or make a namespace;
   - teardown stops the anchor and its namespace init is gone; a fence stops
-    every network; a killed backend takes the anchor with it;
+    every network; a killed backend takes the anchor with it, even while
+    another process holds the anchor's pipe open;
   - a dead anchor is rebuilt when nothing runs in it and refused with
     `agent_network_lost` while a background process runs, which is left
     running;
   - the guard refuses a network with unexpected interfaces up, and the probe
     reports `agent_network_unavailable` for a failing anchor or join.
-- On every host: the approval text word for word, the posture digest per
+- On every host: the anchor bootstrap refusing a parent that is already
+  gone, the approval text word for word, the posture digest per
   network field, the bootstrap's fail-closed join, creation on the launcher
   thread, refusal during teardown, an `unknown` stop failing a fail-closed
   delete, and the teardown-versus-forking race gated on exact steps.

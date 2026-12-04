@@ -30,6 +30,20 @@ def apply_process_limits(ceilings):
             print("process_resource_limit_unavailable:" + name, file=sys.stderr)
 
 
+def set_parent_death_signal(expected_parent):
+    """PR_SET_PDEATHSIG(SIGKILL); False when unavailable or the parent already exited."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+            return False
+    except (AttributeError, OSError):
+        return False
+    # The parent may have died before prctl: then this process was reparented.
+    return os.getppid() == expected_parent
+
+
 def join_network(userns_fd, netns_fd):
     """setns into the agent network's owning user namespace, then its network namespace; close both fds."""
     try:
@@ -51,6 +65,19 @@ def main(argv=None):
     sandbox_monitor = bool(argv) and argv[0] == "--sandbox-monitor"
     if sandbox_monitor:
         argv = argv[1:]
+    # The agent network anchor (#1130, ADR-039): SIGKILL when the launching
+    # thread exits, set before exec (it survives exec of a non-setuid
+    # binary), and refuse if that parent is already gone.
+    if argv[:1] == ["--parent-death-signal"]:
+        try:
+            expected_parent = int(argv[1])
+        except (IndexError, ValueError):
+            print("process_limit_bootstrap_invalid", file=sys.stderr)
+            return 125
+        argv = argv[2:]
+        if not set_parent_death_signal(expected_parent):
+            print("process_parent_death_signal_unavailable", file=sys.stderr)
+            return 125
     # The agent network (#1130, ADR-039): enter the anchor's user and network
     # namespaces through the fds Seraph holds, before bubblewrap is exec'd.
     # This process is fresh and single-threaded, so setns is safe here.

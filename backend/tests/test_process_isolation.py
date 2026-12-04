@@ -681,6 +681,46 @@ def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
         os.close(anchor)
 
 
+_ANCHOR_STAND_IN = """
+import json, os, signal, subprocess, sys
+from config.settings import settings
+settings.workspace_dir = sys.argv[1]
+from src.tools import process_tools
+manager = process_tools.process_runtime_manager
+posture = process_tools._require_sandbox_posture()
+network = process_tools._launcher.run(lambda: manager._agent_network(None, posture))
+# Another process keeps the anchor's hold pipe open, so only the parent-death signal can end it.
+holder = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=[network.hold_fd])
+with open(os.path.join(sys.argv[1], "anchor.json"), "w") as handle:
+    json.dump({"anchor": network.anchor.pid, "holder": holder.pid}, handle)
+os.write(int(sys.argv[2]), b"r")
+signal.pause()
+"""
+
+
+def test_the_anchor_dies_with_its_backend_even_while_its_pipe_stays_open(workspace, spawned):
+    """A killed backend never leaves an anchor behind (#1130), even while another process keeps
+    the anchor's hold pipe open: the parent-death signal ends it, not the pipe's EOF."""
+    import select
+    import signal as signals
+
+    ready = spawned.ready_pipe()
+    backend = spawned.popen([sys.executable, "-c", _ANCHOR_STAND_IN, str(workspace), str(ready.child_fd)],
+                            ready=ready, cwd=str(Path(__file__).resolve().parents[1]))
+    ready.wait()
+    pids = json.loads((workspace / "anchor.json").read_text())
+    anchor, holder = os.pidfd_open(pids["anchor"]), os.pidfd_open(pids["holder"])
+    try:
+        backend.kill()
+        backend.wait()
+        readable, _, _ = select.select([anchor], [], [], 30)  # liveness watchdog only
+        assert readable, "the agent network anchor outlived its killed backend"
+    finally:
+        signals.pidfd_send_signal(holder, signals.SIGKILL)
+        os.close(anchor)
+        os.close(holder)
+
+
 def test_timeout_tears_down_a_double_forked_daemon(workspace, monkeypatch):
     import threading
 
@@ -1496,6 +1536,27 @@ _POSTURE = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/us
 
 def _network(key):
     return process_tools_module._launcher.run(lambda: process_runtime_manager._agent_network(key, _POSTURE))
+
+
+def test_the_anchor_bootstrap_refuses_when_its_parent_is_already_gone():
+    """The anchor's parent-death signal is armed before bwrap starts; a parent that died
+    before that (the anchor was reparented) ends the launch instead of leaving an anchor
+    that nothing would ever stop (#1130)."""
+    bootstrap = Path(process_tools_module.__file__).with_name("process_limit_bootstrap.py")
+
+    def launch(parent: int) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-S", "-B", str(bootstrap), "--parent-death-signal",
+                               str(parent), "300", "1073741824", "64", "1048576", "--", sys.executable, "-c",
+                               "print('started')"], capture_output=True, text=True)
+
+    not_our_parent = launch(os.getpid() + 1 if os.getpid() + 1 != os.getppid() else os.getpid() + 2)
+    assert not_our_parent.returncode == 125 and not_our_parent.stdout == ""
+    assert "process_parent_death_signal_unavailable" in not_our_parent.stderr
+    ours = launch(os.getpid())
+    if sys.platform == "linux":
+        assert ours.returncode == 0 and ours.stdout == "started\n", ours
+    else:  # no prctl: refused, never started without the signal
+        assert ours.returncode == 125 and "process_parent_death_signal_unavailable" in ours.stderr
 
 
 def test_bootstrap_never_continues_when_the_network_join_fails(capsys):

@@ -982,7 +982,7 @@ NS_GET_USERNS = 0xB701  # _IO(0xb7, 0x1): the user namespace that owns a namespa
 # dies). It takes no agent input and sees no workspace.
 ANCHOR_SOURCE = "import os\nos.read(0, 1)\n"
 _BOOTSTRAP = Path(__file__).resolve().parents[1] / "tools" / "process_limit_bootstrap.py"
-# The probe's fixed rlimit ceilings for its bootstrap (the process tools pass their own).
+# Fixed rlimit ceilings for the probe's and the anchor's bootstrap (the process tools pass their own).
 _PROBE_CEILINGS = ("300", str(8 * 1024 ** 3), "64", str(1024 * 1024))
 
 
@@ -1050,7 +1050,12 @@ class AgentNetwork:
             info_read, info_write = os.pipe2(os.O_CLOEXEC)
             hold_read, hold_write = os.pipe2(os.O_CLOEXEC)
             stderr_fd = _anonymous_file()
-            argv = [posture.bwrap_path, "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+            # Through the bootstrap: bwrap's own --die-with-parent covers only its
+            # child, so the bootstrap arms PR_SET_PDEATHSIG for bwrap itself (the
+            # anchor dies when the forking thread does, whatever else holds its pipes).
+            argv = [sys.executable, "-I", "-S", "-B", str(_BOOTSTRAP), "--parent-death-signal", str(os.getpid()),
+                    *_PROBE_CEILINGS, "--",
+                    posture.bwrap_path, "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
                     "--unshare-uts", "--die-with-parent", "--cap-drop", "ALL", *_system_root_args(),
                     *_runtime_args(runtime.read_only_paths), "--remount-ro", "/", "--info-fd", str(info_write),
                     "--", str(runtime.interpreter), "-I", "-S", "-B", "-c", ANCHOR_SOURCE]

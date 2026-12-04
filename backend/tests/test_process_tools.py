@@ -505,8 +505,8 @@ def test_run_command_cancel_event_kills_in_flight_process_within_bound(tmp_path,
 
 
 def _is_agent_network_anchor(argv) -> bool:
-    """The session's agent network anchor (#1130): bwrap forked directly, not through the bootstrap."""
-    return Path(argv[0]).name == "bwrap" and "--info-fd" in argv
+    """The session's agent network anchor (#1130), forked before the command itself."""
+    return "--parent-death-signal" in argv and "--info-fd" in argv
 
 
 @pytest.mark.parametrize("background", [False, True], ids=["run", "start"])

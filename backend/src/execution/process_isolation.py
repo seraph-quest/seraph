@@ -103,6 +103,12 @@ STALE_INODE_NOTE = ("Top-level workspace files are bound by inode at launch: if 
                     "while the command runs, the command keeps the old file and its writes to it are lost.")
 LOCALHOST_NOTE = ("This process shares the host network: it can reach the internet, your local network, "
                   "and localhost services, including Seraph's own API.")
+# Abstract Unix sockets belong to the network namespace, so a shared network
+# shares them too (#1399 re-review B1; isolating them needs its own network
+# namespace, tracked in #1130).
+ABSTRACT_SOCKET_NOTE = ("It can also reach your desktop session (X11) and other local services through "
+                        "abstract Unix sockets, so it may be able to type into or read your desktop: "
+                        "host files being hidden does not contain it.")
 NO_LOGIN_NOTE = ("No-login mode is on: any loopback client is treated as the operator, so this process can act "
                  "as you through Seraph's API (approve actions, change settings, read the vault).")
 
@@ -1041,6 +1047,7 @@ def approval_lines(network: Literal["none", "host"], view_counts: Mapping[str, i
              READ_ONLY_LEVEL_NOTE, NOT_VISIBLE_NOTE, STALE_INODE_NOTE]
     if network == "host":
         lines.append(LOCALHOST_NOTE)
+        lines.append(ABSTRACT_SOCKET_NOTE)
         if local_no_login:
             lines.append(NO_LOGIN_NOTE)
     else:

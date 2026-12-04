@@ -1070,6 +1070,8 @@ def test_start_process_approval_says_it_can_act_as_the_operator_in_no_login_mode
     foreground = run_command.get_approval_context({"command": "python3"})["approval_notes"]
     assert process_isolation.LOCALHOST_NOTE in background and "internet" in process_isolation.LOCALHOST_NOTE
     assert (process_isolation.NO_LOGIN_NOTE in background) is no_login
+    assert process_isolation.ABSTRACT_SOCKET_NOTE in background and "X11" in process_isolation.ABSTRACT_SOCKET_NOTE
+    assert process_isolation.ABSTRACT_SOCKET_NOTE not in foreground
     assert process_isolation.NO_LOGIN_NOTE not in foreground  # loopback-only network
     assert process_isolation.NOT_VISIBLE_NOTE in foreground and "/etc" in process_isolation.NOT_VISIBLE_NOTE
 
@@ -1102,3 +1104,41 @@ def test_startup_waits_on_the_guard_or_eof_never_on_a_clock():
         process_isolation.STARTUP_INTERRUPTED)
     assert len(checks) == 4
     assert wait([b"ok\n"], close=False, interrupted=lambda: False) is None
+
+
+def test_start_process_reaches_host_abstract_sockets_and_its_approval_says_so(workspace):
+    """#1399 re-review B1: abstract Unix sockets (X11's @/tmp/.X11-unix/X0) belong to the network
+    namespace, so the shared-network start_process reaches a host listener and run_command does
+    not. This pins the residual (#1130) and that the approval names it plainly."""
+    import select
+    import uuid
+
+    name = f"\0seraph-test-{uuid.uuid4().hex}"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(name)
+    listener.listen(1)
+    body = f"""
+        import errno, socket
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.connect({name!r})
+            client.sendall(b"from-sandbox")
+            print("connected")
+        except OSError as exc:
+            print(errno.errorcode.get(exc.errno, exc.errno))
+    """
+    try:
+        foreground = _python(workspace, body)
+        assert foreground["stdout"].strip() == "ECONNREFUSED", foreground
+        relative = _script(workspace, "abstract.py", body)
+        process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
+        ready, _, _ = select.select([listener], [], [], 60)  # liveness watchdog only
+        assert ready, "the background command never connected"
+        connection, _ = listener.accept()
+        with connection:
+            assert connection.recv(64) == b"from-sandbox"
+    finally:
+        listener.close()
+    notes = start_process.get_approval_context({"command": "python3"})["approval_notes"]
+    assert process_isolation.ABSTRACT_SOCKET_NOTE in notes
+    assert start_process.get_approval_context({"command": "python3"})["host_abstract_unix_sockets_reachable"] is True

@@ -1368,6 +1368,7 @@ def _prepare_sandbox(
         **view.summary(),
         "process_isolation": "bwrap_userns_workspace_view",
         "network_namespace": "loopback_only" if network == "none" else "host_shared",
+        "host_abstract_unix_sockets_reachable": network == "host",
         "host_paths_outside_workspace_visible": False,
         "workspace_view_stale_inode_note": process_sandbox.STALE_INODE_NOTE,
     }
@@ -1553,6 +1554,7 @@ def _sandbox_approval_context(*, network: str) -> dict[str, Any]:
         "workspace_view_read_only_levels": [".", "artifacts", "artifacts/mail"],
         "host_paths_outside_workspace_visible": False,
         "network_namespace": "loopback_only" if network == "none" else "host_shared",
+        "host_abstract_unix_sockets_reachable": network == "host",
         "approval_notes": process_sandbox.approval_lines(network, counts, local_no_login=_local_no_login_active()),
     }
 

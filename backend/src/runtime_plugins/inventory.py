@@ -503,9 +503,15 @@ OWNERS = (*OWNERS,
         # --die-with-parent is thread-scoped), the probe runs bwrap self-tests,
         # and shutdown stops every command before the owner lease is released.
         "src.tools.process_tools:_LauncherThread.run": "thread",
-        "src.tools.process_tools:_spawn_sandboxed": "subprocess",
+        "src.tools.process_tools:_fork_into_network": "subprocess",
         "src.execution.process_isolation:bwrap_flags": "subprocess",
-        "src.execution.process_isolation:_run_probe": "subprocess",
+        "src.execution.process_isolation:_run_probe_launch": "subprocess",
+        # #1130 (ADR-039): the agent network's anchor, a bwrap with a fixed
+        # pause program and no agent input, forked on the launcher thread
+        # (the probe's own anchor on the probe's thread); ``stop`` ends it by
+        # identity at session teardown, fences, shutdown and probe end.
+        "src.execution.process_isolation:AgentNetwork": "lifecycle_method",
+        "src.execution.process_isolation:AgentNetwork.create": "subprocess",
         "src.app:_stop_agent_processes": "thread",
         f"{_PW}_stop_agent_processes]": "lifespan_step",
         f"{_PW}_log_agent_command_host]": "lifespan_step",

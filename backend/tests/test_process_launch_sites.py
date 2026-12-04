@@ -50,14 +50,14 @@ def test_process_tools_launch_agent_commands_only_through_the_sandbox():
     # branch, which only the GitHub CLI reader reaches (#1335; the seam test
     # pins run_owned_argv's callers to run_command and that reader).
     popen = _calls(tree, "subprocess.Popen")
-    assert set(popen) == {"_spawn_sandboxed", "run_owned_argv"}
+    assert set(popen) == {"_fork_into_network", "run_owned_argv"}
     assert len(popen["run_owned_argv"]) == 1
     run_owned = next(node for node in ast.walk(tree)
                      if isinstance(node, ast.FunctionDef) and node.name == "run_owned_argv")
     branch = next(node for node in ast.walk(run_owned)
                   if isinstance(node, ast.If) and ast.unparse(node.test) == "sandbox is None")
     assert popen["run_owned_argv"][0] in list(ast.walk(branch.body[0]))
-    # Every sandboxed spawn passes the view's fds and a new session.
+    # Every sandboxed spawn passes the view's fds, its agent network (#1130) and a new session.
     spawned = _calls(tree, "_spawn_sandboxed")
     assert set(spawned) == {"run_owned_argv", "ProcessRuntimeManager.start_process"}
     for calls in spawned.values():
@@ -65,6 +65,14 @@ def test_process_tools_launch_agent_commands_only_through_the_sandbox():
             keywords = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
             assert keywords.get("start_new_session") == "True"
             assert keywords.get("pass_fds") in {"sandbox.pass_fds", "sandbox.launch.pass_fds"}
+            assert keywords.get("network") in {"sandbox.network", "sandbox.launch.network"}
+    # The fork itself runs only as the launcher job of ``_spawn_sandboxed``, with the
+    # bootstrap's --join-netns argv and the network's held fds: there is no host-network launch.
+    assert set(_calls(tree, "_fork_into_network")) == {"_spawn_sandboxed"}
+    fork = popen["_fork_into_network"][0]
+    assert ast.unparse(fork.args[0]) == "joined"
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in fork.keywords}["pass_fds"] == (
+        "[*pass_fds, *network.join_fds()]")
     assert ast.unparse(spawned["ProcessRuntimeManager.start_process"][0].args[0]) == "sandbox.launch.argv"
     # run_command hands run_owned_argv the prepared sandbox, never a bare argv.
     owned = _calls(tree, "run_owned_argv")
@@ -130,13 +138,16 @@ def test_repo_sandbox_binds_no_runtime_owned_workspace_state(tmp_path):
 # new spawn under ``seraph.sandbox.v1`` fails here until it is sandboxed or listed.
 _REVIEWED_SANDBOX_SPAWNS = {
     # Agent commands: always the OS sandbox (#1103).
-    "src.tools.process_tools:_spawn_sandboxed": "the one agent-command fork, on the launcher thread",
+    "src.tools.process_tools:_fork_into_network": "the one agent-command fork, on the launcher thread, "
+                                                  "joined to its agent network (#1130)",
     "src.tools.process_tools:run_owned_argv": "sandboxed for run_command; unsandboxed only for the "
                                               "reviewed GitHub CLI reader (#1335), pinned in test_sandbox_seam_1329",
     "src.tools.process_limit_bootstrap:main": "the bootstrap's exec of bwrap inside an agent-command launch",
     # Sandbox self-tests: fixed programs, no agent input.
     "src.execution.process_isolation:bwrap_flags": "bwrap --help, fixed argv",
-    "src.execution.process_isolation:_run_probe": "the fixed probe program in a synthetic view",
+    "src.execution.process_isolation:_run_probe_launch": "the fixed probe program in a synthetic view",
+    "src.execution.process_isolation:AgentNetwork.create": "the agent network anchor (#1130): bwrap with a "
+                                                           "fixed pause program, no workspace, no agent input",
     # Reviewed tool packages: their own bwrap rootfs (checked below).
     "src.execution.tool_package_runner:execute": "starts the reviewed tool-package supervisor",
     "src.execution.tool_package_supervisor:run_isolated": "the tool-package bwrap launch",

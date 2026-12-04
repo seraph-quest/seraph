@@ -2188,14 +2188,26 @@ This holds whatever the script does: python and node file opens, `sed w`,
 `sed -i` and shell redirection are refused by the kernel. The agent file
 tools are unaffected.
 
-`run_command` has a loopback-only network. `start_process` shares the host
-network, and its approval says it can reach the internet, the local network
-and localhost services, including Seraph's own API, and that it can reach
-your desktop session (X11) and other local services through abstract Unix
-sockets, so it may be able to type into or read your desktop; hidden host
-files do not contain it. In the local no-login mode the approval also says
-the process can act as the operator through Seraph's API. Isolating these
-needs a separate network namespace, tracked in #1130.
+Both tools run in their session's private **agent network**
+([ADR-039](./decisions/039-agent-session-network.md), #1130 slice 1). Each
+session gets one user and network namespace, created on its first command by
+a small bubblewrap anchor and held by Seraph; launches with no session share
+one unscoped network. Inside there is only `lo`: a command reaches the
+session's own `start_process` servers on `127.0.0.1`, but not Seraph's API,
+other services on this computer, the desktop session (X11 and D-Bus abstract
+sockets) or other sessions, and the host cannot reach the agent's servers
+either (so they cannot be opened from the browser). There is no internet in
+this slice; the approval says so with the reason, and internet through
+`pasta` is the next slice. The approval for both tools states this network;
+the earlier notes about the shared host network are gone. Session teardown
+stops the session's network after its processes (an unproven stop fails a
+fail-closed delete), workspace fences and shutdown stop every network, and
+the networks die with the backend. If a network's anchor dies while the
+backend runs, the next command rebuilds it when nothing runs in it, and is
+refused with `process_isolation_unavailable:agent_network_lost` while a
+background process of that network still runs (stop it, then run the command
+again). A host where the network cannot be created blocks both tools with
+`agent_network_unavailable` before any approval.
 Every launch drops all capabilities. Outside the workspace a command sees
 only read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and
 `/dev`, a private `/tmp` and its own worker folder (every component of

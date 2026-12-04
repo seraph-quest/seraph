@@ -1355,10 +1355,15 @@ def _prepare_sandbox(
     cwd: Path,
     worker_root: Path,
     *,
-    network: str,
+    network: Callable[[], process_sandbox.AgentNetwork],
+    session_scoped: bool,
     posture: process_sandbox.ProcessIsolationPosture,
 ) -> _PreparedSandbox:
-    """Build this launch's workspace view and argv (bootstrap -> bwrap -> guard -> target)."""
+    """Build this launch's workspace view and argv (bootstrap -> bwrap -> guard -> target).
+
+    ``network`` resolves the launch's agent network (#1130); it is called on
+    the launcher thread right before the fork, which then joins it.
+    """
     root, protected, access_for = _sandbox_view_policy()
     # Only the probed runtime is bound read-only. Nothing is derived from
     # agent-writable state (a workspace .venv's pyvenv.cfg, a worker root):
@@ -1373,18 +1378,19 @@ def _prepare_sandbox(
             view=view,
             cwd=cwd,
             writable=(worker_root,),
-            network=network,
+            network="joined",
         )
     except BaseException:
         view.close()
         raise
     launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
+    launch.network = network
     env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
     summary = {
         **view.summary(),
         "process_isolation": "bwrap_userns_workspace_view",
-        "network_namespace": "loopback_only" if network == "none" else "host_shared",
-        "host_abstract_unix_sockets_reachable": network == "host",
+        **process_sandbox.AGENT_NETWORK_POSTURE,
+        "agent_network_scope": "session" if session_scoped else "unscoped",
         "host_paths_outside_workspace_visible": False,
         "workspace_view_stale_inode_note": process_sandbox.STALE_INODE_NOTE,
     }
@@ -1432,9 +1438,38 @@ class _LauncherThread:
 _launcher = _LauncherThread()
 
 
-def _spawn_sandboxed(argv: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
-    """The one sandbox launch site: forked on the launcher thread (``--die-with-parent``)."""
-    return _launcher.run(lambda: subprocess.Popen(argv, **kwargs))
+def _spawn_sandboxed(
+    argv: list[str],
+    *,
+    network: Callable[[], process_sandbox.AgentNetwork] | None,
+    pass_fds: list[int],
+    **kwargs: Any,
+) -> subprocess.Popen[Any]:
+    """The one sandbox launch site: forked on the launcher thread (``--die-with-parent``).
+
+    The launch's agent network (#1130) is resolved in the same launcher job,
+    right before the fork, so its held namespace fds cannot be released in
+    between (a network stop runs on this thread too).
+    """
+    if network is None:
+        raise process_sandbox.blocked("agent_network_failed", "the launch names no agent network")
+    return _launcher.run(lambda: _fork_into_network(argv, network(), pass_fds, kwargs))
+
+
+def _fork_into_network(
+    argv: list[str],
+    network: process_sandbox.AgentNetwork,
+    pass_fds: list[int],
+    kwargs: dict[str, Any],
+) -> subprocess.Popen[Any]:
+    """Fork the bootstrap with ``--join-netns`` for ``network`` (launcher thread only)."""
+    # ``_process_launch_argv``: interpreter, -I, -S, -B, bootstrap, --sandbox-monitor, ...
+    if argv[5:6] != ["--sandbox-monitor"] or Path(argv[4]).name != "process_limit_bootstrap.py":
+        raise ValueError("a sandbox launch starts with the process bootstrap")
+    joined = [*argv[:6], *process_sandbox.join_bootstrap_args(network), *argv[6:]]
+    process = subprocess.Popen(joined, pass_fds=[*pass_fds, *network.join_fds()], **kwargs)
+    network.members.append(process)
+    return process
 
 
 class _SandboxStartupFailed(Exception):
@@ -1448,8 +1483,13 @@ class _SandboxStartupFailed(Exception):
 
 def _sandbox_startup_failure(reason: str, diagnostic: str) -> process_sandbox.ProcessIsolationBlocked:
     """Map a launch that never reached the guard's sentinel to its typed block."""
-    if reason.startswith("workspace_view_mismatch:"):
+    if reason.startswith(("workspace_view_mismatch:", "agent_network_mismatch:")):
         return process_sandbox.blocked(reason)
+    if "process_network_join_failed" in diagnostic:
+        # The bootstrap could not enter the agent network (#1130); nothing ran,
+        # and it never continues in the backend's network.
+        process_sandbox.clear_probe_cache()
+        return process_sandbox.blocked("agent_network_failed")
     if "Race condition" in diagnostic:
         # bwrap re-checks each fd bind's inode after mounting.
         return process_sandbox.blocked("workspace_view_unsafe:entry_changed_during_launch")
@@ -1548,11 +1588,11 @@ def _process_approval_context(
         context["confirmation_scope"] = "bounded_command_execution"
     if tool_name in {"run_command", "start_process"}:
         context["command"] = _sanitized_process_arguments(arguments).get("command")
-        context.update(_sandbox_approval_context(network="host" if tool_name == "start_process" else "none"))
+        context.update(_sandbox_approval_context(tool_name))
     return context
 
 
-def _sandbox_approval_context(*, network: str) -> dict[str, Any]:
+def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
     """Sandbox posture bound into the approval fingerprint (#1103).
 
     A posture change after approval changes the fingerprint, so the earlier
@@ -1564,14 +1604,16 @@ def _sandbox_approval_context(*, network: str) -> dict[str, Any]:
         return {"process_isolation_variant": posture.variant,
                 "process_isolation_unavailable_reason": posture.reason}
     counts = _sandbox_protected_counts()
+    # #1130: the agent network's fields are part of the posture digest
+    # (``approval_fields``); the scope only changes the wording.
+    session_scoped = get_current_session_id() is not None
     return {
         **posture.approval_fields(),
         "workspace_view": "os_enforced",
         "workspace_view_read_only_levels": [".", "artifacts", "artifacts/mail"],
         "host_paths_outside_workspace_visible": False,
-        "network_namespace": "loopback_only" if network == "none" else "host_shared",
-        "host_abstract_unix_sockets_reachable": network == "host",
-        "approval_notes": process_sandbox.approval_lines(network, counts, local_no_login=_local_no_login_active()),
+        "agent_network_scope": "session" if session_scoped else "unscoped",
+        "approval_notes": process_sandbox.approval_lines(tool_name, counts, session_scoped=session_scoped),
     }
 
 
@@ -1625,12 +1667,6 @@ def _require_sandbox_unless_admitted() -> None:
         return
     from src.runtime_plugins.sandbox_seam import require_sandbox
     require_sandbox()
-
-
-def _local_no_login_active() -> bool:
-    from src.auth.service import local_no_login_active
-
-    return local_no_login_active()
 
 
 def _sandbox_preflight_error() -> str | None:
@@ -2409,6 +2445,7 @@ def run_owned_argv(
         else:
             process = _spawn_sandboxed(
                 argv,
+                network=sandbox.network,
                 cwd=str(cwd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2655,6 +2692,8 @@ class ManagedProcess:
             "trust_partition": "session_disposable_worker",
             "session_scoped": self.owner_session_id is not None,
             "session_id": self.owner_session_id,
+            # #1130: the process runs in its session's private agent network.
+            "network": "session_private" if self.owner_session_id is not None else "unscoped_private",
             "leader_identity_verified": self.leader_identity is not None,
             "stop_requested": self.stop_requested,
             "cleanup_status": self.cleanup_status,
@@ -2751,6 +2790,10 @@ class ProcessRuntimeManager:
         self._open_tickets: dict[int, _LaunchTicket] = {}
         self._stopping_sessions: set[str] = set()
         self._last_session_cleanup_receipt: dict[str, Any] | None = None
+        # Agent networks (#1130, ADR-039), keyed by session id (None: launches
+        # with no session). Created and stopped only on the launcher thread,
+        # so a network's fds stay valid from its lookup to the fork.
+        self._networks: dict[str | None, process_sandbox.AgentNetwork] = {}
 
     @property
     def last_session_cleanup_receipt(self) -> dict[str, Any] | None:
@@ -3003,8 +3046,83 @@ class ProcessRuntimeManager:
             stopped += status == "stopped"
             unknown += status == "unknown"
             failed += status not in {"stopped", "unknown"}
+        # #1130: then every agent network (anchors stopped by identity).
+        networks = self._stop_agent_networks()
+        network_unknown = sum(status != "stopped" for status in networks.values())
         return {"requested": len(claimed) + len(inflight) + conflicts, "stopped": stopped,
-                "unknown": unknown, "failed": failed, "conflict": conflicts}
+                "unknown": unknown + network_unknown, "failed": failed, "conflict": conflicts,
+                "agent_networks": len(networks), "agent_networks_unknown": network_unknown}
+
+    # ------------------------------------------------- agent networks (#1130)
+
+    def _agent_network(
+        self, key: str | None, posture: process_sandbox.ProcessIsolationPosture
+    ) -> process_sandbox.AgentNetwork:
+        """The agent network of ``key``, created on its first launch (launcher thread only).
+
+        Called under the launch's ticket, so a workspace fence waits for it and
+        no network is created while launches are blocked. A session whose
+        teardown began gets none. A network whose anchor died is rebuilt when
+        nothing still runs in it; otherwise the launch is refused with
+        ``agent_network_lost`` and nothing is stopped automatically.
+        """
+        with self._lock:
+            if key is not None and key in self._stopping_sessions:
+                raise ValueError("session cleanup is in progress; agent commands are temporarily unavailable.")
+            network = self._networks.get(key)
+        if network is not None and not network.alive():
+            if network.has_live_members():
+                raise process_sandbox.blocked("agent_network_lost")
+            status = network.stop()
+            with self._lock:
+                if self._networks.get(key) is network:
+                    del self._networks[key]
+            if status != "stopped":
+                raise process_sandbox.blocked("agent_network_failed", "the previous network could not be released")
+            network = None
+        if network is None:
+            runtime, _executables = _sandbox_runtime()
+            try:
+                network = process_sandbox.AgentNetwork.create(
+                    posture, runtime, scope="session" if key is not None else "unscoped"
+                )
+            except process_sandbox.AgentNetworkFailed as exc:
+                # The host may have changed under the cached probe.
+                process_sandbox.clear_probe_cache()
+                raise process_sandbox.blocked("agent_network_failed", exc.diagnostic) from None
+            with self._lock:
+                self._networks[key] = network
+        return network
+
+    def _network_for(
+        self, key: str | None, posture: process_sandbox.ProcessIsolationPosture
+    ) -> Callable[[], process_sandbox.AgentNetwork]:
+        return lambda: self._agent_network(key, posture)
+
+    def _stop_agent_networks(self, keys: list[str | None] | None = None) -> dict[str | None, str]:
+        """Stop the agent networks of ``keys`` (all when None) on the launcher thread; status per key.
+
+        ``none`` when that key had no network. Runs after the caller stopped
+        the processes, so nothing waits on a launch here.
+        """
+        def stop_networks() -> dict[str | None, str]:
+            with self._lock:
+                wanted = list(self._networks) if keys is None else keys
+                taken = {key: self._networks.pop(key, None) for key in wanted}
+            results: dict[str | None, str] = {}
+            for key, network in taken.items():
+                try:
+                    results[key] = "none" if network is None else network.stop()
+                except Exception:
+                    logger.exception("Agent network stop failed")
+                    results[key] = "unknown"
+            return results
+
+        try:
+            return _launcher.run(stop_networks)
+        except Exception:
+            logger.exception("Agent network stop failed")
+            return {key: "unknown" for key in (keys if keys is not None else ["all"])}
 
     def begin_session_cleanup(self, session_id: str) -> bool:
         with self._lock:
@@ -3034,6 +3152,9 @@ class ProcessRuntimeManager:
         timeout = _normalize_timeout_seconds(timeout_seconds)
         # #1103: fail closed before any worker state exists: no OS sandbox, no command.
         posture = _require_sandbox_posture()
+        # #1130: the command joins its session's agent network (one shared
+        # network for launches with no session).
+        session_id = get_current_session_id()
         ticket = self._enter_launch()
         try:
             worker_root = _worker_runtime_root(uuid.uuid4().hex)
@@ -3055,10 +3176,11 @@ class ProcessRuntimeManager:
                     "cwd": str(resolved_cwd),
                     "timeout_seconds": timeout,
                 }
-            # #1103: run_command gets an unshared network namespace (loopback
-            # only): local endpoints trust 127.0.0.1, so a shared one would reach them.
+            # #1130: the session's private agent network: its own loopback,
+            # shared with this session's background processes, never the host's.
             sandbox = _prepare_sandbox(
-                executable, args, resolved_cwd, worker_root, network="none", posture=posture
+                executable, args, resolved_cwd, worker_root, network=self._network_for(session_id, posture),
+                session_scoped=session_id is not None, posture=posture,
             )
             # #1329: the sandbox seam gates the spawn; its one check is the last
             # step before the child exists (or it already ran in the approval's
@@ -3165,10 +3287,12 @@ class ProcessRuntimeManager:
             output_path = _process_runtime_root() / f"{process_id}.log"
             worker_root = _worker_runtime_root(process_id)
             try:
-                # Background servers share the host network namespace so other
-                # process-tool invocations can reach them; the approval says so.
+                # #1130: background servers run in the session's private agent
+                # network, where this session's commands reach them on 127.0.0.1.
                 sandbox = _prepare_sandbox(
-                    executable, args, resolved_cwd, worker_root, network="host", posture=posture
+                    executable, args, resolved_cwd, worker_root,
+                    network=self._network_for(owner_session_id, posture),
+                    session_scoped=owner_session_id is not None, posture=posture,
                 )
             except BaseException:
                 _delete_runtime_dir(worker_root)
@@ -3185,6 +3309,7 @@ class ProcessRuntimeManager:
                 with os.fdopen(output_fd, "w", encoding="utf-8", errors="replace") as output_stream:
                     popen = _spawn_sandboxed(
                         sandbox.launch.argv,
+                        network=sandbox.launch.network,
                         cwd=str(resolved_cwd),
                         stdout=output_stream,
                         stderr=subprocess.STDOUT,
@@ -3394,6 +3519,7 @@ class ProcessRuntimeManager:
             except Exception:
                 logger.debug("Failed to stop test process %s", process.process_id, exc_info=True)
             self._delete_process_artifacts(process)
+        self._stop_agent_networks()
         with self._lock:
             self._processes.clear()
             self._inflight.clear()
@@ -3533,6 +3659,9 @@ class ProcessRuntimeManager:
             failed_count += max(0, len(claimed) - processed_count)
             raise
         finally:
+            # #1130: then the session's agent network, while the teardown
+            # fence still refuses new networks for this session.
+            network_status = self._stop_agent_networks([session_id]).get(session_id, "unknown")
             with self._lock:
                 for process in claimed:
                     if process.process_id in self._processes:
@@ -3544,11 +3673,12 @@ class ProcessRuntimeManager:
                     "unknown": unknown_count,
                     "failed": failed_count,
                     "conflict": conflicts,
+                    "agent_network": network_status,
                 }
                 self._last_session_cleanup_receipt = receipt
             if fence_acquired:
                 self.end_session_cleanup(session_id)
-        if fail_closed and (unknown_count or failed_count or conflicts):
+        if fail_closed and (unknown_count or failed_count or conflicts or network_status == "unknown"):
             raise SessionProcessCleanupError(receipt)
         return len(processes) + len(inflight) + len(unforked)
 

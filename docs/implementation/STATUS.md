@@ -100,8 +100,12 @@ view:
 - **READ_ONLY state:** read-only.
 - **Read-only levels:** commands cannot create, rename or delete entries at
   the workspace top level, `artifacts/` or `artifacts/mail/`.
-- **Network:** loopback only for `run_command`; shared for `start_process`,
-  whose approval says so.
+- **Network:** both tools run in their session's private agent network
+  ([#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 1,
+  [ADR-039](./decisions/039-agent-session-network.md)): commands reach the
+  session's own servers on `127.0.0.1`, but not Seraph's API, other host
+  loopback services, host abstract sockets (X11, D-Bus) or other sessions.
+  No internet yet (slice 2, `pasta`); the operator allow-list is slice 3.
 
 All capabilities are dropped. Outside the workspace a command sees only
 read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and `/dev`,
@@ -136,17 +140,13 @@ Proof and limits:
 - a pre-existing hard-link alias of a READ_ONLY file stays writable through
   that alias;
 - top-level files are bound by inode for the length of a command;
-- `start_process` shares the host network (internet, LAN, cloud metadata,
-  localhost including Seraph's API, which is operator authority in no-login
-  mode, and abstract Unix sockets, which reach the desktop session through
-  X11); its approval says so, and isolating it is
-  [#1130](https://github.com/seraph-quest/seraph/issues/1130);
+- agent commands have no internet in the private session network until
+  [#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 2
+  (`pasta`); the operator allow-list for local services is slice 3;
 - agent commands inside containers
-  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS
+  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
   Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
-  and a `start_process` network policy
-  ([#1130](https://github.com/seraph-quest/seraph/issues/1130)) are follow-up
-  work.
+  are follow-up work.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50

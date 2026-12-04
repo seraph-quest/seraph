@@ -144,8 +144,13 @@ def _method(binding: ConnectorBinding, auth_method_id: str, endpoints: OAuthEndp
 
 
 async def begin_connect(owner: ConnectorOwner, binding: ConnectorBinding, auth_method_id: str,
-                        endpoints: OAuthEndpoints) -> ConnectStart:
-    """Start one PKCE login; contacts nothing. The ``state`` value exists only in the returned URL."""
+                        endpoints: OAuthEndpoints, *, replaces_connection_id: str | None = None) -> ConnectStart:
+    """Start one PKCE login; contacts nothing. The ``state`` value exists only in the returned URL.
+
+    ``replaces_connection_id`` (Reconnect, slice 5) names the owner's own
+    connection of this connector that the finished sign-in replaces; any other
+    id is refused (``connector_connection_not_found``) before anything is written.
+    """
     from src.db.engine import get_session
     from src.db.models import ConnectorConnection
     from src.vault.repository import vault_repository
@@ -156,12 +161,18 @@ async def begin_connect(owner: ConnectorOwner, binding: ConnectorBinding, auth_m
     prefix = vault_prefix(binding.connector_id, connection_id)
     async with get_session() as db:
         await begin_write(db)
+        if replaces_connection_id is not None:
+            replaced = await load_row(db, replaces_connection_id) if type(replaces_connection_id) is str else None
+            if (not owned(replaced, owner) or replaced.connector_id != binding.connector_id
+                    or replaced.state not in {"ready", "needs_reconnect"}):
+                raise ConnectorRefused("connector_connection_not_found")
         row = ConnectorConnection(connection_id=connection_id, owner_principal_id=owner.principal_id,
                                   owner_session_id=owner.session_id, connector_id=binding.connector_id,
                                   manifest_digest=binding.digest, auth_method=method.method_id,
                                   vault_secret_key=prefix, state="preparing", revision=1,
                                   login_state_digest=_state_digest(state),
                                   redirect_uri_digest=_redirect_digest(endpoints.redirect_uri),
+                                  replaces_connection_id=replaces_connection_id,
                                   created_at=now(), updated_at=now())
         db.add(row)
         add_audit(db, "connector_connect_started", f"Connector {binding.connector_id}: connect started",
@@ -261,6 +272,7 @@ async def finish_connect(owner: ConnectorOwner, binding: ConnectorBinding, endpo
                 raise _SeamRefused(block)
             row.login_state_digest, row.updated_at = None, now()
             connection_id, revision, prefix = row.connection_id, row.revision, row.vault_secret_key
+            replaced_id = row.replaces_connection_id
     except _SeamRefused as refused:
         await _record_seam(binding.connector_id, refused.block)
         raise ConnectorRefused(UNAVAILABLE_CODE) from None
@@ -308,44 +320,38 @@ async def finish_connect(owner: ConnectorOwner, binding: ConnectorBinding, endpo
         # Cancelled or disconnected while the code was being exchanged: nothing stays.
         await _delete_keys(owner, prefix)
         raise ConnectorRefused("connector_connection_changed")
-    await _retire_superseded(owner, binding, connection_id, label, transport=transport, endpoints=endpoints)
+    await _retire_replaced(owner, binding, replaced_id, transport=transport, endpoints=endpoints)
     return projected
 
 
-async def _retire_superseded(owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str, label: str, *,
-                             transport: ConnectorTransport, endpoints: OAuthEndpoints) -> list[str]:
-    """A reconnect replaces the owner's older connection to the same connector and account (slice 5).
+async def _retire_replaced(owner: ConnectorOwner, binding: ConnectorBinding, replaced_id: str | None, *,
+                           transport: ConnectorTransport, endpoints: OAuthEndpoints) -> str | None:
+    """Reconnect (slice 5): the one connection the operator chose to replace goes through the full Disconnect.
 
-    Each older ``ready`` or ``needs_reconnect`` connection with the same
-    (non-empty) account label goes through the full Disconnect: its grants are revoked,
-    drafts and queued sends cancelled, vault keys (the evidence key too)
-    deleted and evidence text purged, so nothing outlives the reconnect. A
-    failure here never undoes the new connection; the old one stays listed
-    with its own Disconnect.
+    It is the connection named when the sign-in started (``begin_connect``'s
+    ``replaces_connection_id``), and only while it is still the owner's
+    ``ready`` or ``needs_reconnect`` connection of this connector: its grants
+    are revoked, drafts and queued sends cancelled, vault keys (the evidence key
+    too) deleted and evidence text purged. A plain Connect names nothing and
+    retires nothing; nothing is ever matched by account label. A failure here
+    never undoes the new connection; the old one keeps its own Disconnect.
     """
-    from sqlalchemy import select
     from src.db.engine import get_session
-    from src.db.models import ConnectorConnection
-    if not label:
-        # Without an account label Seraph cannot tell it is the same account; another account's
-        # connection is never cut. The card lists every live connection with its own Disconnect.
-        return []
+    if replaced_id is None:
+        return None
     async with get_session() as db:
-        rows = (await db.execute(select(ConnectorConnection).where(
-            ConnectorConnection.owner_principal_id == owner.principal_id,
-            ConnectorConnection.connector_id == binding.connector_id,
-            ConnectorConnection.connection_id != connection_id,
-            ConnectorConnection.state.in_(("ready", "needs_reconnect"))))).scalars().all()
-        older = [(row.connection_id, row.revision) for row in rows if (row.account_label or "") == label]
-    retired = []
-    for old_id, revision in older:
-        try:
-            await disconnect(owner, binding, old_id, expected_revision=revision, transport=transport,
-                             endpoints=endpoints, actor="operator_reconnect")
-            retired.append(old_id)
-        except Exception:  # noqa: BLE001 - the new connection stands; the old one keeps its own Disconnect
-            logger.warning("Could not retire the superseded connector connection %s", old_id, exc_info=True)
-    return retired
+        row = await load_row(db, replaced_id)
+        if (not owned(row, owner) or row.connector_id != binding.connector_id
+                or row.state not in {"ready", "needs_reconnect"}):
+            return None
+        revision = row.revision
+    try:
+        await disconnect(owner, binding, replaced_id, expected_revision=revision, transport=transport,
+                         endpoints=endpoints, actor="operator_reconnect")
+    except Exception:  # noqa: BLE001 - the new connection stands; the old one keeps its own Disconnect
+        logger.warning("Could not retire the replaced connector connection %s", replaced_id, exc_info=True)
+        return None
+    return replaced_id
 
 
 async def cancel_connect(owner: ConnectorOwner, connection_id: str) -> dict[str, Any]:

@@ -272,10 +272,13 @@ def _checked_draft_request(request: Any) -> DraftRequest:
 
 
 # Characters a payload string may not carry (the manifest's free-text rule): C0/C1 controls,
-# format characters (bidi overrides, zero-width), line/paragraph separators, surrogates,
-# private use and unassigned code points. A message may still hold line breaks and tabs.
-_HIDDEN_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
-_ALLOWED_CONTROLS = frozenset({"\n", "\t"})
+# format characters (bidi controls, zero-width spaces), line/paragraph separators, surrogates
+# and private use.
+# Unassigned code points (Cn) are not refused: that depends on the Python Unicode version.
+_HIDDEN_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co"})
+# Allowed despite their category: line breaks, tabs, carriage returns (CRLF text), and the
+# zero-width joiner and text/emoji variation selectors that ordinary emoji are built from.
+_ALLOWED_CONTROLS = frozenset({"\n", "\t", "\r", "\u200d", "\ufe0e", "\ufe0f"})
 
 
 def _visible_text(value: str) -> bool:
@@ -934,19 +937,22 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
         current = await _load_run(db, job_id)
         effects = _effects(current) if current is not None else []
         send_effect = _send_effect(current, effects) if current is not None else None
-        if (current is None or current.status != "unknown_external_effect" or current.lease_owner is not None
-                or send_effect is None or send_effect.get("status") not in {DISPATCHED, UNKNOWN}
-                or send_effect.get("reconciled")):
+        if current is None or current.lease_owner is not None or send_effect is None:
             raise ConnectorRefused("connector_send_changed")
+        # The operator's verdict may have settled the send while this read ran (slice 5): the
+        # observation is still kept as a receipt, but it changes nothing about the settled send.
+        settled = (current.status != "unknown_external_effect"
+                   or send_effect.get("status") not in {DISPATCHED, UNKNOWN} or bool(send_effect.get("reconciled")))
         record_id = f"{job_id}:readback" + (f":{readback_key}" if readback_key else "")
         record = {"effect_id": record_id, "receipt_kind": "readback", "effect_type": "connector_send",
                   "status": "succeeded" if observed else "not_observed",
                   "target_path": send_effect["target_path"], "target_digest": send_effect["target_digest"],
                   "original_effect_id": send_effect["effect_id"],
                   "details": {"verified": observed, "readback_job_id": read_job_id,
-                              "readback_observation_only": not observed}}
+                              "readback_observation_only": not observed or settled,
+                              "after_settlement": settled}}
         values: dict[str, Any] = {"effect_receipts_json": _canonical([*effects, record])}
-        if observed:
+        if observed and not settled:
             send_effect.update(status="succeeded", reconciled=True, reconciliation_status="resolved",
                                resolved_by=record_id)
             values.update(status="succeeded", failure_reason=None, finished_at=now(),
@@ -1022,16 +1028,28 @@ async def record_send_verdict(owner: ConnectorOwner, job_id: str, verdict: str, 
     return await _outcome(owner, job_id, replayed=False)
 
 
-def _project_send(run: Any, approval_status: str | None) -> dict[str, Any]:
+def _late_readback(effects: list[dict[str, Any]]) -> str | None:
+    """A readback that finished after the operator settled the send: "observed" or "not_observed"."""
+    late = [item for item in effects if item.get("receipt_kind") == "readback"
+            and isinstance(item.get("details"), dict) and item["details"].get("after_settlement")]
+    if not late:
+        return None
+    return "observed" if late[-1].get("status") == "succeeded" else "not_observed"
+
+
+def _project_send(run: Any, approval_status: str | None, owner: ConnectorOwner) -> dict[str, Any]:
     inputs, _cipher = _state(run)
-    effect = _send_effect(run, _effects(run))
+    effects = _effects(run)
+    effect = _send_effect(run, effects)
     return {"job_id": run.run_identity, "connector_id": inputs["connector_id"],
             "connection_id": inputs["connection_id"], "capability_id": inputs["capability_id"],
             "approval_id": inputs["approval_id"], "approval_status": approval_status,
             "payload_digest": inputs["payload_digest"], "status": run.status, "revision": run.revision,
             "effect": None if effect is None else effect.get("status"),
             "resolved_by": None if effect is None else effect.get("reconciliation_status"),
-            "reason": run.failure_reason}
+            "reason": run.failure_reason, "late_readback": _late_readback(effects),
+            # Reading the payload to approve it, approving and sending need the drafting session.
+            "drafted_here": run.operator_session_id == owner.session_id}
 
 
 async def list_sends(owner: ConnectorOwner, connection_id: str) -> list[dict[str, Any]]:
@@ -1050,7 +1068,7 @@ async def list_sends(owner: ConnectorOwner, connection_id: str) -> list[dict[str
                 continue
             try:
                 approval = await db.get(ApprovalRequest, approval_id_for(run.run_identity))
-                result.append(_project_send(run, None if approval is None else approval.status))
+                result.append(_project_send(run, None if approval is None else approval.status, owner))
             except ConnectorRefused:
                 continue  # a run whose sealed binding no longer matches is never shown as a send
         return result
@@ -1064,7 +1082,7 @@ async def send_status(owner: ConnectorOwner, job_id: str) -> dict[str, Any]:
         if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         approval = await db.get(ApprovalRequest, approval_id_for(job_id))
-        return _project_send(run, None if approval is None else approval.status)
+        return _project_send(run, None if approval is None else approval.status, owner)
 
 
 __all__ = ["APPROVAL_TOOL", "CAPABILITY_VERSION", "ClaimedIntent", "ConnectorSender", "Draft", "DraftContext",

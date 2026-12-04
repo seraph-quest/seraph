@@ -159,14 +159,26 @@ export function cardView(item: ConnectorItem): CardView {
 /** The provider stopped accepting Seraph's key: a new draft is needed after reconnecting. */
 const KEY_REASONS = new Set(["connector_needs_reconnect", "connector_token_response_invalid"]);
 
+/** A check that finished after the operator's answer: shown as it is, it changes nothing. */
+function lateCheck(send: ConnectorSend): string {
+  if (send.late_readback === "observed") return " A later check found the message.";
+  if (send.late_readback === "not_observed") return " A later check didn't find the message.";
+  return "";
+}
+
 /** One plain line for a send; `needs` says which controls it offers. */
 export function sendLine(item: ConnectorItem, send: ConnectorSend): { text: string; needs: "review" | "send" | "unknown" | null } {
   const name = item.display_name;
-  if (send.status === "accepted" && send.approval_status === "pending") return { text: "Waiting for your OK.", needs: "review" };
-  if (send.status === "accepted" && send.approval_status === "approved") return { text: "Approved. Not sent yet.", needs: "send" };
+  const elsewhere = " Open Seraph where you drafted it to approve or send it.";
+  if (send.status === "accepted" && send.approval_status === "pending") {
+    return send.drafted_here === false ? { text: "Waiting for your OK." + elsewhere, needs: null } : { text: "Waiting for your OK.", needs: "review" };
+  }
+  if (send.status === "accepted" && send.approval_status === "approved") {
+    return send.drafted_here === false ? { text: "Approved. Not sent yet." + elsewhere, needs: null } : { text: "Approved. Not sent yet.", needs: "send" };
+  }
   if (send.status === "queued" || send.status === "running") return { text: "Sending…", needs: null };
   if (send.status === "succeeded") {
-    return { text: send.resolved_by === "operator_verdict" ? "Sent. You confirmed it." : "Sent.", needs: null };
+    return { text: send.resolved_by === "operator_verdict" ? "Sent. You confirmed it." + lateCheck(send) : "Sent.", needs: null };
   }
   if (send.status === "unknown_external_effect") {
     return { text: "Seraph can't tell if this was sent. It won't try again on its own.", needs: "unknown" };
@@ -175,7 +187,7 @@ export function sendLine(item: ConnectorItem, send: ConnectorSend): { text: stri
   if (send.effect === "rejected" || send.reason === "connector_send_rejected") return { text: `Not sent. ${name} refused it.`, needs: null };
   if (send.reason === "connector_draft_discarded") return { text: "Not sent. You dropped this draft.", needs: null };
   if (send.reason === "connector_connection_revoked") return { text: "Not sent. Disconnecting cancelled it.", needs: null };
-  if (send.reason === "connector_send_operator_not_sent") return { text: "Not sent. You checked.", needs: null };
+  if (send.reason === "connector_send_operator_not_sent") return { text: "Not sent. You checked." + lateCheck(send), needs: null };
   if (send.reason && KEY_REASONS.has(send.reason)) {
     return { text: `Not sent. ${name} stopped accepting Seraph's key, so nothing went out. Write the message again.`, needs: null };
   }

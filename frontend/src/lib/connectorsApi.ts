@@ -43,6 +43,10 @@ export interface ConnectorSend {
   effect: string | null;
   resolved_by: string | null;
   reason: string | null;
+  /** A check that finished after the operator settled the send: kept and shown, it changes nothing. */
+  late_readback: "observed" | "not_observed" | null;
+  /** Reading the message to approve it, approving and sending work only in the session that drafted it. */
+  drafted_here: boolean;
 }
 export interface ConnectorConnection {
   connection_id: string;
@@ -101,8 +105,10 @@ const post = <T>(path: string, body: unknown = {}) => call<T>(path, { method: "P
 
 export const connectorsApi = {
   list: (signal?: AbortSignal) => call<{ connectors: ConnectorItem[] }>("/api/connectors", { signal }),
-  connect: (connectorId: string, authMethod: string) =>
-    post<{ connection_id: string; revision: number; authorize_url: string }>(`/api/connectors/${enc(connectorId)}/connect`, { auth_method: authMethod }),
+  /** `replacesConnectionId` (Reconnect only) names the one connection the finished sign-in replaces. */
+  connect: (connectorId: string, authMethod: string, replacesConnectionId?: string) =>
+    post<{ connection_id: string; revision: number; authorize_url: string }>(`/api/connectors/${enc(connectorId)}/connect`,
+      replacesConnectionId ? { auth_method: authMethod, replaces_connection_id: replacesConnectionId } : { auth_method: authMethod }),
   callback: (body: { state: string; code?: string; error?: string }) =>
     post<{ connection: ConnectorConnection; finished: boolean }>("/api/connectors/callback", body),
   cancelConnect: (connectionId: string) => post(`/api/connectors/connections/${enc(connectionId)}/cancel-connect`),

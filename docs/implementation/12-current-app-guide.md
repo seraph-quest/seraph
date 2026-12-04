@@ -3036,33 +3036,46 @@ the operator until one is (Slack is #1310).
   selector must be one (`send_target_field_undeclared`). Every target field
   must be present in the draft's payload and inside the grant
   (`connector_payload_outside_grant`), at draft and again at send admission.
-- **Reconnect retires the older connection:** when a new sign-in finishes,
-  every older `ready` or `needs_reconnect` connection of the same owner,
-  connector and account (the provider's account label; with no label Seraph
-  cannot tell, so it cuts nothing) goes through the full Disconnect (actor
-  `operator_reconnect`): grants revoked, drafts and queued sends cancelled,
-  vault keys including the evidence key deleted, evidence text purged. A
-  failure there never undoes the new connection; the card lists every
-  connection still holding something, each with its own Disconnect.
+- **Reconnect replaces only the connection it names:** the card's
+  **Reconnect** sends `replaces_connection_id` to `/connect`; `begin_connect`
+  refuses any id that is not the owner's own `ready` or `needs_reconnect`
+  connection of this connector (`connector_connection_not_found`, nothing
+  written) and binds it to the pending sign-in (`ConnectorConnection.replaces_connection_id`,
+  added to existing databases by `_ensure_legacy_columns`). When that sign-in
+  finishes, only that connection, if still `ready` or `needs_reconnect`, goes
+  through the full Disconnect (actor `operator_reconnect`). A plain Connect
+  replaces nothing, and nothing is matched by account label (two workspaces
+  may share an email). The card lists every connection not yet revoked, each
+  with its own Disconnect, including one stuck in `revoking`.
 - **Disconnect needs no binding:** the local cut runs even when the connector
   is no longer composed or its manifest changed (its connections still show
   on the card); only the provider-side revoke is skipped, and the receipt
   says the provider may still list the app.
 - **Change is all or nothing:**
   `POST /api/connectors/connections/{id}/grants/replace` revokes the named
-  grants (each active at its revision) and creates the new ones in one writer
-  transaction; any refusal changes nothing. With no new grants it stops
-  reading.
+  grants and creates the new ones in one writer transaction; the named grants
+  must be exactly every active grant of the connection at its revision (a
+  grant made meanwhile in another tab refuses the change), and any refusal
+  changes nothing. **Stop reading** does not use it: it revokes each grant
+  through the plain, never-gated revoke, so it works after an upgrade changed
+  the manifest.
 - **Nothing hidden in a payload:** a draft whose payload strings carry
-  control, format (bidi override, zero-width), separator, surrogate, private
-  use or unassigned characters is refused (`connector_draft_invalid`); line
-  breaks and tabs are allowed. Address-like payload field names (`recipient`,
+  control, format (bidi controls, zero-width spaces), separator, surrogate or
+  private-use characters is refused (`connector_draft_invalid`); line breaks,
+  tabs, carriage returns, the zero-width joiner and the emoji variation
+  selectors are allowed, so ordinary emoji and CRLF text work. Unassigned code
+  points are not refused (that would depend on the Python Unicode version). Address-like payload field names (`recipient`,
   `to`, `cc`, `bcc`, `email`, `user`, `thread`, any `*_id`) must be declared
   targets, which a manifest cannot do, so they are refused.
 - **Unknown sends follow the owner:** listing a send, its state, "check
   again" and the verdict work from any session of the same principal, so a
   new sign-in never strands an unknown send. Reading the payload to approve
-  it, approving, sending and discarding stay bound to the drafting session.
+  it, approving, sending and discarding stay bound to the drafting session;
+  in another session the card says where to act instead of offering them.
+- **A late check is kept:** a "check again" readback that finishes after the
+  operator's verdict is appended as a `readback` receipt
+  (`after_settlement: true`) without changing the settled send, and the card
+  shows it ("A later check found the message.").
 - **Accounts card** (`AccountsConnectorCard.tsx`, the #1280 pattern): a status
   line and at most one button above the fold, the §6 copy: "Not connected." /
   **Connect Slack**; "Connected as nat@acme. Seraph can't read anything

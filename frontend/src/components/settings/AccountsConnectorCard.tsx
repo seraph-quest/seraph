@@ -72,18 +72,20 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
     }
   }
 
-  function connect() {
+  function connect(replacesConnectionId?: string) {
     const method = item.auth_methods.find((value) => value.kind === "oauth2_pkce") ?? item.auth_methods[0];
     if (!method) return;
     void run(async () => {
-      const start = await api.connect(item.connector_id, method.id);
+      // Only Reconnect names the connection it replaces; a plain Connect replaces nothing.
+      const start = await api.connect(item.connector_id, method.id, replacesConnectionId);
       leave(start.authorize_url);
     });
   }
 
   function primaryAction() {
     const kind = view.action?.kind;
-    if (kind === "connect" || kind === "connect_again" || kind === "reconnect") connect();
+    if (kind === "connect" || kind === "connect_again") connect();
+    else if (kind === "reconnect" && connection) connect(connection.connection_id);
     else if (kind === "cancel_sign_in" && connection) void run(() => api.cancelConnect(connection.connection_id));
     else if (kind === "choose" || kind === "change") setChoosing(true);
   }
@@ -115,9 +117,11 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
 
   function stopSharing() {
     if (!connection) return;
+    // Withdrawing consent is never gated: one plain revoke per grant, whatever the manifest or setup says.
     void run(async () => {
-      await api.replaceGrants(connection.connection_id, { expected_connection_revision: connection.revision,
-        grants: [], replace: activeGrants(), model_egress_allowed: false });
+      for (const grant of connection.grants.filter((value) => value.state === "active")) {
+        await api.revokeGrant(grant.grant_id, grant.revision);
+      }
       setChoosing(false);
     }, "Seraph stopped reading.");
   }
@@ -148,7 +152,8 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
   const sends = allSends.filter((send) => waiting.includes(send) || endedUnsent.includes(send));
   const runningReads = connection?.reads.filter((read) => ["accepted", "queued", "running"].includes(read.status)) ?? [];
   // Every connection still holding a key, grants or drafts keeps its own Disconnect (an older one too).
-  const disconnectable = liveConnections(item).filter((value) => value.state !== "revoking");
+  // A connection stuck in "revoking" (a crashed Disconnect) shows it too, so the cut can be finished.
+  const disconnectable = liveConnections(item);
   const action = view.action
     ? <button type="button" className={settingsActionClass} disabled={busy} onClick={primaryAction}>{view.action.label}</button>
     : undefined;

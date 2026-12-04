@@ -85,8 +85,9 @@ async def _connector(client) -> dict:
     return item
 
 
-async def _connect(client) -> dict:
-    start = await client.post("/api/connectors/test_connector/connect", json={"auth_method": "oauth"}, headers=ORIGIN)
+async def _connect(client, replaces: str | None = None) -> dict:
+    body = {"auth_method": "oauth", **({"replaces_connection_id": replaces} if replaces else {})}
+    start = await client.post("/api/connectors/test_connector/connect", json=body, headers=ORIGIN)
     assert start.status_code == 200, start.text
     state = parse_qs(urlsplit(start.json()["authorize_url"]).query)["state"][0]
     done = await client.post("/api/connectors/callback", json={"state": state, "code": "code-abc"}, headers=ORIGIN)
@@ -361,25 +362,58 @@ async def _keys(connection_id: str) -> int:
                                  {"prefix": f"connector/test_connector/{connection_id}/%"})).scalar_one()
 
 
-async def test_a_reconnect_fully_disconnects_the_older_connection_to_the_same_account(client, composed, api, sender):
-    """B1: the old row's keys, grants, drafts and evidence text never outlive a reconnect."""
+async def test_reconnect_fully_disconnects_only_the_connection_it_names(client, composed, api, sender):
+    """B1: the old row's keys, grants, drafts and evidence text never outlive a Reconnect; nothing else is cut."""
     old = await _connect(client)
+    other = await _connect(client)  # a second workspace with the same account label
     grant = await _grant(client, old)
     draft = await _draft(client, old, grant)
     assert await _keys(old["connection_id"]) >= 2  # its tokens and its evidence key
-    new = await _connect(client)
-    assert new["connection_id"] != old["connection_id"] and new["state"] == "ready"
+    new = await _connect(client, replaces=old["connection_id"])
     listed = {value["connection_id"]: value for value in (await _connector(client))["connections"]}
     retired = listed[old["connection_id"]]
     assert retired["state"] == "revoked" and [g["state"] for g in retired["grants"]] == ["revoked"]
-    assert listed[new["connection_id"]]["state"] == "ready"
-    assert await _keys(old["connection_id"]) == 0 and await _keys(new["connection_id"]) >= 1
+    assert listed[new["connection_id"]]["state"] == "ready" and listed[other["connection_id"]]["state"] == "ready"
+    assert await _keys(old["connection_id"]) == 0 and await _keys(other["connection_id"]) >= 1
     send = (await client.get(f"/api/connectors/sends/{draft['job_id']}")).json()["send"]
     assert (send["status"], send["approval_status"]) == ("cancelled", "denied")
     async with get_session() as db:
         actors = (await db.execute(select(AuditEvent.actor).where(
             AuditEvent.event_type == "connector_connection_revoked"))).scalars().all()
     assert actors == ["operator_reconnect"]
+
+
+async def test_a_plain_connect_never_cuts_a_connection_with_the_same_account_label(client, composed, api):
+    """B1: workspace B signed in with the same email never disconnects workspace A."""
+    first = await _connect(client)
+    second = await _connect(client)
+    assert first["account_label"] == second["account_label"] == "nat@acme"
+    states = {value["connection_id"]: value["state"] for value in (await _connector(client))["connections"]}
+    assert states == {first["connection_id"]: "ready", second["connection_id"]: "ready"}
+
+
+async def test_reconnect_refuses_a_connection_that_is_not_the_owners_own_of_this_connector(client, composed, api):
+    from src.connectors.connections import begin_connect, finish_connect
+    from src.connectors.store import ConnectorOwner
+    from src.db.models import ConnectorConnection
+    stranger = ConnectorOwner("operator:someone-else", "their-session")
+    callback = _endpoints("http://localhost:3001/connectors/callback")
+    start = await begin_connect(stranger, BINDING, "oauth", callback)
+    state = parse_qs(urlsplit(start.authorize_url).query)["state"][0]
+    theirs = await finish_connect(stranger, BINDING, callback, state=state, code="code-x", transport=api)
+    async with get_session() as db:
+        db.add(ConnectorConnection(connection_id="other-connector-row", owner_principal_id="operator:test-bypass",
+                                   owner_session_id="test-auth-bypass", connector_id="other_connector",
+                                   manifest_digest="0" * 64, auth_method="oauth",
+                                   vault_secret_key="connector/other_connector/other-connector-row", state="ready"))
+    for foreign in (theirs["connection_id"], "other-connector-row", "no-such-connection"):
+        response = await client.post("/api/connectors/test_connector/connect", headers=ORIGIN,
+                                     json={"auth_method": "oauth", "replaces_connection_id": foreign})
+        assert response.status_code == 404 and response.json()["detail"]["code"] == "connector_connection_not_found"
+    async with get_session() as db:
+        pending = (await db.execute(select(func.count()).select_from(ConnectorConnection).where(
+            ConnectorConnection.state == "preparing"))).scalar_one()
+    assert pending == 0  # a refused Reconnect wrote nothing
 
 
 async def test_change_replaces_grants_all_or_nothing(client, composed, api):
@@ -415,7 +449,8 @@ async def test_change_replaces_grants_all_or_nothing(client, composed, api):
     assert {g["state"] for g in listed["grants"]} == {"revoked"} and len(api.calls) == calls  # contacts nothing
 
 
-@pytest.mark.parametrize("text_value", ["Ship it‮ on Friday", "Ship​ it", "Ship\x07 it", "Ship it"])
+@pytest.mark.parametrize("text_value", ["Ship it\u202e on Friday", "Ship\u2066it\u2069", "Ship\u200b it",
+                                        "Ship\x07 it", "Ship\u2028it", "Ship\u200cit"])
 async def test_a_draft_with_hidden_characters_is_refused(client, composed, api, text_value):
     """S4: the operator sees exactly what is sent; bidi overrides, zero-width and control characters are refused."""
     connection = await _connect(client)
@@ -425,8 +460,9 @@ async def test_a_draft_with_hidden_characters_is_refused(client, composed, api, 
         "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
         "request_key": "hidden"}, headers=ORIGIN)
     assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
-    fine = await _draft(client, connection, grant, key="lines", text="Line one\nLine two\twith a tab")
-    assert fine["status"] == "accepted"
+    for key, ordinary in (("lines", "Line one\nLine two\twith a tab"), ("crlf", "Line one\r\nLine two"),
+                          ("family", "Team \U0001F468\u200d\U0001F469\u200d\U0001F467 \u2764\ufe0f \u263a\ufe0e")):
+        assert (await _draft(client, connection, grant, key=key, text=ordinary))["status"] == "accepted"
 
 
 async def test_another_session_of_the_owner_can_settle_an_unknown_send_but_not_send(client, composed, api, sender):
@@ -471,12 +507,60 @@ async def test_disconnect_works_when_the_connector_is_no_longer_composed(client,
     assert listed["state"] == "revoked" and {g["state"] for g in listed["grants"]} == {"revoked"}
 
 
-async def test_a_new_sign_in_without_an_account_label_never_cuts_another_connection(client, composed, api, monkeypatch,
-                                                                                     sender):
-    """B1: Seraph cuts an older connection only when it can tell it is the same account."""
-    monkeypatch.setattr("src.connectors.runtime.CONNECTOR_RUNTIMES", MappingProxyType({"test_connector": (
-        ConnectorRuntimeEntry(provider=lambda: sender, endpoints=_endpoints, transport=lambda: api))}))
-    first = await _connect(client)
-    second = await _connect(client)
-    states = {value["connection_id"]: value["state"] for value in (await _connector(client))["connections"]}
-    assert states == {first["connection_id"]: "ready", second["connection_id"]: "ready"}
+async def test_stop_reading_works_when_the_manifest_changed(client, composed, api):
+    """S1: withdrawing consent is never gated: a revoke works after an upgrade changed the manifest digest."""
+    from src.runtime_plugins import composition
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    manifest = composition.PACKAGE_ROOT / "connectors/test_connector.json"
+    manifest.write_bytes(manifest.read_bytes().replace(b'"version": 1', b'"version": 2'))
+    blocked = await client.post(f"/api/connectors/connections/{connection['connection_id']}/grants", headers=ORIGIN,
+                                json={"capability_id": OBSERVE, "expected_connection_revision": connection["revision"],
+                                      "selectors": {"channel": ["C1"]}})
+    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "connector_manifest_changed"
+    revoked = await client.post(f"/api/connectors/grants/{grant['grant_id']}/revoke",
+                                json={"expected_revision": grant["revision"]}, headers=ORIGIN)
+    assert revoked.status_code == 200 and revoked.json()["grant"]["state"] == "revoked"
+
+
+async def test_replace_must_name_every_active_grant(client, composed, api):
+    """A grant made meanwhile (another tab) cannot survive a Change that never saw it."""
+    connection = await _connect(client)
+    seen = await _grant(client, connection, selectors={"channel": ["C1"]})
+    unseen = await _grant(client, connection, selectors={"channel": ["C2"]})
+    url = f"/api/connectors/connections/{connection['connection_id']}/grants/replace"
+    response = await client.post(url, headers=ORIGIN, json={
+        "expected_connection_revision": connection["revision"],
+        "grants": [{"capability_id": OBSERVE, "selectors": {"channel": ["C3"]}}],
+        "replace": [{"grant_id": seen["grant_id"], "expected_revision": 1}]})
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_grant_changed"
+    (listed,) = (await _connector(client))["connections"]
+    assert sorted((g["grant_id"], g["state"]) for g in listed["grants"]) == sorted(
+        [(seen["grant_id"], "active"), (unseen["grant_id"], "active")])
+
+
+async def test_a_readback_that_finishes_after_the_verdict_is_kept_and_changes_nothing(client, composed, api, sender):
+    """S2: the verdict lands while "check again" is reading; the observation is kept as a receipt."""
+    send = await _unknown_send(client, api, sender)
+    api.posted.append({"channel": "C1", "text": "Ship it on Friday."})  # the readback will now see the message
+    sender.read_gate, sender.read_entered = asyncio.Event(), asyncio.Event()
+    checking = asyncio.create_task(client.post(f"/api/connectors/sends/{send['job_id']}/check-again",
+                                               json={"request_key": "late-check"}, headers=ORIGIN))
+    await sender.read_entered.wait()
+    settled = await client.post(f"/api/connectors/sends/{send['job_id']}/verdict",
+                                json={"verdict": "not_sent", "expected_revision": send["revision"]}, headers=ORIGIN)
+    assert settled.status_code == 200 and settled.json()["send"]["status"] == "failed"
+    sender.read_gate.set()
+    late = await checking
+    assert late.status_code == 200, late.text
+    final = late.json()["send"]
+    assert (final["status"], final["effect"], final["resolved_by"]) == ("failed", "not_sent", "operator_verdict")
+    assert final["late_readback"] == "observed"
+    async with get_session() as db:
+        run = (await db.execute(select(WorkflowRunState).where(
+            WorkflowRunState.run_identity == send["job_id"]))).scalar_one()
+        effects = json.loads(run.effect_receipts_json)
+    late_records = [item for item in effects if item.get("receipt_kind") == "readback"
+                    and item["details"].get("after_settlement")]
+    assert len(late_records) == 1 and late_records[0]["status"] == "succeeded"
+    assert api.count("POST") == 1 and sender.sends == 1

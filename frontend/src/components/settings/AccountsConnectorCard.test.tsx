@@ -49,7 +49,7 @@ function send(overrides: Partial<ConnectorSend> = {}): ConnectorSend {
   return { job_id: "connector-send:" + "a".repeat(32), connector_id: "slack", connection_id: CONNECTION_ID,
     capability_id: "slack.message.post", approval_id: "approval-1", approval_status: "pending",
     payload_digest: "d".repeat(64), status: "accepted", revision: 3, effect: null, resolved_by: null, reason: null,
-    ...overrides };
+    late_readback: null, drafted_here: true, ...overrides };
 }
 
 function fakeApi() {
@@ -133,7 +133,48 @@ describe("AccountsConnectorCard", () => {
     render(<AccountsConnectorCard item={item()} onChanged={() => {}} api={api} navigate={navigate} />);
     fireEvent.click(screen.getByRole("button", { name: "Connect Slack" }));
     await waitFor(() => expect(navigate).toHaveBeenCalledWith("https://slack.com/oauth?state=x"));
-    expect(api.connect).toHaveBeenCalledWith("slack", "oauth");
+    expect(api.connect).toHaveBeenCalledWith("slack", "oauth", undefined);  // a plain Connect replaces nothing
+  });
+
+  it("Reconnect names the one connection the new sign-in replaces", async () => {
+    const api = fakeApi();
+    render(<AccountsConnectorCard item={item({}, [connection({ state: "needs_reconnect" })])} onChanged={() => {}} api={api} navigate={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(api.connect).toHaveBeenCalledWith("slack", "oauth", CONNECTION_ID));
+  });
+
+  it("Stop reading revokes each grant on its own, never through a gated change", async () => {
+    const api = fakeApi();
+    render(<AccountsConnectorCard item={item({}, [reading()])} onChanged={() => {}} api={api} />);
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop reading" }));
+    await waitFor(() => expect(api.revokeGrant).toHaveBeenCalledTimes(2));
+    expect(api.revokeGrant).toHaveBeenCalledWith(GRANT_ID, 1);
+    expect(api.replaceGrants).not.toHaveBeenCalled();
+  });
+
+  it("in another session, says where a draft can be approved instead of offering it", () => {
+    const pending = send({ job_id: "pending-elsewhere", drafted_here: false });
+    const approved = send({ job_id: "approved-elsewhere", approval_status: "approved", drafted_here: false });
+    render(<AccountsConnectorCard item={item({}, [connection({ ...reading(), sends: [pending, approved] })])} onChanged={() => {}} api={fakeApi()} />);
+    expect(screen.getByText("Waiting for your OK. Open Seraph where you drafted it to approve or send it.")).toBeTruthy();
+    expect(screen.getByText("Approved. Not sent yet. Open Seraph where you drafted it to approve or send it.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Read it first" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send now" })).toBeNull();
+  });
+
+  it("shows a check that finished after the operator's answer, without changing it", () => {
+    const settled = send({ status: "failed", effect: "not_sent", reason: "connector_send_operator_not_sent", resolved_by: "operator_verdict", late_readback: "observed" });
+    render(<AccountsConnectorCard item={item({}, [connection({ ...reading(), sends: [settled] })])} onChanged={() => {}} api={fakeApi()} />);
+    expect(screen.getByText("Not sent. You checked. A later check found the message.")).toBeTruthy();
+  });
+
+  it("offers Disconnect under Details for a connection stuck disconnecting", async () => {
+    const api = fakeApi();
+    const { container } = render(<AccountsConnectorCard item={item({}, [connection({ state: "revoking", revision: 4 })])} onChanged={() => {}} api={api} />);
+    expect(screen.getByRole("status").textContent).toBe("Disconnecting…");
+    fireEvent.click(within(container.querySelector("details") as HTMLElement).getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith(CONNECTION_ID, 4));
   });
 
   it("asks the read and model consent sentences, one per tick, before granting", async () => {

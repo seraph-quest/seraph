@@ -191,8 +191,8 @@ async def replace_grants(owner: ConnectorOwner, binding: ConnectorBinding, conne
     """Revoke ``replace`` and create ``grants`` in one writer transaction: all of it or none (slice 5).
 
     ``grants`` is a list of ``{capability_id, selectors}``; ``replace`` a list of
-    ``{grant_id, expected_revision}``, each an active grant of this connection
-    at that revision. Any refusal rolls the whole change back, so "Change" on
+    ``{grant_id, expected_revision}`` that must be exactly every active grant
+    of this connection at its current revision (else ``connector_grant_changed``). Any refusal rolls the whole change back, so "Change" on
     the Accounts card never leaves old and new grants active together. An
     empty ``grants`` with a non-empty ``replace`` stops reading. Contacts nothing.
     """
@@ -223,6 +223,13 @@ async def replace_grants(owner: ConnectorOwner, binding: ConnectorBinding, conne
         if code is not None:
             raise ConnectorRefused(code)
         granted_scopes = set(json.loads(row.granted_scopes_json or "[]"))
+        from sqlalchemy import select
+        active = (await db.execute(select(ConnectorGrant).where(
+            ConnectorGrant.connection_id == connection_id, ConnectorGrant.state == "active"))).scalars().all()
+        if {(grant.grant_id, grant.revision) for grant in active} != set(revoking) or len(set(revoking)) != len(revoking):
+            # The change replaces exactly what the operator saw: a grant made meanwhile (another tab)
+            # or one that moved since cannot survive it, so the whole change is refused.
+            raise ConnectorRefused("connector_grant_changed")
         for grant_id, expected in revoking:
             grant = await load_grant(db, grant_id)
             if (grant is None or grant.owner_principal_id != owner.principal_id

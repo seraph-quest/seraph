@@ -58,6 +58,8 @@ class _Strict(BaseModel):
 
 class ConnectBody(_Strict):
     auth_method: str = Field(min_length=1, max_length=64)
+    # Reconnect: the owner's own connection of this connector that this sign-in replaces.
+    replaces_connection_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class CallbackBody(_Strict):
@@ -227,7 +229,8 @@ async def connect(connector_id: str, body: ConnectBody, request: Request):
     owner = _owner(request)
     try:
         binding = _binding(connector_id)
-        start = await _connections.begin_connect(owner, binding, body.auth_method, _endpoints(connector_id, request))
+        start = await _connections.begin_connect(owner, binding, body.auth_method, _endpoints(connector_id, request),
+                                                 replaces_connection_id=body.replaces_connection_id)
     except ConnectorRefused as refused:
         raise _refused(refused) from None
     return {"connection_id": start.connection_id, "revision": start.revision, "authorize_url": start.authorize_url}

@@ -10,7 +10,9 @@
 * ``connectors.runner``: the read runner, admitted through ``admit_job``.
 * ``connectors.evidence``: evidence rows with provenance, dedupe and purge.
 * ``connectors.sender``: local drafts, exact approval, the send-once intent,
-  the send and its readback (slice 4).
+  the send and its readback (slice 4); the operator's verdict on an unknown send
+  and a fresh readback (slice 5).
+* ``connectors.runtime``: the closed table of reviewed provider runtimes (slice 5).
 
-Routes and UI are later slices.
+Routes: ``src/api/connectors.py`` (slice 5).
 """

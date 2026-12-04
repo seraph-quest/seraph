@@ -55,7 +55,10 @@ ledger entry is the send-once intent (design question 5).
    effect, the send job becomes ``succeeded`` in the read's own adoption
    transaction; otherwise the observation is appended and the job stays
    ``unknown_external_effect`` for the operator. No generic transition or
-   reconciliation takes a send out of ``unknown_external_effect``.
+   reconciliation takes a send out of ``unknown_external_effect``; only the
+   operator does (slice 5): ``readback_send`` with a fresh ``readback_key``
+   reads again, and ``record_send_verdict`` records "it was sent" or "it was
+   not sent". Neither ever sends.
 
 A crash after the intent but before the dispatch mark never sent anything:
 boot recovery settles such a running job ``failed`` (intent ``not_sent``),
@@ -94,6 +97,9 @@ APPROVAL_TOOL = "connector.send"
 JOB_LEASE_SECONDS = 300
 MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_PROVIDER_REF = 256
+# The operator's "check again" key (slice 5); the read request key stays within 128 characters.
+MAX_READBACK_KEY = 64
+VERDICTS = frozenset({"sent", "not_sent"})
 SEND_STATUSES = frozenset({"sent", "rejected", "in_doubt"})
 # Effect statuses of the send-once intent. ``claimed`` is not a liability in the job ledger (nothing
 # left Seraph yet, so the job can be claimed); ``dispatched`` and ``unknown`` are
@@ -281,15 +287,23 @@ def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
     return checked
 
 
-def _payload_within(payload: Mapping[str, Any], readback_selectors: Mapping[str, Any]) -> None:
+def _payload_within(capability: Any, payload: Mapping[str, Any], readback_selectors: Mapping[str, Any]) -> None:
     """Where the payload goes must be inside what the readback (and so the grant) covers.
 
-    Every payload field named like an item selector (``channel``, ``label``,
-    ``conversation``, ``calendar``, ``repository``) must be one of the draft's
-    readback selector values; the readback selectors are in turn checked
-    against the grant inside the admitting transaction. A payload aimed at a
-    place the operator never granted is refused (``connector_payload_outside_grant``).
+    The send capability's ``target_fields`` (manifest, slice 5) name where the
+    effect goes with item selector names (``channel``, ``label``,
+    ``conversation``, ``calendar``, ``repository``). Each must be present in the
+    payload and be one of the draft's readback selector values; the readback
+    selectors are in turn checked against the grant inside the admitting
+    transaction. Any other payload field named like an item selector is
+    checked the same way. A payload aimed at a place the operator never
+    granted, or that does not say where it goes, is refused
+    (``connector_payload_outside_grant``).
     """
+    for name in capability.target_fields:
+        value = payload.get(name)
+        if value is None or name not in readback_selectors or value not in readback_selectors[name]:
+            raise ConnectorRefused("connector_payload_outside_grant")
     for name, value in payload.items():
         if name in ITEM_SELECTORS and (name not in readback_selectors or value not in readback_selectors[name]):
             raise ConnectorRefused("connector_payload_outside_grant")
@@ -423,7 +437,7 @@ async def create_draft(owner: ConnectorOwner, connector_id: str, request: DraftR
         raise ConnectorRefused("connector_draft_invalid")
     payload = _checked_payload(send_capability, draft.payload)
     readback_selectors = canonical_selectors(readback_capability, draft.readback_selectors)
-    _payload_within(payload, readback_selectors)
+    _payload_within(send_capability, payload, readback_selectors)
     digest = payload_digest(connector_id, send_capability.capability_id, payload)
 
     job_id = job_id_for(owner, request.connection_id, request.request_key)
@@ -617,7 +631,11 @@ async def _admit_send(owner: ConnectorOwner, connector_id: str, binding: Connect
         if code is not None:
             raise ConnectorRefused(code)
         # The sealed payload still has its digest, and still aims inside the grant.
-        _payload_within(await _payload_in(db, owner, row, job_id, cipher, inputs), inputs["readback_selectors"])
+        send_capability = binding.manifest.capability(inputs["capability_id"])
+        if send_capability is None or send_capability.kind not in {"send", "write"}:
+            raise ConnectorRefused("connector_manifest_changed")
+        _payload_within(send_capability, await _payload_in(db, owner, row, job_id, cipher, inputs),
+                        inputs["readback_selectors"])
         approval = await db.get(ApprovalRequest, inputs["approval_id"], populate_existing=True)
         if approval is None or approval.tool_name != APPROVAL_TOOL:
             raise ConnectorRefused("connector_send_approval_unavailable")
@@ -835,12 +853,29 @@ async def _run_send(owner: ConnectorOwner, binding: ConnectorBinding, job_id: st
 
 # ------------------------------------------------------------------ readback
 
+def _checked_readback_key(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not _checked_text(value, MAX_READBACK_KEY):
+        raise ConnectorRefused("connector_readback_key_invalid")
+    return value
+
+
 async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *, provider: ConnectorSender,
-                        transport: ConnectorTransport, endpoints: OAuthEndpoints) -> SendOutcome:
-    """Run the send's ``effect_readback`` read once, as new admitted work; resolve the job if it is observed."""
+                        transport: ConnectorTransport, endpoints: OAuthEndpoints,
+                        readback_key: str | None = None) -> SendOutcome:
+    """Run the send's ``effect_readback`` read once, as new admitted work; resolve the job if it is observed.
+
+    The send runner's own readback uses the fixed request key
+    ``send-readback:<job>``, so it runs once. ``readback_key`` (slice 5) is the
+    operator's "check again": a fresh, caller-chosen key makes it a new read,
+    admitted like any other; the same key replays and never reads twice. It
+    only reads: nothing is ever sent again.
+    """
     from src.db.engine import get_session
     from src.db.models import WorkflowRunState
 
+    readback_key = _checked_readback_key(readback_key)
     binding = _binding_for(connector_id, provider)
     refusal: str | None = None
     async with get_session() as db:
@@ -864,7 +899,8 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
     request = ReadRequest(connection_id=inputs["connection_id"], capability_id=inputs["readback_capability_id"],
                           grant_id=inputs["grant_id"], expected_connection_revision=inputs["connection_revision"],
                           expected_grant_revision=inputs["grant_revision"],
-                          selectors=inputs["readback_selectors"], request_key=f"send-readback:{job_id}")
+                          selectors=inputs["readback_selectors"],
+                          request_key=f"send-readback:{job_id}" + (f":{readback_key}" if readback_key else ""))
     probe = EffectProbe(job_id, effect_id_for(job_id), inputs["capability_id"], inputs["payload_digest"], payload,
                         effect.get("provider_ref"))
     read_job_id = read_job_id_for(owner, request)
@@ -878,7 +914,8 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
                 or send_effect is None or send_effect.get("status") not in {DISPATCHED, UNKNOWN}
                 or send_effect.get("reconciled")):
             raise ConnectorRefused("connector_send_changed")
-        record = {"effect_id": f"{job_id}:readback", "receipt_kind": "readback", "effect_type": "connector_send",
+        record_id = f"{job_id}:readback" + (f":{readback_key}" if readback_key else "")
+        record = {"effect_id": record_id, "receipt_kind": "readback", "effect_type": "connector_send",
                   "status": "succeeded" if observed else "not_observed",
                   "target_path": send_effect["target_path"], "target_digest": send_effect["target_digest"],
                   "original_effect_id": send_effect["effect_id"],
@@ -887,7 +924,7 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
         values: dict[str, Any] = {"effect_receipts_json": _canonical([*effects, record])}
         if observed:
             send_effect.update(status="succeeded", reconciled=True, reconciliation_status="resolved",
-                               resolved_by=f"{job_id}:readback")
+                               resolved_by=record_id)
             values.update(status="succeeded", failure_reason=None, finished_at=now(),
                           effect_receipts_json=_canonical([*effects, record]),
                           result_summary="connector send observed by readback")
@@ -905,7 +942,109 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
                           readback="observed" if outcome.effect_observed else "not_observed")
 
 
+# ------------------------------------------------------------------ operator verdict and projection
+
+async def record_send_verdict(owner: ConnectorOwner, job_id: str, verdict: str, *, expected_revision: int,
+                              actor: str = "operator") -> SendOutcome:
+    """The operator settles a send whose outcome is unknown: "it was sent" or "it was not sent".
+
+    Only a send in ``unknown_external_effect`` (the request may have left and
+    nothing said what happened) takes a verdict. It never sends and never
+    reads: it records what the operator checked, in one writer transaction
+    with its audit row, at the revision the operator was shown. ``sent`` ends
+    the job ``succeeded``; ``not_sent`` ends it ``failed`` with the intent
+    ``not_sent``. Either way the send is never tried again.
+    """
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+    from .store import add_audit
+    if verdict not in VERDICTS:
+        raise ConnectorRefused("connector_send_verdict_invalid")
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ConnectorRefused("connector_send_verdict_invalid")
+    async with get_session() as db:
+        await begin_write(db)
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, _cipher = _state(run)
+        effects = _effects(run)
+        effect = _send_effect(run, effects)
+        if (run.status != "unknown_external_effect" or run.lease_owner is not None or effect is None
+                or effect.get("status") not in {DISPATCHED, UNKNOWN} or effect.get("reconciled")):
+            raise ConnectorRefused("connector_send_not_unknown")
+        if run.revision != expected_revision:
+            raise ConnectorRefused("connector_send_changed")
+        record_id = f"{job_id}:operator-verdict"
+        record = {"effect_id": record_id, "receipt_kind": "operator_verdict", "effect_type": "connector_send",
+                  "status": "succeeded" if verdict == "sent" else "not_sent",
+                  "target_path": effect["target_path"], "target_digest": effect["target_digest"],
+                  "original_effect_id": effect["effect_id"],
+                  "details": {"verdict": verdict, "decided_by": actor, "provider_contacted": False}}
+        effect.update(status="succeeded" if verdict == "sent" else "not_sent", reconciled=True,
+                      reconciliation_status="operator_verdict", resolved_by=record_id)
+        values: dict[str, Any] = {"effect_receipts_json": _canonical([*effects, record]), "finished_at": now()}
+        if verdict == "sent":
+            values.update(status="succeeded", failure_reason=None,
+                          result_summary="connector send confirmed by the operator")
+        else:
+            values.update(status="failed", failure_reason="connector_send_operator_not_sent")
+        if not await _update_run(db, run, [WorkflowRunState.lease_owner.is_(None)], values):
+            raise ConnectorRefused("connector_send_changed")
+        add_audit(db, "connector_send_verdict_recorded", f"Connector {inputs['connector_id']}: send outcome set by the operator",
+                  {"connector_id": inputs["connector_id"], "connection_id": inputs["connection_id"], "job_id": job_id,
+                   "capability_id": inputs["capability_id"], "payload_digest": inputs["payload_digest"],
+                   "verdict": verdict, "old_revision": expected_revision}, actor=actor)
+    return await _outcome(owner, job_id, replayed=False)
+
+
+def _project_send(run: Any, approval_status: str | None) -> dict[str, Any]:
+    inputs, _cipher = _state(run)
+    effect = _send_effect(run, _effects(run))
+    return {"job_id": run.run_identity, "connector_id": inputs["connector_id"],
+            "connection_id": inputs["connection_id"], "capability_id": inputs["capability_id"],
+            "approval_id": inputs["approval_id"], "approval_status": approval_status,
+            "payload_digest": inputs["payload_digest"], "status": run.status, "revision": run.revision,
+            "effect": None if effect is None else effect.get("status"),
+            "resolved_by": None if effect is None else effect.get("reconciliation_status"),
+            "reason": run.failure_reason}
+
+
+async def list_sends(owner: ConnectorOwner, connection_id: str) -> list[dict[str, Any]]:
+    """The owner's drafts and sends on one connection, without their payloads (``draft_payload`` shows one)."""
+    from sqlalchemy import select
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest, WorkflowRunState
+    async with get_session() as db:
+        runs = (await db.execute(select(WorkflowRunState).where(
+            WorkflowRunState.job_kind == JOB_KIND, WorkflowRunState.idempotency_scope == idempotency_scope(connection_id),
+            WorkflowRunState.owner_principal_id == owner.principal_id).order_by(
+            WorkflowRunState.started_at, WorkflowRunState.run_identity))).scalars().all()
+        result = []
+        for run in runs:
+            if not _owned(run, owner):
+                continue
+            try:
+                approval = await db.get(ApprovalRequest, approval_id_for(run.run_identity))
+                result.append(_project_send(run, None if approval is None else approval.status))
+            except ConnectorRefused:
+                continue  # a run whose sealed binding no longer matches is never shown as a send
+        return result
+
+
+async def send_status(owner: ConnectorOwner, job_id: str) -> dict[str, Any]:
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        approval = await db.get(ApprovalRequest, approval_id_for(job_id))
+        return _project_send(run, None if approval is None else approval.status)
+
+
 __all__ = ["APPROVAL_TOOL", "CAPABILITY_VERSION", "ClaimedIntent", "ConnectorSender", "Draft", "DraftContext",
            "DraftOutcome", "DraftRequest", "DraftView", "JOB_KIND", "JOB_LEASE_SECONDS", "SendContext", "SendOutcome",
            "SendReceipt", "approval_fingerprint", "approval_id_for", "cancel_connection_sends_in", "create_draft",
-           "discard_draft", "draft_payload", "effect_id_for", "job_id_for", "payload_digest", "readback_send", "send_draft"]
+           "discard_draft", "draft_payload", "effect_id_for", "job_id_for", "list_sends", "payload_digest", "readback_send",
+           "record_send_verdict", "send_draft", "send_status"]

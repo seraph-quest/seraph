@@ -1,0 +1,436 @@
+"""Authenticated, owner-bound connector SDK routes (#1309, slice 5): ``/api/connectors/*``.
+
+These routes are thin: every one derives the owner from the middleware's
+authenticated operator (never from a body), calls one SDK function and maps
+its typed refusal to an HTTP answer. They add no authority, check, timer or
+retry of their own:
+
+* connect, read, draft and send are admitted by the SDK inside their own
+  admitting transaction, with the connectors seam as the last step there
+  (``connections.finish_connect``, ``runner.run_read``, ``sender.create_draft``,
+  ``sender.send_draft``); a refusal consumes nothing and is recorded;
+* approving a send is the existing approval path
+  (``POST /api/approvals/{id}/approve`` with the ``payload_digest`` of the
+  payload ``GET /api/connectors/sends/{job_id}`` showed); this router has no
+  approve route;
+* Disconnect, grant revoke, cancel sign-in, discard draft, stop a read and the
+  operator's verdict on an unknown send only withdraw or record; none is gated
+  by a seam, and Disconnect and grant revoke are served whatever an interface
+  domain says (``interfaces.is_consent_withdrawal``).
+
+The connector list shows each reviewed connector's manifest in plain fields
+(display name, each scope with its ``why`` line, data classes) and the
+owner's connections, grants, reads and sends. It never shows a vault key,
+credential fingerprint, login digest, token or payload; a payload is shown
+only by ``GET /api/connectors/sends/{job_id}``, to its owner, for approval.
+
+Importing this module creates nothing: no task, timer, session or file.
+"""
+from __future__ import annotations
+
+import hashlib
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+
+from src.connectors import connections as _connections
+from src.connectors import grants as _grants
+from src.connectors import manifest as _manifest
+from src.connectors import runner as _runner
+from src.connectors import runtime as _runtime
+from src.connectors import sender as _sender
+from src.connectors.sdk import ConnectorBinding, ConnectorRefused, resolve_binding
+from src.connectors.store import ConnectorOwner
+
+router = APIRouter()
+
+CALLBACK_PATH = "/connectors/callback"
+_NOT_FOUND = frozenset({"connector_connection_not_found", "connector_grant_not_found", "connector_send_not_found",
+                        "connector_read_not_found", "connector_login_unknown", "connector_unknown"})
+_UNAVAILABLE = frozenset({"connectors_capability_unavailable"})
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ConnectBody(_Strict):
+    auth_method: str = Field(min_length=1, max_length=64)
+
+
+class CallbackBody(_Strict):
+    state: str = Field(min_length=1, max_length=256)
+    code: str | None = Field(default=None, min_length=1, max_length=2048)
+    # The provider sent the operator back without a code (they declined, or it failed).
+    error: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class RevisionBody(_Strict):
+    expected_revision: int = Field(ge=1)
+
+
+class GrantBody(_Strict):
+    capability_id: str = Field(min_length=1, max_length=128)
+    expected_connection_revision: int = Field(ge=1)
+    selectors: dict[str, Any]
+    model_egress_allowed: bool = False
+
+
+class ReadBody(_Strict):
+    capability_id: str = Field(min_length=1, max_length=128)
+    grant_id: str = Field(min_length=1, max_length=128)
+    expected_connection_revision: int = Field(ge=1)
+    expected_grant_revision: int = Field(ge=1)
+    selectors: dict[str, Any]
+    request_key: str = Field(min_length=1, max_length=128)
+
+
+class DraftBody(_Strict):
+    capability_id: str = Field(min_length=1, max_length=128)
+    grant_id: str = Field(min_length=1, max_length=128)
+    expected_connection_revision: int = Field(ge=1)
+    expected_grant_revision: int = Field(ge=1)
+    content: dict[str, Any]
+    request_key: str = Field(min_length=1, max_length=128)
+
+
+class CheckAgainBody(_Strict):
+    request_key: str = Field(min_length=1, max_length=_sender.MAX_READBACK_KEY)
+
+
+class VerdictBody(_Strict):
+    verdict: Literal["sent", "not_sent"]
+    expected_revision: int = Field(ge=1)
+
+
+def _owner(request: Request) -> ConnectorOwner:
+    from src.api.capabilities import _require_authenticated_capability_operator
+    operator = _require_authenticated_capability_operator(request)
+    return ConnectorOwner(operator.principal.principal_id, operator.session_id)
+
+
+def _refused(refusal: ConnectorRefused) -> HTTPException:
+    code = refusal.code
+    status = 404 if code in _NOT_FOUND else 503 if code in _UNAVAILABLE else 409
+    return HTTPException(status_code=status, detail={"code": code})
+
+
+def _binding(connector_id: str, *, require_enabled: bool = True) -> ConnectorBinding:
+    if connector_id not in _manifest.CONNECTOR_PROVIDERS:
+        raise ConnectorRefused("connector_unknown")
+    return resolve_binding(connector_id, require_enabled=require_enabled)
+
+
+def _redirect_uri(request: Request) -> str:
+    """The cockpit's own callback: the request's Origin, which the auth boundary already allowed."""
+    from config.settings import settings
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    allowed = {item.strip().rstrip("/") for item in settings.operator_auth_allowed_origins.split(",") if item.strip()}
+    if not origin or origin not in allowed:
+        raise ConnectorRefused("connector_callback_origin_refused")
+    return origin + CALLBACK_PATH
+
+
+def _endpoints(connector_id: str, request: Request):
+    return _runtime.runtime_for(connector_id).endpoints(_redirect_uri(request))
+
+
+# ------------------------------------------------------------------ the list
+
+def _enabled(connector_id: str) -> tuple[bool, str]:
+    from src.runtime_plugins.profiles import booted_profile, connector_row_id
+    row = connector_row_id(connector_id)
+    entry = _manifest.CONNECTOR_PROVIDERS[connector_id]
+    booted = booted_profile()
+    if booted is None:
+        return entry.default_enabled, row
+    set_by_patch, value = booted.value(row)
+    return (bool(value) if set_by_patch else entry.default_enabled), row
+
+
+def _manifest_view(binding: ConnectorBinding) -> dict[str, Any]:
+    manifest = binding.manifest
+    return {
+        "display_name": manifest.display_name,
+        "auth_methods": [{"id": method.method_id, "kind": method.kind, "revoke_supported": method.revoke_supported}
+                         for method in manifest.auth_methods],
+        "scopes": [{"scope": scope, "why": why} for method in manifest.auth_methods
+                   for scope, why in zip(method.scopes, method.scope_whys)],
+        "data_classes": list(manifest.data_classes),
+        "capabilities": [{"id": item.capability_id, "kind": item.kind, "grant_selectors": list(item.grant_selectors),
+                          "evidence": item.stores_evidence, "effect_readback": item.effect_readback,
+                          "data_classes": list(item.data_classes), "drafts_for": item.drafts_for,
+                          "readback": item.readback, "payload_fields": list(item.payload_fields),
+                          "target_fields": list(item.target_fields)} for item in manifest.capabilities],
+    }
+
+
+async def _connection_view(owner: ConnectorOwner, connection: dict[str, Any]) -> dict[str, Any]:
+    connection_id = connection["connection_id"]
+    return {**connection, "grants": await _grants.list_grants(owner, connection_id),
+            "reads": await _runner.list_reads(owner, connection_id),
+            "sends": await _sender.list_sends(owner, connection_id)}
+
+
+@router.get("/connectors")
+async def list_connectors(request: Request):
+    owner = _owner(request)
+    connections = await _connections.ConnectionDirectory().list(owner)
+    items = []
+    for connector_id in sorted(_manifest.CONNECTOR_PROVIDERS):
+        enabled, row = _enabled(connector_id)
+        item: dict[str, Any] = {"connector_id": connector_id, "enabled": enabled, "profile_row": row,
+                                "runtime": connector_id in _runtime.CONNECTOR_RUNTIMES, "available": True,
+                                "unavailable_reason": None}
+        try:
+            item.update(_manifest_view(_binding(connector_id, require_enabled=False)))
+        except ConnectorRefused as refused:
+            item.update(available=False, unavailable_reason=refused.code, display_name=connector_id,
+                        auth_methods=[], scopes=[], data_classes=[], capabilities=[])
+        item["connections"] = [await _connection_view(owner, value) for value in connections
+                               if value["connector_id"] == connector_id]
+        items.append(item)
+    return {"connectors": items}
+
+
+# ------------------------------------------------------------------ connect and disconnect
+
+@router.post("/connectors/{connector_id}/connect")
+async def connect(connector_id: str, body: ConnectBody, request: Request):
+    owner = _owner(request)
+    try:
+        binding = _binding(connector_id)
+        start = await _connections.begin_connect(owner, binding, body.auth_method, _endpoints(connector_id, request))
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"connection_id": start.connection_id, "revision": start.revision, "authorize_url": start.authorize_url}
+
+
+async def _pending_login(owner: ConnectorOwner, state: str) -> Any:
+    """The owner's pending login for one ``state`` value (found by its digest only)."""
+    from src.db.engine import get_session
+    from src.db.models import ConnectorConnection
+    if not 32 <= len(state) <= 256:
+        raise ConnectorRefused("connector_login_unknown")
+    digest = hashlib.sha256(state.encode()).hexdigest()
+    async with get_session() as db:
+        row = (await db.execute(select(ConnectorConnection).where(
+            ConnectorConnection.login_state_digest == digest))).scalars().first()
+        if (row is None or row.owner_principal_id != owner.principal_id or row.owner_session_id != owner.session_id
+                or row.state != "preparing"):
+            raise ConnectorRefused("connector_login_unknown")
+        return row.connection_id, row.connector_id
+
+
+@router.post("/connectors/callback")
+async def callback(body: CallbackBody, request: Request):
+    """The cockpit's callback page hands the provider's answer here; the login is used once."""
+    owner = _owner(request)
+    try:
+        connection_id, connector_id = await _pending_login(owner, body.state)
+        if body.code is None:
+            # Declined or failed at the provider: end the login, nothing is exchanged.
+            return {"connection": await _connections.cancel_connect(owner, connection_id), "finished": False}
+        binding = _binding(connector_id)
+        entry = _runtime.runtime_for(connector_id)
+        connection = await _connections.finish_connect(
+            owner, binding, entry.endpoints(_redirect_uri(request)), state=body.state, code=body.code,
+            transport=entry.transport(), account_label=entry.account_label)
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"connection": connection, "finished": True}
+
+
+@router.post("/connectors/connections/{connection_id}/cancel-connect")
+async def cancel_connect(connection_id: str, request: Request):
+    owner = _owner(request)
+    try:
+        return {"connection": await _connections.cancel_connect(owner, connection_id)}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+
+
+async def _owned_connection(owner: ConnectorOwner, connection_id: str) -> dict[str, Any]:
+    connection = await _connections.ConnectionDirectory().get(owner, connection_id)
+    if connection is None:
+        raise ConnectorRefused("connector_connection_not_found")
+    return connection
+
+
+@router.post("/connectors/connections/{connection_id}/disconnect")
+async def disconnect(connection_id: str, body: RevisionBody, request: Request):
+    """One click; never gated. A provider-side revoke happens only when a reviewed runtime gives its URL."""
+    owner = _owner(request)
+    try:
+        connection = await _owned_connection(owner, connection_id)
+        connector_id = connection["connector_id"]
+        binding = _binding(connector_id, require_enabled=False)
+        entry = _runtime.CONNECTOR_RUNTIMES.get(connector_id)
+        endpoints, transport = None, _runtime.no_transport
+        if entry is not None:
+            transport = entry.transport()
+            try:
+                endpoints = entry.endpoints(_redirect_uri(request))
+            except ConnectorRefused:
+                endpoints = None  # the local cut never depends on the provider-side revoke
+        receipt = await _connections.disconnect(owner, binding, connection_id, expected_revision=body.expected_revision,
+                                                transport=transport, endpoints=endpoints)
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"connection_id": receipt.connection_id, "state": receipt.state, "revision": receipt.revision,
+            "provider_revoke": receipt.provider_revoke, "message": receipt.message}
+
+
+# ------------------------------------------------------------------ grants and reads
+
+@router.post("/connectors/connections/{connection_id}/grants")
+async def create_grant(connection_id: str, body: GrantBody, request: Request):
+    owner = _owner(request)
+    try:
+        connection = await _owned_connection(owner, connection_id)
+        binding = _binding(connection["connector_id"])
+        return {"grant": await _grants.create_grant(
+            owner, binding, connection_id, expected_connection_revision=body.expected_connection_revision,
+            capability_id=body.capability_id, selectors=body.selectors,
+            model_egress_allowed=body.model_egress_allowed)}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+
+
+@router.post("/connectors/grants/{grant_id}/revoke")
+async def revoke_grant(grant_id: str, body: RevisionBody, request: Request):
+    owner = _owner(request)
+    try:
+        return {"grant": await _grants.revoke_grant(owner, grant_id, expected_revision=body.expected_revision)}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+
+
+@router.post("/connectors/connections/{connection_id}/reads")
+async def run_read(connection_id: str, body: ReadBody, request: Request):
+    """One admitted read, run to its end in this request; ``POST /connectors/reads/{job_id}/cancel`` stops it."""
+    owner = _owner(request)
+    try:
+        connection = await _owned_connection(owner, connection_id)
+        connector_id = connection["connector_id"]
+        entry = _runtime.runtime_for(connector_id)
+        read = _runner.ReadRequest(connection_id=connection_id, capability_id=body.capability_id,
+                                   grant_id=body.grant_id, expected_connection_revision=body.expected_connection_revision,
+                                   expected_grant_revision=body.expected_grant_revision, selectors=body.selectors,
+                                   request_key=body.request_key)
+        outcome = await _runner.run_read(owner, connector_id, read, provider=entry.provider(),
+                                         transport=entry.transport(), endpoints=_endpoints(connector_id, request))
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"job_id": outcome.job_id, "status": outcome.status, "replayed": outcome.replayed,
+            "evidence_ids": list(outcome.evidence_ids), "deduped": outcome.deduped,
+            "items": [{"provenance": dict(item.provenance), "data_class": item.data_class, "text": item.text}
+                      for item in outcome.items]}
+
+
+@router.post("/connectors/reads/{job_id}/cancel")
+async def cancel_read(job_id: str, request: Request):
+    owner = _owner(request)
+    try:
+        return {"read": await _runner.cancel_read(owner, job_id)}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+
+
+# ------------------------------------------------------------------ drafts and sends
+
+@router.post("/connectors/connections/{connection_id}/drafts")
+async def create_draft(connection_id: str, body: DraftBody, request: Request):
+    owner = _owner(request)
+    try:
+        connection = await _owned_connection(owner, connection_id)
+        connector_id = connection["connector_id"]
+        entry = _runtime.runtime_for(connector_id)
+        draft = _sender.DraftRequest(connection_id=connection_id, capability_id=body.capability_id,
+                                     grant_id=body.grant_id,
+                                     expected_connection_revision=body.expected_connection_revision,
+                                     expected_grant_revision=body.expected_grant_revision, content=body.content,
+                                     request_key=body.request_key)
+        outcome = await _sender.create_draft(owner, connector_id, draft, provider=entry.provider())
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"job_id": outcome.job_id, "approval_id": outcome.approval_id, "payload_digest": outcome.payload_digest,
+            "status": outcome.status, "replayed": outcome.replayed}
+
+
+@router.get("/connectors/sends/{job_id}")
+async def get_send(job_id: str, request: Request):
+    """The approve surface: the send's state and, while it waits for a decision, its exact payload and digest.
+
+    Approving passes ``payload_digest`` back to ``POST /api/approvals/{approval_id}/approve``,
+    so the approval binds to exactly what was shown.
+    """
+    owner = _owner(request)
+    try:
+        send = await _sender.send_status(owner, job_id)
+        view = None
+        if send["status"] == "accepted" and send["approval_status"] == "pending":
+            shown = await _sender.draft_payload(owner, job_id)
+            view = {"payload": dict(shown.payload), "payload_digest": shown.payload_digest}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"send": send, "review": view}
+
+
+@router.post("/connectors/sends/{job_id}/send")
+async def send(job_id: str, request: Request):
+    owner = _owner(request)
+    try:
+        status = await _sender.send_status(owner, job_id)
+        connector_id = status["connector_id"]
+        entry = _runtime.runtime_for(connector_id)
+        outcome = await _sender.send_draft(owner, connector_id, job_id, provider=entry.provider(),
+                                           transport=entry.transport(), endpoints=_endpoints(connector_id, request))
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"outcome": _outcome(outcome), "send": await _sender.send_status(owner, job_id)}
+
+
+def _outcome(outcome: Any) -> dict[str, Any]:
+    return {"job_id": outcome.job_id, "status": outcome.status, "effect": outcome.effect,
+            "replayed": outcome.replayed, "readback": outcome.readback}
+
+
+@router.post("/connectors/sends/{job_id}/discard")
+async def discard(job_id: str, request: Request):
+    owner = _owner(request)
+    try:
+        await _sender.discard_draft(owner, job_id)
+        return {"send": await _sender.send_status(owner, job_id)}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+
+
+@router.post("/connectors/sends/{job_id}/check-again")
+async def check_again(job_id: str, body: CheckAgainBody, request: Request):
+    """A fresh readback of a send whose outcome is unknown; it only reads, never sends."""
+    owner = _owner(request)
+    try:
+        status = await _sender.send_status(owner, job_id)
+        connector_id = status["connector_id"]
+        entry = _runtime.runtime_for(connector_id)
+        outcome = await _sender.readback_send(owner, connector_id, job_id, provider=entry.provider(),
+                                              transport=entry.transport(),
+                                              endpoints=_endpoints(connector_id, request),
+                                              readback_key=body.request_key)
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"outcome": _outcome(outcome), "send": await _sender.send_status(owner, job_id)}
+
+
+@router.post("/connectors/sends/{job_id}/verdict")
+async def verdict(job_id: str, body: VerdictBody, request: Request):
+    """The operator says what happened to a send whose outcome is unknown; recorded, never sent."""
+    owner = _owner(request)
+    try:
+        await _sender.record_send_verdict(owner, job_id, body.verdict, expected_revision=body.expected_revision)
+        return {"send": await _sender.send_status(owner, job_id)}
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None

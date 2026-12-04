@@ -2975,7 +2975,8 @@ route or UI calls them).
   operator. `send_draft` runs it once after an unknown outcome. No generic
   transition (cancel, fail, block) or `reconcile_external_effect` takes a
   send out of `unknown_external_effect`, so an uncertain send cannot be
-  hidden.
+  hidden. Slice 5 adds the only two other ways out, both the operator's:
+  a fresh readback under a new key, and a recorded verdict (below).
 - **Recovery:** a taken-over send whose intent was never `dispatched` made no
   contact and settles `failed` (`stale_lease_connector_send_not_contacted`,
   intent `not_sent`); a `dispatched` one settles `unknown_external_effect` and
@@ -2984,7 +2985,70 @@ route or UI calls them).
   first transaction and denies their approvals unspent (`sends_cancelled` in
   its audit row).
 
-Routes and the Accounts card are later slices.
+Slice 5 adds the `/api/connectors/*` routes and the generic Accounts card. No
+provider is reviewed yet, so the card list is empty and nothing changes for
+the operator until one is (Slack is #1310).
+
+- **Runtime table:** `connectors.runtime.CONNECTOR_RUNTIMES` is the closed,
+  immutable table of each reviewed connector's provider object, OAuth
+  endpoints and transport (empty). A connector with a manifest but no runtime
+  entry can be listed and disconnected; connect, read and send refuse
+  `connector_runtime_missing`.
+- **Routes** (`src/api/connectors.py`, owner from the authenticated operator,
+  never a body): `GET /api/connectors` (each reviewed connector's display
+  name, scopes with their `why`, data classes, capabilities, whether it is on
+  and which profile row decides it, and the owner's connections with their
+  grants, reads and sends; never a vault key, fingerprint, login digest,
+  token or payload); `POST /api/connectors/{id}/connect`;
+  `POST /api/connectors/callback` (`{state, code}` finishes the login once,
+  `{state, error}` ends it); `.../connections/{id}/cancel-connect`,
+  `/disconnect`, `/grants`, `/reads`, `/drafts`; `.../grants/{id}/revoke`;
+  `.../reads/{job}/cancel`; `GET .../sends/{job}` and `.../sends/{job}/send`,
+  `/discard`, `/check-again`, `/verdict`. The callback URL is the request's
+  allowed Origin plus `/connectors/callback`; the cockpit hands the provider's
+  answer to the backend once and clears it from the address bar first.
+  Connect, read, draft and send are admitted by the SDK as before, with the
+  seam last inside their admitting transaction; the routes add no check of
+  their own. Disconnect and grant revoke are consent withdrawals
+  (`interfaces.is_consent_withdrawal`), served whatever an interface domain
+  says.
+- **Approval binds to what was shown:** there is no connector approve route.
+  `GET /api/connectors/sends/{job}` returns the exact decrypted payload and its
+  digest while the send waits for a decision; the card shows it and approves
+  through the existing `POST /api/approvals/{id}/approve` with that
+  `payload_digest`. The cockpit's generic approval list sends the operator to
+  the card instead of approving a `connector.send` blind.
+- **Unknown outcome:** the operator can **Check again** (`readback_send` with a
+  fresh caller key, `send-readback:<job>:<key>`: a new admitted read, the
+  same key replays) or say **It was sent** / **It was not sent**
+  (`record_send_verdict`: only from `unknown_external_effect`, at the revision
+  shown, one audited writer transaction, `connector_send_verdict_recorded`;
+  `succeeded` or `failed` with the intent `not_sent`). Neither ever sends.
+- **Stop a read:** `runner.cancel_read` cancels an unclaimed read outright and a
+  running one under its current lease owner and fence, so the runner's next
+  lease renewal (before every provider call and before adoption) is refused:
+  the call in flight finishes, no further call is made, nothing is adopted,
+  and the read answers `connector_read_cancelled`. Audited
+  `connector_read_cancelled`.
+- **Send targets:** a send or write capability must declare `target_fields`:
+  payload fields named exactly like item grant selectors of its readback
+  (`send_target_field_invalid`), and a payload field named like an item
+  selector must be one (`send_target_field_undeclared`). Every target field
+  must be present in the draft's payload and inside the grant
+  (`connector_payload_outside_grant`), at draft and again at send admission.
+- **Accounts card** (`AccountsConnectorCard.tsx`, the #1280 pattern): a status
+  line and at most one button above the fold, the §6 copy: "Not connected." /
+  **Connect <name>**; "Connected as <account>. Seraph can't read anything
+  yet." / **Choose channels**; "Reading 3 channels." / **Change**; "<name>
+  stopped accepting Seraph's key." / **Reconnect**; "Disconnecting…"; "Disconnected.
+  Seraph deleted its key." / **Connect again** (or the plain "may still list
+  the app" line when the provider-side revoke failed); "Off in this setup."
+  Choosing asks the read and model consent sentences, one tick each. Sends
+  waiting on the operator are listed in plain words, including plain "Not
+  sent." lines for cancelled or refused sends. Details (closed) holds the
+  account, each scope with its `why`, data classes in plain words, the
+  profile row that turned it off, **Stop the read in progress** and
+  **Disconnect**.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

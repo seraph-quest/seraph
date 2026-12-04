@@ -305,7 +305,8 @@ OWNERS: tuple[Owner, ...] = (
 
 _HTTP_ROUTERS = (
     "activity", "approvals", "audit", "auth", "automation", "browser", "calendar", "calendar_reschedule", "canvas",
-    "capabilities", "capability_packs", "catalog", "chat", "documents", "evolution", "extensions", "forgejo",
+    "capabilities", "capability_packs", "catalog", "chat", "connectors", "documents", "evolution", "extensions",
+    "forgejo",
     "goals", "guardian_inbox", "mail", "mcp", "memory", "moltbook", "nodes", "operator", "reports", "sessions",
     "skills", "task_evidence", "tools", "work_board", "workflows",
 )

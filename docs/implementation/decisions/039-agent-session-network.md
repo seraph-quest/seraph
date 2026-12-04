@@ -152,10 +152,15 @@ settings.
   set) in the anchor's user namespace and execs `ip -batch -` on input Seraph
   generates. It adds `prohibit` routes for `0.0.0.0/8`, `10.0.0.0/8`,
   `100.64.0.0/10`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`,
-  `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` and a `/32`
-  for each of the host's own IPv4 addresses those do not cover (read from the
-  kernel's local table, `/proc/self/net/fib_trie`). `127.0.0.0/8` needs none:
-  it is the agent's own `lo`. A blocked connect fails at once with `EACCES`;
+  `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`, and one
+  for each of the host's own local IPv4 routes those do not cover (read from
+  the kernel's local table, `/proc/self/net/fib_trie`: every `/<n> host
+  LOCAL` entry, so an interface address is a `/32` and an AnyIP local route
+  its whole prefix). `127.0.0.0/8` needs none: it is the agent's own `lo`.
+  **IPv4 only:** the helper also turns IPv6 off (`disable_ipv6`) for new
+  interfaces and for `seraph0`, and prohibits `::/0` when the kernel has
+  IPv6, so no link-local or other IPv6 path leaves the namespace;
+  v4-mapped IPv6 addresses go through the IPv4 routes above. A blocked connect fails at once with `EACCES`;
   the routes also defeat DNS rebinding. Only the helper can change them: a
   command's capabilities are in a child user namespace.
 - **Host addresses per launch.** At each launch (on the launcher thread) the
@@ -171,6 +176,12 @@ settings.
   teardown that begins during the wait ends it (the setup re-reads that
   state as a startup does): the launch then fails with `agent_network_failed`
   and the fence proceeds.
+- **pasta's stderr** is an anonymous file bounded by its `RLIMIT_FSIZE`;
+  the bootstrap keeps `SIGXFSZ` ignored for pasta (`--ignore-sigxfsz`), so
+  a write past the bound fails instead of killing pasta.
+- **The probe's wait** for a probe network's interface also ends on the
+  launch fence (held by workspace fences and shutdown); the probe then
+  reports `probe_failed` and caches nothing.
 - **DNS.** Each sandbox gets its own `resolv.conf` (bwrap `--ro-bind-data` at
   the resolved target of the host's `/etc/resolv.conf`, whose directory is
   created in the sandbox root when it lies outside `/etc` and `/usr`, as for
@@ -302,6 +313,14 @@ Without (the reason sentence follows the typed reason), for example:
     not at once; IPv6 is not offered at all (IPv4 only, operator decision 4);
   - DNS through pasta's forward is the one deliberate pinhole to the host:
     port 53 queries to the resolver the host already uses;
+  - a pasta that stays alive but never brings its interface up leaves the
+    network setup waiting on the single launcher thread (no clock ends it):
+    agent launches queue behind it until a workspace fence or that
+    session's teardown ends the wait, and a probe waiting the same way ends
+    only on a fence or shutdown;
+  - turning IPv6 off needs a writable `/proc/sys` (the namespace's own
+    sysctls); where it is not, the setup fails and commands run without
+    internet;
   - pasta under Ubuntu 24.04's AppArmor profile and on the #1138 native host
     need operator receipts.
 - **Follow-ups:** slice 3 of #1130, IPv6; macOS (#1129) must meet this policy
@@ -317,8 +336,10 @@ pasta on Linux (CI installs `passt` and `iproute2`; a missing one fails there):
   loopback), a command reaches `203.0.113.1` through pasta, resolves a name
   only through `192.0.2.53` (the host resolver itself is unreachable), and is
   refused at the host's own address, host loopback, metadata and private
-  ranges; an address the host gains is blocked from the next launch; teardown
-  stops pasta;
+  ranges; an AnyIP local prefix of the host is blocked whole; the gateway
+  never leads to host loopback; IPv6 (link-local and v4-mapped) reaches
+  nothing; an address the host gains is blocked from the next launch;
+  teardown stops pasta;
 - internet mode shows exactly `lo` and `seraph0`, the forward as the only
   name server, and every blocked range and host address refused with
   `EACCES`; a command cannot delete a blocked route;
@@ -326,8 +347,9 @@ pasta on Linux (CI installs `passt` and `iproute2`; a missing one fails there):
 - without pasta: "Internet: off" with `pasta_missing`, only `lo`, no name
   server, host loopback refused; a pasta refused at attach gives
   `pasta_denied` or `tun_unavailable`;
-- a fence ends a setup still waiting for pasta's interface, gated on the
-  setup's own interrupt check.
+- a fence ends a setup still waiting for pasta's interface, and a probe
+  waiting the same way, gated on the setup's own interrupt check; pasta
+  survives writing past its stderr bound.
 - On every host: typed reasons from fake binaries, the fixed pasta argv, host
   address parsing and route batches, routes updated only on a real change,
   the approval and status text word for word, and the digest per egress field.

@@ -34,6 +34,8 @@ HOST_ADDRESS = "198.51.100.1"
 ADDED_HOST_ADDRESS = "198.51.100.77"
 HOST_RESOLVER = "127.0.0.53"
 PUBLIC_NAME = "public.seraph.test"
+GATEWAY_ADDRESS = "192.0.2.1"
+ANYIP_PREFIX = "203.0.112.0/24"
 
 
 def _ip(*args: str) -> None:
@@ -85,8 +87,13 @@ def _serve_dns(server: socket.socket, seen: list[str]) -> None:
     threading.Thread(target=loop, daemon=True).start()
 
 
-def _stand_in_internet() -> int:
-    """Build R from a thread of its own; returns the port of the TCP server on 203.0.113.1."""
+def _stand_in_internet() -> tuple[int, int]:
+    """Build R from a thread of its own; returns the ports of its servers on 203.0.113.1 and 192.0.2.1.
+
+    192.0.2.1 is also pasta's gateway address inside the agent network: with
+    ``--no-map-gw`` a connect there leaves through pasta like any other
+    address and reaches R's server, never host loopback.
+    """
     result: dict = {}
 
     def build() -> None:
@@ -98,10 +105,14 @@ def _stand_in_internet() -> int:
             _ip("addr", "add", "198.51.100.2/24", "dev", "vr")
             _ip("link", "set", "vr", "up")
             _ip("addr", "add", f"{PUBLIC_ADDRESS}/32", "dev", "lo")
+            _ip("addr", "add", f"{GATEWAY_ADDRESS}/32", "dev", "lo")
             _ip("route", "add", "default", "via", HOST_ADDRESS)
             server = socket.create_server((PUBLIC_ADDRESS, 0))  # created in R, served from any thread
             _serve_tcp(server, b"public-hello")
             result["port"] = server.getsockname()[1]
+            gateway = socket.create_server((GATEWAY_ADDRESS, 0))
+            _serve_tcp(gateway, b"gateway-remote")
+            result["gateway_port"] = gateway.getsockname()[1]
         except BaseException as exc:  # reported by the caller
             result["error"] = repr(exc)
 
@@ -110,7 +121,7 @@ def _stand_in_internet() -> int:
     thread.join()
     if "error" in result:
         raise RuntimeError(result["error"])
-    return result["port"]
+    return result["port"], result["gateway_port"]
 
 
 AGENT_SCRIPT = r"""
@@ -148,6 +159,22 @@ out = {"lookup": lookup(), "dns_forward": dns("192.0.2.53"), "dns_host_resolver"
        "dns_host_address": dns(targets["host"])}
 for label, (address, port) in targets["tcp"].items():
     out[label] = tcp(address, port)
+def tcp6(address, port, interface):
+    client = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        scope = socket.if_nametoindex(interface) if interface else 0
+    except OSError:
+        client.close()
+        return "no_interface"
+    try:
+        client.connect((address, port, 0, scope))
+        return "connected:" + client.recv(64).decode()
+    except OSError as exc:
+        return name(exc)
+    finally:
+        client.close()
+for label, (address, port, interface) in targets["tcp6"].items():
+    out[label] = tcp6(address, port, interface)
 print(json.dumps(out))
 """
 
@@ -166,10 +193,12 @@ def _session(session_id: str):
 def main() -> None:
     spec = json.loads(sys.argv[1])
     _ip("link", "set", "lo", "up")
-    public_port = _stand_in_internet()
+    public_port, gateway_port = _stand_in_internet()
     _ip("addr", "add", f"{HOST_ADDRESS}/24", "dev", "vh")
     _ip("link", "set", "vh", "up")
     _ip("route", "add", "default", "via", "198.51.100.2")
+    # An AnyIP local route: the host answers for a whole prefix on lo (/24 host LOCAL).
+    _ip("route", "add", "local", ANYIP_PREFIX, "dev", "lo")
     resolver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     resolver.bind((HOST_RESOLVER, 53))
     resolver_seen: list[str] = []
@@ -178,9 +207,12 @@ def main() -> None:
     resolv.write_text(f"nameserver {HOST_RESOLVER}\n")
     subprocess.run(["mount", "--bind", str(resolv), "/etc/resolv.conf"], check=True, capture_output=True)
     # Host services: one on every host address, one on host loopback only.
-    every_address = socket.create_server(("0.0.0.0", 0))
+    # Dual-stack: the host service also answers on IPv6, which the agent must never reach.
+    every_address = socket.create_server(("::", 0), family=socket.AF_INET6, dualstack_ipv6=True)
     _serve_tcp(every_address, b"host-service")
-    loopback = socket.create_server(("127.0.0.1", 0))
+    # Host loopback listens on the gateway server's port too: a gateway mapped to host
+    # loopback would answer "host-loopback" instead of R's "gateway-remote".
+    loopback = socket.create_server(("127.0.0.1", gateway_port))
     _serve_tcp(loopback, b"host-loopback")
     service_port, loopback_port = every_address.getsockname()[1], loopback.getsockname()[1]
 
@@ -200,10 +232,16 @@ def main() -> None:
         "private_172": ["172.16.5.5", 80],
         "private_192": ["192.168.1.1", 80],
         "cgnat": ["100.64.1.1", 80],
+        "gateway_to_host_loopback": [GATEWAY_ADDRESS, loopback_port],
+        "anyip_host": ["203.0.112.5", service_port],
+    }, "tcp6": {
+        "ipv6_link_local": ["fe80::1", service_port, "seraph0"],
+        "ipv6_mapped_private": ["::ffff:10.1.2.3", 80, ""],
+        "ipv6_mapped_host": [f"::ffff:{HOST_ADDRESS}", service_port, ""],
     }}
 
     def run(extra: dict | None = None) -> dict:
-        wanted = {**targets, "tcp": {**targets["tcp"], **(extra or {})}}
+        wanted = {**targets, "tcp": {**targets["tcp"], **(extra or {})}, "tcp6": targets["tcp6"]}
         result = process_runtime_manager.run_command(command="python3",
                                                      args_json=json.dumps(["work/egress_probe.py", json.dumps(wanted)]),
                                                      timeout_seconds=120)

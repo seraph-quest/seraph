@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -94,9 +95,9 @@ def test_missing_or_incomplete_dependencies_have_typed_egress_reasons(egress_too
     tun = tmp_path / "tun"
     tun.write_text("")
     monkeypatch.setattr(process_isolation, "TUN_DEVICE", str(tun))
-    pasta_path, digest, ip_path = process_isolation.egress_dependencies()
+    pasta_path, digest, ip_path, ip_digest = process_isolation.egress_dependencies()
     assert pasta_path == str(tools / "pasta") and len(digest) == 64
-    assert ip_path == str((tools / "ip").resolve())
+    assert ip_path == str((tools / "ip").resolve()) and len(ip_digest) == 64
 
 
 def test_pasta_runs_with_fixed_flags_and_no_port_mapping():
@@ -129,15 +130,22 @@ Local:
         /32 host LOCAL
      |-- 8.8.4.4
         /32 host LOCAL
+     |-- 198.51.100.0
+        /24 host LOCAL
+     |-- 10.9.0.0
+        /16 host LOCAL
 """
 
 
 def test_host_addresses_outside_the_blocked_ranges_get_their_own_routes():
-    """A public address of the host is blocked by /32; loopback and blocked ranges need none."""
-    assert process_isolation.host_addresses(_FIB_TRIE) == ("8.8.4.4", "203.0.113.9")
-    batch = process_isolation.blocked_routes_batch(("203.0.113.9",))
+    """A public address of the host is blocked by /32, an AnyIP local route (``/<n> host LOCAL``)
+    by its whole prefix; loopback and prefixes inside the blocked ranges need none."""
+    assert process_isolation.host_addresses(_FIB_TRIE) == ("8.8.4.4/32", "198.51.100.0/24", "203.0.113.9/32")
+    batch = process_isolation.blocked_routes_batch(("203.0.113.9/32", "198.51.100.0/24"), ipv6=True)
     lines = batch.splitlines()
-    assert lines[-1] == "route add prohibit 203.0.113.9/32"
+    assert lines[-3:] == ["route add prohibit 203.0.113.9/32", "route add prohibit 198.51.100.0/24",
+                          "route add prohibit ::/0"]
+    assert "::/0" not in process_isolation.blocked_routes_batch((), ipv6=False)
     for target in ("169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
                    "0.0.0.0/8", "192.0.0.0/24", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"):
         assert f"route add prohibit {target}" in lines
@@ -147,7 +155,7 @@ def test_host_addresses_outside_the_blocked_ranges_get_their_own_routes():
 
 class _RecordingNetwork(process_isolation.AgentNetwork):
     def __init__(self, *, fail: bool = False):  # noqa: D107 - no anchor: only the route decisions run
-        self.egress, self.host_blocks, self.broken, self.batches, self.fail = "pasta", ("203.0.113.9",), False, [], fail
+        self.egress, self.host_blocks, self.broken, self.batches, self.fail = "pasta", ("203.0.113.9/32",), False, [], fail
 
     def _setup(self, batch, *, wait_interface, interrupted):
         self.batches.append((batch, wait_interface))
@@ -160,16 +168,16 @@ def test_host_routes_change_only_when_the_host_addresses_really_changed():
     """#1130 Q6: re-read at each launch, updated only on a real change; a failed update is never
     trusted (the network is marked broken, so it is rebuilt or refused)."""
     network = _RecordingNetwork()
-    assert network.refresh_host_blocks(("203.0.113.9",)) is False and network.batches == []
-    assert network.refresh_host_blocks(("203.0.113.9", "8.8.4.4")) is True
+    assert network.refresh_host_blocks(("203.0.113.9/32",)) is False and network.batches == []
+    assert network.refresh_host_blocks(("203.0.113.9/32", "8.8.4.4/32")) is True
     assert network.batches == [("route replace prohibit 8.8.4.4/32\n", None)]
-    assert network.refresh_host_blocks(("8.8.4.4",)) is True
+    assert network.refresh_host_blocks(("8.8.4.4/32",)) is True
     assert network.batches[-1] == ("route del prohibit 203.0.113.9/32\n", None)
-    assert network.host_blocks == ("8.8.4.4",)
+    assert network.host_blocks == ("8.8.4.4/32",)
     failing = _RecordingNetwork(fail=True)
     with pytest.raises(process_isolation.AgentNetworkFailed):
-        failing.refresh_host_blocks(("1.2.3.4",))
-    assert failing.broken is True and failing.host_blocks == ("203.0.113.9",)
+        failing.refresh_host_blocks(("1.2.3.4/32",))
+    assert failing.broken is True and failing.host_blocks == ("203.0.113.9/32",)
 
 
 _INTERNET_ON = ("Internet: allowed. Blocked: your local network, cloud metadata addresses and this computer's "
@@ -228,17 +236,49 @@ def test_every_egress_field_is_part_of_the_posture_digest(monkeypatch):
     digests = {base.digest}
     off = _posture(egress="none", egress_reason="pasta_missing")
     assert off.approval_fields()["network_egress_reason"] == "pasta_missing"
-    for posture in (off, _posture(egress="none", egress_reason="tun_unavailable"), _posture(pasta_sha256="c" * 64)):
+    for posture in (off, _posture(egress="none", egress_reason="tun_unavailable"), _posture(pasta_sha256="c" * 64),
+                    _posture(ip_sha256="e" * 64)):
         digests.add(posture.digest)
     monkeypatch.setattr(process_isolation, "BLOCKED_RANGES_SHA256", "d" * 64)
     digests.add(base.digest)
-    assert len(digests) == 5
+    assert len(digests) == 6
 
 
 def test_the_setup_mode_is_refused_unless_the_network_was_joined(capsys):
     """The setup helper's capability step only ever runs inside a joined agent network."""
     assert process_limit_bootstrap.main(["--network-setup", "seraph0", "1", "1", "1", "1", "--", "ip"]) == 125
     assert "process_limit_bootstrap_invalid" in capsys.readouterr().err
+
+
+def test_pasta_is_never_killed_by_its_bounded_stderr_file(tmp_path):
+    """pasta's stderr file stays bounded by RLIMIT_FSIZE; with ``--ignore-sigxfsz`` a write past
+    it fails (EFBIG) instead of killing the process with SIGXFSZ."""
+    bootstrap = Path(process_limit_bootstrap.__file__)
+    command = ["/bin/sh", "-c", "head -c 4096 /dev/zero > out.bin"]
+
+    def run(*flags: str) -> int:
+        return subprocess.run([sys.executable, "-I", "-S", "-B", str(bootstrap), *flags, "300",
+                               str(8 * 1024 ** 3), "64", "1024", "--", *command], cwd=tmp_path).returncode
+
+    assert run() == 128 + signal.SIGXFSZ  # the default: the writer dies of SIGXFSZ
+    assert run("--ignore-sigxfsz") not in (0, 128 + signal.SIGXFSZ)  # the write fails; nothing is killed
+    assert (tmp_path / "out.bin").stat().st_size == 1024
+
+
+def test_a_failed_internet_attach_reports_an_unproven_stop(monkeypatch):
+    """create() never hides the stop result of the partial network it tears down."""
+    class Partial:
+        def attach_pasta(self, posture, host_blocks, *, interrupted=None):
+            raise process_isolation.AgentNetworkFailed("pasta exited", egress="pasta_denied")
+
+        def stop(self):
+            return "unknown"
+
+    monkeypatch.setattr(process_isolation.AgentNetwork, "_create_anchor", classmethod(lambda cls, *a, **k: Partial()))
+    with pytest.raises(process_isolation.AgentNetworkFailed) as failed:
+        process_isolation.AgentNetwork.create(_posture(), None, scope="session", host_blocks=())
+    assert failed.value.egress == "pasta_denied"
+    assert failed.value.diagnostic == "pasta exited; the partial network could not be proven stopped"
 
 
 def test_a_pasta_that_exits_names_its_reason():
@@ -355,7 +395,7 @@ def test_internet_mode_has_exactly_the_pasta_interface_and_blocks_local_ranges(i
     sent); a command cannot remove a blocked route."""
     hosts = list(process_isolation.host_addresses())
     addresses = ["169.254.169.254", "10.1.2.3", "172.16.5.5", "192.168.1.1", "100.64.1.1", "0.1.2.3",
-                 "198.18.0.1", "224.0.0.1", *hosts]
+                 "198.18.0.1", "224.0.0.1", *(block.split("/")[0] for block in hosts)]
     observed = _run_python(internet_workspace, "inside.py", f"ADDRESSES = {addresses!r}\n" + _INSIDE)
     assert observed["up"] == ["lo", "seraph0"]
     assert [line for line in observed["resolv"].splitlines() if not line.startswith("#")] == [
@@ -569,8 +609,61 @@ def test_internet_reaches_a_public_stand_in_and_nothing_local(internet_workspace
         for label in ("metadata", "private_10", "private_172", "private_192", "cgnat"):
             assert run[label] == "EACCES", (label, run)
     assert second["added_host_address"] == "EACCES"
-    assert world["first_host_blocks"] == ["198.51.100.1"]
-    assert world["second_host_blocks"] == ["198.51.100.1", "198.51.100.77"] and world["same_network"] is True
+    assert world["first_host_blocks"] == ["198.51.100.1/32", "203.0.112.0/24"]
+    assert world["second_host_blocks"] == ["198.51.100.1/32", "198.51.100.77/32", "203.0.112.0/24"]
+    assert world["same_network"] is True
+    for run in (first, second):
+        # S1: pasta never maps the gateway to host loopback (--no-map-gw).
+        assert run["gateway_to_host_loopback"] == "connected:gateway-remote", run
+        # S5: an AnyIP local route of the host (203.0.112.0/24 on lo) is blocked as a whole prefix.
+        assert run["anyip_host"] == "EACCES", run
+        # S2: no IPv6 at all, and v4-mapped IPv6 still meets the IPv4 blocks.
+        assert run["ipv6_link_local"] not in ("connected:host-service", "connected:host-loopback"), run
+        assert run["ipv6_link_local"].startswith(("EADDRNOTAVAIL", "ENETUNREACH", "EINVAL", "EACCES", "no_interface")), run
+        assert run["ipv6_mapped_private"] == "EACCES", run
+        assert run["ipv6_mapped_host"] == "EACCES", run
     # The only DNS client the host resolver ever saw is pasta, on the host side.
     assert world["resolver_queries_from"] == ["127.0.0.1"]
     assert world["teardown"]["agent_network"] == "stopped" and world["pasta_after_teardown"] == "gone"
+
+
+@_LINUX_ONLY
+def test_a_fence_ends_a_probe_waiting_for_a_pasta_that_never_comes_up(internet_workspace, egress_tools):
+    """A pasta that stays alive but never brings seraph0 up cannot hang the probe: the fence or
+    shutdown interrupt ends the probe network's wait, and the probe reports probe_failed without
+    caching anything. Gated on the exact step: the setup consulted its interrupt while waiting."""
+    runtime, _executables = process_tools_module._sandbox_runtime()
+    egress_tools(pasta_run='exec "' + sys.executable + '" -c "import signal; signal.pause()"\n')
+    waiting, stop = threading.Event(), threading.Event()
+
+    def interrupted() -> bool:
+        waiting.set()
+        return stop.is_set()
+
+    outcome: dict = {}
+    thread = threading.Thread(target=lambda: outcome.update(posture=process_isolation.probe(
+        runtime, use_cache=False, interrupted=interrupted)))
+    thread.start()
+    assert waiting.wait(60), "liveness watchdog: the probe never waited for pasta"
+    assert thread.is_alive()  # still waiting: no clock ends it
+    stop.set()
+    thread.join(60)
+    assert not thread.is_alive()
+    assert outcome["posture"].isolated is False and outcome["posture"].reason == "probe_failed"
+
+
+@_LINUX_ONLY
+def test_the_host_probe_is_given_the_fence_interrupt(internet_workspace, monkeypatch):
+    """_sandbox_posture() passes the manager's launch fence (also held at shutdown) to the probe."""
+    seen = {}
+
+    def probe(runtime, **kwargs):
+        seen.update(kwargs)
+        return process_isolation.ProcessIsolationPosture("unavailable", reason="probe_failed")
+
+    monkeypatch.setattr(process_isolation, "probe", probe)
+    process_tools_module._sandbox_posture()
+    assert seen["interrupted"] == process_runtime_manager.launches_refused
+    assert seen["interrupted"]() is False
+    with process_runtime_manager.launches_blocked():
+        assert seen["interrupted"]() is True

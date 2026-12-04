@@ -2228,7 +2228,8 @@ either direction, IPv4 only, the synthetic address `192.0.2.2`. Commands then
 reach the internet, but a fixed setup helper adds `prohibit` routes for
 local, private, CGNAT (including Tailscale), link-local (cloud metadata
 `169.254.169.254`) and multicast ranges and for each of this computer's own
-addresses, so those are refused at once. The host's addresses are re-read at
+addresses and local prefixes, so those are refused at once. IPv6 is off in
+the agent network. The host's addresses are re-read at
 each launch and the routes change only when they really changed. Commands
 get their own `/etc/resolv.conf` naming pasta's DNS forward (`192.0.2.53`),
 which reaches only this computer's own resolver. The approval says

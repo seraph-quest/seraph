@@ -171,7 +171,8 @@ EGRESS_REASONS: Mapping[str, tuple[str, str]] = MappingProxyType({
     # Not in the design's table: pasta started but the internet self-test
     # (interface, blocked routes) did not hold, so internet stays off.
     "probe_failed": ("the internet self-test for agent commands did not pass.",
-                     "pasta started but the internet self-test failed; agent commands run without internet."),
+                     "pasta started but the internet self-test failed; agent commands run without internet until "
+                     "the sandbox is probed again (after a sandbox failure) or the backend restarts."),
     "not_probed": ("this host's internet support for agent commands was not checked.",
                    "the sandbox probe did not check internet support."),
 })
@@ -710,6 +711,20 @@ def attempt(path, flags):
         return "ok"
     except OSError as exc:
         return exc.errno
+def ipv6_connect(interface):
+    # No IPv6 on pasta's interface: a link-local connect fails at once.
+    try:
+        index = socket.if_nametoindex(interface)
+    except OSError:
+        return "no_interface"
+    client = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        client.connect(("fe80::1", 80, 0, index))
+        return "connected"
+    except OSError as exc:
+        return "refused"
+    finally:
+        client.close()
 def blocked_connect(address):
     # A prohibit route refuses at once (EACCES); nothing is sent.
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -733,6 +748,7 @@ print(json.dumps({
     "interfaces_up": sorted(name for _, name in socket.if_nameindex() if interface_up(name)),
     "host_abstract_socket": abstract_connect(checks["abstract"]),
     "blocked": sorted(set(blocked_connect(address) for address in checks["blocked"])),
+    "ipv6": ipv6_connect(checks["ipv6_interface"]) if checks["ipv6_interface"] else "skipped",
     "visible": [path for path in checks["hidden"] if os.path.lexists(path)],
     "nested_userns": nested,
     "pid1": os.path.basename(init),
@@ -761,6 +777,7 @@ class ProcessIsolationPosture:
     pasta_path: str | None = None
     pasta_sha256: str | None = None
     ip_path: str | None = None
+    ip_sha256: str | None = None
 
     @property
     def isolated(self) -> bool:
@@ -790,6 +807,7 @@ class ProcessIsolationPosture:
         fields: dict = {"network_namespace": "session_agent_network", "network_egress": self.egress}
         if self.egress == "pasta":
             fields["network_pasta_sha256"] = self.pasta_sha256
+            fields["network_ip_sha256"] = self.ip_sha256
         else:
             fields["network_egress_reason"] = self.egress_reason or "not_probed"
         fields.update({"network_blocked_ranges_sha256": BLOCKED_RANGES_SHA256, "host_loopback_reachable": False,
@@ -1221,35 +1239,47 @@ def classify_pasta_failure(stderr: str) -> str:
 
 
 def host_addresses(fib_trie: str | None = None) -> tuple[str, ...]:
-    """IPv4 addresses on this host's own interfaces that the blocked ranges do not cover.
+    """This host's own IPv4 local routes that the blocked ranges do not cover, as CIDR blocks.
 
     Read from the kernel's local routing table (``/proc/self/net/fib_trie``,
     the backend's network namespace, which is where pasta opens its
-    sockets). A public server address would otherwise reach host services
-    listening on 0.0.0.0 through pasta, so each one gets a ``/32`` block.
+    sockets): every ``/<n> host LOCAL`` entry, so an interface address is a
+    ``/32`` and an AnyIP local route (``ip route add local 203.0.113.0/24 dev
+    lo``) is its whole prefix. A public server address would otherwise reach
+    host services listening on 0.0.0.0 through pasta, so each gets a
+    ``prohibit`` route.
     """
     if fib_trie is None:
         fib_trie = Path("/proc/self/net/fib_trie").read_text()
-    found: set[ipaddress.IPv4Address] = set()
+    found: set[ipaddress.IPv4Network] = set()
     last: str | None = None
     for line in fib_trie.splitlines():
         text = line.strip()
         if text.startswith("|-- "):
             last = text[4:].strip()
-        elif text == "/32 host LOCAL" and last is not None:
-            try:
-                found.add(ipaddress.IPv4Address(last))
-            except ValueError:
-                continue
+            continue
+        fields = text.split()
+        if last is None or len(fields) != 3 or fields[1:] != ["host", "LOCAL"] or not fields[0].startswith("/"):
+            continue
+        try:
+            found.add(ipaddress.IPv4Network(f"{last}{fields[0]}", strict=False))
+        except ValueError:
+            continue
     ranges = [ipaddress.IPv4Network(item) for item in BLOCKED_RANGES]
-    return tuple(str(address) for address in sorted(found) if not address.is_loopback
-                 and not any(address in network for network in ranges))
+    return tuple(str(network) for network in sorted(found) if not network.network_address.is_loopback
+                 and not any(network.subnet_of(blocked) for blocked in ranges))
 
 
-def blocked_routes_batch(host_blocks: Iterable[str]) -> str:
-    """The setup helper's ``ip -batch`` input for a new network: every blocked range and host address."""
-    return "".join(f"route add prohibit {target}\n" for target in (*BLOCKED_RANGES, *(f"{address}/32"
-                                                                                       for address in host_blocks)))
+def blocked_routes_batch(host_blocks: Iterable[str], *, ipv6: bool | None = None) -> str:
+    """The setup helper's ``ip -batch`` input for a new network: every blocked range and host block.
+
+    With IPv6 in the kernel, ``::/0`` is prohibited too (the helper also turns
+    IPv6 off on pasta's interface): internet is IPv4 only (#1130 Q4).
+    """
+    if ipv6 is None:
+        ipv6 = os.path.exists("/proc/sys/net/ipv6")
+    targets = [*BLOCKED_RANGES, *host_blocks, *(["::/0"] if ipv6 else [])]
+    return "".join(f"route add prohibit {target}\n" for target in targets)
 
 
 def _readable(fd: int) -> bool:
@@ -1321,11 +1351,14 @@ class AgentNetwork:
                 network.attach_pasta(posture, host_addresses() if host_blocks is None else host_blocks,
                                      interrupted=interrupted)
             except BaseException as exc:
-                network.stop()
+                stopped = network.stop()
+                unproven = "" if stopped == "stopped" else "; the partial network could not be proven stopped"
+                if isinstance(exc, AgentNetworkInterrupted):
+                    raise AgentNetworkInterrupted(exc.diagnostic + unproven, egress=exc.egress) from None
                 if isinstance(exc, AgentNetworkFailed):
-                    raise
+                    raise AgentNetworkFailed(exc.diagnostic + unproven, egress=exc.egress) from None
                 if isinstance(exc, (OSError, ValueError)):
-                    raise AgentNetworkFailed(type(exc).__name__, egress="probe_failed") from None
+                    raise AgentNetworkFailed(type(exc).__name__ + unproven, egress="probe_failed") from None
                 raise
         return network
 
@@ -1400,8 +1433,11 @@ class AgentNetwork:
             raise AgentNetworkFailed("pasta or ip is not available", egress="pasta_missing")
         self.ip_path = posture.ip_path
         self.pasta_stderr_fd = _anonymous_file()
+        # ``--ignore-sigxfsz``: pasta's stderr file stays bounded by its RLIMIT_FSIZE,
+        # and a write past it fails with EFBIG instead of killing pasta.
         argv = [sys.executable, "-I", "-S", "-B", str(_BOOTSTRAP), "--parent-death-signal", str(os.getpid()),
-                *_PASTA_CEILINGS, "--", *pasta_argv(posture.pasta_path, self.userns_fd, self.netns_fd)]
+                "--ignore-sigxfsz", *_PASTA_CEILINGS, "--",
+                *pasta_argv(posture.pasta_path, self.userns_fd, self.netns_fd)]
         self.pasta = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=self.pasta_stderr_fd, pass_fds=[self.userns_fd, self.netns_fd],
                                       close_fds=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
@@ -1414,7 +1450,7 @@ class AgentNetwork:
 
     def refresh_host_blocks(self, current: Sequence[str], *,
                             interrupted: Callable[[], bool] | None = None) -> bool:
-        """Bring the host-address ``/32`` routes up to ``current``; True when they changed.
+        """Bring the host-address routes (CIDR blocks) up to ``current``; True when they changed.
 
         Called at each launch with the host's addresses read then (#1130 Q6):
         the routes change only when the address list really changed. A failed
@@ -1425,8 +1461,8 @@ class AgentNetwork:
             return False
         added = [address for address in current if address not in self.host_blocks]
         removed = [address for address in self.host_blocks if address not in current]
-        batch = "".join([*(f"route replace prohibit {address}/32\n" for address in added),
-                         *(f"route del prohibit {address}/32\n" for address in removed)])
+        batch = "".join([*(f"route replace prohibit {block}\n" for block in added),
+                         *(f"route del prohibit {block}\n" for block in removed)])
         try:
             self._setup(batch, wait_interface=None, interrupted=interrupted)
         except BaseException:
@@ -1654,8 +1690,8 @@ _cache: dict[tuple, ProcessIsolationPosture] = {}
 _cache_lock = threading.Lock()
 
 
-def egress_dependencies() -> tuple[str, str, str] | str:
-    """(pasta path, pasta sha256, ip path) when internet through pasta can be tried; else the egress reason.
+def egress_dependencies() -> tuple[str, str, str, str] | str:
+    """(pasta path, pasta sha256, ip path, ip sha256) when internet through pasta can be tried; else the egress reason.
 
     pasta and ip are looked up in system directories only. pasta must list
     every flag Seraph passes, and ``/dev/net/tun`` must open for this user.
@@ -1676,11 +1712,13 @@ def egress_dependencies() -> tuple[str, str, str] | str:
         os.close(os.open(TUN_DEVICE, os.O_RDWR | os.O_CLOEXEC))
     except OSError:
         return "tun_unavailable"
-    return pasta_path, _file_sha256(Path(pasta_path)), str(Path(ip).resolve())
+    ip_path = str(Path(ip).resolve())
+    return pasta_path, _file_sha256(Path(pasta_path)), ip_path, _file_sha256(Path(ip_path))
 
 
 def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbidden_ancestors: Sequence[str] = (),
-          forbidden_trees: Sequence[str] = (), use_cache: bool = True) -> ProcessIsolationPosture:
+          forbidden_trees: Sequence[str] = (), use_cache: bool = True,
+          interrupted: Callable[[], bool] | None = None) -> ProcessIsolationPosture:
     """Verify, inside an actual sandbox built with the exact flags, that the view holds.
 
     The probe builds a synthetic view in a private temporary directory (never
@@ -1694,7 +1732,9 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
     addresses refused at once (prohibit routes); if that run fails on its
     internet side, the posture has no internet and a typed
     ``agent_egress_unavailable`` reason (never the host network). No packet
-    leaves the host.
+    leaves the host. ``interrupted`` (a fence or shutdown) ends a probe
+    network's wait for pasta's interface: the probe then reports
+    ``probe_failed`` and caches nothing.
     """
     container = in_container()
     if sys.platform != "linux":
@@ -1729,7 +1769,8 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
         candidate = ProcessIsolationPosture(**{**candidate.__dict__, "egress_reason": egress})
     else:
         candidate = ProcessIsolationPosture(**{**candidate.__dict__, "egress": "pasta", "pasta_path": egress[0],
-                                               "pasta_sha256": egress[1], "ip_path": egress[2]})
+                                               "pasta_sha256": egress[1], "ip_path": egress[2],
+                                               "ip_sha256": egress[3]})
     observed = []
     # A host listener on an abstract Unix socket stands in for X11 and D-Bus:
     # neither network may reach it.
@@ -1742,14 +1783,18 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
         if isinstance(result, str):
             return _unavailable(result, in_container=container)
         observed.append(result)
-        result = _run_probe(candidate, runtime, hidden, network="joined", abstract=abstract_name)
+        result = _run_probe(candidate, runtime, hidden, network="joined", abstract=abstract_name,
+                            interrupted=interrupted)
+        if result == _PROBE_INTERRUPTED:
+            return _unavailable("probe_failed", in_container=container)
         if candidate.egress == "pasta" and not _probe_matches(result, candidate):
             # The internet side failed (pasta, its interface or the blocked
             # routes): no internet, a typed reason, and the private network
             # is probed again on its own. Never the host network.
             reason = result.egress if isinstance(result, _EgressFailed) else "probe_failed"
             candidate = ProcessIsolationPosture(**{**candidate.__dict__, "egress": "none", "egress_reason": reason,
-                                                   "pasta_path": None, "pasta_sha256": None, "ip_path": None})
+                                                   "pasta_path": None, "pasta_sha256": None, "ip_path": None,
+                                                   "ip_sha256": None})
             result = _run_probe(candidate, runtime, hidden, network="joined", abstract=abstract_name)
         if isinstance(result, _EgressFailed):
             result = "agent_network_unavailable"
@@ -1782,26 +1827,34 @@ def _probe_matches(result: object, candidate: ProcessIsolationPosture, *, joined
     egress = candidate.egress if joined else "none"
     expected = {"visible": [], "nested_userns": "denied", "pid1": "bwrap", "rw": "ok", "ro": errno.EROFS,
                 "denied": errno.EACCES, "level": errno.EROFS, "host_abstract_socket": "ECONNREFUSED",
-                "interfaces_up": interfaces_up(egress), "blocked": ["EACCES"] if egress == "pasta" else []}
+                "interfaces_up": interfaces_up(egress), "blocked": ["EACCES"] if egress == "pasta" else [],
+                "ipv6": "refused" if egress == "pasta" else "skipped"}
     return all(result.get(name) == value for name, value in expected.items())
 
 
+_PROBE_INTERRUPTED = "probe_interrupted"
+
+
 def _run_probe(candidate: ProcessIsolationPosture, runtime: IsolationRuntime, hidden: Sequence[str], *,
-               network: Literal["none", "joined"], abstract: str) -> dict | str | _EgressFailed:
+               network: Literal["none", "joined"], abstract: str,
+               interrupted: Callable[[], bool] | None = None) -> dict | str | _EgressFailed:
     """One probe run; ``joined`` runs inside a probe agent network, stopped before returning."""
     agent_network: AgentNetwork | None = None
     bootstrap: list[str] = []
     blocked_addresses: list[str] = []
     if network == "joined":
         try:
-            agent_network = AgentNetwork.create(candidate, runtime, scope="probe")
+            agent_network = AgentNetwork.create(candidate, runtime, scope="probe", interrupted=interrupted)
+        except AgentNetworkInterrupted:
+            return _PROBE_INTERRUPTED
         except AgentNetworkFailed as exc:
             return _EgressFailed(exc.egress) if exc.egress else "agent_network_unavailable"
         bootstrap = [sys.executable, "-I", "-S", "-B", str(_BOOTSTRAP), *join_bootstrap_args(agent_network),
                      *_PROBE_CEILINGS, "--"]
         if agent_network.egress == "pasta":
             # Cloud metadata and this host's own addresses: refused at once.
-            blocked_addresses = ["169.254.169.254", *agent_network.host_blocks]
+            blocked_addresses = ["169.254.169.254", *(str(ipaddress.IPv4Network(block).network_address)
+                                                      for block in agent_network.host_blocks)]
     try:
         result = _run_probe_launch(candidate, runtime, hidden, network=network, abstract=abstract,
                                    bootstrap=bootstrap, pass_fds=() if agent_network is None else (
@@ -1833,7 +1886,7 @@ def _run_probe_launch(candidate: ProcessIsolationPosture, runtime: IsolationRunt
             return "probe_failed"
         checks = {"hidden": list(hidden), "rw": str(root / "rw" / "probe.txt"), "ro": str(root / "ro.txt"),
                   "denied": str(root / "denied.txt"), "level": str(root / "created.txt"), "abstract": abstract,
-                  "blocked": list(blocked)}
+                  "blocked": list(blocked), "ipv6_interface": PASTA_INTERFACE if blocked else ""}
         try:
             launch = sandbox_launch([str(runtime.interpreter), "-I", "-S", "-c", PROBE_SOURCE, json.dumps(checks)],
                                     posture=candidate, runtime=runtime, view=view, cwd=root, network=network,

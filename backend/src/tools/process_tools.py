@@ -1271,7 +1271,10 @@ def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
         )
     runtime, _executables = _sandbox_runtime()
     hidden, ancestors, trees = process_sandbox.host_probe_inputs(_workspace_root())
-    return process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors, forbidden_trees=trees)
+    # A fence or shutdown ends a probe network still waiting for pasta's
+    # interface (#1130 slice 2): the probe then reports probe_failed, uncached.
+    return process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors, forbidden_trees=trees,
+                                 interrupted=process_runtime_manager.launches_refused)
 
 
 def process_sandbox_report() -> dict[str, Any]:

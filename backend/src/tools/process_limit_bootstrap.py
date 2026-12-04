@@ -100,6 +100,19 @@ def wait_for_interface(name):
         events.close()
 
 
+def disable_ipv6(interface):
+    """IPv6 off for new interfaces and for pasta's (#1130: internet is IPv4 only); lo keeps ::1.
+
+    These are this namespace's own sysctls (``/proc/sys/net`` follows the
+    caller's network namespace); a kernel without IPv6 has none to write.
+    """
+    for name in ("default", interface):
+        path = "/proc/sys/net/ipv6/conf/%s/disable_ipv6" % name
+        if os.path.exists("/proc/sys/net/ipv6"):
+            with open(path, "w") as handle:
+                handle.write("1\n")
+
+
 def keep_only_net_admin():
     """Keep exactly CAP_NET_ADMIN across exec, as an ambient capability (the joined user namespace's).
 
@@ -155,6 +168,11 @@ def main(argv=None):
         if not set_parent_death_signal(expected_parent):
             print("process_parent_death_signal_unavailable", file=sys.stderr)
             return 125
+    # pasta (#1130 slice 2): its stderr file is bounded by RLIMIT_FSIZE; a
+    # write past it must fail with EFBIG, never kill pasta with SIGXFSZ.
+    ignore_sigxfsz = argv[:1] == ["--ignore-sigxfsz"]
+    if ignore_sigxfsz:
+        argv = argv[1:]
     # The agent network (#1130, ADR-039): enter the anchor's user and network
     # namespaces through the fds Seraph holds, before bubblewrap is exec'd.
     # This process is fresh and single-threaded, so setns is safe here.
@@ -185,6 +203,7 @@ def main(argv=None):
         try:
             if interface != "-":
                 wait_for_interface(interface)
+                disable_ipv6(interface)
                 sys.stdout.write("link_ready\n")
                 sys.stdout.flush()
             keep_only_net_admin()
@@ -208,6 +227,8 @@ def main(argv=None):
             signal.signal(getattr(signal, name), signal.SIG_DFL)
     if sandbox_monitor:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if ignore_sigxfsz and hasattr(signal, "SIGXFSZ"):
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # an ignored disposition survives exec
     try:
         os.execvpe(argv[5], argv[5:], os.environ)
     except OSError:

@@ -485,7 +485,7 @@ OWNERS = (*OWNERS,
 )
 OWNERS = (*OWNERS,
     # #1329 (ADR-036 §5): the sandbox, process and tool-package seam. Every spawn
-    # (run_command before ``run_owned_argv``, start_process, the tool-package
+    # (run_command before ``run_owned_argv``, start_process before ``_spawn_sandboxed``, the tool-package
     # supervisor), the native tool-package claim and the tool registry pass the seam
     # (``runtime_plugins.sandbox_seam``); stop, reap and cleanup never do. The
     # bootstrap and supervisor entry points run inside the children it gates.
@@ -493,7 +493,6 @@ OWNERS = (*OWNERS,
     # not a lifecycle shape the scan recognises, so it has no row here.
     *_owned("seraph.sandbox.v1", _CAP, {
         "src.tools.process_limit_bootstrap:main": "subprocess process_hook",
-        "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
         "src.tools.process_tools:run_owned_argv": "subprocess",
         "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
         "src.execution.tool_package_runner:execute": "subprocess",
@@ -501,6 +500,17 @@ OWNERS = (*OWNERS,
         "src.execution.tool_package_supervisor:run_isolated": "subprocess",
         "src.execution.tool_package_supervisor:main": "process_hook",
         "src.work_board.tool_package_native:execute": "background_task",
+        # #1103 (ADR-038): the OS process sandbox under run_command/start_process.
+        # Every sandbox forks on the one long-lived launcher thread (bwrap's
+        # --die-with-parent is thread-scoped), the probe runs bwrap self-tests,
+        # and shutdown stops every command before the owner lease is released.
+        "src.tools.process_tools:_LauncherThread.run": "thread",
+        "src.tools.process_tools:_spawn_sandboxed": "subprocess",
+        "src.execution.process_isolation:bwrap_flags": "subprocess",
+        "src.execution.process_isolation:_run_probe": "subprocess",
+        "src.app:_stop_agent_processes": "thread",
+        f"{_PW}_stop_agent_processes]": "lifespan_step",
+        f"{_PW}_log_agent_command_host]": "lifespan_step",
         f"{_LS}sandbox_seam.begin]": "lifespan_step",
         f"{_LS}sandbox_seam.attach]": "lifespan_step",
         f"{_LS}sandbox_seam.detach]": "lifespan_step"}),
@@ -812,6 +822,8 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "SERAPH_WORKSPACE_LIFECYCLE_PATH": ("path", "production workspace lifecycle receipt path"),
     "BACKEND_DATA_PATH_PROD": ("path", "the production host workspace bind path"),
     "WORKSPACE_DIR": ("path", "the workspace root, checked against the production bind"),
+    "container": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
     "SERAPH_WORKER_PARENT_PID": ("server_process", "the passive worker's supervising parent, for the parent-loss check"),
     "SERAPH_PRODUCTION_MOUNT_SOURCE": ("server_process", "production container mount source check"),
     "SERAPH_PRODUCTION_BIND_IDENTITY": ("server_process", "production container bind identity check"),

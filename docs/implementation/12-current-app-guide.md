@@ -2212,16 +2212,41 @@ This holds whatever the script does: python and node file opens, `sed w`,
 tools are unaffected.
 
 Both tools run in their session's private **agent network**
-([ADR-039](./decisions/039-agent-session-network.md), #1130 slice 1). Each
+([ADR-039](./decisions/039-agent-session-network.md), #1130 slices 1 and 2). Each
 session gets one user and network namespace, created on its first command by
 a small bubblewrap anchor and held by Seraph; launches with no session share
-one unscoped network. Inside there is only `lo`: a command reaches the
+one unscoped network. Inside there is `lo`: a command reaches the
 session's own `start_process` servers on `127.0.0.1`, but not Seraph's API,
 other services on this computer, the desktop session (X11 and D-Bus abstract
 sockets) or other sessions' network servers, and the host cannot reach the agent's servers
-either (so they cannot be opened from the browser). There is no internet in
-this slice; the approval says so with the reason, and internet through
-`pasta` is the next slice. The approval for both tools states this network;
+either (so they cannot be opened from the browser).
+
+**Internet.** When `pasta` (package `passt`), `ip` (`iproute2`) and a usable
+`/dev/net/tun` are present, each network also gets one `pasta` interface,
+`seraph0`, attached to its anchor with fixed flags: no port forwarding in
+either direction, IPv4 only, the synthetic address `192.0.2.2`. Commands then
+reach the internet, but a fixed setup helper adds `prohibit` routes for
+local, private, CGNAT (including Tailscale), link-local (cloud metadata
+`169.254.169.254`) and multicast ranges and for each of this computer's own
+addresses, so those are refused at once. The host's addresses are re-read at
+each launch and the routes change only when they really changed. Commands
+get their own `/etc/resolv.conf` naming pasta's DNS forward (`192.0.2.53`),
+which reaches only this computer's own resolver. The approval says
+"Internet: allowed. Blocked: your local network, cloud metadata addresses
+and this computer's own addresses. Name lookups use this computer's DNS
+resolver." Without those dependencies, or when pasta is refused at its
+self-test, commands keep the private network with no internet and no name
+server, never the host network, and the approval says "Internet: off.
+Reason: ..." with the typed `agent_egress_unavailable:<reason>`
+(`pasta_missing`, `pasta_unsupported`, `tun_unavailable`, `pasta_denied`,
+`iproute_missing` or `probe_failed`), which `process_sandbox_report()`, the
+native preflight's `process_sandbox` line and `host status` also show with
+the remedy. `list_processes` shows `network: session_internet` or
+`session_private`. Seraph never runs `sudo` and never changes host firewall,
+sysctl or interfaces; `host build` does not install `passt`. The operator
+allow-list for local services is #1130 slice 3.
+
+The approval for both tools states this network;
 the earlier notes about the shared host network are gone. A network is
 released once none of its commands runs and its session has no registered
 background process, and every command's in-sandbox guard checks that it is
@@ -2306,9 +2331,11 @@ remedy. Running the sandbox inside the container needs custom seccomp and
 AppArmor profiles, an unmasked `/proc` and a non-root image; that work is
 tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
 A macOS adapter is tracked in
-[#1129](https://github.com/seraph-quest/seraph/issues/1129) and a network
-policy for `start_process` in
-[#1130](https://github.com/seraph-quest/seraph/issues/1130).
+[#1129](https://github.com/seraph-quest/seraph/issues/1129); inside a
+container, internet for agent commands will also need `/dev/net/tun`
+([#1135](https://github.com/seraph-quest/seraph/issues/1135)). The operator
+allow-list for local services is
+[#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 3.
 
 ### Repository-work capability seam (#1328)
 

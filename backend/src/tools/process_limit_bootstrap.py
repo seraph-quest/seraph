@@ -57,6 +57,83 @@ def join_network(userns_fd, netns_fd):
                 pass
 
 
+CAP_NET_ADMIN = 12
+_RTMGRP_LINK, _RTMGRP_IPV4_IFADDR, _RTMGRP_IPV4_ROUTE = 0x1, 0x10, 0x40
+
+
+def interface_ready(name):
+    """Whether ``name`` is up and carries this namespace's IPv4 default route (pasta configured it)."""
+    import fcntl
+    import socket
+    import struct
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        request = struct.pack("16sH", name.encode()[:15], 0)
+        if not struct.unpack("16sH", fcntl.ioctl(probe, 0x8913, request))[1] & 1:  # SIOCGIFFLAGS, IFF_UP
+            return False
+    except OSError:  # ENODEV: pasta has not created it yet
+        return False
+    finally:
+        probe.close()
+    with open("/proc/thread-self/net/route") as handle:
+        return any(fields[:2] == [name, "00000000"] for fields in (line.split() for line in handle))
+
+
+def wait_for_interface(name):
+    """Block on rtnetlink link, address and route events until ``name`` is ready; no clock.
+
+    The socket subscribes before the first check, so an event between the
+    check and the wait is never lost.
+    """
+    import socket
+
+    events = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, 0)  # NETLINK_ROUTE
+    try:
+        events.bind((0, _RTMGRP_LINK | _RTMGRP_IPV4_IFADDR | _RTMGRP_IPV4_ROUTE))
+        while not interface_ready(name):
+            try:
+                events.recv(65536)
+            except OSError:  # ENOBUFS: events were dropped; the state is re-read
+                pass
+    finally:
+        events.close()
+
+
+def keep_only_net_admin():
+    """Keep exactly CAP_NET_ADMIN across exec, as an ambient capability (the joined user namespace's).
+
+    Inheritable gets CAP_NET_ADMIN alone, every other capability leaves the
+    bounding set, and CAP_NET_ADMIN is raised in the ambient set, so the
+    exec'd ``ip`` holds that one capability in the agent network's user
+    namespace and nothing else, whatever its uid there.
+    """
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    class Header(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+    class Data(ctypes.Structure):
+        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32), ("inheritable", ctypes.c_uint32)]
+
+    header = Header(0x20080522, 0)  # _LINUX_CAPABILITY_VERSION_3
+    data = (Data * 2)()
+    if libc.capget(ctypes.byref(header), data) != 0:
+        raise OSError(ctypes.get_errno(), "capget")
+    data[0].inheritable, data[1].inheritable = 1 << CAP_NET_ADMIN, 0
+    if libc.capset(ctypes.byref(header), data) != 0:
+        raise OSError(ctypes.get_errno(), "capset")
+    with open("/proc/sys/kernel/cap_last_cap") as handle:
+        last = int(handle.read())
+    for capability in range(last + 1):
+        if capability != CAP_NET_ADMIN and libc.prctl(24, capability, 0, 0, 0) != 0:  # PR_CAPBSET_DROP
+            raise OSError(ctypes.get_errno(), "PR_CAPBSET_DROP")
+    if libc.prctl(47, 2, CAP_NET_ADMIN, 0, 0) != 0:  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE
+        raise OSError(ctypes.get_errno(), "PR_CAP_AMBIENT_RAISE")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     # The process sandbox (#1103) execs bubblewrap here.  Its monitor must
@@ -81,7 +158,8 @@ def main(argv=None):
     # The agent network (#1130, ADR-039): enter the anchor's user and network
     # namespaces through the fds Seraph holds, before bubblewrap is exec'd.
     # This process is fresh and single-threaded, so setns is safe here.
-    if argv[:1] == ["--join-netns"]:
+    joined = argv[:1] == ["--join-netns"]
+    if joined:
         try:
             userns_fd, netns_fd = int(argv[1]), int(argv[2])
             if userns_fd <= 2 or netns_fd <= 2 or userns_fd == netns_fd:
@@ -95,6 +173,23 @@ def main(argv=None):
         except (OSError, AttributeError):  # AttributeError: no os.setns (not Linux)
             # Never continue in the backend's network: the launch fails here.
             print("process_network_join_failed", file=sys.stderr)
+            return 125
+    # The agent network's setup helper (#1130 slice 2), only once joined:
+    # wait for pasta's interface (netlink events, no clock), report it on
+    # stdout, keep only CAP_NET_ADMIN, then exec the fixed ``ip -batch -``.
+    if argv[:1] == ["--network-setup"]:
+        if not joined or len(argv) < 2:
+            print("process_limit_bootstrap_invalid", file=sys.stderr)
+            return 125
+        interface, argv = argv[1], argv[2:]
+        try:
+            if interface != "-":
+                wait_for_interface(interface)
+                sys.stdout.write("link_ready\n")
+                sys.stdout.flush()
+            keep_only_net_admin()
+        except (OSError, ValueError, AttributeError):
+            print("process_network_setup_failed", file=sys.stderr)
             return 125
     try:
         if len(argv) < 6 or argv[4] != "--" or not argv[5]:

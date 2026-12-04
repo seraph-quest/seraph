@@ -4472,9 +4472,10 @@ an add in progress. The canonical row carries a durable `derived_vector_purge`
 marker with a per-mark token: `pending` in the forgetting transaction, and
 `covered` only after the purge, and only if the token is unchanged (a row
 marked again meanwhile stays `pending`). A failed purge stays `pending`, is
-reported as `not_covered`, and is finished by the next forget, restore,
-reconcile (which runs at startup and on reads, for every owner) or NEAR
-re-index. Forget receipts report this field; an archive-only forget keeps
+reported as `not_covered` (logged once per distinct failure), and is finished
+by the next forget, restore, tombstone reapply, backend startup or NEAR
+re-index. A reconcile with nothing to reapply never purges, so ordinary
+recall does no vector-store work. Forget receipts report this field; an archive-only forget keeps
 restorable text and reports `not_covered`. Side effect: `add_memory` stores
 near-identical text once and gives later memories the same `embedding_id`,
 so forgetting one of them also deletes the vector the others share. Their

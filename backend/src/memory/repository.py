@@ -3369,6 +3369,7 @@ class MemoryRepository:
     def __init__(self) -> None:
         self._scoped_memory_locks: dict[str, asyncio.Lock] = {}
         self._canonical_memory_lock = asyncio.Lock()
+        self._last_purge_failure_signature: str | None = None
 
     @staticmethod
     def _normalize_memory_text(value: str | None) -> str:
@@ -7210,13 +7211,17 @@ class MemoryRepository:
             async with self._canonical_memory_lock:
                 receipt = await self._reconcile_memory_tombstones_pass(normalized_owner, apply=True)
             if receipt.get("reapplied_count"):
+                # Work was actually due (#1074): purge the reapplied rows'
+                # vectors and report that owner's status, then finish any
+                # other pending purge (a failed purge, a crash after commit,
+                # a task-method delete) without widening the receipt.  A
+                # reconcile with nothing reapplied never purges, so ordinary
+                # recall does no store work.  Backend startup and each NEAR
+                # re-index also finish pending purges.
                 purge = await self.purge_pending_derived_vectors(owner_session_id=normalized_owner or None)
                 receipt[DERIVED_VECTOR_PURGE_KEY] = purge[DERIVED_VECTOR_PURGE_KEY]
-        # Any purge still pending (a failed purge, a crash after commit, a
-        # task-method delete) is finished here, for every owner: reconcile
-        # runs at startup and on reads.  One SELECT when nothing
-        # is pending; the receipt is not widened, so owners see nothing new.
-        await self.purge_pending_derived_vectors()
+                if normalized_owner:
+                    await self.purge_pending_derived_vectors()
         if scope is not None:
             scope[normalized_owner] = dict(receipt)
         return receipt
@@ -7385,10 +7390,17 @@ class MemoryRepository:
                 vector_store.purge_memory_vectors,
                 sorted(pending_ids | embedding_ids),
             )
-        except Exception:
-            logging.getLogger(__name__).warning(
-                "derived vector purge failed; markers stay pending", exc_info=True
-            )
+        except Exception as exc:
+            # Logged once per distinct failure (pending set and error), not on
+            # every trigger that finds the same purge still failing.
+            signature = hashlib.sha256(
+                json.dumps([sorted(pending_ids), type(exc).__name__, str(exc)]).encode("utf-8")
+            ).hexdigest()
+            if signature != self._last_purge_failure_signature:
+                self._last_purge_failure_signature = signature
+                logging.getLogger(__name__).warning(
+                    "derived vector purge failed; markers stay pending", exc_info=True
+                )
             return {
                 DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_NOT_COVERED,
                 "reason_code": "derived_vector_purge_failed",

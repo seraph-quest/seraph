@@ -187,23 +187,51 @@ async def test_restore_then_reapply_removes_restored_text_from_lance(lance_works
 
 
 @pytest.mark.asyncio
-async def test_failed_purge_reports_not_covered_and_stays_pending(lance_workspace):
+async def test_failed_purge_reports_not_covered_and_stays_pending(lance_workspace, caplog):
     lance_dir, _database_path = lance_workspace
     secret = "SECRET-failure-0e9b: a private phone number"
     memory_id = await _remembered(secret, lance_dir)
 
+    caplog.set_level("WARNING", logger="src.memory.repository")
     with patch.object(vector_store, "purge_memory_vectors", side_effect=OSError("lance store unavailable")):
         receipt = await _delete_export(memory_id)
+        # The same purge failing again is not logged again.
+        again = await memory_repository.purge_pending_derived_vectors()
 
     assert receipt[DERIVED_VECTOR_PURGE_KEY] == DERIVED_VECTOR_PURGE_NOT_COVERED
+    assert again[DERIVED_VECTOR_PURGE_KEY] == DERIVED_VECTOR_PURGE_NOT_COVERED
+    assert [record.getMessage() for record in caplog.records].count(
+        "derived vector purge failed; markers stay pending"
+    ) == 1
     assert await _marker(memory_id) == DERIVED_VECTOR_PURGE_PENDING
     assert _lance_files_containing(lance_dir, secret)
 
-    # The durable marker lets the next real event finish the job: a
-    # reconcile, which runs at startup and on reads, for every owner.
-    receipt = await memory_repository.reconcile_memory_tombstones(owner_session_id="another-owner-session")
+    # Ordinary recall reconciles with nothing to reapply: no store work.
+    with patch.object(vector_store, "purge_memory_vectors", wraps=vector_store.purge_memory_vectors) as store:
+        quiet = await memory_repository.reconcile_memory_tombstones()
+    store.assert_not_called()
+    assert quiet["reapplied_count"] == 0 and DERIVED_VECTOR_PURGE_KEY not in quiet
+    assert await _marker(memory_id) == DERIVED_VECTOR_PURGE_PENDING
 
-    assert DERIVED_VECTOR_PURGE_KEY not in receipt  # nothing about other owners leaks
+    # The next real event with work due finishes it: another owner's stale
+    # restore is reapplied, and that reconcile finishes every pending purge.
+    other_owner = "another-owner-session"
+    other = await memory_repository.create_memory(
+        content="another owner's forgotten note", source_session_id=other_owner, source_type="operator",
+    )
+    await memory_repository.mark_memory_tombstoned(other.memory_id, actor="operator:test", reason="forget")
+    async with get_session() as session:
+        await session.execute(
+            text("UPDATE memories SET status = 'active', content = 'stale', summary = 'stale', "
+                 "metadata_json = '{}' WHERE id = :id"),
+            {"id": other.memory_id},
+        )
+
+    receipt = await memory_repository.reconcile_memory_tombstones(owner_session_id=other_owner)
+
+    assert receipt["reapplied_count"] == 1
+    # The receipt reports only that owner's purge.
+    assert receipt[DERIVED_VECTOR_PURGE_KEY] == DERIVED_VECTOR_PURGE_COVERED
     assert _lance_files_containing(lance_dir, secret) == []
     assert await _marker(memory_id) == DERIVED_VECTOR_PURGE_COVERED
 

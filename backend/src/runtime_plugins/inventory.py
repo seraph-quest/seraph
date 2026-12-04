@@ -814,6 +814,8 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "SERAPH_WORKSPACE_LIFECYCLE_PATH": ("path", "production workspace lifecycle receipt path"),
     "BACKEND_DATA_PATH_PROD": ("path", "the production host workspace bind path"),
     "WORKSPACE_DIR": ("path", "the workspace root, checked against the production bind"),
+    "container": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
     "SERAPH_WORKER_PARENT_PID": ("server_process", "the passive worker's supervising parent, for the parent-loss check"),
     "SERAPH_PRODUCTION_MOUNT_SOURCE": ("server_process", "production container mount source check"),
     "SERAPH_PRODUCTION_BIND_IDENTITY": ("server_process", "production container bind identity check"),

@@ -124,3 +124,30 @@ def test_repo_sandbox_binds_no_runtime_owned_workspace_state(tmp_path):
         assert access is not AgentWorkspaceAccess.DENIED, source
         if flag == "--bind":
             assert access is AgentWorkspaceAccess.READ_WRITE, source
+
+
+# Every subprocess row the sandbox seam owns, each reviewed (#1399 review #6). A
+# new spawn under ``seraph.sandbox.v1`` fails here until it is sandboxed or listed.
+_REVIEWED_SANDBOX_SPAWNS = {
+    # Agent commands: always the OS sandbox (#1103).
+    "src.tools.process_tools:_spawn_sandboxed": "the one agent-command fork, on the launcher thread",
+    "src.tools.process_tools:run_owned_argv": "sandboxed for run_command; unsandboxed only for the "
+                                              "reviewed GitHub CLI reader (#1335), pinned in test_sandbox_seam_1329",
+    "src.tools.process_limit_bootstrap:main": "the bootstrap's exec of bwrap inside an agent-command launch",
+    # Sandbox self-tests: fixed programs, no agent input.
+    "src.execution.process_isolation:bwrap_flags": "bwrap --help, fixed argv",
+    "src.execution.process_isolation:_run_probe": "the fixed probe program in a synthetic view",
+    # Reviewed tool packages: their own bwrap rootfs (checked below).
+    "src.execution.tool_package_runner:execute": "starts the reviewed tool-package supervisor",
+    "src.execution.tool_package_supervisor:run_isolated": "the tool-package bwrap launch",
+}
+
+
+def test_every_sandbox_seam_subprocess_is_sandboxed_or_reviewed():
+    from src.runtime_plugins import inventory
+
+    spawns = {row.key for row in inventory.OWNERS
+              if row.domain == "seraph.sandbox.v1" and "subprocess" in row.shapes}
+    assert spawns == set(_REVIEWED_SANDBOX_SPAWNS), (
+        "a seraph.sandbox.v1 subprocess row is neither the sandbox launcher nor reviewed: "
+        f"{sorted(spawns ^ set(_REVIEWED_SANDBOX_SPAWNS))}")

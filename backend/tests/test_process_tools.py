@@ -2101,14 +2101,14 @@ def test_session_teardown_ends_a_start_process_still_waiting_for_its_guard(monke
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="stopping a group needs the leader's /proc identity")
-def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monkeypatch, tmp_path):
+def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monkeypatch, tmp_path, spawned):
     """#1399 review S1: run_command's startup wait honours its cancel_event (and deadline);
     the launch is stopped and reaped and the call reports the cancellation."""
     status_read, status_write = os.pipe()
     children = []
 
     def fork(argv, **kwargs):
-        child = subprocess.Popen(argv, **kwargs)
+        child = spawned.popen(argv, **kwargs)
         children.append(child)
         return child
 

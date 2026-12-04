@@ -2218,11 +2218,15 @@ a small bubblewrap anchor and held by Seraph; launches with no session share
 one unscoped network. Inside there is only `lo`: a command reaches the
 session's own `start_process` servers on `127.0.0.1`, but not Seraph's API,
 other services on this computer, the desktop session (X11 and D-Bus abstract
-sockets) or other sessions, and the host cannot reach the agent's servers
+sockets) or other sessions' network servers, and the host cannot reach the agent's servers
 either (so they cannot be opened from the browser). There is no internet in
 this slice; the approval says so with the reason, and internet through
 `pasta` is the next slice. The approval for both tools states this network;
-the earlier notes about the shared host network are gone. Session teardown
+the earlier notes about the shared host network are gone. A network is
+released once none of its commands runs and its session has no registered
+background process, and every command's in-sandbox guard checks that it is
+in exactly its own session's network namespace. Unix sockets at a path in the
+workspace are files, so they stay reachable across sessions. Session teardown
 stops the session's network after its processes (an unproven stop fails a
 fail-closed delete), workspace fences and shutdown stop every network, and
 the networks die with the backend. If a network's anchor dies while the

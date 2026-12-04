@@ -1466,8 +1466,13 @@ def _fork_into_network(
     # ``_process_launch_argv``: interpreter, -I, -S, -B, bootstrap, --sandbox-monitor, ...
     if argv[5:6] != ["--sandbox-monitor"] or Path(argv[4]).name != "process_limit_bootstrap.py":
         raise ValueError("a sandbox launch starts with the process bootstrap")
-    joined = [*argv[:6], *process_sandbox.join_bootstrap_args(network), *argv[6:]]
+    # The guard is bound to this network's namespace inode, so a launch that
+    # ends up in any other network (or none) is refused inside the sandbox.
+    joined = process_sandbox.bind_guard_network(
+        [*argv[:6], *process_sandbox.join_bootstrap_args(network), *argv[6:]], network.netns_inode
+    )
     process = subprocess.Popen(joined, pass_fds=[*pass_fds, *network.join_fds()], **kwargs)
+    network.has_live_members()  # drops exited members (never reaps), so the list stays bounded
     network.members.append(process)
     return process
 
@@ -3099,6 +3104,46 @@ class ProcessRuntimeManager:
     ) -> Callable[[], process_sandbox.AgentNetwork]:
         return lambda: self._agent_network(key, posture)
 
+    def _release_idle_network(self, key: str | None) -> str:
+        """Release ``key``'s network once nothing uses it; ``kept``, ``none``, ``stopped`` or ``unknown``.
+
+        Called when something of that network ended: a ``run_command``
+        returned, a ``start_process`` launch finished (registered or not), or
+        a background process was stopped and unregistered. The network is
+        released only when none of its commands still runs and the session
+        has no registered background process, so a session that ran a command
+        once does not hold an anchor (three processes, five descriptors) for the backend's
+        whole life (#1410 review S1). It runs on the launcher thread, like
+        creation and the fork: a launch either forked before (its command is a
+        running member, so the network is kept) or comes after and creates a
+        fresh network; it can never fork into the released one.
+        """
+        def release() -> str:
+            with self._lock:
+                network = self._networks.get(key)
+                if network is None:
+                    return "none"
+            if network.has_live_members():
+                return "kept"
+            with self._lock:
+                # Registration happens off this thread, so it is read under the
+                # lock in the same step that takes the network.
+                if any(process.owner_session_id == key for process in self._processes.values()):
+                    return "kept"
+                if self._networks.get(key) is not network:
+                    return "none"
+                del self._networks[key]
+            status = network.stop()
+            if status != "stopped":
+                logger.warning("An idle agent network could not be proven stopped (status %s)", status)
+            return status
+
+        try:
+            return _launcher.run(release)
+        except Exception:
+            logger.exception("Idle agent network release failed")
+            return "unknown"
+
     def _stop_agent_networks(self, keys: list[str | None] | None = None) -> dict[str | None, str]:
         """Stop the agent networks of ``keys`` (all when None) on the launcher thread; status per key.
 
@@ -3209,6 +3254,8 @@ class ProcessRuntimeManager:
             self._finish_launch(ticket)
             if sandbox is not None:
                 sandbox.launch.close()
+                # The command is over (reaped above): its network goes once idle.
+                self._release_idle_network(session_id)
             # Preserve the worker root when cleanup is unknown or failed so an
             # operator can inspect the retained state while the detached
             # descendant remains alive.  Successful bounded cleanup reclaims
@@ -3395,6 +3442,9 @@ class ProcessRuntimeManager:
                 raise
             finally:
                 sandbox.launch.close()
+                # A refused or failed launch leaves nothing in its network; a
+                # registered one keeps it (the release checks both).
+                self._release_idle_network(owner_session_id)
         finally:
             self._finish_launch(ticket)
         return {**managed.status_payload(), **sandbox.view_summary}
@@ -3502,6 +3552,8 @@ class ProcessRuntimeManager:
                 process.stop_claimed = False
             payload["registry_removed"] = removed
             payload["artifacts_removed"] = True
+            # #1130: the session's network goes once nothing else uses it.
+            self._release_idle_network(process.owner_session_id)
             return payload
 
         with self._lock:

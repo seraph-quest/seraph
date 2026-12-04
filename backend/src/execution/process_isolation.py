@@ -88,6 +88,7 @@ POSTURE_CHANGED = "process_isolation_posture_changed"
 HOST_REASONS = frozenset({
     "platform_unsupported", "bwrap_missing", "bwrap_unsupported", "openat2_unavailable", "userns_denied",
     "probe_failed", "probe_mismatch", "runtime_root_unsafe", "container_unsupported", "agent_network_unavailable",
+    "namespace_limit_reached",
 })
 CONTAINER_REMEDY = ("run Seraph on the host for agent commands (production: ./manage.sh -e prod host up; "
                     "development: ./manage.sh -e dev local up); running them inside a container is tracked in #1135")
@@ -99,6 +100,10 @@ _REMEDIES = {
     "userns_denied": ("allow unprivileged user namespaces for bwrap: on Ubuntu install the bwrap-userns-restrict "
                       "AppArmor profile or set kernel.apparmor_restrict_unprivileged_userns=0"),
     "probe_failed": "the sandbox self-test did not complete; check that bwrap runs for this user",
+    # ENOSPC from clone/unshare: the per-user namespace count (user.max_user_namespaces)
+    # is used up, which is not a permission problem.
+    "namespace_limit_reached": ("the limit on user namespaces for this user is used up (user.max_user_namespaces); "
+                                "stop programs holding namespaces or raise the limit"),
     "probe_mismatch": "the sandbox self-test observed weaker isolation than required",
     "runtime_root_unsafe": "a command runtime lies in or contains $HOME, credentials or the workspace",
     "container_unsupported": CONTAINER_REMEDY,
@@ -126,9 +131,11 @@ STALE_INODE_NOTE = ("Top-level workspace files are bound by inode at launch: if 
                     "while the command runs, the command keeps the old file and its writes to it are lost.")
 # #1130 (ADR-039): both tools join the same private agent network, so they
 # share these lines. Host loopback, host abstract Unix sockets (X11, D-Bus)
-# and Seraph's API are not in that network namespace.
+# and Seraph's API are not in that network namespace. Unix sockets at a path
+# in the shared workspace are files, not network: those stay reachable across
+# sessions (ADR-039 residual), so the text names network servers only.
 _REACH = ("can reach each other's servers on 127.0.0.1. They cannot reach Seraph, other services on this "
-          "computer, your desktop session or other sessions.")
+          "computer, your desktop session or other sessions' network servers.")
 SESSION_NETWORK_NOTE = "Network: this session's private network. Commands from this session " + _REACH
 UNSCOPED_NETWORK_NOTE = ("Network: a private network shared by background tasks that have no session. "
                          "Commands on it " + _REACH)
@@ -552,6 +559,17 @@ def interface_up(name):
         return bool(struct.unpack("16sH", fcntl.ioctl(probe_socket, 0x8913, request))[1] & 1)  # SIOCGIFFLAGS, IFF_UP
     finally:
         probe_socket.close()
+# The namespace itself (#1130 review S3): a joined launch must be in exactly
+# the agent network its spec was bound to at fork, never the host's or
+# another session's. "unbound" (never bound at fork) fails too.
+expected_netns = spec["netns_inode"]
+if expected_netns is not None:
+    try:
+        actual_netns = os.stat("/proc/self/ns/net").st_ino
+    except OSError:
+        fail("network:netns_unreadable")
+    if type(expected_netns) is not int or actual_netns != expected_netns:
+        fail("network:netns")
 up = sorted(name for _, name in socket.if_nameindex() if interface_up(name))
 if up != spec["interfaces_up"]:
     fail("network:interfaces_up:" + ",".join(up))
@@ -751,6 +769,10 @@ def bwrap_flags(bwrap_path: str) -> frozenset[str]:
 def classify_startup_failure(stderr: str) -> str:
     """Map a bwrap startup diagnostic to a typed host reason."""
     text = stderr or ""
+    # ENOSPC is checked first: bwrap prints it as "Creating new namespace
+    # failed: No space left on device", which must not read as a denial.
+    if "No space left on device" in text:
+        return "namespace_limit_reached"
     userns = ("No permissions to create new namespace" in text or "setting up uid map" in text
               or "Creating new namespace failed" in text or "unshare" in text.lower() and "permitted" in text)
     if userns or "Operation not permitted" in text or "Permission denied" in text:
@@ -929,10 +951,32 @@ def sandbox_launch(target: Sequence[str], *, posture: ProcessIsolationPosture, r
         raise
     spec = {"status_fd": status_write, "denied": list(view.denied), "read_only": [list(item) for item in view.read_only],
             "levels": [str(view.root) if level == "." else str(view.root / level) for level in view.levels],
-            "absent": list(view.absent), "interfaces_up": list(AGENT_NETWORK_INTERFACES_UP)}
+            "absent": list(view.absent), "interfaces_up": list(AGENT_NETWORK_INTERFACES_UP),
+            # A joined launch is bound to its network's inode at fork
+            # (``bind_guard_network``); until then the guard refuses it.
+            "netns_inode": None if network == "none" else NETNS_UNBOUND}
     argv = [*bootstrap, posture.bwrap_path, "--args", str(args_fd), "--",
             str(runtime.interpreter), "-I", "-S", "-B", "-c", GUARD_SOURCE, json.dumps(spec), *target]
     return SandboxLaunch(argv, [args_fd, status_write, *view.fds], status_read, view, [args_fd, status_write])
+
+
+NETNS_UNBOUND = "unbound"
+
+
+def bind_guard_network(argv: Sequence[str], netns_inode: int) -> list[str]:
+    """``argv`` with the guard's spec bound to the agent network ``netns_inode`` (at fork).
+
+    The guard then requires ``/proc/self/ns/net`` to be exactly that
+    namespace, so a launch that joined another network, or none, is refused
+    inside the sandbox before the command runs.
+    """
+    argv = list(argv)
+    index = argv.index(GUARD_SOURCE) + 1
+    spec = json.loads(argv[index])
+    if spec.get("netns_inode") != NETNS_UNBOUND:
+        raise ValueError("the guard spec is not awaiting an agent network")
+    argv[index] = json.dumps({**spec, "netns_inode": int(netns_inode)})
+    return argv
 
 
 STARTUP_INTERRUPTED = "interrupted"
@@ -1099,9 +1143,19 @@ class AgentNetwork:
         """Whether the anchor still runs (seen at a launch: no watcher, no clock)."""
         return not self.stopped and self.anchor.poll() is None and not _readable(self.pidfd)
 
+    @property
+    def netns_inode(self) -> int:
+        return os.fstat(self.netns_fd).st_ino
+
     def has_live_members(self) -> bool:
-        """Whether a command launched into this network still runs (exited ones are dropped)."""
-        self.members = [member for member in self.members if member.poll() is None]
+        """Whether a command launched into this network still runs; exited ones are dropped.
+
+        Called on each launch and release, so the list stays as long as the
+        network's running commands. The check never reaps (``member_running``):
+        each leader belongs to its owner (``run_owned_argv``, the manager's
+        stop and identity checks), which must be the one to collect it.
+        """
+        self.members = [member for member in self.members if member_running(member)]
         return bool(self.members)
 
     def join_fds(self) -> tuple[int, int]:
@@ -1138,6 +1192,25 @@ class AgentNetwork:
         return status
 
 
+def member_running(process: subprocess.Popen) -> bool:
+    """Whether a launched leader is still running, without reaping it.
+
+    ``Popen.poll()`` would reap an exited leader from under its owner, whose
+    verified group stop relies on an unreaped PID. ``waitid(WNOWAIT)``
+    reports an exited child and leaves it to be collected; a child already
+    collected elsewhere (``ChildProcessError``) is not running.
+    """
+    if process.returncode is not None:
+        return False
+    if not hasattr(os, "waitid"):  # not Linux: no agent network exists there
+        return True
+    try:
+        state = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return False
+    return state is None
+
+
 def _read_anchor_info(fd: int) -> dict | None:
     """bwrap's ``--info-fd`` JSON (``child-pid``, ``net-namespace``), or None on EOF first."""
     buffer = b""
@@ -1154,8 +1227,14 @@ def _read_anchor_info(fd: int) -> dict | None:
 
 
 def _anchor_diagnostic(anchor: subprocess.Popen, stderr_fd: int) -> str:
-    """bwrap's last diagnostic line once the failed anchor has exited."""
+    """bwrap's last diagnostic line, after stopping the failed anchor.
+
+    The anchor may still run (its report lacked a field), so it is killed
+    before the wait: the launcher thread never waits on a live anchor.
+    """
     try:
+        if anchor.poll() is None:
+            anchor.kill()
         anchor.wait()
         os.lseek(stderr_fd, 0, os.SEEK_SET)
         text = os.read(stderr_fd, 8192).decode(errors="replace")
@@ -1261,7 +1340,8 @@ def _run_probe(candidate: ProcessIsolationPosture, runtime: IsolationRuntime, hi
     try:
         result = _run_probe_launch(candidate, runtime, hidden, network=network, abstract=abstract,
                                    bootstrap=bootstrap, pass_fds=() if agent_network is None else (
-                                       agent_network.userns_fd, agent_network.netns_fd))
+                                       agent_network.userns_fd, agent_network.netns_fd),
+                                   netns_inode=None if agent_network is None else agent_network.netns_inode)
     finally:
         if agent_network is not None and agent_network.stop() != "stopped":
             result = "agent_network_unavailable"
@@ -1273,7 +1353,7 @@ def _run_probe(candidate: ProcessIsolationPosture, runtime: IsolationRuntime, hi
 
 def _run_probe_launch(candidate: ProcessIsolationPosture, runtime: IsolationRuntime, hidden: Sequence[str], *,
                       network: Literal["none", "joined"], abstract: str, bootstrap: Sequence[str],
-                      pass_fds: Sequence[int]) -> dict | str:
+                      pass_fds: Sequence[int], netns_inode: int | None) -> dict | str:
     with tempfile.TemporaryDirectory(prefix="seraph-process-probe-") as scratch:
         root = Path(scratch).resolve() / "view"
         (root / "rw").mkdir(parents=True)
@@ -1291,6 +1371,8 @@ def _run_probe_launch(candidate: ProcessIsolationPosture, runtime: IsolationRunt
             launch = sandbox_launch([str(runtime.interpreter), "-I", "-S", "-c", PROBE_SOURCE, json.dumps(checks)],
                                     posture=candidate, runtime=runtime, view=view, cwd=root, network=network,
                                     bootstrap=bootstrap)
+            if netns_inode is not None:
+                launch.argv = bind_guard_network(launch.argv, netns_inode)
         except (OSError, ValueError):
             view.close()
             return "probe_failed"

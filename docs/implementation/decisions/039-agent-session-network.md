@@ -107,10 +107,20 @@ workspace fence waits for any creation in progress, and a session teardown's
 network stop always comes after a launch of that session that was already
 forking.
 
-The in-sandbox guard (ADR-038) also checks which interfaces are up
-(`IFF_UP`) and requires exactly `lo` in this slice (`lo` plus the `pasta`
-interface in slice 2). Anything else stops the launch as
-`agent_network_mismatch:interfaces_up:<names>` before the command runs.
+The in-sandbox guard (ADR-038) also checks the network itself. At the fork,
+the guard's spec is bound to the inode of the agent network's namespace
+(a joined launch's spec starts unbound, and an unbound spec is refused).
+The guard requires `/proc/self/ns/net` to be exactly that namespace, so a
+launch that ended up in another session's network, or in none (the host's),
+stops as `agent_network_mismatch:netns` before the command runs. It then
+checks which interfaces are up (`IFF_UP`) and requires exactly `lo` in this
+slice (`lo` plus the `pasta` interface in slice 2); anything else stops the
+launch as `agent_network_mismatch:interfaces_up:<names>`.
+
+Each network keeps the commands launched into it as members. The list is
+pruned of exited commands at every fork with a check that never reaps
+(`waitid(WNOWAIT)`): each leader belongs to its owner, whose verified stop
+relies on an unreaped PID.
 
 ### Lifecycle
 
@@ -119,6 +129,7 @@ There is no on-disk state and no timer.
 | Event | What happens |
 | --- | --- |
 | First launch of a session (or of the unscoped partition) | The anchor is created, then the command is forked joined to it. |
+| A command ends: `run_command` returned, a `start_process` launch finished, or a background process was stopped and unregistered | If none of the network's commands still runs and the session has no registered background process, the network is released (stopped as at teardown, with the same `stopped` or `unknown` result, logged when unproven). This runs on the launcher thread, so a launch either forked first (its command keeps the network) or comes after and gets a fresh network; it never forks into a released one. So a session holds an anchor (three host processes and five backend descriptors) only while it uses it, never for the backend's whole life. A background process that exited on its own stays registered until it is stopped, and keeps its network until then. |
 | Session teardown (`stop_processes_for_session`) | The session's processes are stopped and reaped (as before), then the anchor is stopped by identity: the anchor is killed and reaped, its namespace init gets `SIGKILL` through the pidfd, and the wait ends when the kernel reports the init gone on that pidfd. The receipt gains `agent_network: stopped`, `unknown` or `none`; `unknown` fails a fail-closed session delete, as an unknown process stop does. No network is created for a session whose teardown has begun. |
 | Workspace fence (restore, recovery, rollback) and backend shutdown | After `stop_all_processes()` stops every process, every agent network is stopped. An unproven stop counts as `unknown` in the receipt, so a strict restore refuses. No network is created while launches are blocked, because creation runs under the launch ticket. |
 | Backend crash or kill | The anchors die with the launcher thread (`--die-with-parent`), and so do the commands (ADR-038). A namespace vanishes with its last member. A restart has no networks; they are created on demand. |
@@ -133,7 +144,9 @@ There is no on-disk state and no timer.
   host reason `agent_network_unavailable`, which blocks both tools before any
   approval is created, with the remedy "bubblewrap could not create a
   private network for agent commands; check that user namespaces are allowed
-  for this user."
+  for this user." A bwrap failure with `ENOSPC` (the user-namespace limit,
+  `user.max_user_namespaces`, used up) has its own reason,
+  `namespace_limit_reached`, instead of reading as a denial.
 - The posture digest (`process_isolation_posture_sha256`) binds
   `network_namespace: session_agent_network`, `network_egress: none`,
   `network_egress_reason: not_built_yet`, `host_loopback_reachable: false`
@@ -151,7 +164,8 @@ abstract-socket note and the no-login authority note. Both tools say:
 
 > Network: this session's private network. Commands from this session can
 > reach each other's servers on 127.0.0.1. They cannot reach Seraph, other
-> services on this computer, your desktop session or other sessions.
+> services on this computer, your desktop session or other sessions' network
+> servers.
 
 (Unscoped launches: "Network: a private network shared by background tasks
 that have no session. Commands on it can reach each other's servers on
@@ -198,7 +212,13 @@ that have no session. Commands on it can reach each other's servers on
     started after the teardown finished gets a fresh network that lives until
     shutdown or the next fence;
   - an anchor that dies while processes still run leaves those processes in
-    their namespace; the next launch is refused until they are stopped.
+    their namespace; the next launch is refused until they are stopped;
+  - Unix sockets at a path in the workspace are files, not network: a server
+    of one session listening on a path socket in a shared workspace folder
+    is reachable by another session's commands (the approval therefore says
+    "other sessions' network servers");
+  - a network with an exited but still registered background process is kept
+    until that process is stopped.
 - **Follow-ups:** slices 2 and 3 of #1130; macOS (#1129) must meet this policy
   or stay blocked; containers (#1135) will need `/dev/net/tun` for slice 2.
 

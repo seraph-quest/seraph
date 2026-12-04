@@ -1,5 +1,6 @@
 """Fernet-based encryption for the agent vault."""
 
+import fcntl
 import hashlib
 import hmac
 import logging
@@ -100,30 +101,45 @@ def _read_key_file(key_path) -> bytes | None:
     return raw_key
 
 
-def _create_key_file(key_path) -> None:
-    """Publish a new 0600 key file only if none exists (first writer wins).
+def _create_key_file(key_path, *, may_create: bool) -> bytes:
+    """Create the 0600 key file if none exists, and return the key on disk.
 
-    The key is written to a private temporary file and hard-linked into
-    place, so a concurrent reader never sees a partial key and a racing
-    creator never replaces the winner's key.
+    Creation is serialised by an exclusive ``flock`` on the workspace
+    directory (threads and processes alike): under it the file is re-read,
+    and only if it is still absent or empty is a key written with
+    ``O_CREAT | O_EXCL`` and fsynced.  Every racing first use therefore
+    returns the winner's key.  No temporary file or hard link is used, so
+    nothing extra is left in the workspace and filesystems without hard
+    links work.
     """
     directory = os.path.dirname(key_path)
     os.makedirs(directory, exist_ok=True)
-    temporary = os.path.join(directory, f".vault-key.{os.getpid()}.{os.urandom(8).hex()}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
+    directory_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        existing = _read_key_file(key_path)
+        if existing:
+            return existing
+        if not may_create:
+            raise VaultKeyMissingError(
+                "the vault key file is empty after this process loaded a cipher; "
+                "restore .vault-key instead of generating a new key"
+            )
+        if existing is not None:
+            # An empty file is a creator that died before writing: replace it.
+            os.unlink(key_path)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, stat.S_IRUSR | stat.S_IWUSR)
         try:
-            os.write(fd, _new_key())
+            key = _new_key()
+            os.write(fd, key)
             os.fsync(fd)
         finally:
             os.close(fd)
-        try:
-            os.link(temporary, key_path)
-            logger.info("Vault key generated and saved to %s", key_path)
-        except FileExistsError:
-            pass  # another creator won; its key is read back below
+        logger.info("Vault key generated and saved to %s", key_path)
+        return key
     finally:
-        os.unlink(temporary)
+        os.close(directory_fd)  # releases the lock
 
 
 def _vault_key() -> bytes:
@@ -137,18 +153,16 @@ def _vault_key() -> bytes:
         raise RuntimeError("vault key path is not owned by the canonical secret/recovery state")
     key_path = workspace_root / ".vault-key"
     raw_key = _read_key_file(key_path)
-    if raw_key is None:
-        if _fernet is not None:
-            raise VaultKeyMissingError(
-                "the vault key file is missing after this process loaded a cipher; "
-                "restore .vault-key instead of generating a new key"
-            )
-        _create_key_file(key_path)
-        # Always use what is on disk, so racing first uses agree on one key.
-        raw_key = _read_key_file(key_path)
-        if raw_key is None:
-            raise VaultKeyMissingError("the vault key file disappeared during generation")
-    return raw_key
+    if raw_key:
+        return raw_key
+    if raw_key is None and _fernet is not None:
+        raise VaultKeyMissingError(
+            "the vault key file is missing after this process loaded a cipher; "
+            "restore .vault-key instead of generating a new key"
+        )
+    # Absent before first use, or empty while another first use is writing
+    # it: the locked path returns the one key on disk.
+    return _create_key_file(key_path, may_create=_fernet is None)
 
 
 def encrypt(plaintext: str) -> str:

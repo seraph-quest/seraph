@@ -182,17 +182,21 @@ class TestKeyFileSafety:
 
         import src.vault.crypto as mod
 
-        # Both threads generate before either publishes: the race is forced,
-        # not timed.
-        both_generated = threading.Barrier(2)
-        real_new_key = mod._new_key
+        # Both threads see the key missing before either creates it: the race
+        # is forced, not timed.
+        both_saw_missing = threading.Barrier(2)
+        real_read = mod._read_key_file
+        waited: set[str] = set()
 
-        def gated_new_key():
-            key = real_new_key()
-            both_generated.wait()
-            return key
+        def gated_read(key_path):
+            raw = real_read(key_path)
+            name = threading.current_thread().name
+            if raw is None and name not in waited:
+                waited.add(name)
+                both_saw_missing.wait()
+            return raw
 
-        monkeypatch.setattr(mod, "_new_key", gated_new_key)
+        monkeypatch.setattr(mod, "_read_key_file", gated_read)
         results: dict[int, bytes] = {}
         errors: list[BaseException] = []
 
@@ -201,9 +205,9 @@ class TestKeyFileSafety:
                 results[index] = mod._vault_key()
             except BaseException as exc:  # surfaced below
                 errors.append(exc)
-                both_generated.abort()
+                both_saw_missing.abort()
 
-        threads = [threading.Thread(target=first_use, args=(index,)) for index in range(2)]
+        threads = [threading.Thread(target=first_use, args=(index,), name=f"first-use-{index}") for index in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -235,3 +239,27 @@ class TestKeyFileSafety:
 
         with pytest.raises(OSError):
             mod.encrypt("never sealed under an unbounded key file")
+
+    def test_empty_key_file_after_load_is_a_typed_error_not_a_new_key(self, workspace):
+        import src.vault.crypto as mod
+
+        mod.encrypt("stored under the first key")
+        (workspace / ".vault-key").write_bytes(b"")
+
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.encrypt("must not be sealed under a fresh key")
+        assert (workspace / ".vault-key").read_bytes() == b""
+
+    def test_first_generation_needs_no_hard_link_or_temporary_file(self, workspace, monkeypatch):
+        """#1422: works on filesystems without hard links; nothing extra is left."""
+        import os
+
+        import src.vault.crypto as mod
+
+        def no_links(*_args, **_kwargs):
+            raise OSError("hard links are not supported here")
+
+        monkeypatch.setattr(os, "link", no_links)
+        monkeypatch.setattr(os, "unlink", no_links)
+        assert mod.decrypt(mod.encrypt("first use")) == "first use"
+        assert [path.name for path in workspace.iterdir()] == [".vault-key"]

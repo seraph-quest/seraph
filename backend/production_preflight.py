@@ -277,9 +277,9 @@ def default_native_probes() -> NativeProbes:
     )
 
 
-def _chown_hint(path: Path) -> str:
+def _chown_hint(path: Path, *, chmod: str = "go-w") -> str:
     # Printed for the operator to run; manage.sh never runs sudo or chown.
-    return f"fix as the owner: sudo chown -R \"$(id -u):$(id -g)\" {path} && chmod go-w {path}"
+    return f"fix as the owner: sudo chown -R \"$(id -u):$(id -g)\" {path} && chmod {chmod} {path}"
 
 
 def _private_directory_problem(path: Path, *, uid: int, private_mask: int) -> str | None:
@@ -334,7 +334,7 @@ def _native_lifecycle_check(env: Mapping[str, str], probes: NativeProbes) -> Che
         return Check("lifecycle_directory", "configuration_required", "SERAPH_WORKSPACE_LIFECYCLE_PATH must be absolute")
     problem = _private_directory_problem(Path(raw), uid=probes.uid, private_mask=0o077)
     if problem:
-        return Check("lifecycle_directory", "invalid", f"the lifecycle directory {problem}; {_chown_hint(Path(raw))}")
+        return Check("lifecycle_directory", "invalid", f"the lifecycle directory {problem}; {_chown_hint(Path(raw), chmod='700')}")
     return Check("lifecycle_directory", "ready", "the lifecycle directory is private to this user")
 
 

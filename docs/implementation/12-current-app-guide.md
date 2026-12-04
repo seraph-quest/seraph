@@ -4126,7 +4126,9 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   the reviewed Cordis build, then writes a content stamp
   (`frontend/dist/.seraph-host-build.json`: hashes of the lockfiles, the
   frontend sources and the Cordis package, no time). It refuses while the
-  backend runs.
+  backend runs. It installs into this checkout's `backend/.venv` without dev
+  dependencies, so use a separate checkout for production rather than a
+  development one.
 - **One process.** uvicorn with `src.app:create_app` on `127.0.0.1` and
   `PROD_HOST_BACKEND_PORT` (default 8003): one worker, no reload,
   `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not

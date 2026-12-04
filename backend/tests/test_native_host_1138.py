@@ -428,6 +428,7 @@ def test_group_writable_or_foreign_workspace_prints_the_chown_command_for_the_op
     os.chmod(env["SERAPH_WORKSPACE_LIFECYCLE_PATH"], 0o750)
     _report, checks = _checks(env, _ready_probes())
     assert checks["lifecycle_directory"]["status"] == "invalid"
+    assert "&& chmod 700 " in checks["lifecycle_directory"]["detail"]
 
 
 def test_symlinked_workspace_is_refused(tmp_path):
@@ -701,8 +702,11 @@ def test_cockpit_server_serves_index_assets_and_spa_fallback(dist, allowed_hosts
     # Dot files (the build stamp) are never served: the SPA index answers.
     assert _http(app, "/" + native_host.STAMP_NAME)[2] == b"<html>cockpit</html>"
     assert inner.paths == []
-    # A HEAD answers like GET.
-    assert _http(app, "/", method="HEAD")[0] == 200
+    # A HEAD answers like GET, without the body.
+    status, headers, body = _http(app, "/", method="HEAD")
+    assert (status, body, headers["content-length"]) == (200, b"", str(len(b"<html>cockpit</html>")))
+    assert _http(app, "/")[1]["content-type"] == "text/html; charset=utf-8"
+    assert _http(app, "/assets/app-abc123.js")[1]["x-content-type-options"] == "nosniff"
 
 
 def test_cockpit_server_never_shadows_api_ws_health_or_docs(dist, allowed_hosts):

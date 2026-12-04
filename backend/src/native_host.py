@@ -32,7 +32,7 @@ from pathlib import Path
 import stat
 from typing import Any, Awaitable, Callable
 
-from starlette.responses import FileResponse
+import mimetypes
 
 ASGIApp = Callable[[dict, Callable[[], Awaitable[dict]], Callable[[dict], Awaitable[None]]], Awaitable[None]]
 
@@ -139,8 +139,20 @@ class CockpitStaticMiddleware:
         if found is None:
             return await self._send_status(send, 404, "cockpit_file_not_found")
         file, cache = found
-        response = FileResponse(file, headers={"cache-control": cache, "x-content-type-options": "nosniff"})
-        return await response(scope, receive, send)
+        try:
+            # Read in the loop: bundle files are small local files, and no
+            # worker thread outlives the request (FileResponse would use one).
+            body = file.read_bytes()
+        except OSError:
+            return await self._send_status(send, 404, "cockpit_file_not_found")
+        content_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        if content_type.startswith("text/") or content_type in {"application/javascript", "image/svg+xml"}:
+            content_type += "; charset=utf-8"
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", content_type.encode()), (b"content-length", str(len(body)).encode()),
+            (b"cache-control", cache.encode()), (b"x-content-type-options", b"nosniff")]})
+        await send({"type": "http.response.body", "body": b"" if scope.get("method") == "HEAD" else body})
+        return None
 
     @staticmethod
     async def _send_status(send, status: int, code: str) -> None:

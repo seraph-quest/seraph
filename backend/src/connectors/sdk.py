@@ -28,7 +28,10 @@ from .manifest import ConnectorAuthMethod, ConnectorManifest, load_manifest, man
 ACCESS_TOKEN = "access_token"
 REFRESH_TOKEN = "refresh_token"
 PKCE_VERIFIER = "pkce_verifier"
-VAULT_FIELDS = (ACCESS_TOKEN, REFRESH_TOKEN, PKCE_VERIFIER)
+# The per-connection data key that encrypts and keys the digests of evidence text
+# (slice 3). Disconnect deletes it with the other fields: crypto-shredding.
+EVIDENCE_KEY = "evidence_key"
+VAULT_FIELDS = (ACCESS_TOKEN, REFRESH_TOKEN, PKCE_VERIFIER, EVIDENCE_KEY)
 # A local cockpit may receive the callback over plain HTTP only on loopback.
 LOOPBACK_REDIRECT_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -199,6 +202,6 @@ def vault_key(prefix: str, name: str) -> str:
     return f"{prefix}/{name}"
 
 
-__all__ = ["ACCESS_TOKEN", "PKCE_VERIFIER", "REFRESH_TOKEN", "VAULT_FIELDS", "ConnectorBinding", "ConnectorRefused",
+__all__ = ["ACCESS_TOKEN", "EVIDENCE_KEY", "PKCE_VERIFIER", "REFRESH_TOKEN", "VAULT_FIELDS", "ConnectorBinding", "ConnectorRefused",
            "ConnectorRequest", "ConnectorResponse", "ConnectorTransport", "OAuthEndpoints", "checked_url",
            "resolve_binding", "vault_key", "vault_prefix"]

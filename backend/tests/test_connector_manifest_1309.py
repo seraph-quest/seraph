@@ -363,3 +363,40 @@ async def test_deny_sockets_refuses_asyncio_streams_and_datagrams(deny_sockets):
     with pytest.raises(SocketDenied):
         await asyncio.open_connection("api.connector.test", 443)
     assert [operation for operation, _address in deny_sockets.take()] == ["connect", "connect", "getaddrinfo"]
+
+
+def test_a_read_capability_carries_its_selectors_and_evidence_fields():
+    """#1309 slice 3: grants and evidence read these from the validated manifest, never from raw JSON."""
+    from src.connectors.manifest import load_manifest
+    manifest = load_manifest(FIXTURE.read_bytes())
+    read = manifest.capability("test.messages.read")
+    assert read.grant_selectors == ("channel", "how_far_back")
+    assert (read.evidence_provenance, read.evidence_dedupe_key) == (("workspace", "channel", "ts"),) * 2
+    assert read.stores_evidence and not read.effect_readback
+    observe = manifest.capability("test.message.observe")
+    assert observe.effect_readback and not observe.stores_evidence
+    post = manifest.capability("test.message.post")
+    assert post.grant_selectors == () and not post.stores_evidence
+    assert manifest.capability("test.unknown") is None
+
+
+@pytest.mark.parametrize("change", ["only_how_far_back", "no_selectors", "body_class_without_evidence"])
+def test_a_read_of_content_needs_an_item_selector(change):
+    """Review of #1405 (S1): a grant on a content read can never mean "everything"."""
+    manifest = _manifest()
+    read = _capability(manifest, "test.messages.read")
+    if change == "only_how_far_back":
+        read["grant_selectors"] = ["how_far_back"]
+    elif change == "no_selectors":
+        read["grant_selectors"] = []
+    else:
+        read["grant_selectors"] = []
+        del read["evidence"]
+    assert _refused(manifest) == "read_item_selector_required"
+
+
+def test_a_metadata_read_without_evidence_may_have_no_selector():
+    manifest = _manifest()
+    assert _capability(manifest, "test.channels.list")["grant_selectors"] == []
+    from src.connectors.manifest import load_manifest
+    load_manifest(json.dumps(manifest).encode())

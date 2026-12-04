@@ -157,7 +157,7 @@ class VaultRepository:
             await _log_vault_event("failed", "get", error=str(exc))
             raise
 
-    async def read_in(self, db, key: str, *, owner_principal_id: str) -> Optional[str]:
+    async def read_in(self, db, key: str, *, owner_principal_id: str, audit: bool = True) -> Optional[str]:
         """Decrypt one owner-scoped secret inside the caller's open transaction (#1309).
 
         For a caller that must read a credential in the same transaction that
@@ -165,6 +165,11 @@ class VaultRepository:
         be read past. The vault access event ``get`` records is written in the
         same transaction (same shape, no secret, no key name), so every read
         stays visible in the vault log and commits or rolls back with the read.
+
+        ``audit=False`` skips the access event for a found secret only. The
+        connector credential handle uses it for the later pages of one admitted
+        read job, whose first read already recorded the access (#1309, slice 3);
+        a missing secret is always recorded.
         """
         from src.db.models import AuditEvent
         secret = (await db.execute(select(Secret).where(
@@ -172,11 +177,32 @@ class VaultRepository:
             Secret.revoked_at.is_(None)))).scalars().first()
         outcome, extra = ("succeeded", {"found": True}) if secret is not None else (
             "empty_result", {"reason": "missing_secret"})
-        db.add(AuditEvent(actor="system", event_type=f"integration_{outcome}", tool_name="vault:secrets",
-                          risk_level="low", summary=f"Vault secrets {outcome.replace('_', ' ')}",
-                          details_json=json.dumps({"integration_type": "vault", "name": "secrets",
-                                                   "operation": "get", "in_transaction": True, **extra})))
+        if audit or secret is None:
+            db.add(AuditEvent(actor="system", event_type=f"integration_{outcome}", tool_name="vault:secrets",
+                              risk_level="low", summary=f"Vault secrets {outcome.replace('_', ' ')}",
+                              details_json=json.dumps({"integration_type": "vault", "name": "secrets",
+                                                       "operation": "get", "in_transaction": True, **extra})))
         return None if secret is None else decrypt(secret.encrypted_value)
+
+    async def create_in(self, db, key: str, value: str, *, owner_principal_id: str) -> None:
+        """Create one owner-scoped secret inside the caller's open transaction (#1309, slice 3).
+
+        For a caller that must create a key only while the row referencing it
+        is still valid (re-checked in the same transaction), so a committed
+        revocation can never be followed by a new key. Refuses an existing key
+        (``vault_secret_exists``). The store event is written in the same
+        transaction, with no secret and no key name.
+        """
+        from src.db.models import AuditEvent
+        existing = (await db.execute(select(Secret).where(Secret.key == key))).scalars().first()
+        if existing is not None:
+            raise PermissionError("vault_secret_exists")
+        db.add(Secret(key=key, owner_principal_id=owner_principal_id, encrypted_value=encrypt(value)))
+        db.add(AuditEvent(actor="system", event_type="integration_succeeded", tool_name="vault:secrets",
+                          risk_level="low", summary="Vault secrets succeeded",
+                          details_json=json.dumps({"integration_type": "vault", "name": "secrets",
+                                                   "operation": "store", "action": "created",
+                                                   "in_transaction": True})))
 
     async def list_keys(self, *, owner_principal_id: str | None = None) -> list[dict]:
         """List all secret keys with metadata (never values)."""

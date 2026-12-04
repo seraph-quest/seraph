@@ -431,7 +431,8 @@ async def test_disconnect_audits_deletes_keys_revokes_once_and_stops_the_next_ca
                                                    "connector_connection_revoke_completed"]
     revoked = dict(audits)["connector_connection_revoked"]
     assert revoked == {"connector_id": "test_connector", "connection_id": connection["connection_id"],
-                       "old_revision": 2, "new_revision": 3, "actor": "operator"}
+                       "old_revision": 2, "new_revision": 3, "actor": "operator", "grants_revoked": 0}
+    assert dict(audits)["connector_connection_revoke_completed"]["evidence_purged"] == 0
     assert "secret" not in json.dumps(audits) and "connector/" not in json.dumps(audits)
     calls = len(provider.calls)
     for revision in (2, 3):
@@ -652,7 +653,7 @@ async def test_the_row_check_and_the_credential_read_hold_the_writer_lock_togeth
     real_read_in = vault_repository.read_in
     probed: list[str] = []
 
-    async def read_in(session, key, *, owner_principal_id):
+    async def read_in(session, key, *, owner_principal_id, **kwargs):
         if key.endswith("/access_token") and not probed:
             # The row was just checked: a concurrent Disconnect cannot take the writer lock now.
             try:
@@ -664,7 +665,7 @@ async def test_the_row_check_and_the_credential_read_hold_the_writer_lock_togeth
                 probed.append("committed")
             except OperationalError as exc:
                 probed.append("locked" if "locked" in str(exc) else "other")
-        return await real_read_in(session, key, owner_principal_id=owner_principal_id)
+        return await real_read_in(session, key, owner_principal_id=owner_principal_id, **kwargs)
 
     vault_repository.read_in = read_in
     try:

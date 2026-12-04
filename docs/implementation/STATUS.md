@@ -1000,7 +1000,7 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 and 2 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 3 of 7). One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
@@ -1014,8 +1014,16 @@ nothing changes for the operator. Slice 2 adds the `ConnectorConnection` table
 egress hosts only; re-checks the connection and reads the credential in one
 transaction before each call), PKCE connect with no timer on the login, and
 audited Disconnect that stops the next call, including the next page of a
-read in progress; proven on fakes only, with no route or UI. Grants, the
-read/draft/send runner, routes and the Accounts card are later slices. See the
+read in progress; proven on fakes only, with no route or UI. Slice 3 adds
+read grants with no expiry (`ConnectorGrant`), the read runner admitted through
+`admit_job` with the seam as the last step inside the admitting transaction
+(every refusal leaves no rows and makes no contact), and evidence with
+provenance and dedupe (`ConnectorEvidence`, text and an HMAC digest under a
+per-connection data key, items held to the admitted selectors); a read's
+validity follows its owner and fencing token, never the lease's wall clock;
+Disconnect revokes the connection's grants, shreds the data key and purges
+evidence text, keeping provenance. The
+draft/send path, routes and the Accounts card are later slices. See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from

@@ -25,12 +25,13 @@ through the cockpit's own callback.
 
 **Disconnect** (design §2.2, questions 10 and 14):
 
-1. one writer transaction: ``revoking``, revision + 1, audit
-   ``connector_connection_revoked``. From this commit every credential
-   handle bound to the connection refuses its next call;
+1. one writer transaction: ``revoking``, revision + 1, every active read
+   grant on it ``revoked`` (slice 3), audit ``connector_connection_revoked``.
+   From this commit every credential handle bound to the connection refuses
+   its next call, and no read can be admitted or adopted;
 2. every vault key under the connection is deleted;
-3. evidence purge: the evidence store is slice 3 and hooks in here
-   (message text goes, provenance stays); slice 2 stores no evidence;
+3. evidence purge (question 14, slice 3): the text of every evidence row of
+   the connection is dropped; provenance and digests stay;
 4. one provider-side revoke call when the manifest says ``revoke.supported``
    and a revoke URL is given; a failure is reported in plain words;
 5. ``revoked``, audit ``connector_connection_revoke_completed``.
@@ -376,19 +377,25 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
                     provider_token = provider_token or await vault_repository.read_in(
                         db, vault_key(prefix, name), owner_principal_id=owner.principal_id)
             if row.state != "revoking":
+                from .grants import revoke_connection_grants_in
                 old = row.revision
                 row.state, row.revision, row.login_state_digest, row.updated_at = "revoking", old + 1, None, now()
+                revoked_grants = await revoke_connection_grants_in(db, connection_id)
                 add_audit(db, "connector_connection_revoked", f"Connector {row.connector_id}: disconnected",
-                          audit_details(row, old_revision=old, new_revision=row.revision, actor=actor), actor=actor)
+                          audit_details(row, old_revision=old, new_revision=row.revision, actor=actor,
+                                        grants_revoked=revoked_grants), actor=actor)
             revision = row.revision
         recorded = row.provider_revoke or "not_attempted"
+    from .evidence import purge_connection
     if finished:
         await _delete_keys(owner, prefix)
+        await purge_connection(connection_id)
         return DisconnectReceipt(connection_id, "revoked", revision, recorded,
                                  _disconnect_message(binding.manifest.display_name, recorded, supported))
     # 2. The vault keys go before anything else can fail.
     await _delete_keys(owner, prefix)
-    # 3. Evidence purge hooks in here with the slice 3 evidence store; slice 2 stores none.
+    # 3. Evidence text goes; provenance and digests stay.
+    purged = await purge_connection(connection_id)
     # 4. One provider-side revoke, when the manifest supports it.
     if not supported:
         outcome = "not_supported"
@@ -414,7 +421,8 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
             row.state, row.provider_revoke, row.updated_at = "revoked", outcome, now()
             add_audit(db, "connector_connection_revoke_completed",
                       f"Connector {row.connector_id}: disconnect completed",
-                      audit_details(row, revision=row.revision, provider_revoke=outcome, actor=actor), actor=actor)
+                      audit_details(row, revision=row.revision, provider_revoke=outcome, actor=actor,
+                                    evidence_purged=purged), actor=actor)
         revision, outcome = row.revision, row.provider_revoke or outcome
     return DisconnectReceipt(connection_id, "revoked", revision, outcome,
                              _disconnect_message(binding.manifest.display_name, outcome, supported))

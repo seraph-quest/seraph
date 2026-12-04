@@ -6,6 +6,9 @@
 * ``connectors.connections``: ``ConnectorConnection`` rows (vault references
   only), PKCE connect, audited Disconnect, result adoption and the directory.
 * ``connectors.credentials``: the provider-scoped credential handle.
+* ``connectors.grants``: read grants (scoped, no expiry).
+* ``connectors.runner``: the read runner, admitted through ``admit_job``.
+* ``connectors.evidence``: evidence rows with provenance, dedupe and purge.
 
-Grants, the read runner, the send path, routes and UI are later slices.
+The send path, routes and UI are later slices.
 """

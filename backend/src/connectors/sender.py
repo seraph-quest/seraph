@@ -271,11 +271,26 @@ def _checked_draft_request(request: Any) -> DraftRequest:
     return request
 
 
+# Characters a payload string may not carry (the manifest's free-text rule): C0/C1 controls,
+# format characters (bidi overrides, zero-width), line/paragraph separators, surrogates,
+# private use and unassigned code points. A message may still hold line breaks and tabs.
+_HIDDEN_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_ALLOWED_CONTROLS = frozenset({"\n", "\t"})
+
+
+def _visible_text(value: str) -> bool:
+    """What the operator reads on the approve surface is exactly what is sent: nothing hidden or reordered."""
+    import unicodedata
+    return all(char in _ALLOWED_CONTROLS or unicodedata.category(char) not in _HIDDEN_TEXT_CATEGORIES
+               for char in value)
+
+
 def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
-    """Only the send's declared payload fields, each a JSON scalar; bounded."""
+    """Only the send's declared payload fields, each a JSON scalar with no hidden characters; bounded."""
     if (not isinstance(payload, Mapping) or not payload
             or any(type(key) is not str or key not in capability.payload_fields for key in payload)
-            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())):
+            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())
+            or any(type(value) is str and not _visible_text(value) for value in payload.values())):
         raise ConnectorRefused("connector_draft_invalid")
     checked = {key: payload[key] for key in sorted(payload)}
     try:
@@ -348,8 +363,17 @@ async def _load_run(db: Any, job_id: str) -> Any:
 
 
 def _owned(run: Any, owner: ConnectorOwner) -> bool:
+    """Drafting, approving, sending and discarding stay bound to the operator session that drafted."""
     return (run is not None and run.job_kind == JOB_KIND and run.owner_principal_id == owner.principal_id
             and run.operator_session_id == owner.session_id)
+
+
+def _owned_by_principal(run: Any, owner: ConnectorOwner) -> bool:
+    """Listing a send, its verdict and "check again" never send, so any session of the owner may (slice 5).
+
+    A send whose outcome is unknown is never stranded by a new sign-in.
+    """
+    return run is not None and run.job_kind == JOB_KIND and run.owner_principal_id == owner.principal_id
 
 
 def _seal(data_key: str, job_id: str, digest: str, payload: Mapping[str, Any]) -> str:
@@ -598,7 +622,7 @@ async def _outcome(owner: ConnectorOwner, job_id: str, *, replayed: bool, readba
     from src.db.engine import get_session
     async with get_session() as db:
         run = await _load_run(db, job_id)
-        if not _owned(run, owner):
+        if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         effect = _send_effect(run, _effects(run))
         return SendOutcome(job_id, run.status, None if effect is None else effect.get("status"), replayed=replayed,
@@ -880,7 +904,7 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
     refusal: str | None = None
     async with get_session() as db:
         run = await _load_run(db, job_id)
-        if not _owned(run, owner):
+        if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         inputs, cipher = _state(run)
         effect = _send_effect(run, _effects(run))
@@ -965,7 +989,7 @@ async def record_send_verdict(owner: ConnectorOwner, job_id: str, verdict: str, 
     async with get_session() as db:
         await begin_write(db)
         run = await _load_run(db, job_id)
-        if not _owned(run, owner):
+        if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         inputs, _cipher = _state(run)
         effects = _effects(run)
@@ -1022,7 +1046,7 @@ async def list_sends(owner: ConnectorOwner, connection_id: str) -> list[dict[str
             WorkflowRunState.started_at, WorkflowRunState.run_identity))).scalars().all()
         result = []
         for run in runs:
-            if not _owned(run, owner):
+            if not _owned_by_principal(run, owner):
                 continue
             try:
                 approval = await db.get(ApprovalRequest, approval_id_for(run.run_identity))
@@ -1037,7 +1061,7 @@ async def send_status(owner: ConnectorOwner, job_id: str) -> dict[str, Any]:
     from src.db.models import ApprovalRequest
     async with get_session() as db:
         run = await _load_run(db, job_id)
-        if not _owned(run, owner):
+        if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         approval = await db.get(ApprovalRequest, approval_id_for(job_id))
         return _project_send(run, None if approval is None else approval.status)

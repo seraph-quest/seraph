@@ -5,7 +5,7 @@ import {
   type ConnectorItem, type ConnectorSend, type SendReview,
 } from "../../lib/connectorsApi";
 import {
-  MODEL_CONSENT, cardView, choosableReads, dataClassWords, primarySelector, readConsent, selectorNoun,
+  MODEL_CONSENT, cardView, choosableReads, dataClassWords, liveConnections, primarySelector, readConsent, selectorNoun,
   sendConsent, sendLine,
 } from "../../lib/connectorCopy";
 
@@ -88,6 +88,11 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
     else if (kind === "choose" || kind === "change") setChoosing(true);
   }
 
+  function activeGrants() {
+    return (connection?.grants ?? []).filter((grant) => grant.state === "active")
+      .map((grant) => ({ grant_id: grant.grant_id, expected_revision: grant.revision }));
+  }
+
   function allow() {
     if (!connection || !selector || !readTick) return;
     const values = [...new Set(picked.split(",").map((value) => value.trim().replace(/^#/, "")).filter(Boolean))];
@@ -97,14 +102,12 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
       return;
     }
     void run(async () => {
-      const previous = connection.grants.filter((grant) => grant.state === "active");
-      for (const cap of reads) {
-        const selectors: Record<string, unknown> = {};
-        for (const name of cap.grant_selectors) selectors[name] = name === "how_far_back" ? howFar : values;
-        await api.createGrant(connection.connection_id, { capability_id: cap.id,
-          expected_connection_revision: connection.revision, selectors, model_egress_allowed: modelTick });
-      }
-      for (const grant of previous) await api.revokeGrant(grant.grant_id, grant.revision);
+      // One request, one transaction: the old grants end and the new ones start together, or nothing changes.
+      await api.replaceGrants(connection.connection_id, {
+        expected_connection_revision: connection.revision,
+        grants: reads.map((cap) => ({ capability_id: cap.id, selectors: Object.fromEntries(
+          cap.grant_selectors.map((name) => [name, name === "how_far_back" ? howFar : values])) })),
+        replace: activeGrants(), model_egress_allowed: modelTick });
       setChoosing(false);
       setReadTick(false);
     }, "Saved.");
@@ -113,9 +116,8 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
   function stopSharing() {
     if (!connection) return;
     void run(async () => {
-      for (const grant of connection.grants.filter((value) => value.state === "active")) {
-        await api.revokeGrant(grant.grant_id, grant.revision);
-      }
+      await api.replaceGrants(connection.connection_id, { expected_connection_revision: connection.revision,
+        grants: [], replace: activeGrants(), model_egress_allowed: false });
       setChoosing(false);
     }, "Seraph stopped reading.");
   }
@@ -139,10 +141,14 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
     });
   }
 
-  // Sends that still need the operator, and the last few that ended.
-  const sends = (connection?.sends ?? []).filter((send) => sendLine(item, send).needs !== null || send.status !== "succeeded").slice(-5);
+  // Every send that still needs the operator, always; of the ones that ended unsent, only the last five.
+  const allSends = connection?.sends ?? [];
+  const waiting = allSends.filter((send) => sendLine(item, send).needs !== null);
+  const endedUnsent = allSends.filter((send) => sendLine(item, send).needs === null && send.status !== "succeeded").slice(-5);
+  const sends = allSends.filter((send) => waiting.includes(send) || endedUnsent.includes(send));
   const runningReads = connection?.reads.filter((read) => ["accepted", "queued", "running"].includes(read.status)) ?? [];
-  const canDisconnect = connection && !["revoked", "revoking"].includes(connection.state);
+  // Every connection still holding a key, grants or drafts keeps its own Disconnect (an older one too).
+  const disconnectable = liveConnections(item).filter((value) => value.state !== "revoking");
   const action = view.action
     ? <button type="button" className={settingsActionClass} disabled={busy} onClick={primaryAction}>{view.action.label}</button>
     : undefined;
@@ -188,7 +194,7 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
                     <p>{sendConsent(item, send, shown.payload)}</p>
                     <dl aria-label="Exact message">
                       {Object.entries(shown.payload).map(([field, value]) => (
-                        <div key={field} className="flex gap-2"><dt className="text-retro-text/60">{field.replace(/_/g, " ")}</dt><dd className="whitespace-pre-wrap">{String(value)}</dd></div>
+                        <div key={field} className="flex gap-2"><dt className="text-retro-text/60">{field.replace(/_/g, " ")}</dt><dd className="whitespace-pre-wrap">{value === null || value === undefined ? "(none)" : String(value)}</dd></div>
                       ))}
                     </dl>
                     <div className="flex gap-2">
@@ -218,7 +224,7 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
         <div className="mt-1 flex flex-col gap-1">
           {connection?.account_label && <p>Account: {connection.account_label}</p>}
           {view.state === "off" && (
-            <p>Turned off by the setup row {item.profile_row}{item.unavailable_reason ? ` (${item.unavailable_reason.replace(/_/g, " ")})` : ""}.</p>
+            <p>{item.profile_row ? `Turned off by the setup row ${item.profile_row}` : "This connector is no longer part of this setup"}{item.unavailable_reason ? ` (${item.unavailable_reason.replace(/_/g, " ")})` : ""}.</p>
           )}
           {item.scopes.length > 0 && (
             <div>
@@ -231,13 +237,19 @@ export function AccountsConnectorCard({ item, onChanged, api = connectorsApi, na
             <button key={read.job_id} type="button" className={settingsLinkClass} disabled={busy}
               onClick={() => void run(() => api.cancelRead(read.job_id), "Stopped. Nothing more will be read.")}>Stop the read in progress</button>
           ))}
-          {canDisconnect && (
-            <button type="button" className={settingsLinkClass} disabled={busy}
-              onClick={() => void run(async () => {
-                const receipt = await api.disconnect(connection.connection_id, connection.revision);
-                setMessage(receipt.message);
-              })}>Disconnect</button>
-          )}
+          {disconnectable.map((value) => (
+            <div key={value.connection_id} className="flex flex-wrap items-center gap-2">
+              {disconnectable.length > 1 && (
+                <span>{value === connection ? "This connection" : "An older connection"}{value.account_label ? ` (${value.account_label})` : ""}</span>
+              )}
+              <button type="button" className={settingsLinkClass} disabled={busy}
+                aria-label={disconnectable.length > 1 && value !== connection ? "Disconnect the older connection" : "Disconnect"}
+                onClick={() => void run(async () => {
+                  const receipt = await api.disconnect(value.connection_id, value.revision);
+                  setMessage(receipt.message);
+                })}>Disconnect</button>
+            </div>
+          ))}
         </div>
       </details>
     </SettingsRow>

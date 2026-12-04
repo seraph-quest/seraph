@@ -16,7 +16,8 @@ export async function handleConnectorCallback(location: Location = window.locati
   history.replaceState(null, "", "/");
   if (state) {
     try {
-      await api.callback(code ? { state, code } : { state, error: error || "no_code" });
+      // The backend takes at most 256 characters of a provider error; clip it so the login still ends.
+      await api.callback(code ? { state, code } : { state, error: (error || "no_code").slice(0, 256) });
     } catch {
       // The card shows the connection's state; a refused callback consumed nothing.
     }

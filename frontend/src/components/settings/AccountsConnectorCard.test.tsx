@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { AccountsConnectorCard } from "./AccountsConnectorCard";
-import { connectorsApi, type ConnectorConnection, type ConnectorItem, type ConnectorSend } from "../../lib/connectorsApi";
+import { connectorsApi, type ConnectorConnection, type ConnectorItem, type ConnectorSend, type SendReview } from "../../lib/connectorsApi";
 
 const CONNECTION_ID = "c0ffee00c0ffee00c0ffee00c0ffee00";
 const GRANT_ID = "grant-1234-abcd";
@@ -60,14 +60,15 @@ function fakeApi() {
     disconnect: vi.fn(async () => ({ message: "Disconnected. Seraph deleted its key.", provider_revoke: "revoked" })),
     createGrant: vi.fn(async () => ({ grant: reading().grants[0] })),
     revokeGrant: vi.fn(async () => ({ grant: reading().grants[0] })),
+    replaceGrants: vi.fn(async () => ({ grants: reading().grants })),
     cancelRead: vi.fn(async () => ({ read: { job_id: "r", capability_id: null, status: "cancelled", revision: 4, reason: null } })),
-    getSend: vi.fn(async () => ({ send: send(), review: { payload: { channel: "team", text: "Ship it on Friday." }, payload_digest: "e".repeat(64) } })),
+    getSend: vi.fn(async (): Promise<SendReview> => ({ send: send(), review: { payload: { channel: "team", text: "Ship it on Friday." }, payload_digest: "e".repeat(64) } })),
     approveShown: vi.fn(async () => ({})),
     send: vi.fn(async () => ({ send: send({ status: "succeeded" }) })),
     discard: vi.fn(async () => ({ send: send({ status: "cancelled" }) })),
     checkAgain: vi.fn(async () => ({ send: send() })),
     verdict: vi.fn(async () => ({ send: send() })),
-  } as unknown as typeof connectorsApi & Record<string, ReturnType<typeof vi.fn>>;
+  };
 }
 
 /** Everything outside the closed Details: what the operator sees without opening anything. */
@@ -146,10 +147,61 @@ describe("AccountsConnectorCard", () => {
     fireEvent.change(screen.getByLabelText(/Channels/), { target: { value: "#C1, C2" } });
     fireEvent.click(screen.getByLabelText("Seraph may read messages in these channels. It sends nothing."));
     fireEvent.click(allow);
-    await waitFor(() => expect(api.createGrant).toHaveBeenCalledTimes(2));
-    expect(api.createGrant).toHaveBeenCalledWith(CONNECTION_ID, { capability_id: "slack.messages.read",
-      expected_connection_revision: 2, selectors: { channel: ["C1", "C2"], how_far_back: 7 }, model_egress_allowed: false });
+    await waitFor(() => expect(api.replaceGrants).toHaveBeenCalledTimes(1));
+    expect(api.replaceGrants).toHaveBeenCalledWith(CONNECTION_ID, { expected_connection_revision: 2, grants: [
+      { capability_id: "slack.messages.read", selectors: { channel: ["C1", "C2"], how_far_back: 7 } },
+      { capability_id: "slack.message.observe", selectors: { channel: ["C1", "C2"] } },
+    ], replace: [], model_egress_allowed: false });
+    expect(api.createGrant).not.toHaveBeenCalled();
     expect(api.revokeGrant).not.toHaveBeenCalled();
+  });
+
+  it("changes what Seraph reads in one all-or-nothing request that names the grants it replaces", async () => {
+    const api = fakeApi();
+    api.replaceGrants.mockRejectedValueOnce(new Error("offline"));
+    render(<AccountsConnectorCard item={item({}, [reading()])} onChanged={() => {}} api={api} />);
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    fireEvent.change(screen.getByLabelText(/Channels/), { target: { value: "C9" } });
+    fireEvent.click(screen.getByLabelText("Seraph may read messages in these channels. It sends nothing."));
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(api.replaceGrants).toHaveBeenCalledTimes(1));
+    const body = (api.replaceGrants.mock.calls as unknown as Array<[string, { replace: unknown[] }]>)[0][1];
+    expect(body.replace).toEqual([{ grant_id: GRANT_ID, expected_revision: 1 }, { grant_id: "grant-2", expected_revision: 1 }]);
+    await screen.findByText("Seraph couldn't reach its backend. Nothing changed.");
+    expect(api.createGrant).not.toHaveBeenCalled();
+    expect(api.revokeGrant).not.toHaveBeenCalled();
+  });
+
+  it("lists every connection still holding a key, each with its own Disconnect", async () => {
+    const api = fakeApi();
+    const older = connection({ connection_id: "older-connection-id", state: "needs_reconnect", revision: 5 });
+    const newer = connection({ connection_id: "newer-connection-id", revision: 2 });
+    const { container } = render(<AccountsConnectorCard item={item({}, [older, newer])} onChanged={() => {}} api={api} />);
+    expect(screen.getByRole("status").textContent).toBe("Connected as nat@acme. Seraph can't read anything yet.");
+    const details = container.querySelector("details") as HTMLElement;
+    fireEvent.click(within(details).getByRole("button", { name: "Disconnect the older connection" }));
+    await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("older-connection-id", 5));
+    fireEvent.click(within(details).getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("newer-connection-id", 2));
+  });
+
+  it("always shows sends that need the operator and caps only the ended ones", () => {
+    const unknown = send({ job_id: "unknown-send", status: "unknown_external_effect", effect: "unknown", approval_status: "consumed" });
+    const dropped = Array.from({ length: 6 }, (_, index) => send({ job_id: `dropped-${index}`, status: "cancelled", reason: "connector_draft_discarded" }));
+    render(<AccountsConnectorCard item={item({}, [connection({ ...reading(), sends: [unknown, ...dropped] })])} onChanged={() => {}} api={fakeApi()} />);
+    expect(screen.getByText("Seraph can't tell if this was sent. It won't try again on its own.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "It was sent" })).toBeTruthy();
+    expect(screen.getAllByText("Not sent. You dropped this draft.")).toHaveLength(5);
+  });
+
+  it("shows an empty payload field as (none), never null", async () => {
+    const api = fakeApi();
+    api.getSend.mockResolvedValueOnce({ send: send(), review: { payload: { channel: "team", text: "Hi", thread_ts: null }, payload_digest: "e".repeat(64) } });
+    render(<AccountsConnectorCard item={item({}, [connection({ ...reading(), sends: [send()] })])} onChanged={() => {}} api={api} />);
+    fireEvent.click(screen.getByRole("button", { name: "Read it first" }));
+    const shown = await screen.findByLabelText("Exact message");
+    expect(within(shown).getByText("(none)")).toBeTruthy();
+    expect(shown.textContent).not.toContain("null");
   });
 
   it("shows the exact message before approving and approves the digest of what it showed", async () => {
@@ -179,8 +231,10 @@ describe("AccountsConnectorCard", () => {
   });
 
   it.each([
-    [{ status: "failed", effect: "not_sent", reason: "connector_refresh_failed" }, "Not sent. Slack stopped accepting Seraph's key, so nothing went out. Write the message again."],
-    [{ status: "failed", effect: "not_sent", reason: "connector_credential_revoked" }, "Not sent. Slack stopped accepting Seraph's key, so nothing went out. Write the message again."],
+    [{ status: "failed", effect: "not_sent", reason: "connector_needs_reconnect" }, "Not sent. Slack stopped accepting Seraph's key, so nothing went out. Write the message again."],
+    [{ status: "failed", effect: "not_sent", reason: "connector_refresh_failed" }, "Not sent. Seraph couldn't renew its access to Slack, so nothing went out."],
+    [{ status: "failed", effect: "not_sent", reason: "connector_connection_changed" }, "Not sent. The connection changed before it went out, so nothing went out."],
+    [{ status: "failed", effect: "not_sent", reason: "connector_credential_revoked" }, "Not sent. The connection was disconnected before it went out."],
     [{ status: "cancelled", effect: null, reason: "connector_draft_discarded" }, "Not sent. You dropped this draft."],
     [{ status: "cancelled", effect: "not_sent", reason: "connector_connection_revoked" }, "Not sent. Disconnecting cancelled it."],
     [{ status: "failed", effect: "rejected", reason: "connector_send_rejected" }, "Not sent. Slack refused it."],

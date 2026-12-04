@@ -28,6 +28,9 @@ describe("handleConnectorCallback", () => {
     const declined = setup("/connectors/callback", "?state=abc&error=access_denied");
     await handleConnectorCallback(declined.location, declined.history, declined.api as unknown as typeof connectorsApi);
     expect(declined.api.callback).toHaveBeenCalledWith({ state: "abc", error: "access_denied" });
+    const long = setup("/connectors/callback", "?state=abc&error=" + "e".repeat(400));
+    await handleConnectorCallback(long.location, long.history, long.api as unknown as typeof connectorsApi);
+    expect(long.api.callback).toHaveBeenCalledWith({ state: "abc", error: "e".repeat(256) });
     const other = setup("/", "?state=abc&code=x");
     expect(await handleConnectorCallback(other.location, other.history, other.api as unknown as typeof connectorsApi)).toBe(false);
     expect(other.api.callback).not.toHaveBeenCalled();

@@ -114,6 +114,9 @@ def test_a_send_must_declare_exact_approval_at_most_once_and_readback(change, ru
      "send_target_field_invalid"),
     # A payload field named like a selector says where the effect goes: it must be a target.
     (lambda c: c.update(payload_fields=["channel", "label", "text"]), "send_target_field_undeclared"),
+    # Review of #1411 (N1): an address-like field cannot carry the target under another name.
+    *[(lambda c, name=name: c.update(payload_fields=["channel", name, "text"]), "send_target_field_undeclared")
+      for name in ("recipient", "to", "cc", "bcc", "email", "user", "thread", "channel_id", "user_id")],
 ])
 def test_a_send_names_where_it_goes_with_the_readbacks_selector_names(change, rule):
     """Review of #1406: the grant check binds the send's target, so it cannot be skipped by naming."""

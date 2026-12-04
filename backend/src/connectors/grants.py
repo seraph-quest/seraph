@@ -185,6 +185,82 @@ async def revoke_grant(owner: ConnectorOwner, grant_id: str, *, expected_revisio
         return project(grant)
 
 
+async def replace_grants(owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str, *,
+                         expected_connection_revision: int, grants: list[Mapping[str, Any]],
+                         replace: list[Mapping[str, Any]], model_egress_allowed: bool = False) -> list[dict[str, Any]]:
+    """Revoke ``replace`` and create ``grants`` in one writer transaction: all of it or none (slice 5).
+
+    ``grants`` is a list of ``{capability_id, selectors}``; ``replace`` a list of
+    ``{grant_id, expected_revision}``, each an active grant of this connection
+    at that revision. Any refusal rolls the whole change back, so "Change" on
+    the Accounts card never leaves old and new grants active together. An
+    empty ``grants`` with a non-empty ``replace`` stops reading. Contacts nothing.
+    """
+    from src.db.engine import get_session
+    from src.db.models import ConnectorGrant
+    if type(model_egress_allowed) is not bool or not isinstance(grants, list) or not isinstance(replace, list):
+        raise ConnectorRefused("connector_grant_invalid")
+    if (not grants and not replace) or len(grants) > 16 or len(replace) > 64:
+        raise ConnectorRefused("connector_grant_invalid")
+    planned = []
+    for item in grants:
+        if not isinstance(item, Mapping) or set(item) != {"capability_id", "selectors"}:
+            raise ConnectorRefused("connector_grant_invalid")
+        capability = binding.manifest.capability(item["capability_id"]) if type(item["capability_id"]) is str else None
+        if capability is None or capability.kind != "read":
+            raise ConnectorRefused("connector_capability_not_readable")
+        planned.append((capability, canonical_selectors(capability, item["selectors"])))
+    revoking = []
+    for item in replace:
+        if (not isinstance(item, Mapping) or set(item) != {"grant_id", "expected_revision"}
+                or type(item["grant_id"]) is not str or type(item["expected_revision"]) is not int):
+            raise ConnectorRefused("connector_grant_invalid")
+        revoking.append((item["grant_id"], item["expected_revision"]))
+    async with get_session() as db:
+        await begin_write(db)
+        row = await load_row(db, connection_id)
+        code = refusal_for(row, owner, binding, expected_connection_revision)
+        if code is not None:
+            raise ConnectorRefused(code)
+        granted_scopes = set(json.loads(row.granted_scopes_json or "[]"))
+        for grant_id, expected in revoking:
+            grant = await load_grant(db, grant_id)
+            if (grant is None or grant.owner_principal_id != owner.principal_id
+                    or grant.connection_id != connection_id):
+                raise ConnectorRefused("connector_grant_not_found")
+            if grant.state != "active":
+                raise ConnectorRefused("connector_grant_revoked")
+            if grant.revision != expected:
+                raise ConnectorRefused("connector_grant_changed")
+            old = grant.revision
+            grant.state, grant.revision, grant.updated_at = "revoked", old + 1, now()
+            add_audit(db, "connector_grant_revoked", f"Connector {grant.connector_id}: read grant revoked",
+                      {"connector_id": grant.connector_id, "connection_id": connection_id, "grant_id": grant_id,
+                       "old_revision": old, "new_revision": grant.revision, "reason": "operator_replaced"},
+                      actor="operator", risk_level="low")
+        created = []
+        for capability, canonical in planned:
+            if granted_scopes and not set(capability.scopes) <= granted_scopes:
+                raise ConnectorRefused("connector_scope_not_granted")
+            grant = ConnectorGrant(owner_principal_id=owner.principal_id, owner_session_id=owner.session_id,
+                                   connector_id=binding.connector_id, connection_id=connection_id,
+                                   connection_revision=row.revision, capability_id=capability.capability_id,
+                                   selectors_json=selectors_json(canonical),
+                                   data_classes_json=json.dumps(list(capability.data_classes)),
+                                   model_egress_allowed=model_egress_allowed, state="active", revision=1,
+                                   created_at=now(), updated_at=now())
+            db.add(grant)
+            await db.flush()
+            add_audit(db, "connector_grant_created", f"Connector {binding.connector_id}: read grant created",
+                      {"connector_id": binding.connector_id, "connection_id": connection_id,
+                       "grant_id": grant.grant_id, "capability_id": capability.capability_id,
+                       "connection_revision": row.revision, "selector_names": sorted(canonical),
+                       "model_egress_allowed": model_egress_allowed, "replaces": [item[0] for item in revoking]},
+                      actor="operator", risk_level="low")
+            created.append(project(grant))
+        return created
+
+
 async def revoke_connection_grants_in(db: Any, connection_id: str) -> int:
     """Inside Disconnect's first transaction: every active grant on the connection goes to ``revoked``."""
     from sqlalchemy import select
@@ -208,5 +284,5 @@ async def list_grants(owner: ConnectorOwner, connection_id: str) -> list[dict[st
 
 
 __all__ = ["GrantSnapshot", "canonical_selectors", "create_grant", "grant_refusal", "list_grants", "load_grant",
-           "project", "revoke_connection_grants_in", "revoke_grant", "selectors_json", "snapshot",
+           "project", "replace_grants", "revoke_connection_grants_in", "revoke_grant", "selectors_json", "snapshot",
            "within"]

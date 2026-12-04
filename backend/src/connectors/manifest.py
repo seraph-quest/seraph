@@ -25,7 +25,8 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * a send or write names where its effect goes in ``target_fields``: payload
   fields named exactly like the item grant selectors of its readback (for
   example ``channel``), so the grant check binds the target. A payload field
-  named like an item selector must be a target field (S5, review of #1406);
+  named like an item selector, or like an address (``TARGET_LIKE_FIELDS``,
+  any ``*_id``), must be a target field (S5, reviews of #1406 and #1411);
 * free text is only ``display_name`` and each scope's ``why``, length-bounded,
   with no control, format (bidi override) or separator characters.
 
@@ -197,6 +198,15 @@ def manifest_digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Payload field names that usually say where a send goes (review of #1411): such a field is
+# refused unless it is a declared target, so a target can never hide under another name.
+TARGET_LIKE_FIELDS = frozenset({"recipient", "recipients", "to", "cc", "bcc", "email", "user", "thread"})
+
+
+def _target_like(name: str) -> bool:
+    return name in TARGET_LIKE_FIELDS or name.endswith("_id")
+
+
 def _fail(rule: str) -> None:
     raise ConnectorManifestInvalid(rule)
 
@@ -358,8 +368,10 @@ def validate_manifest(value: Any) -> ConnectorManifest:
                    for item in target_fields):
                 # A target is a payload field named like an item selector the readback's grant covers.
                 _fail("send_target_field_invalid")
-            if any(item in ITEM_GRANT_SELECTORS and item not in target_fields for item in payload_fields):
-                # A payload field named like a selector is where the effect goes: it must be a target.
+            if any((item in ITEM_GRANT_SELECTORS or _target_like(item)) and item not in target_fields
+                   for item in payload_fields):
+                # A payload field named like a selector or an address says where the effect goes:
+                # it must be a declared target (and so a selector the grant covers).
                 _fail("send_target_field_undeclared")
             read_fields = {"readback": readback, "payload_fields": payload_fields, "target_fields": target_fields}
         elif kind == "read":

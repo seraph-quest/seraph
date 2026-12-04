@@ -87,6 +87,11 @@ export function sendConsent(item: ConnectorItem, send: ConnectorSend, payload: R
   return target ? `Send this exact message to ${target}? It goes once.` : "Send this exact message? It goes once.";
 }
 
+/** Every connection still holding something (a key, grants, drafts): each keeps its own Disconnect. */
+export function liveConnections(item: ConnectorItem): ConnectorConnection[] {
+  return item.connections.filter((value) => value.state !== "revoked");
+}
+
 /** The connection the card describes: the newest one still in use, else the newest ended one. */
 export function currentConnection(item: ConnectorItem): ConnectorConnection | null {
   const newest = [...item.connections].reverse();
@@ -151,10 +156,8 @@ export function cardView(item: ConnectorItem): CardView {
   }
 }
 
-const KEY_REASONS = new Set([
-  "connector_credential_revoked", "connector_refresh_failed", "connector_connection_changed",
-  "connector_token_response_invalid", "connector_send_rejected_unauthorized",
-]);
+/** The provider stopped accepting Seraph's key: a new draft is needed after reconnecting. */
+const KEY_REASONS = new Set(["connector_needs_reconnect", "connector_token_response_invalid"]);
 
 /** One plain line for a send; `needs` says which controls it offers. */
 export function sendLine(item: ConnectorItem, send: ConnectorSend): { text: string; needs: "review" | "send" | "unknown" | null } {
@@ -175,6 +178,15 @@ export function sendLine(item: ConnectorItem, send: ConnectorSend): { text: stri
   if (send.reason === "connector_send_operator_not_sent") return { text: "Not sent. You checked.", needs: null };
   if (send.reason && KEY_REASONS.has(send.reason)) {
     return { text: `Not sent. ${name} stopped accepting Seraph's key, so nothing went out. Write the message again.`, needs: null };
+  }
+  if (send.reason === "connector_refresh_failed") {
+    return { text: `Not sent. Seraph couldn't renew its access to ${name}, so nothing went out.`, needs: null };
+  }
+  if (send.reason === "connector_connection_changed") {
+    return { text: "Not sent. The connection changed before it went out, so nothing went out.", needs: null };
+  }
+  if (send.reason === "connector_credential_revoked") {
+    return { text: "Not sent. The connection was disconnected before it went out.", needs: null };
   }
   return { text: "Not sent. Nothing left Seraph.", needs: null };
 }

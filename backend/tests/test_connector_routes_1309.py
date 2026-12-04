@@ -351,3 +351,132 @@ async def test_another_owners_send_is_not_found(client, composed, api, sender):
     async with get_session() as db:
         assert (await db.execute(text("SELECT count(*) FROM approval_requests"))).scalar_one() == 0
         assert (await db.execute(select(func.count()).select_from(ApprovalRequest))).scalar_one() == 0
+
+
+# ------------------------------------------------------------------ review of #1411
+
+async def _keys(connection_id: str) -> int:
+    async with get_session() as db:
+        return (await db.execute(text("SELECT count(*) FROM secrets WHERE key LIKE :prefix"),
+                                 {"prefix": f"connector/test_connector/{connection_id}/%"})).scalar_one()
+
+
+async def test_a_reconnect_fully_disconnects_the_older_connection_to_the_same_account(client, composed, api, sender):
+    """B1: the old row's keys, grants, drafts and evidence text never outlive a reconnect."""
+    old = await _connect(client)
+    grant = await _grant(client, old)
+    draft = await _draft(client, old, grant)
+    assert await _keys(old["connection_id"]) >= 2  # its tokens and its evidence key
+    new = await _connect(client)
+    assert new["connection_id"] != old["connection_id"] and new["state"] == "ready"
+    listed = {value["connection_id"]: value for value in (await _connector(client))["connections"]}
+    retired = listed[old["connection_id"]]
+    assert retired["state"] == "revoked" and [g["state"] for g in retired["grants"]] == ["revoked"]
+    assert listed[new["connection_id"]]["state"] == "ready"
+    assert await _keys(old["connection_id"]) == 0 and await _keys(new["connection_id"]) >= 1
+    send = (await client.get(f"/api/connectors/sends/{draft['job_id']}")).json()["send"]
+    assert (send["status"], send["approval_status"]) == ("cancelled", "denied")
+    async with get_session() as db:
+        actors = (await db.execute(select(AuditEvent.actor).where(
+            AuditEvent.event_type == "connector_connection_revoked"))).scalars().all()
+    assert actors == ["operator_reconnect"]
+
+
+async def test_change_replaces_grants_all_or_nothing(client, composed, api):
+    """S3: a refused replacement leaves the old grants exactly as they were and adds none."""
+    connection = await _connect(client)
+    old = await _grant(client, connection, capability=OBSERVE, selectors={"channel": ["C1"]})
+    calls = len(api.calls)
+    url = f"/api/connectors/connections/{connection['connection_id']}/grants/replace"
+    new_grants = [{"capability_id": OBSERVE, "selectors": {"channel": ["C2"]}},
+                  {"capability_id": READ, "selectors": {"channel": ["C2"], "how_far_back": 7}}]
+    stale = await client.post(url, json={"expected_connection_revision": connection["revision"], "grants": new_grants,
+                                         "replace": [{"grant_id": old["grant_id"], "expected_revision": 9}]},
+                              headers=ORIGIN)
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "connector_grant_changed"
+    bad = await client.post(url, json={"expected_connection_revision": connection["revision"],
+                                       "grants": [*new_grants, {"capability_id": OBSERVE, "selectors": {}}],
+                                       "replace": [{"grant_id": old["grant_id"], "expected_revision": 1}]},
+                            headers=ORIGIN)
+    assert bad.status_code == 409 and bad.json()["detail"]["code"] == "connector_selectors_invalid"
+    (listed,) = (await _connector(client))["connections"]
+    assert [(g["grant_id"], g["state"]) for g in listed["grants"]] == [(old["grant_id"], "active")]
+    done = await client.post(url, json={"expected_connection_revision": connection["revision"], "grants": new_grants,
+                                        "replace": [{"grant_id": old["grant_id"], "expected_revision": 1}]},
+                             headers=ORIGIN)
+    assert done.status_code == 200 and len(done.json()["grants"]) == 2
+    (listed,) = (await _connector(client))["connections"]
+    assert sorted(g["state"] for g in listed["grants"]) == ["active", "active", "revoked"]
+    stop = await client.post(url, json={"expected_connection_revision": connection["revision"], "grants": [],
+                                        "replace": [{"grant_id": g["grant_id"], "expected_revision": g["revision"]}
+                                                    for g in done.json()["grants"]]}, headers=ORIGIN)
+    assert stop.status_code == 200 and stop.json()["grants"] == []
+    (listed,) = (await _connector(client))["connections"]
+    assert {g["state"] for g in listed["grants"]} == {"revoked"} and len(api.calls) == calls  # contacts nothing
+
+
+@pytest.mark.parametrize("text_value", ["Ship it‮ on Friday", "Ship​ it", "Ship\x07 it", "Ship it"])
+async def test_a_draft_with_hidden_characters_is_refused(client, composed, api, text_value):
+    """S4: the operator sees exactly what is sent; bidi overrides, zero-width and control characters are refused."""
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    response = await client.post(f"/api/connectors/connections/{connection['connection_id']}/drafts", json={
+        "capability_id": DRAFT, "grant_id": grant["grant_id"], "expected_connection_revision": connection["revision"],
+        "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
+        "request_key": "hidden"}, headers=ORIGIN)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
+    fine = await _draft(client, connection, grant, key="lines", text="Line one\nLine two\twith a tab")
+    assert fine["status"] == "accepted"
+
+
+async def test_another_session_of_the_owner_can_settle_an_unknown_send_but_not_send(client, composed, api, sender):
+    """N3: a send whose outcome is unknown is never stranded by a new sign-in; sending stays session-bound."""
+    from src.connectors.sender import draft_payload, list_sends, record_send_verdict, send_draft, send_status
+    from src.connectors.sdk import ConnectorRefused
+    from src.connectors.store import ConnectorOwner
+    send = await _unknown_send(client, api, sender)
+    other = ConnectorOwner("operator:test-bypass", "a-later-sign-in")
+    stranger = ConnectorOwner("operator:someone-else", "a-later-sign-in")
+    assert [item["job_id"] for item in await list_sends(other, send["connection_id"])] == [send["job_id"]]
+    assert await list_sends(stranger, send["connection_id"]) == []
+    with pytest.raises(ConnectorRefused):
+        await send_status(stranger, send["job_id"])
+    with pytest.raises(ConnectorRefused) as caught:
+        await draft_payload(other, send["job_id"])
+    assert caught.value.code == "connector_send_not_found"
+    with pytest.raises(ConnectorRefused):
+        await send_draft(other, "test_connector", send["job_id"], provider=sender, transport=api,
+                         endpoints=_endpoints("http://localhost:3001/connectors/callback"))
+    outcome = await record_send_verdict(other, send["job_id"], "not_sent", expected_revision=send["revision"])
+    assert (outcome.status, outcome.effect) == ("failed", "not_sent") and api.count("POST") == 1
+
+
+async def test_disconnect_works_when_the_connector_is_no_longer_composed(client, composed, api, monkeypatch):
+    """N4: the local cut needs no binding; only the provider-side revoke is skipped, and the card says so."""
+    connection = await _connect(client)
+    await _grant(client, connection)
+    monkeypatch.setattr("src.connectors.manifest.CONNECTOR_PROVIDERS", MappingProxyType({}))
+    items = (await client.get("/api/connectors")).json()["connectors"]
+    assert [(item["connector_id"], item["available"]) for item in items] == [("test_connector", False)]
+    calls = len(api.calls)
+    response = await client.post(f"/api/connectors/connections/{connection['connection_id']}/disconnect",
+                                 json={"expected_revision": connection["revision"]}, headers=ORIGIN)
+    assert response.status_code == 200, response.text
+    assert response.json()["provider_revoke"] == "not_attempted"
+    assert response.json()["message"] == ("Seraph deleted its key. test_connector may still list the app. "
+                                          "Remove it in test_connector.")
+    assert len(api.calls) == calls and await _keys(connection["connection_id"]) == 0
+    (item,) = (await client.get("/api/connectors")).json()["connectors"]
+    (listed,) = item["connections"]
+    assert listed["state"] == "revoked" and {g["state"] for g in listed["grants"]} == {"revoked"}
+
+
+async def test_a_new_sign_in_without_an_account_label_never_cuts_another_connection(client, composed, api, monkeypatch,
+                                                                                     sender):
+    """B1: Seraph cuts an older connection only when it can tell it is the same account."""
+    monkeypatch.setattr("src.connectors.runtime.CONNECTOR_RUNTIMES", MappingProxyType({"test_connector": (
+        ConnectorRuntimeEntry(provider=lambda: sender, endpoints=_endpoints, transport=lambda: api))}))
+    first = await _connect(client)
+    second = await _connect(client)
+    states = {value["connection_id"]: value["state"] for value in (await _connector(client))["connections"]}
+    assert states == {first["connection_id"]: "ready", second["connection_id"]: "ready"}

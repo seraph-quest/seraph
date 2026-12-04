@@ -78,6 +78,23 @@ class GrantBody(_Strict):
     model_egress_allowed: bool = False
 
 
+class GrantChoice(_Strict):
+    capability_id: str = Field(min_length=1, max_length=128)
+    selectors: dict[str, Any]
+
+
+class GrantReplaced(_Strict):
+    grant_id: str = Field(min_length=1, max_length=128)
+    expected_revision: int = Field(ge=1)
+
+
+class ReplaceGrantsBody(_Strict):
+    expected_connection_revision: int = Field(ge=1)
+    grants: list[GrantChoice] = Field(max_length=16)
+    replace: list[GrantReplaced] = Field(max_length=64)
+    model_egress_allowed: bool = False
+
+
 class ReadBody(_Strict):
     capability_id: str = Field(min_length=1, max_length=128)
     grant_id: str = Field(min_length=1, max_length=128)
@@ -192,6 +209,14 @@ async def list_connectors(request: Request):
         item["connections"] = [await _connection_view(owner, value) for value in connections
                                if value["connector_id"] == connector_id]
         items.append(item)
+    # Connections of a connector that is no longer reviewed still show, so they can be disconnected.
+    for connector_id in sorted({value["connector_id"] for value in connections} - set(_manifest.CONNECTOR_PROVIDERS)):
+        items.append({"connector_id": connector_id, "enabled": False, "profile_row": None, "runtime": False,
+                      "available": False, "unavailable_reason": "connector_provider_not_composed",
+                      "display_name": connector_id, "auth_methods": [], "scopes": [], "data_classes": [],
+                      "capabilities": [],
+                      "connections": [await _connection_view(owner, value) for value in connections
+                                      if value["connector_id"] == connector_id]})
     return {"connectors": items}
 
 
@@ -266,8 +291,12 @@ async def disconnect(connection_id: str, body: RevisionBody, request: Request):
     try:
         connection = await _owned_connection(owner, connection_id)
         connector_id = connection["connector_id"]
-        binding = _binding(connector_id, require_enabled=False)
-        entry = _runtime.CONNECTOR_RUNTIMES.get(connector_id)
+        try:
+            binding = _binding(connector_id, require_enabled=False)
+        except ConnectorRefused:
+            # The local cut needs no binding; only the provider-side revoke is skipped (and said so).
+            binding = None
+        entry = _runtime.CONNECTOR_RUNTIMES.get(connector_id) if binding is not None else None
         endpoints, transport = None, _runtime.no_transport
         if entry is not None:
             transport = entry.transport()
@@ -297,6 +326,22 @@ async def create_grant(connection_id: str, body: GrantBody, request: Request):
             model_egress_allowed=body.model_egress_allowed)}
     except ConnectorRefused as refused:
         raise _refused(refused) from None
+
+
+@router.post("/connectors/connections/{connection_id}/grants/replace")
+async def replace_grants(connection_id: str, body: ReplaceGrantsBody, request: Request):
+    """Change what Seraph may read in one transaction: the old grants end and the new ones start together."""
+    owner = _owner(request)
+    try:
+        connection = await _owned_connection(owner, connection_id)
+        binding = _binding(connection["connector_id"])
+        grants = await _grants.replace_grants(
+            owner, binding, connection_id, expected_connection_revision=body.expected_connection_revision,
+            grants=[item.model_dump() for item in body.grants], replace=[item.model_dump() for item in body.replace],
+            model_egress_allowed=body.model_egress_allowed)
+    except ConnectorRefused as refused:
+        raise _refused(refused) from None
+    return {"grants": grants}
 
 
 @router.post("/connectors/grants/{grant_id}/revoke")
@@ -372,8 +417,13 @@ async def get_send(job_id: str, request: Request):
         send = await _sender.send_status(owner, job_id)
         view = None
         if send["status"] == "accepted" and send["approval_status"] == "pending":
-            shown = await _sender.draft_payload(owner, job_id)
-            view = {"payload": dict(shown.payload), "payload_digest": shown.payload_digest}
+            try:
+                # Approving stays with the session that drafted it; another session sees the state only.
+                shown = await _sender.draft_payload(owner, job_id)
+                view = {"payload": dict(shown.payload), "payload_digest": shown.payload_digest}
+            except ConnectorRefused as refused:
+                if refused.code != "connector_send_not_found":
+                    raise
     except ConnectorRefused as refused:
         raise _refused(refused) from None
     return {"send": send, "review": view}

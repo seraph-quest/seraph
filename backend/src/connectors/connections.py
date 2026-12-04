@@ -308,7 +308,44 @@ async def finish_connect(owner: ConnectorOwner, binding: ConnectorBinding, endpo
         # Cancelled or disconnected while the code was being exchanged: nothing stays.
         await _delete_keys(owner, prefix)
         raise ConnectorRefused("connector_connection_changed")
+    await _retire_superseded(owner, binding, connection_id, label, transport=transport, endpoints=endpoints)
     return projected
+
+
+async def _retire_superseded(owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str, label: str, *,
+                             transport: ConnectorTransport, endpoints: OAuthEndpoints) -> list[str]:
+    """A reconnect replaces the owner's older connection to the same connector and account (slice 5).
+
+    Each older ``ready`` or ``needs_reconnect`` connection with the same
+    (non-empty) account label goes through the full Disconnect: its grants are revoked,
+    drafts and queued sends cancelled, vault keys (the evidence key too)
+    deleted and evidence text purged, so nothing outlives the reconnect. A
+    failure here never undoes the new connection; the old one stays listed
+    with its own Disconnect.
+    """
+    from sqlalchemy import select
+    from src.db.engine import get_session
+    from src.db.models import ConnectorConnection
+    if not label:
+        # Without an account label Seraph cannot tell it is the same account; another account's
+        # connection is never cut. The card lists every live connection with its own Disconnect.
+        return []
+    async with get_session() as db:
+        rows = (await db.execute(select(ConnectorConnection).where(
+            ConnectorConnection.owner_principal_id == owner.principal_id,
+            ConnectorConnection.connector_id == binding.connector_id,
+            ConnectorConnection.connection_id != connection_id,
+            ConnectorConnection.state.in_(("ready", "needs_reconnect"))))).scalars().all()
+        older = [(row.connection_id, row.revision) for row in rows if (row.account_label or "") == label]
+    retired = []
+    for old_id, revision in older:
+        try:
+            await disconnect(owner, binding, old_id, expected_revision=revision, transport=transport,
+                             endpoints=endpoints, actor="operator_reconnect")
+            retired.append(old_id)
+        except Exception:  # noqa: BLE001 - the new connection stands; the old one keeps its own Disconnect
+            logger.warning("Could not retire the superseded connector connection %s", old_id, exc_info=True)
+    return retired
 
 
 async def cancel_connect(owner: ConnectorOwner, connection_id: str) -> dict[str, Any]:
@@ -348,24 +385,35 @@ def _disconnect_message(display_name: str, outcome: str, revoke_supported: bool)
     return "Disconnected. Seraph deleted its key."
 
 
-async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str, *,
+async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding | None, connection_id: str, *,
                      expected_revision: int, transport: ConnectorTransport,
-                     endpoints: OAuthEndpoints | None = None, actor: str = "operator") -> DisconnectReceipt:
+                     endpoints: OAuthEndpoints | None = None, actor: str = "operator",
+                     display_name: str | None = None) -> DisconnectReceipt:
     """Revoke one connection; effective at the first commit. Never gated by any seam.
 
     Every call, including one on an already ``revoked`` connection, deletes
     whatever vault keys still sit under it, so a key written by a refresh that
     raced a Disconnect cannot outlive it.
+
+    The local cut (revoke grants, cancel drafts and queued sends, delete the
+    vault keys including the evidence key, purge evidence text) needs no
+    binding (slice 5): ``binding=None`` disconnects a connection whose
+    connector is no longer composed or whose manifest changed. Only the
+    provider-side revoke needs the binding; without it that step is skipped
+    and the receipt says the provider may still list the app.
     """
     from src.db.engine import get_session
     from src.vault.repository import vault_repository
     async with get_session() as db:
         await begin_write(db)
         row = await load_row(db, connection_id)
-        if not owned(row, owner) or row.connector_id != binding.connector_id:
+        if not owned(row, owner) or (binding is not None and row.connector_id != binding.connector_id):
             raise ConnectorRefused("connector_connection_not_found")
-        method = binding.manifest.auth_method(row.auth_method)
+        method = None if binding is None else binding.manifest.auth_method(row.auth_method)
         supported = method is not None and method.revoke_supported
+        # Without a binding Seraph cannot tell whether the provider supports a revoke: say it may still list the app.
+        unsure = binding is None
+        shown_name = binding.manifest.display_name if binding is not None else (display_name or row.connector_id)
         prefix, revision = row.vault_secret_key, row.revision
         finished = row.state == "revoked"
         provider_token = None
@@ -397,13 +445,15 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
         await _delete_keys(owner, prefix)
         await purge_connection(connection_id)
         return DisconnectReceipt(connection_id, "revoked", revision, recorded,
-                                 _disconnect_message(binding.manifest.display_name, recorded, supported))
+                                 _disconnect_message(shown_name, recorded, supported or unsure))
     # 2. The vault keys go before anything else can fail.
     await _delete_keys(owner, prefix)
     # 3. Evidence text goes; provenance and digests stay.
     purged = await purge_connection(connection_id)
     # 4. One provider-side revoke, when the manifest supports it.
-    if not supported:
+    if unsure:
+        outcome = "not_attempted"
+    elif not supported:
         outcome = "not_supported"
     elif endpoints is None or endpoints.revoke_url is None or provider_token is None:
         outcome = "not_attempted"  # no revoke URL given, or a resumed Disconnect after its vault delete
@@ -417,7 +467,7 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
             if isinstance(response, ConnectorResponse) and 200 <= response.status < 300:
                 outcome = "revoked"
         except Exception:  # noqa: BLE001 - one call; the local cut does not depend on it
-            logger.info("Provider-side revoke for connector %s did not succeed", binding.connector_id)
+            logger.info("Provider-side revoke for connector %s did not succeed", shown_name)
     provider_token = None
     # 5. Complete.
     async with get_session() as db:
@@ -431,7 +481,7 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
                                     evidence_purged=purged), actor=actor)
         revision, outcome = row.revision, row.provider_revoke or outcome
     return DisconnectReceipt(connection_id, "revoked", revision, outcome,
-                             _disconnect_message(binding.manifest.display_name, outcome, supported))
+                             _disconnect_message(shown_name, outcome, supported or unsure))
 
 
 # ------------------------------------------------------------------ adoption

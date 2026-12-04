@@ -3036,6 +3036,33 @@ the operator until one is (Slack is #1310).
   selector must be one (`send_target_field_undeclared`). Every target field
   must be present in the draft's payload and inside the grant
   (`connector_payload_outside_grant`), at draft and again at send admission.
+- **Reconnect retires the older connection:** when a new sign-in finishes,
+  every older `ready` or `needs_reconnect` connection of the same owner,
+  connector and account (the provider's account label; with no label Seraph
+  cannot tell, so it cuts nothing) goes through the full Disconnect (actor
+  `operator_reconnect`): grants revoked, drafts and queued sends cancelled,
+  vault keys including the evidence key deleted, evidence text purged. A
+  failure there never undoes the new connection; the card lists every
+  connection still holding something, each with its own Disconnect.
+- **Disconnect needs no binding:** the local cut runs even when the connector
+  is no longer composed or its manifest changed (its connections still show
+  on the card); only the provider-side revoke is skipped, and the receipt
+  says the provider may still list the app.
+- **Change is all or nothing:**
+  `POST /api/connectors/connections/{id}/grants/replace` revokes the named
+  grants (each active at its revision) and creates the new ones in one writer
+  transaction; any refusal changes nothing. With no new grants it stops
+  reading.
+- **Nothing hidden in a payload:** a draft whose payload strings carry
+  control, format (bidi override, zero-width), separator, surrogate, private
+  use or unassigned characters is refused (`connector_draft_invalid`); line
+  breaks and tabs are allowed. Address-like payload field names (`recipient`,
+  `to`, `cc`, `bcc`, `email`, `user`, `thread`, any `*_id`) must be declared
+  targets, which a manifest cannot do, so they are refused.
+- **Unknown sends follow the owner:** listing a send, its state, "check
+  again" and the verdict work from any session of the same principal, so a
+  new sign-in never strands an unknown send. Reading the payload to approve
+  it, approving, sending and discarding stay bound to the drafting session.
 - **Accounts card** (`AccountsConnectorCard.tsx`, the #1280 pattern): a status
   line and at most one button above the fold, the §6 copy: "Not connected." /
   **Connect Slack**; "Connected as nat@acme. Seraph can't read anything

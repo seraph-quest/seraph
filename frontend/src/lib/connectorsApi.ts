@@ -62,7 +62,8 @@ export interface ConnectorItem {
   connector_id: string;
   display_name: string;
   enabled: boolean;
-  profile_row: string;
+  /** Null when the connector is no longer reviewed (its connections still show, to disconnect). */
+  profile_row: string | null;
   runtime: boolean;
   available: boolean;
   unavailable_reason: string | null;
@@ -109,6 +110,9 @@ export const connectorsApi = {
     post<{ message: string; provider_revoke: string }>(`/api/connectors/connections/${enc(connectionId)}/disconnect`, { expected_revision: expectedRevision }),
   createGrant: (connectionId: string, body: { capability_id: string; expected_connection_revision: number; selectors: Record<string, unknown>; model_egress_allowed: boolean }) =>
     post<{ grant: ConnectorGrant }>(`/api/connectors/connections/${enc(connectionId)}/grants`, body),
+  /** All or nothing: the listed grants end and the new ones start in one transaction. */
+  replaceGrants: (connectionId: string, body: { expected_connection_revision: number; grants: { capability_id: string; selectors: Record<string, unknown> }[]; replace: { grant_id: string; expected_revision: number }[]; model_egress_allowed: boolean }) =>
+    post<{ grants: ConnectorGrant[] }>(`/api/connectors/connections/${enc(connectionId)}/grants/replace`, body),
   revokeGrant: (grantId: string, expectedRevision: number) =>
     post<{ grant: ConnectorGrant }>(`/api/connectors/grants/${enc(grantId)}/revoke`, { expected_revision: expectedRevision }),
   cancelRead: (jobId: string) => post<{ read: ConnectorRead }>(`/api/connectors/reads/${enc(jobId)}/cancel`),

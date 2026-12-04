@@ -9,9 +9,9 @@ title: "ADR-039: Agent session network"
 (operator decisions of 2026-10-16 and the approval of all fourteen
 recommended answers of design v2 on that issue), effective on the
 independently reviewed merge to `develop`. [Development Status](../STATUS.md)
-owns what is shipped. This ADR lands in slices: slice 1 (the private session
-network, no internet) is described as built; slices 2 (internet through
-`pasta`) and 3 (the operator allow-list) are the accepted target.
+owns what is shipped. This ADR lands in slices: slices 1 (the private
+session network) and 2 (internet through `pasta`) are described as built;
+slice 3 (the operator allow-list) is the accepted target.
 
 **Decision class:** Target architecture
 
@@ -113,14 +113,99 @@ the guard's spec is bound to the inode of the agent network's namespace
 The guard requires `/proc/self/ns/net` to be exactly that namespace, so a
 launch that ended up in another session's network, or in none (the host's),
 stops as `agent_network_mismatch:netns` before the command runs. It then
-checks which interfaces are up (`IFF_UP`) and requires exactly `lo` in this
-slice (`lo` plus the `pasta` interface in slice 2); anything else stops the
-launch as `agent_network_mismatch:interfaces_up:<names>`.
+checks which interfaces are up (`IFF_UP`) and requires exactly `lo`, or `lo`
+plus pasta's interface `seraph0` when the posture has internet; anything else
+stops the launch as `agent_network_mismatch:interfaces_up:<names>`.
 
 Each network keeps the commands launched into it as members. The list is
 pruned of exited commands at every fork with a check that never reaps
 (`waitid(WNOWAIT)`): each leader belongs to its owner, whose verified stop
 relies on an unreaped PID.
+
+### Internet through pasta (slice 2)
+
+When the host has `pasta` (package `passt`), `ip` (`iproute2`) and a usable
+`/dev/net/tun`, every agent network gets internet. Seraph never runs `sudo`,
+never creates host interfaces and never changes host firewall or sysctl
+settings.
+
+- **pasta** is started for each network right after its anchor, from the
+  same thread, through `process_limit_bootstrap --parent-death-signal`
+  (`PR_SET_PDEATHSIG` before exec), with fixed flags and no agent input:
+
+  ```
+  pasta --foreground --quiet -4 --config-net --no-dhcp --no-map-gw
+        -t none -u none -T none -U none -I seraph0
+        -a 192.0.2.2 -n 24 -g 192.0.2.1 --dns-forward 192.0.2.53
+        --userns /proc/self/fd/<userns> --netns /proc/self/fd/<netns>
+  ```
+
+  `-t/-u none`: nothing on the host reaches into the agent network.
+  `-T/-U none`: the agent network's `127.0.0.1` never reaches host loopback.
+  `--no-map-gw`: the gateway is not host loopback. The TEST-NET-1 address
+  means the namespace never holds a host address, so no host-LAN connected
+  route can shadow the blocked ranges. `-I seraph0` names the interface so the
+  guard can require exactly it (an addition to the design's flag list).
+- **Blocked routes.** A fixed setup helper, the bootstrap joined to the
+  anchor (`--join-netns`, then `--network-setup`), keeps only `CAP_NET_ADMIN`
+  (inheritable, ambient, every other capability dropped from the bounding
+  set) in the anchor's user namespace and execs `ip -batch -` on input Seraph
+  generates. It adds `prohibit` routes for `0.0.0.0/8`, `10.0.0.0/8`,
+  `100.64.0.0/10`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`,
+  `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`, and one
+  for each of the host's own local IPv4 routes those do not cover (read from
+  the kernel's local table, `/proc/self/net/fib_trie`: every `/<n> host
+  LOCAL` entry, so an interface address is a `/32` and an AnyIP local route
+  its whole prefix). `127.0.0.0/8` needs none: it is the agent's own `lo`.
+  **IPv4 only:** the helper also turns IPv6 off (`disable_ipv6`) for new
+  interfaces and for `seraph0`, and prohibits `::/0` when the kernel has
+  IPv6, so no link-local or other IPv6 path leaves the namespace;
+  v4-mapped IPv6 addresses go through the IPv4 routes above. A blocked connect fails at once with `EACCES`;
+  the routes also defeat DNS rebinding. Only the helper can change them: a
+  command's capabilities are in a child user namespace.
+- **Host addresses per launch.** At each launch (on the launcher thread) the
+  host's addresses are re-read; the routes change (`route replace` / `route
+  del`) only when the list really changed. A failed update marks the network
+  broken, so it is rebuilt when nothing runs in it and refused with
+  `agent_network_lost` otherwise; it is never used with unproven routes.
+- **Readiness without a clock.** The helper subscribes to rtnetlink link,
+  address and route events, then waits until `seraph0` is up with the
+  default route, and reports `link_ready` before its `ip -batch`. Seraph
+  waits on the helper's stdout (EOF when the helper and `ip` are gone) and on
+  pasta's pidfd, whichever comes first. A workspace fence or the session's
+  teardown that begins during the wait ends it (the setup re-reads that
+  state as a startup does): the launch then fails with `agent_network_failed`
+  and the fence proceeds.
+- **pasta's stderr** is an anonymous file bounded by its `RLIMIT_FSIZE`;
+  the bootstrap keeps `SIGXFSZ` ignored for pasta (`--ignore-sigxfsz`), so
+  a write past the bound fails instead of killing pasta.
+- **The probe's wait** for a probe network's interface also ends on the
+  launch fence (held by workspace fences and shutdown); the probe then
+  reports `probe_failed` and caches nothing.
+- **DNS.** Each sandbox gets its own `resolv.conf` (bwrap `--ro-bind-data` at
+  the resolved target of the host's `/etc/resolv.conf`, whose directory is
+  created in the sandbox root when it lies outside `/etc` and `/usr`, as for
+  systemd-resolved's stub file) naming `192.0.2.53`. pasta forwards only DNS
+  sent there to the host's configured resolver, including one on host
+  loopback. Without internet the file names no server, so lookups fail at
+  once.
+- **No pasta.** The probe checks, in order: pasta present in system
+  directories, every flag above in `pasta --help`, `ip` present, and
+  `/dev/net/tun` opening; then a real attach to a probe anchor whose joined
+  run must see `lo` and `seraph0` up and cloud metadata and the host's own
+  addresses refused with `EACCES`. A failure gives the typed reason
+  `agent_egress_unavailable:pasta_missing`, `pasta_unsupported`,
+  `iproute_missing`, `tun_unavailable`, `pasta_denied` (pasta exited at
+  attach; `tun_unavailable` when its message names the tun device) or
+  `probe_failed` (pasta ran but the interface or routes did not hold; an
+  addition to the design's table), and the network is probed again without
+  internet. Commands then run in the private network with no internet;
+  never the host network. A network created later that fails on its internet
+  side fails the launch with `agent_network_failed` and clears the cached
+  probe, which decides again.
+- **Posture change.** A network built for another egress than the current
+  posture is never reused: it is replaced when nothing runs in it, and the
+  launch is refused with `agent_network_changed` while something still does.
 
 ### Lifecycle
 
@@ -128,19 +213,20 @@ There is no on-disk state and no timer.
 
 | Event | What happens |
 | --- | --- |
-| First launch of a session (or of the unscoped partition) | The anchor is created, then the command is forked joined to it. |
+| First launch of a session (or of the unscoped partition) | The anchor is created (and, with internet, pasta and the blocked routes), then the command is forked joined to it. |
 | A command ends: `run_command` returned, a `start_process` launch finished, or a background process was stopped and unregistered | If none of the network's commands still runs and the session has no registered background process, the network is released (stopped as at teardown, with the same `stopped` or `unknown` result, logged when unproven). This runs on the launcher thread, so a launch either forked first (its command keeps the network) or comes after and gets a fresh network; it never forks into a released one. So a session holds an anchor (three host processes and five backend descriptors) only while it uses it, never for the backend's whole life. A background process that exited on its own stays registered until it is stopped, and keeps its network until then. |
-| Session teardown (`stop_processes_for_session`) | The session's processes are stopped and reaped (as before), then the anchor is stopped by identity: the anchor is killed and reaped, its namespace init gets `SIGKILL` through the pidfd, and the wait ends when the kernel reports the init gone on that pidfd. The receipt gains `agent_network: stopped`, `unknown` or `none`; `unknown` fails a fail-closed session delete, as an unknown process stop does. No network is created for a session whose teardown has begun. |
+| Session teardown (`stop_processes_for_session`) | The session's processes are stopped and reaped (as before), then pasta is killed and reaped (with internet) and the anchor is stopped by identity: the anchor is killed and reaped, its namespace init gets `SIGKILL` through the pidfd, and the wait ends when the kernel reports the init gone on that pidfd. The receipt gains `agent_network: stopped`, `unknown` or `none`; `unknown` fails a fail-closed session delete, as an unknown process stop does. No network is created for a session whose teardown has begun. |
 | Workspace fence (restore, recovery, rollback) and backend shutdown | After `stop_all_processes()` stops every process, every agent network is stopped. An unproven stop counts as `unknown` in the receipt, so a strict restore refuses. No network is created while launches are blocked, because creation runs under the launch ticket. |
-| Backend crash or kill | The anchors die with the launcher thread (`--die-with-parent`), and so do the commands (ADR-038). A namespace vanishes with its last member. A restart has no networks; they are created on demand. |
-| Anchor died while the backend runs | Seen at the network's next launch (the held `Popen` and pidfd; no watcher, no clock). If nothing launched into it still runs, it is released and rebuilt silently. If something still runs, the launch is refused with `process_isolation_unavailable:agent_network_lost` and the remedy "stop this session's background processes, then run the command again". Seraph never stops those processes on its own. |
+| Backend crash or kill | The anchors and pasta die with the launcher thread (`PR_SET_PDEATHSIG` armed by the bootstrap, and `--die-with-parent`), and so do the commands (ADR-038). A namespace vanishes with its last member. A restart has no networks; they are created on demand. |
+| Anchor or pasta died while the backend runs | Seen at the network's next launch (the held `Popen`s and pidfds; no watcher, no clock). If nothing launched into it still runs, it is released and rebuilt silently. If something still runs, the launch is refused with `process_isolation_unavailable:agent_network_lost` and the remedy "stop this session's background processes, then run the command again". Seraph never stops those processes on its own. |
 
 ### Probe and posture
 
 - The host probe runs its fixed check twice: in a fresh unshared network,
-  and joined to a probe agent network through the real bootstrap. Both must
-  show only `lo` up and a host abstract Unix socket (a listener the probe
-  binds) refusing the connection. An anchor or join that fails makes the
+  and joined to a probe agent network through the real bootstrap. The first
+  must show only `lo` up, the second `lo` (plus `seraph0` with internet, see
+  above), and both a host abstract Unix socket (a listener the probe binds)
+  refusing the connection. An anchor or join that fails makes the
   host reason `agent_network_unavailable`, which blocks both tools before any
   approval is created, with the remedy "bubblewrap could not create a
   private network for agent commands; check that user namespaces are allowed
@@ -148,14 +234,17 @@ There is no on-disk state and no timer.
   `user.max_user_namespaces`, used up) has its own reason,
   `namespace_limit_reached`, instead of reading as a denial.
 - The posture digest (`process_isolation_posture_sha256`) binds
-  `network_namespace: session_agent_network`, `network_egress: none`,
-  `network_egress_reason: not_built_yet`, `host_loopback_reachable: false`
-  and `host_abstract_unix_sockets_reachable: false`. A change invalidates
-  earlier approvals and refuses at launch with
+  `network_namespace: session_agent_network`, `network_egress` (`pasta` or
+  `none`), `network_pasta_sha256` (with internet) or `network_egress_reason`
+  (without), `network_blocked_ranges_sha256`, `host_loopback_reachable:
+  false` and `host_abstract_unix_sockets_reachable: false`. A change
+  invalidates earlier approvals and refuses at launch with
   `process_isolation_posture_changed`.
-- `process_sandbox_report()` gains an `agent_network` block (`status`,
-  `scope`, `egress`, `egress_reason`, `egress_note`). `list_processes` shows
-  `network: session_private` (or `unscoped_private`).
+- `process_sandbox_report()` has an `agent_network` block (`status`,
+  `scope`, `egress`, `egress_note`, and without internet `egress_reason`,
+  `egress_code` and `egress_remedy`). `list_processes` shows
+  `network: session_internet` or `session_private` (`unscoped_*` without a
+  session).
 
 ### Approval text
 
@@ -171,24 +260,23 @@ abstract-socket note and the no-login authority note. Both tools say:
 that have no session. Commands on it can reach each other's servers on
 127.0.0.1. …")
 
-> Internet: off. Reason: internet access for agent commands is not built yet
-> (it is the next step of #1130); until then commands reach only this private
-> network.
+With internet:
+
+> Internet: allowed. Blocked: your local network, cloud metadata addresses
+> and this computer's own addresses. Name lookups use this computer's DNS
+> resolver.
+
+Without (the reason sentence follows the typed reason), for example:
+
+> Internet: off. Reason: pasta is not installed (install the passt package to
+> allow it).
 
 `start_process` adds:
 
 > Servers it starts cannot be opened from your browser.
 
-### Target slices (accepted, not built here)
+### Target slice (accepted, not built here)
 
-- **Slice 2, internet:** `pasta` (package `passt`), rootless, attached to the
-  anchor with no port forwarding in either direction, IPv4 only, a synthetic
-  TEST-NET-1 address, `prohibit` routes for local, private, CGNAT, link-local
-  (cloud metadata) and multicast ranges plus the host's own addresses, set by
-  a fixed setup helper, and DNS only to the host's resolver through
-  `--dns-forward`. When `pasta` is unavailable, commands keep the private
-  network with no internet and a typed `agent_egress_unavailable:*` reason;
-  never the host network.
 - **Slice 3, allow-list:** operator-set local services in Settings
   (`127.0.0.1:<port>` through `pasta -T/-U`, LAN hosts by address), Seraph's
   own API port always refused, bound into the posture digest.
@@ -200,10 +288,12 @@ that have no session. Commands on it can reach each other's servers on
   loopback service are unreachable from both tools.
 - **Agent servers work:** `run_command` reaches a `start_process` server of
   the same session on `127.0.0.1`.
-- **No internet for `start_process` in this slice** (operator decision 2:
-  ship the containment first). Package installs and fetches that need the
-  internet fail until slice 2; the argument blocks for `npm install`,
-  `uv sync` and `git fetch` stay in force either way.
+- **Internet, but nothing local.** With pasta, both tools reach the
+  internet; the LAN, CGNAT, cloud metadata and this computer's own addresses
+  stay refused. Without pasta, commands have no internet and say why. The
+  argument blocks for `npm install`, `uv sync` and `git fetch` stay in force
+  (operator decision 10): the boundary blocks local targets, not internet
+  exfiltration.
 - **Servers are not reachable from the operator's browser.** Dev-server
   publishing is out of scope for #1130.
 - **Residual risks:**
@@ -218,11 +308,53 @@ that have no session. Commands on it can reach each other's servers on
     is reachable by another session's commands (the approval therefore says
     "other sessions' network servers");
   - a network with an exited but still registered background process is kept
-    until that process is stopped.
-- **Follow-ups:** slices 2 and 3 of #1130; macOS (#1129) must meet this policy
+    until that process is stopped;
+  - an address the host gains mid-session is blocked from the next launch on,
+    not at once; IPv6 is not offered at all (IPv4 only, operator decision 4);
+  - DNS through pasta's forward is the one deliberate pinhole to the host:
+    port 53 queries to the resolver the host already uses;
+  - a pasta that stays alive but never brings its interface up leaves the
+    network setup waiting on the single launcher thread (no clock ends it):
+    agent launches queue behind it until a workspace fence or that
+    session's teardown ends the wait, and a probe waiting the same way ends
+    only on a fence or shutdown;
+  - turning IPv6 off needs a writable `/proc/sys` (the namespace's own
+    sysctls); where it is not, the setup fails and commands run without
+    internet;
+  - pasta under Ubuntu 24.04's AppArmor profile and on the #1138 native host
+    need operator receipts.
+- **Follow-ups:** slice 3 of #1130, IPv6; macOS (#1129) must meet this policy
   or stay blocked; containers (#1135) will need `/dev/net/tun` for slice 2.
 
 ## Verification
+
+Slice 2, `backend/tests/test_agent_network_egress.py`, with real bwrap and
+pasta on Linux (CI installs `passt` and `iproute2`; a missing one fails there):
+
+- in a test-owned namespace world (`tests/support/agent_egress_world.py`: a
+  veth-linked stand-in internet on TEST-NET-3 and a fake resolver on host
+  loopback), a command reaches `203.0.113.1` through pasta, resolves a name
+  only through `192.0.2.53` (the host resolver itself is unreachable), and is
+  refused at the host's own address, host loopback, metadata and private
+  ranges; an AnyIP local prefix of the host is blocked whole; the gateway
+  never leads to host loopback; IPv6 (link-local and v4-mapped) reaches
+  nothing; an address the host gains is blocked from the next launch;
+  teardown stops pasta;
+- internet mode shows exactly `lo` and `seraph0`, the forward as the only
+  name server, and every blocked range and host address refused with
+  `EACCES`; a command cannot delete a blocked route;
+- pasta dies with a killed backend; teardown stops and reaps it;
+- without pasta: "Internet: off" with `pasta_missing`, only `lo`, no name
+  server, host loopback refused; a pasta refused at attach gives
+  `pasta_denied` or `tun_unavailable`;
+- a fence ends a setup still waiting for pasta's interface, and a probe
+  waiting the same way, gated on the setup's own interrupt check; pasta
+  survives writing past its stderr bound.
+- On every host: typed reasons from fake binaries, the fixed pasta argv, host
+  address parsing and route batches, routes updated only on a real change,
+  the approval and status text word for word, and the digest per egress field.
+
+Slice 1:
 
 - `backend/tests/test_process_isolation.py`, with real bwrap on Linux:
   - `start_process` and `run_command` cannot connect to a host abstract socket

@@ -13,8 +13,8 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * every scope a capability names is declared under its auth method, and every
   declared scope and auth method is used (no unused scopes or auth methods);
 * ``egress`` holds exact HTTPS host names: no wildcard, scheme, port, path,
-  IP literal in any notation (the top-level label starts with a letter) or
-  ``localhost``;
+  IP literal in any notation (the top-level label starts with a letter),
+  ``localhost`` or the multicast-DNS ``local`` label;
 * data classes come from a closed vocabulary; every class a capability names is
   declared and every declared class is used;
 * a read has no effect or approval and picks grant selectors from a closed set;
@@ -51,6 +51,11 @@ DATA_CLASSES = frozenset({"message_metadata", "message_body", "attachment", "cal
                           "channel_list", "channel_message", "direct_message", "repository_activity", "issue_text",
                           "file_content", "account_identity"})
 GRANT_SELECTORS = frozenset({"label", "channel", "conversation", "calendar", "repository", "how_far_back"})
+# Selectors that pick items (as opposed to ``how_far_back``, which bounds them in time).
+ITEM_GRANT_SELECTORS = GRANT_SELECTORS - {"how_far_back"}
+# Data classes that carry content: a read of one needs an item selector, so no grant can mean "everything".
+BODY_DATA_CLASSES = frozenset({"message_body", "channel_message", "direct_message", "file_content", "issue_text",
+                               "attachment"})
 CAPABILITY_KINDS = frozenset({"read", "draft", "send", "write"})
 EFFECT_KINDS = frozenset({"send", "write"})
 
@@ -74,8 +79,10 @@ _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 # The top-level label starts with a letter, so no numeric or hex IP form
 # (``127.0.0.0x1``, ``169.254.169.0xfe``) that getaddrinfo would resolve passes.
 _TOP_LABEL = re.compile(r"[a-z][a-z0-9-]*\Z")
-# Hosts that always resolve to this machine.
-_LOOPBACK_NAMES = frozenset({"localhost"})
+# Top-level labels that never name a provider on the internet: ``localhost``
+# always resolves to this machine and ``local`` is resolved by multicast DNS on
+# the local network (RFC 6762), so neither may be a connector's egress host.
+_LOOPBACK_NAMES = frozenset({"localhost", "local"})
 # Unicode categories refused in free text: C0/C1 controls (Cc), format characters
 # such as bidi overrides (Cf), line/paragraph separators, surrogates, private use
 # and unassigned code points.
@@ -100,6 +107,29 @@ class ConnectorCapability:
     auth_method: str
     scopes: tuple[str, ...]
     data_classes: tuple[str, ...]
+    # ``kind: read`` only (slice 3): the selectors a grant must name, and, for a
+    # read whose result becomes evidence, its provenance fields and dedupe key.
+    grant_selectors: tuple[str, ...] = ()
+    evidence_provenance: tuple[str, ...] = ()
+    evidence_dedupe_key: tuple[str, ...] = ()
+    effect_readback: bool = False
+
+    @property
+    def stores_evidence(self) -> bool:
+        return bool(self.evidence_provenance)
+
+
+@dataclass(frozen=True)
+class ConnectorAuthMethod:
+    """One declared auth method: what the connect flow and Disconnect may contact for it."""
+    method_id: str
+    kind: str
+    scopes: tuple[str, ...]
+    # ``oauth2_pkce`` only: the exact hosts of the authorize and token endpoints (both in ``egress``).
+    authorize_host: str | None
+    token_host: str | None
+    # Whether Disconnect may ask the provider to revoke the credential (design question 10).
+    revoke_supported: bool
 
 
 @dataclass(frozen=True)
@@ -112,6 +142,13 @@ class ConnectorManifest:
     egress: tuple[str, ...]
     data_classes: tuple[str, ...]
     capabilities: tuple[ConnectorCapability, ...]
+    auth_methods: tuple[ConnectorAuthMethod, ...] = ()
+
+    def auth_method(self, method_id: str) -> ConnectorAuthMethod | None:
+        return next((item for item in self.auth_methods if item.method_id == method_id), None)
+
+    def capability(self, capability_id: str) -> ConnectorCapability | None:
+        return next((item for item in self.capabilities if item.capability_id == capability_id), None)
 
     @property
     def scopes(self) -> tuple[str, ...]:
@@ -224,6 +261,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     # Auth methods: id -> declared scopes.
     auth_scopes: dict[str, tuple[str, ...]] = {}
     auth_kinds: list[str] = []
+    auth_methods: list[ConnectorAuthMethod] = []
     for method in _list(top["auth_methods"], where="auth_methods", empty=False):
         kind = method.get("kind") if type(method) is dict else None
         oauth = kind == "oauth2_pkce"
@@ -254,6 +292,9 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             scopes.append(entry["scope"])
         auth_scopes[method["id"]] = tuple(scopes)
         auth_kinds.append(kind)
+        auth_methods.append(ConnectorAuthMethod(method["id"], kind, tuple(scopes),
+                                                method["authorize_host"] if oauth else None,
+                                                method["token_host"] if oauth else None, revoke["supported"]))
 
     raw_capabilities = _list(top["capabilities"], where="capabilities", empty=False)
     by_id: dict[str, dict] = {}
@@ -275,6 +316,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
         kind = raw.get("kind")
         if type(kind) is not str or kind not in CAPABILITY_KINDS:
             _fail("capability_kind_unknown")
+        read_fields: dict[str, Any] = {}
         if kind in EFFECT_KINDS:
             # The authority fields are checked before closure so a send that drops one is named for it.
             if raw.get("effect") != "external_write":
@@ -300,12 +342,14 @@ def validate_manifest(value: Any) -> ConnectorManifest:
                 _fail("grant_selector_unknown")
             if "effect_readback" in raw and raw["effect_readback"] is not True:
                 _fail("effect_readback_invalid")
+            read_fields = {"grant_selectors": tuple(selectors), "effect_readback": raw.get("effect_readback") is True}
             if "evidence" in raw:
                 evidence = _fields(raw["evidence"], frozenset({"provenance", "dedupe_key"}), where="evidence")
                 provenance = _names(evidence["provenance"], _NAME, where="evidence_provenance", empty=False)
                 dedupe = _names(evidence["dedupe_key"], _NAME, where="evidence_dedupe_key", empty=False)
                 if not set(dedupe) <= set(provenance):
                     _fail("evidence_dedupe_key_invalid")
+                read_fields.update(evidence_provenance=tuple(provenance), evidence_dedupe_key=tuple(dedupe))
         else:  # draft
             if _EFFECT_ONLY & set(raw):
                 _fail("draft_has_effect")
@@ -326,10 +370,13 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             _fail("data_class_undeclared")
         if len(set(classes)) != len(classes):
             _fail("capability_data_classes_duplicate")
+        if kind == "read" and (read_fields.get("evidence_provenance") or BODY_DATA_CLASSES & set(classes)):
+            if not ITEM_GRANT_SELECTORS & set(read_fields.get("grant_selectors", ())):
+                _fail("read_item_selector_required")
         used_methods.add(auth_method)
         used_scopes.update((auth_method, scope) for scope in scopes)
         used_classes.update(classes)
-        capabilities.append(ConnectorCapability(capability_id, kind, auth_method, scopes, tuple(classes)))
+        capabilities.append(ConnectorCapability(capability_id, kind, auth_method, scopes, tuple(classes), **read_fields))
 
     if set(auth_scopes) - used_methods:
         _fail("auth_method_unused")
@@ -338,7 +385,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     if set(declared_classes) - used_classes:
         _fail("data_class_unused")
     return ConnectorManifest(connector_id, top["version"], display_name, provider_kind, tuple(auth_kinds), egress,
-                             tuple(declared_classes), tuple(capabilities))
+                             tuple(declared_classes), tuple(capabilities), tuple(auth_methods))
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -372,7 +419,8 @@ def load_manifest(data: bytes, *, connector_id: str | None = None) -> ConnectorM
     return manifest
 
 
-__all__ = ["AUTH_KINDS", "CAPABILITY_KINDS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
-           "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "PROVIDER_KINDS", "SCHEMA", "ConnectorCapability",
+__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
+           "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
+           "ConnectorCapability",
            "ConnectorManifest", "ConnectorManifestInvalid", "ConnectorProviderEntry", "load_manifest",
            "manifest_digest", "validate_manifest"]

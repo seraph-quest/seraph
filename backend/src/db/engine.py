@@ -78,6 +78,14 @@ def _write_call_site() -> str:
 
 
 def _report_write_hold(conn) -> None:
+    # #1404: a connection invalidated mid-statement (a query cancelled by a
+    # ``wait_for`` bound) has no live DBAPI connection. Reading ``conn.info``
+    # would try to revalidate it and raise ``PendingRollbackError`` inside this
+    # rollback event, aborting the rollback of the cancelled unit of work. Its
+    # write-start mark lives on the pool record and is cleared at checkin
+    # (``_forget_write_start``), so there is nothing to report here.
+    if conn.invalidated:
+        return
     started = conn.info.pop(_WRITE_STARTED_AT, None)
     if started is None:
         return

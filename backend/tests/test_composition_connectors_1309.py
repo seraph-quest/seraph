@@ -31,7 +31,8 @@ from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAI
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, CONNECTORS_DOMAIN, DOMAIN_PROVIDERS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS)
 from src.runtime_plugins.profiles import (PROFILES, CompositionProfileInvalid, Profile, compose_profile,
-                                          composed_connectors, connector_row_id, recovery_text)
+                                          composed_connectors, connector_row_id, recovery_text,
+                                          reviewed_connector_pins)
 from src.runtime_plugins.protocol import ProtocolError, decode_json
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 from tests.support.network import deny_sockets  # noqa: F401 - fixture
@@ -207,9 +208,10 @@ def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(
     assert validate_profile(profile, root=package)
     (package / "profile.json").write_text(json.dumps(profile))
     monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
-    assert composed_connectors() == frozenset({"test_connector"})
+    assert reviewed_connector_pins() == {"test_connector": _digest(package)}
     row_id = connector_row_id("test_connector")
     composed = _operator([{"id": row_id, "value": True}])
+    assert composed.connectors == {"test_connector": _digest(package)}
     assert composed.value(row_id) == (True, True)
     assert composed.effective_patch == [{"id": row_id, "value": True, "layer": "operator"}]
     with pytest.raises(CompositionProfileInvalid) as caught:
@@ -220,10 +222,37 @@ def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(
     assert caught.value.reason == "patch_row_duplicate"
 
 
+def test_composed_connectors_reads_the_booted_composition_not_the_file_again(package, monkeypatch):
+    # S1 review note: rows are judged against the booted, validated profile.
+    profile = _with_providers({"test_connector": _digest(package)})
+    (package / "profile.json").write_text(json.dumps(profile))
+    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
+    assert composed_connectors() == frozenset()  # nothing booted yet: none (fail closed)
+    composed = _operator([])
+    monkeypatch.setattr("src.runtime_plugins.profiles._booted", composed)
+    assert composed_connectors() == frozenset({"test_connector"})
+    # Changing or removing the file after boot changes nothing the process booted with.
+    (package / "profile.json").unlink()
+    assert composed_connectors() == frozenset({"test_connector"})
+    assert reviewed_connector_pins() == {}
+
+
+def test_a_profile_whose_pinned_manifest_changed_pins_no_connector(package, monkeypatch):
+    # The pins come from a validated profile: a changed manifest pins nothing, so its row is refused.
+    profile = _with_providers({"test_connector": "0" * 64})
+    (package / "profile.json").write_text(json.dumps(profile))
+    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
+    assert reviewed_connector_pins() == {}
+    row_id = connector_row_id("test_connector")
+    with pytest.raises(CompositionProfileInvalid) as caught:
+        _operator([{"id": row_id, "value": True}])
+    assert (caught.value.reason, caught.value.row_id) == ("connector_provider_not_composed", row_id)
+
+
 def test_a_row_for_a_reviewed_connector_the_profile_does_not_compose_is_refused(package):
     # The reviewed connector has a manifest, but profile.json pins no digest for it,
     # so a patch row cannot add it (and the dump would never show it).
-    assert "test_connector" not in composed_connectors()
+    assert "test_connector" not in reviewed_connector_pins()
     row_id = connector_row_id("test_connector")
     for value in (True, False):
         with pytest.raises(CompositionProfileInvalid) as caught:
@@ -235,8 +264,9 @@ def test_a_row_for_a_reviewed_connector_the_profile_does_not_compose_is_refused(
 
 def test_an_unreadable_profile_composes_no_connector(tmp_path, monkeypatch):
     monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", tmp_path)
-    assert composed_connectors() == frozenset()
+    assert reviewed_connector_pins() == {}
     (tmp_path / "profile.json").write_text("{not json")
+    assert reviewed_connector_pins() == {}
     assert composed_connectors() == frozenset()
 
 
@@ -271,7 +301,7 @@ def test_the_dump_lists_composed_connectors_with_fixed_names_and_no_secret_shape
     printed = json.dumps(dump["connectors"]).lower()
     assert not any(word in printed for word in _SECRET_SHAPED)
     # An operator row decides, and the dump names its layer (this profile composes the connector).
-    monkeypatch.setattr("src.runtime_plugins.profiles.composed_connectors", lambda: frozenset({"test_connector"}))
+    monkeypatch.setattr("src.runtime_plugins.profiles.reviewed_connector_pins", lambda: {"test_connector": digest})
     composed = _operator([{"id": connector_row_id("test_connector"), "value": True}])
     entry = _dump(profile, composed, root=package)["connectors"]["providers"][0]
     assert (entry["enabled"], entry["enabled_by"]) == (True, "operator")

@@ -178,7 +178,7 @@ def test_a_wildcard_egress_host_is_refused(host):
 
 
 @pytest.mark.parametrize("host", ["https://api.connector.test", "api.connector.test:443", "api.connector.test/v1",
-                                  "localhost", "foo.localhost", "10.0.0.1", "127.0.0.0x1", "169.254.169.0xfe",
+                                  "localhost", "foo.localhost", "printer.local", "api.connector.local", "10.0.0.1", "127.0.0.0x1", "169.254.169.0xfe",
                                   "10.0.0.0xa", "0x7f.0.0.1.0x0", "api.connector.1test", "api.connector.-test",
                                   "API.connector.test", "user@api.connector.test", ""])
 def test_egress_holds_exact_host_names_only(host):
@@ -187,12 +187,27 @@ def test_egress_holds_exact_host_names_only(host):
     assert _refused(manifest) == "egress_invalid"
 
 
-@pytest.mark.parametrize("host", ["127.0.0.0x1", "169.254.169.0xfe", "auth.localhost"])
+@pytest.mark.parametrize("host", ["127.0.0.0x1", "169.254.169.0xfe", "auth.localhost", "auth.local"])
 def test_an_oauth_host_in_ip_or_loopback_form_is_refused(host):
     manifest = _manifest()
     manifest["auth_methods"][0]["token_host"] = host
     manifest["egress"] = [*manifest["egress"], host]
     assert _refused(manifest) == "egress_invalid"
+
+
+def test_a_label_that_only_ends_like_local_is_a_host_name():
+    # Only the exact multicast-DNS ``local`` label is refused (S1 review note).
+    manifest = _manifest()
+    manifest["egress"].extend(["api.connector.locale", "local.connector.test"])
+    assert {"api.connector.locale", "local.connector.test"} <= set(validate_manifest(manifest).egress)
+
+
+def test_the_manifest_exposes_each_auth_method_for_connect_and_disconnect():
+    method = validate_manifest(_manifest()).auth_method("oauth")
+    assert (method.kind, method.authorize_host, method.token_host, method.revoke_supported) == (
+        "oauth2_pkce", "auth.connector.test", "auth.connector.test", True)
+    assert method.scopes == ("channels:history", "channels:read", "chat:write")
+    assert validate_manifest(_manifest()).auth_method("missing") is None
 
 
 def test_xn_top_level_labels_are_host_names():
@@ -348,3 +363,40 @@ async def test_deny_sockets_refuses_asyncio_streams_and_datagrams(deny_sockets):
     with pytest.raises(SocketDenied):
         await asyncio.open_connection("api.connector.test", 443)
     assert [operation for operation, _address in deny_sockets.take()] == ["connect", "connect", "getaddrinfo"]
+
+
+def test_a_read_capability_carries_its_selectors_and_evidence_fields():
+    """#1309 slice 3: grants and evidence read these from the validated manifest, never from raw JSON."""
+    from src.connectors.manifest import load_manifest
+    manifest = load_manifest(FIXTURE.read_bytes())
+    read = manifest.capability("test.messages.read")
+    assert read.grant_selectors == ("channel", "how_far_back")
+    assert (read.evidence_provenance, read.evidence_dedupe_key) == (("workspace", "channel", "ts"),) * 2
+    assert read.stores_evidence and not read.effect_readback
+    observe = manifest.capability("test.message.observe")
+    assert observe.effect_readback and not observe.stores_evidence
+    post = manifest.capability("test.message.post")
+    assert post.grant_selectors == () and not post.stores_evidence
+    assert manifest.capability("test.unknown") is None
+
+
+@pytest.mark.parametrize("change", ["only_how_far_back", "no_selectors", "body_class_without_evidence"])
+def test_a_read_of_content_needs_an_item_selector(change):
+    """Review of #1405 (S1): a grant on a content read can never mean "everything"."""
+    manifest = _manifest()
+    read = _capability(manifest, "test.messages.read")
+    if change == "only_how_far_back":
+        read["grant_selectors"] = ["how_far_back"]
+    elif change == "no_selectors":
+        read["grant_selectors"] = []
+    else:
+        read["grant_selectors"] = []
+        del read["evidence"]
+    assert _refused(manifest) == "read_item_selector_required"
+
+
+def test_a_metadata_read_without_evidence_may_have_no_selector():
+    manifest = _manifest()
+    assert _capability(manifest, "test.channels.list")["grant_selectors"] == []
+    from src.connectors.manifest import load_manifest
+    load_manifest(json.dumps(manifest).encode())

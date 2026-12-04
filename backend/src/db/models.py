@@ -1048,6 +1048,129 @@ class GitHubFollowthroughConnection(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_now, index=True)
 
 
+class ConnectorConnection(SQLModel, table=True):
+    """One operator connection of a connector-SDK provider (#1309, slice 2).
+
+    Owned by ``seraph.connections.v1``. It holds references only: the
+    credentials live in the vault (``seraph.vault.v1``) under
+    ``vault_secret_key`` + ``/<field>`` and this row never holds a token,
+    code verifier or password. ``vault_secret_key`` and
+    ``credential_fingerprint`` are excluded from every API projection, job
+    input, artifact and audit detail (``connectors.connections.ConnectionDirectory``).
+
+    ``state``: ``preparing`` (a PKCE login is pending or being exchanged),
+    ``ready``, ``revoking`` (Disconnect committed; cleanup running),
+    ``revoked`` or ``needs_reconnect`` (the provider refused a refresh). Every
+    change that must stop admitted calls bumps ``revision``. The pending login
+    is ``login_state_digest`` (sha256 of the one-time ``state`` value), bound to
+    ``owner_session_id``; it is consumed once or cancelled and has no timer.
+    ``access_expires_at`` is the provider's own ``expires_in`` fact for the
+    current access token; Seraph adds no expiry of its own.
+    """
+
+    __tablename__ = "connector_connections"
+    __table_args__ = (
+        Index("ix_connector_connections_owner_connector", "owner_principal_id", "connector_id", "state"),
+        Index("ux_connector_connections_login_state", "login_state_digest", unique=True),
+    )
+
+    connection_id: str = Field(default_factory=_uuid, primary_key=True)
+    owner_principal_id: str = Field(index=True)
+    owner_session_id: str = Field(index=True)
+    connector_id: str = Field(index=True, max_length=48)
+    manifest_digest: str = Field(max_length=64)
+    auth_method: str = Field(max_length=64)
+    account_label: str = Field(default="", max_length=200)
+    granted_scopes_json: str = Field(default="[]")
+    vault_secret_key: str = Field(unique=True, max_length=256)
+    credential_fingerprint: str = Field(default="", max_length=128)
+    state: str = Field(default="preparing", index=True)
+    revision: int = Field(default=1, index=True)
+    login_state_digest: Optional[str] = Field(default=None, max_length=64)
+    # sha256 of the callback the login was started with; the finish must name the same one.
+    redirect_uri_digest: str = Field(default="", max_length=64)
+    access_expires_at: Optional[datetime] = Field(default=None)
+    # Disconnect's provider-side revoke: "", "revoked", "failed", "not_supported" or "not_attempted".
+    provider_revoke: str = Field(default="", max_length=32)
+    created_at: datetime = Field(default_factory=_now, index=True)
+    updated_at: datetime = Field(default_factory=_now, index=True)
+
+
+class ConnectorGrant(SQLModel, table=True):
+    """One operator read grant on a connector-SDK connection (#1309, slice 3; design §3.1).
+
+    Owned by ``seraph.authority.v1``. It names one ``kind: read`` capability of
+    the connection's manifest, the selector values the operator picked (for
+    example the channels, or ``how_far_back`` days) and the data classes it
+    covers. ``model_egress_allowed`` is the separate "may send this text to the
+    NEAR model" tick. A grant has no expiry: it ends when the operator revokes
+    it, when Disconnect revokes the connection, or when the connection's
+    revision moves past ``connection_revision``. ``how_far_back`` limits which
+    items a read may take, never how long the grant lasts.
+    """
+
+    __tablename__ = "connector_grants"
+    __table_args__ = (
+        Index("ix_connector_grants_connection_state", "connection_id", "state"),
+    )
+
+    grant_id: str = Field(default_factory=_uuid, primary_key=True)
+    owner_principal_id: str = Field(index=True)
+    owner_session_id: str = Field(index=True)
+    connector_id: str = Field(index=True, max_length=48)
+    connection_id: str = Field(index=True, max_length=64)
+    connection_revision: int
+    capability_id: str = Field(max_length=128)
+    # {"channel": ["C1", "C2"], "how_far_back": 7}: canonical JSON.
+    selectors_json: str = Field(default="{}")
+    data_classes_json: str = Field(default="[]")
+    model_egress_allowed: bool = Field(default=False)
+    # ``active`` or ``revoked``.
+    state: str = Field(default="active", index=True, max_length=16)
+    revision: int = Field(default=1)
+    created_at: datetime = Field(default_factory=_now, index=True)
+    updated_at: datetime = Field(default_factory=_now, index=True)
+
+
+class ConnectorEvidence(SQLModel, table=True):
+    """One item a connector read adopted as evidence (#1309, slice 3; design §2.2, §3.3, question 14).
+
+    Owned by ``seraph.connections.v1``. ``provenance_json`` holds the
+    manifest's provenance fields (for example workspace, channel, ts);
+    ``dedupe_digest`` is the sha256 of its dedupe key, unique per connection and
+    capability, so re-reading an item adds no row. The text is kept only
+    encrypted (``body_cipher``) under a per-connection data key held in the
+    vault under the connection's prefix, with ``content_digest`` an HMAC under
+    a key derived from it (never a plain hash). Disconnect deletes the data key
+    (crypto-shredding) and then purges the text (``body_cipher`` becomes NULL,
+    ``purged_at`` is set); provenance and digests stay.
+    """
+
+    __tablename__ = "connector_evidence"
+    __table_args__ = (
+        UniqueConstraint("connection_id", "capability_id", "dedupe_digest", name="ux_connector_evidence_dedupe"),
+    )
+
+    evidence_id: str = Field(default_factory=_uuid, primary_key=True)
+    owner_principal_id: str = Field(index=True)
+    connector_id: str = Field(index=True, max_length=48)
+    connection_id: str = Field(index=True, max_length=64)
+    connection_revision: int
+    capability_id: str = Field(max_length=128)
+    grant_id: str = Field(index=True, max_length=64)
+    grant_revision: int
+    manifest_digest: str = Field(max_length=64)
+    # The durable read job that adopted it.
+    job_id: str = Field(index=True, max_length=128)
+    data_class: str = Field(max_length=48)
+    provenance_json: str = Field(default="{}")
+    dedupe_digest: str = Field(max_length=64)
+    content_digest: str = Field(max_length=64)
+    body_cipher: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
+    purged_at: Optional[datetime] = Field(default=None)
+    created_at: datetime = Field(default_factory=_now, index=True)
+
+
 class ProjectSourceSnapshot(SQLModel, table=True):
     """One bounded read-only issue/PR sync of the selected repository.
 

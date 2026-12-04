@@ -1,6 +1,14 @@
 """The connector SDK (#1309): one contract every app connector fills in.
 
-Slice 1 ships only the closed ``seraph-connector-manifest.v1`` schema and its
-validator (``connectors.manifest``) and the reviewed provider registry, which
-is empty. Providers, connections, grants, routes and UI are later slices.
+* ``connectors.manifest``: the closed ``seraph-connector-manifest.v1`` schema,
+  its validator and the reviewed provider registry (empty: no provider yet).
+* ``connectors.sdk``: bindings, OAuth endpoints and the transport boundary.
+* ``connectors.connections``: ``ConnectorConnection`` rows (vault references
+  only), PKCE connect, audited Disconnect, result adoption and the directory.
+* ``connectors.credentials``: the provider-scoped credential handle.
+* ``connectors.grants``: read grants (scoped, no expiry).
+* ``connectors.runner``: the read runner, admitted through ``admit_job``.
+* ``connectors.evidence``: evidence rows with provenance, dedupe and purge.
+
+The send path, routes and UI are later slices.
 """

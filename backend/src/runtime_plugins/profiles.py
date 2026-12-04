@@ -28,14 +28,15 @@ issue that removes it. ``inventory.ENV_FLAGS`` classifies every flag.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from .protocol import ProtocolError, decode_json
 from .trust import DOMAIN_BUNDLES, TRUST_BUNDLE
@@ -191,22 +192,37 @@ def connector_row_id(connector_id: str) -> str:
     return f"{CONNECTORS_DOMAIN}#{CONNECTOR_ROW_PREFIX}{connector_id}"
 
 
+def reviewed_connector_pins(root: Path | None = None) -> Mapping[str, str]:
+    """Connector id -> pinned manifest digest, from the reviewed Cordis profile, validated.
+
+    Reads ``profile.json`` once and checks it with ``composition.validate_profile``
+    (each pinned manifest present, valid and unchanged), the same check boot
+    makes. ``compose_profile`` calls this once per composition and records the
+    result on the ``ComposedProfile``. An unreadable or invalid profile pins
+    none (fail closed).
+    """
+    from . import composition
+    base = composition.PACKAGE_ROOT if root is None else root
+    try:
+        profile = composition.validate_profile(decode_json((base / "profile.json").read_bytes()), root=base)
+        spec = next((item for item in profile["plugins"] if item.get("id") == composition.CONNECTORS_PLUGIN), None)
+        providers = {} if spec is None else dict(spec["config"]["providers"])
+    except (OSError, ProtocolError, composition.CompositionBlocked, KeyError, TypeError, AttributeError,
+            ValueError):
+        return MappingProxyType({})
+    return MappingProxyType(providers)
+
+
 def composed_connectors() -> frozenset[str]:
-    """The connector ids the reviewed Cordis profile composes with a pinned manifest digest.
+    """The connector ids the booted, validated composition pins with a manifest digest.
 
     Only these may be turned on or off by a patch row: a row can never add a
-    connector the reviewed profile did not pin. ``composition.validate_profile``
-    checks each pinned manifest before boot. An unreadable profile composes none
-    (fail closed).
+    connector the reviewed profile did not pin. This reads the composition this
+    process booted through (``boot_profile``), never ``profile.json`` again; a
+    process that has not booted a composition composes none (fail closed).
     """
-    from .composition import CONNECTORS_PLUGIN, PACKAGE_ROOT
-    try:
-        profile = decode_json((PACKAGE_ROOT / "profile.json").read_bytes())
-        spec = next((item for item in profile["plugins"] if item.get("id") == CONNECTORS_PLUGIN), None)
-        providers = {} if spec is None else spec["config"]["providers"]
-    except (OSError, ProtocolError, KeyError, TypeError, AttributeError):
-        return frozenset()
-    return frozenset(providers) if type(providers) is dict else frozenset()
+    booted = _booted
+    return frozenset() if booted is None else frozenset(booted.connectors)
 
 
 def _connector_row(domain: str, field: str) -> str | None:
@@ -263,6 +279,9 @@ class ComposedProfile:
     # Each catalogued row's environment base layer; None when the environment
     # was not read (the offline dump, which never reads settings).
     env_base: tuple[EnvBase, ...] | None = None
+    # #1309: connector id -> pinned manifest digest of the validated reviewed
+    # profile this composition judged its connector rows against.
+    connectors: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def env_base_payload(self) -> dict[str, Any]:
         if self.env_base is None:
@@ -317,8 +336,13 @@ def validate_bundles(bundles: Any) -> tuple[str, ...]:
     return tuple(bundles)
 
 
-def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...]) -> list[tuple[str, Any, str]]:
-    """One patch layer's rows. Closed allow-list: anything not catalogued is refused."""
+def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...],
+                   connectors: frozenset[str] = frozenset()) -> list[tuple[str, Any, str]]:
+    """One patch layer's rows. Closed allow-list: anything not catalogued is refused.
+
+    ``connectors`` are the connector ids the validated reviewed profile pins;
+    a connector row naming any other reviewed connector is refused.
+    """
     if type(rows) not in (tuple, list):
         raise CompositionProfileInvalid("patch_invalid")
     if len(rows) > MAX_PATCH_ROWS:
@@ -350,7 +374,7 @@ def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...]) -> list[t
             if connector_id not in CONNECTOR_PROVIDERS:
                 # No reviewed provider, so no reviewed manifest: the row can name nothing.
                 raise CompositionProfileInvalid("connector_manifest_missing", row_id=row_id)
-            if connector_id not in composed_connectors():
+            if connector_id not in connectors:
                 # Reviewed, but the reviewed profile pins no manifest digest for it.
                 raise CompositionProfileInvalid("connector_provider_not_composed", row_id=row_id)
             if DOMAIN_BUNDLES.get(CONNECTORS_DOMAIN) not in bundles:
@@ -466,11 +490,14 @@ def env_base_layer(applied: list[tuple[str, Any, str]], env_values: dict[str, An
 
 def compose_profile(requested: str | None, *, deployment_environment: str, local_no_login: bool,
                     operator_patch: list[Any] | None, profiles: dict[str, Profile] | None = None,
-                    env_values: dict[str, Any] | None = None) -> ComposedProfile:
+                    env_values: dict[str, Any] | None = None,
+                    connector_pins: Mapping[str, str] | None = None) -> ComposedProfile:
     """Validate the selected profile and its layers; raise ``CompositionProfileInvalid`` before boot.
 
     ``env_values`` are the row settings the environment sets explicitly; None
-    means the environment was not read (the offline dump).
+    means the environment was not read (the offline dump). ``connector_pins``
+    are the reviewed profile's pinned connectors; None reads and validates
+    them once (``reviewed_connector_pins``).
     """
     catalogue = PROFILES if profiles is None else profiles
     profile_id, source = resolve_profile_id(requested, deployment_environment)
@@ -487,11 +514,13 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
         # Startup validation already refuses this; a profile never carries it either.
         raise CompositionProfileInvalid("profile_no_login_forbidden")
     bundles = validate_bundles(profile.bundles)
-    applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles)
+    pins = MappingProxyType(dict(reviewed_connector_pins() if connector_pins is None else connector_pins))
+    connectors = frozenset(pins)
+    applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles, connectors=connectors)
     if operator_patch is not None:
-        applied += validate_patch(operator_patch, layer="operator", bundles=bundles)
+        applied += validate_patch(operator_patch, layer="operator", bundles=bundles, connectors=connectors)
     env_base = None if env_values is None else env_base_layer(applied, env_values)
-    return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base)
+    return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base, pins)
 
 
 # The composition this process booted through (one per process, set by the
@@ -655,7 +684,7 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
 __all__ = ["BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
            "ENV_IGNORED_EVENT", "ENV_STAGES", "Bundle", "ComposedProfile", "CompositionProfileInvalid", "EnvBase",
            "OPERATOR_PATCH_FILE", "PATCH_ROWS", "PATCH_SCHEMA", "PROFILES", "PatchRow", "Profile",
-           "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
+           "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "reviewed_connector_pins", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
            "SECURITY_SETTINGS", "boot_profile", "booted_profile", "compose_profile", "decode_operator_patch",
            "delegation_enabled", "effective_row", "end_of_day_report_enabled", "env_base_layer",
            "env_base_notices", "explicit_env_values", "load_operator_patch", "record_env_base_layer",

@@ -1271,7 +1271,10 @@ def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
         )
     runtime, _executables = _sandbox_runtime()
     hidden, ancestors, trees = process_sandbox.host_probe_inputs(_workspace_root())
-    return process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors, forbidden_trees=trees)
+    # A fence or shutdown ends a probe network still waiting for pasta's
+    # interface (#1130 slice 2): the probe then reports probe_failed, uncached.
+    return process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors, forbidden_trees=trees,
+                                 interrupted=process_runtime_manager.launches_refused)
 
 
 def process_sandbox_report() -> dict[str, Any]:
@@ -1389,7 +1392,7 @@ def _prepare_sandbox(
     summary = {
         **view.summary(),
         "process_isolation": "bwrap_userns_workspace_view",
-        **process_sandbox.AGENT_NETWORK_POSTURE,
+        **posture.network_fields(),
         "agent_network_scope": "session" if session_scoped else "unscoped",
         "host_paths_outside_workspace_visible": False,
         "workspace_view_stale_inode_note": process_sandbox.STALE_INODE_NOTE,
@@ -1618,7 +1621,8 @@ def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
         "workspace_view_read_only_levels": [".", "artifacts", "artifacts/mail"],
         "host_paths_outside_workspace_visible": False,
         "agent_network_scope": "session" if session_scoped else "unscoped",
-        "approval_notes": process_sandbox.approval_lines(tool_name, counts, session_scoped=session_scoped),
+        "approval_notes": process_sandbox.approval_lines(tool_name, counts, session_scoped=session_scoped,
+                                                         internet_note=posture.internet_note),
     }
 
 
@@ -2679,6 +2683,8 @@ class ManagedProcess:
     # check the original descendants by PID and start time without signaling
     # an unverified, potentially recycled process group.
     descendant_identities: tuple[_ProcessDescendantIdentity, ...] | None = None
+    # #1130 slice 2: "pasta" when its agent network has internet, else "none".
+    network_egress: str = "none"
 
     def status_payload(self) -> dict[str, Any]:
         exit_code = self.popen.poll()
@@ -2697,8 +2703,10 @@ class ManagedProcess:
             "trust_partition": "session_disposable_worker",
             "session_scoped": self.owner_session_id is not None,
             "session_id": self.owner_session_id,
-            # #1130: the process runs in its session's private agent network.
-            "network": "session_private" if self.owner_session_id is not None else "unscoped_private",
+            # #1130: the process runs in its session's private agent network,
+            # with internet through pasta or without (slice 2).
+            "network": ("session" if self.owner_session_id is not None else "unscoped")
+            + ("_internet" if self.network_egress == "pasta" else "_private"),
             "leader_identity_verified": self.leader_identity is not None,
             "stop_requested": self.stop_requested,
             "cleanup_status": self.cleanup_status,
@@ -3075,9 +3083,13 @@ class ProcessRuntimeManager:
             if key is not None and key in self._stopping_sessions:
                 raise ValueError("session cleanup is in progress; agent commands are temporarily unavailable.")
             network = self._networks.get(key)
-        if network is not None and not network.alive():
+        stale = network is not None and network.egress != posture.egress
+        if network is not None and (stale or not network.alive()):
             if network.has_live_members():
-                raise process_sandbox.blocked("agent_network_lost")
+                # A network built for another internet setting (the posture
+                # changed under it) is never reused, and never stopped here.
+                raise process_sandbox.blocked("agent_network_changed" if stale and network.alive()
+                                              else "agent_network_lost")
             status = network.stop()
             with self._lock:
                 if self._networks.get(key) is network:
@@ -3085,19 +3097,45 @@ class ProcessRuntimeManager:
             if status != "stopped":
                 raise process_sandbox.blocked("agent_network_failed", "the previous network could not be released")
             network = None
-        if network is None:
-            runtime, _executables = _sandbox_runtime()
+        interrupted = self._network_setup_interrupted(key)
+        try:
+            # #1130 Q6: this host's own addresses, re-read at each launch;
+            # their /32 routes change only when the list really changed.
+            host_blocks = process_sandbox.host_addresses() if posture.egress == "pasta" else ()
+        except OSError as exc:
+            raise process_sandbox.blocked("agent_network_failed", f"host addresses unreadable ({type(exc).__name__})"
+                                          ) from None
+        if network is not None:
             try:
-                network = process_sandbox.AgentNetwork.create(
-                    posture, runtime, scope="session" if key is not None else "unscoped"
-                )
+                network.refresh_host_blocks(host_blocks, interrupted=interrupted)
             except process_sandbox.AgentNetworkFailed as exc:
-                # The host may have changed under the cached probe.
-                process_sandbox.clear_probe_cache()
                 raise process_sandbox.blocked("agent_network_failed", exc.diagnostic) from None
-            with self._lock:
-                self._networks[key] = network
+            return network
+        runtime, _executables = _sandbox_runtime()
+        try:
+            network = process_sandbox.AgentNetwork.create(
+                posture, runtime, scope="session" if key is not None else "unscoped", host_blocks=host_blocks,
+                interrupted=interrupted,
+            )
+        except process_sandbox.AgentNetworkInterrupted as exc:
+            raise process_sandbox.blocked("agent_network_failed", exc.diagnostic) from None
+        except process_sandbox.AgentNetworkFailed as exc:
+            # The host may have changed under the cached probe (pasta removed
+            # or refused): the next probe decides again, and an internet
+            # failure there gives a typed no-internet posture.
+            process_sandbox.clear_probe_cache()
+            raise process_sandbox.blocked("agent_network_failed", exc.diagnostic) from None
+        with self._lock:
+            self._networks[key] = network
         return network
+
+    def _network_setup_interrupted(self, key: str | None) -> Callable[[], bool]:
+        """Whether a network setup still waiting should stop: a fence began, or ``key``'s teardown did."""
+        def interrupted() -> bool:
+            with self._lock:
+                return bool(self._launches_blocked) or (key is not None and key in self._stopping_sessions)
+
+        return interrupted
 
     def _network_for(
         self, key: str | None, posture: process_sandbox.ProcessIsolationPosture
@@ -3402,6 +3440,7 @@ class ProcessRuntimeManager:
                         process_group_id=leader_identity.process_group_id if leader_identity else None,
                         leader_identity=leader_identity,
                         descendant_identities=descendant_identities,
+                        network_egress=posture.egress,
                     )
                     with self._lock:
                         if ticket.fenced:

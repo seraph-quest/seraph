@@ -505,8 +505,15 @@ def test_run_command_cancel_event_kills_in_flight_process_within_bound(tmp_path,
 
 
 def _is_agent_network_anchor(argv) -> bool:
-    """The session's agent network anchor (#1130), forked before the command itself."""
-    return "--parent-death-signal" in argv and "--info-fd" in argv
+    """The session's agent network infrastructure (#1130), forked before the command itself.
+
+    The anchor (bwrap ``--info-fd``) and, when the host gives agent commands
+    internet (slice 2), pasta (``--dns-forward``) and the setup helper
+    (``--network-setup``); each goes through the bootstrap's
+    ``--parent-death-signal``, which an agent command launch never uses.
+    """
+    return "--parent-death-signal" in argv and any(
+        marker in argv for marker in ("--info-fd", "--dns-forward", "--network-setup"))
 
 
 @pytest.mark.parametrize("background", [False, True], ids=["run", "start"])

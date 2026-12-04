@@ -440,11 +440,22 @@ def _native_sandbox_check(probes: NativeProbes) -> Check:
         return Check("process_sandbox", "degraded",
                      f"process_isolation_unavailable:probe_failed ({type(exc).__name__}); agent command tools are blocked")
     if report.get("available"):
-        return Check("process_sandbox", "ready", "agent commands run in the bubblewrap workspace view")
+        return Check("process_sandbox", "ready", "agent commands run in the bubblewrap workspace view; "
+                     + _agent_internet_detail(report.get("agent_network")))
     code = report.get("code") or "process_isolation_unavailable:probe_failed"
     remedy = report.get("remedy") or ""
     return Check("process_sandbox", "degraded",
                  f"{code}: agent command tools are blocked, everything else runs" + (f"; fix: {remedy}" if remedy else ""))
+
+
+def _agent_internet_detail(network: object) -> str:
+    """The agent network's internet state for the preflight line (#1130 slice 2); reports, never blocks."""
+    if isinstance(network, Mapping) and network.get("egress") == "pasta":
+        return "internet: allowed through pasta (local network, cloud metadata and this host's addresses blocked)"
+    if isinstance(network, Mapping) and network.get("egress_code"):
+        remedy = network.get("egress_remedy") or ""
+        return f"internet: off ({network['egress_code']})" + (f"; fix: {remedy}" if remedy else "")
+    return "internet: unknown"
 
 
 def _native_cordis_check(env: Mapping[str, str], probes: NativeProbes) -> Check:

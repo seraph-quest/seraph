@@ -146,8 +146,12 @@ _REVIEWED_SANDBOX_SPAWNS = {
     # Sandbox self-tests: fixed programs, no agent input.
     "src.execution.process_isolation:bwrap_flags": "bwrap --help, fixed argv",
     "src.execution.process_isolation:_run_probe_launch": "the fixed probe program in a synthetic view",
-    "src.execution.process_isolation:AgentNetwork.create": "the agent network anchor (#1130): bwrap with a "
-                                                           "fixed pause program, no workspace, no agent input",
+    "src.execution.process_isolation:AgentNetwork._create_anchor": "the agent network anchor (#1130): bwrap with "
+                                                                   "a fixed pause program, no workspace, no agent input",
+    "src.execution.process_isolation:AgentNetwork.attach_pasta": "pasta attached to the anchor (#1130 slice 2): "
+                                                                 "fixed flags, no port mapping, no agent input",
+    "src.execution.process_isolation:AgentNetwork._setup": "the network setup helper (#1130 slice 2): ip -batch "
+                                                           "with Seraph's blocked routes, only CAP_NET_ADMIN",
     # Reviewed tool packages: their own bwrap rootfs (checked below).
     "src.execution.tool_package_runner:execute": "starts the reviewed tool-package supervisor",
     "src.execution.tool_package_supervisor:run_isolated": "the tool-package bwrap launch",

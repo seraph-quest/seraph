@@ -23,8 +23,15 @@ binding, connection, grant and selector checks and inside the admitting
 transaction, is ``connectors_seam.evaluate()``; a refusal leaves no job, lease
 or contact and is recorded the same way. Past that commit the read runs to its
 end whatever the seam says. Disconnect, grant creation and revocation and the
-credential handle's per-call checks are never gated by the seam. Later slices
-add the draft and send admission points.
+credential handle's per-call checks are never gated by the seam. Slice 4 adds
+two more, both decided last inside their admitting transaction: a draft
+(``connectors.sender.create_draft``, in ``admit_job``'s check; a refusal leaves
+no job, approval or key) and a send (``connectors.sender.send_draft``, in the
+accepted -> queued ``queue_authority_check`` that also consumes the exact
+approval and claims the send-once intent; a refusal leaves the approval
+approved and unspent, no intent, lease, attempt or contact). Past that commit a
+send runs to its end whatever the seam says; its readback is new admitted read
+work and asks the seam again.
 
 Consumers: the composition dump's ``connectors`` block and capability runtime
 status. Authority still comes only from ``seraph-trust``. The boot cutover never

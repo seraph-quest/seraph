@@ -2761,8 +2761,66 @@ owners only (fakes only; no provider is reviewed, no route or UI calls them).
   once per page (`VaultRepository.read_in(..., audit=False)` for later
   pages; a missing secret is always recorded). Every page still re-checks the
   rows.
+- **Boot recovery settles a taken-over read `failed`** (slice 4, leftover of
+  the slice 3 review): a `connector_read_v1` job is never resumed
+  (`max_attempts=1`), so `recover_stale_jobs` / `recover_stale_job` end it
+  `failed` (`stale_lease_connector_read_not_finished`) instead of `blocked`,
+  and replaying its request key answers `failed`.
 
-The send path, routes and the Accounts card are later slices.
+Slice 4 adds local drafts, exact approval, the send-once intent, the send and
+its readback (`connectors.sender`), as backend owners only (fakes only; no
+route or UI calls them).
+
+- **Draft:** `create_draft` asks the provider's `draft` (pure, no contact) for
+  the exact payload (only the send capability's `payload_fields`, JSON
+  scalars, at most 64 KiB) and the selectors of the send's `effect_readback`
+  read. One `connector_send_v1` job is admitted through `admit_job`; inside
+  its writer transaction the check re-checks the binding, the connection and
+  the readback grant (active at its revision, covering the readback
+  selectors), seals the payload under the connection's data key (shredded by
+  Disconnect), writes one `pending` `ApprovalRequest` (`connector.send`, no
+  expiry) whose fingerprint binds the job, the payload digest, the capability,
+  the connection and grant revisions and the manifest digest, and, last, asks
+  the connectors seam. A refusal leaves no job, approval or key. The draft
+  stays local (design question 11): the job waits `accepted`. Changing one
+  character makes a new draft, digest and approval. `discard_draft` cancels
+  it and denies its approval.
+- **Admission of the send:** `send_draft` queues the job (accepted ->
+  queued) with a `queue_authority_check` that re-checks the binding,
+  connection, grant and the sealed payload's digest, consumes the approval
+  (`approval_repository.consume_exact_in_session`), writes the send-once
+  intent into the job's effect ledger (there is no outbox table, design
+  question 5) and, last, asks the seam, all in one writer transaction. A
+  refusal leaves the job `accepted`, the approval `approved` and unspent, no
+  intent, lease, attempt or contact. `transition_job` refuses any queueing of
+  `connector_send_v1` without such a check, `retry_job` refuses it, and the
+  generic workflow controls answer 409 `connector_send_controls_required`.
+- **One contact:** the job is claimed with a fenced lease
+  (`FENCED_LEASE_JOB_KINDS` now also holds `connector_send_v1`). The provider's
+  `send` gets a one-shot credential handle: right before the one request
+  leaves, the handle's last writer transaction re-checks the connection, the
+  grant and the job's fence and marks the intent `dispatched`. A Disconnect,
+  grant revoke or takeover that commits first stops the contact (the job ends
+  `failed`, intent `not_sent`). A clear `sent` receipt ends it `succeeded`, a
+  clear `rejected` `failed`. Anything unclear after the request may have left
+  ends it `unknown_external_effect` (effect `unknown`); it is never sent again.
+  Concurrent `send_draft` calls make one claim and one contact; a job left
+  `queued` by a crash before its claim is picked up by the next call.
+- **Readback:** `readback_send` runs the manifest's `effect_readback` read
+  once (`run_read`, key `send-readback:<job>`) with an `EffectProbe`; the
+  provider answers `effect_observed`. If observed, the send job becomes
+  `succeeded` inside the read's own adoption transaction; otherwise the
+  observation is appended and the job stays `unknown_external_effect` for the
+  operator. `send_draft` runs it once after an unknown outcome.
+- **Recovery:** a taken-over send whose intent was never `dispatched` made no
+  contact and settles `failed` (`stale_lease_connector_send_not_contacted`,
+  intent `not_sent`); a `dispatched` one settles `unknown_external_effect` and
+  waits for its readback.
+- **Disconnect** cancels every draft and queued send of the connection in its
+  first transaction and denies their approvals unspent (`sends_cancelled` in
+  its audit row).
+
+Routes and the Accounts card are later slices.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

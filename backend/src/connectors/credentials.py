@@ -42,6 +42,15 @@ re-admits once from the vault; it never asks the provider again. Seraph adds no 
 own. The connectors seam is not asked here: a read is admitted once, at its
 own admitting commit (slice 3); past it, only revocation stops it.
 
+Send handles (slice 4): a handle built with ``dispatch`` admits exactly one
+call (a second is refused with ``connector_send_once``). After the normal
+admission (and any refresh) it runs one more writer transaction that re-checks
+the connection, runs ``row_check`` and, last, ``dispatch``, which marks the
+job's send-once intent ``dispatched`` under the job's fence. Only after that
+commit does the request leave, and ``contacted`` is set immediately before the
+transport is called. So a Disconnect, grant revoke or takeover that commits
+first stops the contact, and an intent that was never marked was never sent.
+
 Importing this module creates nothing: no task, timer, session or file.
 """
 from __future__ import annotations
@@ -160,9 +169,17 @@ class CredentialHandle:
     def __init__(self, *, owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str,
                  expected_revision: int, transport: ConnectorTransport, endpoints: OAuthEndpoints,
                  before_call: Callable[[], Awaitable[None]] | None = None,
-                 row_check: Callable[[Any], Awaitable[str | None]] | None = None) -> None:
+                 row_check: Callable[[Any], Awaitable[str | None]] | None = None,
+                 dispatch: Callable[[Any], Awaitable[None]] | None = None) -> None:
         self._before_call = before_call
         self._row_check = row_check
+        # A send handle (slice 4): ``dispatch`` marks the send-once intent dispatched inside the
+        # same writer transaction as the last row check and vault read, right before the one
+        # contact. Such a handle admits exactly one call.
+        self._dispatch = dispatch
+        self._dispatch_attempted = False
+        # Set immediately before the transport is called: from here on the request may have left.
+        self.contacted = False
         # Whether this handle's access-token read was already recorded in the vault log.
         self._access_audited = False
         self._owner = owner
@@ -187,13 +204,22 @@ class CredentialHandle:
         checked_url(request.url, self._binding.manifest.egress)
         if any(type(name) is not str or name.lower() == "authorization" for name in request.headers):
             raise ConnectorRefused("connector_request_invalid")
+        if self._dispatch is not None and self._dispatch_attempted:
+            # A send handle makes one contact, ever; a provider cannot ask twice.
+            raise ConnectorRefused("connector_send_once")
         if self._before_call is not None:
             await self._before_call()
         token = await self._admit(allow_refresh=True)
+        if self._dispatch is not None:
+            self._dispatch_attempted = True
+            # Last check and the dispatch mark in one writer transaction, after any refresh.
+            token, _prefix, _due, _seen, _refresh = await self._read(with_refresh=False, dispatch=True)
         signed = replace(request, headers={**request.headers, "Authorization": f"Bearer {token}"})
+        self.contacted = True
         return await self._transport(signed)
 
-    async def _read(self, *, with_refresh: bool) -> tuple[str, str, bool, tuple[Any, Any], str | None]:
+    async def _read(self, *, with_refresh: bool,
+                    dispatch: bool = False) -> tuple[str, str, bool, tuple[Any, Any], str | None]:
         """Re-check the row and read the credential in one writer transaction.
 
         ``BEGIN IMMEDIATE`` makes the row check and the vault read one
@@ -221,6 +247,12 @@ class CredentialHandle:
                 raise ConnectorRefused("connector_credential_revoked")
             expires_at = aware(row.access_expires_at)
             due = expires_at is not None and now() >= expires_at
+            if dispatch:
+                if due:
+                    # The token went due after this call's refresh check: no contact on a stale token.
+                    raise ConnectorRefused("connector_connection_changed")
+                # The send-once intent becomes ``dispatched`` in this same commit, or nothing does.
+                await self._dispatch(db)
             refresh = None
             if due and with_refresh:
                 refresh = await vault_repository.read_in(db, vault_key(prefix, REFRESH_TOKEN),

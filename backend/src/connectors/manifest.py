@@ -113,6 +113,12 @@ class ConnectorCapability:
     evidence_provenance: tuple[str, ...] = ()
     evidence_dedupe_key: tuple[str, ...] = ()
     effect_readback: bool = False
+    # ``kind: draft`` only (slice 4): the send or write capability it drafts for.
+    drafts_for: str | None = None
+    # ``kind: send`` / ``write`` only (slice 4): the ``effect_readback`` read that
+    # observes the effect, and the closed set of payload fields a draft may carry.
+    readback: str | None = None
+    payload_fields: tuple[str, ...] = ()
 
     @property
     def stores_evidence(self) -> bool:
@@ -332,7 +338,8 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             if target is None or target.get("kind") != "read" or target.get("effect_readback") is not True:
                 _fail("send_readback_not_effect_readback")
             _fields(raw, _EFFECT_FIELDS, where="capability")
-            _names(raw["payload_fields"], _NAME, where="payload_fields", empty=False)
+            read_fields = {"readback": readback,
+                           "payload_fields": _names(raw["payload_fields"], _NAME, where="payload_fields", empty=False)}
         elif kind == "read":
             if _EFFECT_ONLY & set(raw):
                 _fail("read_has_effect")
@@ -357,6 +364,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             target = by_id.get(raw["drafts_for"]) if type(raw["drafts_for"]) is str else None
             if target is None or target.get("kind") not in EFFECT_KINDS:
                 _fail("draft_target_invalid")
+            read_fields = {"drafts_for": raw["drafts_for"]}
         auth_method = raw["auth_method"]
         if type(auth_method) is not str or auth_method not in auth_scopes:
             _fail("capability_auth_method_unknown")

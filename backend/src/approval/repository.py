@@ -481,6 +481,35 @@ class ApprovalRepository:
             raise ValueError("approval_binding_changed")
         return row
 
+    async def consume_exact_in_session(
+        self, db, approval_id: str, *, tool_name: str, fingerprint: str, owner_principal_id: str,
+        operator_session_id: str,
+    ) -> bool:
+        """Spend one exact approved request (one use) in the caller's writer transaction.
+
+        The caller admits the approved work in this same transaction (#1309,
+        connector sends), so a refusal later in it rolls the consumption back
+        and the approval stays approved. The conditional approved -> consumed
+        update is the one-use fence, as in ``consume_approved``. Returns False
+        when the row is not that exact, current, approved request.
+        """
+        now = get_clock().now(timezone.utc)
+        consumed = await db.execute(
+            update(ApprovalRequest)
+            .execution_options(synchronize_session=False)
+            .where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.status == "approved",
+                ApprovalRequest.tool_name == tool_name,
+                ApprovalRequest.fingerprint == fingerprint,
+                ApprovalRequest.owner_principal_id == owner_principal_id,
+                ApprovalRequest.operator_session_id == operator_session_id,
+                or_(ApprovalRequest.expires_at.is_(None), ApprovalRequest.expires_at > now),
+            )
+            .values(status="consumed", resolved_at=now)
+        )
+        return consumed.rowcount == 1
+
     async def resolve_exact(self, approval_id: str, decision: str, *, expected_digest: str,
                             owner_principal_id: str, operator_session_id: str):
         from src.work_board.repository import _begin_sqlite_immediate

@@ -124,8 +124,8 @@ remedy is to run Seraph on the host), are **blocked**: these tools return
 `process_isolation_unavailable:<reason>` before any approval, and there is no
 unprotected mode. Every other backend capability runs.
 `process_tools.process_sandbox_report()` reports the posture without
-blocking, for the native host production mode planned in
-[#1138](https://github.com/seraph-quest/seraph/issues/1138). The process-tool
+blocking; the native host production preflight
+([#1138](https://github.com/seraph-quest/seraph/issues/1138)) reads it. The process-tool
 `RLIMIT_AS` is now 8 GiB (it was 512 MiB, under which `node` and `npm` could
 not start).
 
@@ -147,6 +147,36 @@ Proof and limits:
   and a `start_process` network policy
   ([#1130](https://github.com/seraph-quest/seraph/issues/1130)) are follow-up
   work.
+
+Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
+is **Partial** (slice 1). `./manage.sh -e prod host build|preflight|up|run|
+down|status|logs|unit` runs the production backend on the host on
+`127.0.0.1` behind the operator's same-host HTTPS ingress, with a scrubbed
+environment (no `.env.dev`), the built cockpit served by the backend outside
+the interface gate, a server-side `https_ingress_required` refusal for `/api`
+and `/ws` requests that bypassed the ingress, a native preflight (host
+ownership and bind identity, lifecycle directory, free owner lease, ingress
+configuration, not in a container, current content-stamped build, Python
+runtime; sandbox and Cordis reported as `degraded`, never blocking), stop by
+SIGTERM to the server with no deadline, and a printed-only systemd user unit.
+Backup, restore and rollback are the existing `-e prod` commands; they refuse
+while the native backend holds the owner lease. It is the recommended
+production install; Docker stays supported without agent commands until
+#1135. The preflight's inference receipt now names NEAR TEE
+([#1398](https://github.com/seraph-quest/seraph/issues/1398)).
+
+Proof and limits: the launcher, the preflight checks, Compose/native
+environment parity, the build stamp, the owner lease (held, and free after its
+holder is SIGKILLed), the systemd unit text, the cockpit server and the HTTPS
+gate (including uvicorn's loopback-only forwarded-header trust) are covered by
+offline tests with stubs and plain ASGI apps; no real ingress, provider or
+production stack ran. Not yet recorded: an end-to-end `host build` / `host up`
+/ login / `/ws/chat` / `down` / `backup` / `restore` / `rollback` run with a
+simulated ingress, the Linux receipt with the sandbox `ready` and one
+sandboxed `run_command`, the macOS receipt with `platform_unsupported`, and
+the Linux test that a killed backend's sandboxed `start_process` child is gone
+before restore takes the lease. macOS native production blocks agent commands
+until #1129; a launchd file and a remote ingress are not provided.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50

@@ -789,6 +789,9 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
     _flag("SCREEN_ANALYSIS_PROVIDER", "security_switch",
           _PINNED_INFERENCE + "selects the screenshot analysis provider, behind its consent"),
     _flag("SERAPH_VLM_MODE", "security_switch", _PINNED_INFERENCE + "selects the retired local VLM route"),
+    _flag("SERAPH_HOST_MODE", "security_switch",
+          "operator authentication boundary: native host mode (#1138) refuses /api and /ws requests that "
+          "bypassed the loopback HTTPS ingress (https_ingress_required)"),
     # Launcher-only flags (manage.sh starts a native process before the backend boots).
     _flag("DAEMON_ENABLED", "security_switch",
           _CONSENT + "starts the native screen-capture daemon under the OS capture permission", launcher=True),
@@ -808,7 +811,7 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
 )
 # String settings fields that select composition. Hand-kept and review-only:
 # no scan finds these, so review adds each new selector here.
-STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE"})
+STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE", "SERAPH_HOST_MODE"})
 _LAUNCHER_FLAG = re.compile(r"\$\{?([A-Z][A-Z0-9_]*_ENABLED)\b")
 _ENV = "src.observer.screen_analysis_settings"
 

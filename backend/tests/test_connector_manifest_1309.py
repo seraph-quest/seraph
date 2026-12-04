@@ -178,7 +178,7 @@ def test_a_wildcard_egress_host_is_refused(host):
 
 
 @pytest.mark.parametrize("host", ["https://api.connector.test", "api.connector.test:443", "api.connector.test/v1",
-                                  "localhost", "foo.localhost", "10.0.0.1", "127.0.0.0x1", "169.254.169.0xfe",
+                                  "localhost", "foo.localhost", "printer.local", "api.connector.local", "10.0.0.1", "127.0.0.0x1", "169.254.169.0xfe",
                                   "10.0.0.0xa", "0x7f.0.0.1.0x0", "api.connector.1test", "api.connector.-test",
                                   "API.connector.test", "user@api.connector.test", ""])
 def test_egress_holds_exact_host_names_only(host):
@@ -187,12 +187,27 @@ def test_egress_holds_exact_host_names_only(host):
     assert _refused(manifest) == "egress_invalid"
 
 
-@pytest.mark.parametrize("host", ["127.0.0.0x1", "169.254.169.0xfe", "auth.localhost"])
+@pytest.mark.parametrize("host", ["127.0.0.0x1", "169.254.169.0xfe", "auth.localhost", "auth.local"])
 def test_an_oauth_host_in_ip_or_loopback_form_is_refused(host):
     manifest = _manifest()
     manifest["auth_methods"][0]["token_host"] = host
     manifest["egress"] = [*manifest["egress"], host]
     assert _refused(manifest) == "egress_invalid"
+
+
+def test_a_label_that_only_ends_like_local_is_a_host_name():
+    # Only the exact multicast-DNS ``local`` label is refused (S1 review note).
+    manifest = _manifest()
+    manifest["egress"].extend(["api.connector.locale", "local.connector.test"])
+    assert {"api.connector.locale", "local.connector.test"} <= set(validate_manifest(manifest).egress)
+
+
+def test_the_manifest_exposes_each_auth_method_for_connect_and_disconnect():
+    method = validate_manifest(_manifest()).auth_method("oauth")
+    assert (method.kind, method.authorize_host, method.token_host, method.revoke_supported) == (
+        "oauth2_pkce", "auth.connector.test", "auth.connector.test", True)
+    assert method.scopes == ("channels:history", "channels:read", "chat:write")
+    assert validate_manifest(_manifest()).auth_method("missing") is None
 
 
 def test_xn_top_level_labels_are_host_names():

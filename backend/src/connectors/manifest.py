@@ -13,8 +13,8 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * every scope a capability names is declared under its auth method, and every
   declared scope and auth method is used (no unused scopes or auth methods);
 * ``egress`` holds exact HTTPS host names: no wildcard, scheme, port, path,
-  IP literal in any notation (the top-level label starts with a letter) or
-  ``localhost``;
+  IP literal in any notation (the top-level label starts with a letter),
+  ``localhost`` or the multicast-DNS ``local`` label;
 * data classes come from a closed vocabulary; every class a capability names is
   declared and every declared class is used;
 * a read has no effect or approval and picks grant selectors from a closed set;
@@ -74,8 +74,10 @@ _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 # The top-level label starts with a letter, so no numeric or hex IP form
 # (``127.0.0.0x1``, ``169.254.169.0xfe``) that getaddrinfo would resolve passes.
 _TOP_LABEL = re.compile(r"[a-z][a-z0-9-]*\Z")
-# Hosts that always resolve to this machine.
-_LOOPBACK_NAMES = frozenset({"localhost"})
+# Top-level labels that never name a provider on the internet: ``localhost``
+# always resolves to this machine and ``local`` is resolved by multicast DNS on
+# the local network (RFC 6762), so neither may be a connector's egress host.
+_LOOPBACK_NAMES = frozenset({"localhost", "local"})
 # Unicode categories refused in free text: C0/C1 controls (Cc), format characters
 # such as bidi overrides (Cf), line/paragraph separators, surrogates, private use
 # and unassigned code points.
@@ -103,6 +105,19 @@ class ConnectorCapability:
 
 
 @dataclass(frozen=True)
+class ConnectorAuthMethod:
+    """One declared auth method: what the connect flow and Disconnect may contact for it."""
+    method_id: str
+    kind: str
+    scopes: tuple[str, ...]
+    # ``oauth2_pkce`` only: the exact hosts of the authorize and token endpoints (both in ``egress``).
+    authorize_host: str | None
+    token_host: str | None
+    # Whether Disconnect may ask the provider to revoke the credential (design question 10).
+    revoke_supported: bool
+
+
+@dataclass(frozen=True)
 class ConnectorManifest:
     connector_id: str
     version: int
@@ -112,6 +127,10 @@ class ConnectorManifest:
     egress: tuple[str, ...]
     data_classes: tuple[str, ...]
     capabilities: tuple[ConnectorCapability, ...]
+    auth_methods: tuple[ConnectorAuthMethod, ...] = ()
+
+    def auth_method(self, method_id: str) -> ConnectorAuthMethod | None:
+        return next((item for item in self.auth_methods if item.method_id == method_id), None)
 
     @property
     def scopes(self) -> tuple[str, ...]:
@@ -224,6 +243,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     # Auth methods: id -> declared scopes.
     auth_scopes: dict[str, tuple[str, ...]] = {}
     auth_kinds: list[str] = []
+    auth_methods: list[ConnectorAuthMethod] = []
     for method in _list(top["auth_methods"], where="auth_methods", empty=False):
         kind = method.get("kind") if type(method) is dict else None
         oauth = kind == "oauth2_pkce"
@@ -254,6 +274,9 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             scopes.append(entry["scope"])
         auth_scopes[method["id"]] = tuple(scopes)
         auth_kinds.append(kind)
+        auth_methods.append(ConnectorAuthMethod(method["id"], kind, tuple(scopes),
+                                                method["authorize_host"] if oauth else None,
+                                                method["token_host"] if oauth else None, revoke["supported"]))
 
     raw_capabilities = _list(top["capabilities"], where="capabilities", empty=False)
     by_id: dict[str, dict] = {}
@@ -338,7 +361,7 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     if set(declared_classes) - used_classes:
         _fail("data_class_unused")
     return ConnectorManifest(connector_id, top["version"], display_name, provider_kind, tuple(auth_kinds), egress,
-                             tuple(declared_classes), tuple(capabilities))
+                             tuple(declared_classes), tuple(capabilities), tuple(auth_methods))
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -373,6 +396,7 @@ def load_manifest(data: bytes, *, connector_id: str | None = None) -> ConnectorM
 
 
 __all__ = ["AUTH_KINDS", "CAPABILITY_KINDS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
-           "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "PROVIDER_KINDS", "SCHEMA", "ConnectorCapability",
+           "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
+           "ConnectorCapability",
            "ConnectorManifest", "ConnectorManifestInvalid", "ConnectorProviderEntry", "load_manifest",
            "manifest_digest", "validate_manifest"]

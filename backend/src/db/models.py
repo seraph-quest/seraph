@@ -1048,6 +1048,54 @@ class GitHubFollowthroughConnection(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_now, index=True)
 
 
+class ConnectorConnection(SQLModel, table=True):
+    """One operator connection of a connector-SDK provider (#1309, slice 2).
+
+    Owned by ``seraph.connections.v1``. It holds references only: the
+    credentials live in the vault (``seraph.vault.v1``) under
+    ``vault_secret_key`` + ``/<field>`` and this row never holds a token,
+    code verifier or password. ``vault_secret_key`` and
+    ``credential_fingerprint`` are excluded from every API projection, job
+    input, artifact and audit detail (``connectors.connections.ConnectionDirectory``).
+
+    ``state``: ``preparing`` (a PKCE login is pending or being exchanged),
+    ``ready``, ``revoking`` (Disconnect committed; cleanup running),
+    ``revoked`` or ``needs_reconnect`` (the provider refused a refresh). Every
+    change that must stop admitted calls bumps ``revision``. The pending login
+    is ``login_state_digest`` (sha256 of the one-time ``state`` value), bound to
+    ``owner_session_id``; it is consumed once or cancelled and has no timer.
+    ``access_expires_at`` is the provider's own ``expires_in`` fact for the
+    current access token; Seraph adds no expiry of its own.
+    """
+
+    __tablename__ = "connector_connections"
+    __table_args__ = (
+        Index("ix_connector_connections_owner_connector", "owner_principal_id", "connector_id", "state"),
+        Index("ux_connector_connections_login_state", "login_state_digest", unique=True),
+    )
+
+    connection_id: str = Field(default_factory=_uuid, primary_key=True)
+    owner_principal_id: str = Field(index=True)
+    owner_session_id: str = Field(index=True)
+    connector_id: str = Field(index=True, max_length=48)
+    manifest_digest: str = Field(max_length=64)
+    auth_method: str = Field(max_length=64)
+    account_label: str = Field(default="", max_length=200)
+    granted_scopes_json: str = Field(default="[]")
+    vault_secret_key: str = Field(unique=True, max_length=256)
+    credential_fingerprint: str = Field(default="", max_length=128)
+    state: str = Field(default="preparing", index=True)
+    revision: int = Field(default=1, index=True)
+    login_state_digest: Optional[str] = Field(default=None, max_length=64)
+    # sha256 of the callback the login was started with; the finish must name the same one.
+    redirect_uri_digest: str = Field(default="", max_length=64)
+    access_expires_at: Optional[datetime] = Field(default=None)
+    # Disconnect's provider-side revoke: "", "revoked", "failed", "not_supported" or "not_attempted".
+    provider_revoke: str = Field(default="", max_length=32)
+    created_at: datetime = Field(default_factory=_now, index=True)
+    updated_at: datetime = Field(default_factory=_now, index=True)
+
+
 class ProjectSourceSnapshot(SQLModel, table=True):
     """One bounded read-only issue/PR sync of the selected repository.
 

@@ -11,8 +11,13 @@ connector with no reviewed manifest. It has no service method, timer, queue
 or store.
 
 Providers: none yet. ``CONNECTOR_PROVIDERS`` is the closed reviewed registry
-and slice 1 reviews no connector, so this seam admits no work, gates no route
-and changes nothing for the operator. Later slices add the providers
+and no connector is reviewed, so in practice this seam admits no work, gates
+no route and changes nothing for the operator. Slice 2's one admission point
+is ``connectors.connections.finish_connect``: the check is the last step of
+the writer transaction that consumes a PKCE login (before the token
+request); a refusal consumes nothing and is recorded under
+``connector:<connector_id>`` (source ``capability_seam``). Disconnect and the
+credential handle's per-call checks are never gated by the seam. Later slices add the providers
 (``manifest``, ``read``, ``draft``, ``send``), the connection and grant rows,
 and the admission check, which will run once as the last step before the
 admitting commit, inside its transaction, and decide through this module's

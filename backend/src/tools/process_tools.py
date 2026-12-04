@@ -1446,7 +1446,31 @@ def _sandbox_startup_failure(reason: str, diagnostic: str) -> process_sandbox.Pr
     return process_sandbox.blocked(code, bwrap_lines[-1][:240] if bwrap_lines else "")
 
 
+def _stop_unregistered_child(popen: subprocess.Popen[Any], identity: _ProcessLeaderIdentity | None) -> bool:
+    """Stop and reap a launched child the manager never registered; True when proven stopped.
+
+    The verified group kill when the leader's identity is known; otherwise the
+    leader itself (an unreaped Popen's PID cannot be recycled), whose death
+    tears the sandbox down (``--die-with-parent`` and the pid namespace).
+    """
+    try:
+        if identity is not None:
+            termination = _kill_process_group(
+                popen, leader_identity=identity,
+                descendant_identities=_snapshot_process_descendants(popen, identity),
+            )
+            return _termination_cleanup_status(termination)[0] == "stopped"
+        if popen.poll() is None:
+            popen.kill()
+        popen.wait()
+        return True
+    except Exception:
+        logger.exception("Failed to stop an unregistered process-tool child %s", popen.pid)
+        return False
+
+
 _FENCE_STOPPED_MESSAGE = "workspace maintenance stopped this command before it started; nothing ran."
+_SESSION_STOPPED_MESSAGE = "session cleanup stopped this process before it started; nothing ran."
 _READ_ONLY_LEVEL_HINT = (
     "(note: the workspace top level, artifacts/ and artifacts/mail/ are read-only for commands; "
     "write inside a subfolder or use the file tools)"
@@ -1529,8 +1553,66 @@ def _sandbox_approval_context(*, network: str) -> dict[str, Any]:
         "workspace_view_read_only_levels": [".", "artifacts", "artifacts/mail"],
         "host_paths_outside_workspace_visible": False,
         "network_namespace": "loopback_only" if network == "none" else "host_shared",
-        "approval_notes": process_sandbox.approval_lines(network, counts),
+        "approval_notes": process_sandbox.approval_lines(network, counts, local_no_login=_local_no_login_active()),
     }
+
+
+# The approval admission (#1399 review): an approved run_command/start_process
+# is checked inside the approval's consuming transaction, so a refusal there
+# leaves the approval approved and unconsumed (as #1389 did for execute_code).
+_ADMITTED_KEY = "process_sandbox_admitted"
+
+
+def process_call_admission(arguments: dict[str, Any]) -> Callable[[], None]:
+    """The admission of one ``run_command``/``start_process`` call (``get_capability_admission``).
+
+    Runs every refusal that can be decided before the child: argument
+    validation, the host posture, the launch fence, the workspace view (built
+    and released) and, last, the ``seraph.sandbox.v1`` seam. An admitted
+    call is marked in its invocation's admission scope, so the manager does
+    not ask the seam again. What can still refuse after admission is only
+    what can change between the two moments: a posture change, maintenance
+    starting, or a view entry changed (rebuilt at launch).
+    """
+    from src.tools.approval import current_admission_scope
+
+    scope = current_admission_scope()
+
+    def admit() -> None:
+        _executable, _args, cwd = _normalize_command_invocation(
+            command=str(arguments.get("command", "") or "").strip(),
+            args_json=str(arguments.get("args_json", "") or ""),
+            cwd=str(arguments.get("cwd", "") or ""),
+        )
+        del cwd
+        _require_sandbox_posture()
+        if process_runtime_manager.launches_refused():
+            raise ValueError("workspace maintenance is in progress; agent commands are temporarily unavailable.")
+        root, protected, access_for = _sandbox_view_policy()
+        process_sandbox.build_workspace_view(root, protected, access_for).close()
+        from src.runtime_plugins.sandbox_seam import require_sandbox
+        require_sandbox()
+        if scope is not None:
+            scope[_ADMITTED_KEY] = True
+
+    return admit
+
+
+def _require_sandbox_unless_admitted() -> None:
+    """The seam's one check of a call no wrapper admitted, made right before the child exists."""
+    from src.tools.approval import current_admission_scope
+
+    scope = current_admission_scope()
+    if scope is not None and scope.pop(_ADMITTED_KEY, False):
+        return
+    from src.runtime_plugins.sandbox_seam import require_sandbox
+    require_sandbox()
+
+
+def _local_no_login_active() -> bool:
+    from src.auth.service import local_no_login_active
+
+    return local_no_login_active()
 
 
 def _sandbox_preflight_error() -> str | None:
@@ -2330,12 +2412,16 @@ def run_owned_argv(
             raise
         deadline = time.monotonic() + timeout_seconds
         if sandbox is not None:
+            # No startup deadline: the launch ends on the guard's report or
+            # EOF; only the command's own deadline and cancellation interrupt
+            # the wait, and the loop below then stops the group as usual.
             startup = process_sandbox.await_startup(
                 process,
                 sandbox.status_read_fd,
-                deadline=min(deadline, time.monotonic() + process_sandbox.STARTUP_TIMEOUT_SECONDS),
+                interrupted=lambda: time.monotonic() >= deadline
+                or (cancel_event is not None and cancel_event.is_set()),
             )
-            if startup is not None:
+            if startup not in (None, process_sandbox.STARTUP_INTERRUPTED):
                 termination = _kill_process_group(
                     process,
                     leader_identity=leader_identity,
@@ -2537,14 +2623,42 @@ class _LaunchTicket:
     Open from admission to the fence until the leader is registered; a fence
     (workspace swap, shutdown) waits only for open tickets, a window that
     holds no blocking wait. ``fenced`` records that a fence stopped this
-    launch before it reported, so the caller says so instead of a startup failure.
+    launch before it reported, so the caller says so instead of a startup failure;
+    ``session_stopped`` records the same for the owning session's teardown.
     """
 
     owner_session_id: str | None = None
     open: bool = True
     fenced: bool = False
+    session_stopped: bool = False
+    # The cleanup status of that manager stop; ``stop_done`` is set once it ran.
+    stop_status: str | None = None
+    stop_done: threading.Event = field(default_factory=threading.Event, repr=False)
     process: subprocess.Popen[Any] | None = None
     identity: _ProcessLeaderIdentity | None = field(default=None, repr=False)
+
+
+def _stop_inflight_launch(ticket: _LaunchTicket) -> str:
+    """Stop one in-flight launch through its verified group; its cleanup status.
+
+    The status is recorded on the ticket and ``stop_done`` is set however the
+    stop ends, so the launching call (waiting on it) never waits forever.
+    """
+    popen, identity = ticket.process, ticket.identity
+    status = "failed"
+    try:
+        termination = _kill_process_group(
+            popen,
+            leader_identity=identity,
+            descendant_identities=_snapshot_process_descendants(popen, identity),
+        )
+        status, _remaining = _termination_cleanup_status(termination)
+    except Exception:
+        logger.exception("In-flight command stop failed for pid %s", getattr(popen, "pid", None))
+    finally:
+        ticket.stop_status = status
+        ticket.stop_done.set()
+    return status
 
 
 class ProcessRuntimeManager:
@@ -2700,6 +2814,10 @@ class ProcessRuntimeManager:
             if descendant_identities is not None:
                 process.descendant_identities = descendant_identities
 
+    def launches_refused(self) -> bool:
+        with self._lock:
+            return bool(self._launches_blocked)
+
     def _enter_launch(self, owner_session_id: str | None = None) -> _LaunchTicket:
         with self._lock:
             if self._launches_blocked:
@@ -2767,17 +2885,7 @@ class ProcessRuntimeManager:
                 ticket.fenced = True
         stopped = unknown = failed = 0
         for ticket in inflight:
-            popen, identity = ticket.process, ticket.identity
-            try:
-                termination = _kill_process_group(
-                    popen,
-                    leader_identity=identity,
-                    descendant_identities=_snapshot_process_descendants(popen, identity),
-                )
-                status, _remaining = _termination_cleanup_status(termination)
-            except Exception:
-                logger.exception("In-flight command stop failed for pid %s", getattr(popen, "pid", None))
-                status = "failed"
+            status = _stop_inflight_launch(ticket)
             stopped += status == "stopped"
             unknown += status == "unknown"
             failed += status not in {"stopped", "unknown"}
@@ -2854,9 +2962,9 @@ class ProcessRuntimeManager:
                 executable, args, resolved_cwd, worker_root, network="none", posture=posture
             )
             # #1329: the sandbox seam gates the spawn; its one check is the last
-            # step before the child exists, and a refusal raises with nothing run.
-            from src.runtime_plugins.sandbox_seam import require_sandbox
-            require_sandbox()
+            # step before the child exists (or it already ran in the approval's
+            # admission and is not asked again), and a refusal raises with nothing run.
+            _require_sandbox_unless_admitted()
             result = run_owned_argv(
                 sandbox.launch.argv,
                 cwd=resolved_cwd,
@@ -2966,11 +3074,13 @@ class ProcessRuntimeManager:
             except BaseException:
                 _delete_runtime_dir(worker_root)
                 raise
+            popen: subprocess.Popen[Any] | None = None
+            leader_identity: _ProcessLeaderIdentity | None = None
             try:
                 # #1329: the sandbox seam gates the spawn; its one check is
-                # the last step, before the log file or the child exists.
-                from src.runtime_plugins.sandbox_seam import require_sandbox
-                require_sandbox()
+                # the last step, before the log file or the child exists (or
+                # it already ran in the approval's admission and is not asked again).
+                _require_sandbox_unless_admitted()
                 output_fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(output_fd, "w", encoding="utf-8", errors="replace") as output_stream:
                     popen = _spawn_sandboxed(
@@ -2988,14 +3098,64 @@ class ProcessRuntimeManager:
                 sandbox.launch.close_child_fds()
                 leader_identity = _capture_process_identity(popen)
                 self._spawned(ticket, popen, leader_identity)
-                startup = process_sandbox.await_startup(
-                    popen,
-                    sandbox.launch.status_read_fd,
-                    deadline=time.monotonic() + process_sandbox.STARTUP_TIMEOUT_SECONDS,
-                )
+                # No deadline: the launch ends on the guard's report, or on
+                # EOF once bwrap and the guard are gone (a stop, the fence or
+                # a failed start all end it that way).
+                startup = process_sandbox.await_startup(popen, sandbox.launch.status_read_fd)
+                refusal: Exception | None = None
+                managed: ManagedProcess | None = None
+                if startup is not None:
+                    # A launch this manager stopped (fence, session teardown)
+                    # is reported as that stop; the cached probe stays valid.
+                    if ticket.fenced:
+                        refusal = ValueError(_FENCE_STOPPED_MESSAGE)
+                    elif ticket.session_stopped:
+                        refusal = ValueError(_SESSION_STOPPED_MESSAGE)
+                    else:
+                        diagnostic, _truncated = _tail_text(output_path, max_chars=4000)
+                        refusal = _sandbox_startup_failure(startup, diagnostic)
+                else:
+                    descendant_identities = _snapshot_process_descendants(popen, leader_identity)
+                    managed = ManagedProcess(
+                        process_id=process_id,
+                        popen=popen,
+                        command=executable,
+                        args=args,
+                        cwd=str(resolved_cwd),
+                        output_path=output_path,
+                        worker_root=worker_root,
+                        started_at=_utc_now(),
+                        owner_session_id=owner_session_id,
+                        process_group_id=leader_identity.process_group_id if leader_identity else None,
+                        leader_identity=leader_identity,
+                        descendant_identities=descendant_identities,
+                    )
+                    with self._lock:
+                        if ticket.fenced:
+                            refusal = ValueError(_FENCE_STOPPED_MESSAGE)
+                        elif owner_session_id is not None and owner_session_id in self._stopping_sessions:
+                            refusal = ValueError(
+                                "session cleanup is in progress; start_process is temporarily unavailable."
+                            )
+                        else:
+                            # Registered and out of the in-flight set in one
+                            # step, so a stop-all sees it in exactly one of them.
+                            self._processes[process_id] = managed
+                            self._inflight.pop(popen.pid, None)
+                if refusal is not None:
+                    raise refusal
             except BaseException:
-                if ticket.process is None:
-                    # Nothing was forked: reclaim the log file and worker root.
+                # Anything after the fork that did not register the process
+                # stops it here (#1399 review S3): an unregistered child must
+                # never outlive this call. Nothing forked: just reclaim.
+                if ticket.fenced or ticket.session_stopped:
+                    # The manager's own stop of this launch is in progress;
+                    # its outcome decides the cleanup (it ends: the stop is
+                    # bounded by the group kill's own reap bound).
+                    ticket.stop_done.wait()
+                stopped = (popen is None or ticket.stop_status == "stopped"
+                           or _stop_unregistered_child(popen, leader_identity))
+                if stopped:
                     try:
                         output_path.unlink(missing_ok=True)
                     except OSError:
@@ -3004,55 +3164,6 @@ class ProcessRuntimeManager:
                 raise
             finally:
                 sandbox.launch.close()
-            refusal: Exception | None = None
-            if startup is not None:
-                if ticket.fenced:
-                    refusal = ValueError(_FENCE_STOPPED_MESSAGE)
-                else:
-                    diagnostic, _truncated = _tail_text(output_path, max_chars=4000)
-                    refusal = _sandbox_startup_failure(startup, diagnostic)
-            else:
-                descendant_identities = _snapshot_process_descendants(popen, leader_identity)
-                managed = ManagedProcess(
-                    process_id=process_id,
-                    popen=popen,
-                    command=executable,
-                    args=args,
-                    cwd=str(resolved_cwd),
-                    output_path=output_path,
-                    worker_root=worker_root,
-                    started_at=_utc_now(),
-                    owner_session_id=owner_session_id,
-                    process_group_id=leader_identity.process_group_id if leader_identity else None,
-                    leader_identity=leader_identity,
-                    descendant_identities=descendant_identities,
-                )
-                with self._lock:
-                    if ticket.fenced:
-                        refusal = ValueError(_FENCE_STOPPED_MESSAGE)
-                    elif owner_session_id is not None and owner_session_id in self._stopping_sessions:
-                        refusal = ValueError(
-                            "session cleanup is in progress; start_process is temporarily unavailable."
-                        )
-                    else:
-                        # Registered and out of the in-flight set in one step,
-                        # so a stop-all sees it in exactly one of them.
-                        self._processes[process_id] = managed
-                        self._inflight.pop(popen.pid, None)
-            if refusal is not None:
-                termination = _kill_process_group(
-                    popen,
-                    leader_identity=leader_identity,
-                    descendant_identities=_snapshot_process_descendants(popen, leader_identity),
-                )
-                cleanup_status, _remaining = _termination_cleanup_status(termination)
-                if cleanup_status == "stopped":
-                    try:
-                        output_path.unlink(missing_ok=True)
-                    except OSError:
-                        logger.debug("Failed to delete process log %s", output_path, exc_info=True)
-                    _delete_runtime_dir(worker_root)
-                raise refusal
         finally:
             self._finish_launch(ticket)
         return {**managed.status_payload(), **sandbox.view_summary}
@@ -3221,6 +3332,7 @@ class ProcessRuntimeManager:
 
         processes: list[ManagedProcess] = []
         claimed: list[ManagedProcess] = []
+        inflight: list[_LaunchTicket] = []
         conflicts = 0
         stopped_count = 0
         unknown_count = 0
@@ -3233,6 +3345,13 @@ class ProcessRuntimeManager:
                     for process in self._processes.values()
                     if process.owner_session_id == session_id
                 ]
+                # A start_process of this session still waiting for its
+                # guard has no startup deadline (#1399 review S1): teardown
+                # ends it, and its caller reports the stop.
+                inflight = [ticket for ticket in self._inflight.values()
+                            if ticket.owner_session_id == session_id]
+                for ticket in inflight:
+                    ticket.session_stopped = True
                 for process in processes:
                     if process.stop_claimed:
                         conflicts += 1
@@ -3241,6 +3360,11 @@ class ProcessRuntimeManager:
                     process.stop_requested = True
                     claimed.append(process)
 
+            for ticket in inflight:
+                status = _stop_inflight_launch(ticket)
+                stopped_count += status == "stopped"
+                unknown_count += status == "unknown"
+                failed_count += status not in {"stopped", "unknown"}
             for process in claimed:
                 try:
                     payload = self._stop_managed_process(process, force=True)
@@ -3287,7 +3411,7 @@ class ProcessRuntimeManager:
                         process.stop_claimed = False
                 receipt = {
                     "session_id": session_id,
-                    "requested": len(processes),
+                    "requested": len(processes) + len(inflight),
                     "stopped": stopped_count,
                     "unknown": unknown_count,
                     "failed": failed_count,
@@ -3298,7 +3422,7 @@ class ProcessRuntimeManager:
                 self.end_session_cleanup(session_id)
         if fail_closed and (unknown_count or failed_count or conflicts):
             raise SessionProcessCleanupError(receipt)
-        return len(processes)
+        return len(processes) + len(inflight)
 
 
 process_runtime_manager = ProcessRuntimeManager()
@@ -3405,6 +3529,9 @@ class RunCommandTool(Tool):
     def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
         return _sandbox_preflight_error()
 
+    def get_capability_admission(self, arguments: dict[str, Any]) -> Callable[[], None]:
+        return process_call_admission(arguments)
+
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):
             payload = dict(args[0])
@@ -3483,6 +3610,9 @@ class StartProcessTool(Tool):
 
     def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
         return _sandbox_preflight_error()
+
+    def get_capability_admission(self, arguments: dict[str, Any]) -> Callable[[], None]:
+        return process_call_admission(arguments)
 
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):

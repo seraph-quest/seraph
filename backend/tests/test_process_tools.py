@@ -9,6 +9,7 @@ import resource
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import textwrap
 import threading
@@ -37,6 +38,7 @@ from src.tools.process_tools import (
     start_process,
     stop_process,
 )
+from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
 # Every test here reaches the database (#1222).
@@ -455,7 +457,10 @@ def test_run_command_descendant_dies_when_the_parent_exits():
     )
     assert result["timed_out"] is False and result["exit_code"] == 0, result
     assert (state / "leader-ready").is_file() and (state / "parent-exited.marker").is_file()
-    assert not _fifo_has_reader(state / "held.fifo"), "a same-group descendant outlived its leader"
+    # Pipe EOF came from the descendant's exit; its FIFO descriptor closes in
+    # the same exit, possibly a moment later: wait on that cause.
+    wait_until_blocking(lambda: not _fifo_has_reader(state / "held.fifo"),
+                        what="the same-group descendant ending with its leader")
 
 
 def test_run_command_cancel_event_kills_in_flight_process_within_bound(tmp_path, monkeypatch):
@@ -1356,7 +1361,11 @@ def test_stop_process_after_parent_exit_finds_the_sandbox_torn_down():
 
     listed = wait_until_blocking(parent_exited_listing, what="the leader exiting after its descendant was ready")
     assert (state / "leader-ready").is_file()
-    assert not _fifo_has_reader(state / "held.fifo"), "a same-group descendant outlived its leader"
+    # The leader's exit tears the namespace down; the kernel then retires the
+    # descendant, whose exit releases the FIFO. Wait on that cause (a
+    # surviving descendant fails at the liveness watchdog).
+    wait_until_blocking(lambda: not _fifo_has_reader(state / "held.fifo"),
+                        what="the same-group descendant ending with its leader's namespace")
 
     managed_payload = next(process for process in listed if process["process_id"] == process_id)
     output_path = Path(managed_payload["output_path"])
@@ -1993,3 +2002,130 @@ async def test_shutdown_stops_agent_commands_before_the_owner_lease_is_released(
         assert order == []
     assert order == ["agent_commands_stopped", "lease_released"]
     assert process_runtime_manager._launches_blocked == 0
+
+
+def test_start_process_stops_a_child_it_could_not_register(monkeypatch, spawned):
+    """#1399 review S3: an exception after the fork (here the startup wait) never leaks an
+    unregistered child; it is stopped and reaped, and its log and worker root reclaimed."""
+    from src.execution import process_isolation
+
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_prepare_sandbox", lambda *a, **k: process_tools_module._PreparedSandbox(
+        launch=SimpleNamespace(argv=["bwrap"], pass_fds=[], status_read_fd=-1, close=lambda: None,
+                               close_child_fds=lambda: None), env={}, view_summary={}))
+    children = []
+
+    def fork(argv, **kwargs):
+        child = spawned.popen([process_tools_module.sys.executable, "-c", "import signal; signal.pause()"],
+                              start_new_session=True, stdout=kwargs["stdout"], stderr=kwargs["stderr"])
+        children.append(child)
+        return child
+
+    def startup_raises(*args, **kwargs):
+        raise RuntimeError("startup wait failed")
+
+    monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", fork)
+    monkeypatch.setattr(process_tools_module.process_sandbox, "await_startup", startup_raises)
+    with pytest.raises(RuntimeError, match="startup wait failed"):
+        process_runtime_manager.start_process(
+            command="python3", args_json=f'["{_write_script("anything.py", "print(1)")}"]')
+    assert len(children) == 1 and children[0].poll() is not None, "the unregistered child was left running"
+    assert process_runtime_manager.list_all_processes() == [] and process_runtime_manager._inflight == {}
+    assert not any(process_tools_module._process_runtime_root().glob("*.log"))
+    workers = process_tools_module._runtime_root() / "workers"
+    assert not workers.exists() or not any(workers.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="stopping a group needs the leader's /proc identity")
+def test_session_teardown_ends_a_start_process_still_waiting_for_its_guard(monkeypatch, spawned):
+    """#1399 review S1: a start_process launch has no startup deadline; a launch that never
+    reports (here a stand-in holding the status pipe) ends through session teardown, the call
+    reports that stop, nothing is left behind and the cached host probe is kept."""
+    from src.execution import process_isolation
+
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    status_read, status_write = os.pipe()
+    closed = []
+
+    def close_child_fds():
+        if not closed:
+            closed.append(True)
+            os.close(status_write)
+
+    monkeypatch.setattr(process_tools_module, "_prepare_sandbox", lambda *a, **k: process_tools_module._PreparedSandbox(
+        launch=SimpleNamespace(argv=["bwrap"], pass_fds=[status_write], status_read_fd=status_read,
+                               close=lambda: os.close(status_read), close_child_fds=close_child_fds),
+        env={}, view_summary={}))
+    children = []
+
+    def fork(argv, **kwargs):
+        # Holds the status pipe's write end and never reports, like a stuck launch.
+        child = spawned.popen([sys.executable, "-c", "import signal; signal.pause()"], start_new_session=True,
+                              pass_fds=(status_write,), stdout=kwargs["stdout"], stderr=kwargs["stderr"])
+        children.append(child)
+        return child
+
+    probe_cleared = []
+    monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", fork)
+    monkeypatch.setattr(process_tools_module.process_sandbox, "clear_probe_cache", lambda: probe_cleared.append(1))
+    outcome = {}
+    script = _write_script("stuck.py", "print(1)")
+
+    def launch():
+        tokens = set_runtime_context("session-stuck", "high_risk")
+        try:
+            process_runtime_manager.start_process(command="python3", args_json=f'["{script}"]')
+        except Exception as exc:  # the expected refusal, asserted below
+            outcome["error"] = exc
+        finally:
+            reset_runtime_context(tokens)
+
+    worker = threading.Thread(target=launch, daemon=True)
+    worker.start()
+    wait_until_blocking(lambda: process_runtime_manager._inflight, what="the launch waiting for its guard")
+    assert process_runtime_manager.stop_processes_for_session("session-stuck") == 1
+    worker.join(timeout=60)  # liveness watchdog only; the teardown above ends the wait
+    if worker.is_alive():
+        for child in children:
+            child.kill()
+        pytest.fail("session teardown did not end a launch waiting for its guard")
+    assert isinstance(outcome.get("error"), ValueError), outcome
+    assert "session cleanup stopped this process before it started" in str(outcome["error"])
+    assert process_runtime_manager.last_session_cleanup_receipt["stopped"] == 1
+    assert len(children) == 1 and children[0].poll() is not None
+    assert probe_cleared == [], "a stop by the manager is not a host failure"
+    assert process_runtime_manager.list_all_processes() == [] and process_runtime_manager._inflight == {}
+    assert not any(process_tools_module._process_runtime_root().glob("*.log"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="stopping a group needs the leader's /proc identity")
+def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monkeypatch, tmp_path):
+    """#1399 review S1: run_command's startup wait honours its cancel_event (and deadline);
+    the launch is stopped and reaped and the call reports the cancellation."""
+    status_read, status_write = os.pipe()
+    children = []
+
+    def fork(argv, **kwargs):
+        child = subprocess.Popen(argv, **kwargs)
+        children.append(child)
+        return child
+
+    def close_child_fds():
+        os.close(status_write)
+
+    monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", fork)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        result = process_tools_module.run_owned_argv(
+            [sys.executable, "-c", "import signal; signal.pause()"], cwd=tmp_path, env={}, timeout_seconds=600,
+            cancel_event=cancel,
+            sandbox=SimpleNamespace(pass_fds=[status_write], status_read_fd=status_read,
+                                    close_child_fds=close_child_fds))
+    finally:
+        os.close(status_read)
+    assert result.cancelled is True and result.timed_out is False, result
+    assert result.cleanup_status == "stopped", result
+    assert len(children) == 1 and children[0].poll() is not None

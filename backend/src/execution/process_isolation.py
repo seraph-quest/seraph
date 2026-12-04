@@ -49,7 +49,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from typing import Callable, Iterable, Literal, Mapping, Sequence
 
 from src.execution.repo_isolation import (
@@ -91,20 +90,25 @@ _REMEDIES = {
     "runtime_root_unsafe": "a command runtime lies in or contains $HOME, credentials or the workspace",
     "container_unsupported": CONTAINER_REMEDY,
     "sandbox_startup_failed": "bubblewrap exited before the command started; the host is re-probed on the next command",
-    "sandbox_startup_timeout": "the sandbox did not start in time; nothing ran",
     "workspace_view_mismatch": "the in-sandbox guard found the workspace view weaker than built; nothing ran",
     "workspace_view_unsafe": "the workspace cannot be represented safely in the sandbox view; fix the named entry",
 }
-NOT_VISIBLE_NOTE = "Host files outside the workspace are not visible."
+NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only /usr, /etc and the command "
+                    "runtime, a fresh /proc and /dev, a private /tmp and its own worker folder; "
+                    "your home directory and other host files are not visible.")
 
 READ_ONLY_LEVEL_NOTE = ("New files cannot be created, renamed or deleted at the workspace top level, "
                         "artifacts/ or artifacts/mail/.")
 STALE_INODE_NOTE = ("Top-level workspace files are bound by inode at launch: if Seraph replaces one by rename "
                     "while the command runs, the command keeps the old file and its writes to it are lost.")
-LOCALHOST_NOTE = "This process can reach localhost services, including Seraph's own API."
+LOCALHOST_NOTE = ("This process shares the host network: it can reach the internet, your local network, "
+                  "and localhost services, including Seraph's own API.")
+NO_LOGIN_NOTE = ("No-login mode is on: any loopback client is treated as the operator, so this process can act "
+                 "as you through Seraph's API (approve actions, change settings, read the vault).")
 
-PROBE_TIMEOUT_SECONDS = 15
-STARTUP_TIMEOUT_SECONDS = 15
+# No wall-clock bound decides a launch or the probe (the operator rejects
+# time-based gates): a launch ends on the guard's report or on EOF of the
+# status pipe, which arrives exactly when bwrap and the guard are gone.
 MAX_LEVEL_CHILDREN = 512
 MAX_DENIED_WALK_ENTRIES = 50_000
 VIEW_TMPFS_BYTES = 1024 * 1024
@@ -662,7 +666,7 @@ _help_cache: dict[str, frozenset[str]] = {}
 def bwrap_flags(bwrap_path: str) -> frozenset[str]:
     if bwrap_path not in _help_cache:
         try:
-            completed = subprocess.run([bwrap_path, "--help"], capture_output=True, timeout=5,
+            completed = subprocess.run([bwrap_path, "--help"], capture_output=True,
                                        env={"PATH": "/usr/bin:/bin"})
             text = (completed.stdout + completed.stderr).decode(errors="replace")
         except (OSError, subprocess.SubprocessError):
@@ -842,33 +846,36 @@ def sandbox_launch(target: Sequence[str], *, posture: ProcessIsolationPosture, r
     return SandboxLaunch(argv, [args_fd, status_write, *view.fds], status_read, view, [args_fd, status_write])
 
 
-def await_startup(popen: subprocess.Popen, status_read_fd: int, *, deadline: float) -> str | None:
-    """None once the guard reported ``ok``; otherwise the startup failure reason.
+STARTUP_INTERRUPTED = "interrupted"
 
+
+def await_startup(popen: subprocess.Popen, status_read_fd: int, *,
+                  interrupted: Callable[[], bool] | None = None, poll_seconds: float = 0.05) -> str | None:
+    """None once the guard reported ``ok``; otherwise why the launch never reached the command.
+
+    The status pipe's write end is held only by bwrap and the guard (the
+    backend closed its copy after the fork), so the wait ends on the guard's
+    line or on EOF, which means the launch is over: there is no deadline.
     bwrap exits before ``exec`` without the guard's sentinel when it cannot
     build the sandbox; the guard reports ``mismatch:<reason>`` when the view
-    or capabilities are not what was requested.
+    or capabilities are not what was requested. ``interrupted`` (the
+    command's own deadline or cancellation) is re-read every
+    ``poll_seconds`` and returns ``STARTUP_INTERRUPTED``; the caller stops
+    the group, which ends the launch.
     """
+    del popen  # the pipe alone decides; kept for the callers' symmetry
     buffer = b""
     while b"\n" not in buffer:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return "sandbox_startup_timeout"
-        ready, _, _ = select.select([status_read_fd], [], [], min(0.05, remaining))
-        if ready:
-            chunk = os.read(status_read_fd, 512)
-            if not chunk:
-                break
-            buffer += chunk
-            continue
-        if popen.poll() is not None:
-            # The writers are gone; drain anything written before exit.
-            os.set_blocking(status_read_fd, False)
-            try:
-                buffer += os.read(status_read_fd, 512)
-            except (BlockingIOError, OSError):
-                pass
+        if interrupted is not None:
+            if interrupted():
+                return STARTUP_INTERRUPTED
+            ready, _, _ = select.select([status_read_fd], [], [], poll_seconds)
+            if not ready:
+                continue
+        chunk = os.read(status_read_fd, 512)
+        if not chunk:
             break
+        buffer += chunk
     line = buffer.split(b"\n", 1)[0].decode(errors="replace")
     if line == "ok":
         return None
@@ -974,12 +981,10 @@ def _run_probe(candidate: ProcessIsolationPosture, runtime: IsolationRuntime, hi
             return "probe_failed"
         launch.close_child_fds()
         try:
-            started = await_startup(process, launch.status_read_fd, deadline=time.monotonic() + PROBE_TIMEOUT_SECONDS)
-            stdout, stderr = process.communicate(timeout=PROBE_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            return "probe_failed"
+            # The probe is a fixed program: it ends on its own, or its
+            # launch ends with EOF on the status pipe (no deadline).
+            started = await_startup(process, launch.status_read_fd)
+            stdout, stderr = process.communicate()
         finally:
             launch.close()
         if started is not None:
@@ -1025,7 +1030,8 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
     return payload
 
 
-def approval_lines(network: Literal["none", "host"], view_counts: Mapping[str, int] | None = None) -> list[str]:
+def approval_lines(network: Literal["none", "host"], view_counts: Mapping[str, int] | None = None, *,
+                   local_no_login: bool = False) -> list[str]:
     """Operator-visible approval text for a sandboxed process launch."""
     counts = view_counts or {}
     lines = ["Runs in an OS sandbox (bubblewrap, all capabilities dropped).",
@@ -1035,6 +1041,8 @@ def approval_lines(network: Literal["none", "host"], view_counts: Mapping[str, i
              READ_ONLY_LEVEL_NOTE, NOT_VISIBLE_NOTE, STALE_INODE_NOTE]
     if network == "host":
         lines.append(LOCALHOST_NOTE)
+        if local_no_login:
+            lines.append(NO_LOGIN_NOTE)
     else:
         lines.append("Network: loopback only inside the sandbox.")
     return lines

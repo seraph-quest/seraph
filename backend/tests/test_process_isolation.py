@@ -1056,3 +1056,49 @@ def test_non_linux_hosts_report_platform_unsupported(any_host_workspace):
         process_runtime_manager.run_command(command="git", args_json='["--version"]')
     assert run_command.get_approval_preflight_error({}).startswith(
         "Error: process_isolation_unavailable:platform_unsupported")
+
+
+@pytest.mark.parametrize("no_login", [True, False])
+def test_start_process_approval_says_it_can_act_as_the_operator_in_no_login_mode(any_host_workspace, monkeypatch,
+                                                                                  no_login):
+    """#1399 review S2: a shared-network process reaches Seraph's API from loopback; in
+    no-login mode that is operator authority, and the approval says so plainly."""
+    isolated = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: isolated)
+    monkeypatch.setattr(process_tools_module, "_local_no_login_active", lambda: no_login)
+    background = start_process.get_approval_context({"command": "python3"})["approval_notes"]
+    foreground = run_command.get_approval_context({"command": "python3"})["approval_notes"]
+    assert process_isolation.LOCALHOST_NOTE in background and "internet" in process_isolation.LOCALHOST_NOTE
+    assert (process_isolation.NO_LOGIN_NOTE in background) is no_login
+    assert process_isolation.NO_LOGIN_NOTE not in foreground  # loopback-only network
+    assert process_isolation.NOT_VISIBLE_NOTE in foreground and "/etc" in process_isolation.NOT_VISIBLE_NOTE
+
+
+def test_startup_waits_on_the_guard_or_eof_never_on_a_clock():
+    """#1399 review S1: the startup wait ends on the guard's line, on EOF (bwrap and the
+    guard gone), or when the caller's own deadline/cancellation says so; nothing else."""
+    def wait(writes: list[bytes], *, close: bool, interrupted=None):
+        read_fd, write_fd = os.pipe()
+        try:
+            for chunk in writes:
+                os.write(write_fd, chunk)
+            if close:
+                os.close(write_fd)
+                write_fd = -1
+            return process_isolation.await_startup(None, read_fd, interrupted=interrupted)
+        finally:
+            os.close(read_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+
+    assert wait([b"o", b"k\n"], close=False) is None
+    assert wait([b"mismatch:capabilities\n"], close=False) == "workspace_view_mismatch:capabilities"
+    assert wait([b"bwrap: setting up uid map"], close=True) == "sandbox_startup_failed"
+    assert wait([], close=True) == "sandbox_startup_failed"
+    # A writer still holds the pipe and nothing was reported: only the caller's own
+    # interruption (run_command's deadline or cancel_event) ends the wait.
+    checks = []
+    assert wait([], close=False, interrupted=lambda: checks.append(1) or len(checks) > 3) == (
+        process_isolation.STARTUP_INTERRUPTED)
+    assert len(checks) == 4
+    assert wait([b"ok\n"], close=False, interrupted=lambda: False) is None

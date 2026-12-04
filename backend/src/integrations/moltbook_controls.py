@@ -330,7 +330,9 @@ class MoltbookService:
         if request.get("operation") not in READS:
             raise MoltbookError("moltbook_read_operation_required", status_code=422)
         if request.get("operation") == PRIVATE_OPERATION:
-            self.private_browser.require_available()
+            # #1327: the browser seam is decided in ``_prepare``; an exact replay is
+            # answered first and never refused.
+            self.private_browser.require_production()
         replay = await self.replayed_admission(owner, request)
         if replay is not None: return replay
         admitted = await self._prepare(owner, **request)
@@ -439,6 +441,12 @@ class MoltbookService:
                     root_auth_digest=consent["root_auth_digest"],
                     private_bookkeeping_ack=True, permissions=["moltbook_private_read", "credential_egress",
                         "browser_process", "workspace_write", "one_due_home_delivery_bookkeeping"])
+                # #1327: the browser seam admits a private read here, the last step of
+                # the writer that binds the connection's active job; a refusal rolls
+                # it back, so no active job, root or staged input exists.
+                from src.browser.moltbook_private_read import browser_seam_refusal
+                from src.runtime_plugins.browser_seam import require as require_browser_seam
+                require_browser_seam(browser_seam_refusal)
         # Never regenerate an already persisted ciphertext on exact replay.
         reference = PREFIX + digest(job_id.encode()) + ".input.enc"
         path = canonical_workspace_root(settings.workspace_dir) / reference

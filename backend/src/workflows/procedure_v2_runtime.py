@@ -1060,13 +1060,17 @@ class ProcedureV2Runtime:
                     binding=binding,
                 )
             except (DurableJobLeaseError, DurableJobAdmissionDenied) as exc:
+                # #1327: a browser seam refusal keeps its own stable code.
+                from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE as _BROWSER_UNAVAILABLE
+                denied = (_BROWSER_UNAVAILABLE if getattr(exc, "reason", None) == _BROWSER_UNAVAILABLE
+                          else "procedure_leaf_admission_denied")
                 if isinstance(binding, Mapping):
                     await self._settle_unadmitted_child(
                         binding,
-                        reason="procedure_leaf_admission_denied",
+                        reason=denied,
                         unknown=False,
                     )
-                raise ProcedureV2RuntimeError("procedure_leaf_admission_denied") from exc
+                raise ProcedureV2RuntimeError(denied) from exc
             except DurableJobError as exc:
                 if isinstance(binding, Mapping):
                     await self._settle_unadmitted_child(

@@ -319,6 +319,25 @@ class BrowserTaskError(RuntimeError):
         self.observed_request_receipts: list[dict[str, Any]] = []
 
 
+def _browser_seam_refusal(block: Any) -> BrowserTaskError:
+    """A browser seam refusal inside a durable admission: proved before any root or launch."""
+    from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE
+    error = BrowserTaskError("Browser capability is unavailable", code=UNAVAILABLE_CODE, dispatched=False)
+    error.cleanup_status = "not_needed"
+    return error
+
+
+def _browser_admission_check():
+    """#1327: the browser seam decides inside the ``browser_public_task`` admission insert.
+
+    It is ``admit_job``'s last step before the insert; a refusal rolls the
+    insert back, so no root, lease or attempt exists. An exact replay of an
+    admitted root is answered before it and never refused.
+    """
+    from src.runtime_plugins.browser_seam import admission_check
+    return admission_check(_browser_seam_refusal)
+
+
 class BrowserInputError(BrowserTaskError):
     def __init__(self, message: str, *, code: str = "input_invalid") -> None:
         super().__init__(message, code=code, dispatched=False)
@@ -1316,7 +1335,7 @@ class BrowserTaskRunner:
             run_fingerprint=_digest(safe_inputs),
             budget_microusd=0,
         )
-        admitted = await self.jobs.admit_job(spec)
+        admitted = await self.jobs.admit_job(spec, admission_authority_check=_browser_admission_check())
         if not isinstance(admitted, Mapping) or _text(admitted.get("job_id")) != job_id:
             raise BrowserTaskError("durable admission identity mismatch", code="admission_identity_mismatch")
         durable_status = _text(admitted.get("status"), "accepted")
@@ -2122,12 +2141,9 @@ class BrowserTaskRunner:
         Authenticated site profiles require the sandbox and fail closed when the
         host cannot provide it; the public read-only lane keeps its default.
         """
-        # #1327: every Chromium launch passes the browser capability seam first.
-        # A refusal is raised before ``launch_attempted``: a proven pre-child
-        # failure, never an unknown external effect.
-        from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
-        if browser_seam.evaluate() is not None:
-            raise BrowserTaskError("Browser capability is unavailable", code=UNAVAILABLE_CODE)
+        # #1327: no seam check here. Every launcher runs only for work the
+        # browser seam admitted at its own admitting commit, and admitted work
+        # runs to its end even if the seam closes later.
         options = {
             "java_script_enabled": False,
             "accept_downloads": False,

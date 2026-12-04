@@ -991,7 +991,12 @@ class ProfiledInteractionSessions:
                     "profile_source_digest": self.source_digest or SOURCE_SHA256,
                     "root_binding_digest": hashlib.sha256(owner.authenticated_token_hash.encode()).hexdigest(),
                     "request_body_digest": digest(inputs.model_dump()), "no_learning": True})
-            row = await self.jobs.admit_job(spec)
+            # #1327: the browser seam decides inside this admission insert (its
+            # last step). A refusal leaves no root; the staged witness is
+            # confirmed clean and the lane released below.
+            from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, admission_check
+            row = await self.jobs.admit_job(spec, admission_authority_check=admission_check(
+                lambda _block: InteractionError(UNAVAILABLE_CODE, status_code=503)))
             row = await self.jobs.queue_job(job_id, expected_revision=row["revision"])
             lease_owner = "browser-interact:" + uuid.uuid4().hex
             row = await self.jobs.claim_job(job_id, owner=lease_owner, lease_seconds=180,

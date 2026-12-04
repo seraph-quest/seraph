@@ -81,11 +81,14 @@ class FakeJobs:
         self.rows: dict[str, dict[str, Any]] = {}
         self.calls: list[str] = []
 
-    async def admit_job(self, spec: Any) -> dict[str, Any]:
+    async def admit_job(self, spec: Any, *, admission_authority_check: Any = None) -> dict[str, Any]:
         self.calls.append("admit")
         row = self.rows.get(spec.identity.job_id)
         if row is not None:
             return row
+        if admission_authority_check is not None:
+            # #1327: the browser seam's in-insert check runs last before the insert.
+            await admission_authority_check(None, None)
         row = {
             "job_id": spec.identity.job_id,
             "run_identity": spec.identity.job_id,
@@ -1159,7 +1162,7 @@ async def test_real_durable_browser_admission_binds_canonical_goal_owner(
 @pytest.mark.asyncio
 async def test_budget_denial_is_typed_prelaunch_block_without_unknown_effect(tmp_path: Path) -> None:
     class BudgetDeniedJobs(FakeJobs):
-        async def admit_job(self, _spec: Any) -> dict[str, Any]:
+        async def admit_job(self, _spec: Any, **_kwargs: Any) -> dict[str, Any]:
             self.calls.append("admit")
             raise DurableJobAdmissionDenied("goal_budget_outstanding_limit", goal_id="goal-1")
 
@@ -1204,7 +1207,7 @@ async def test_budget_denial_is_typed_prelaunch_block_without_unknown_effect(tmp
 @pytest.mark.asyncio
 async def test_unknown_admission_denial_preserves_reconciliation_boundary(tmp_path: Path) -> None:
     class UnknownDeniedJobs(FakeJobs):
-        async def admit_job(self, _spec: Any) -> dict[str, Any]:
+        async def admit_job(self, _spec: Any, **_kwargs: Any) -> dict[str, Any]:
             raise DurableJobAdmissionDenied("future_transaction_boundary")
 
     runner = BrowserTaskRunner(

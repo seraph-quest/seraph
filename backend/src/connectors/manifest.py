@@ -51,6 +51,11 @@ DATA_CLASSES = frozenset({"message_metadata", "message_body", "attachment", "cal
                           "channel_list", "channel_message", "direct_message", "repository_activity", "issue_text",
                           "file_content", "account_identity"})
 GRANT_SELECTORS = frozenset({"label", "channel", "conversation", "calendar", "repository", "how_far_back"})
+# Selectors that pick items (as opposed to ``how_far_back``, which bounds them in time).
+ITEM_GRANT_SELECTORS = GRANT_SELECTORS - {"how_far_back"}
+# Data classes that carry content: a read of one needs an item selector, so no grant can mean "everything".
+BODY_DATA_CLASSES = frozenset({"message_body", "channel_message", "direct_message", "file_content", "issue_text",
+                               "attachment"})
 CAPABILITY_KINDS = frozenset({"read", "draft", "send", "write"})
 EFFECT_KINDS = frozenset({"send", "write"})
 
@@ -365,6 +370,9 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             _fail("data_class_undeclared")
         if len(set(classes)) != len(classes):
             _fail("capability_data_classes_duplicate")
+        if kind == "read" and (read_fields.get("evidence_provenance") or BODY_DATA_CLASSES & set(classes)):
+            if not ITEM_GRANT_SELECTORS & set(read_fields.get("grant_selectors", ())):
+                _fail("read_item_selector_required")
         used_methods.add(auth_method)
         used_scopes.update((auth_method, scope) for scope in scopes)
         used_classes.update(classes)
@@ -411,7 +419,7 @@ def load_manifest(data: bytes, *, connector_id: str | None = None) -> ConnectorM
     return manifest
 
 
-__all__ = ["AUTH_KINDS", "CAPABILITY_KINDS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
+__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
            "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
            "ConnectorCapability",
            "ConnectorManifest", "ConnectorManifestInvalid", "ConnectorProviderEntry", "load_manifest",

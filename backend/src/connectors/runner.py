@@ -33,8 +33,13 @@ existing job runtime (``seraph.tasks.v1``, ``durable_job_repository``):
 The seam is asked once, at admission. Past that commit a read runs to its end
 whatever the seam says; only revocation (connection or grant) stops it,
 between calls. The runner adds no timer, deadline, retry, model call or cost
-check. The job lease is the job runtime's own crash fence and is renewed
-before every call; the runner never waits on it.
+check. The job lease is the job runtime's crash detection only: validity is
+keyed to the owner and fencing token (``FENCED_LEASE_JOB_KINDS``,
+``renew_fenced_lease``), so a slow provider never costs a result; the lease is
+re-taken before every call, the adoption and the final transition while the
+fence is unchanged. Another claim or boot recovery moves the fence, and then
+this owner stops before its next write. Every dropped result ends the job in a
+terminal state.
 
 Importing this module creates nothing: no task, timer, session or file.
 """
@@ -61,8 +66,10 @@ logger = logging.getLogger(__name__)
 
 JOB_KIND = "connector_read_v1"
 CAPABILITY_VERSION = "connector-read-v1"
-# The job runtime requires a positive lease on a claimed job (its crash-recovery
-# fence). The runner renews it before every provider call; it adds no deadline.
+# The job runtime requires a positive lease on a claimed job. It is crash
+# detection only: the runner re-takes it (``renew_fenced_lease``) before every
+# provider call and write while its fence is unchanged, so its expiry never
+# drops working output. The runner adds no deadline.
 JOB_LEASE_SECONDS = 300
 
 
@@ -230,25 +237,39 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
     grant_snapshot = admitted_grant[0]
 
     lease_owner = f"connector-read:{owner.principal_id}:{job_id}"
-    queued = await durable_job_repository.queue_job(job_id, expected_state="accepted",
-                                                    expected_revision=int(admitted["revision"]))
-    claimed = await durable_job_repository.claim_job(job_id, owner=lease_owner, lease_seconds=JOB_LEASE_SECONDS,
-                                                     expected_revision=int(queued["revision"]))
-    fence = claimed["lease"]["fencing_token"]
-
-    async def fail(code: str) -> None:
+    try:
+        queued = await durable_job_repository.queue_job(job_id, expected_state="accepted",
+                                                        expected_revision=int(admitted["revision"]))
+        claimed = await durable_job_repository.claim_job(job_id, owner=lease_owner,
+                                                         lease_seconds=JOB_LEASE_SECONDS,
+                                                         expected_revision=int(queued["revision"]))
+        fence = claimed["lease"]["fencing_token"]
+    except DurableJobError:
+        # Admitted but never claimed: no contact happened; the job still ends terminal.
         try:
-            await durable_job_repository.transition_job(job_id, "failed", owner=lease_owner, fencing_token=fence,
-                                                        reason=code)
+            await durable_job_repository.transition_job(job_id, "failed", reason="connector_read_not_started")
         except DurableJobError:
-            logger.warning("Connector read job %s could not be marked failed (%s)", job_id, code)
+            logger.warning("Connector read job %s could not be marked failed before its claim", job_id)
+        raise ConnectorRefused("connector_read_failed") from None
 
     async def renew_lease() -> None:
+        """Validity is the owner + fencing token; an expired lease alone is re-taken (FENCED_LEASE_JOB_KINDS)."""
         try:
-            await durable_job_repository.heartbeat_job(job_id, owner=lease_owner, fencing_token=fence,
-                                                       lease_seconds=JOB_LEASE_SECONDS)
+            await durable_job_repository.renew_fenced_lease(job_id, owner=lease_owner, fencing_token=fence,
+                                                            lease_seconds=JOB_LEASE_SECONDS)
         except DurableJobError:
+            # Another claim or boot recovery took the job (the fence moved): this owner stops.
             raise ConnectorRefused("connector_read_lease_lost") from None
+
+    async def fail(code: str) -> None:
+        """End the job ``failed`` while this owner still holds its fence; a taker already settled it otherwise."""
+        try:
+            await renew_lease()
+            await durable_job_repository.transition_job(job_id, "failed", owner=lease_owner, fencing_token=fence,
+                                                        reason=code)
+        except (ConnectorRefused, DurableJobError):
+            logger.warning("Connector read job %s was taken over before it could be marked failed (%s)",
+                           job_id, code)
 
     async def still_granted(db: Any) -> str | None:
         row = await load_row(db, request.connection_id)
@@ -264,7 +285,7 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
         result = await provider.read(context, request)
         if not isinstance(result, ReadResult):
             raise ConnectorRefused("connector_read_result_invalid")
-        items = validate_items(capability, result.items)
+        items = validate_items(capability, result.items, selectors)
     except ConnectorRefused as refused:
         await fail(refused.code)
         raise
@@ -293,23 +314,32 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
                                         manifest_digest=binding.digest, job_id=job_id)]
 
     try:
+        # A slow provider never costs the result: the lease is re-taken while the fence is unchanged.
+        await renew_lease()
         await durable_job_repository.record_readback(
             job_id, target_path=f"connector-evidence/{request.connection_id}/{job_id}", status="succeeded",
             effect_id=f"connector-read-adoption:{job_id}", effect_type="connector_read_adoption",
             content_sha256=items_digest(items), details={"verified": True, "items": len(items)},
             owner=lease_owner, fencing_token=fence, readback_authority_check=adopt)
     except ConnectorRefused as refused:
-        # Changed since admission: the result is dropped; nothing was staged.
+        # Changed since admission (connection, grant, or the job was taken over): nothing is stored.
         await fail(refused.code)
         raise
-    except DurableJobError:
-        await fail("connector_read_lease_lost")
-        raise ConnectorRefused("connector_read_lease_lost") from None
+    except Exception:  # noqa: BLE001 - any other fault drops the result and still ends the job
+        await fail("connector_read_failed")
+        raise ConnectorRefused("connector_read_failed") from None
     outcome = stored[0] if stored else None
     summary = {"items": len(items), "stored": len(outcome.stored) if outcome else 0,
                "deduped": outcome.deduped if outcome else 0}
-    await durable_job_repository.transition_job(job_id, "succeeded", owner=lease_owner, fencing_token=fence,
-                                                result=summary, result_summary="connector read adopted")
+    try:
+        await renew_lease()
+        await durable_job_repository.transition_job(job_id, "succeeded", owner=lease_owner, fencing_token=fence,
+                                                    result=summary, result_summary="connector read adopted")
+    except (ConnectorRefused, DurableJobError):
+        # The adoption committed under this owner's fence; only a takeover can land here, and the
+        # taker (boot recovery) settles the job. The adopted evidence stays.
+        logger.warning("Connector read job %s was taken over after its adoption", job_id)
+        raise ConnectorRefused("connector_read_lease_lost") from None
     if outcome is None:
         return ReadOutcome(job_id, "succeeded", items=items)
     return ReadOutcome(job_id, "succeeded", evidence_ids=outcome.stored, deduped=outcome.deduped)

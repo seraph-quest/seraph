@@ -2723,18 +2723,37 @@ owners only (fakes only; no provider is reviewed, no route or UI calls them).
   lease and re-checks the grant next to the connection in its writer
   transaction, so a grant revoke or Disconnect stops the next page. Past
   admission the seam is not asked again.
+- **Fence, not wall clock:** `connector_read_v1` is in the job runtime's
+  `FENCED_LEASE_JOB_KINDS`. Its owner renews through `renew_fenced_lease`,
+  which re-takes an expired lease while the job is still `running` under the
+  same owner and fencing token, before every provider call, the adoption and
+  the final transition. A slow provider therefore never drops a result. Boot
+  recovery or another claim moves the fence, and the reader then stops before
+  its next write (`connector_read_lease_lost`); the taker settles the job. The
+  lease stays crash detection only. Every dropped result ends the job in a
+  terminal state. Other job kinds keep their lease rules.
 - **Evidence:** a read capability with `evidence` in its manifest stores its
   items as `ConnectorEvidence` (`connector_evidence`, `connectors.evidence`):
   exactly the manifest's provenance fields, the dedupe digest (unique per
-  connection and capability, so re-reading adds no row), the data class, the
-  sha256 of the text and the text encrypted with the vault cipher. Rows are
+  connection and capability, so re-reading adds no row), the data class, an
+  HMAC of the text and the text, both under a per-connection data key kept in
+  the vault under the connection's prefix (`evidence_key`). An item whose
+  provenance names a selector dimension (for example its `channel`) must be
+  inside the selectors the read was admitted for, else the whole result is
+  refused (`how_far_back` is applied by the provider and not yet checked from
+  provenance). A read of content (evidence, or a body-type data class) must
+  declare an item selector in its manifest (`read_item_selector_required`).
+  Rows are
   written only inside the job ledger's readback writer transaction
   (`record_readback`'s `readback_authority_check`), which re-checks the lease,
   connection and grant; a change since admission drops the result and fails
   the job with the refusal code. A capability without `evidence` returns its
   items to the caller and stores none.
-- **Disconnect purges evidence text** (design question 14): step 3 sets
-  `body_cipher` to NULL and `purged_at` on every evidence row of the
+- **Disconnect purges evidence text** (design question 14): step 2 deletes
+  the connection's evidence data key with its other vault keys
+  (crypto-shredding: ciphertext left in SQLite free pages or the WAL can no
+  longer be read and the HMAC digests can no longer be confirmed); step 3
+  sets `body_cipher` to NULL and `purged_at` on every evidence row of the
   connection; provenance and digests stay (`evidence_purged` in the
   completion audit). A resumed or repeated Disconnect purges again.
 - **Vault access log:** the credential handle records its access-token read

@@ -131,6 +131,13 @@ DURABLE_JOB_STATUSES = (
     "cancelled",
 )
 
+# Job kinds whose in-process owner keys its lease validity to owner + fencing
+# token, not to the wall clock (#1309, slice 3): ``renew_fenced_lease`` re-takes
+# an expired lease while the job is still ``running`` under the same owner and
+# fence. Another claim or boot recovery bumps the fence, which is the real change
+# that ends the owner's right to write. Every other job kind keeps its lease rules.
+FENCED_LEASE_JOB_KINDS = frozenset({"connector_read_v1"})
+
 DURABLE_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
     "accepted": frozenset({
         "queued",
@@ -5128,6 +5135,64 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
 
     # Keep the shorter name available to scheduler/workflow adapters.
     heartbeat = heartbeat_job
+
+    async def renew_fenced_lease(
+        self,
+        job_id: str,
+        *,
+        owner: str,
+        fencing_token: int,
+        lease_seconds: int,
+    ) -> dict[str, Any]:
+        """Renew (or re-take, if it expired) a ``FENCED_LEASE_JOB_KINDS`` lease (#1309).
+
+        Valid only while the job is ``running`` with this exact lease owner and
+        fencing token; an expired ``lease_expires_at`` alone never refuses. A
+        takeover (another claim, or ``recover_stale_jobs`` at boot) bumps the
+        fence and moves the job out of this owner's hands, so the renewal is
+        refused. The lease stays the job runtime's crash detection: a crashed
+        owner never renews, and boot recovery settles its job as before.
+        """
+        owner = _text(owner)
+        if not owner or type(fencing_token) is not int:
+            raise DurableJobLeaseError("owner and fencing token are required for a fenced lease renewal")
+        if int(lease_seconds) <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = _utc_now()
+        async with self._session() as db:
+            if db.get_bind().dialect.name == "sqlite":
+                await db.execute(text("BEGIN IMMEDIATE"))
+            run = await self._fetch(db, job_id)
+            if run.job_kind not in FENCED_LEASE_JOB_KINDS:
+                raise DurableJobLeaseError("fenced lease renewal is not available for this job kind")
+            if run.status != "running" or run.lease_owner != owner or run.fencing_token != fencing_token:
+                raise DurableJobLeaseError("job changed or lease fencing token is stale")
+            if _deadline_expired(run, now=now):
+                raise DurableJobLeaseError("job deadline has expired")
+            updated = await db.execute(
+                update(WorkflowRunState)
+                .execution_options(synchronize_session=False)
+                .where(
+                    WorkflowRunState.run_identity == job_id,
+                    WorkflowRunState.job_kind.in_(sorted(FENCED_LEASE_JOB_KINDS)),
+                    WorkflowRunState.status == "running",
+                    WorkflowRunState.lease_owner == owner,
+                    WorkflowRunState.fencing_token == fencing_token,
+                )
+                .values(
+                    lease_expires_at=now + timedelta(seconds=int(lease_seconds)),
+                    heartbeat_at=now,
+                    updated_at=now,
+                    revision=WorkflowRunState.revision + 1,
+                )
+            )
+            if not _rowcount_is_one(updated):
+                raise DurableJobLeaseError("job changed or lease fencing token is stale")
+            refreshed = await self._fetch(db, job_id)
+            db.expunge(refreshed)
+            return _serialize(refreshed, receipt={"kind": "fenced_lease_renewal", "status": "recorded",
+                                                  "owner": owner, "fencing_token": refreshed.fencing_token,
+                                                  "revision": _revision(refreshed), "operator_visible": False})
 
     async def transfer_lease(
         self,

@@ -30,6 +30,7 @@ from src.db.models import (AuditEvent, ConnectorConnection, ConnectorEvidence, C
                            WorkflowRunState)
 from src.runtime_plugins.capability_seams import SeamBlock
 from src.runtime_plugins.connectors_seam import UNAVAILABLE_CODE, connectors_seam
+from src.vault.repository import vault_repository
 from src.workflows.job_runtime import durable_job_repository
 from tests.support.clock import fake_clock  # noqa: F401 - fixture
 from tests.support.network import deny_sockets  # noqa: F401 - fixture
@@ -217,7 +218,9 @@ async def _vault_access_events() -> int:
         rows = (await db.execute(select(AuditEvent).where(AuditEvent.tool_name == "vault:secrets",
                                                           AuditEvent.event_type == "integration_succeeded"))
                 ).scalars().all()
-        return sum(1 for row in rows if "in_transaction" in (row.details_json or ""))
+        # Credential reads only (operation get); the evidence data key's creation is a separate store event.
+        return sum(1 for row in rows if "in_transaction" in (row.details_json or "")
+                   and json.loads(row.details_json).get("operation") == "get")
 
 
 async def _job(job_id: str) -> dict:
@@ -696,3 +699,178 @@ async def test_evidence_of_a_revoked_connection_cannot_be_read_again_with_its_gr
     async with get_session() as session:
         assert (await session.execute(select(func.count()).select_from(Secret))).scalar_one() == 0
         assert (await session.execute(select(ConnectorGrant.state))).scalars().all() == ["revoked"]
+
+
+# ------------------------------------------------------------------ review of #1405: fence, not wall clock (B1)
+
+@pytest.mark.parametrize("slow_page", [1, 2, 3])
+async def test_a_page_slower_than_the_lease_never_drops_the_result(slow_page, db, api, package, fake_clock):
+    """Validity is the owner + fencing token: an expired lease alone is re-taken, never a refusal."""
+    from src.connectors.runner import JOB_LEASE_SECONDS
+    connection = await _connect(api)
+    grant = await _grant(connection)
+    reader = FakeReader(pages=3)
+
+    async def slow(page):
+        if page == slow_page:
+            fake_clock.advance(JOB_LEASE_SECONDS * 10)
+    reader.on_page = slow
+    request = _request(connection, grant)
+    outcome = await _read(api, reader, request)
+    assert outcome.status == "succeeded" and len(outcome.evidence_ids) == 6
+    assert (await _job(outcome.job_id))["status"] == "succeeded"
+    replay = await _read(api, FakeReader(pages=3), request)
+    assert (replay.status, replay.replayed) == ("succeeded", True)
+
+
+async def _take_over_by_recovery(fake_clock) -> None:
+    from src.connectors.runner import JOB_LEASE_SECONDS
+    fake_clock.advance(JOB_LEASE_SECONDS + 1)
+    recovered = await durable_job_repository.recover_stale_jobs()
+    assert len(recovered) == 1
+
+
+@pytest.mark.parametrize("after_page", [1, 2])
+async def test_a_takeover_by_boot_recovery_stops_the_reader(after_page, db, api, package, fake_clock):
+    connection = await _connect(api)
+    grant = await _grant(connection)
+    request = _request(connection, grant)
+    reader = FakeReader(pages=2)
+    reached = asyncio.Event()
+
+    async def mark(page):
+        if page == after_page:
+            reached.set()
+    reader.on_page = mark
+    task, gate = await _gated_read(api, reader, request, page=after_page)
+    await reached.wait()
+    calls = api.count("/v1/messages")
+    assert calls == after_page
+    await _take_over_by_recovery(fake_clock)
+    settled = await _job(job_id_for(OWNER, request))
+    gate.set()
+    with pytest.raises(ConnectorRefused) as caught:
+        await task
+    assert caught.value.code == "connector_read_lease_lost"
+    assert api.count("/v1/messages") == calls and await _evidence_rows() == []
+    job = await _job(job_id_for(OWNER, request))
+    assert job["status"] == settled["status"] != "running"  # the taker settled it; this owner wrote nothing
+    assert job["revision"] == settled["revision"]
+
+
+async def test_a_takeover_by_another_owner_stops_the_reader(db, api, package):
+    connection = await _connect(api)
+    grant = await _grant(connection)
+    request = _request(connection, grant)
+    task, gate = await _gated_read(api, FakeReader(pages=3), request)
+    job_id = job_id_for(OWNER, request)
+    async with get_session() as session:  # what another claim leaves: a new owner and a new fence
+        await session.execute(update(WorkflowRunState).where(WorkflowRunState.run_identity == job_id).values(
+            lease_owner="someone-else", fencing_token=WorkflowRunState.fencing_token + 1))
+    gate.set()
+    with pytest.raises(ConnectorRefused) as caught:
+        await task
+    assert caught.value.code == "connector_read_lease_lost"
+    assert api.count("/v1/messages") == 1 and await _evidence_rows() == []
+    job = await _job(job_id)
+    assert job["status"] == "running" and job["lease"]["owner"] == "someone-else"  # untouched by the loser
+
+
+async def test_fenced_lease_renewal_is_only_for_its_job_kinds(db):
+    from src.workflows.job_runtime import (DurableJobIdentity, DurableJobLeaseError, DurableJobSpec)
+    spec = DurableJobSpec(identity=DurableJobIdentity(job_id="other-kind-1", owner_kind="user",
+                                                      owner_principal_id="p", job_kind="some_other_kind",
+                                                      capability_version="1", idempotency_scope="s",
+                                                      idempotency_key="k"), session_id="session-x",
+                          declared_authority={"owner_kind": "user", "principal": "p", "session_id": "session-x"})
+    admitted = await durable_job_repository.admit_job(spec)
+    queued = await durable_job_repository.queue_job("other-kind-1", expected_revision=admitted["revision"])
+    claimed = await durable_job_repository.claim_job("other-kind-1", owner="o", lease_seconds=60,
+                                                     expected_revision=queued["revision"])
+    with pytest.raises(DurableJobLeaseError):
+        await durable_job_repository.renew_fenced_lease("other-kind-1", owner="o",
+                                                        fencing_token=claimed["lease"]["fencing_token"],
+                                                        lease_seconds=60)
+
+
+# ------------------------------------------------------------------ review of #1405: items inside the grant (B2)
+
+@pytest.mark.parametrize("channel", ["C9-not-granted", "C2"])
+async def test_an_item_outside_the_admitted_selectors_refuses_the_whole_result(channel, db, api, package):
+    """C9 is outside the grant; C2 is in the grant but outside this read's narrower request."""
+    connection = await _connect(api)
+    grant = await _grant(connection, channels=("C1", "C2"))
+    reader = FakeReader(pages=1)
+    reader.items_override = (
+        EvidenceItem({"workspace": "W1", "channel": "C1", "ts": "1.1"}, "channel_message", "fine"),
+        EvidenceItem({"workspace": "W1", "channel": channel, "ts": "1.2"}, "channel_message", "not granted"))
+    request = _request(connection, grant, channels=("C1",))
+    with pytest.raises(ConnectorRefused) as caught:
+        await _read(api, reader, request)
+    assert caught.value.code == "connector_read_result_invalid" and await _evidence_rows() == []
+    assert (await _job(job_id_for(OWNER, request)))["status"] == "failed"
+
+
+# ------------------------------------------------------------------ review of #1405: keyed digests, crypto-shred (S2, S3)
+
+async def test_content_digests_are_keyed_per_connection_and_shredded_with_the_data_key(db, api, package):
+    import hashlib
+    from cryptography.fernet import Fernet, InvalidToken
+    from src.vault import decrypt
+    first, second = await _connect(api), await _connect(api)
+    for index, connection in enumerate((first, second)):
+        grant = await _grant(connection)
+        await _read(api, FakeReader(pages=1), _request(connection, grant, key=f"k{index}"))
+    rows = await _evidence_rows()
+    by_connection = {}
+    for row in rows:
+        by_connection.setdefault(row.connection_id, {})[json.loads(row.provenance_json)["ts"]] = row
+    a, b = by_connection[first["connection_id"]]["1.1"], by_connection[second["connection_id"]]["1.1"]
+    assert a.content_digest != hashlib.sha256(b"message 1.1 in C1").hexdigest()
+    assert a.content_digest != b.content_digest  # same text, different connection keys
+    cipher = a.body_cipher
+    prefix = f"connector/test_connector/{first['connection_id']}"
+    async with get_session() as session:
+        keys = set((await session.execute(select(Secret.key))).scalars().all())
+    assert f"{prefix}/evidence_key" in keys
+    with pytest.raises(Exception):
+        decrypt(cipher)  # not the vault master cipher
+    await disconnect(OWNER, BINDING, first["connection_id"], expected_revision=2, transport=api, endpoints=ENDPOINTS)
+    async with get_session() as session:
+        keys = set((await session.execute(select(Secret.key))).scalars().all())
+    assert not any(key.startswith(prefix) for key in keys)  # the data key is gone: old ciphertext is unreadable
+    assert f"connector/test_connector/{second['connection_id']}/evidence_key" in keys
+    with pytest.raises(InvalidToken):
+        Fernet(Fernet.generate_key()).decrypt(cipher.encode())
+    assert await read_text(OWNER.principal_id, b.evidence_id) == "message 1.1 in C1"
+
+
+async def test_an_interrupted_disconnect_after_the_key_delete_leaves_the_text_unreadable(db, api, reader, package):
+    connection = await _connect(api)
+    grant = await _grant(connection)
+    await _read(api, reader, _request(connection, grant))
+    prefix = f"connector/test_connector/{connection['connection_id']}"
+    # Steps 1 and 2 ran, then the process stopped before the purge.
+    async with get_session() as session:
+        await session.execute(update(ConnectorConnection).values(state="revoking", revision=3))
+    await vault_repository.delete(f"{prefix}/evidence_key", owner_principal_id=OWNER.principal_id)
+    rows = await _evidence_rows()
+    assert all(row.body_cipher is not None for row in rows)
+    assert [await read_text(OWNER.principal_id, row.evidence_id) for row in rows] == [None] * len(rows)
+
+
+# ------------------------------------------------------------------ review of #1405: always terminal (S4)
+
+async def test_an_unexpected_fault_at_adoption_still_ends_the_job(db, api, reader, package, monkeypatch):
+    connection = await _connect(api)
+    grant = await _grant(connection)
+
+    async def explode(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr("src.connectors.runner.store_in", explode)
+    request = _request(connection, grant)
+    with pytest.raises(ConnectorRefused) as caught:
+        await _read(api, reader, request)
+    assert caught.value.code == "connector_read_failed" and await _evidence_rows() == []
+    job = await _job(job_id_for(OWNER, request))
+    assert (job["status"], job["failure_reason"]) == ("failed", "connector_read_failed")

@@ -1139,9 +1139,11 @@ class ConnectorEvidence(SQLModel, table=True):
     manifest's provenance fields (for example workspace, channel, ts);
     ``dedupe_digest`` is the sha256 of its dedupe key, unique per connection and
     capability, so re-reading an item adds no row. The text is kept only
-    encrypted (``body_cipher``, the vault cipher) with its sha256
-    (``content_digest``). Disconnect purges the text (``body_cipher`` becomes
-    NULL, ``purged_at`` is set) and keeps provenance and digests.
+    encrypted (``body_cipher``) under a per-connection data key held in the
+    vault under the connection's prefix, with ``content_digest`` an HMAC under
+    a key derived from it (never a plain hash). Disconnect deletes the data key
+    (crypto-shredding) and then purges the text (``body_cipher`` becomes NULL,
+    ``purged_at`` is set); provenance and digests stay.
     """
 
     __tablename__ = "connector_evidence"

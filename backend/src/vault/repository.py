@@ -184,6 +184,26 @@ class VaultRepository:
                                                        "operation": "get", "in_transaction": True, **extra})))
         return None if secret is None else decrypt(secret.encrypted_value)
 
+    async def create_in(self, db, key: str, value: str, *, owner_principal_id: str) -> None:
+        """Create one owner-scoped secret inside the caller's open transaction (#1309, slice 3).
+
+        For a caller that must create a key only while the row referencing it
+        is still valid (re-checked in the same transaction), so a committed
+        revocation can never be followed by a new key. Refuses an existing key
+        (``vault_secret_exists``). The store event is written in the same
+        transaction, with no secret and no key name.
+        """
+        from src.db.models import AuditEvent
+        existing = (await db.execute(select(Secret).where(Secret.key == key))).scalars().first()
+        if existing is not None:
+            raise PermissionError("vault_secret_exists")
+        db.add(Secret(key=key, owner_principal_id=owner_principal_id, encrypted_value=encrypt(value)))
+        db.add(AuditEvent(actor="system", event_type="integration_succeeded", tool_name="vault:secrets",
+                          risk_level="low", summary="Vault secrets succeeded",
+                          details_json=json.dumps({"integration_type": "vault", "name": "secrets",
+                                                   "operation": "store", "action": "created",
+                                                   "in_transaction": True})))
+
     async def list_keys(self, *, owner_principal_id: str | None = None) -> list[dict]:
         """List all secret keys with metadata (never values)."""
         try:

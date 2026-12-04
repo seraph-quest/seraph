@@ -1018,8 +1018,11 @@ read in progress; proven on fakes only, with no route or UI. Slice 3 adds
 read grants with no expiry (`ConnectorGrant`), the read runner admitted through
 `admit_job` with the seam as the last step inside the admitting transaction
 (every refusal leaves no rows and makes no contact), and evidence with
-provenance and dedupe (`ConnectorEvidence`, text encrypted); Disconnect revokes
-the connection's grants and purges evidence text, keeping provenance. The
+provenance and dedupe (`ConnectorEvidence`, text and an HMAC digest under a
+per-connection data key, items held to the admitted selectors); a read's
+validity follows its owner and fencing token, never the lease's wall clock;
+Disconnect revokes the connection's grants, shreds the data key and purges
+evidence text, keeping provenance. The
 draft/send path, routes and the Accounts card are later slices. See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 

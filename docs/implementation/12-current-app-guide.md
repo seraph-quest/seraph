@@ -2653,22 +2653,32 @@ nothing changes for the operator yet.
   the vault and marks the row `ready` after re-checking it. The login has no
   timer: it ends by use, `cancel_connect` or Disconnect. OAuth endpoint hosts
   must be the manifest's `authorize_host`/`token_host`; a revoke URL only when
-  `revoke.supported`.
+  `revoke.supported`. The callback must be HTTPS (plain HTTP only on a
+  loopback host), and the finish must name the same callback the login
+  started with (`connector_redirect_mismatch`, nothing consumed).
 - **Credential handle:** `connectors.credentials.CredentialHandle` is what a
   provider gets; it never exposes a vault key or token. Each `send` refuses
   any host outside the manifest `egress`, then re-checks the connection
   (`ready`, expected revision, manifest digest) and reads the credential in
-  the same transaction (`VaultRepository.read_in`) before the one contact. A
-  token is refreshed only when the provider's own `expires_in` has passed; a
-  refused refresh sets `needs_reconnect`. There is no background refresh.
+  the same writer transaction (`BEGIN IMMEDIATE`; `VaultRepository.read_in`,
+  which writes the vault access event in that transaction) before the one
+  contact, so Disconnect's first commit lands wholly before or after an
+  admission. A transport never follows redirects (a 3xx is returned as is),
+  and signed headers never appear in a `repr`. A token is refreshed only when
+  the provider's own `expires_in` has passed; a refused refresh sets
+  `needs_reconnect`, unless another call refreshed first (a rotating
+  provider), in which case this call re-admits once from the vault without
+  asking the provider again. There is no background refresh.
 - **Disconnect:** one writer transaction moves the row to `revoking`
   (revision + 1) with audit `connector_connection_revoked`; from that commit
   the next call of any handle, including the next page of a read in
   progress, refuses with `connector_credential_revoked` before contact. Then
   every vault key under the connection is deleted, the provider is asked once
-  to revoke when the manifest supports it (a failure is reported in plain
-  words), and the row ends `revoked` with audit
-  `connector_connection_revoke_completed`. `adopt_result` persists a read's
+  to revoke when the manifest supports it (a failure, or a resumed Disconnect
+  that no longer has the key, is reported in plain words), and the row ends
+  `revoked` with audit
+  `connector_connection_revoke_completed`. Calling Disconnect again on a
+  revoked connection deletes any key still under it. `adopt_result` persists a read's
   result only while the connection is still `ready` at the admitted revision,
   else drops and purges it. Evidence purge on Disconnect arrives with the
   slice 3 evidence store.

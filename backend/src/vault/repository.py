@@ -162,11 +162,20 @@ class VaultRepository:
 
         For a caller that must read a credential in the same transaction that
         re-checks the row referencing it, so a committed revocation can never
-        be read past. Writes nothing; the caller's transaction owns the audit.
+        be read past. The vault access event ``get`` records is written in the
+        same transaction (same shape, no secret, no key name), so every read
+        stays visible in the vault log and commits or rolls back with the read.
         """
+        from src.db.models import AuditEvent
         secret = (await db.execute(select(Secret).where(
             Secret.key == key, Secret.owner_principal_id == owner_principal_id,
             Secret.revoked_at.is_(None)))).scalars().first()
+        outcome, extra = ("succeeded", {"found": True}) if secret is not None else (
+            "empty_result", {"reason": "missing_secret"})
+        db.add(AuditEvent(actor="system", event_type=f"integration_{outcome}", tool_name="vault:secrets",
+                          risk_level="low", summary=f"Vault secrets {outcome.replace('_', ' ')}",
+                          details_json=json.dumps({"integration_type": "vault", "name": "secrets",
+                                                   "operation": "get", "in_transaction": True, **extra})))
         return None if secret is None else decrypt(secret.encrypted_value)
 
     async def list_keys(self, *, owner_principal_id: str | None = None) -> list[dict]:

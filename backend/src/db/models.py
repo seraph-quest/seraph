@@ -1087,6 +1087,8 @@ class ConnectorConnection(SQLModel, table=True):
     state: str = Field(default="preparing", index=True)
     revision: int = Field(default=1, index=True)
     login_state_digest: Optional[str] = Field(default=None, max_length=64)
+    # sha256 of the callback the login was started with; the finish must name the same one.
+    redirect_uri_digest: str = Field(default="", max_length=64)
     access_expires_at: Optional[datetime] = Field(default=None)
     # Disconnect's provider-side revoke: "", "revoked", "failed", "not_supported" or "not_attempted".
     provider_revoke: str = Field(default="", max_length=32)

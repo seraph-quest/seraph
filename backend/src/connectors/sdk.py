@@ -29,6 +29,8 @@ ACCESS_TOKEN = "access_token"
 REFRESH_TOKEN = "refresh_token"
 PKCE_VERIFIER = "pkce_verifier"
 VAULT_FIELDS = (ACCESS_TOKEN, REFRESH_TOKEN, PKCE_VERIFIER)
+# A local cockpit may receive the callback over plain HTTP only on loopback.
+LOOPBACK_REDIRECT_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class ConnectorRefused(RuntimeError):
@@ -43,7 +45,8 @@ class ConnectorRefused(RuntimeError):
 class ConnectorRequest:
     method: str
     url: str
-    headers: Mapping[str, str] = field(default_factory=dict)
+    # Never in ``repr``: a signed request carries the bearer token here.
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     # A form body (OAuth endpoints) or a JSON body; at most one.
     form: Mapping[str, str] | None = field(default=None, repr=False)
     json_body: Any = field(default=None, repr=False)
@@ -53,10 +56,18 @@ class ConnectorRequest:
 class ConnectorResponse:
     status: int
     body: Any = field(default=None, repr=False)
-    headers: Mapping[str, str] = field(default_factory=dict)
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 class ConnectorTransport(Protocol):
+    """The one network boundary. One call is one request, sent once.
+
+    A transport must never follow a redirect: it returns a 3xx answer as it
+    is, so a signed request can never be replayed to a host the manifest does
+    not list (the SDK checks every URL it sends to, not URLs a provider
+    answers with). It never retries.
+    """
+
     async def __call__(self, request: ConnectorRequest) -> ConnectorResponse: ...
 
 
@@ -166,7 +177,10 @@ class OAuthEndpoints:
             parts = urlsplit(redirect)
         except ValueError:
             raise ConnectorRefused("connector_endpoint_invalid") from None
-        if parts.scheme not in {"https", "http"} or not parts.hostname or parts.fragment or parts.username:
+        if not parts.hostname or parts.fragment or parts.username or parts.password:
+            raise ConnectorRefused("connector_endpoint_invalid")
+        # The cockpit's own origin: HTTPS, or plain HTTP only on this machine's loopback.
+        if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in LOOPBACK_REDIRECT_HOSTS):
             raise ConnectorRefused("connector_endpoint_invalid")
         return self
 

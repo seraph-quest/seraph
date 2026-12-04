@@ -13,7 +13,8 @@ through the cockpit's own callback.
 * ``finish_connect`` consumes the login once: in one writer transaction it
   finds the pending login by its ``state`` digest (same owner and session),
   reads the verifier, and, as the last step before that commit, asks the
-  connectors seam (``connectors_seam``, never the registry). A refusal rolls
+  connectors seam (``connectors_seam``, never the registry). The finish must
+  name the same callback (``redirect_uri``) the login started with. A refusal rolls
   back (the login stays pending, nothing is consumed or contacted) and is
   recorded as a ``capability_seam`` block under ``connector:<connector_id>``.
   After the commit it makes one token request; the tokens go only to the
@@ -76,6 +77,10 @@ def _state_digest(state: Any) -> str:
     if type(state) is not str or not 32 <= len(state) <= 256 or any(ord(c) < 33 or ord(c) > 126 for c in state):
         raise ConnectorRefused("connector_login_unknown")
     return hashlib.sha256(state.encode()).hexdigest()
+
+
+def _redirect_digest(redirect_uri: str) -> str:
+    return hashlib.sha256(redirect_uri.encode()).hexdigest()
 
 
 def _challenge(verifier: str) -> str:
@@ -152,7 +157,9 @@ async def begin_connect(owner: ConnectorOwner, binding: ConnectorBinding, auth_m
                                   owner_session_id=owner.session_id, connector_id=binding.connector_id,
                                   manifest_digest=binding.digest, auth_method=method.method_id,
                                   vault_secret_key=prefix, state="preparing", revision=1,
-                                  login_state_digest=_state_digest(state), created_at=now(), updated_at=now())
+                                  login_state_digest=_state_digest(state),
+                                  redirect_uri_digest=_redirect_digest(endpoints.redirect_uri),
+                                  created_at=now(), updated_at=now())
         db.add(row)
         add_audit(db, "connector_connect_started", f"Connector {binding.connector_id}: connect started",
                   audit_details(row, revision=1, auth_method=method.method_id), actor="operator", risk_level="low")
@@ -238,6 +245,9 @@ async def finish_connect(owner: ConnectorOwner, binding: ConnectorBinding, endpo
             if row.manifest_digest != binding.digest:
                 raise ConnectorRefused("connector_manifest_changed")
             method = _method(binding, row.auth_method, endpoints)
+            if row.redirect_uri_digest != _redirect_digest(endpoints.redirect_uri):
+                # The code is exchanged only with the callback the login was started with.
+                raise ConnectorRefused("connector_redirect_mismatch")
             verifier = await vault_repository.read_in(db, vault_key(row.vault_secret_key, PKCE_VERIFIER),
                                                       owner_principal_id=owner.principal_id)
             if verifier is None:
@@ -328,8 +338,9 @@ class DisconnectReceipt:
     message: str
 
 
-def _disconnect_message(display_name: str, outcome: str) -> str:
-    if outcome == "failed":
+def _disconnect_message(display_name: str, outcome: str, revoke_supported: bool) -> str:
+    if outcome == "failed" or (outcome == "not_attempted" and revoke_supported):
+        # Seraph's own cut is done, but it cannot say the provider dropped the app.
         return f"Seraph deleted its key. {display_name} may still list the app. Remove it in {display_name}."
     return "Disconnected. Seraph deleted its key."
 
@@ -337,7 +348,12 @@ def _disconnect_message(display_name: str, outcome: str) -> str:
 async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connection_id: str, *,
                      expected_revision: int, transport: ConnectorTransport,
                      endpoints: OAuthEndpoints | None = None, actor: str = "operator") -> DisconnectReceipt:
-    """Revoke one connection; effective at the first commit. Never gated by any seam."""
+    """Revoke one connection; effective at the first commit. Never gated by any seam.
+
+    Every call, including one on an already ``revoked`` connection, deletes
+    whatever vault keys still sit under it, so a key written by a refresh that
+    raced a Disconnect cannot outlive it.
+    """
     from src.db.engine import get_session
     from src.vault.repository import vault_repository
     async with get_session() as db:
@@ -345,31 +361,39 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
         row = await load_row(db, connection_id)
         if not owned(row, owner) or row.connector_id != binding.connector_id:
             raise ConnectorRefused("connector_connection_not_found")
-        if row.state == "revoked":
-            return DisconnectReceipt(row.connection_id, "revoked", row.revision, row.provider_revoke or "not_attempted",
-                                     _disconnect_message(binding.manifest.display_name, row.provider_revoke))
+        method = binding.manifest.auth_method(row.auth_method)
+        supported = method is not None and method.revoke_supported
+        prefix, revision = row.vault_secret_key, row.revision
+        finished = row.state == "revoked"
         provider_token = None
-        if row.state != "revoking":
-            if row.revision != expected_revision:
+        if not finished:
+            if row.state != "revoking" and row.revision != expected_revision:
                 raise ConnectorRefused("connector_connection_changed")
-            # Read the credential for the provider-side revoke before the vault delete.
-            for name in (REFRESH_TOKEN, ACCESS_TOKEN):
-                provider_token = provider_token or await vault_repository.read_in(
-                    db, vault_key(row.vault_secret_key, name), owner_principal_id=owner.principal_id)
-            old = row.revision
-            row.state, row.revision, row.login_state_digest, row.updated_at = "revoking", old + 1, None, now()
-            add_audit(db, "connector_connection_revoked", f"Connector {row.connector_id}: disconnected",
-                      audit_details(row, old_revision=old, new_revision=row.revision, actor=actor), actor=actor)
-        prefix, revision, method_id = row.vault_secret_key, row.revision, row.auth_method
+            # Read the credential for the provider-side revoke before the vault delete; a resumed
+            # Disconnect reads it too while it still exists.
+            if supported:
+                for name in (REFRESH_TOKEN, ACCESS_TOKEN):
+                    provider_token = provider_token or await vault_repository.read_in(
+                        db, vault_key(prefix, name), owner_principal_id=owner.principal_id)
+            if row.state != "revoking":
+                old = row.revision
+                row.state, row.revision, row.login_state_digest, row.updated_at = "revoking", old + 1, None, now()
+                add_audit(db, "connector_connection_revoked", f"Connector {row.connector_id}: disconnected",
+                          audit_details(row, old_revision=old, new_revision=row.revision, actor=actor), actor=actor)
+            revision = row.revision
+        recorded = row.provider_revoke or "not_attempted"
+    if finished:
+        await _delete_keys(owner, prefix)
+        return DisconnectReceipt(connection_id, "revoked", revision, recorded,
+                                 _disconnect_message(binding.manifest.display_name, recorded, supported))
     # 2. The vault keys go before anything else can fail.
     await _delete_keys(owner, prefix)
     # 3. Evidence purge hooks in here with the slice 3 evidence store; slice 2 stores none.
     # 4. One provider-side revoke, when the manifest supports it.
-    method = binding.manifest.auth_method(method_id)
-    if method is None or not method.revoke_supported or endpoints is None or endpoints.revoke_url is None:
-        outcome = "not_supported" if method is None or not method.revoke_supported else "not_attempted"
-    elif provider_token is None:
-        outcome = "not_attempted"  # a resumed Disconnect: the key was already deleted
+    if not supported:
+        outcome = "not_supported"
+    elif endpoints is None or endpoints.revoke_url is None or provider_token is None:
+        outcome = "not_attempted"  # no revoke URL given, or a resumed Disconnect after its vault delete
     else:
         outcome = "failed"
         try:
@@ -393,7 +417,7 @@ async def disconnect(owner: ConnectorOwner, binding: ConnectorBinding, connectio
                       audit_details(row, revision=row.revision, provider_revoke=outcome, actor=actor), actor=actor)
         revision, outcome = row.revision, row.provider_revoke or outcome
     return DisconnectReceipt(connection_id, "revoked", revision, outcome,
-                             _disconnect_message(binding.manifest.display_name, outcome))
+                             _disconnect_message(binding.manifest.display_name, outcome, supported))
 
 
 # ------------------------------------------------------------------ adoption

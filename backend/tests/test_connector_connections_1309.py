@@ -106,6 +106,8 @@ class FakeProvider:
             self.page_served.set()
             return ConnectorResponse(200, {"auth": request.headers.get("Authorization"),
                                            "page": parse_qs(urlsplit(request.url).query).get("page", ["1"])[0]})
+        if path == "/v1/moved":
+            return ConnectorResponse(302, headers={"Location": "https://evil.example/steal"})
         return ConnectorResponse(404)
 
 
@@ -306,6 +308,8 @@ async def test_a_login_cancelled_during_the_exchange_keeps_no_key(db, provider):
     ({"authorize_url": "https://auth.connector.test:8443/oauth/authorize"}, "connector_endpoint_invalid"),
     ({"revoke_url": "https://elsewhere.example/revoke"}, "connector_endpoint_invalid"),
     ({"redirect_uri": "javascript:alert(1)"}, "connector_endpoint_invalid"),
+    ({"redirect_uri": "http://cockpit.example/connectors/callback"}, "connector_endpoint_invalid"),
+    ({"redirect_uri": "https://user:pw@cockpit.example/connectors/callback"}, "connector_endpoint_invalid"),
 ])
 async def test_endpoints_must_use_the_manifest_hosts(db, provider, change, code):
     endpoints = OAuthEndpoints(**{**ENDPOINTS.__dict__, **change})
@@ -502,17 +506,49 @@ async def test_disconnect_needs_the_current_revision_and_the_owner(db, provider)
     assert (await _row(connection["connection_id"])).state == "ready"
 
 
-async def test_an_interrupted_disconnect_resumes_from_the_vault_delete(db, provider):
-    connection = await _connect(provider)
+async def _interrupt_after_step_one(connection) -> None:
     async with get_session() as session:
         await session.execute(update(ConnectorConnection).where(
             ConnectorConnection.connection_id == connection["connection_id"]).values(state="revoking", revision=3))
+
+
+async def test_an_interrupted_disconnect_resumes_and_still_revokes_at_the_provider(db, provider):
+    connection = await _connect(provider)
+    await _interrupt_after_step_one(connection)
     with pytest.raises(ConnectorRefused):
         await _handle(provider, connection).send(ConnectorRequest("GET", API))
     receipt = await disconnect(OWNER, BINDING, connection["connection_id"], expected_revision=0, transport=provider,
                                endpoints=ENDPOINTS)
-    assert (receipt.state, receipt.revision, receipt.provider_revoke) == ("revoked", 3, "not_attempted")
-    assert await _vault_keys() == [] and provider.count("/oauth/revoke") == 0
+    assert (receipt.state, receipt.revision, receipt.provider_revoke) == ("revoked", 3, "revoked")
+    assert await _vault_keys() == [] and provider.count("/oauth/revoke") == 1
+
+
+async def test_a_resumed_disconnect_without_its_key_says_the_provider_may_still_list_the_app(db, provider):
+    connection = await _connect(provider)
+    await _interrupt_after_step_one(connection)
+    prefix = f"connector/test_connector/{connection['connection_id']}"
+    for name in ("access_token", "refresh_token"):
+        await vault_repository.delete(f"{prefix}/{name}", owner_principal_id=OWNER.principal_id)
+    receipt = await disconnect(OWNER, BINDING, connection["connection_id"], expected_revision=0, transport=provider,
+                               endpoints=ENDPOINTS)
+    assert (receipt.state, receipt.provider_revoke) == ("revoked", "not_attempted")
+    assert receipt.message == ("Seraph deleted its key. Test Connector may still list the app. "
+                               "Remove it in Test Connector.")
+    assert provider.count("/oauth/revoke") == 0
+
+
+async def test_disconnect_on_a_revoked_connection_deletes_a_left_over_key(db, provider):
+    connection = await _connect(provider)
+    await disconnect(OWNER, BINDING, connection["connection_id"], expected_revision=2, transport=provider,
+                     endpoints=ENDPOINTS)
+    # A key a raced refresh wrote after the vault delete (the crash window).
+    prefix = f"connector/test_connector/{connection['connection_id']}"
+    await vault_repository.store(f"{prefix}/access_token", "orphan-secret", owner_principal_id=OWNER.principal_id)
+    calls = len(provider.calls)
+    receipt = await disconnect(OWNER, BINDING, connection["connection_id"], expected_revision=2, transport=provider,
+                               endpoints=ENDPOINTS)
+    assert (receipt.state, receipt.provider_revoke) == ("revoked", "revoked")
+    assert await _vault_keys() == [] and len(provider.calls) == calls
 
 
 async def test_disconnect_cancels_a_pending_login(db, provider):
@@ -602,3 +638,132 @@ def test_checked_url_refuses_every_non_exact_host_form():
                 "https://api.connector.test\\@evil.example/"):
         with pytest.raises(ConnectorRefused):
             checked_url(url, hosts)
+
+
+# ------------------------------------------------------------------ review fixes (#1403)
+
+async def test_the_row_check_and_the_credential_read_hold_the_writer_lock_together(db, provider):
+    """B1: Disconnect's first commit cannot land between the row check and the vault read."""
+    from sqlalchemy.exc import OperationalError
+    from src.db.engine import bound_lock_wait
+    connection = await _connect(provider)
+    handle = _handle(provider, connection)
+    real_read_in = vault_repository.read_in
+    probed: list[str] = []
+
+    async def read_in(session, key, *, owner_principal_id):
+        if key.endswith("/access_token") and not probed:
+            # The row was just checked: a concurrent Disconnect cannot take the writer lock now.
+            try:
+                async with get_session() as writer:
+                    await bound_lock_wait(writer, 0)
+                    await writer.execute(text("BEGIN IMMEDIATE"))
+                    await writer.execute(update(ConnectorConnection).where(
+                        ConnectorConnection.connection_id == connection["connection_id"]).values(state="revoking"))
+                probed.append("committed")
+            except OperationalError as exc:
+                probed.append("locked" if "locked" in str(exc) else "other")
+        return await real_read_in(session, key, owner_principal_id=owner_principal_id)
+
+    vault_repository.read_in = read_in
+    try:
+        response = await handle.send(ConnectorRequest("GET", API))
+    finally:
+        vault_repository.read_in = real_read_in
+    assert probed == ["locked"] and response.body["auth"] == "Bearer access-1-secretvalue"
+    assert (await _row(connection["connection_id"])).state == "ready"
+
+
+async def test_concurrent_refreshes_on_a_rotating_provider_keep_the_connection_healthy(db, provider, fake_clock):
+    """B2: the second refresh's invalid_grant is another call's rotation, not a dead key."""
+    provider.expires_in = 60
+    connection = await _connect(provider)
+    latest = {"refresh": "refresh-1-secret"}
+    gate, entered = asyncio.Event(), asyncio.Event()
+
+    async def rotating(request: ConnectorRequest) -> ConnectorResponse:
+        if request.form and request.form.get("grant_type") == "refresh_token":
+            if not entered.is_set():
+                entered.set()
+                await gate.wait()
+            if request.form["refresh_token"] != latest["refresh"]:
+                provider.calls.append(request)
+                return ConnectorResponse(400, {"error": "invalid_grant"})
+            response = await provider(request)
+            latest["refresh"] = response.body["refresh_token"]
+            return response
+        return await provider(request)
+
+    fake_clock.advance(60)
+    make = lambda: CredentialHandle(owner=OWNER, binding=BINDING, connection_id=connection["connection_id"],  # noqa: E731
+                                    expected_revision=2, transport=rotating, endpoints=ENDPOINTS)
+    first = asyncio.create_task(make().send(ConnectorRequest("GET", API)))
+    await entered.wait()
+    second = await make().send(ConnectorRequest("GET", API))
+    gate.set()
+    first_response = await first
+    assert second.body["auth"] == first_response.body["auth"] == "Bearer access-2-secretvalue"
+    assert provider.count("/oauth/token") == 3  # the code exchange, one rotation, one refused old token
+    assert provider.count("/v1/messages") == 2
+    row = await _row(connection["connection_id"])
+    assert (row.state, row.revision) == ("ready", 2)
+    assert "connector_connection_needs_reconnect" not in [event for event, _ in await _audits()]
+
+
+async def test_every_admitted_credential_read_is_in_the_vault_log(db, provider):
+    """S6: one vault access event per read, written in the admitting transaction, with no secret."""
+    connection = await _connect(provider)
+
+    async def vault_reads() -> list[dict]:
+        async with get_session() as session:
+            rows = (await session.execute(select(AuditEvent).where(AuditEvent.tool_name == "vault:secrets",
+                                                                   AuditEvent.event_type == "integration_succeeded")
+                                          )).scalars().all()
+            return [json.loads(row.details_json) for row in rows if "in_transaction" in (row.details_json or "")]
+
+    before = await vault_reads()
+    assert len(before) == 1  # finish_connect's verifier read
+    await _handle(provider, connection).send(ConnectorRequest("GET", API))
+    after = await vault_reads()
+    assert len(after) == 2 and after[-1] == {"integration_type": "vault", "name": "secrets", "operation": "get",
+                                             "in_transaction": True, "found": True}
+    assert "secret" not in json.dumps(after).replace('"secrets"', "") and "connector/" not in json.dumps(after)
+
+
+async def test_a_signed_request_never_prints_its_token(db, provider):
+    """S3."""
+    connection = await _connect(provider)
+    response = await _handle(provider, connection).send(ConnectorRequest("GET", API))
+    signed = provider.calls[-1]
+    assert signed.headers["Authorization"] == "Bearer access-1-secretvalue"
+    assert "secretvalue" not in repr(signed) and "secretvalue" not in repr(response)
+
+
+async def test_a_redirect_is_returned_as_is_and_never_followed(db, provider):
+    """S4: the handle signs only the URL it checked; a 3xx goes back to the provider code unfollowed."""
+    connection = await _connect(provider)
+    before = len(provider.calls)
+    response = await _handle(provider, connection).send(ConnectorRequest("GET", "https://api.connector.test/v1/moved"))
+    assert response.status == 302 and response.headers["Location"] == "https://evil.example/steal"
+    assert len(provider.calls) == before + 1
+    assert all(urlsplit(item.url).hostname in BINDING.manifest.egress for item in provider.calls)
+
+
+async def test_the_finish_must_name_the_callback_the_login_started_with(db, provider):
+    """S5: a different redirect_uri refuses before anything is consumed or contacted."""
+    start, state = await _start(provider)
+    other = OAuthEndpoints(**{**ENDPOINTS.__dict__, "redirect_uri": "https://cockpit.example/connectors/callback"})
+    with pytest.raises(ConnectorRefused) as caught:
+        await finish_connect(OWNER, BINDING, other, state=state, code="c", transport=provider)
+    assert caught.value.code == "connector_redirect_mismatch" and provider.calls == []
+    row = await _row(start.connection_id)
+    assert row.state == "preparing" and row.login_state_digest is not None
+    assert row.redirect_uri_digest == hashlib.sha256(ENDPOINTS.redirect_uri.encode()).hexdigest()
+    connection = await finish_connect(OWNER, BINDING, ENDPOINTS, state=state, code="c", transport=provider)
+    assert connection["state"] == "ready"
+
+
+async def test_an_https_callback_on_another_host_is_accepted(db):
+    endpoints = OAuthEndpoints(**{**ENDPOINTS.__dict__, "redirect_uri": "https://cockpit.example/connectors/callback"})
+    start = await begin_connect(OWNER, BINDING, "oauth", endpoints)
+    assert parse_qs(urlsplit(start.authorize_url).query)["redirect_uri"] == [endpoints.redirect_uri]

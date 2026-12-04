@@ -9,7 +9,8 @@ A provider never receives a vault key name or a token. It receives a
    ``Authorization`` header (``connector_request_invalid``);
 2. re-checks the connection (owner, connector, manifest digest, ``ready``,
    the expected revision) and reads the credential from the vault **in the
-   same transaction** (``VaultRepository.read_in``). A row Disconnect moved to
+   same writer transaction** (``BEGIN IMMEDIATE``, ``VaultRepository.read_in``,
+   which also records the vault access event). A row Disconnect moved to
    ``revoking``, or a missing key, refuses with ``connector_credential_revoked``;
    a changed revision with ``connector_connection_changed``;
 3. only then signs the request and hands it to the transport, once.
@@ -23,7 +24,10 @@ for the current access token has passed (``access_expires_at``, read on the
 clock seam), once, before contact. A refresh the provider refuses
 (HTTP 400/401) sets ``needs_reconnect`` (revision + 1, audited); a transport
 failure or other answer refuses the call with ``connector_refresh_failed`` and
-changes nothing. Seraph adds no timer, background refresh or expiry of its
+changes nothing. If the refusal is only because another call refreshed first
+(the credential fingerprint or expiry changed since this call read them, as a
+rotating provider causes), nothing is marked and this call re-admits once from
+the vault; it never asks the provider again. Seraph adds no timer, background refresh or expiry of its
 own. The connectors seam is not asked here: a read is admitted once, at its
 own admitting commit (slice 3); past it, only revocation stops it.
 
@@ -134,15 +138,22 @@ class CredentialHandle:
         checked_url(request.url, self._binding.manifest.egress)
         if any(type(name) is not str or name.lower() == "authorization" for name in request.headers):
             raise ConnectorRefused("connector_request_invalid")
-        token = await self._admit()
+        token = await self._admit(allow_refresh=True)
         signed = replace(request, headers={**request.headers, "Authorization": f"Bearer {token}"})
         return await self._transport(signed)
 
-    async def _admit(self) -> str:
-        """Re-check the row and read the credential in one transaction; refresh first when the provider says."""
+    async def _admit(self, *, allow_refresh: bool) -> str:
+        """Re-check the row and read the credential in one writer transaction; refresh first when the provider says.
+
+        ``BEGIN IMMEDIATE`` makes the row check and the vault read one
+        serialised unit: Disconnect's first transaction commits either before
+        it (this call is refused) or after it (this call was admitted first),
+        never between the two reads.
+        """
         from src.db.engine import get_session
         from src.vault.repository import vault_repository
         async with get_session() as db:
+            await begin_write(db)
             row = await load_row(db, self._connection_id)
             code = refusal_for(row, self._owner, self._binding, self._revision)
             if code is not None:
@@ -154,18 +165,23 @@ class CredentialHandle:
                 raise ConnectorRefused("connector_credential_revoked")
             expires_at = aware(row.access_expires_at)
             due = expires_at is not None and now() >= expires_at
+            seen = (row.credential_fingerprint, expires_at)
             refresh = None
-            if due:
+            if due and allow_refresh:
                 refresh = await vault_repository.read_in(db, vault_key(prefix, REFRESH_TOKEN),
                                                          owner_principal_id=self._owner.principal_id)
         if not due:
             return access
-        return await self._refresh(prefix, refresh)
+        if not allow_refresh:
+            # Re-admitted after another call's refresh, and still due: refuse; never a second refresh.
+            raise ConnectorRefused("connector_connection_changed")
+        return await self._refresh(prefix, refresh, seen)
 
-    async def _refresh(self, prefix: str, refresh_token: str | None) -> str:
+    async def _refresh(self, prefix: str, refresh_token: str | None, seen: tuple[Any, Any]) -> str:
         from src.vault.repository import vault_repository
         if refresh_token is None:
-            await self._needs_reconnect("no_refresh_token")
+            if await self._needs_reconnect("no_refresh_token", seen):
+                return await self._admit(allow_refresh=False)
             raise ConnectorRefused("connector_needs_reconnect")
         request = ConnectorRequest("POST", checked_url(self._endpoints.token_url, self._binding.manifest.egress),
                                    form={"grant_type": "refresh_token", "refresh_token": refresh_token,
@@ -175,7 +191,10 @@ class CredentialHandle:
         except Exception:  # noqa: BLE001 - an unclear answer changes nothing; the call is refused
             raise ConnectorRefused("connector_refresh_failed") from None
         if isinstance(response, ConnectorResponse) and response.status in {400, 401}:
-            await self._needs_reconnect("refresh_refused")
+            if await self._needs_reconnect("refresh_refused", seen):
+                # Another call refreshed meanwhile (a rotating provider refuses the old refresh
+                # token): this call reads the new credential from the vault. No provider retry.
+                return await self._admit(allow_refresh=False)
             raise ConnectorRefused("connector_needs_reconnect")
         try:
             grant = parse_token_response(response)
@@ -201,18 +220,27 @@ class CredentialHandle:
             await vault_repository.delete(vault_key(prefix, name), owner_principal_id=owner)
         raise ConnectorRefused(code)
 
-    async def _needs_reconnect(self, reason: str) -> None:
+    async def _needs_reconnect(self, reason: str, seen: tuple[Any, Any]) -> bool:
+        """Mark ``needs_reconnect`` unless the credential changed since this call read it.
+
+        Returns True when another call refreshed the credential meanwhile (the
+        connection is healthy; nothing is written), False when this call
+        marked it or it was already not admitting.
+        """
         from src.db.engine import get_session
         async with get_session() as db:
             await begin_write(db)
             row = await load_row(db, self._connection_id)
             if refusal_for(row, self._owner, self._binding, self._revision) is not None:
-                return
+                return False
+            if (row.credential_fingerprint, aware(row.access_expires_at)) != seen:
+                return True
             old = row.revision
             row.state, row.revision, row.updated_at = "needs_reconnect", old + 1, now()
             add_audit(db, "connector_connection_needs_reconnect",
                       f"Connector {row.connector_id}: the provider stopped accepting Seraph's key",
                       audit_details(row, old_revision=old, new_revision=row.revision, reason=reason), actor="system")
+            return False
 
 
 __all__ = ["CredentialHandle", "TokenGrant", "expiry", "fingerprint", "parse_token_response", "refusal_for"]

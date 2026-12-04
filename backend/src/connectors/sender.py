@@ -1,0 +1,911 @@
+"""Connector drafts, exact approval and the send-once intent (#1309, slice 4; design §1.2, §3.2, §3.3).
+
+One send is one durable job of kind ``connector_send_v1`` in the existing job
+ledger (``seraph.tasks.v1``). There is no outbox table: the job's effect
+ledger entry is the send-once intent (design question 5).
+
+1. **Draft** (``create_draft``). The provider's ``draft`` builds the exact
+   payload (pure: no provider write, no contact; drafts stay local, design
+   question 11). The payload must use only the send capability's
+   ``payload_fields``. Its digest is the sha256 of the canonical
+   ``{connector, capability, payload}``. The job is admitted through
+   ``admit_job``; inside that writer transaction its
+   ``admission_authority_check`` re-checks the binding, the connection
+   (``ready`` at the expected revision) and the grant of the send's
+   ``effect_readback`` read (active at its revision, covering the readback
+   selectors the draft names), encrypts the payload under the connection's
+   data key (the vault key Disconnect shreds), writes one ``pending``
+   ``ApprovalRequest`` bound to the exact scope (job, payload digest,
+   capability, connection and grant revisions, manifest digest) and, **last**,
+   asks the connectors seam. A refusal leaves no job, approval, key or contact.
+   The job stays ``accepted``: that is the draft. The approval has no expiry.
+2. **Approval, never blind.** ``draft_payload`` decrypts the exact payload
+   for the owner to read. Approving a ``connector.send`` approval through any
+   ``approval_repository`` decision (and so the generic approve route) needs
+   that payload's digest back (``expected_payload_digest``); without it, or
+   with another one, the approval stays pending. Denying needs nothing.
+   Changing one character is a new draft, a new digest and a new approval.
+   Every payload field named like an item selector (for example ``channel``)
+   must be one of the readback selectors, which the grant covers
+   (``connector_payload_outside_grant``), at draft time and again at send
+   admission.
+3. **Admission of the send** (``send_draft``). The accepted -> queued
+   transition (``transition_job``'s ``queue_authority_check``, one writer
+   transaction) re-checks the binding, connection, grant and payload digest,
+   consumes the approval (``approval_repository.consume_exact_in_session``),
+   writes the send-once intent (effect ``claimed``) and, last, asks the seam.
+   A refusal rolls all of it back: the job stays ``accepted``, the approval
+   stays ``approved``, no intent, lease, attempt or contact. ``transition_job``
+   refuses any queueing of this kind without such a check (#1386 backstop).
+4. **Run.** The queued job is claimed with a fenced lease
+   (``FENCED_LEASE_JOB_KINDS``): validity is the owner and fencing token, never
+   the wall clock. The provider's ``send`` gets a one-shot credential handle.
+   Immediately before the one contact, inside the handle's writer
+   transaction, the connection, the grant and the job's fence are re-checked
+   and the intent is marked ``dispatched``. A Disconnect, grant revoke or
+   takeover that commits first stops the contact; the job then ends
+   ``failed`` with the intent ``not_sent``.
+5. **Outcome.** A clear ``sent`` answer ends the job ``succeeded``; a clear
+   ``rejected`` answer ``failed``. Anything else after the request may have
+   left (an exception, ``in_doubt``, an invalid answer, cancellation) ends it
+   ``unknown_external_effect`` with the effect ``unknown``. It is **never
+   sent again**. One readback (``readback_send``) runs the manifest's
+   ``effect_readback`` read as new admitted work (``run_read``, request key
+   ``send-readback:<job>``, so it runs once). If the provider observes the
+   effect, the send job becomes ``succeeded`` in the read's own adoption
+   transaction; otherwise the observation is appended and the job stays
+   ``unknown_external_effect`` for the operator. No generic transition or
+   reconciliation takes a send out of ``unknown_external_effect``.
+
+A crash after the intent but before the dispatch mark never sent anything:
+boot recovery settles such a running job ``failed`` (intent ``not_sent``),
+and a job left ``queued`` by a crash is picked up by the next ``send_draft``
+call for it. After the dispatch mark, recovery settles ``unknown_external_effect``
+and the readback resolves it. Disconnect cancels every draft and queued send
+of the connection and denies their approvals unspent, in its first commit.
+
+No timer, deadline, retry, model call or cost check. Importing this module
+creates nothing: no task, timer, session or file.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+from typing import Any, Mapping, Protocol
+import uuid
+
+from src.utils.clock import get_clock
+
+from .credentials import CredentialHandle, refusal_for
+from .grants import ITEM_SELECTORS, canonical_selectors, grant_refusal, load_grant, within
+from .runner import EffectProbe, ReadRequest, _binding_for, job_id_for as read_job_id_for, run_read
+from .sdk import ConnectorBinding, ConnectorRefused, ConnectorTransport, OAuthEndpoints, resolve_binding
+from .store import ConnectorOwner, begin_write, load_row, now
+
+logger = logging.getLogger(__name__)
+
+JOB_KIND = "connector_send_v1"
+CAPABILITY_VERSION = "connector-send-v1"
+APPROVAL_TOOL = "connector.send"
+# Crash detection only: re-taken before every step while the fence is unchanged (``renew_fenced_lease``).
+JOB_LEASE_SECONDS = 300
+MAX_PAYLOAD_BYTES = 64 * 1024
+MAX_PROVIDER_REF = 256
+SEND_STATUSES = frozenset({"sent", "rejected", "in_doubt"})
+# Effect statuses of the send-once intent. ``claimed`` is not a liability in the job ledger (nothing
+# left Seraph yet, so the job can be claimed); ``dispatched`` and ``unknown`` are
+# (``UNRESOLVED_EFFECT_STATUSES``): the request may have left.
+INTENT, DISPATCHED, UNKNOWN = "claimed", "dispatched", "unknown"
+
+
+# ------------------------------------------------------------------ the provider contract
+
+@dataclass(frozen=True)
+class DraftRequest:
+    connection_id: str
+    # The ``kind: draft`` capability; it names the send it drafts for.
+    capability_id: str
+    # The grant of the send's ``effect_readback`` read: the readback must be possible.
+    grant_id: str
+    expected_connection_revision: int
+    expected_grant_revision: int
+    # What the provider drafts from (for example a channel and a text); never stored as is.
+    content: Mapping[str, Any] = field(repr=False)
+    # The caller's idempotency key: the same key and payload replay, never draft again.
+    request_key: str = ""
+
+
+@dataclass(frozen=True)
+class DraftContext:
+    connector_id: str
+    capability_id: str
+    send_capability_id: str
+    payload_fields: tuple[str, ...]
+
+    def now(self) -> datetime:
+        return get_clock().now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class Draft:
+    """The exact payload to send and the readback selectors that would observe it."""
+    payload: Mapping[str, Any] = field(repr=False)
+    readback_selectors: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ClaimedIntent:
+    """What a provider's ``send`` gets: the admitted payload, after its intent was claimed."""
+    job_id: str
+    effect_id: str
+    capability_id: str
+    payload_digest: str
+    payload: Mapping[str, Any] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class SendContext:
+    connector_id: str
+    capability_id: str
+    # One-shot: one contact, ever.
+    credential: CredentialHandle = field(repr=False)
+
+    def now(self) -> datetime:
+        return get_clock().now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class SendReceipt:
+    # ``sent`` (the provider applied it), ``rejected`` (the provider clearly refused it, nothing
+    # applied) or ``in_doubt`` (the answer does not say).
+    status: str
+    provider_ref: str | None = None
+
+
+class ConnectorSender(Protocol):
+    """The draft and send half of a connector provider (design §1.2); its ``read`` serves the readback."""
+    connector_id: str
+
+    def manifest(self) -> Any: ...
+
+    async def draft(self, ctx: DraftContext, request: DraftRequest) -> Draft: ...
+
+    async def send(self, ctx: SendContext, intent: ClaimedIntent) -> SendReceipt: ...
+
+    async def read(self, ctx: Any, request: ReadRequest) -> Any: ...
+
+
+@dataclass(frozen=True)
+class DraftOutcome:
+    job_id: str
+    approval_id: str
+    payload_digest: str
+    status: str
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    job_id: str
+    # The send job's status: succeeded, failed, unknown_external_effect, cancelled, accepted, queued, running.
+    status: str
+    # The send-once intent: intent, dispatched, unknown, succeeded, rejected, not_sent (None before admission).
+    effect: str | None
+    replayed: bool = False
+    # observed, not_observed, replayed, or a refusal code, when a readback was asked for.
+    readback: str | None = None
+
+
+class _SeamRefused(Exception):
+    def __init__(self, block: Any):
+        super().__init__(block.reason)
+        self.block = block
+
+
+# ------------------------------------------------------------------ helpers
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _sha(value: Any) -> str:
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def payload_digest(connector_id: str, capability_id: str, payload: Mapping[str, Any]) -> str:
+    """What the exact approval binds: changing one character changes it."""
+    return _sha({"connector_id": connector_id, "capability_id": capability_id, "payload": dict(payload)})
+
+
+def job_id_for(owner: ConnectorOwner, connection_id: str, request_key: str) -> str:
+    seed = f"{owner.principal_id}|{owner.session_id}|{connection_id}|{request_key}"
+    return "connector-send:" + uuid.uuid5(uuid.NAMESPACE_URL, seed).hex
+
+
+def approval_id_for(job_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, job_id + ":exact-approval"))
+
+
+def effect_id_for(job_id: str) -> str:
+    return f"{job_id}:send-once"
+
+
+def idempotency_scope(connection_id: str) -> str:
+    return f"connector-send:{connection_id}"
+
+
+def _scope(inputs: Mapping[str, Any], job_id: str) -> dict[str, Any]:
+    """The exact approval scope; its digest is the approval fingerprint's only argument."""
+    return {"schema_version": 1, "job_id": job_id,
+            **{key: inputs[key] for key in ("connector_id", "connection_id", "connection_revision", "capability_id",
+                                             "payload_digest", "grant_id", "grant_revision",
+                                             "readback_capability_id", "readback_selectors", "manifest_digest",
+                                             "owner_principal_id", "operator_session_id")}}
+
+
+def approval_fingerprint(inputs: Mapping[str, Any], job_id: str) -> str:
+    from src.approval.repository import fingerprint_tool_call
+    return fingerprint_tool_call(APPROVAL_TOOL, {"scope_digest": _sha(_scope(inputs, job_id))})
+
+
+def _checked_text(value: Any, limit: int = 128) -> bool:
+    return type(value) is str and 1 <= len(value) <= limit and all(32 < ord(char) < 127 for char in value)
+
+
+def _checked_draft_request(request: Any) -> DraftRequest:
+    if (not isinstance(request, DraftRequest)
+            or not all(_checked_text(value) for value in (request.connection_id, request.capability_id,
+                                                          request.grant_id, request.request_key))
+            or any(type(value) is not int or value < 1
+                   for value in (request.expected_connection_revision, request.expected_grant_revision))):
+        raise ConnectorRefused("connector_draft_request_invalid")
+    return request
+
+
+def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
+    """Only the send's declared payload fields, each a JSON scalar; bounded."""
+    if (not isinstance(payload, Mapping) or not payload
+            or any(type(key) is not str or key not in capability.payload_fields for key in payload)
+            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())):
+        raise ConnectorRefused("connector_draft_invalid")
+    checked = {key: payload[key] for key in sorted(payload)}
+    try:
+        size = len(_canonical(checked).encode())
+    except (TypeError, ValueError):
+        raise ConnectorRefused("connector_draft_invalid") from None
+    if size > MAX_PAYLOAD_BYTES:
+        raise ConnectorRefused("connector_draft_invalid")
+    return checked
+
+
+def _payload_within(payload: Mapping[str, Any], readback_selectors: Mapping[str, Any]) -> None:
+    """Where the payload goes must be inside what the readback (and so the grant) covers.
+
+    Every payload field named like an item selector (``channel``, ``label``,
+    ``conversation``, ``calendar``, ``repository``) must be one of the draft's
+    readback selector values; the readback selectors are in turn checked
+    against the grant inside the admitting transaction. A payload aimed at a
+    place the operator never granted is refused (``connector_payload_outside_grant``).
+    """
+    for name, value in payload.items():
+        if name in ITEM_SELECTORS and (name not in readback_selectors or value not in readback_selectors[name]):
+            raise ConnectorRefused("connector_payload_outside_grant")
+
+
+def _effects(run: Any) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(run.effect_receipts_json or "[]")
+    except (TypeError, ValueError):
+        raise ConnectorRefused("connector_send_intent_changed") from None
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ConnectorRefused("connector_send_intent_changed")
+    return value
+
+
+def _send_effect(run: Any, effects: list[dict[str, Any]]) -> dict[str, Any] | None:
+    effect_id = effect_id_for(run.run_identity)
+    matches = [item for item in effects if item.get("effect_id") == effect_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _state(run: Any) -> tuple[dict[str, Any], str]:
+    """The send binding and payload ciphertext the draft admission wrote, checked against the job's input digest."""
+    from src.workflows.job_runtime import _digest
+    try:
+        context = json.loads(run.checkpoint_context_json or "{}")
+        send = context["connector_send"]
+        inputs, cipher = send["binding"], send["payload_cipher"]
+    except (TypeError, ValueError, KeyError):
+        raise ConnectorRefused("connector_draft_changed") from None
+    if (context.get("schema_version") != 1 or not isinstance(inputs, dict) or type(cipher) is not str
+            or _digest(inputs) != run.input_digest or run.job_kind != JOB_KIND):
+        raise ConnectorRefused("connector_draft_changed")
+    return inputs, cipher
+
+
+async def _load_run(db: Any, job_id: str) -> Any:
+    from sqlalchemy import select
+    from src.db.models import WorkflowRunState
+    return (await db.execute(select(WorkflowRunState).where(WorkflowRunState.run_identity == job_id)
+                             .execution_options(populate_existing=True))).scalars().first()
+
+
+def _owned(run: Any, owner: ConnectorOwner) -> bool:
+    return (run is not None and run.job_kind == JOB_KIND and run.owner_principal_id == owner.principal_id
+            and run.operator_session_id == owner.session_id)
+
+
+def _seal(data_key: str, job_id: str, digest: str, payload: Mapping[str, Any]) -> str:
+    from cryptography.fernet import Fernet
+    return Fernet(data_key.encode()).encrypt(
+        _canonical({"job_id": job_id, "payload_digest": digest, "payload": dict(payload)}).encode()).decode()
+
+
+def _open(data_key: str, cipher: str, job_id: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    from cryptography.fernet import Fernet, InvalidToken
+    try:
+        sealed = json.loads(Fernet(data_key.encode()).decrypt(cipher.encode()).decode())
+    except (InvalidToken, ValueError, TypeError):
+        raise ConnectorRefused("connector_draft_changed") from None
+    if (not isinstance(sealed, dict) or sealed.get("job_id") != job_id
+            or sealed.get("payload_digest") != inputs["payload_digest"] or not isinstance(sealed.get("payload"), dict)
+            or payload_digest(inputs["connector_id"], inputs["capability_id"], sealed["payload"])
+            != inputs["payload_digest"]):
+        raise ConnectorRefused("connector_draft_changed")
+    return sealed["payload"]
+
+
+async def _payload_in(db: Any, owner: ConnectorOwner, connection: Any, job_id: str, cipher: str,
+                      inputs: Mapping[str, Any]) -> dict[str, Any]:
+    from .evidence import _data_key_in
+    data_key = await _data_key_in(db, connection, owner.principal_id, create=False)
+    if data_key is None:
+        raise ConnectorRefused("connector_credential_revoked")  # shredded by Disconnect
+    return _open(data_key, cipher, job_id, inputs)
+
+
+def _authority_refusal(row: Any, grant: Any, owner: ConnectorOwner, binding: ConnectorBinding,
+                       inputs: Mapping[str, Any]) -> str | None:
+    """The connection and the readback grant still admit this exact draft."""
+    code = refusal_for(row, owner, binding, inputs["connection_revision"])
+    if code is None:
+        code = grant_refusal(grant, row, owner, expected_revision=inputs["grant_revision"],
+                             capability_id=inputs["readback_capability_id"])
+    if code is None and not within(inputs["readback_selectors"], json.loads(grant.selectors_json)):
+        code = "connector_selectors_outside_grant"
+    return code
+
+
+async def _update_run(db: Any, run: Any, conditions: list[Any], values: dict[str, Any], *, bump: bool = True) -> bool:
+    from sqlalchemy import update
+    from src.db.models import WorkflowRunState
+    if bump:
+        values = {**values, "revision": WorkflowRunState.revision + 1, "updated_at": now()}
+    result = await db.execute(update(WorkflowRunState).where(
+        WorkflowRunState.run_identity == run.run_identity, WorkflowRunState.revision == run.revision,
+        WorkflowRunState.status == run.status, *conditions).values(**values)
+        .execution_options(synchronize_session=False))
+    return result.rowcount == 1
+
+
+# ------------------------------------------------------------------ draft
+
+async def create_draft(owner: ConnectorOwner, connector_id: str, request: DraftRequest, *,
+                       provider: ConnectorSender) -> DraftOutcome:
+    """Build the exact payload and admit it as a local draft with a pending exact approval; contacts nothing."""
+    from src.db.models import ApprovalRequest
+    from src.runtime_plugins.connectors_seam import UNAVAILABLE_CODE, connectors_seam
+    from src.workflows.job_runtime import (DurableJobIdempotencyConflict, DurableJobIdentity, DurableJobSpec,
+                                           _digest, durable_job_repository)
+    from .connections import _record_seam
+    from .evidence import _data_key_in
+
+    request = _checked_draft_request(request)
+    binding = _binding_for(connector_id, provider)
+    manifest = binding.manifest
+    draft_capability = manifest.capability(request.capability_id)
+    if draft_capability is None or draft_capability.kind != "draft":
+        raise ConnectorRefused("connector_capability_not_draftable")
+    send_capability = manifest.capability(draft_capability.drafts_for)
+    readback_capability = manifest.capability(send_capability.readback)
+    context = DraftContext(connector_id, draft_capability.capability_id, send_capability.capability_id,
+                           send_capability.payload_fields)
+    try:
+        draft = await provider.draft(context, request)
+    except ConnectorRefused:
+        raise
+    except Exception:  # noqa: BLE001 - a provider fault drafts nothing
+        raise ConnectorRefused("connector_draft_failed") from None
+    if not isinstance(draft, Draft):
+        raise ConnectorRefused("connector_draft_invalid")
+    payload = _checked_payload(send_capability, draft.payload)
+    readback_selectors = canonical_selectors(readback_capability, draft.readback_selectors)
+    _payload_within(payload, readback_selectors)
+    digest = payload_digest(connector_id, send_capability.capability_id, payload)
+
+    job_id = job_id_for(owner, request.connection_id, request.request_key)
+    approval_id = approval_id_for(job_id)
+    inputs = {"schema_version": 1, "connector_id": connector_id, "connection_id": request.connection_id,
+              "connection_revision": request.expected_connection_revision,
+              "draft_capability_id": draft_capability.capability_id, "capability_id": send_capability.capability_id,
+              "readback_capability_id": readback_capability.capability_id, "grant_id": request.grant_id,
+              "grant_revision": request.expected_grant_revision, "readback_selectors": readback_selectors,
+              "payload_digest": digest, "manifest_digest": binding.digest, "approval_id": approval_id,
+              "owner_principal_id": owner.principal_id, "operator_session_id": owner.session_id}
+    authority = {"capability_id": send_capability.capability_id, "owner_kind": "user",
+                 "principal": owner.principal_id, "session_id": owner.session_id,
+                 "operator_session_id": owner.session_id, "connector_id": connector_id,
+                 "connection_id": request.connection_id, "connection_revision": request.expected_connection_revision,
+                 "grant_id": request.grant_id, "grant_revision": request.expected_grant_revision,
+                 "manifest_digest": binding.digest, "payload_digest": digest, "approval_id": approval_id}
+    spec = DurableJobSpec(
+        identity=DurableJobIdentity(job_id=job_id, owner_kind="user", owner_principal_id=owner.principal_id,
+                                    job_kind=JOB_KIND, capability_version=CAPABILITY_VERSION,
+                                    idempotency_scope=idempotency_scope(request.connection_id),
+                                    idempotency_key=request.request_key),
+        inputs=inputs, session_id=owner.session_id, operator_session_id=owner.session_id,
+        conversation_id=owner.session_id, priority=60, declared_authority=authority, max_attempts=1,
+        run_fingerprint=_digest(inputs))
+
+    async def admission(db: Any, run: Any) -> None:
+        # Inside admit_job's writer transaction (BEGIN IMMEDIATE), after its last other await.
+        if resolve_binding(connector_id).digest != binding.digest:
+            raise ConnectorRefused("connector_manifest_changed")
+        row = await load_row(db, request.connection_id)
+        grant = await load_grant(db, request.grant_id)
+        code = refusal_for(row, owner, binding, request.expected_connection_revision)
+        if code is None:
+            code = _authority_refusal(row, grant, owner, binding, inputs)
+        if code is not None:
+            raise ConnectorRefused(code)
+        # The draft stays local, encrypted under the connection's data key (shredded by Disconnect).
+        data_key = await _data_key_in(db, row, owner.principal_id, create=True)
+        run.checkpoint_context_json = _canonical({"schema_version": 1, "connector_send": {
+            "binding": inputs, "payload_cipher": _seal(data_key, job_id, digest, payload)}})
+        scope = _scope(inputs, job_id)
+        db.add(ApprovalRequest(
+            id=approval_id, session_id=owner.session_id, conversation_id=owner.session_id,
+            thread_id=owner.session_id, owner_principal_id=owner.principal_id, operator_session_id=owner.session_id,
+            channel="web", transport="rest", correlation_id=f"connector-send:{job_id}", attachment_refs_json="[]",
+            action="send", expires_at=None, tool_name=APPROVAL_TOOL, risk_level="high", status="pending",
+            fingerprint=approval_fingerprint(inputs, job_id),
+            summary=f"Send this exact {manifest.display_name} message? It goes once.",
+            details_json=json.dumps({"approval_scope": scope, "scope_digest": _sha(scope), "approval_id": approval_id,
+                                     "durable_job_id": job_id, "connector_id": connector_id,
+                                     "capability_id": send_capability.capability_id, "payload_digest": digest,
+                                     "attachment_refs": []}, sort_keys=True)))
+        # The seam admission check: the last step before the insert commits.
+        block = connectors_seam.evaluate()
+        if block is not None:
+            raise _SeamRefused(block)
+
+    try:
+        admitted = await durable_job_repository.admit_job(spec, admission_authority_check=admission)
+    except _SeamRefused as refused:
+        await _record_seam(connector_id, refused.block)
+        raise ConnectorRefused(UNAVAILABLE_CODE) from None
+    except DurableJobIdempotencyConflict:
+        raise ConnectorRefused("connector_draft_key_conflict") from None
+    if admitted.get("receipt", {}).get("status") == "deduped":
+        job = await durable_job_repository.get_job(job_id) or {}
+        return DraftOutcome(job_id, approval_id, digest, str(job.get("status") or ""), replayed=True)
+    await _record_seam(connector_id, None)
+    return DraftOutcome(job_id, approval_id, digest, str(admitted.get("status") or "accepted"))
+
+
+async def _cancel_unsent_in(db: Any, run: Any, reason: str) -> bool:
+    """A draft (``accepted``) or an unclaimed send (``queued``): cancel it and deny its approval unspent."""
+    from sqlalchemy import update
+    from src.db.models import ApprovalRequest, WorkflowRunState
+    if run.status not in {"accepted", "queued"} or run.lease_owner is not None:
+        return False
+    effects = _effects(run)
+    if run.status == "queued":
+        effect = _send_effect(run, effects)
+        if effect is None or effect.get("status") != INTENT:
+            return False
+        effect.update(status="not_sent", details={**effect.get("details", {}), "never_contacted": True})
+    cancelled = await _update_run(db, run, [WorkflowRunState.lease_owner.is_(None)], {
+        "status": "cancelled", "failure_reason": reason, "finished_at": now(),
+        "effect_receipts_json": _canonical(effects)})
+    if cancelled:
+        await db.execute(update(ApprovalRequest).where(
+            ApprovalRequest.id == approval_id_for(run.run_identity), ApprovalRequest.tool_name == APPROVAL_TOOL,
+            ApprovalRequest.status.in_(("pending", "approved"))).values(status="denied", resolved_at=now())
+            .execution_options(synchronize_session=False))
+    return cancelled
+
+
+@dataclass(frozen=True)
+class DraftView:
+    """What an approve surface shows the operator: the exact payload and the digest it must pass back."""
+    job_id: str
+    approval_id: str
+    capability_id: str
+    payload_digest: str
+    payload: Mapping[str, Any] = field(repr=False)
+
+
+async def draft_payload(owner: ConnectorOwner, job_id: str) -> DraftView:
+    """Decrypt one owned draft's exact payload for display (no blind approvals); contacts nothing.
+
+    The approve decision for a ``connector.send`` approval must carry this
+    ``payload_digest`` (``approval_repository.resolve*``'s
+    ``expected_payload_digest``), so the operator approves only what was shown.
+    Refuses another owner's job (``connector_send_not_found``) and a draft
+    whose key Disconnect shredded (``connector_credential_revoked``).
+    """
+    from src.db.engine import get_session
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, cipher = _state(run)
+        row = await load_row(db, inputs["connection_id"])
+        if row is None or row.owner_principal_id != owner.principal_id:
+            raise ConnectorRefused("connector_send_not_found")
+        payload = await _payload_in(db, owner, row, job_id, cipher, inputs)
+    return DraftView(job_id, inputs["approval_id"], inputs["capability_id"], inputs["payload_digest"], payload)
+
+
+async def discard_draft(owner: ConnectorOwner, job_id: str) -> SendOutcome:
+    """The operator drops a draft that was not sent; its approval is denied unspent. Contacts nothing."""
+    from src.db.engine import get_session
+    async with get_session() as db:
+        await begin_write(db)
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        if run.status == "accepted" and not await _cancel_unsent_in(db, run, "connector_draft_discarded"):
+            raise ConnectorRefused("connector_send_intent_changed")
+    return await _outcome(owner, job_id, replayed=False)
+
+
+async def cancel_connection_sends_in(db: Any, connection_id: str) -> int:
+    """Inside Disconnect's first transaction: every draft and unclaimed send of the connection is cancelled."""
+    from sqlalchemy import select
+    from src.db.models import WorkflowRunState
+    runs = (await db.execute(select(WorkflowRunState).where(
+        WorkflowRunState.job_kind == JOB_KIND, WorkflowRunState.idempotency_scope == idempotency_scope(connection_id),
+        WorkflowRunState.status.in_(("accepted", "queued"))).execution_options(populate_existing=True)
+    )).scalars().all()
+    count = 0
+    for run in runs:
+        count += await _cancel_unsent_in(db, run, "connector_connection_revoked")
+    return count
+
+
+# ------------------------------------------------------------------ send
+
+async def _outcome(owner: ConnectorOwner, job_id: str, *, replayed: bool, readback: str | None = None) -> SendOutcome:
+    from src.db.engine import get_session
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        effect = _send_effect(run, _effects(run))
+        return SendOutcome(job_id, run.status, None if effect is None else effect.get("status"), replayed=replayed,
+                           readback=readback)
+
+
+async def _admit_send(owner: ConnectorOwner, connector_id: str, binding: ConnectorBinding, job_id: str,
+                      revision: int) -> int | None:
+    """Accepted -> queued: consume the approval and claim the send-once intent; None if another call won."""
+    from src.approval.repository import approval_repository
+    from src.db.models import ApprovalRequest, WorkflowRunState
+    from src.runtime_plugins.connectors_seam import UNAVAILABLE_CODE, connectors_seam
+    from src.workflows.job_runtime import DurableJobError, durable_job_repository
+    from .connections import _record_seam
+
+    async def admission(db: Any, run: Any) -> None:
+        # Inside transition_job's writer transaction, after its last other await.
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, cipher = _state(run)
+        if _effects(run):
+            raise ConnectorRefused("connector_send_intent_changed")
+        if inputs["manifest_digest"] != binding.digest or resolve_binding(connector_id).digest != binding.digest:
+            raise ConnectorRefused("connector_manifest_changed")
+        row = await load_row(db, inputs["connection_id"])
+        grant = await load_grant(db, inputs["grant_id"])
+        code = refusal_for(row, owner, binding, inputs["connection_revision"])
+        if code is None:
+            code = _authority_refusal(row, grant, owner, binding, inputs)
+        if code is not None:
+            raise ConnectorRefused(code)
+        # The sealed payload still has its digest, and still aims inside the grant.
+        _payload_within(await _payload_in(db, owner, row, job_id, cipher, inputs), inputs["readback_selectors"])
+        approval = await db.get(ApprovalRequest, inputs["approval_id"], populate_existing=True)
+        if approval is None or approval.tool_name != APPROVAL_TOOL:
+            raise ConnectorRefused("connector_send_approval_unavailable")
+        if approval.status == "pending":
+            raise ConnectorRefused("connector_send_not_approved")
+        if (approval.fingerprint != approval_fingerprint(inputs, job_id)
+                or approval.owner_principal_id != owner.principal_id
+                or approval.operator_session_id != owner.session_id):
+            raise ConnectorRefused("connector_send_approval_changed")
+        # Spent in this transaction: a refusal below rolls it back to approved.
+        if not await approval_repository.consume_exact_in_session(
+                db, approval.id, tool_name=APPROVAL_TOOL, fingerprint=approval.fingerprint,
+                owner_principal_id=owner.principal_id, operator_session_id=owner.session_id):
+            raise ConnectorRefused("connector_send_approval_unavailable")
+        intent = {"effect_id": effect_id_for(job_id), "receipt_kind": "write", "effect_type": "connector_send",
+                  "status": INTENT, "target_path": f"connector-send/{inputs['connection_id']}/{job_id}",
+                  "target_digest": inputs["payload_digest"], "approval_id": approval.id,
+                  "details": {"capability_id": inputs["capability_id"],
+                              "connection_revision": inputs["connection_revision"]}}
+        # The send-once intent, in the same commit; transition_job's own update then bumps the revision.
+        if not await _update_run(db, run, [WorkflowRunState.effect_receipts_json == run.effect_receipts_json],
+                                 {"effect_receipts_json": _canonical([intent])}, bump=False):
+            raise ConnectorRefused("connector_send_intent_changed")
+        # The seam admission check: the last step before the commit that admits the send.
+        block = connectors_seam.evaluate()
+        if block is not None:
+            raise _SeamRefused(block)
+
+    try:
+        queued = await durable_job_repository.transition_job(job_id, "queued", expected_state="accepted",
+                                                             expected_revision=revision,
+                                                             queue_authority_check=admission)
+    except _SeamRefused as refused:
+        await _record_seam(connector_id, refused.block)
+        raise ConnectorRefused(UNAVAILABLE_CODE) from None
+    except DurableJobError:
+        return None  # another call admitted (or cancelled) it first; nothing was spent here
+    await _record_seam(connector_id, None)
+    return int(queued["revision"])
+
+
+async def send_draft(owner: ConnectorOwner, connector_id: str, job_id: str, *, provider: ConnectorSender,
+                     transport: ConnectorTransport, endpoints: OAuthEndpoints) -> SendOutcome:
+    """Send one approved draft at most once; an unclear outcome is read back, never re-sent."""
+    from src.db.engine import get_session
+    from src.workflows.job_runtime import DurableJobError, durable_job_repository
+
+    binding = _binding_for(connector_id, provider)
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, _cipher = _state(run)
+        status, revision, effects = run.status, run.revision, _effects(run)
+    if inputs["connector_id"] != connector_id:
+        raise ConnectorRefused("connector_send_not_found")
+    if inputs["manifest_digest"] != binding.digest:
+        raise ConnectorRefused("connector_manifest_changed")
+    if status == "accepted":
+        queued_revision = await _admit_send(owner, connector_id, binding, job_id, revision)
+        if queued_revision is None:
+            return await _outcome(owner, job_id, replayed=True)
+    elif status == "queued" and len(effects) == 1 and effects[0].get("status") == INTENT:
+        # Admitted, then left before its claim (a crash, or another call between its two steps): no contact
+        # happened; whoever claims it first runs it.
+        queued_revision = revision
+    else:
+        return await _outcome(owner, job_id, replayed=True)
+
+    lease_owner = f"connector-send:{owner.principal_id}:{job_id}"
+    try:
+        claimed = await durable_job_repository.claim_job(job_id, owner=lease_owner, lease_seconds=JOB_LEASE_SECONDS,
+                                                         expected_revision=queued_revision)
+    except DurableJobError:
+        return await _outcome(owner, job_id, replayed=True)  # another call claimed it, or Disconnect cancelled it
+    fence = claimed["lease"]["fencing_token"]
+    await _run_send(owner, binding, job_id, inputs, lease_owner, fence, provider=provider, transport=transport,
+                    endpoints=endpoints)
+    final = await _outcome(owner, job_id, replayed=False)
+    if final.status == "unknown_external_effect":
+        return await readback_send(owner, connector_id, job_id, provider=provider, transport=transport,
+                                   endpoints=endpoints)
+    return final
+
+
+async def _settle(job_id: str, lease_owner: str, fence: int, *, status: str, reason: str | None, effect_status: str,
+                  details: Mapping[str, Any] | None = None, provider_ref: str | None = None) -> bool:
+    """Record the send's outcome while this owner still holds its fence; False after a takeover."""
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+    from src.workflows.job_runtime import _digest
+    async with get_session() as db:
+        await begin_write(db)
+        run = await _load_run(db, job_id)
+        if run is None or run.status != "running" or run.lease_owner != lease_owner or run.fencing_token != fence:
+            return False
+        effects = _effects(run)
+        effect = _send_effect(run, effects)
+        if effect is None or effect.get("status") not in {INTENT, DISPATCHED}:
+            return False
+        effect.update(status=effect_status, details={**effect.get("details", {}), **(details or {})})
+        if provider_ref is not None:
+            effect["provider_ref"] = provider_ref
+        values: dict[str, Any] = {"status": status, "failure_reason": reason, "lease_owner": None,
+                                  "lease_expires_at": None, "heartbeat_at": now(),
+                                  "finished_at": now() if status in {"succeeded", "failed"} else None,
+                                  "effect_receipts_json": _canonical(effects)}
+        if status == "succeeded":
+            values.update(result_summary="connector send delivered",
+                          result_digest=_digest({"payload_digest": effect.get("target_digest"),
+                                                 "provider_ref": provider_ref}))
+        return await _update_run(db, run, [WorkflowRunState.lease_owner == lease_owner,
+                                           WorkflowRunState.fencing_token == fence], values)
+
+
+def _receipt(value: Any) -> SendReceipt | None:
+    if (not isinstance(value, SendReceipt) or value.status not in SEND_STATUSES
+            or (value.provider_ref is not None and not _checked_text(value.provider_ref, MAX_PROVIDER_REF))):
+        return None
+    return value
+
+
+async def _run_send(owner: ConnectorOwner, binding: ConnectorBinding, job_id: str, inputs: Mapping[str, Any],
+                    lease_owner: str, fence: int, *, provider: ConnectorSender, transport: ConnectorTransport,
+                    endpoints: OAuthEndpoints) -> None:
+    """The claimed send: one contact at most, then its outcome under the fence."""
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+    from src.workflows.job_runtime import DurableJobError, durable_job_repository
+
+    async def renew() -> None:
+        try:
+            await durable_job_repository.renew_fenced_lease(job_id, owner=lease_owner, fencing_token=fence,
+                                                            lease_seconds=JOB_LEASE_SECONDS)
+        except DurableJobError:
+            raise ConnectorRefused("connector_send_lease_lost") from None
+
+    async def still_granted(db: Any) -> str | None:
+        row = await load_row(db, inputs["connection_id"])
+        grant = await load_grant(db, inputs["grant_id"])
+        return _authority_refusal(row, grant, owner, binding, inputs)
+
+    async def dispatch(db: Any) -> None:
+        # Inside the handle's last writer transaction, after the connection and grant checks: the
+        # intent becomes ``dispatched`` in this commit, and only then does the request leave.
+        run = await _load_run(db, job_id)
+        if run is None or run.status != "running" or run.lease_owner != lease_owner or run.fencing_token != fence:
+            raise ConnectorRefused("connector_send_lease_lost")
+        effects = _effects(run)
+        effect = _send_effect(run, effects)
+        if len(effects) != 1 or effect is None or effect.get("status") != INTENT:
+            raise ConnectorRefused("connector_send_intent_changed")
+        effect.update(status=DISPATCHED, details={**effect.get("details", {}), "contact_may_have_occurred": True})
+        if not await _update_run(db, run, [WorkflowRunState.lease_owner == lease_owner,
+                                           WorkflowRunState.fencing_token == fence],
+                                 {"effect_receipts_json": _canonical(effects)}):
+            raise ConnectorRefused("connector_send_lease_lost")
+
+    async def not_sent(code: str) -> None:
+        if not await _settle(job_id, lease_owner, fence, status="failed", reason=code, effect_status="not_sent",
+                             details={"never_contacted": True}):
+            logger.warning("Connector send job %s was taken over before it could be marked failed (%s)", job_id, code)
+
+    try:
+        await renew()
+        async with get_session() as db:
+            run = await _load_run(db, job_id)
+            _inputs, cipher = _state(run)
+            payload = await _payload_in(db, owner, await load_row(db, inputs["connection_id"]), job_id, cipher, inputs)
+    except ConnectorRefused as refused:
+        await not_sent(refused.code)
+        raise
+    handle = CredentialHandle(owner=owner, binding=binding, connection_id=inputs["connection_id"],
+                              expected_revision=inputs["connection_revision"], transport=transport,
+                              endpoints=endpoints, before_call=renew, row_check=still_granted, dispatch=dispatch)
+    intent = ClaimedIntent(job_id, effect_id_for(job_id), inputs["capability_id"], inputs["payload_digest"], payload)
+    context = SendContext(binding.connector_id, inputs["capability_id"], handle)
+    answer: Any = None
+    fault: str | None = None
+    interrupted: BaseException | None = None
+    try:
+        answer = await provider.send(context, intent)
+    except ConnectorRefused as refused:
+        fault = refused.code
+    except Exception:  # noqa: BLE001 - a provider fault; whether it sent is decided below
+        fault = "connector_send_failed"
+    except BaseException as exc:  # noqa: BLE001 - cancellation still records the outcome first
+        fault, interrupted = "connector_send_cancelled", exc
+    if not handle.contacted:
+        # The request never left: certainly not sent.
+        await not_sent(fault or "connector_send_not_contacted")
+        if interrupted is not None:
+            raise interrupted
+        raise ConnectorRefused(fault or "connector_send_not_contacted")
+    receipt = _receipt(answer) if fault is None else None
+    if receipt is not None and receipt.status == "sent":
+        settled = await _settle(job_id, lease_owner, fence, status="succeeded", reason=None, effect_status="succeeded",
+                                details={"receipt": "sent"}, provider_ref=receipt.provider_ref)
+    elif receipt is not None and receipt.status == "rejected":
+        settled = await _settle(job_id, lease_owner, fence, status="failed", reason="connector_send_rejected",
+                                effect_status="rejected", details={"receipt": "rejected"},
+                                provider_ref=receipt.provider_ref)
+    else:
+        # The request may have left and the answer does not say what happened: unknown, never re-sent.
+        settled = await _settle(job_id, lease_owner, fence, status="unknown_external_effect",
+                                reason=fault or "connector_send_in_doubt", effect_status=UNKNOWN,
+                                details={"receipt": "in_doubt"},
+                                provider_ref=receipt.provider_ref if receipt is not None else None)
+    if not settled:
+        # Taken over after the contact: the taker settled it (unknown_external_effect), and the readback decides.
+        logger.warning("Connector send job %s was taken over after its contact", job_id)
+    if interrupted is not None:
+        raise interrupted
+
+
+# ------------------------------------------------------------------ readback
+
+async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *, provider: ConnectorSender,
+                        transport: ConnectorTransport, endpoints: OAuthEndpoints) -> SendOutcome:
+    """Run the send's ``effect_readback`` read once, as new admitted work; resolve the job if it is observed."""
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+
+    binding = _binding_for(connector_id, provider)
+    refusal: str | None = None
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, cipher = _state(run)
+        effect = _send_effect(run, _effects(run))
+        pending = (run.status == "unknown_external_effect" and effect is not None
+                   and effect.get("status") in {DISPATCHED, UNKNOWN} and not effect.get("reconciled"))
+        if pending:
+            try:
+                payload = await _payload_in(db, owner, await load_row(db, inputs["connection_id"]), job_id, cipher,
+                                            inputs)
+            except ConnectorRefused as refused:
+                pending, refusal = False, refused.code
+    if not pending:
+        return await _outcome(owner, job_id, replayed=True, readback=refusal)
+    if inputs["connector_id"] != connector_id or inputs["manifest_digest"] != binding.digest:
+        return await _outcome(owner, job_id, replayed=True, readback="connector_manifest_changed")
+    request = ReadRequest(connection_id=inputs["connection_id"], capability_id=inputs["readback_capability_id"],
+                          grant_id=inputs["grant_id"], expected_connection_revision=inputs["connection_revision"],
+                          expected_grant_revision=inputs["grant_revision"],
+                          selectors=inputs["readback_selectors"], request_key=f"send-readback:{job_id}")
+    probe = EffectProbe(job_id, effect_id_for(job_id), inputs["capability_id"], inputs["payload_digest"], payload,
+                        effect.get("provider_ref"))
+    read_job_id = read_job_id_for(owner, request)
+
+    async def resolve(db: Any, observed: bool) -> None:
+        # Inside the readback's adoption transaction: the answer and the send job commit together.
+        current = await _load_run(db, job_id)
+        effects = _effects(current) if current is not None else []
+        send_effect = _send_effect(current, effects) if current is not None else None
+        if (current is None or current.status != "unknown_external_effect" or current.lease_owner is not None
+                or send_effect is None or send_effect.get("status") not in {DISPATCHED, UNKNOWN}
+                or send_effect.get("reconciled")):
+            raise ConnectorRefused("connector_send_changed")
+        record = {"effect_id": f"{job_id}:readback", "receipt_kind": "readback", "effect_type": "connector_send",
+                  "status": "succeeded" if observed else "not_observed",
+                  "target_path": send_effect["target_path"], "target_digest": send_effect["target_digest"],
+                  "original_effect_id": send_effect["effect_id"],
+                  "details": {"verified": observed, "readback_job_id": read_job_id,
+                              "readback_observation_only": not observed}}
+        values: dict[str, Any] = {"effect_receipts_json": _canonical([*effects, record])}
+        if observed:
+            send_effect.update(status="succeeded", reconciled=True, reconciliation_status="resolved",
+                               resolved_by=f"{job_id}:readback")
+            values.update(status="succeeded", failure_reason=None, finished_at=now(),
+                          effect_receipts_json=_canonical([*effects, record]),
+                          result_summary="connector send observed by readback")
+        if not await _update_run(db, current, [WorkflowRunState.lease_owner.is_(None)], values):
+            raise ConnectorRefused("connector_send_changed")
+
+    try:
+        outcome = await run_read(owner, connector_id, request, provider=provider, transport=transport,
+                                 endpoints=endpoints, effect=probe, effect_adoption=resolve)
+    except ConnectorRefused as refused:
+        return await _outcome(owner, job_id, replayed=False, readback=refused.code)
+    if outcome.replayed:
+        return await _outcome(owner, job_id, replayed=True, readback="replayed")
+    return await _outcome(owner, job_id, replayed=False,
+                          readback="observed" if outcome.effect_observed else "not_observed")
+
+
+__all__ = ["APPROVAL_TOOL", "CAPABILITY_VERSION", "ClaimedIntent", "ConnectorSender", "Draft", "DraftContext",
+           "DraftOutcome", "DraftRequest", "DraftView", "JOB_KIND", "JOB_LEASE_SECONDS", "SendContext", "SendOutcome",
+           "SendReceipt", "approval_fingerprint", "approval_id_for", "cancel_connection_sends_in", "create_draft",
+           "discard_draft", "draft_payload", "effect_id_for", "job_id_for", "payload_digest", "readback_send", "send_draft"]

@@ -431,7 +431,8 @@ async def test_disconnect_audits_deletes_keys_revokes_once_and_stops_the_next_ca
                                                    "connector_connection_revoke_completed"]
     revoked = dict(audits)["connector_connection_revoked"]
     assert revoked == {"connector_id": "test_connector", "connection_id": connection["connection_id"],
-                       "old_revision": 2, "new_revision": 3, "actor": "operator", "grants_revoked": 0}
+                       "old_revision": 2, "new_revision": 3, "actor": "operator", "grants_revoked": 0,
+                       "sends_cancelled": 0}
     assert dict(audits)["connector_connection_revoke_completed"]["evidence_purged"] == 0
     assert "secret" not in json.dumps(audits) and "connector/" not in json.dumps(audits)
     calls = len(provider.calls)

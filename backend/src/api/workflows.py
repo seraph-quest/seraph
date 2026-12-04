@@ -3868,6 +3868,10 @@ async def _load_typed_workflow_run_for_control(
         # #1386: likewise an approved reschedule write, through
         # ``/api/capabilities/calendar/reschedule/operations/*`` and the calendar seam.
         raise HTTPException(status_code=409, detail="calendar_reschedule_controls_required")
+    if durable_run.get("job_kind") == "connector_send_v1":
+        # #1309 slice 4: a connector draft is sent, discarded and read back only through the
+        # connector SDK (``connectors.sender``), whose queue check spends the exact approval.
+        raise HTTPException(status_code=409, detail="connector_send_controls_required")
     run = _canonical_workflow_projection_input(durable_run)
     if not isinstance(run, dict):
         return None

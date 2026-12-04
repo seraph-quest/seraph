@@ -16,6 +16,36 @@ from src.api.settings import _screen_artifact_summary
 from src.db.models import UserProfile
 from src.execution.repo_sandbox import executor_posture_digest
 from src.observer.context import CurrentContext
+from tests.support.clock import fake_clock  # noqa: F401 - fixture
+from tests.support.sync import wait_until
+
+
+@pytest.fixture(autouse=True)
+def summaries_bounded_only_by_the_test_clock(fake_clock):  # noqa: F811
+    """#1404: every test here runs on the fake clock.
+
+    ``/api/settings/artifact-storage`` bounds each summary with a 0.25 s
+    ``get_clock().wait_for`` (#670). On the real clock a loaded runner could
+    expire a bound a test expects to finish. On the fake clock a bound fires
+    only when a test advances it, so the tests that read real summaries get
+    them, and the tests of the timed-out path expire the bound on purpose.
+    """
+    return fake_clock
+
+
+async def _expire_summary_bounds(clock, request, *, parked):
+    """Advance the clock past the summary bounds once exactly the ``parked`` summaries hold one.
+
+    The other summaries finish on their own and release their timers first, so
+    the advance can only expire the summaries the test is holding.
+    """
+    from src.api import settings as settings_api
+    await wait_until(lambda: request.done() or (parked() and len(clock.pending_deadlines()) == parked.count),
+                     what="the held summaries park on their bounds", state=lambda: clock)
+    assert not request.done(), "the endpoint answered before its held summaries timed out"
+    clock.advance(max(settings_api._SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S,
+                      settings_api._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S))
+    return await request
 
 
 @pytest.fixture(autouse=True)
@@ -564,6 +594,7 @@ async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_o
     client,
     tmp_path,
     monkeypatch,
+    fake_clock,  # noqa: F811
 ):
     from src.observer import screenshot_folder_source
 
@@ -575,8 +606,9 @@ async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_o
     monkeypatch.setitem(screenshot_folder_source._PERSISTENCE_STATS, "selection_db_lock_failures", 2)
 
     # The pipeline summary never finishes on its own, so a timed-out response
-    # proves the endpoint abandoned it instead of waiting, with no wall-clock
-    # bound to race on a loaded runner (#1191).
+    # proves the endpoint abandoned it instead of waiting. The bound fires
+    # because the test advances the clock past it, never because of load
+    # (#1191, #1404).
     pipeline_events = {"started": 0, "cancelled": 0, "completed": 0}
 
     async def slow_pipeline_summary(root=None):
@@ -589,13 +621,18 @@ async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_o
         pipeline_events["completed"] += 1
         return {}
 
+    def held():
+        return pipeline_events["started"] == 1
+    held.count = 1
+
     with (
         patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
         patch.object(settings, "screen_analysis_provider", "local-vlm"),
-        patch("src.api.settings._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S", 0.01),
         patch("src.api.settings._screenshot_folder_pipeline_summary", slow_pipeline_summary),
     ):
-        resp = await client.get("/api/settings/artifact-storage")
+        # The production bound expires only when the test clock passes it (#1404).
+        request = asyncio.ensure_future(client.get("/api/settings/artifact-storage"))
+        resp = await _expire_summary_bounds(fake_clock, request, parked=held)
 
     assert resp.status_code == 200
     assert pipeline_events == {"started": 1, "cancelled": 1, "completed": 0}
@@ -613,6 +650,7 @@ async def test_artifact_storage_returns_partial_status_when_screenshot_summaries
     client,
     tmp_path,
     monkeypatch,
+    fake_clock,  # noqa: F811
 ):
     screenshot_root = tmp_path / "captures"
     screenshot_root.mkdir()
@@ -621,12 +659,15 @@ async def test_artifact_storage_returns_partial_status_when_screenshot_summaries
     # Both summaries block until the test releases them, so they cannot
     # finish while the request is in flight. A partial response proves the
     # endpoint answered from its timeout fallbacks instead of waiting for the
-    # slow work, with no wall-clock bound to race on a loaded runner (#1191).
+    # slow work; the bounds fire because the test advances the clock past
+    # them, never because of load (#1191, #1404).
     release_folder_summary = threading.Event()
+    folder_summary_started = threading.Event()
     folder_summary_finished = threading.Event()
     pipeline_events = {"started": 0, "cancelled": 0, "completed": 0}
 
     def slow_folder_summary(_root):
+        folder_summary_started.set()
         try:
             release_folder_summary.wait()
             return {}
@@ -643,16 +684,20 @@ async def test_artifact_storage_returns_partial_status_when_screenshot_summaries
         pipeline_events["completed"] += 1
         return {}
 
+    def held():
+        return folder_summary_started.is_set() and pipeline_events["started"] == 1
+    held.count = 2
+
     try:
         with (
             patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
             patch.object(settings, "screen_analysis_provider", "local-vlm"),
-            patch("src.api.settings._SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S", 0.01),
-            patch("src.api.settings._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S", 0.01),
             patch("src.api.settings._screenshot_folder_summary", slow_folder_summary),
             patch("src.api.settings._screenshot_folder_pipeline_summary", slow_pipeline_summary),
         ):
-            resp = await client.get("/api/settings/artifact-storage")
+            # Both production bounds expire only when the test clock passes them (#1404).
+            request = asyncio.ensure_future(client.get("/api/settings/artifact-storage"))
+            resp = await _expire_summary_bounds(fake_clock, request, parked=held)
             # The response is complete while the filesystem summary is still
             # blocked and the pipeline summary was abandoned, not awaited.
             assert not folder_summary_finished.is_set()
@@ -699,8 +744,6 @@ async def test_health_and_sessions_stay_fast_when_artifact_summaries_are_slow(
     try:
         with (
             patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
-            patch("src.api.settings._SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S", 0.01),
-            patch("src.api.settings._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S", 0.01),
             patch("src.api.settings._screenshot_folder_summary", slow_folder_summary),
             patch("src.api.settings._screenshot_folder_pipeline_summary", slow_pipeline_summary),
         ):

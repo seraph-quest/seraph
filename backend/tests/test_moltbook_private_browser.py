@@ -40,6 +40,25 @@ def home_document():
         "what_to_do_next":["POST /notifications/read-by-post/forbidden"]}
 
 
+def _browser_block():
+    from src.runtime_plugins.capability_seams import SeamBlock
+    return SeamBlock("seraph.browser.v1", "Browser capability", "blocked", "capability_owner_blocked")
+
+
+_BROWSER_BLOCK = _browser_block()
+
+
+def _close_browser_seam():
+    from src.runtime_plugins.browser_seam import browser_seam
+    browser_seam.phase = "attached"
+    browser_seam.block = _BROWSER_BLOCK
+
+
+def _open_browser_seam():
+    from src.runtime_plugins.browser_seam import browser_seam
+    browser_seam.phase, browser_seam.block = "unmanaged", None
+
+
 class LocalTCPTransport(httpx.AsyncBaseTransport):
     """Actual sockets/stream closure, no synthesized HTTP response."""
     def __init__(self, port):
@@ -65,7 +84,7 @@ class LocalTCPTransport(httpx.AsyncBaseTransport):
 @pytest.mark.parametrize("mode",["positive","stale_goal","vault_drift","input_drift","revoke","expired_root",
     "wrong_identity","home_drop","home_redirect","set_cookie","secret_echo","goal_after_home",
     "root_refresh","dns_private","dns_mixed","cancel_unattempted","cancel_staged","foreign_owner",
-    "vault_after_home","cancel_running","policy_before_adoption","cancel_dns","home_html"])
+    "vault_after_home","cancel_running","policy_before_adoption","cancel_dns","home_html","browser_seam"])
 async def test_actual_private_home_chromium_owner_job_readback_restart(accounting_db,monkeypatch,mode):
     from src.api import auth,goals,moltbook
     root,db_engine,factory = accounting_db
@@ -201,6 +220,25 @@ async def test_actual_private_home_chromium_owner_job_readback_restart(accountin
             granted=await client.post("/api/capabilities/moltbook/connection/private-home-consent",json=private_consent)
             assert granted.status_code == 200,granted.text
             request.update(operation="private_home",request_key="home",expected_revision=3)
+            if mode == "browser_seam":
+                # #1327: the browser seam refuses inside the writer that binds the
+                # connection's active job; nothing is bound, admitted or staged.
+                staged_before=sorted((root/"artifacts/moltbook").glob("*"))
+                # The write-free entry fast-fail admits; the writer's last step refuses.
+                from src.runtime_plugins.browser_seam import browser_seam as _seam
+                original_evaluate=_seam.evaluate
+                decisions=iter([None,_BROWSER_BLOCK])
+                monkeypatch.setattr(_seam,"evaluate",lambda:next(decisions))
+                refused=await client.post("/api/capabilities/moltbook/reads",json=request)
+                assert next(decisions,"spent") == "spent"
+                monkeypatch.setattr(_seam,"evaluate",original_evaluate)
+                assert refused.status_code == 503 and refused.json()["detail"]["code"] == "browser_capability_unavailable",refused.text
+                async with factory.accounting_sessions() as db:
+                    assert (await db.scalar(select(WorkflowRunState).where(
+                        WorkflowRunState.job_kind=="moltbook_private_home_v1"))) is None
+                assert (await client.get("/api/capabilities/moltbook/connection")).json()["active_job_id"] is None
+                assert sorted((root/"artifacts/moltbook").glob("*")) == staged_before
+                _open_browser_seam()
             prepared=await client.post("/api/capabilities/moltbook/reads",json=request)
             assert prepared.status_code == 200,prepared.text
             job_id=prepared.json()["job_id"]
@@ -313,8 +351,19 @@ async def test_actual_private_home_chromium_owner_job_readback_restart(accountin
                 print(json.dumps({"mode":mode,"status":actual["status"],"cancelled_execute_request":execution_result,
                     "contacts":len(calls),"checkpoints":actual["checkpoints"],"workspace":str(root)}))
                 return
+            if mode == "browser_seam":
+                # #1327: refused inside the one-attempt claim: no attempt, lease or
+                # contact, the connection keeps its active job, the same job runs later.
+                _close_browser_seam()
+                refused=await execute(client,job_id)
+                assert refused.status_code == 503 and refused.json()["detail"]["code"] == "browser_capability_unavailable",refused.text
+                held=(await client.get(f"/api/capabilities/moltbook/jobs/{job_id}")).json()
+                assert held["status"] in {"accepted","queued"} and held["attempt_count"] == 0 and held["lease"]["owner"] is None
+                assert len(calls) == 2 and deliveries == []
+                assert (await client.get("/api/capabilities/moltbook/connection")).json()["active_job_id"] == job_id
+                _open_browser_seam()
             completed=await execute(client,job_id)
-            if mode != "positive":
+            if mode not in {"positive","browser_seam"}:
                 assert completed.status_code in {403,409},completed.text
                 original=await client.get(f"/api/capabilities/moltbook/jobs/{job_id}")
                 assert original.status_code == 200,original.text

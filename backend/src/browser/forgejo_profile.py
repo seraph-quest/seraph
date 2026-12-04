@@ -99,6 +99,12 @@ def session_cookie(headers, *, unauthenticated_login_page=False, provisioning_lo
     return sessions[-1].value
 
 
+def browser_seam_refusal(_block):
+    """#1327: the typed Forgejo refusal of a closed browser seam (HTTP 503)."""
+    from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE
+    return ForgejoError(UNAVAILABLE_CODE, status_code=503)
+
+
 class ForgejoTitleBrowser:
     def __init__(self, *, local_transport=None, resolver=default_resolver):
         self.local_transport = local_transport
@@ -108,16 +114,23 @@ class ForgejoTitleBrowser:
     def production_blocked(self):
         return self.local_transport is None
 
-    def require_available(self):
+    def require_production(self):
         if self.production_blocked: raise ForgejoError("forgejo_production_acceptance_required")
-        # #1327: checked at admission too, so no authenticated provider read runs while
-        # the browser seam is down.
-        from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
-        if browser_seam.evaluate() is not None:
-            raise ForgejoError(UNAVAILABLE_CODE, status_code=503)
+
+    def require_available(self):
+        """Entry check of work or configuration that admits Forgejo browser work.
+
+        #1327: also a write-free browser seam fast-fail. The seam's decision
+        itself is made inside the admitting commits (``prepare``'s insert and
+        ``execute``'s execution-request writer); admitted work only needs
+        ``require_production``, so a later seam loss never interrupts it.
+        """
+        self.require_production()
+        from src.runtime_plugins.browser_seam import require
+        require(browser_seam_refusal)
 
     async def provision(self, *, username, password, deadline, check_current, contact, observe):
-        self.require_available()
+        self.require_production()
         marker = _TransportLifecycleMarker()
         authorization = "Basic " + base64.b64encode((username + ":" + password).encode()).decode()
         async def fetch(operation, path, *, headers=None, body=None):
@@ -165,7 +178,7 @@ class ForgejoTitleBrowser:
     async def inspect(self, *, owner, repository, issue_index, new_title, username, password,
                       expected_user_id, deadline, check_current, contact, observe, cleanup_observer):
         """Fixed independent Basic-auth reads, never cookie API auth or write."""
-        self.require_available()
+        self.require_production()
         checked_segment(owner); checked_segment(repository); positive_id(issue_index)
         marker = _TransportLifecycleMarker()
         authorization = "Basic " + base64.b64encode((username+":"+password).encode()).decode()
@@ -208,7 +221,7 @@ class ForgejoTitleBrowser:
 
     async def submit(self, *, target, session, username, password, asset_manifest, deadline,
                      check_current, contact, observe, cleanup_observer):
-        self.require_available()
+        self.require_production()
         checked_assets(asset_manifest)
         if (session.provider_user_id, session.provider_login) != (target.provider_user_id, target.provider_login):
             raise ForgejoError("forgejo_original_session_identity_changed")
@@ -287,9 +300,6 @@ class ForgejoTitleBrowser:
                 except ForgejoError:
                     raise
                 except Exception as exc:
-                    if getattr(exc, "code", None) == "browser_capability_unavailable":
-                        # #1327: a lost browser seam is its own typed block, never a sandbox claim.
-                        raise ForgejoError("browser_capability_unavailable", status_code=503) from exc
                     # The authenticated profile requires Chromium's own sandbox; a host
                     # that cannot provide it blocks before any provider contact.
                     raise ForgejoError("forgejo_sandboxed_browser_unavailable") from exc

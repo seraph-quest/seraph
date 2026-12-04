@@ -2643,7 +2643,14 @@ class WorkBoardDispatcher:
         )
         job_id = self._adapter_job_id(admission)
         if _status(admission) != "admitted" or job_id != child_id:
-            raise DurableJobError(_text(admission.get("reason_code")) or "browser_leaf_admission_blocked")
+            reason = _text(admission.get("reason_code")) or "browser_leaf_admission_blocked"
+            from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE as _BROWSER_UNAVAILABLE
+            if reason == _BROWSER_UNAVAILABLE and await self.jobs.get_job(child_id) is None:
+                # #1327: the browser seam refused inside the leaf's admission
+                # insert, which rolled back: a proved admission denial (the
+                # child is settled as never admitted), never an unknown effect.
+                raise DurableJobAdmissionDenied(_BROWSER_UNAVAILABLE)
+            raise DurableJobError(reason)
         projection = await self.jobs.get_job(child_id)
         if not isinstance(projection, Mapping):
             raise DurableJobError("browser_leaf_admission_projection_missing")
@@ -4909,6 +4916,12 @@ class WorkBoardDispatcher:
                     return None, None
 
                 if capability == "browser.public-task.v1":
+                    # #1327: a read-only fast-fail before claim, so no attempt is
+                    # spent while the browser seam is closed. The seam's decision
+                    # itself is made inside the root's admission insert.
+                    from src.runtime_plugins import browser_seam as _browser_seam
+                    if not _browser_seam.available():
+                        return _browser_seam.UNAVAILABLE_CODE, _browser_seam.UNAVAILABLE_CODE
                     # Run the runner's provider-free dependency and site-policy
                     # check before promoting/claiming the board row.  It imports
                     # Playwright, checks the installed executable, evaluates the

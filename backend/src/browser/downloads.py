@@ -24,7 +24,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import zipfile
 
@@ -515,10 +515,18 @@ class DownloadQuarantine:
             raise DownloadError("download_quarantine_untrusted")
         return record
 
-    def begin_job(self, job_id: str, *, owner: Mapping[str, str], grant_digest: str) -> None:
+    def begin_job(self, job_id: str, *, owner: Mapping[str, str], grant_digest: str,
+                  admit: Callable[[], None] | None = None) -> None:
+        """Write the request record that admits one download job.
+
+        ``admit`` (#1327: the browser seam) runs under the job directory's lock
+        as the last step before the record is written; a refusal writes nothing.
+        """
         record = {"job_id": job_id, "owner_principal_id": owner.get("principal_id"),
                   "owner_session_id": owner.get("session_id"), "grant_digest": grant_digest, "state": "started"}
         with self._job_dir(job_id, owner, create=True, lock=True) as descriptor:
+            if admit is not None:
+                admit()
             try:
                 _write_new(descriptor, "request.json",
                            json.dumps({**record, "record_digest": _canonical_digest(record)}).encode())
@@ -809,7 +817,10 @@ async def run_download_request(grant: DownloadGrant, *, job_id: str, owner: Mapp
         except BrowserTaskLaneError:
             raise DownloadError("browser_native_boot_proof_unavailable") from None
         try:
-            quarantine.begin_job(job_id, owner=owner, grant_digest=grant_digest)
+            # #1327: the browser seam admits this request inside its record write.
+            from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, require
+            quarantine.begin_job(job_id, owner=owner, grant_digest=grant_digest,
+                                 admit=lambda: require(lambda _block: DownloadError(UNAVAILABLE_CODE)))
         except BaseException:
             # This owner has not entered any launcher boundary.
             lane.confirm_positive_cleanup(witness)

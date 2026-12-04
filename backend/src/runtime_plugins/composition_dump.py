@@ -6,7 +6,10 @@ digest), the reviewed Cordis provider digest and, for the live dump, the
 plugin state the running child reports; which domains and trust services are
 pinned; the validated named profile (ADR-036 §6, #1204) with the bundles it
 selects; the effective patch rows its layers set; and (#1206) the patch-row
-catalogue with each row's env base layer stage and source.
+catalogue with each row's env base layer stage and source; and (#1309) the
+composed connector providers: id, manifest digest, whether it is enabled and
+which layer set that, and the manifest's capability ids, scopes and data
+classes. Never a connection id, account, vault key or token.
 
 It is built only from an allow-list of non-secret fields: reason codes,
 digests, epochs and fixed names. It never reads the vault or any credential;
@@ -34,6 +37,75 @@ DUMP_SCHEMA = "seraph-composition-dump.v1"
 _CODE = re.compile(r"[A-Za-z0-9_.:-]{1,96}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _ROW_FIELDS = ("runtime_domain", "owner_kind", "epoch", "composition_digest", "state")
+# OAuth scope names are reviewed manifest text (URLs or colon names), never credentials.
+_SCOPE = re.compile(r"[A-Za-z0-9_.:/#+-]{1,256}\Z")
+
+
+def _scope(value: Any) -> str:
+    return value if type(value) is str and _SCOPE.fullmatch(value) else "redacted"
+
+
+def connector_facts(profile: dict[str, Any] | None, root: Path) -> list[dict[str, Any]] | None:
+    """#1309: the composed connector providers from a validated reviewed profile; None when it is unknown.
+
+    The manifest is re-read here, so its digest is compared with the pinned
+    one again: a file changed since boot shows as ``changed`` and none of its
+    names are shown.
+    """
+    if profile is None:
+        return None
+    from src.connectors.manifest import (CONNECTOR_PROVIDERS, MAX_MANIFEST_BYTES, ConnectorManifestInvalid,
+                                         load_manifest, manifest_digest)
+    from .composition import CONNECTORS_PLUGIN
+    spec = next((item for item in profile.get("plugins") or () if item.get("id") == CONNECTORS_PLUGIN), None)
+    if spec is None:
+        return []
+    facts = []
+    for connector_id, digest in sorted(spec["config"]["providers"].items()):
+        entry = CONNECTOR_PROVIDERS.get(connector_id)
+        summary, state = None, "missing"
+        if entry is not None:
+            try:
+                data = (root / entry.manifest_path).read_bytes()[:MAX_MANIFEST_BYTES + 1]
+            except OSError:
+                data = None
+            if data is not None and manifest_digest(data) != digest:
+                state = "changed"
+            elif data is not None:
+                try:
+                    summary, state = load_manifest(data, connector_id=connector_id).summary(), "valid"
+                except ConnectorManifestInvalid:
+                    state = "invalid"
+        facts.append({"connector_id": connector_id, "manifest_digest": digest, "manifest_state": state,
+                      "default_enabled": bool(entry is not None and entry.default_enabled), "manifest": summary})
+    return facts
+
+
+def _connectors_payload(facts: list[dict[str, Any]] | None,
+                        profile: ComposedProfile | CompositionProfileInvalid | None) -> dict[str, Any]:
+    if facts is None:
+        return {"read": False, "providers": []}
+    from .profiles import connector_row_id
+    providers = []
+    for item in facts:
+        row_id = connector_row_id(item["connector_id"])
+        enabled, layer = item["default_enabled"], "default"
+        if isinstance(profile, ComposedProfile):
+            for applied_id, value, applied_layer in profile.applied:
+                if applied_id == row_id:
+                    enabled, layer = bool(value), applied_layer
+        manifest = item["manifest"] or {}
+        providers.append({
+            "connector_id": _code(item["connector_id"]),
+            "manifest_digest": _digest(item["manifest_digest"]),
+            "manifest_state": _code(item["manifest_state"]),
+            "enabled": enabled, "enabled_by": layer,
+            "row_id": row_id if _code(item["connector_id"]) == item["connector_id"] else "redacted",
+            "capabilities": [_code(value) for value in manifest.get("capabilities", ())],
+            "scopes": [_scope(value) for value in manifest.get("scopes", ())],
+            "data_classes": [_code(value) for value in manifest.get("data_classes", ())],
+        })
+    return {"read": True, "providers": providers}
 
 
 def _code(value: Any) -> str | None:
@@ -109,6 +181,8 @@ def build_composition_dump(rows: dict[str, Any] | None, *, inventory_state: str,
         "patch_rows": [row.payload() for row in PATCH_ROWS.values()],
         "env_base_layer": (profile.env_base_payload() if isinstance(profile, ComposedProfile)
                            else {"read": False, "rows": []}),
+        # #1309: composed connector providers; fixed names and digests only.
+        "connectors": _connectors_payload(cordis.get("connectors"), profile),
     }
 
 
@@ -134,7 +208,9 @@ def _cordis_facts(host) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
              "state": snapshot.get("state"), "reason": snapshot.get("reason"),
              "package_digest": snapshot.get("package_digest"),
              "composition_digest": snapshot.get("composition_digest"),
-             "plugin_digests": dict(getattr(reviewed, "plugin_digests", None) or {})}
+             "plugin_digests": dict(getattr(reviewed, "plugin_digests", None) or {}),
+             "connectors": (None if getattr(reviewed, "root", None) is None
+                            else connector_facts(getattr(reviewed, "profile", None), reviewed.root))}
     plugins = {item.get("id"): item for item in snapshot.get("plugins") or () if isinstance(item, dict)}
     return facts, plugins
 
@@ -195,7 +271,8 @@ def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, 
         reviewed = reviewed_composition(node_path=node_path)
         facts.update(profile_id=reviewed.profile["profile_id"], state="available", reason=None,
                      package_digest=reviewed.package_digest, composition_digest=reviewed.composition_digest,
-                     plugin_digests=dict(reviewed.plugin_digests or {}))
+                     plugin_digests=dict(reviewed.plugin_digests or {}),
+                     connectors=connector_facts(reviewed.profile, reviewed.root))
     except CompositionBlocked as exc:
         facts.update(state="blocked", reason=exc.reason)
     return build_composition_dump(rows, inventory_state=state, inventory_reason=reason, cordis=facts,

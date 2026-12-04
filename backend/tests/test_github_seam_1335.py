@@ -54,7 +54,7 @@ def _new_seam() -> CapabilitySeam:
 # ------------------------------------------------------------------ tables
 
 def test_the_github_row_is_the_last_optional_capability_seam_in_the_capabilities_bundle():
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[GITHUB_DOMAIN] == "1335" and OPTIONAL_DOMAINS[-1] == GITHUB_DOMAIN
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[GITHUB_DOMAIN] == "1335" and OPTIONAL_DOMAINS[-2:] == (GITHUB_DOMAIN, "seraph.connectors.v1")
     assert GITHUB_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[GITHUB_DOMAIN] == BUNDLE == github_seam.bundle
     assert seam(GITHUB_DOMAIN) is github_seam

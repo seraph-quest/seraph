@@ -1,0 +1,53 @@
+"""The connector SDK seam (#1309, ADR-036 §5): ``seraph.connectors.v1`` in ``seraph-capabilities``.
+
+Service definition: the domain row ``seraph.connectors.v1`` and the
+readiness-only Cordis plugin of the same id (``runtime/cordis/src/plugins/connectors``),
+optional in the reviewed profile. Its closed config maps each composed
+connector id to the sha256 of its ``seraph-connector-manifest.v1`` manifest
+(``src.connectors.manifest``); ``composition.validate_profile`` refuses a
+missing, invalid or changed manifest before boot, and ``profiles.compose_profile``
+refuses a ``seraph.connectors.v1#provider_<id>`` patch row that names a
+connector with no reviewed manifest. It has no service method, timer, queue
+or store.
+
+Providers: none yet. ``CONNECTOR_PROVIDERS`` is the closed reviewed registry
+and slice 1 reviews no connector, so this seam admits no work, gates no route
+and changes nothing for the operator. Later slices add the providers
+(``manifest``, ``read``, ``draft``, ``send``), the connection and grant rows,
+and the admission check, which will run once as the last step before the
+admitting commit, inside its transaction, and decide through this module's
+``available()``.
+
+Consumers: the composition dump's ``connectors`` block and capability runtime
+status. Authority still comes only from ``seraph-trust``. The boot cutover never
+moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+
+Importing this module creates nothing: no task, timer, session or file.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from .capability_seams import CapabilitySeam, register_seam
+from .ownership import CONNECTORS_DOMAIN
+
+DOMAIN = CONNECTORS_DOMAIN
+# The one typed code a refused admission will carry (later slices).
+UNAVAILABLE_CODE = "connectors_capability_unavailable"
+
+
+def _details() -> dict[str, Any]:
+    from src.connectors.manifest import CONNECTOR_PROVIDERS
+    return {"reviewed_providers": sorted(CONNECTOR_PROVIDERS)}
+
+
+connectors_seam = CapabilitySeam(DOMAIN, capability="Connectors capability", details=_details)
+register_seam(connectors_seam)
+
+
+def available() -> bool:
+    """Whether new connector work may be admitted now (synchronous, in memory)."""
+    return connectors_seam.evaluate() is None
+
+
+__all__ = ["DOMAIN", "UNAVAILABLE_CODE", "available", "connectors_seam"]

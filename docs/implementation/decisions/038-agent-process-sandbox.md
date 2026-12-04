@@ -169,9 +169,12 @@ workspace, at its resolved path, is a view:
   cancellation; the target never ran). A `start_process` launch ends only
   when it starts, fails, or is stopped by the launch fence or its session's
   teardown, which stop in-flight launches too. Teardown also marks the
-  session's launches that have not forked yet (tickets are tracked from
-  issue): such a launch refuses before its fork, or, when the mark lands
-  between its last check and its registration, stops its own child. A stop by the manager is
+  session's launches that have not registered yet (tickets are tracked from
+  issue). One not yet forking refuses before its fork. One already forking
+  stops its own child; its ticket stays open until that stop ends, so a
+  workspace fence waits for it, and the teardown waits for the stop and
+  counts its real outcome (an `unknown` fails a fail-closed session
+  delete). A stop by the manager is
   reported as that stop and keeps the cached host probe (only a failure of
   bwrap itself clears it). The probe and `bwrap --help` have no deadline
   either: they are fixed programs.

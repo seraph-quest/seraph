@@ -2226,9 +2226,9 @@ has no startup deadline: it ends on the guard's report or when bwrap and the
 guard are gone. `run_command` interrupts it only with its own timeout or
 cancellation; a `start_process` launch that never reports is ended by the
 launch fence or its session's teardown. Teardown also reaches a launch of
-that session that has not forked yet: it refuses before its fork, or stops
-its own child if the teardown lands between its last check and its
-registration. Any error after the fork, in either tool, stops and reaps the
+that session that has not registered yet: one not yet forking refuses
+before its fork; one already forking stops its own child, and the teardown
+waits for that stop and reports its real outcome. Any error after the fork, in either tool, stops and reaps the
 child before it propagates.
 
 A top-level file is bound by inode at launch. If Seraph replaces it by rename

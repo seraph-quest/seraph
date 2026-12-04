@@ -2205,25 +2205,6 @@ def test_session_teardown_reaches_a_start_process_that_has_not_forked_yet(monkey
     assert not any(process_tools_module._process_runtime_root().glob("*.log"))
 
 
-def test_a_teardown_mark_between_the_last_check_and_registration_stops_the_child(monkeypatch, spawned):
-    """#1399 re-review S1: when teardown marks the launch after its pre-fork check and before
-    its registration, teardown never sees the leader; the launch stops its own child."""
-    children = _unforked_launch_stand_ins(
-        monkeypatch, spawned,
-        on_fork=lambda: process_runtime_manager.stop_processes_for_session("session-race"))
-    tokens = set_runtime_context("session-race", "high_risk")
-    try:
-        with pytest.raises(ValueError, match="session cleanup stopped this process before it started"):
-            process_runtime_manager.start_process(
-                command="python3", args_json=f'["{_write_script("race.py", "print(1)")}"]')
-    finally:
-        reset_runtime_context(tokens)
-    assert len(children) == 1 and children[0].poll() is not None, "the unregistered child was left running"
-    assert process_runtime_manager.list_all_processes() == [] and process_runtime_manager._inflight == {}
-    assert process_runtime_manager._open_tickets == {}
-    assert not any(process_tools_module._process_runtime_root().glob("*.log"))
-
-
 def test_run_owned_argv_stops_its_child_on_any_error_after_the_fork(tmp_path):
     """#1399 re-review S2: an exception past the fork (here ``on_spawn``) stops and reaps the
     child before it propagates, and the cleanup state says so."""
@@ -2292,3 +2273,157 @@ def test_worker_roots_must_be_private_directories_of_this_user(monkeypatch, tmp_
     monkeypatch.setattr(process_tools_module.os, "geteuid", lambda: real_uid + 1)
     with pytest.raises(process_isolation.ProcessIsolationBlocked, match="worker_root_unsafe"):
         process_tools_module._worker_runtime_root("not-ours")
+
+
+class _WatchedEvent(threading.Event):
+    """An Event that records when someone starts waiting on it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def wait(self, timeout=None):
+        self.waiting.set()
+        return super().wait(timeout)
+
+
+def _launch_in_thread(session_id, outcome):
+    script = _write_script("window.py", "print(1)")
+
+    def launch():
+        tokens = set_runtime_context(session_id, "high_risk")
+        try:
+            outcome["result"] = process_runtime_manager.start_process(command="python3", args_json=f'["{script}"]')
+        except Exception as exc:  # the expected refusal, asserted by the caller
+            outcome["error"] = exc
+        finally:
+            reset_runtime_context(tokens)
+
+    worker = threading.Thread(target=launch, daemon=True)
+    worker.start()
+    return worker
+
+
+def test_teardown_landing_while_a_launch_forks_reports_the_real_outcome(monkeypatch, spawned):
+    """#1399 re-review (reviewer's second scenario): teardown marks a launch that is forking
+    but not registered. It must not report the launch stopped while its child is alive: it
+    waits for the launch's own stop and counts that outcome."""
+    in_fork, release_fork = threading.Event(), threading.Event()
+
+    def hold_fork():
+        in_fork.set()
+        assert release_fork.wait(60), "liveness watchdog: the fork was never released"
+
+    children = _unforked_launch_stand_ins(monkeypatch, spawned, on_fork=hold_fork)
+    outcome, teardown = {}, {}
+    worker = _launch_in_thread("session-forking", outcome)
+    assert in_fork.wait(60), "liveness watchdog: the launch never forked"
+    ticket = next(iter(process_runtime_manager._open_tickets.values()))
+    ticket.stop_done = _WatchedEvent()
+    done = threading.Event()
+
+    def tear_down():
+        teardown["count"] = process_runtime_manager.stop_processes_for_session("session-forking", fail_closed=True)
+        teardown["child_alive_at_return"] = children[0].poll() is None
+        done.set()
+
+    tearer = threading.Thread(target=tear_down, daemon=True)
+    tearer.start()
+    wait_until_blocking(lambda: done.is_set() or ticket.stop_done.waiting.is_set(),
+                        what="teardown returning or waiting for the forking launch")
+    release_fork.set()
+    tearer.join(60)
+    worker.join(60)
+    assert not tearer.is_alive() and not worker.is_alive()
+    assert teardown["child_alive_at_return"] is False, "teardown reported success while the child was alive"
+    assert teardown["count"] == 1
+    assert process_runtime_manager.last_session_cleanup_receipt["stopped"] == 1
+    assert "session cleanup stopped this process before it started" in str(outcome.get("error")), outcome
+    assert process_runtime_manager.list_all_processes() == [] and process_runtime_manager._open_tickets == {}
+
+
+def test_an_unknown_self_stop_fails_a_fail_closed_teardown(monkeypatch, spawned):
+    """#1399 re-review: when the launch's own stop of a forking child ends unknown, the
+    teardown that marked it counts unknown, so a fail-closed session delete refuses."""
+    in_fork, release_fork = threading.Event(), threading.Event()
+
+    def hold_fork():
+        in_fork.set()
+        assert release_fork.wait(60), "liveness watchdog: the fork was never released"
+
+    children = _unforked_launch_stand_ins(monkeypatch, spawned, on_fork=hold_fork)
+    monkeypatch.setattr(process_tools_module, "_stop_unregistered_child", lambda popen, identity: False)
+    outcome, teardown = {}, {}
+    worker = _launch_in_thread("session-unknown", outcome)
+    assert in_fork.wait(60), "liveness watchdog: the launch never forked"
+    ticket = next(iter(process_runtime_manager._open_tickets.values()))
+    ticket.stop_done = _WatchedEvent()
+
+    def tear_down():
+        try:
+            process_runtime_manager.stop_processes_for_session("session-unknown", fail_closed=True)
+        except Exception as exc:  # the expected fail-closed refusal
+            teardown["error"] = exc
+
+    tearer = threading.Thread(target=tear_down, daemon=True)
+    tearer.start()
+    wait_until_blocking(lambda: not tearer.is_alive() or ticket.stop_done.waiting.is_set(),
+                        what="teardown returning or waiting for the forking launch")
+    release_fork.set()
+    tearer.join(60)
+    worker.join(60)
+    for child in children:
+        child.kill()
+    assert isinstance(teardown.get("error"), process_tools_module.SessionProcessCleanupError), teardown
+    assert process_runtime_manager.last_session_cleanup_receipt["unknown"] == 1
+
+
+def test_a_workspace_fence_waits_for_a_marked_launch_to_stop_its_own_child(monkeypatch, spawned):
+    """#1399 re-review: between a marked launch's registration refusal and the end of its
+    self-stop, the ticket stays open, so a workspace fence cannot pass while the child lives."""
+    in_fork, release_fork = threading.Event(), threading.Event()
+    in_self_stop, release_self_stop = threading.Event(), threading.Event()
+
+    def hold_fork():
+        in_fork.set()
+        assert release_fork.wait(60), "liveness watchdog: the fork was never released"
+
+    children = _unforked_launch_stand_ins(monkeypatch, spawned, on_fork=hold_fork)
+    real_self_stop = process_tools_module._stop_unregistered_child
+
+    def held_self_stop(popen, identity):
+        in_self_stop.set()
+        assert release_self_stop.wait(60), "liveness watchdog: the self-stop was never released"
+        return real_self_stop(popen, identity)
+
+    monkeypatch.setattr(process_tools_module, "_stop_unregistered_child", held_self_stop)
+    outcome = {}
+    worker = _launch_in_thread("session-fence-window", outcome)
+    assert in_fork.wait(60), "liveness watchdog: the launch never forked"
+    tearer = threading.Thread(
+        target=lambda: process_runtime_manager.stop_processes_for_session("session-fence-window"), daemon=True)
+    tearer.start()
+    wait_until_blocking(lambda: next(iter(process_runtime_manager._open_tickets.values())).session_stopped,
+                        what="teardown marking the forking launch")
+    release_fork.set()
+    assert in_self_stop.wait(60), "liveness watchdog: the launch never began its self-stop"
+    fence = {}
+    entered = threading.Event()
+
+    def fence_all():
+        with process_runtime_manager.launches_blocked():
+            fence["child_alive_at_entry"] = children[0].poll() is None
+            entered.set()
+            process_runtime_manager.stop_all_processes()
+
+    fencer = threading.Thread(target=fence_all, daemon=True)
+    fencer.start()
+    wait_until_blocking(lambda: entered.is_set() or (process_runtime_manager._launches_blocked
+                                                    and process_runtime_manager._launching),
+                        what="the fence entering or waiting for the open launch")
+    release_self_stop.set()
+    for thread in (fencer, tearer, worker):
+        thread.join(60)
+        assert not thread.is_alive()
+    assert fence["child_alive_at_entry"] is False, "the fence passed while the marked launch's child lived"
+    assert process_runtime_manager.list_all_processes() == []

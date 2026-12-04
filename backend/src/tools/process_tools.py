@@ -2698,6 +2698,10 @@ class _LaunchTicket:
     fenced: bool = False
     session_stopped: bool = False
     manager_stopping: bool = False
+    # Set (under the manager lock) right before the fork: a ticket marked
+    # while still unforked can never fork; one marked while forking stops its
+    # own child and reports the outcome through ``stop_done``.
+    forking: bool = False
     # The cleanup status of that manager stop; ``stop_done`` is set once it ran.
     stop_status: str | None = None
     stop_done: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -2906,11 +2910,12 @@ class ProcessRuntimeManager:
             self._open_tickets.pop(id(ticket), None)
             self._launch_idle.notify_all()
 
-    def _require_launch_not_stopped(self, ticket: _LaunchTicket) -> None:
-        """Refuse, before the fork, a launch whose session teardown already began."""
+    def _claim_fork(self, ticket: _LaunchTicket) -> None:
+        """Refuse a launch whose session teardown already began, else mark it forking (one step)."""
         with self._lock:
             if ticket.session_stopped:
                 raise ValueError(_SESSION_STOPPED_MESSAGE)
+            ticket.forking = True
 
     def _spawned(self, ticket: _LaunchTicket, process: subprocess.Popen[Any],
                  identity: _ProcessLeaderIdentity | None) -> bool:
@@ -2918,17 +2923,23 @@ class ProcessRuntimeManager:
 
         False when the session's teardown marked the launch after its last
         check and before this registration: the teardown never saw the
-        leader, so the caller stops it.
+        leader, so the caller stops it. The ticket then stays open until
+        that stop ends (``_finish_launch``), so a workspace fence still
+        waits for it, and the teardown waits on ``stop_done`` for its outcome.
         """
         with self._lock:
             ticket.process, ticket.identity = process, identity
-            self._close_ticket_locked(ticket)
             if ticket.session_stopped:
                 return False
+            self._close_ticket_locked(ticket)
             self._inflight[process.pid] = ticket
             return True
 
     def _finish_launch(self, ticket: _LaunchTicket) -> None:
+        if ticket.session_stopped and not ticket.manager_stopping and not ticket.stop_done.is_set():
+            # A marked launch that ended without a self-stop never forked.
+            ticket.stop_status = ticket.stop_status or ("stopped" if ticket.process is None else "failed")
+            ticket.stop_done.set()
         with self._lock:
             self._close_ticket_locked(ticket)
             if ticket.process is not None and self._inflight.get(ticket.process.pid) is ticket:
@@ -3169,7 +3180,7 @@ class ProcessRuntimeManager:
                 # the last step, before the log file or the child exists (or
                 # it already ran in the approval's admission and is not asked again).
                 _require_sandbox_unless_admitted()
-                self._require_launch_not_stopped(ticket)
+                self._claim_fork(ticket)
                 output_fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(output_fd, "w", encoding="utf-8", errors="replace") as output_stream:
                     popen = _spawn_sandboxed(
@@ -3245,6 +3256,11 @@ class ProcessRuntimeManager:
                     ticket.stop_done.wait()
                 stopped = (popen is None or ticket.stop_status == "stopped"
                            or _stop_unregistered_child(popen, leader_identity))
+                if ticket.session_stopped and not ticket.manager_stopping:
+                    # A teardown marked this launch while it forked and waits
+                    # for this, its real outcome.
+                    ticket.stop_status = "stopped" if stopped else "unknown"
+                    ticket.stop_done.set()
                 if stopped:
                     try:
                         output_path.unlink(missing_ok=True)
@@ -3444,9 +3460,10 @@ class ProcessRuntimeManager:
                 for ticket in inflight:
                     ticket.session_stopped = True
                     ticket.manager_stopping = True
-                # Launches of this session that have not forked yet: marked
-                # here, they refuse before their fork or stop their own child
-                # if the mark lands after their last check (#1399 re-review).
+                # Launches of this session not registered yet (#1399
+                # re-review): marked here. One not yet forking refuses before
+                # its fork; one forking stops its own child, and this
+                # teardown waits below for that stop's real outcome.
                 unforked = [ticket for ticket in self._open_tickets.values()
                             if ticket.owner_session_id == session_id]
                 for ticket in unforked:
@@ -3459,7 +3476,18 @@ class ProcessRuntimeManager:
                     process.stop_requested = True
                     claimed.append(process)
 
-            stopped_count += len(unforked)
+            for ticket in unforked:
+                if ticket.forking:
+                    # Ends: the launch's window from fork to its self-stop
+                    # holds no wait on the child beyond the group kill's
+                    # own reap bound.
+                    ticket.stop_done.wait()
+                    status = ticket.stop_status or "failed"
+                else:
+                    status = "stopped"  # can never fork: refused under the same lock
+                stopped_count += status == "stopped"
+                unknown_count += status == "unknown"
+                failed_count += status not in {"stopped", "unknown"}
             for ticket in inflight:
                 status = _stop_inflight_launch(ticket)
                 stopped_count += status == "stopped"

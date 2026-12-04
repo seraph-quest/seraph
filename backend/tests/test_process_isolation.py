@@ -563,7 +563,8 @@ print(json.dumps({"cap_eff": status["CapEff"].strip(), "cap_bnd": status["CapBnd
 """ % str(Path.home() / ".ssh"))
     observed = json.loads(result["stdout"])
     assert observed["cap_eff"] == observed["cap_bnd"] == "0000000000000000"
-    assert observed["interfaces_up"] == ["lo"]
+    # lo, plus pasta's interface when this host gives agent commands internet (#1130 slice 2).
+    assert observed["interfaces_up"] == process_isolation.interfaces_up(process_tools_module._sandbox_posture().egress)
     assert observed["home_ssh"] is False and observed["host_home"] is False
     assert result["network_namespace"] == "session_agent_network" and result["agent_network_scope"] == "unscoped"
     assert result["host_loopback_reachable"] is False and result["host_abstract_unix_sockets_reachable"] is False
@@ -584,9 +585,10 @@ os.replace("notes/interfaces.tmp", "notes/interfaces.json")
 """)
     payload = process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
     assert payload["network_namespace"] == "session_agent_network"
-    assert payload["host_abstract_unix_sockets_reachable"] is False and payload["network_egress"] == "none"
+    egress = process_tools_module._sandbox_posture().egress
+    assert payload["host_abstract_unix_sockets_reachable"] is False and payload["network_egress"] == egress
     _wait_for(workspace / "notes" / "interfaces.json")
-    assert json.loads((workspace / "notes" / "interfaces.json").read_text()) == ["lo"]
+    assert json.loads((workspace / "notes" / "interfaces.json").read_text()) == process_isolation.interfaces_up(egress)
     for tool in (start_process, run_command):
         context = tool.get_approval_context({"command": "python3"})
         assert context["network_namespace"] == "session_agent_network"
@@ -671,8 +673,10 @@ def test_start_process_outlives_its_short_lived_launching_thread(workspace, monk
         process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))))
     worker.start()
     worker.join()
-    # The session's agent network anchor (#1130), then the command: both on the launcher thread.
-    assert launched["process_id"] and forked_on == ["seraph-process-launcher"] * 2
+    # The session's agent network anchor (#1130; with internet also pasta and the setup
+    # helper), then the command: all on the launcher thread.
+    expected = 4 if process_tools_module._sandbox_posture().egress == "pasta" else 2
+    assert launched["process_id"] and forked_on == ["seraph-process-launcher"] * expected
     reader = _liveness(workspace)
     try:
         assert _daemon_alive(reader)
@@ -1183,7 +1187,10 @@ def test_host_report_reports_and_never_blocks(any_host_workspace, monkeypatch):
         "available": True, "status": "ready", "variant": "isolated", "platform": sys.platform,
         "in_container": False, "isolation": "bwrap_userns_workspace_view",
         "agent_network": {"status": "ready", "scope": "per_session", "egress": "none",
-                          "egress_reason": "not_built_yet", "egress_note": process_isolation.INTERNET_OFF_NOTE}}
+                          "egress_reason": "not_probed", "egress_code": "agent_egress_unavailable:not_probed",
+                          "egress_remedy": "the sandbox probe did not check internet support.",
+                          "egress_note": "Internet: off. Reason: this host's internet support for agent commands "
+                                         "was not checked."}}
     monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: _unavailable("agent_network_unavailable"))
     report = process_tools_module.process_sandbox_report()
     assert report["agent_network"]["status"] == "process_isolation_unavailable:agent_network_unavailable"
@@ -1222,8 +1229,8 @@ def test_approval_text_states_the_private_agent_network(any_host_workspace, monk
         "Network: a private network shared by background tasks that have no session. Commands on it can reach "
         "each other's servers on 127.0.0.1. They cannot reach Seraph, other services on this computer, your "
         "desktop session or other sessions' network servers.")
-    internet_line = ("Internet: off. Reason: internet access for agent commands is not built yet (it is the next "
-                     "step of #1130); until then commands reach only this private network.")
+    # The posture here has no probed egress; tests/test_agent_network_egress.py covers each reason.
+    internet_line = "Internet: off. Reason: this host's internet support for agent commands was not checked."
     browser_line = "Servers it starts cannot be opened from your browser."
     assert background["approval_notes"][-3:] == [network_line, internet_line, browser_line]
     assert foreground["approval_notes"][-2:] == [network_line, internet_line]
@@ -1245,16 +1252,19 @@ def test_network_fields_are_part_of_the_posture_digest(monkeypatch):
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap", bwrap_sha256="b",
                                                         probe_sha256="p")
     fields = posture.approval_fields()
-    for name, value in process_isolation.AGENT_NETWORK_POSTURE.items():
+    original = posture.network_fields()
+    for name, value in original.items():
         assert fields[name] == value
+    assert original["network_namespace"] == "session_agent_network" and original["host_loopback_reachable"] is False
+    assert original["host_abstract_unix_sockets_reachable"] is False
     baseline = posture.digest
-    original = dict(process_isolation.AGENT_NETWORK_POSTURE)
     for name, changed in [("network_namespace", "host_shared"), ("network_egress", "pasta"),
                           ("network_egress_reason", "pasta_missing"), ("host_loopback_reachable", True),
                           ("host_abstract_unix_sockets_reachable", True)]:
-        monkeypatch.setattr(process_isolation, "AGENT_NETWORK_POSTURE", {**original, name: changed})
+        monkeypatch.setattr(process_isolation.ProcessIsolationPosture, "network_fields",
+                            lambda self, name=name, changed=changed: {**original, name: changed})
         assert posture.digest != baseline, name
-        monkeypatch.setattr(process_isolation, "AGENT_NETWORK_POSTURE", original)
+        monkeypatch.undo()
         assert posture.digest == baseline
 
 
@@ -1558,6 +1568,10 @@ def test_the_guard_refuses_a_launch_outside_its_bound_network(workspace, monkeyp
     with _session("session-a"):
         process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
     other = process_runtime_manager._networks["session-a"]
+    # session-b's own network exists before the joins are tampered with (its creation runs
+    # the setup helper through the same join, #1130 slice 2).
+    with _session("session-b"):
+        process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
     if join == "another_sessions_network":
         # The launch's join (and its passed fds) name session-a's namespaces; the guard
         # stays bound to session-b's own network.
@@ -1612,6 +1626,12 @@ class _FakeNetwork:
         self.running_members = False
         self.stop_status = stop_status
         self.stop_threads: list[str] = []
+        self.egress = "none"
+        self.refreshed: list[tuple] = []
+
+    def refresh_host_blocks(self, current, *, interrupted=None) -> bool:
+        self.refreshed.append(tuple(current))
+        return False
 
     def alive(self) -> bool:
         return not self.dead and not self.stop_threads
@@ -1637,7 +1657,7 @@ def fake_networks(any_host_workspace, monkeypatch):
     created: list[_FakeNetwork] = []
     threads: list[str] = []
 
-    def create(posture, runtime, *, scope):
+    def create(posture, runtime, *, scope, host_blocks=None, interrupted=None):
         threads.append(threading.current_thread().name)
         network = _FakeNetwork(f"{scope}-{len(created)}")
         created.append(network)
@@ -1774,10 +1794,10 @@ def test_teardown_stops_a_network_created_by_a_launch_already_forking(fake_netwo
     creating, release = threading.Event(), threading.Event()
     real_create = process_isolation.AgentNetwork.create
 
-    def gated_create(posture, runtime, *, scope):
+    def gated_create(posture, runtime, *, scope, **kwargs):
         creating.set()
         assert release.wait(60), "liveness watchdog: the test never released the launch"
-        return real_create(posture, runtime, scope=scope)
+        return real_create(posture, runtime, scope=scope, **kwargs)
 
     monkeypatch.setattr(process_isolation.AgentNetwork, "create", gated_create)
     launch = threading.Thread(target=lambda: _network("session-a"), daemon=True)

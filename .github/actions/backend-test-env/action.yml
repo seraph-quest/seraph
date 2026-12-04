@@ -110,12 +110,16 @@ runs:
     # The repository sandbox (#1065) and the agent command sandbox (#1103,
     # ADR-038) tests use real bwrap. Once it works here, the flag below makes
     # a host that cannot provide either sandbox fail those tests, not skip them.
-    - name: Enable bubblewrap for repository and agent command sandbox tests (#1065, #1103)
+    # #1130 slice 2: passt (pasta) and iproute2 give agent commands internet with
+    # local ranges blocked; the real tests need both, so they install with bwrap
+    # and the require flag below makes a missing one a failure, not a skip.
+    - name: Enable bubblewrap for repository and agent command sandbox tests (#1065, #1103, #1130)
       shell: bash
       working-directory: backend
       run: |
-        timeout 90 sudo apt-get install -y --no-install-recommends bubblewrap || { timeout 60 sudo apt-get update -q && timeout 90 sudo apt-get install -y --no-install-recommends bubblewrap; } || {
-          reason="bubblewrap apt install failed or timed out (exit $?)"
+        packages="bubblewrap passt iproute2"
+        timeout 90 sudo apt-get install -y --no-install-recommends $packages || { timeout 60 sudo apt-get update -q && timeout 90 sudo apt-get install -y --no-install-recommends $packages; } || {
+          reason="bubblewrap/passt/iproute2 apt install failed or timed out (exit $?)"
           echo "$reason" >> "$SERAPH_CI_INFRA_FILE"
           echo "::error title=CI infrastructure (not a test failure)::$reason"
           exit 1

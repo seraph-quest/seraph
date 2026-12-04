@@ -1022,7 +1022,7 @@ function host_status() {
     if [ -x "$HOST_VENV_PYTHON" ]; then
         host_backend_env
         echo "Agent command sandbox: $( (cd "$SCRIPT_DIR/backend" && env -i "${HOST_BACKEND_ENV[@]}" "$HOST_VENV_PYTHON" -B -c \
-            'from src.tools.process_tools import process_sandbox_report as r; print(r().get("status"))') 2>/dev/null || echo unknown)"
+            'from src.tools.process_tools import process_sandbox_report as r; p = r(); n = p.get("agent_network") or {}; print(p.get("status") + "; internet: " + ("allowed (pasta)" if n.get("egress") == "pasta" else "off (" + str(n.get("egress_code", "unknown")) + ")"))') 2>/dev/null || echo unknown)"
     else
         echo "Agent command sandbox: unknown (no backend environment; run host build)"
     fi

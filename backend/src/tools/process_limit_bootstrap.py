@@ -30,6 +30,33 @@ def apply_process_limits(ceilings):
             print("process_resource_limit_unavailable:" + name, file=sys.stderr)
 
 
+def set_parent_death_signal(expected_parent):
+    """PR_SET_PDEATHSIG(SIGKILL); False when unavailable or the parent already exited."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+            return False
+    except (AttributeError, OSError):
+        return False
+    # The parent may have died before prctl: then this process was reparented.
+    return os.getppid() == expected_parent
+
+
+def join_network(userns_fd, netns_fd):
+    """setns into the agent network's owning user namespace, then its network namespace; close both fds."""
+    try:
+        os.setns(userns_fd, os.CLONE_NEWUSER)
+        os.setns(netns_fd, os.CLONE_NEWNET)
+    finally:
+        for fd in (userns_fd, netns_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     # The process sandbox (#1103) execs bubblewrap here.  Its monitor must
@@ -38,6 +65,37 @@ def main(argv=None):
     sandbox_monitor = bool(argv) and argv[0] == "--sandbox-monitor"
     if sandbox_monitor:
         argv = argv[1:]
+    # The agent network anchor (#1130, ADR-039): SIGKILL when the launching
+    # thread exits, set before exec (it survives exec of a non-setuid
+    # binary), and refuse if that parent is already gone.
+    if argv[:1] == ["--parent-death-signal"]:
+        try:
+            expected_parent = int(argv[1])
+        except (IndexError, ValueError):
+            print("process_limit_bootstrap_invalid", file=sys.stderr)
+            return 125
+        argv = argv[2:]
+        if not set_parent_death_signal(expected_parent):
+            print("process_parent_death_signal_unavailable", file=sys.stderr)
+            return 125
+    # The agent network (#1130, ADR-039): enter the anchor's user and network
+    # namespaces through the fds Seraph holds, before bubblewrap is exec'd.
+    # This process is fresh and single-threaded, so setns is safe here.
+    if argv[:1] == ["--join-netns"]:
+        try:
+            userns_fd, netns_fd = int(argv[1]), int(argv[2])
+            if userns_fd <= 2 or netns_fd <= 2 or userns_fd == netns_fd:
+                raise ValueError
+        except (IndexError, ValueError):
+            print("process_limit_bootstrap_invalid", file=sys.stderr)
+            return 125
+        argv = argv[3:]
+        try:
+            join_network(userns_fd, netns_fd)
+        except (OSError, AttributeError):  # AttributeError: no os.setns (not Linux)
+            # Never continue in the backend's network: the launch fails here.
+            print("process_network_join_failed", file=sys.stderr)
+            return 125
     try:
         if len(argv) < 6 or argv[4] != "--" or not argv[5]:
             raise ValueError

@@ -504,6 +504,11 @@ def test_run_command_cancel_event_kills_in_flight_process_within_bound(tmp_path,
         worker.join(timeout=3)
 
 
+def _is_agent_network_anchor(argv) -> bool:
+    """The session's agent network anchor (#1130), forked before the command itself."""
+    return "--parent-death-signal" in argv and "--info-fd" in argv
+
+
 @pytest.mark.parametrize("background", [False, True], ids=["run", "start"])
 def test_process_bootstrap_preserves_limits_arguments_environment_and_identity(tmp_path, monkeypatch, background):
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
@@ -537,12 +542,16 @@ def test_process_bootstrap_preserves_limits_arguments_environment_and_identity(t
     original_popen = process_tools_module.subprocess.Popen
 
     def observe_launch(argv, **kwargs):
+        if _is_agent_network_anchor(argv):
+            return original_popen(argv, **kwargs)
         assert "preexec_fn" not in kwargs
         assert argv[:4] == [process_tools_module.sys.executable, "-I", "-S", "-B"]
         assert Path(argv[4]).is_absolute()
-        assert argv[5] == "--sandbox-monitor" and argv[10] == "--"
+        # The bootstrap joins the session's agent network (#1130) through two held fds.
+        assert argv[5] == "--sandbox-monitor" and argv[6] == "--join-netns" and argv[13] == "--"
+        assert set(map(int, argv[7:9])) <= set(kwargs["pass_fds"])
         # The bootstrap execs bubblewrap, which runs the guard and the target (#1103).
-        assert Path(argv[11]).name == "bwrap" and argv[12] == "--args"
+        assert Path(argv[14]).name == "bwrap" and argv[15] == "--args"
         process = original_popen(argv, **kwargs)
         launched.append((process, process_tools_module._read_process_identity(process.pid)))
         return process
@@ -653,6 +662,8 @@ def test_process_bootstrap_preserves_native_sigpipe_default(tmp_path, monkeypatc
     original_popen = process_tools_module.subprocess.Popen
 
     def close_parent_reader(argv, **kwargs):
+        if _is_agent_network_anchor(argv):
+            return original_popen(argv, **kwargs)
         process = original_popen(argv, **kwargs)
         launched.append(process)
         # The finite input exceeds the pipe capacity, so cat must encounter
@@ -683,6 +694,8 @@ def test_process_bootstrap_exec_failure_is_visible_without_retry(tmp_path, monke
     original_popen = process_tools_module.subprocess.Popen
 
     def observe_launch(argv, **kwargs):
+        if _is_agent_network_anchor(argv):
+            return original_popen(argv, **kwargs)
         process = original_popen(argv, **kwargs)
         launches.append(process)
         return process
@@ -1547,6 +1560,7 @@ def test_session_cleanup_fences_new_process_and_records_receipt(monkeypatch):
         "unknown": 0,
         "failed": 0,
         "conflict": 0,
+        "agent_network": "stopped",
     }
     assert not any(
         process["process_id"] == process_id
@@ -1603,6 +1617,7 @@ def test_session_cleanup_removes_process_registry_and_artifacts():
         "unknown": 0,
         "failed": 0,
         "conflict": 0,
+        "agent_network": "stopped",
     }
     assert not any(
         process["process_id"] == process_id
@@ -2012,7 +2027,7 @@ def test_start_process_stops_a_child_it_could_not_register(monkeypatch, spawned)
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
     monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
     monkeypatch.setattr(process_tools_module, "_prepare_sandbox", lambda *a, **k: process_tools_module._PreparedSandbox(
-        launch=SimpleNamespace(argv=["bwrap"], pass_fds=[], status_read_fd=-1, close=lambda: None,
+        launch=SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[], status_read_fd=-1, close=lambda: None,
                                close_child_fds=lambda: None), env={}, view_summary={}))
     children = []
 
@@ -2055,7 +2070,7 @@ def test_session_teardown_ends_a_start_process_still_waiting_for_its_guard(monke
             os.close(status_write)
 
     monkeypatch.setattr(process_tools_module, "_prepare_sandbox", lambda *a, **k: process_tools_module._PreparedSandbox(
-        launch=SimpleNamespace(argv=["bwrap"], pass_fds=[status_write], status_read_fd=status_read,
+        launch=SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[status_write], status_read_fd=status_read,
                                close=lambda: os.close(status_read), close_child_fds=close_child_fds),
         env={}, view_summary={}))
     children = []
@@ -2107,7 +2122,8 @@ def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monk
     status_read, status_write = os.pipe()
     children = []
 
-    def fork(argv, **kwargs):
+    def fork(argv, *, network, **kwargs):
+        assert network is None  # this stand-in sandbox names no agent network
         child = spawned.popen(argv, **kwargs)
         children.append(child)
         return child
@@ -2122,7 +2138,7 @@ def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monk
         result = process_tools_module.run_owned_argv(
             [sys.executable, "-c", "import signal; signal.pause()"], cwd=tmp_path, env={}, timeout_seconds=600,
             cancel_event=cancel,
-            sandbox=SimpleNamespace(pass_fds=[status_write], status_read_fd=status_read,
+            sandbox=SimpleNamespace(network=None, pass_fds=[status_write], status_read_fd=status_read,
                                     close_child_fds=close_child_fds))
     finally:
         os.close(status_read)
@@ -2149,7 +2165,7 @@ def _unforked_launch_stand_ins(monkeypatch, spawned, *, prepare_gate=None, on_fo
         if prepare_gate is not None:
             prepare_gate()
         return process_tools_module._PreparedSandbox(
-            launch=SimpleNamespace(argv=["bwrap"], pass_fds=[status_write], status_read_fd=status_read,
+            launch=SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[status_write], status_read_fd=status_read,
                                    close=lambda: os.close(status_read), close_child_fds=close_child_fds),
             env={}, view_summary={})
 

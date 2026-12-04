@@ -113,24 +113,19 @@ workspace, at its resolved path, is a view:
 
 - `--unshare-user --unshare-pid --unshare-ipc --unshare-uts`, `--die-with-parent`,
   `--cap-drop ALL`, `--disable-userns --assert-userns-disabled`.
-- **Network.** `run_command` also gets `--unshare-net` (loopback only).
-  Local endpoints trust 127.0.0.1, so a shared namespace would reach them.
-  `start_process` shares the host network, and its approval says it can
-  reach the internet, the local network and localhost services, including
-  Seraph's own API. When the local no-login mode is on, any loopback client
-  is treated as the operator, so the approval also says plainly that the
-  process can act as the operator through Seraph's API (approve actions,
-  change settings, read the vault). Abstract Unix sockets belong to the
-  network namespace, so the approval also says the process can reach the
-  desktop session (X11, `@/tmp/.X11-unix/X0`) and other local services
-  through them, and may be able to type into or read the desktop. A
-  seccomp filter cannot tell an abstract `connect()` from a filesystem one
-  (BPF cannot read the address), and refusing every `AF_UNIX` socket would
-  also need io_uring and per-architecture handling and break workspace
-  servers on filesystem sockets, so the containment is left to a network
-  namespace for `start_process` (#1130).
-  `--share-net` is not used, because it requires `--unshare-all`, which also
-  creates a cgroup namespace. Omitting `--unshare-net` shares the network.
+- **Network.** Superseded by
+  [ADR-039](./039-agent-session-network.md) (#1130): both tools now join
+  their session's private agent network, a user and network namespace held
+  by Seraph, so host loopback services (including Seraph's API), host
+  abstract Unix sockets (X11, D-Bus) and other sessions are unreachable.
+  As first shipped here, `run_command` had `--unshare-net` (loopback only)
+  and `start_process` shared the host network, with approval notes for
+  localhost, abstract sockets and no-login authority; a seccomp filter
+  cannot tell an abstract `connect()` from a filesystem one, which is why
+  the containment is a network namespace. `--share-net` is not used,
+  because it requires `--unshare-all`, which also creates a cgroup
+  namespace; omitting `--unshare-net` shares the network the bootstrap
+  joined.
 - **Sessions and signals.** There is no `--new-session`, so the leader (the
   bwrap monitor) keeps the bootstrap's PID, session and process group, and
   the manager's verified group tree-kill reaches every sandbox process. The
@@ -242,10 +237,11 @@ object, as before.
 - **Host probe.** It runs once per bwrap binary and runtime, and is cached.
   It requires every flag the sandbox uses (`bwrap_unsupported` otherwise) and
   `openat2`. It builds a synthetic view in a private temporary directory and
-  checks it under both network modes, with typed reasons:
+  checks it in a fresh unshared network and joined to a probe agent network
+  (ADR-039), with typed reasons:
   - `platform_unsupported`, `bwrap_missing`, `bwrap_unsupported`,
     `openat2_unavailable`, `userns_denied`, `probe_failed`, `probe_mismatch`,
-    `runtime_root_unsafe`;
+    `runtime_root_unsafe`, `agent_network_unavailable` (ADR-039);
   - `container_unsupported` inside any container (see Deployment posture).
 - **Blocked hosts.** Hosts that cannot provide the sandbox, including macOS
   and Windows (`platform_unsupported`, decided without probing), block
@@ -325,17 +321,17 @@ Why (operator decision, 2026-10-16, on #1103):
   - correctness depends on `agent_protected_paths()` declaring every
     protected name;
   - `/etc` is visible read-only, including anything world-readable there;
-  - `start_process` shares the host network: internet and LAN egress, cloud
-    metadata endpoints, localhost services including Seraph's API (operator
-    authority in no-login mode) and abstract Unix sockets such as X11's
-    (a host escape through the operator's desktop where X11 authorises the
-    local user), tracked by [#1130](https://github.com/seraph-quest/seraph/issues/1130);
+  - as first shipped, `start_process` shared the host network (localhost
+    services including Seraph's API, and abstract Unix sockets such as
+    X11's); closed by [ADR-039](./039-agent-session-network.md) (#1130),
+    whose own residuals apply now;
   - a refusal that only appears between an approval's admission and the
     launch (see above) consumes that approval.
 - **Follow-ups:** agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS Seatbelt adapter
-  ([#1129](https://github.com/seraph-quest/seraph/issues/1129)), and a network policy for
-  `start_process` ([#1130](https://github.com/seraph-quest/seraph/issues/1130)).
+  ([#1129](https://github.com/seraph-quest/seraph/issues/1129)), and the network policy of
+  [ADR-039](./039-agent-session-network.md) ([#1130](https://github.com/seraph-quest/seraph/issues/1130)),
+  whose internet and allow-list slices are still to come.
 
 ## Verification
 

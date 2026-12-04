@@ -173,6 +173,7 @@ The following architecture decisions are normative:
 36. [ADR-036: DSH-style plugin structure, pinned trust bundle and profiles](./decisions/036-dsh-style-plugin-structure.md) (refines ADR-026)
 37. [ADR-037: No local cost limits; the provider account holds them](./decisions/037-no-local-cost-limits.md) (supersedes the budget, reserve, period and overrun clauses of ADR-006, 012, 024, 025, 027, 030, 035)
 38. [ADR-038: OS-enforced workspace view for agent commands](./decisions/038-agent-process-sandbox.md) (extends the #1102 classification, the #1065 repository sandbox and the ADR-036 sandbox seam)
+39. [ADR-039: Agent session network](./decisions/039-agent-session-network.md) (supersedes ADR-038's network bullet)
 
 ADR-033 extends only the versioned setup.v3 target with one optional disabled
 audio route; under ADR-035 that OpenRouter route is never activated and a NEAR

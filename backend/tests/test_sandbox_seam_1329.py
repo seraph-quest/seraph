@@ -35,8 +35,9 @@ from src.tools.execute_code_tool import execute_code
 from src.tools.process_tools import process_runtime_manager
 
 _SANDBOX_ROWS = {
-    # #1103: start_process forks through the sandbox launcher (``_spawn_sandboxed``).
-    "src.tools.process_limit_bootstrap:main", "src.tools.process_tools:_spawn_sandboxed",
+    # #1103: start_process forks through the sandbox launcher (``_spawn_sandboxed``),
+    # whose launcher-thread job ``_fork_into_network`` joins the agent network (#1130).
+    "src.tools.process_limit_bootstrap:main", "src.tools.process_tools:_fork_into_network",
     "src.tools.process_tools:run_owned_argv", "src.tools.process_tools:_BoundedPipeCapture.__init__",
     "src.execution.tool_package_runner:execute", "src.execution.tool_package_runner:_reap_in_owner",
     "src.execution.tool_package_supervisor:run_isolated", "src.execution.tool_package_supervisor:main",
@@ -83,7 +84,7 @@ def _sandbox_prepared(monkeypatch) -> list[str]:
 
     def prepared(*args, **kwargs):
         steps.append("view_built")
-        launch = SimpleNamespace(argv=["bwrap"], pass_fds=[], status_read_fd=-1,
+        launch = SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[], status_read_fd=-1,
                                  close=lambda: steps.append("view_closed"), close_child_fds=lambda: None)
         return process_tools._PreparedSandbox(launch=launch, env={}, view_summary={})
 

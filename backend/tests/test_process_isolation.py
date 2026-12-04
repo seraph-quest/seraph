@@ -12,6 +12,7 @@ import errno
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import signal
@@ -483,20 +484,37 @@ def test_no_command_inherits_a_backend_descriptor(workspace):
     assert json.loads(result["stdout"])[:3] == [0, 1, 2] and len(json.loads(result["stdout"])) == 4
 
 
+# The interfaces that are up (IFF_UP), read inside the sandbox. Some kernels
+# (Docker Desktop's linuxkit) add down, address-less fallback tunnel devices
+# to every new network namespace; they carry no traffic, so "up" is the claim.
+_UP_INTERFACES = """
+import fcntl, socket, struct
+def up_interfaces():
+    def up(name):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            return struct.unpack("16sH", fcntl.ioctl(probe, 0x8913, struct.pack("16sH", name.encode(), 0)))[1] & 1
+        finally:
+            probe.close()
+    return sorted(name for _, name in socket.if_nameindex() if up(name))
+"""
+
+
 def test_capabilities_network_and_host_files_inside_the_sandbox(workspace):
-    result = _python(workspace, """
-        import json, os, socket
-        status = dict(line.split(":", 1) for line in open("/proc/self/status") if ":" in line)
-        print(json.dumps({"cap_eff": status["CapEff"].strip(), "cap_bnd": status["CapBnd"].strip(),
-                          "interfaces": sorted(name for _, name in socket.if_nameindex()),
-                          "home_ssh": os.path.exists(os.path.expanduser("~/.ssh")),
-                          "host_home": os.path.exists(%r), "uid": os.getuid()}))
-    """ % str(Path.home() / ".ssh"))
+    result = _python(workspace, _UP_INTERFACES + """
+import json, os
+status = dict(line.split(":", 1) for line in open("/proc/self/status") if ":" in line)
+print(json.dumps({"cap_eff": status["CapEff"].strip(), "cap_bnd": status["CapBnd"].strip(),
+                  "interfaces_up": up_interfaces(),
+                  "home_ssh": os.path.exists(os.path.expanduser("~/.ssh")),
+                  "host_home": os.path.exists(%r), "uid": os.getuid()}))
+""" % str(Path.home() / ".ssh"))
     observed = json.loads(result["stdout"])
     assert observed["cap_eff"] == observed["cap_bnd"] == "0000000000000000"
-    assert observed["interfaces"] == ["lo"]
+    assert observed["interfaces_up"] == ["lo"]
     assert observed["home_ssh"] is False and observed["host_home"] is False
-    assert result["network_namespace"] == "loopback_only"
+    assert result["network_namespace"] == "session_agent_network" and result["agent_network_scope"] == "unscoped"
+    assert result["host_loopback_reachable"] is False and result["host_abstract_unix_sockets_reachable"] is False
     assert result["host_paths_outside_workspace_visible"] is False
 
 
@@ -504,24 +522,24 @@ def _wait_for(path: Path) -> None:
     wait_until_blocking(path.exists, what=f"{path.name} appearing")
 
 
-def test_start_process_shares_the_host_network_and_says_so(workspace):
-    relative = _script(workspace, "interfaces.py", """
-        import json, os, socket
-        with open("notes/interfaces.tmp", "w") as handle:
-            json.dump(sorted(name for _, name in socket.if_nameindex()), handle)
-        os.replace("notes/interfaces.tmp", "notes/interfaces.json")
-    """)
+def test_start_process_runs_in_the_private_agent_network_and_says_so(workspace):
+    """#1130: start_process no longer shares the host network; only lo is up in its network."""
+    relative = _script(workspace, "interfaces.py", _UP_INTERFACES + """
+import json, os
+with open("notes/interfaces.tmp", "w") as handle:
+    json.dump(up_interfaces(), handle)
+os.replace("notes/interfaces.tmp", "notes/interfaces.json")
+""")
     payload = process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
-    assert payload["network_namespace"] == "host_shared"
+    assert payload["network_namespace"] == "session_agent_network"
+    assert payload["host_abstract_unix_sockets_reachable"] is False and payload["network_egress"] == "none"
     _wait_for(workspace / "notes" / "interfaces.json")
-    assert json.loads((workspace / "notes" / "interfaces.json").read_text()) == sorted(
-        name for _, name in socket.if_nameindex())
-    context = start_process.get_approval_context({"command": "python3"})
-    assert process_isolation.LOCALHOST_NOTE in context["approval_notes"]
-    assert context["network_namespace"] == "host_shared"
-    run_context = run_command.get_approval_context({"command": "python3"})
-    assert process_isolation.LOCALHOST_NOTE not in run_context["approval_notes"]
-    assert run_context["network_namespace"] == "loopback_only"
+    assert json.loads((workspace / "notes" / "interfaces.json").read_text()) == ["lo"]
+    for tool in (start_process, run_command):
+        context = tool.get_approval_context({"command": "python3"})
+        assert context["network_namespace"] == "session_agent_network"
+        assert context["host_abstract_unix_sockets_reachable"] is False
+        assert context["host_loopback_reachable"] is False
 
 
 # A double-forked, setsid daemon holds the only writer of ``notes/liveness``
@@ -601,7 +619,8 @@ def test_start_process_outlives_its_short_lived_launching_thread(workspace, monk
         process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))))
     worker.start()
     worker.join()
-    assert launched["process_id"] and forked_on == ["seraph-process-launcher"]
+    # The session's agent network anchor (#1130), then the command: both on the launcher thread.
+    assert launched["process_id"] and forked_on == ["seraph-process-launcher"] * 2
     reader = _liveness(workspace)
     try:
         assert _daemon_alive(reader)
@@ -614,12 +633,20 @@ def test_start_process_outlives_its_short_lived_launching_thread(workspace, monk
         os.close(reader)
 
 
+# Liveness watchdog only (no decision rests on it): a stand-in backend imports the
+# backend and runs the host probe (two bwrap runs and a probe anchor) before it is
+# ready, which under the stress lane's CPU contention can exceed the default 30 s.
+_STAND_IN_READY_WATCHDOG = 180.0
+
 _BACKEND_STAND_IN = """
 import json, os, signal, sys
 from config.settings import settings
 settings.workspace_dir = sys.argv[1]
 from src.tools.process_tools import process_runtime_manager
 process_runtime_manager.start_process(command="python3", args_json=json.dumps([sys.argv[2]]))
+network = process_runtime_manager._networks[None]
+with open(os.path.join(sys.argv[1], "notes", "anchor.json"), "w") as handle:
+    json.dump({"anchor": network.anchor.pid}, handle)
 os.write(int(sys.argv[3]), b"r")
 signal.pause()
 """
@@ -640,8 +667,10 @@ def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
         [sys.executable, "-c", _BACKEND_STAND_IN, str(workspace), relative, str(ready.child_fd)],
         ready=ready, cwd=str(Path(__file__).resolve().parents[1]),
     )
-    ready.wait()
+    ready.wait(watchdog_seconds=_STAND_IN_READY_WATCHDOG)
     reader = _liveness(workspace)
+    # #1130: the agent network's anchor is forked on the same launcher thread.
+    anchor = os.pidfd_open(json.loads((workspace / "notes" / "anchor.json").read_text())["anchor"])
     try:
         assert _daemon_alive(reader)
         backend.kill()
@@ -650,8 +679,51 @@ def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
         # Liveness watchdog only; the EOF itself is the synchronisation.
         readable, _, _ = select.select([reader], [], [], 30)
         assert readable and os.read(reader, 1) == b"", "a sandbox outlived its killed backend"
+        readable, _, _ = select.select([anchor], [], [], 30)
+        assert readable, "the agent network anchor outlived its killed backend"
     finally:
         os.close(reader)
+        os.close(anchor)
+
+
+_ANCHOR_STAND_IN = """
+import json, os, signal, subprocess, sys
+from config.settings import settings
+settings.workspace_dir = sys.argv[1]
+from src.tools import process_tools
+manager = process_tools.process_runtime_manager
+posture = process_tools._require_sandbox_posture()
+network = process_tools._launcher.run(lambda: manager._agent_network(None, posture))
+# Another process keeps the anchor's hold pipe open, so only the parent-death signal can end it.
+holder = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=[network.hold_fd])
+with open(os.path.join(sys.argv[1], "anchor.json"), "w") as handle:
+    json.dump({"anchor": network.anchor.pid, "holder": holder.pid}, handle)
+os.write(int(sys.argv[2]), b"r")
+signal.pause()
+"""
+
+
+def test_the_anchor_dies_with_its_backend_even_while_its_pipe_stays_open(workspace, spawned):
+    """A killed backend never leaves an anchor behind (#1130), even while another process keeps
+    the anchor's hold pipe open: the parent-death signal ends it, not the pipe's EOF."""
+    import select
+    import signal as signals
+
+    ready = spawned.ready_pipe()
+    backend = spawned.popen([sys.executable, "-c", _ANCHOR_STAND_IN, str(workspace), str(ready.child_fd)],
+                            ready=ready, cwd=str(Path(__file__).resolve().parents[1]))
+    ready.wait(watchdog_seconds=_STAND_IN_READY_WATCHDOG)
+    pids = json.loads((workspace / "anchor.json").read_text())
+    anchor, holder = os.pidfd_open(pids["anchor"]), os.pidfd_open(pids["holder"])
+    try:
+        backend.kill()
+        backend.wait()
+        readable, _, _ = select.select([anchor], [], [], 30)  # liveness watchdog only
+        assert readable, "the agent network anchor outlived its killed backend"
+    finally:
+        signals.pidfd_send_signal(holder, signals.SIGKILL)
+        os.close(anchor)
+        os.close(holder)
 
 
 def test_timeout_tears_down_a_double_forked_daemon(workspace, monkeypatch):
@@ -691,10 +763,14 @@ def test_stop_all_processes_reaps_children_before_a_workspace_swap(workspace):
     reader = _liveness(workspace)
     from src.workspace import lifecycle
 
+    network = process_runtime_manager._networks[None]
     try:
         with lifecycle._agent_processes_fenced(strict=True):
             assert process_runtime_manager.list_all_processes() == []
             assert not _daemon_alive(reader)
+            # #1130: every agent network is stopped too, and none is created while blocked.
+            assert process_runtime_manager._networks == {} and network.stopped
+            assert network.anchor.returncode is not None
             with pytest.raises(ValueError, match="workspace maintenance is in progress"):
                 run_command_raw("git", "--version")
     finally:
@@ -905,13 +981,22 @@ def test_sandbox_startup_failure_is_never_a_command_result(workspace, monkeypatc
     fake.write_text("#!/bin/sh\necho 'bwrap: Creating new namespace failed: Operation not permitted' >&2\nexit 1\n")
     fake.chmod(0o755)
     real = process_tools_module._sandbox_posture()
-    monkeypatch.setattr(process_tools_module, "_sandbox_posture",
-                        lambda: process_isolation.ProcessIsolationPosture(**{**real.__dict__, "bwrap_path": str(fake)}))
+    broken = process_isolation.ProcessIsolationPosture(**{**real.__dict__, "bwrap_path": str(fake)})
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: broken)
+    # #1130: bwrap failing at the agent network's anchor is an execution failure too.
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:agent_network_failed"):
+        run_command_raw("git", "--version")
+    assert process_runtime_manager._networks == {}
+    # With the network already up (a background process keeps it), bwrap failing at the command itself.
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: real)
+    idle = _script(workspace, "keep_network.py", "import signal\nsignal.pause()\n")
+    kept = process_runtime_manager.start_process(command="python3", args_json=json.dumps([idle]))
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: broken)
     with pytest.raises(ValueError, match="^process_isolation_unavailable:sandbox_startup_failed"):
         run_command_raw("git", "--version")
     with pytest.raises(ValueError, match="^process_isolation_unavailable:sandbox_startup_failed"):
         process_runtime_manager.start_process(command="git", args_json='["--version"]')
-    assert process_runtime_manager.list_all_processes() == []
+    assert [item["process_id"] for item in process_runtime_manager.list_all_processes()] == [kept["process_id"]]
 
 
 def _fake_bwrap(tmp_path: Path, stderr: str) -> Path:
@@ -1044,7 +1129,13 @@ def test_host_report_reports_and_never_blocks(any_host_workspace, monkeypatch):
     monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: isolated)
     assert process_tools_module.process_sandbox_report() == {
         "available": True, "status": "ready", "variant": "isolated", "platform": sys.platform,
-        "in_container": False, "isolation": "bwrap_userns_workspace_view"}
+        "in_container": False, "isolation": "bwrap_userns_workspace_view",
+        "agent_network": {"status": "ready", "scope": "per_session", "egress": "none",
+                          "egress_reason": "not_built_yet", "egress_note": process_isolation.INTERNET_OFF_NOTE}}
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: _unavailable("agent_network_unavailable"))
+    report = process_tools_module.process_sandbox_report()
+    assert report["agent_network"]["status"] == "process_isolation_unavailable:agent_network_unavailable"
+    assert "user namespaces" in report["remedy"]
 
 
 @pytest.mark.skipif(sys.platform == "linux", reason="the non-Linux platform answer")
@@ -1058,22 +1149,61 @@ def test_non_linux_hosts_report_platform_unsupported(any_host_workspace):
         "Error: process_isolation_unavailable:platform_unsupported")
 
 
-@pytest.mark.parametrize("no_login", [True, False])
-def test_start_process_approval_says_it_can_act_as_the_operator_in_no_login_mode(any_host_workspace, monkeypatch,
-                                                                                  no_login):
-    """#1399 review S2: a shared-network process reaches Seraph's API from loopback; in
-    no-login mode that is operator authority, and the approval says so plainly."""
+@pytest.mark.parametrize("session_id", ["session-a", None], ids=["session", "unscoped"])
+def test_approval_text_states_the_private_agent_network(any_host_workspace, monkeypatch, session_id):
+    """#1130 (design §4): both tools say the same network lines, word for word; the notes that
+    described the shared host network (localhost, abstract sockets, no-login authority) are gone."""
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+
     isolated = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
     monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: isolated)
-    monkeypatch.setattr(process_tools_module, "_local_no_login_active", lambda: no_login)
-    background = start_process.get_approval_context({"command": "python3"})["approval_notes"]
-    foreground = run_command.get_approval_context({"command": "python3"})["approval_notes"]
-    assert process_isolation.LOCALHOST_NOTE in background and "internet" in process_isolation.LOCALHOST_NOTE
-    assert (process_isolation.NO_LOGIN_NOTE in background) is no_login
-    assert process_isolation.ABSTRACT_SOCKET_NOTE in background and "X11" in process_isolation.ABSTRACT_SOCKET_NOTE
-    assert process_isolation.ABSTRACT_SOCKET_NOTE not in foreground
-    assert process_isolation.NO_LOGIN_NOTE not in foreground  # loopback-only network
-    assert process_isolation.NOT_VISIBLE_NOTE in foreground and "/etc" in process_isolation.NOT_VISIBLE_NOTE
+    tokens = set_runtime_context(session_id, "high_risk")
+    try:
+        background = start_process.get_approval_context({"command": "python3"})
+        foreground = run_command.get_approval_context({"command": "python3"})
+    finally:
+        reset_runtime_context(tokens)
+    network_line = (
+        "Network: this session's private network. Commands from this session can reach each other's servers on "
+        "127.0.0.1. They cannot reach Seraph, other services on this computer, your desktop session or other "
+        "sessions' network servers." if session_id else
+        "Network: a private network shared by background tasks that have no session. Commands on it can reach "
+        "each other's servers on 127.0.0.1. They cannot reach Seraph, other services on this computer, your "
+        "desktop session or other sessions' network servers.")
+    internet_line = ("Internet: off. Reason: internet access for agent commands is not built yet (it is the next "
+                     "step of #1130); until then commands reach only this private network.")
+    browser_line = "Servers it starts cannot be opened from your browser."
+    assert background["approval_notes"][-3:] == [network_line, internet_line, browser_line]
+    assert foreground["approval_notes"][-2:] == [network_line, internet_line]
+    assert browser_line not in foreground["approval_notes"]
+    for context in (background, foreground):
+        assert context["agent_network_scope"] == ("session" if session_id else "unscoped")
+        assert process_isolation.NOT_VISIBLE_NOTE in context["approval_notes"]
+        text = " ".join(context["approval_notes"])
+        for removed in ("shares the host network", "abstract Unix sockets", "No-login mode", "type into or read"):
+            assert removed not in text
+    for name in ("LOCALHOST_NOTE", "ABSTRACT_SOCKET_NOTE", "NO_LOGIN_NOTE"):
+        assert not hasattr(process_isolation, name)
+    assert not hasattr(process_tools_module, "_local_no_login_active")
+
+
+def test_network_fields_are_part_of_the_posture_digest(monkeypatch):
+    """#1130: the agent network's fields are bound into the posture hash, so changing any of
+    them invalidates earlier approvals (``process_isolation_posture_changed`` at launch)."""
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap", bwrap_sha256="b",
+                                                        probe_sha256="p")
+    fields = posture.approval_fields()
+    for name, value in process_isolation.AGENT_NETWORK_POSTURE.items():
+        assert fields[name] == value
+    baseline = posture.digest
+    original = dict(process_isolation.AGENT_NETWORK_POSTURE)
+    for name, changed in [("network_namespace", "host_shared"), ("network_egress", "pasta"),
+                          ("network_egress_reason", "pasta_missing"), ("host_loopback_reachable", True),
+                          ("host_abstract_unix_sockets_reachable", True)]:
+        monkeypatch.setattr(process_isolation, "AGENT_NETWORK_POSTURE", {**original, name: changed})
+        assert posture.digest != baseline, name
+        monkeypatch.setattr(process_isolation, "AGENT_NETWORK_POSTURE", original)
+        assert posture.digest == baseline
 
 
 def test_startup_waits_on_the_guard_or_eof_never_on_a_clock():
@@ -1106,39 +1236,654 @@ def test_startup_waits_on_the_guard_or_eof_never_on_a_clock():
     assert wait([b"ok\n"], close=False, interrupted=lambda: False) is None
 
 
-def test_start_process_reaches_host_abstract_sockets_and_its_approval_says_so(workspace):
-    """#1399 re-review B1: abstract Unix sockets (X11's @/tmp/.X11-unix/X0) belong to the network
-    namespace, so the shared-network start_process reaches a host listener and run_command does
-    not. This pins the residual (#1130) and that the approval names it plainly."""
+# ------------------------------------------------ agent network (#1130, ADR-039)
+
+@contextmanager
+def _session(session_id: str | None):
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+
+    tokens = set_runtime_context(session_id, "high_risk")
+    try:
+        yield
+    finally:
+        reset_runtime_context(tokens)
+
+
+def _connect_script(targets: list) -> str:
+    """Connect to each (kind, address); "connected" (plus what a server sent) or the errno name."""
+    return f"""
+import errno, json, os, socket, sys
+def attempt(kind, address, read):
+    client = socket.socket(socket.AF_UNIX if kind == "unix" else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        client.connect(address if kind == "unix" else tuple(address))
+        return "connected:" + (client.recv(64).decode() if read else "")
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+    finally:
+        client.close()
+result = [attempt(kind, address, read) for kind, address, read in {targets!r}]
+if len(sys.argv) > 1:
+    with open(sys.argv[1] + ".tmp", "w") as handle:
+        json.dump(result, handle)
+    os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+else:
+    print(json.dumps(result))
+"""
+
+
+def _run_connect(root: Path, name: str, targets: list) -> list:
+    relative = _script(root, name, _connect_script(targets))
+    result = process_runtime_manager.run_command(command="python3", args_json=json.dumps([relative]),
+                                                 timeout_seconds=60)
+    assert result["exit_code"] == 0, result
+    return json.loads(result["stdout"])
+
+
+def _start_connect(root: Path, name: str, targets: list) -> list:
+    relative = _script(root, name, _connect_script(targets))
+    output = f"notes/{name}.json"
+    process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative, output]))
+    _wait_for(root / output)
+    return json.loads((root / output).read_text())
+
+
+def _host_listeners(count: int) -> list[socket.socket]:
+    listeners = []
+    for _ in range(count):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listeners.append(listener)
+    return listeners
+
+
+def _readable_now(fd: int) -> bool:
     import select
+
+    ready, _, _ = select.select([fd], [], [], 0)
+    return bool(ready)
+
+
+def _pending(listener: socket.socket) -> bool:
+    """Whether a connection reached the host listener (a non-blocking check)."""
+    import select
+
+    ready, _, _ = select.select([listener], [], [], 0)
+    return bool(ready)
+
+
+def test_neither_tool_reaches_a_host_abstract_socket(workspace):
+    """#1130 test 1 (flips #1399's pinned residual): abstract Unix sockets belong to the network
+    namespace; the agent network is not the host's, so a host listener standing in for X11
+    (@/tmp/.X11-unix/X0) or D-Bus is unreachable from start_process and run_command."""
     import uuid
 
     name = f"\0seraph-test-{uuid.uuid4().hex}"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(name)
-    listener.listen(1)
-    body = f"""
-        import errno, socket
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            client.connect({name!r})
-            client.sendall(b"from-sandbox")
-            print("connected")
-        except OSError as exc:
-            print(errno.errorcode.get(exc.errno, exc.errno))
-    """
+    listener.listen(4)
     try:
-        foreground = _python(workspace, body)
-        assert foreground["stdout"].strip() == "ECONNREFUSED", foreground
-        relative = _script(workspace, "abstract.py", body)
-        process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
-        ready, _, _ = select.select([listener], [], [], 60)  # liveness watchdog only
-        assert ready, "the background command never connected"
-        connection, _ = listener.accept()
-        with connection:
-            assert connection.recv(64) == b"from-sandbox"
+        with _session("session-abstract"):
+            assert _start_connect(workspace, "abstract_bg.py", [("unix", name, False)]) == ["ECONNREFUSED"]
+            assert _run_connect(workspace, "abstract_fg.py", [("unix", name, False)]) == ["ECONNREFUSED"]
+        assert not _pending(listener)
     finally:
         listener.close()
-    notes = start_process.get_approval_context({"command": "python3"})["approval_notes"]
-    assert process_isolation.ABSTRACT_SOCKET_NOTE in notes
-    assert start_process.get_approval_context({"command": "python3"})["host_abstract_unix_sockets_reachable"] is True
+
+
+def test_neither_tool_reaches_host_loopback_services(workspace):
+    """#1130 tests 2 and 3: host loopback listeners (one standing in for Seraph's API, which
+    trusts 127.0.0.1, and another local service) are unreachable from both tools."""
+    listeners = _host_listeners(2)
+    targets = [("inet", list(listener.getsockname()), False) for listener in listeners]
+    try:
+        with _session("session-loopback"):
+            assert _start_connect(workspace, "loopback_bg.py", targets) == ["ECONNREFUSED", "ECONNREFUSED"]
+            assert _run_connect(workspace, "loopback_fg.py", targets) == ["ECONNREFUSED", "ECONNREFUSED"]
+        assert not any(_pending(listener) for listener in listeners)
+    finally:
+        for listener in listeners:
+            listener.close()
+
+
+_SERVER = """
+import os, socket, sys
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(("127.0.0.1", 0))
+server.listen(8)
+with open("notes/server-port.tmp", "w") as handle:
+    handle.write(str(server.getsockname()[1]))
+os.replace("notes/server-port.tmp", "notes/server-port")
+while True:
+    connection, _ = server.accept()
+    connection.sendall(sys.argv[1].encode())
+    connection.close()
+"""
+
+
+def test_run_command_reaches_its_sessions_server_and_nothing_else_does(workspace):
+    """#1130 tests 10, 6 and 8: the agent's run_command reaches its own start_process server on
+    127.0.0.1; another session's run_command, an unscoped one and the host itself do not."""
+    relative = _script(workspace, "server.py", _SERVER)
+    with _session("session-a"):
+        process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative, "hello-a"]))
+    _wait_for(workspace / "notes" / "server-port")
+    port = int((workspace / "notes" / "server-port").read_text())
+    target = [("inet", ["127.0.0.1", port], True)]
+    with _session("session-a"):
+        assert _run_connect(workspace, "same_session.py", target) == ["connected:hello-a"]
+    with _session("session-b"):
+        assert _run_connect(workspace, "other_session.py", target) == ["ECONNREFUSED"]
+    with _session(None):
+        assert _run_connect(workspace, "unscoped.py", target) == ["ECONNREFUSED"]
+    # The host: nothing listens on that port in its network, so it is even free to bind.
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    with pytest.raises(ConnectionRefusedError):
+        client.connect(("127.0.0.1", port))
+    client.close()
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", port))
+    probe.close()
+    # Only the session with a registered background process keeps a network (#1410 review S1).
+    assert set(process_runtime_manager._networks) == {"session-a"}
+
+
+def test_a_sandboxed_command_cannot_change_the_agent_network(workspace):
+    """#1130 test 7: the command's capabilities live in a child user namespace, so it cannot take
+    a link down, set an address or make a namespace of its own."""
+    result = _python(workspace, """
+        import errno, fcntl, json, os, socket, struct
+        def attempt(action):
+            try:
+                action()
+                return "ok"
+            except OSError as exc:
+                return errno.errorcode.get(exc.errno, str(exc.errno))
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        link_down = lambda: fcntl.ioctl(probe, 0x8914, struct.pack("16sH", b"lo", 0))  # SIOCSIFFLAGS
+        address = struct.pack("16sH2s4s8s", b"lo", socket.AF_INET, b"\\0\\0", socket.inet_aton("10.9.9.9"), b"")
+        set_address = lambda: fcntl.ioctl(probe, 0x8916, address)  # SIOCSIFADDR
+        new_network = lambda: os.unshare(os.CLONE_NEWNET)
+        print(json.dumps([attempt(link_down), attempt(set_address), attempt(new_network)]))
+    """)
+    assert result["exit_code"] == 0, result
+    assert json.loads(result["stdout"]) == ["EPERM", "EPERM", "EPERM"]
+
+
+def test_session_teardown_stops_its_agent_network_by_identity(workspace):
+    """#1130 test 14: teardown stops the session's processes, then its anchor (reaped, and its
+    namespace init proven gone through the held pidfd), and the receipt says so."""
+    import select
+
+    relative = _script(workspace, "idle.py", "import signal\nsignal.pause()\n")
+    with _session("session-down"):
+        process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
+    network = process_runtime_manager._networks["session-down"]
+    init = os.dup(network.pidfd)  # the anchor's namespace init, held by identity
+    assert network.alive() and not _readable_now(init)
+    assert process_runtime_manager.stop_processes_for_session("session-down", fail_closed=True) == 1
+    receipt = process_runtime_manager.last_session_cleanup_receipt
+    assert receipt["agent_network"] == "stopped" and receipt["stopped"] == 1
+    assert "session-down" not in process_runtime_manager._networks
+    assert network.stopped and network.anchor.returncode is not None
+    try:
+        assert _readable_now(init), "the anchor's namespace init is still running"
+    finally:
+        os.close(init)
+    # A session with no network reports none.
+    assert process_runtime_manager.stop_processes_for_session("session-never") == 0
+    assert process_runtime_manager.last_session_cleanup_receipt["agent_network"] == "none"
+
+
+def test_a_dead_anchor_is_rebuilt_only_when_nothing_runs_in_its_network(workspace):
+    """#1130 test 16: a dead anchor is seen at the next launch. With nothing running in its
+    network it is replaced silently; with a background process still running the launch is
+    refused with agent_network_lost and that process is left alone."""
+    # A registered background process that has already exited keeps the network
+    # registered but runs nothing in it.
+    quick = _script(workspace, "quick.py", "open('notes/quick-done', 'w').close()\n")
+    done = process_runtime_manager.start_process(command="python3", args_json=json.dumps([quick]))
+    _wait_for(workspace / "notes" / "quick-done")
+    wait_until_blocking(lambda: process_runtime_manager.read_process_output(done["process_id"])["status"] == "exited",
+                        what="the quick background process exiting")
+    first = process_runtime_manager._networks[None]
+    # Held open so the old namespace (and its inode number) cannot be freed and reused.
+    first_netns = os.dup(first.netns_fd)
+    first.anchor.kill()
+    first.anchor.wait()
+    try:
+        idle = _script(workspace, "idle.py", "import signal\nsignal.pause()\n")
+        payload = process_runtime_manager.start_process(command="python3", args_json=json.dumps([idle]))
+        second = process_runtime_manager._networks[None]
+        assert second is not first and first.stopped
+        assert os.fstat(second.netns_fd).st_ino != os.fstat(first_netns).st_ino
+    finally:
+        os.close(first_netns)
+    second.anchor.kill()
+    second.anchor.wait()
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:agent_network_lost") as refused:
+        run_command_raw("git", "--version")
+    assert "stop this session's background processes" in str(refused.value)
+    running = [item for item in process_runtime_manager.list_all_processes() if item["status"] == "running"]
+    assert [item["process_id"] for item in running] == [payload["process_id"]]
+    assert process_runtime_manager.stop_process(payload["process_id"], force=True)["stopped"] is True
+    assert run_command_raw("git", "--version")["exit_code"] == 0
+    assert process_runtime_manager._networks.get(None) is not second
+
+
+def test_a_sessions_network_is_released_once_nothing_uses_it(workspace, monkeypatch):
+    """#1410 review S1: a network is not held for the backend's whole life. It is released when
+    its last command ended and its session has no registered background process."""
+    created = []
+    real_create = process_isolation.AgentNetwork.create
+
+    def recording_create(*args, **kwargs):
+        created.append(real_create(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(process_isolation.AgentNetwork, "create", recording_create)
+    with _session("session-idle"):
+        assert run_command_raw("git", "--version")["exit_code"] == 0
+    assert "session-idle" not in process_runtime_manager._networks
+    assert created[0].stopped and created[0].anchor.returncode is not None
+    relative = _script(workspace, "idle.py", "import signal\nsignal.pause()\n")
+    with _session("session-idle"):
+        payload = process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
+        assert run_command_raw("git", "--version")["exit_code"] == 0
+        # The registered background process keeps it across the command.
+        assert process_runtime_manager._networks["session-idle"] is created[1]
+        assert process_runtime_manager.stop_process(payload["process_id"], force=True)["stopped"] is True
+    assert "session-idle" not in process_runtime_manager._networks and created[1].stopped
+
+
+@pytest.mark.parametrize("join", ["another_sessions_network", "no_join"])
+def test_the_guard_refuses_a_launch_outside_its_bound_network(workspace, monkeypatch, join):
+    """#1410 review S3: the guard is bound to its network's namespace inode at fork and checks
+    /proc/self/ns/net itself, so a launch that joined another session's network, or none, is
+    refused inside the sandbox before the command runs."""
+    relative = _script(workspace, "idle.py", "import signal\nsignal.pause()\n")
+    with _session("session-a"):
+        process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
+    other = process_runtime_manager._networks["session-a"]
+    if join == "another_sessions_network":
+        # The launch's join (and its passed fds) name session-a's namespaces; the guard
+        # stays bound to session-b's own network.
+        monkeypatch.setattr(process_isolation.AgentNetwork, "join_fds",
+                            lambda self: (other.userns_fd, other.netns_fd))
+    else:
+        monkeypatch.setattr(process_isolation, "join_bootstrap_args", lambda network: [])
+    marker = workspace / "notes" / "ran"
+    with _session("session-b"):
+        with pytest.raises(ValueError, match="^process_isolation_unavailable:agent_network_mismatch:netns"):
+            _python(workspace, f"open({str(marker)!r}, 'w').close()")
+    assert not marker.exists()
+
+
+def test_guard_refuses_a_network_weaker_than_built(workspace, monkeypatch):
+    """The in-sandbox guard checks which interfaces are up; any other than the expected set
+    stops the launch as agent_network_mismatch before the command runs."""
+    marker = workspace / "notes" / "ran"
+    monkeypatch.setattr(process_isolation, "AGENT_NETWORK_INTERFACES_UP", ("lo", "pasta0"))
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:agent_network_mismatch:interfaces_up:lo"):
+        _python(workspace, f"open({str(marker)!r}, 'w').close()")
+    assert not marker.exists()
+
+
+@_LINUX_ONLY
+def test_probe_reports_an_unavailable_agent_network(tmp_path, monkeypatch):
+    """#1130 test 18: an anchor that cannot start, or a join that fails, is agent_network_unavailable;
+    a failed join never continues in the host network."""
+    runtime = process_isolation.process_runtime({})
+    baseline = process_isolation.probe(runtime, use_cache=False)
+    if not baseline.isolated:
+        isolation_unavailable(baseline.reason)
+
+    def anchor_fails(*args, **kwargs):
+        raise process_isolation.AgentNetworkFailed("bwrap: No permissions to create new namespace")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(process_isolation.AgentNetwork, "create", anchor_fails)
+        assert process_isolation.probe(runtime, use_cache=False).reason == "agent_network_unavailable"
+    with monkeypatch.context() as patch:
+        # Descriptors that are not namespaces: setns fails in the bootstrap.
+        patch.setattr(process_isolation, "join_bootstrap_args", lambda network: ["--join-netns", "98", "99"])
+        assert process_isolation.probe(runtime, use_cache=False).reason == "agent_network_unavailable"
+
+
+# Agent network decisions on every host: stand-in networks, the real manager and launcher thread.
+
+class _FakeNetwork:
+    def __init__(self, name: str, *, stop_status: str = "stopped"):
+        self.name = name
+        self.dead = False
+        self.running_members = False
+        self.stop_status = stop_status
+        self.stop_threads: list[str] = []
+
+    def alive(self) -> bool:
+        return not self.dead and not self.stop_threads
+
+    def has_live_members(self) -> bool:
+        return self.running_members
+
+    def join_fds(self) -> tuple[int, int]:
+        return (98, 99)
+
+    def stop(self) -> str:
+        import threading
+
+        self.stop_threads.append(threading.current_thread().name)
+        return self.stop_status
+
+
+@pytest.fixture
+def fake_networks(any_host_workspace, monkeypatch):
+    """``AgentNetwork.create`` replaced by stand-ins; returns the list of created networks."""
+    import threading
+
+    created: list[_FakeNetwork] = []
+    threads: list[str] = []
+
+    def create(posture, runtime, *, scope):
+        threads.append(threading.current_thread().name)
+        network = _FakeNetwork(f"{scope}-{len(created)}")
+        created.append(network)
+        return network
+
+    monkeypatch.setattr(process_isolation.AgentNetwork, "create", create)
+    monkeypatch.setattr(process_tools_module, "_sandbox_runtime", lambda: (None, {}))
+    created_threads = SimpleNamespace(created=created, threads=threads)
+    yield created_threads
+    process_runtime_manager.reset_for_tests()
+
+
+_POSTURE = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+
+
+def _network(key):
+    return process_tools_module._launcher.run(lambda: process_runtime_manager._agent_network(key, _POSTURE))
+
+
+def test_the_anchor_bootstrap_refuses_when_its_parent_is_already_gone():
+    """The anchor's parent-death signal is armed before bwrap starts; a parent that died
+    before that (the anchor was reparented) ends the launch instead of leaving an anchor
+    that nothing would ever stop (#1130)."""
+    bootstrap = Path(process_tools_module.__file__).with_name("process_limit_bootstrap.py")
+
+    def launch(parent: int) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-S", "-B", str(bootstrap), "--parent-death-signal",
+                               str(parent), "300", "1073741824", "64", "1048576", "--", sys.executable, "-c",
+                               "print('started')"], capture_output=True, text=True)
+
+    not_our_parent = launch(os.getpid() + 1 if os.getpid() + 1 != os.getppid() else os.getpid() + 2)
+    assert not_our_parent.returncode == 125 and not_our_parent.stdout == ""
+    assert "process_parent_death_signal_unavailable" in not_our_parent.stderr
+    ours = launch(os.getpid())
+    if sys.platform == "linux":
+        assert ours.returncode == 0 and ours.stdout == "started\n", ours
+    else:  # no prctl: refused, never started without the signal
+        assert ours.returncode == 125 and "process_parent_death_signal_unavailable" in ours.stderr
+
+
+def test_bootstrap_never_continues_when_the_network_join_fails(capsys):
+    """A failed setns (here: descriptors that are not open) ends the launch with a typed line;
+    the bootstrap never execs bwrap in the backend's network."""
+    from src.tools import process_limit_bootstrap
+
+    code = process_limit_bootstrap.main(["--sandbox-monitor", "--join-netns", "98", "99", "1", "1", "1", "1", "--",
+                                         "/nonexistent-should-never-exec"])
+    assert code == 125 and "process_network_join_failed" in capsys.readouterr().err
+    code = process_limit_bootstrap.main(["--join-netns", "1", "1", "1", "1", "1", "1", "--", "true"])
+    assert code == 125 and "process_limit_bootstrap_invalid" in capsys.readouterr().err
+
+
+def test_a_network_is_created_once_per_session_on_the_launcher_thread(fake_networks):
+    first = _network("session-a")
+    assert _network("session-a") is first
+    unscoped = _network(None)
+    assert unscoped is not first and unscoped.name.startswith("unscoped")
+    assert fake_networks.threads == ["seraph-process-launcher"] * 2
+    assert set(process_runtime_manager._networks) == {"session-a", None}
+
+
+def test_a_dead_network_is_rebuilt_or_refused_never_killed(fake_networks):
+    """#1130 test 16 (decision): rebuilt when nothing runs in it; agent_network_lost otherwise."""
+    first = _network("session-a")
+    first.dead, first.running_members = True, True
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:agent_network_lost") as refused:
+        _network("session-a")
+    assert "stop this session's background processes" in str(refused.value)
+    assert first.stop_threads == [] and process_runtime_manager._networks["session-a"] is first
+    first.running_members = False
+    second = _network("session-a")
+    assert second is not first and first.stop_threads == ["seraph-process-launcher"]
+
+
+def test_no_network_is_created_for_a_session_whose_teardown_began(fake_networks):
+    assert process_runtime_manager.begin_session_cleanup("session-a")
+    try:
+        with pytest.raises(ValueError, match="session cleanup is in progress"):
+            _network("session-a")
+    finally:
+        process_runtime_manager.end_session_cleanup("session-a")
+    assert fake_networks.created == [] and "session-a" not in process_runtime_manager._networks
+
+
+def test_a_failed_anchor_is_a_typed_execution_failure_that_clears_the_probe(any_host_workspace, monkeypatch):
+    cleared = []
+
+    def create(*args, **kwargs):
+        raise process_isolation.AgentNetworkFailed("bwrap: setting up uid map: Permission denied")
+
+    monkeypatch.setattr(process_isolation.AgentNetwork, "create", create)
+    monkeypatch.setattr(process_tools_module, "_sandbox_runtime", lambda: (None, {}))
+    monkeypatch.setattr(process_isolation, "clear_probe_cache", lambda: cleared.append(1))
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:agent_network_failed") as failed:
+        _network("session-a")
+    assert "setting up uid map" in str(failed.value) and cleared == [1]
+    assert process_runtime_manager._networks == {}
+
+
+@pytest.mark.parametrize("fail_closed", [True, False])
+def test_an_unproven_network_stop_fails_a_fail_closed_session_delete(fake_networks, fail_closed):
+    """#1130 test 14: the receipt carries agent_network; ``unknown`` fails a fail-closed delete."""
+    network = _network("session-a")
+    network.stop_status = "unknown"
+    if fail_closed:
+        with pytest.raises(process_tools_module.SessionProcessCleanupError) as error:
+            process_runtime_manager.stop_processes_for_session("session-a", fail_closed=True)
+        assert error.value.receipt["agent_network"] == "unknown"
+    else:
+        assert process_runtime_manager.stop_processes_for_session("session-a") == 0
+        assert process_runtime_manager.last_session_cleanup_receipt["agent_network"] == "unknown"
+    assert network.stop_threads == ["seraph-process-launcher"]
+    assert "session-a" not in process_runtime_manager._networks
+
+
+def test_fences_and_shutdown_stop_every_network(fake_networks):
+    """#1130 test 15: stop_all_processes (restore, recovery, rollback, shutdown) stops every
+    network; an unproven stop counts as unknown, which a strict restore refuses."""
+    healthy, stuck = _network("session-a"), _network(None)
+    stuck.stop_status = "unknown"
+    with process_runtime_manager.launches_blocked():
+        receipt = process_runtime_manager.stop_all_processes()
+    assert receipt["agent_networks"] == 2 and receipt["agent_networks_unknown"] == 1 and receipt["unknown"] == 1
+    assert healthy.stop_threads == stuck.stop_threads == ["seraph-process-launcher"]
+    assert process_runtime_manager._networks == {}
+
+
+def test_teardown_stops_a_network_created_by_a_launch_already_forking(fake_networks, monkeypatch):
+    """Race (exact steps): a launch of the session is creating its network on the launcher thread
+    when teardown begins. Teardown's network stop runs on that same thread, after the launch's
+    job, so it stops the network that launch created instead of missing it."""
+    import threading
+
+    creating, release = threading.Event(), threading.Event()
+    real_create = process_isolation.AgentNetwork.create
+
+    def gated_create(posture, runtime, *, scope):
+        creating.set()
+        assert release.wait(60), "liveness watchdog: the test never released the launch"
+        return real_create(posture, runtime, scope=scope)
+
+    monkeypatch.setattr(process_isolation.AgentNetwork, "create", gated_create)
+    launch = threading.Thread(target=lambda: _network("session-a"), daemon=True)
+    launch.start()
+    assert creating.wait(60), "liveness watchdog: the launch never reached network creation"
+    teardown = threading.Thread(
+        target=lambda: process_runtime_manager.stop_processes_for_session("session-a"), daemon=True)
+    teardown.start()
+    # The exact step: teardown has queued its network stop behind the launch's job (or, if
+    # the stop did not go through the launcher thread, it already finished and missed it).
+    queue = process_tools_module._launcher._queue
+    wait_until_blocking(lambda: not queue.empty() or not teardown.is_alive(),
+                        what="teardown queueing its network stop")
+    release.set()
+    launch.join(60)
+    teardown.join(60)
+    assert not launch.is_alive() and not teardown.is_alive()
+    [network] = fake_networks.created
+    assert network.stop_threads == ["seraph-process-launcher"], "teardown missed the network a launch created"
+    assert "session-a" not in process_runtime_manager._networks
+    assert process_runtime_manager.last_session_cleanup_receipt["agent_network"] == "stopped"
+
+
+def test_an_idle_network_is_released_on_the_launcher_thread_and_kept_while_used(fake_networks):
+    """#1410 review S1 (decision): kept while a command of it runs or the session has a
+    registered background process; otherwise stopped on the launcher thread, honestly."""
+    network = _network("session-a")
+    network.running_members = True
+    assert process_runtime_manager._release_idle_network("session-a") == "kept"
+    network.running_members = False
+    registered = SimpleNamespace(owner_session_id="session-a")
+    process_runtime_manager._processes["registered"] = registered
+    try:
+        assert process_runtime_manager._release_idle_network("session-a") == "kept"
+    finally:
+        del process_runtime_manager._processes["registered"]
+    assert network.stop_threads == []
+    assert process_runtime_manager._release_idle_network("session-a") == "stopped"
+    assert network.stop_threads == ["seraph-process-launcher"]
+    assert "session-a" not in process_runtime_manager._networks
+    assert process_runtime_manager._release_idle_network("session-a") == "none"
+    unproven = _network(None)
+    unproven.stop_status = "unknown"
+    assert process_runtime_manager._release_idle_network(None) == "unknown"
+
+
+def test_a_launch_racing_a_release_gets_a_fresh_network(fake_networks, monkeypatch):
+    """Race (exact steps): a release has found the network idle and has not yet taken it when a
+    launch of the same session arrives. The release runs on the launcher thread, so the launch
+    waits for it and then creates a fresh network; it never forks into the released one."""
+    import threading
+
+    idle = _network("session-a")
+    checked, release_gate = threading.Event(), threading.Event()
+
+    def gated_idle_check() -> bool:
+        checked.set()
+        assert release_gate.wait(60), "liveness watchdog: the test never released the check"
+        return False
+
+    idle.has_live_members = gated_idle_check
+    outcome = {}
+    releaser = threading.Thread(
+        target=lambda: outcome.update(release=process_runtime_manager._release_idle_network("session-a")),
+        daemon=True)
+    releaser.start()
+    assert checked.wait(60), "liveness watchdog: the release never reached its idle check"
+    launcher = threading.Thread(target=lambda: outcome.update(launch=_network("session-a")), daemon=True)
+    launcher.start()
+    # The exact step: the launch is queued behind the release (or, if the release did not run
+    # on the launcher thread, the launch already ran during the release's window).
+    queue = process_tools_module._launcher._queue
+    wait_until_blocking(lambda: not queue.empty() or not launcher.is_alive(), what="the launch queueing")
+    release_gate.set()
+    releaser.join(60)
+    launcher.join(60)
+    assert not releaser.is_alive() and not launcher.is_alive()
+    assert outcome["release"] == "stopped" and idle.stop_threads == ["seraph-process-launcher"]
+    assert outcome["launch"] is not idle, "a launch used the network a release was taking"
+    assert process_runtime_manager._networks["session-a"] is outcome["launch"]
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"), reason="needs waitid(WNOWAIT)")
+def test_member_checks_never_reap_a_leader_from_its_owner(spawned):
+    """#1410 review S2: exited members are dropped on each launch, but the check never reaps:
+    the leader's owner still collects its real exit status."""
+    child = spawned.popen([sys.executable, "-c", "raise SystemExit(7)"])
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # blocks until it exited; does not reap
+    assert process_isolation.member_running(child) is False
+    assert child.returncode is None
+    assert child.wait() == 7, "the member check reaped the leader behind its owner's back"
+    running = spawned.popen([sys.executable, "-c", "import signal; signal.pause()"])
+    network = process_isolation.AgentNetwork.__new__(process_isolation.AgentNetwork)
+    network.members = [child, running]
+    assert network.has_live_members() is True and network.members == [running]
+    running.kill()
+    running.wait()
+    assert network.has_live_members() is False and network.members == []
+
+
+def test_each_fork_prunes_exited_members(monkeypatch):
+    """#1410 review S2: the member list holds only running commands, pruned at every fork."""
+    pruned = []
+    network = SimpleNamespace(members=["exited"], netns_inode=1, join_fds=lambda: (98, 99),
+                              has_live_members=lambda: pruned.append(1) or network.members.clear())
+    monkeypatch.setattr(process_tools_module.process_sandbox, "join_bootstrap_args", lambda net: [])
+    monkeypatch.setattr(process_tools_module.process_sandbox, "bind_guard_network", lambda argv, inode: argv)
+    monkeypatch.setattr(process_tools_module.subprocess, "Popen", lambda argv, **kwargs: "forked")
+    argv = ["python", "-I", "-S", "-B", "/x/process_limit_bootstrap.py", "--sandbox-monitor", "1"]
+    assert process_tools_module._fork_into_network(argv, network, [], {}) == "forked"
+    assert pruned == [1] and network.members == ["forked"]
+
+
+def test_a_guard_spec_must_be_bound_to_a_network_at_fork():
+    """#1410 review S3: a joined launch's guard spec starts unbound and is bound once, to an int."""
+    spec = {"netns_inode": process_isolation.NETNS_UNBOUND}
+    argv = ["bwrap", "-c", process_isolation.GUARD_SOURCE, json.dumps(spec), "target"]
+    bound = process_isolation.bind_guard_network(argv, 4026531840)
+    assert json.loads(bound[3])["netns_inode"] == 4026531840 and bound[4] == "target"
+    with pytest.raises(ValueError):
+        process_isolation.bind_guard_network(bound, 4026531841)
+    assert 'os.stat("/proc/self/ns/net").st_ino' in process_isolation.GUARD_SOURCE
+
+
+def test_namespace_exhaustion_is_not_reported_as_a_denial():
+    """#1410 review N4: ENOSPC (the user-namespace limit) gets its own reason, so it is diagnosable."""
+    classify = process_isolation.classify_startup_failure
+    assert classify("bwrap: Creating new namespace failed: No space left on device") == "namespace_limit_reached"
+    assert classify("bwrap: Creating new namespace failed: Operation not permitted") == "userns_denied"
+    assert classify("bwrap: No permissions to create new namespace, likely because ...") == "userns_denied"
+    assert "max_user_namespaces" in process_isolation.blocked("namespace_limit_reached").args[0]
+
+
+def test_a_failed_anchor_is_stopped_before_its_diagnostic_is_read(tmp_path):
+    """#1410 review N1: an anchor whose report lacked a field may still run; it is killed before
+    the wait, so the launcher thread never waits on a live anchor."""
+    calls = []
+
+    class Anchor:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            calls.append("kill")
+            self.returncode = -9
+
+        def wait(self):
+            assert self.returncode is not None, "waited on a live anchor"
+            calls.append("wait")
+            return self.returncode
+
+    stderr = tmp_path / "stderr"
+    stderr.write_text("bwrap: something\n")
+    fd = os.open(stderr, os.O_RDONLY)
+    try:
+        assert process_isolation._anchor_diagnostic(Anchor(), fd) == "bwrap: something"
+    finally:
+        os.close(fd)
+    assert calls == ["kill", "wait"]

@@ -29,6 +29,7 @@ const sidebars: SidebarsConfig = {
             'decisions/dsh-style-plugin-structure',
             'decisions/no-local-cost-limits',
             'decisions/agent-process-sandbox',
+            'decisions/agent-session-network',
           ],
         },
         'docs-contract',

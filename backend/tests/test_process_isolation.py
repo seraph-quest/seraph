@@ -209,6 +209,58 @@ def test_absent_protected_names_cannot_be_created_and_the_host_stays_clean(works
     assert not any((workspace / name).exists() for name in ABSENT_PROTECTED)
 
 
+# #1216: files the runtime reads as its own configuration. A script the agent
+# writes and runs must neither create nor change them, present or absent.
+RUNTIME_OWNED_CONFIG = ("composition.patch.json", "mcp-servers.json")
+
+
+def test_runtime_owned_config_is_denied_in_the_sandbox_view_policy(tmp_path, monkeypatch):
+    """Host-independent half of #1216: the view the sandbox builds denies both files."""
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    _root, protected, access_for = process_tools_module._sandbox_view_policy()
+    entries = dict(protected)
+    for name in RUNTIME_OWNED_CONFIG:
+        assert entries[name] == process_isolation.DENIED
+        for spelling in (name, name.upper(), name.title()):
+            assert access_for(spelling) == process_isolation.DENIED, spelling
+
+
+@pytest.mark.parametrize("present", (True, False), ids=("present", "absent"))
+@pytest.mark.parametrize("target", RUNTIME_OWNED_CONFIG)
+def test_agent_scripts_cannot_create_or_change_runtime_owned_config(workspace, target, present):
+    if present:
+        (workspace / target).write_text('{"operator": "owned"}\n')
+    before = _snapshot(workspace)
+    outcome = _channels(workspace, target)
+    created = _python(workspace, f"""
+        import os
+        try:
+            os.close(os.open({target!r}, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644))
+            print("written")
+        except OSError as exc:
+            print(exc.errno)
+    """)
+    assert created["exit_code"] == 0, created
+    assert created["stdout"].strip() != "written"
+    # Present or absent, the name is a mode-0000 placeholder in the view.
+    assert outcome["read"] == "refused:EACCES"
+    assert all(value.startswith("refused") for value in outcome.values()), outcome
+    if "node" in process_tools_module._sandbox_runtime()[1]:
+        (workspace / "work" / "config_probe.js").write_text(
+            f"try {{ require('fs').writeFileSync({target!r}, '{{}}'); console.log('written'); }}"
+            " catch (error) { console.log(error.code); }\n"
+        )
+        node = process_runtime_manager.run_command(command="node", args_json='["work/config_probe.js"]',
+                                                   cwd="", timeout_seconds=30)
+        assert node["exit_code"] == 0, node
+        assert node["stdout"].strip() in {"EACCES", "EROFS"}, node
+    assert _snapshot(workspace) == before
+    if present:
+        assert (workspace / target).read_text() == '{"operator": "owned"}\n'
+    else:
+        assert not (workspace / target).exists()
+
+
 def test_node_scripts_are_held_to_the_same_view(workspace):
     if "node" not in process_tools_module._sandbox_runtime()[1]:
         pytest.skip("node is not installed on this host")

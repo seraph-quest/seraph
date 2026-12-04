@@ -608,6 +608,12 @@ OWNERS = (*OWNERS,
         f"{_LS}github_seam.begin]": "lifespan_step",
         f"{_LS}github_seam.attach]": "lifespan_step",
         f"{_LS}github_seam.detach]": "lifespan_step"}),
+    # #1309 (ADR-036 §5): the connector SDK seam. Slice 1 has no provider and
+    # admits nothing; only its lifespan steps exist (``runtime_plugins.connectors_seam``).
+    *_owned("seraph.connectors.v1", _CAP, {
+        f"{_LS}connectors_seam.begin]": "lifespan_step",
+        f"{_LS}connectors_seam.attach]": "lifespan_step",
+        f"{_LS}connectors_seam.detach]": "lifespan_step"}),
 )
 
 GAPS: tuple[Gap, ...] = (

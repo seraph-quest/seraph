@@ -71,6 +71,8 @@ MAIL_DOMAIN = "seraph.mail.v1"
 CALENDAR_DOMAIN = "seraph.calendar.v1"
 # #1335: the GitHub execution capability seam.
 GITHUB_DOMAIN = "seraph.github.v1"
+# #1309: the connector SDK seam (slice 1: the domain row, manifests and composition checks only).
+CONNECTORS_DOMAIN = "seraph.connectors.v1"
 # The optional adapter interfaces (#1209, design #1026 §2): the observer
 # (``seraph-edge``) and channel (``seraph-channels``) interfaces. Both are
 # ``required: false``: a failure degrades only their adapters, never the tree
@@ -92,6 +94,7 @@ OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     MAIL_DOMAIN: "1333",
     CALENDAR_DOMAIN: "1334",
     GITHUB_DOMAIN: "1335",
+    CONNECTORS_DOMAIN: "1309",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
@@ -103,7 +106,8 @@ CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                            EXTERNAL_ADAPTERS_DOMAIN,  # #1331
                            MAIL_DOMAIN,  # #1333
                            CALENDAR_DOMAIN,  # #1334
-                           GITHUB_DOMAIN)  # #1335
+                           GITHUB_DOMAIN,  # #1335
+                           CONNECTORS_DOMAIN)  # #1309
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts

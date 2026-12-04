@@ -573,7 +573,7 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
 
 
 async def _capability_runtime_or_unavailable() -> dict:
-    """Capability seam activation (#1327, #1330, #1331, #1333, #1334, #1335); never fails the status read."""
+    """Capability seam activation (#1327, #1330, #1331, #1333, #1334, #1335, #1309); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
@@ -583,6 +583,7 @@ async def _capability_runtime_or_unavailable() -> dict:
         from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
         from src.runtime_plugins.calendar_seam import calendar_seam  # noqa: F401 - registers the seam (#1334)
         from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam (#1335)
+        from src.runtime_plugins.connectors_seam import connectors_seam  # noqa: F401 - registers the seam (#1309)
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -977,6 +978,9 @@ async def _lifespan_services(app: FastAPI):
                 # read and follow-through issue or comment publication.
                 from src.runtime_plugins.github_seam import github_seam
                 github_seam.begin()
+                # #1309: the connector SDK seam (no provider and no admission yet).
+                from src.runtime_plugins.connectors_seam import connectors_seam
+                connectors_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -1115,6 +1119,16 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("GitHub capability seam unavailable")
+                    try:
+                        # #1309: the connector SDK seam, last of the capability seams.
+                        seam_status = await connectors_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Connectors capability seam unavailable")
                     # #1360: the initial observer context refresh runs once the adapter gate and
                     # every capability seam have attached, so seraph.observer.v1 (and, for the
                     # calendar context source, seraph.calendar.v1) decide it; it is never
@@ -1170,10 +1184,14 @@ async def _lifespan_services(app: FastAPI):
                 try:
                     await calendar_seam.detach()
                 finally:
-                    # #1335: the GitHub seam, attached last, is detached last of the
-                    # capability seams; it closes new admission only.
+                    # #1335: the GitHub seam; it closes new admission only.
                     from src.runtime_plugins.github_seam import github_seam
-                    await github_seam.detach()
+                    try:
+                        await github_seam.detach()
+                    finally:
+                        # #1309: the connector SDK seam, attached last, is detached last.
+                        from src.runtime_plugins.connectors_seam import connectors_seam
+                        await connectors_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection

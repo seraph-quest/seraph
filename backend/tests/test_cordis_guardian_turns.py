@@ -568,12 +568,13 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
                                                      "seraph.external-adapters.v1",  # #1331 seam
                                                      "seraph.mail.v1",  # #1333 seam
                                                      "seraph.calendar.v1",  # #1334 seam
-                                                     "seraph.github.v1"]  # #1335 seam
+                                                     "seraph.github.v1",  # #1335 seam
+                                                     "seraph.connectors.v1"]  # #1309 seam
     # Every turn binds the presets, so every later turn domain waits for them.
     assert all(PRESETS_DOMAIN in entry.prerequisites for entry in manifest[1:5])
     assert [entry.prerequisites for entry in manifest[5:]] == [(), ("seraph.scheduler.v1",), (),
                                                                 ("seraph.settings.v1",), ("seraph.http.v1",), (), (), (), (),
-                                                                (), (), (), (), (), ()]  # #1328, #1331, #1333, #1334, #1335
+                                                                (), (), (), (), (), (), ()]  # #1328, #1331, #1333, #1334, #1335, #1309
     async with research_host(durable_job_repository) as host:
         loop_epoch = await cutover_agent_loop(host)
         async with get_session() as db:

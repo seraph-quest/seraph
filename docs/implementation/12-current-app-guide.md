@@ -2660,17 +2660,209 @@ only), and the follow-through cancel, capacity close and reconcile
 limitation `github_capability_unavailable` and reads stored rows.
 
 **Activation** is the shared seam's: no provider hook, closed by
-`github_seam.begin()` at the lifespan's start (after every other seam's
-`begin()`), attached last of the capability seams (after the #1334 calendar
-seam) under the booted profile's bundles, refreshed on an operator transition,
-and detached last in the services' outer shutdown step (after the MCP, mail
-and calendar seams, nested so each one still detaches if an earlier one fails). The optional-domain order is browser, observer,
-channels, documents, sandbox, repository, external-adapters, mail, calendar,
-github. The boot cutover never moves it
+`github_seam.begin()` at the lifespan's start (after every earlier seam's
+`begin()`), attached after the #1334 calendar seam (only the #1309 connectors
+seam follows) under the booted profile's bundles, refreshed on an operator
+transition, and detached in the services' outer shutdown step after the MCP,
+mail and calendar seams (nested so each one still detaches if an earlier one
+fails; the #1309 connectors seam detaches after it). The optional-domain order
+is browser, observer, channels, documents, sandbox, repository,
+external-adapters, mail, calendar, github, connectors. The boot cutover never moves it
 (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
 (`runtime/cordis/src/plugins/github`, service `seraphGitHub`) is readiness-only
 and `required: false`. Authority stays with `seraph-trust`: consent, grants,
 exact approvals, the durable job ledger and the audit trail are unchanged.
+
+### Connector SDK seam (#1309)
+
+ADR-036 §5, design on
+[#1309](https://github.com/seraph-quest/seraph/issues/1309). Slice 1 adds only
+the service definition and its composition checks; it reviews no connector
+provider, gates no route and changes nothing for the operator.
+
+- **Domain row:** `seraph.connectors.v1`, an optional `seraph-capabilities`
+  capability seam added by the additive optional-domain rule
+  (`introduced_by: "1309"`, last in the optional order, after github). One
+  `CapabilitySeam` in `runtime_plugins/connectors_seam.py` with no route
+  prefixes; `available()` is what a later admission check will use. It is
+  begun, attached and detached last of the capability seams and never moved by
+  the boot cutover (`cutover.OPERATOR_ONLY_DOMAINS`).
+- **Cordis plugin:** `runtime/cordis/src/plugins/connectors` (service
+  `seraphConnectors`), readiness-only and `required: false`. Its closed config
+  is `{"providers": {<connector id>: <sha256 of its manifest>}}`; the reviewed
+  profile composes `{}`.
+- **Manifest:** `src/connectors/manifest.py` validates the closed
+  `seraph-connector-manifest.v1` schema: closed auth kinds (`local_cli` only for
+  `github`), every capability scope declared and every declared scope and
+  auth method used, exact HTTPS egress host names (no wildcard, no IP literal
+  in any notation since the top-level label must start with a letter, no
+  `localhost`), free text without control, format or bidi-override
+  characters, a closed data-class vocabulary
+  (declared and used), closed grant selectors, and every send or write declares
+  `effect: external_write`, `approval: exact`, `at_most_once: true` and a
+  `readback` naming an `effect_readback` read. A manifest grants nothing.
+  Reviewed manifest files live in the Cordis package (`connectors/<id>.json`,
+  listed in `EXTRA_PLUGIN_FILES`), so the build receipt and the plugin digest
+  cover them. `CONNECTOR_PROVIDERS` (mirrored in `contracts/connectors.ts`) is
+  the closed reviewed registry; it is empty in slice 1.
+- **Before boot:** `composition.validate_profile` refuses an unreviewed
+  provider (`unknown connector provider`) and blocks a composed connector whose
+  manifest is missing or outside the reviewed build files
+  (`connector_manifest_missing`), breaks the schema
+  (`connector_manifest_invalid`) or no longer matches its pinned digest
+  (`connector_manifest_changed`). `profiles.compose_profile` accepts the patch
+  row `seraph.connectors.v1#provider_<id>` (boolean, no env base layer) only for
+  a reviewed connector that `profile.json` composes with a pinned digest. It
+  refuses a row for an unreviewed connector with `connector_manifest_missing`,
+  and one for a reviewed but uncomposed connector with
+  `connector_provider_not_composed`, each with the row id.
+- **Dump:** `./manage.sh -e dev composition dump` and
+  `/api/runtime/composition/dump` carry a `connectors` block: id, manifest
+  digest, the manifest state (the dump re-checks the pinned digest: `valid`,
+  `changed`, `invalid` or `missing`, names shown only when `valid`), enabled
+  and the layer that set it, capability ids, scopes and data classes. It never
+  carries a connection id, account, vault key or token.
+
+Slice 2 adds connections, the credential handle, connect and Disconnect, as
+backend owners only. No provider is reviewed, no route or UI calls them, and
+the existing Gmail, Calendar, GitHub and Forgejo connections are untouched, so
+nothing changes for the operator yet.
+
+- **Connection rows:** `ConnectorConnection` (`connector_connections`, owned by
+  `seraph.connections.v1`, created additively by `init_db`'s `create_all`)
+  holds references only: connector, manifest digest, auth method, account
+  label, the scopes the provider granted, the vault key prefix
+  (`connector/<connector_id>/<connection_id>`), a credential fingerprint, state
+  (`preparing`, `ready`, `revoking`, `revoked`, `needs_reconnect`) and
+  revision. Tokens and the PKCE code verifier live only in the vault.
+  `connectors.connections.project` (and `ConnectionDirectory`) is the only
+  projection; it never carries the vault key, fingerprint or login digest.
+- **Binding:** `connectors.sdk.resolve_binding` builds a connector's
+  binding from the booted composition only: reviewed, pinned by the booted
+  profile, turned on (its `provider_<id>` row, else its reviewed default) and
+  its manifest still matching the pinned digest. Disconnect resolves without
+  the "turned on" check.
+- **Connect (PKCE, S256):** `begin_connect` writes a `preparing` row bound to
+  the operator session with only the sha256 of the one-time `state` value,
+  stores the verifier in the vault and returns the authorize URL; it contacts
+  nothing. `finish_connect` consumes the login once in one writer
+  transaction whose last step is the connectors seam check
+  (`connectors_seam.evaluate()`); a refusal consumes nothing and is recorded
+  under `background_job_status` key `connector:<connector_id>` (source
+  `capability_seam`). It then makes one token request, stores the tokens in
+  the vault and marks the row `ready` after re-checking it. The login has no
+  timer: it ends by use, `cancel_connect` or Disconnect. OAuth endpoint hosts
+  must be the manifest's `authorize_host`/`token_host`; a revoke URL only when
+  `revoke.supported`. The callback must be HTTPS (plain HTTP only on a
+  loopback host), and the finish must name the same callback the login
+  started with (`connector_redirect_mismatch`, nothing consumed).
+- **Credential handle:** `connectors.credentials.CredentialHandle` is what a
+  provider gets; it never exposes a vault key or token. Each `send` refuses
+  any host outside the manifest `egress`, then re-checks the connection
+  (`ready`, expected revision, manifest digest) and reads the credential in
+  the same writer transaction (`BEGIN IMMEDIATE`; `VaultRepository.read_in`,
+  which writes the vault access event in that transaction) before the one
+  contact, so Disconnect's first commit lands wholly before or after an
+  admission. A transport never follows redirects (a 3xx is returned as is),
+  and signed headers never appear in a `repr`. A token is refreshed only when
+  the provider's own `expires_in` has passed; a refused refresh sets
+  `needs_reconnect`, unless another refresh rotated the credential first (the
+  row's fingerprint or expiry moved, or the vault's refresh token is no
+  longer the one this call sent), in which case this call re-admits once from
+  the vault without asking the provider again. Refreshes of one connection are
+  serialised in-process (a per-connection `asyncio.Lock`, held only while in
+  use; a waiter re-admits and refreshes only if still due). There is no
+  background refresh.
+- **Disconnect:** one writer transaction moves the row to `revoking`
+  (revision + 1) with audit `connector_connection_revoked`; from that commit
+  the next call of any handle, including the next page of a read in
+  progress, refuses with `connector_credential_revoked` before contact. Then
+  every vault key under the connection is deleted, the provider is asked once
+  to revoke when the manifest supports it (a failure, or a resumed Disconnect
+  that no longer has the key, is reported in plain words), and the row ends
+  `revoked` with audit
+  `connector_connection_revoke_completed`. Calling Disconnect again on a
+  revoked connection deletes any key still under it. `adopt_result` persists a read's
+  result only while the connection is still `ready` at the admitted revision,
+  else drops and purges it. Slice 3 adds grant revocation (step 1) and the
+  evidence purge (step 3) below.
+- `profiles.composed_connectors()` now reads the booted, validated
+  composition (`ComposedProfile.connectors`) instead of re-reading
+  `profile.json`; `compose_profile` reads and validates the pins once
+  (`reviewed_connector_pins`). The manifest validator also refuses the
+  multicast-DNS `local` top-level label.
+
+Slice 3 adds read grants, the read runner and connector evidence, as backend
+owners only (fakes only; no provider is reviewed, no route or UI calls them).
+
+- **Grants:** `ConnectorGrant` (`connector_grants`, owned by
+  `seraph.authority.v1`, `connectors.grants`) names one `kind: read`
+  capability of one connection at its current revision, the selector values
+  the operator picked and the "may send this text to the NEAR model" tick. A
+  grant must name a value for every selector its capability declares (item
+  selectors as distinct provider ids, `how_far_back` as whole days), so it can
+  never mean "all"; it needs the capability's scopes when the provider
+  reported its granted scopes. **No expiry**: it ends by `revoke_grant`, by
+  Disconnect (every active grant of the connection is revoked in Disconnect's
+  first transaction, counted in its audit row as `grants_revoked`) or when the
+  connection revision moves. Creating and revoking are audited
+  (`connector_grant_created`, `connector_grant_revoked`) and never seam-gated.
+- **Read runner:** `connectors.runner.run_read` admits one durable job
+  (`connector_read_v1`) through `durable_job_repository.admit_job`. Its
+  `admission_authority_check` runs inside the admitting writer transaction:
+  the composed binding (turned on, manifest unchanged), the connection
+  (`ready`, expected revision, manifest digest), the grant (active, expected
+  revision, this connection revision and capability), the requested selectors
+  (a subset of the grant's), and, as the last step, the connectors seam
+  (`connectors_seam.evaluate()`). Every refusal leaves no job, lease, session
+  placeholder, evidence or contact; a seam refusal is recorded
+  (`connector:<connector_id>`, source `capability_seam`). An exact replay of
+  the same request key is answered from the ledger with no contact. The
+  provider's `read` gets a `ReadContext` (grant snapshot, selectors, clock,
+  credential handle). Before each provider call the handle renews the job
+  lease and re-checks the grant next to the connection in its writer
+  transaction, so a grant revoke or Disconnect stops the next page. Past
+  admission the seam is not asked again.
+- **Fence, not wall clock:** `connector_read_v1` is in the job runtime's
+  `FENCED_LEASE_JOB_KINDS`. Its owner renews through `renew_fenced_lease`,
+  which re-takes an expired lease while the job is still `running` under the
+  same owner and fencing token, before every provider call, the adoption and
+  the final transition. A slow provider therefore never drops a result. Boot
+  recovery or another claim moves the fence, and the reader then stops before
+  its next write (`connector_read_lease_lost`); the taker settles the job. The
+  lease stays crash detection only. Every dropped result ends the job in a
+  terminal state. Other job kinds keep their lease rules.
+- **Evidence:** a read capability with `evidence` in its manifest stores its
+  items as `ConnectorEvidence` (`connector_evidence`, `connectors.evidence`):
+  exactly the manifest's provenance fields, the dedupe digest (unique per
+  connection and capability, so re-reading adds no row), the data class, an
+  HMAC of the text and the text, both under a per-connection data key kept in
+  the vault under the connection's prefix (`evidence_key`). An item whose
+  provenance names a selector dimension (for example its `channel`) must be
+  inside the selectors the read was admitted for, else the whole result is
+  refused (`how_far_back` is applied by the provider and not yet checked from
+  provenance). A read of content (evidence, or a body-type data class) must
+  declare an item selector in its manifest (`read_item_selector_required`).
+  Rows are
+  written only inside the job ledger's readback writer transaction
+  (`record_readback`'s `readback_authority_check`), which re-checks the lease,
+  connection and grant; a change since admission drops the result and fails
+  the job with the refusal code. A capability without `evidence` returns its
+  items to the caller and stores none.
+- **Disconnect purges evidence text** (design question 14): step 2 deletes
+  the connection's evidence data key with its other vault keys
+  (crypto-shredding: ciphertext left in SQLite free pages or the WAL can no
+  longer be read and the HMAC digests can no longer be confirmed); step 3
+  sets `body_cipher` to NULL and `purged_at` on every evidence row of the
+  connection; provenance and digests stay (`evidence_purged` in the
+  completion audit). A resumed or repeated Disconnect purges again.
+- **Vault access log:** the credential handle records its access-token read
+  once per handle, that is once per admitted read job (its first page), not
+  once per page (`VaultRepository.read_in(..., audit=False)` for later
+  pages; a missing secret is always recorded). Every page still re-checks the
+  rows.
+
+The send path, routes and the Accounts card are later slices.
 
 ### Scheduler and dispatcher lifecycle (#1025)
 

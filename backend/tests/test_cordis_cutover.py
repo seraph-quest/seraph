@@ -41,7 +41,8 @@ OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.
                      "seraph.external-adapters.v1",  # #1331 capability seam, operator-only too
                      "seraph.mail.v1",  # #1333 capability seam, operator-only too
                      "seraph.calendar.v1",  # #1334 capability seam, operator-only too
-                     "seraph.github.v1"]  # #1335 capability seam, operator-only too
+                     "seraph.github.v1",  # #1335 capability seam, operator-only too
+                     "seraph.connectors.v1"]  # #1309 capability seam, operator-only too
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 

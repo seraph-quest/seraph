@@ -256,7 +256,7 @@ object, as before.
 - **Host report.** `process_tools.process_sandbox_report()` returns the
   posture as data (`status` is `ready` or the typed code, with the remedy)
   and never refuses or raises. Readers that must not block, such as the
-  native host production preflight planned in #1138, use it.
+  native host production preflight (#1138), use it.
 - **Approval binding.** The approval context binds the posture digest
   (`process_isolation_posture_sha256`), so a posture change invalidates
   earlier approvals. At launch, the manager compares the consumed approval's
@@ -267,10 +267,14 @@ object, as before.
 ### Deployment posture
 
 **The native host is the primary and recommended runtime for agent
-commands.** Run Seraph on the host (`./manage.sh -e dev local up`, or the
-native host production mode planned in
-[#1138](https://github.com/seraph-quest/seraph/issues/1138)) to use
-`run_command` and `start_process`.
+commands.** Run Seraph on the host to use `run_command` and `start_process`:
+`./manage.sh -e dev local up` for development, and for production the native
+host install `./manage.sh -e prod host up`
+([#1138](https://github.com/seraph-quest/seraph/issues/1138)), which is the
+recommended production path. It runs the backend on loopback behind the
+operator's HTTPS ingress, and its preflight reports this sandbox's posture
+(`degraded` with the typed reason when it is unavailable) without refusing
+to start. See the [Current App Guide](../12-current-app-guide.md#native-host-production-1138).
 
 **Docker is supported without agent command tools.** Inside a container
 (detected from `/.dockerenv`, `/run/.containerenv`, the `container` or

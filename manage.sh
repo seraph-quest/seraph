@@ -20,6 +20,7 @@
 #   ./manage.sh -e dev local accounting-rebind --from-root /prior/root --confirm - Rebind local accounting after a workspace root move (stack stopped).
 #   ./manage.sh -e dev cordis status|build|probe [--node /absolute/node] - Reviewed Cordis host (goal research).
 #   ./manage.sh -e dev composition dump [--node /absolute/node] - Read-only, secret-free composition dump.
+#   ./manage.sh -e prod host build|preflight|up|run|down|status|logs|unit - Native host production (#1138).
 #   ./manage.sh -e prod health --format json - Emit a redacted Epic #736 health receipt.
 #   ./manage.sh -e [dev|prod] daemon start|stop|status|logs - Manage screen daemon.
 #   ./manage.sh -e [dev|prod] proxy start|stop|status|logs  - Manage stdio MCP proxy.
@@ -80,6 +81,9 @@ function display_help() {
     echo "          Local workspace lifecycle: identity, workspace-status, accounting-rebind --from-root <prior root> --confirm."
     echo "  cordis  Reviewed lifecycle host: status, build, probe; optional --node /absolute/node. No dependency installation."
     echo "  composition dump  Read-only, secret-free dump of the profile, bundles, patch rows, domain owners, epochs, digests and pins (dev only)."
+    echo "  host    Native host production (prod only, recommended): build, preflight [--format json], up, run,"
+    echo "          down [--force], status, logs, unit. Loopback backend behind your HTTPS ingress; agent"
+    echo "          commands run in the bubblewrap sandbox. Only 'host build' installs anything."
     echo "  health  Emit the redacted Epic #736 health receipt (prod only)."
     echo "  daemon  Manage screen daemon: start, stop, status, logs."
     echo "  proxy   Manage stdio-to-HTTP MCP proxy: start, stop, status, logs."
@@ -99,6 +103,10 @@ function display_help() {
     echo "  $PROG_NAME -e dev proxy start"
     echo "  $PROG_NAME -e dev proxy status"
     echo "  $PROG_NAME -e dev proxy logs"
+    echo "  $PROG_NAME -e prod host build"
+    echo "  $PROG_NAME -e prod host up"
+    echo "  $PROG_NAME -e prod host status"
+    echo "  $PROG_NAME -e prod host down"
     echo "  $PROG_NAME -e prod backup"
     echo "  $PROG_NAME -e prod restore --archive <archive> --confirm"
     echo "  $PROG_NAME -e prod status"
@@ -681,6 +689,381 @@ function refresh_production_bind_identity() {
     echo "Production bind identity refreshed for managed startup."
 }
 
+# --- Native host production (#1138) ---
+# `./manage.sh -e prod host ...` runs the production backend on this host
+# instead of in Docker, so agent commands get the bubblewrap process sandbox
+# (ADR-038). One managed process: uvicorn on 127.0.0.1 behind the operator's
+# own HTTPS ingress on the same host. It serves the built cockpit itself.
+# Only `host build` installs anything. No step waits on a clock: `up` waits
+# for /health or for the process to exit, `down` waits for the process to exit.
+HOST_BACKEND_PID_FILE="$PID_DIR/seraph-host-backend.pid"
+HOST_BACKEND_LOG_FILE="$LOG_DIR/seraph-host-backend.log"
+HOST_VENV_PYTHON="$SCRIPT_DIR/backend/.venv/bin/python"
+HOST_FRONTEND_DIST="$SCRIPT_DIR/frontend/dist"
+HOST_UNIT_NAME="seraph-host.service"
+HOST_LOOPBACK_TRUST="127.0.0.1,::1"
+
+# The backend's own interpreter once `host build` made it, else python3.
+function host_python() {
+    if [ -x "$HOST_VENV_PYTHON" ]; then
+        printf '%s\n' "$HOST_VENV_PYTHON"
+    else
+        command -v python3
+    fi
+}
+
+function host_usage() {
+    echo "Use: $PROG_NAME -e prod host build|preflight [--format json]|up|run|down [--force]|status|logs|unit"
+}
+
+function reject_non_prod_host() {
+    if [ "$ENV" != "prod" ]; then
+        echo "Error: '$PROG_NAME -e $ENV host' is production-only; for development use '$PROG_NAME -e dev local up'." >&2
+        return 1
+    fi
+    return 0
+}
+
+# Absolute path for a configured (possibly repo-relative) production path.
+function host_absolute_path() {
+    local raw="$1"
+    if [[ "$raw" == /* ]]; then
+        printf '%s\n' "$raw"
+    else
+        printf '%s\n' "$SCRIPT_DIR/${raw#./}"
+    fi
+}
+
+function host_backend_port() {
+    printf '%s\n' "${PROD_HOST_BACKEND_PORT:-8003}"
+}
+
+# The keys the env file defines (names only; values come from the sourced file).
+function host_env_file_keys() {
+    grep -oE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" \
+        | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/=$//' | awk '!seen[$0]++'
+}
+
+# Builds HOST_BACKEND_ENV, the complete environment of the backend (and of its
+# preflight): a small base, the keys .env.prod defines, then fixed overrides
+# that mirror docker-compose.prod.yaml's `environment:` block. Nothing else
+# from the operator's shell reaches the backend (`env -i`). Never printed.
+function host_backend_env() {
+    local data_path logs_path port name
+    data_path="$(host_absolute_path "${BACKEND_DATA_PATH_PROD:-./docker-data/prod/backend/data}")"
+    logs_path="$(host_absolute_path "${BACKEND_LOGS_PATH_PROD:-./docker-data/prod/backend/logs}")"
+    port="$(host_backend_port)"
+    HOST_BACKEND_ENV=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
+    [ -n "${TZ:-}" ] && HOST_BACKEND_ENV+=("TZ=$TZ")
+    while IFS= read -r name; do
+        case "$name" in
+            # Loader and interpreter injection, and the base set above, never come from the env file.
+            PATH|HOME|USER|LANG|TZ|ENV|BASH_ENV|IFS|LD_*|DYLD_*|PYTHON*) continue ;;
+        esac
+        HOST_BACKEND_ENV+=("$name=${!name-}")
+    done < <(host_env_file_keys)
+    HOST_BACKEND_ENV+=(
+        "DEPLOYMENT_ENVIRONMENT=production"
+        "BACKEND_DATA_PATH_PROD=$data_path"
+        "WORKSPACE_DIR=$data_path"
+        "BACKEND_LOGS_PATH_PROD=$logs_path"
+        "LLM_LOG_DIR=$logs_path"
+        "SERAPH_WORKSPACE_LIFECYCLE_PATH=${SERAPH_WORKSPACE_LIFECYCLE_PATH:-}"
+        "SERAPH_PRODUCTION_BIND_IDENTITY=${SERAPH_PRODUCTION_BIND_IDENTITY:-}"
+        # Retired-route pins, kept identical to Compose (ADR-035; #1398).
+        "LLM_API_BASE=https://openrouter.ai/api/v1"
+        "OPENROUTER_PROVIDER_ONLY=true"
+        "OPENROUTER_ALLOW_FALLBACKS=false"
+        # No local inference or VLM endpoint, as in Compose.
+        "LOCAL_LLM_API_BASE="
+        "SERAPH_VLM_BASE_URL="
+        "SERAPH_VLM_BACKEND_URL="
+        "SERAPH_VLM_MODE="
+        # Native host: loopback listener, loopback-only proxy trust, no dotenv.
+        "BACKEND_BIND_HOST=127.0.0.1"
+        "OPERATOR_AUTH_TRUSTED_PROXY_IPS=$HOST_LOOPBACK_TRUST"
+        "FORWARDED_ALLOW_IPS=$HOST_LOOPBACK_TRUST"
+        "SERAPH_SETTINGS_ENV_FILE="
+        "SERAPH_HOST_MODE=native"
+        "SERAPH_FRONTEND_DIST=$HOST_FRONTEND_DIST"
+        "PROD_HOST_BACKEND_PORT=$port"
+        "SERAPH_HOST_SERVICE=backend"
+    )
+}
+
+# The one place the server command line is decided (#1210 replaces it with
+# its bootstrap entry). Fixed loopback bind, one worker, forwarded headers
+# trusted from loopback only, no --reload.
+function host_backend_argv() {
+    HOST_BACKEND_ARGV=(
+        "$HOST_VENV_PYTHON" -B -m uvicorn src.app:create_app --factory
+        --host 127.0.0.1 --port "$(host_backend_port)"
+        --workers 1 --no-server-header
+        --proxy-headers --forwarded-allow-ips "$HOST_LOOPBACK_TRUST"
+    )
+}
+
+function host_backend_running() {
+    pid_is_running "$HOST_BACKEND_PID_FILE" "src.app:create_app"
+}
+
+function host_inside_container() {
+    [ -f /.dockerenv ] || [ -f /run/.containerenv ] || [ -n "${container:-}" ] || [ -n "${KUBERNETES_SERVICE_HOST:-}" ]
+}
+
+function host_compose_backend_running() {
+    command -v docker >/dev/null 2>&1 || return 1
+    [ "$(docker inspect -f '{{.State.Running}}' backend-prod 2>/dev/null)" = "true" ]
+}
+
+function host_unit_active() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl --user is-active --quiet "$HOST_UNIT_NAME" 2>/dev/null
+}
+
+function host_refuse_when_unit_active() {
+    local verb="$1"
+    if host_unit_active; then
+        echo "Error: the systemd user unit $HOST_UNIT_NAME is active; use 'systemctl --user $verb $HOST_UNIT_NAME' so a manual $verb is not undone by its restart policy." >&2
+        return 1
+    fi
+    return 0
+}
+
+function host_require_venv() {
+    if [ ! -x "$HOST_VENV_PYTHON" ]; then
+        echo "Error: $HOST_VENV_PYTHON is missing; run '$PROG_NAME -e prod host build' first." >&2
+        return 1
+    fi
+}
+
+# Runs production_preflight.py with exactly the backend's environment.
+function host_run_preflight() {
+    host_require_venv || return 1
+    host_backend_env
+    (cd "$SCRIPT_DIR/backend" && env -i "${HOST_BACKEND_ENV[@]}" "$HOST_VENV_PYTHON" -B production_preflight.py "$@")
+}
+
+function host_start_checks() {
+    if host_inside_container; then
+        echo "Error: native host mode refuses to run inside a container; use '$PROG_NAME -e prod up -d'." >&2
+        return 1
+    fi
+    if host_compose_backend_running; then
+        echo "Error: the Compose backend-prod container is running; stop it with '$PROG_NAME -e prod down' first." >&2
+        return 1
+    fi
+    refresh_production_bind_identity || return 1
+    echo "Running the native production preflight ..."
+    if ! host_run_preflight --format text; then
+        echo "Error: the native production preflight failed; nothing was started." >&2
+        return 1
+    fi
+}
+
+function host_print_origins() {
+    echo "Loopback upstream for your HTTPS ingress: http://127.0.0.1:$(host_backend_port)"
+    echo "Configured HTTPS origin(s): ${OPERATOR_AUTH_ALLOWED_ORIGINS:-none}"
+}
+
+function host_up() {
+    reject_non_prod_host || return 1
+    host_refuse_when_unit_active start || return 1
+    ensure_runtime_dirs
+    if host_backend_running; then
+        echo "Native production backend already running (PID $(cat "$HOST_BACKEND_PID_FILE"))"
+        return 0
+    fi
+    host_start_checks || return 1
+    require_free_port "$(host_backend_port)" "Native production backend"
+    host_backend_env
+    host_backend_argv
+    echo "Starting the native production backend on http://127.0.0.1:$(host_backend_port) ..."
+    (cd "$SCRIPT_DIR/backend" && exec nohup env -i "${HOST_BACKEND_ENV[@]}" "${HOST_BACKEND_ARGV[@]}") \
+        </dev/null >>"$HOST_BACKEND_LOG_FILE" 2>&1 &
+    local pid=$!
+    echo "$pid" >"$HOST_BACKEND_PID_FILE"
+    disown "$pid" 2>/dev/null || true
+    host_wait_ready "$pid" || return 1
+    echo "Native production backend started (PID $pid), logging to $HOST_BACKEND_LOG_FILE"
+    host_print_origins
+    if [ "${DAEMON_ENABLED:-false}" = "true" ]; then
+        start_daemon || echo "Warning: screen daemon did not start; Settings will show daemon offline." >&2
+    fi
+    if [ "${PROXY_ENABLED:-false}" = "true" ]; then
+        start_proxy
+    fi
+}
+
+# Waits for one of two real events: /health answers, or the process exits.
+# The pause between probes only paces polling; it never decides the outcome.
+function host_wait_ready() {
+    local pid="$1"
+    local url="http://127.0.0.1:$(host_backend_port)/health"
+    while kill -0 "$pid" 2>/dev/null; do
+        if curl --fail --silent --max-redirs 0 --output /dev/null "$url"; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "The native production backend exited during startup. Last log lines:" >&2
+    tail -n 60 "$HOST_BACKEND_LOG_FILE" >&2 2>/dev/null || true
+    rm -f "$HOST_BACKEND_PID_FILE"
+    return 1
+}
+
+function host_run() {
+    reject_non_prod_host || return 1
+    ensure_runtime_dirs
+    if host_backend_running; then
+        echo "Error: a managed native production backend is already running (PID $(cat "$HOST_BACKEND_PID_FILE"))." >&2
+        return 1
+    fi
+    host_start_checks || return 1
+    host_backend_env
+    host_backend_argv
+    cd "$SCRIPT_DIR/backend" || return 1
+    exec env -i "${HOST_BACKEND_ENV[@]}" "${HOST_BACKEND_ARGV[@]}"
+}
+
+# SIGTERM to the server only, so the backend's own shutdown stops sandboxed
+# commands and releases the owner lease in order; then wait, with no deadline,
+# for it to exit. --force is the operator's explicit SIGKILL of the tree.
+function host_down() {
+    reject_non_prod_host || return 1
+    local force=false
+    [ "${1:-}" = "--force" ] && force=true
+    host_refuse_when_unit_active stop || return 1
+    if host_backend_running; then
+        local pid
+        pid="$(cat "$HOST_BACKEND_PID_FILE")"
+        if [ "$force" = true ]; then
+            kill_process_tree "$pid" "Native production backend" KILL
+        else
+            echo "Stopping the native production backend (PID $pid); waiting for its shutdown to finish ..."
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+        while kill -0 "$pid" 2>/dev/null; do
+            sleep 1
+        done
+        rm -f "$HOST_BACKEND_PID_FILE"
+        echo "Native production backend stopped"
+    else
+        echo "Native production backend is not running"
+    fi
+    if daemon_is_running; then
+        stop_daemon
+    fi
+    if proxy_is_running; then
+        stop_proxy
+    fi
+    host_report_lease
+}
+
+function host_report_lease() {
+    host_backend_env
+    local receipt status=0
+    receipt="$(env -i "${HOST_BACKEND_ENV[@]}" "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" lease 2>/dev/null)" || status=$?
+    if [ "$status" -eq 0 ]; then
+        echo "Workspace owner lease: free"
+    else
+        echo "Workspace owner lease: held or unavailable ($(printf '%s' "$receipt" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p'))"
+    fi
+    return 0
+}
+
+function host_status() {
+    reject_non_prod_host || return 1
+    local port
+    port="$(host_backend_port)"
+    echo "Environment: prod (native host)"
+    if host_backend_running; then
+        echo "Backend: running (PID $(cat "$HOST_BACKEND_PID_FILE")) -> http://127.0.0.1:$port"
+    else
+        echo "Backend: stopped"
+    fi
+    if curl --fail --silent --max-redirs 0 --output /dev/null "http://127.0.0.1:$port/health"; then
+        echo "Health: ok (http://127.0.0.1:$port/health)"
+    else
+        echo "Health: not answering on 127.0.0.1:$port"
+    fi
+    host_report_lease
+    echo "Build: $("$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" stamp-check 2>/dev/null | sed -n 's/.*"status": "\([a-z]*\)".*/\1/p')"
+    if [ -x "$HOST_VENV_PYTHON" ]; then
+        host_backend_env
+        echo "Agent command sandbox: $( (cd "$SCRIPT_DIR/backend" && env -i "${HOST_BACKEND_ENV[@]}" "$HOST_VENV_PYTHON" -B -c \
+            'from src.tools.process_tools import process_sandbox_report as r; print(r().get("status"))') 2>/dev/null || echo unknown)"
+    else
+        echo "Agent command sandbox: unknown (no backend environment; run host build)"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        echo "systemd user unit $HOST_UNIT_NAME: $(systemctl --user is-active "$HOST_UNIT_NAME" 2>/dev/null || true)"
+    fi
+    host_print_origins
+}
+
+function host_logs() {
+    reject_non_prod_host || return 1
+    ensure_runtime_dirs
+    touch "$HOST_BACKEND_LOG_FILE"
+    tail -f "$HOST_BACKEND_LOG_FILE"
+}
+
+function host_unit() {
+    reject_non_prod_host || return 1
+    if [ "$(uname -s)" != "Linux" ]; then
+        echo "Error: the systemd user unit is Linux-only; a launchd agent for macOS is not provided yet." >&2
+        return 1
+    fi
+    "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" unit
+}
+
+# The only step that installs anything. Builds into this checkout and records
+# a content stamp that `host up` checks; never runs while the backend runs.
+function host_build() {
+    reject_non_prod_host || return 1
+    if host_backend_running; then
+        echo "Error: the native production backend is running; stop it with '$PROG_NAME -e prod host down' before 'host build'." >&2
+        return 1
+    fi
+    local base_env=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
+    echo "Installing the backend environment (uv sync --locked --no-dev) ..."
+    (cd "$SCRIPT_DIR/backend" && env -i "${base_env[@]}" uv sync --locked --no-dev) || return 1
+    echo "Building the cockpit (npm ci && npm run build, VITE_API_URL=/api) ..."
+    (cd "$SCRIPT_DIR/frontend" && env -i "${base_env[@]}" npm ci && env -i "${base_env[@]}" VITE_API_URL=/api npm run build) || return 1
+    echo "Building the reviewed Cordis runtime ..."
+    local node_args=()
+    [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
+    if ! cordis_cli build "${node_args[@]}"; then
+        echo "Warning: the Cordis build did not complete; chat and goal discovery stay blocked with the operator message until it does (see '$PROG_NAME -e prod cordis status')." >&2
+    fi
+    "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
+}
+
+function host_command() {
+    local sub="${1:-}"
+    shift || true
+    case "$sub" in
+        build) host_build ;;
+        preflight)
+            reject_non_prod_host || return 1
+            refresh_production_bind_identity >&2 || return 1
+            host_run_preflight "$@"
+            ;;
+        up) host_up ;;
+        run) host_run ;;
+        down) host_down "$@" ;;
+        status) host_status ;;
+        logs) host_logs ;;
+        unit) host_unit ;;
+        *)
+            echo "Error: unknown host subcommand '$sub'." >&2
+            host_usage >&2
+            return 1
+            ;;
+    esac
+}
+
 # --- Local Stack Functions ---
 function local_backend_is_running() {
     pid_is_running "$LOCAL_BACKEND_PID_FILE"
@@ -693,7 +1076,7 @@ function local_frontend_is_running() {
 function reject_prod_local_stack() {
     if [ "$ENV" = "prod" ]; then
         echo "Error: '$PROG_NAME -e prod local' is unsupported: production authentication requires HTTPS, while the managed local stack is plain HTTP." >&2
-        echo "Use '$PROG_NAME -e prod up -d' behind a configured HTTPS ingress after the production preflight passes." >&2
+        echo "Use '$PROG_NAME -e prod host up' (native host, recommended; agent commands run sandboxed) or '$PROG_NAME -e prod up -d' (Docker, no agent commands until #1135), each behind a configured HTTPS ingress after the production preflight passes." >&2
         return 1
     fi
     return 0
@@ -1168,11 +1551,26 @@ if [ "$COMMAND" = "local" ]; then
     exit "$LOCAL_EXIT_STATUS"
 fi
 
+if [ "$COMMAND" = "host" ]; then
+    HOST_EXIT_STATUS=0
+    host_command "$@" || HOST_EXIT_STATUS=$?
+    exit "$HOST_EXIT_STATUS"
+fi
+
 if [ "$ENV" = "prod" ] && [ "$COMMAND" = "up" ]; then
     refresh_production_bind_identity || exit $?
 fi
 
 if [ "$COMMAND" = "backup" ] || [ "$COMMAND" = "restore" ] || [ "$COMMAND" = "status" ] || [ "$COMMAND" = "identity" ] || [ "$COMMAND" = "rollback" ] || [ "$COMMAND" = "accounting-reconcile" ] || [ "$COMMAND" = "accounting-rebind" ]; then
+    if [ "$ENV" = "prod" ] && [ "$COMMAND" != "status" ] && [ "$COMMAND" != "identity" ] && host_backend_running; then
+        # The running backend holds the workspace owner lease, so the CLI
+        # would refuse anyway (#1138, operator decision Q7).
+        echo "Error: the native production backend is running (PID $(cat "$HOST_BACKEND_PID_FILE")) and holds the workspace; stop it with '$PROG_NAME -e prod host down' first." >&2
+        if [ "$COMMAND" = "backup" ]; then
+            echo "To back up while it runs, use the in-process backup of the running backend (POST /api/runtime/maintenance/backup)." >&2
+        fi
+        exit 1
+    fi
     production_workspace_lifecycle "$COMMAND" "$@"
     exit $?
 fi

@@ -114,9 +114,13 @@ def test_launchers_do_not_set_the_selector():
     # The managed launcher and both compose topologies keep their own env
     # files and never select a different settings file.
     repo = REPO_ROOT
-    for name in ("manage.sh", "docker-compose.dev.yaml", "docker-compose.prod.yaml",
-                 "env.dev.example", "env.prod.example"):
+    for name in ("docker-compose.dev.yaml", "docker-compose.prod.yaml", "env.dev.example", "env.prod.example"):
         assert SETTINGS_ENV_FILE_ENV not in (repo / name).read_text(encoding="utf-8"), name
+    # manage.sh names it exactly once: the native production host (#1138)
+    # sets it empty, so a checkout's .env.dev never reaches that backend.
+    manage = (repo / "manage.sh").read_text(encoding="utf-8")
+    assert manage.count(SETTINGS_ENV_FILE_ENV) == 1
+    assert f'"{SETTINGS_ENV_FILE_ENV}="\n' in manage
     assert ".env.dev" in (repo / "docker-compose.dev.yaml").read_text(encoding="utf-8")
     assert ".env.prod" in (repo / "docker-compose.prod.yaml").read_text(encoding="utf-8")
     assert 'ENV_FILE="$SCRIPT_DIR/.env.$ENV"' in (repo / "manage.sh").read_text(encoding="utf-8")

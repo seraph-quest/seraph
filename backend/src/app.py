@@ -1303,6 +1303,11 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Continuation-Cursor"],
     )
+    # Native host production (#1138): outermost, so the built cockpit loads
+    # with no login and while the HTTP interface domain is blocked, and an
+    # /api or /ws request that bypassed the HTTPS ingress is refused first.
+    from src.native_host import install_native_host
+    install_native_host(app, host_mode=settings.seraph_host_mode, frontend_dist=settings.seraph_frontend_dist)
 
     @app.get("/health")
     async def health():

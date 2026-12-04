@@ -2,7 +2,7 @@ import os
 import logging
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import lancedb
@@ -171,12 +171,55 @@ def _quoted_ids(ids: list[str]) -> str:
     return ", ".join(f"'{item}'" for item in ids)
 
 
+def _delete_rows_at_rest(table, ids: list[str]) -> int:
+    """Delete rows and rewrite the table so their text is gone from disk.
+
+    A Lance ``delete`` only writes a deletion vector: the row's text stays in
+    the data fragment and in every older table version.  Compacting rewrites
+    the live rows into new fragments, and pruning every version older than
+    the current one removes the old fragments and manifests (#1119).
+    """
+    predicate = f"id IN ({_quoted_ids(ids)})"
+    matched = table.count_rows(predicate)
+    if matched:
+        table.delete(predicate)
+    # Always prune: an earlier delete may have left deletion vectors behind
+    # (a failed purge, or rows deleted before #1119).
+    table.optimize(cleanup_older_than=timedelta(0), delete_unverified=True)
+    return matched
+
+
 def delete_namespace_rows(metadata: EmbeddingMetadata, ids: list[str]) -> None:
     """Remove derived rows whose canonical memory is no longer active."""
     db = _get_db()
     table_name = _table_name(metadata)
     if ids and table_name in db.table_names():
-        db.open_table(table_name).delete(f"id IN ({_quoted_ids(ids)})")
+        _delete_rows_at_rest(db.open_table(table_name), ids)
+
+
+def purge_memory_vectors(ids: list[str]) -> int:
+    """Remove every derived vector row keyed by ``ids`` from every namespace.
+
+    Forget/tombstone owners call this with a memory's id and its
+    ``embedding_id``: ``add_memory`` keys rows by the embedding id and the
+    NEAR re-index keys them by the memory id.  The text is removed at rest,
+    not only hidden.  A missing store holds nothing, so it is not created.
+    Returns the number of rows removed; raises on any store failure so the
+    caller keeps its purge pending.
+    """
+    unique_ids = sorted({item for item in ids if item})
+    if not unique_ids:
+        return 0
+    if not os.path.isdir(_lance_dir()):
+        return 0
+    db = _get_db()
+    removed = 0
+    for table_name in db.table_names():
+        if table_name != _TABLE_NAME and not table_name.startswith(_TABLE_NAME_PREFIX):
+            continue
+        removed += _delete_rows_at_rest(db.open_table(table_name), unique_ids)
+    _log_vector_store_event("succeeded", details={"operation": "purge", "removed_rows": removed})
+    return removed
 
 
 def write_namespace_rows(metadata: EmbeddingMetadata, rows: list[dict]) -> int:

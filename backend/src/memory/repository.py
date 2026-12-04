@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -153,6 +154,16 @@ _CANONICAL_MEMORY_DELETE_ACTIONS = {
     "operator_delete_export",
 }
 _CANONICAL_MEMORY_DELETE_CONTENT = "[delete/export propagated by operator]"
+# Durable marker for the derived vector purge (#1119).  It is written in the
+# same transaction that removes a memory's canonical text, and set to
+# "covered" only after the text is gone from the lance store at rest.  A
+# pending marker survives a crash or a failed purge and is picked up by the
+# next purge.
+DERIVED_VECTOR_PURGE_KEY = "derived_vector_purge"
+DERIVED_VECTOR_PURGE_PENDING = "pending"
+DERIVED_VECTOR_PURGE_COVERED = "covered"
+DERIVED_VECTOR_PURGE_NOT_COVERED = "not_covered"
+_DERIVED_VECTOR_PURGE_PENDING_JSON = json.dumps({DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_PENDING})[1:-1]
 _EMPTY_TOMBSTONE_REVISION = hashlib.sha256(b"[]").hexdigest()
 _MEMORY_EXPORT_SCHEMA_VERSION = "guardian.memory.export.v1"
 _MEMORY_INDEX_SCHEMA_VERSION = "guardian.memory.derived_index.v1"
@@ -5974,6 +5985,7 @@ class MemoryRepository:
                 "source": "canonical_tombstone_ledger",
                 "recorded_at": _recovery_timestamp(tombstone.created_at),
             }
+            metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
             memory.status = MemoryStatus.archived
             memory.content = _CANONICAL_MEMORY_DELETE_CONTENT
             memory.summary = _CANONICAL_MEMORY_DELETE_CONTENT
@@ -6915,6 +6927,10 @@ class MemoryRepository:
                     await db.flush()
                     m5_restored_receipt_ids.append(receipt_candidate["receipt_id"])
         reconciliation = await self.reconcile_memory_tombstones(owner_session_id=normalized_owner)
+        # A restored row redacted for a current tombstone may still have its
+        # derived vector; remove it before reporting the restore (#1119).
+        purge = await self.purge_pending_derived_vectors(owner_session_id=normalized_owner)
+        reconciliation = {**reconciliation, DERIVED_VECTOR_PURGE_KEY: purge[DERIVED_VECTOR_PURGE_KEY]}
         if owner_conflict_ids:
             reconciliation = {
                 **reconciliation,
@@ -7099,6 +7115,7 @@ class MemoryRepository:
         metadata.update(updates)
         metadata["canonical_tombstone_id"] = tombstone.id
         metadata["archived_reason"] = _CANONICAL_MEMORY_DELETE_EXPORT_REASON
+        metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
         memory.status = MemoryStatus.archived
         memory.content = _CANONICAL_MEMORY_DELETE_CONTENT
         memory.summary = _CANONICAL_MEMORY_DELETE_CONTENT
@@ -7165,6 +7182,9 @@ class MemoryRepository:
         if receipt.pop("reapply_due"):
             async with self._canonical_memory_lock:
                 receipt = await self._reconcile_memory_tombstones_pass(normalized_owner, apply=True)
+            if receipt.get("reapplied_count"):
+                purge = await self.purge_pending_derived_vectors(owner_session_id=normalized_owner or None)
+                receipt[DERIVED_VECTOR_PURGE_KEY] = purge[DERIVED_VECTOR_PURGE_KEY]
         if scope is not None:
             scope[normalized_owner] = dict(receipt)
         return receipt
@@ -7263,6 +7283,9 @@ class MemoryRepository:
                     .values(snippet=None)
                 )
                 if needs_reapply or source_redaction.rowcount > 0:
+                    # The restored row may have been re-embedded; its
+                    # derived vector must go too (#1119).
+                    metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_PENDING
                     memory.status = MemoryStatus.archived
                     memory.content = _CANONICAL_MEMORY_DELETE_CONTENT
                     memory.summary = _CANONICAL_MEMORY_DELETE_CONTENT
@@ -7289,6 +7312,85 @@ class MemoryRepository:
         if not apply:
             receipt["reapply_due"] = reapply_due
         return receipt
+
+    async def purge_pending_derived_vectors(
+        self,
+        *,
+        owner_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove forgotten memories' text from the lance vector store (#1119).
+
+        Every memory whose canonical text was removed carries a durable
+        ``derived_vector_purge: pending`` marker, written in the same
+        transaction.  This removes the rows keyed by the memory id and by its
+        ``embedding_id`` from every vector namespace, at rest, and only then
+        marks them ``covered``.  A failure leaves the markers pending and
+        reports ``not_covered``; the next purge picks them up.  The receipt
+        carries no counts, so an owner-scoped call cannot observe another
+        owner's activity.
+        """
+
+        normalized_owner = str(owner_session_id or "").strip()
+        pending_clause = col(Memory.metadata_json).contains(_DERIVED_VECTOR_PURGE_PENDING_JSON)
+        async with get_session() as db:
+            statement = select(Memory.id, Memory.embedding_id).where(pending_clause)
+            if normalized_owner:
+                statement = statement.where(Memory.source_session_id == normalized_owner)
+            pending = [(str(row[0]), str(row[1] or "").strip()) for row in (await db.execute(statement)).all()]
+        if not pending:
+            return {DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_COVERED}
+        pending_ids = {memory_id for memory_id, _ in pending}
+        embedding_ids = {embedding_id for _, embedding_id in pending if embedding_id}
+        try:
+            from src.memory import vector_store
+
+            await asyncio.to_thread(
+                vector_store.purge_memory_vectors,
+                sorted(pending_ids | embedding_ids),
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "derived vector purge failed; markers stay pending", exc_info=True
+            )
+            return {
+                DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_NOT_COVERED,
+                "reason_code": "derived_vector_purge_failed",
+            }
+        async with get_session() as db:
+            await _begin_canonical_write(db)
+            rows = (
+                await db.execute(
+                    select(Memory).where(col(Memory.id).in_(pending_ids)).where(pending_clause)
+                )
+            ).scalars().all()
+            for memory in rows:
+                try:
+                    metadata = json.loads(memory.metadata_json or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(metadata, dict):
+                    continue
+                metadata[DERIVED_VECTOR_PURGE_KEY] = DERIVED_VECTOR_PURGE_COVERED
+                memory.metadata_json = json.dumps(metadata, sort_keys=True)
+                db.add(memory)
+            # ``add_memory`` deduplicates near-identical text onto one vector
+            # row, so another active memory may have shared a purged row.  Its
+            # semantic coverage decays to lexical recall until a re-index.
+            shared = embedding_ids and (
+                await db.execute(
+                    select(Memory.id)
+                    .where(col(Memory.embedding_id).in_(embedding_ids))
+                    .where(col(Memory.id).not_in(pending_ids))
+                    .where(Memory.status == MemoryStatus.active)
+                    .limit(1)
+                )
+            ).first() is not None
+            await db.flush()
+        if shared:
+            from src.memory.near_embedding_reindex import note_canonical_memory_change
+
+            note_canonical_memory_change("near_tee_index_vector_purged")
+        return {DERIVED_VECTOR_PURGE_KEY: DERIVED_VECTOR_PURGE_COVERED}
 
     async def list_memories_for_reindex(self, *, limit: int = 10_000) -> list[Memory]:
         """Return active canonical rows safe for a local deterministic reindex.

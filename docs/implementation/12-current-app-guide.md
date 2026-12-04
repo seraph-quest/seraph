@@ -4460,7 +4460,16 @@ while the lock is held, present that transition as terminal until it persists.
 Chat turns and the memory panes check canonical memory tombstones in a
 read-only snapshot and take the writer lock only to re-apply one after a stale
 restore (#1074); one guardian-state build checks once, and its snapshot cache
-write waits at most 250 ms. Expired queued insights and pending approvals are
+write waits at most 250 ms. Forgetting a memory's text (delete/export
+tombstone, redacting forget, restore redaction or tombstone reapply) also
+removes its rows from the `<workspace>/lance` vector store at rest: the rows
+keyed by the memory id and its `embedding_id` are deleted in every namespace,
+and the tables are compacted and their older versions pruned, so no data file
+keeps the text (#1119). The canonical row carries a durable
+`derived_vector_purge` marker, `pending` in the forgetting transaction and
+`covered` only after the purge; a failed purge stays `pending`, is reported as
+`not_covered`, and is finished by the next purge. Forget receipts report this
+field; an archive-only forget keeps restorable text and reports `not_covered`. Expired queued insights and pending approvals are
 never shown as active; their cleanup is best-effort on read. Diagnostic audits
 emitted by reads and idle daemon polls wait at most 250 ms and are otherwise
 retried in the background, not dropped (empty polls are audited once per worker

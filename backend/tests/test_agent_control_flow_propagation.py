@@ -280,6 +280,33 @@ async def test_rest_clarify_returns_the_clarification_and_persists_the_row(clien
     assert history[-1]["metadata"]["options"] == ["Wroclaw", "Warsaw"]
 
 
+def _revoke_inside_view_soul(monkeypatch) -> None:
+    """The operator session is revoked while ``view_soul`` runs (#1116)."""
+    from src.auth import cancellation
+
+    def revoked_read_soul():
+        guard = cancellation._guard.get()
+        if guard is not None:
+            guard.set()  # what the session watcher does on revocation
+        raise cancellation.RuntimeRevokedError("authenticated operator session was revoked")
+    monkeypatch.setattr("src.tools.soul_tool.read_soul", revoked_read_soul)
+
+
+@pytest.mark.asyncio
+async def test_rest_revocation_inside_a_tool_leaves_the_loop_with_session_revoked(
+        client, scripted_chat_model, recorded_generate, monkeypatch):
+    await _onboarded()
+    _revoke_inside_view_soul(monkeypatch)
+    provider = scripted_chat_model("view_soul", {})
+    response = await client.post("/api/chat", json={"message": "who am I?"})
+    assert response.status_code == 401, response.text
+    assert response.json()["detail"]["code"] == "session_revoked"
+    # The revoking tool call was the last model turn: no further model request
+    # was even prepared, so no provider request followed it.
+    assert len(provider.bodies) == 1
+    assert len(recorded_generate) == 1
+
+
 # ---------------------------------------------------------------- agent loop semantics
 
 class _ScriptedModel(Model):
@@ -358,6 +385,34 @@ def test_interrupt_among_parallel_tool_calls_propagates():
     with pytest.raises(ApprovalRequired):
         agent.run("go")
     assert len(agent.model.seen) == 1
+
+
+def test_runtime_revocation_in_a_tool_leaves_the_agent_loop():
+    """#1116: no further model turn after the revoking tool call."""
+    from src.auth.cancellation import RuntimeRevokedError
+    error = RuntimeRevokedError("authenticated operator session was revoked")
+    tool = _RaisingTool(error)
+    agent = _agent([tool], [[("probe", {"value": "x"})]])
+    with pytest.raises(RuntimeRevokedError) as raised:
+        agent.run("go")
+    assert raised.value is error and not isinstance(raised.value, AgentControlFlowInterrupt)
+    assert tool.calls == 1 and len(agent.model.seen) == 1
+
+
+def test_wrapped_runtime_revocation_from_a_managed_sub_agent_reaches_the_parent_caller():
+    from src.auth.cancellation import RuntimeRevokedError
+    try:
+        raise RuntimeRevokedError("authenticated operator session was revoked")
+    except RuntimeRevokedError as inner_error:
+        wrapped = RuntimeRevokedError("Operator session was revoked.")
+        wrapped.__cause__ = inner_error
+    inner_tool = _RaisingTool(wrapped)
+    inner = ToolCallingAgent(tools=[inner_tool], model=_ScriptedModel([[("probe", {"value": "x"})]]),
+                             name="worker", description="does work", max_steps=3, verbosity_level=0)
+    parent = _agent([], [[("worker", {"task": "do it"})]], managed_agents=[inner])
+    with pytest.raises(RuntimeRevokedError):
+        parent.run("delegate")
+    assert inner_tool.calls == 1 and len(inner.model.seen) == 1 and len(parent.model.seen) == 1
 
 
 def test_every_agent_factory_builds_the_interrupt_aware_agent():
@@ -533,6 +588,33 @@ def test_ws_real_tool_turn_executes_and_returns_the_final_answer(scripted_chat_m
         observation = [message for message in provider.bodies[1]["messages"] if _is_observation(message)]
         assert observation and "MARKER-1107-WS" in json.dumps(observation)
         _assert_bodies_match_litellm(provider, recorded_generate)
+    finally:
+        _close_sync_client_with_db(patches, stack)
+
+
+def test_ws_revocation_inside_a_tool_closes_the_socket_as_revoked(
+        scripted_chat_model, recorded_generate, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    from tests.test_websocket import _close_sync_client_with_db, _make_sync_client_with_db
+    client, patches, stack = _make_sync_client_with_db()
+    try:
+        _revoke_inside_view_soul(monkeypatch)
+        provider = scripted_chat_model("view_soul", {})
+        with patch("src.memory.consolidator.consolidate_session"), \
+                patch("src.api.ws.log_agent_run_event") as run_events, \
+                client.websocket_connect("/ws/chat") as ws:
+            _ws_frames(ws, until={"proactive"})
+            ws.send_text(json.dumps({"type": "skip_onboarding"}))
+            _ws_frames(ws, until={"status", "proactive", "onboarding_skipped", "final"}, limit=3)
+            _ws_send(ws, "who am I?", None)
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _ws_frames(ws, until={"final", "error", "approval_required"})
+        # The explicit revoked outcome: the socket closes as revoked, with no
+        # generic agent-error frame and no final answer.
+        assert closed.value.code == 4401 and closed.value.reason == "session_revoked"
+        assert len(provider.bodies) == 1 and len(recorded_generate) == 1
+        outcomes = [call.kwargs.get("outcome") for call in run_events.call_args_list]
+        assert "failed" not in outcomes and "succeeded" not in outcomes, outcomes
     finally:
         _close_sync_client_with_db(patches, stack)
 

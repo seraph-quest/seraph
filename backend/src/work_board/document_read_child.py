@@ -48,7 +48,11 @@ def confine():
     try:
         resource.setrlimit(resource.RLIMIT_AS, (512*1024*1024,)*2)
     except (ValueError, OSError):
-        raise MemoryLimitUnsupported(MEMORY_LIMIT_UNSUPPORTED) from None
+        # Only macOS is known to be unable to set RLIMIT_AS. Elsewhere (e.g. a
+        # lower inherited hard limit) keep the generic fail-closed reason.
+        if sys.platform == "darwin":
+            raise MemoryLimitUnsupported(MEMORY_LIMIT_UNSUPPORTED) from None
+        raise RuntimeError("resource confinement ineffective") from None
     resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))

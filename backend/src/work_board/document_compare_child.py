@@ -31,7 +31,11 @@ def host_limits():
         try:
             resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
         except (ValueError, OSError):
-            raise MemoryLimitUnsupported(MEMORY_LIMIT_UNSUPPORTED) from None
+            # Only macOS is known to be unable to set RLIMIT_AS; elsewhere keep
+            # the generic fail-closed self-check reason.
+            if sys.platform == "darwin":
+                raise MemoryLimitUnsupported(MEMORY_LIMIT_UNSUPPORTED) from None
+            return None
         resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         if (resource.getrlimit(resource.RLIMIT_AS) != (ceiling, ceiling)

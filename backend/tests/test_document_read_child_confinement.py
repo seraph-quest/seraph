@@ -88,11 +88,14 @@ def test_readiness_probe_requires_actual_eperm(monkeypatch, result, error):
         child._probe_io_uring_denial(dict.fromkeys(child._IO_URING_SYSCALLS, 1))
 
 
-# #1350: a host that cannot set the parser memory limit gets a typed, plain
-# refusal before readiness or private input. These run on every platform by
-# making RLIMIT_AS unsettable; the darwin tests below use the real macOS limit.
+# #1350: macOS cannot set the parser memory limit, so it gets a typed, plain
+# refusal before readiness or private input. Any other platform that fails to
+# set it (e.g. a lower inherited hard limit) keeps the generic fail-closed
+# reason. These run on every host by making RLIMIT_AS unsettable and patching
+# sys.platform; the darwin test below uses the real macOS limit.
 _NO_MEMORY_LIMIT = """
 import resource, sys
+sys.platform = {platform!r}
 original = resource.setrlimit
 def setrlimit(limit, value):
     if limit == resource.RLIMIT_AS:
@@ -104,14 +107,16 @@ class NoPrivateInput:
     def buffer(self):
         raise AssertionError('private input read before confinement')
 """
+_TYPED = "document_memory_limit_unsupported"
 
 
 def _child_path(name):
     return str((Path(child.__file__).parent / name).resolve())
 
 
-def test_unsettable_memory_limit_is_a_typed_read_refusal_before_ready():
-    script = _NO_MEMORY_LIMIT + f"""
+@pytest.mark.parametrize("platform,reason", [("darwin", _TYPED), ("linux", "document_confinement_unavailable")])
+def test_unsettable_memory_limit_read_refusal_before_ready(platform, reason):
+    script = _NO_MEMORY_LIMIT.format(platform=platform) + f"""
 import runpy
 module = runpy.run_path({_child_path('document_read_child.py')!r})
 sys.stdin = NoPrivateInput()
@@ -119,12 +124,13 @@ assert module['main']() == 0
 """
     output = run_child_probe(script)
     assert '"state": "ready"' not in output
-    assert json.loads(output) == {"status": "blocked", "reason": "document_memory_limit_unsupported",
+    assert json.loads(output) == {"status": "blocked", "reason": reason,
         "no_learning": True, "provider_contacts": 0}
 
 
-def test_unsettable_memory_limit_is_a_typed_compare_refusal_before_ready():
-    script = _NO_MEMORY_LIMIT + f"""
+@pytest.mark.parametrize("platform,reason", [("darwin", _TYPED), ("linux", "document_resource_self_check_failed")])
+def test_unsettable_memory_limit_compare_refusal_before_ready(platform, reason):
+    script = _NO_MEMORY_LIMIT.format(platform=platform) + f"""
 import runpy
 module = runpy.run_path({_child_path('document_compare_child.py')!r})
 sys.stdin = NoPrivateInput()
@@ -132,11 +138,12 @@ sys.argv = ['child', 'a' * 32]
 assert module['main']() == 2
 """
     output = run_child_probe(script)
-    assert json.loads(output) == {"state": "blocked", "reason": "document_memory_limit_unsupported"}
+    assert json.loads(output) == {"state": "blocked", "reason": reason}
 
 
-def test_unsettable_memory_limit_is_a_typed_build_refusal_before_ready():
-    script = _NO_MEMORY_LIMIT + f"""
+@pytest.mark.parametrize("platform,expected", [("darwin", {"state": "blocked", "reason": _TYPED}), ("linux", None)])
+def test_unsettable_memory_limit_build_refusal_before_ready(platform, expected):
+    script = _NO_MEMORY_LIMIT.format(platform=platform) + f"""
 import runpy
 module = runpy.run_path({_child_path('document_build_child.py')!r})
 sys.stdin = NoPrivateInput()
@@ -146,7 +153,8 @@ assert module['main']() == 2
     # The build child imports the backend package before confinement; give that
     # import room on a loaded host. This bounds a hang, it is not a wait.
     output = run_child_probe(script, timeout=120)
-    assert json.loads(output) == {"state": "blocked", "reason": "document_memory_limit_unsupported"}
+    # Off macOS the build child exits 2 with no packet: the generic refusal.
+    assert (json.loads(output) if output else None) == expected
 
 
 def test_memory_limit_refusal_text_is_plain():

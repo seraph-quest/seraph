@@ -228,6 +228,7 @@ OWNERS: tuple[Owner, ...] = (
     }),
     *_owned("seraph.memory.v1", "seraph-domains", {
         f"{_LS}ensure_soul_exists]": "lifespan_step",
+        f"{_LS}memory_repository.purge_pending_derived_vectors]": "lifespan_step",
         f"{_LS}current_method.start]": "lifespan_step", f"{_LS}current_method.stop]": "lifespan_step",
         f"{_LS}historical_method_service.start]": "lifespan_step",
         f"{_LS}historical_method_service.stop]": "lifespan_step",
@@ -246,6 +247,7 @@ OWNERS: tuple[Owner, ...] = (
         "src.memory.decay:apply_memory_decay_policies": "thread",
         "src.memory.hybrid_retrieval:_retrieve_hybrid_memory": "thread",
         "src.memory.pipeline.merge:_write_embedding": "thread",
+        "src.memory.repository:MemoryRepository.purge_pending_derived_vectors": "thread",
     }),
     *_owned("seraph.artifacts.v1", "seraph-domains",
             {f"{_LS}cleanup_retired_audio_quarantine_at_startup]": "lifespan_step"}),

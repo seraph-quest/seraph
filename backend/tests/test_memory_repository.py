@@ -1226,6 +1226,9 @@ async def test_tombstone_reconcile_redacts_restored_row_before_local_reindex(asy
         "checked_count": 1,
         "reapplied_count": 1,
         "missing_memory_count": 0,
+        # #1119: a reapply removes the restored row's derived vector too and
+        # reports it (no lance store exists here, so nothing is retained).
+        "derived_vector_purge": "covered",
     }
     restored = await memory_repository.get_memory(created.memory_id, include_deleted=True)
     assert restored is not None

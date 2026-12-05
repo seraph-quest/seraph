@@ -870,6 +870,7 @@ DYNAMIC_ENV_READS: Mapping[str, str] = MappingProxyType({
     "src.tools.mcp_manager:MCPManager._resolve_env_vars": "${VAR} references in the operator's MCP config",
     f"{_ENV}:_env_enabled": "the ENV_READER_FUNCS helper; its callers' literal names are scanned",
     "src.model_fabric.contracts:ProviderProfile.api_key": "a profile's credential env name (credentials only)",
+    "src.execution.agent_network_allowlist:seraph_ports": "Seraph's own listener ports from the literal _PORT_ENVIRONMENT tuple, only to refuse them",
 })
 # Helpers whose argument at the given position is an environment variable name.
 ENV_READER_FUNCS = frozenset({("_env_enabled", 0), ("_env_value", 1)})

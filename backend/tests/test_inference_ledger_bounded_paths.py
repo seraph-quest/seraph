@@ -1,0 +1,267 @@
+"""#1095: the rare accounting writers and readers verify a bounded ledger slice.
+
+Boundedness is proven by counting the request records each path loads (an ORM
+``load`` event per row) at two ledger sizes, never by timing.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import event, select
+
+from config.settings import settings
+from tests.test_inference_accounting import accounting_db, request  # noqa: F401
+from tests.test_inference_ledger_v2 import _history_gaps, _ledger, _seed_rows, _sql
+from src.db.models import InferenceCostReservation, WorkflowRunState
+from src.workflows import inference_ledger
+from src.workflows.inference_accounting import InferenceAccountingError, _continuity_lock
+from src.workflows.job_runtime import DurableJobRepository
+
+# ADR-035: the ledger fixtures drive the retained OpenRouter broker mechanics.
+pytestmark = pytest.mark.openrouter_legacy
+
+
+@contextmanager
+def _counted(repository, monkeypatch):
+    """Count request records loaded, and fail on a whole-ledger load."""
+    loaded = []
+    full = []
+    real = repository._accounting_rows
+
+    async def guarded(db):
+        full.append(True)
+        return await real(db)
+
+    def on_load(target, _context):
+        loaded.append(target.operation_id)
+
+    monkeypatch.setattr(repository, "_accounting_rows", guarded)
+    event.listen(InferenceCostReservation, "load", on_load)
+    try:
+        yield SimpleNamespace(loaded=loaded, full=full)
+    finally:
+        event.remove(InferenceCostReservation, "load", on_load)
+
+
+def _settled_fillers(start, count):
+    return [{"operation_id": f"fill-{index:05d}", "job_id": f"fill-{index:05d}", "owner_id": f"service:fill-{index:05d}"}
+        for index in range(start, start + count)]
+
+
+async def _lost_contacts(root, broker, factory, operations):
+    """Contacted calls whose worker crashed: stale open rows for recovery."""
+    async def failing_after_contact():
+        raise RuntimeError("provider connection dropped after the request was sent")
+    for operation_id in operations:
+        with pytest.raises(RuntimeError, match="dropped"):
+            await broker.execute(request(operation_id, owner=f"service:{operation_id}"), failing_after_contact,
+                uncertain_on_error=False)
+    lapsed = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+    async with factory.accounting_sessions() as db:
+        for operation_id in operations:
+            job_id = _sql(root, "SELECT job_id FROM inference_cost_reservations WHERE operation_id = ?", operation_id)[0][0]
+            run = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == job_id))
+            run.status, run.lease_owner, run.lease_expires_at = "running", "crashed-worker", lapsed
+            db.add(run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_recovery_loads_only_the_open_rows_whatever_the_ledger_size(accounting_db, monkeypatch, scoped):
+    root, _engine, factory = accounting_db
+    repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle loads the whole ledger
+    loads = []
+    for size, operation_id in ((40, "lost-small"), (400, "lost-large")):
+        _seed_rows(root, _settled_fillers(len(loads) * 40, size))
+        await _lost_contacts(root, broker, factory, [operation_id])
+        job_id = _sql(root, "SELECT job_id FROM inference_cost_reservations WHERE operation_id = ?", operation_id)[0][0]
+        if not scoped:
+            inference_ledger.reset_process_state()  # a fresh process owes a full pass (R7)
+        with _counted(repository, monkeypatch) as counted:
+            recovered = await repository.recover_inference_accounting(job_id=job_id if scoped else None)
+        assert [item["operation_id"] for item in recovered] == [operation_id]
+        # Startup ran its owed full pass on a worker thread first (stdlib
+        # sqlite3: no ORM rows, no writer lock); per-job recovery found it
+        # already done. Either sweep then loaded only the open rows.
+        assert counted.full == []
+        loads.append(sorted(set(counted.loaded)))
+    assert _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0] > 440
+    # The first lost call is now unpriced (``unknown``): still open, so still read.
+    assert loads == [["lost-small"], ["lost-large", "lost-small"]]
+    assert not _history_gaps(root)
+
+
+@pytest.mark.asyncio
+async def test_settings_save_on_a_verified_ledger_loads_no_request_record(accounting_db, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+    _seed_rows(root, _settled_fillers(0, 200))
+    await repository.ensure_inference_ledger()  # this process's owed full pass
+    with _counted(repository, monkeypatch) as counted:
+        witness = await repository.ensure_inference_ledger()
+    assert counted.full == [] and counted.loaded == []
+    assert witness["revision"] == _sql(root, "SELECT revision FROM inference_accounting_owners")[0][0]
+
+
+@pytest.mark.asyncio
+async def test_open_set_read_finds_a_row_hidden_by_a_state_edit_and_reseals(accounting_db, monkeypatch):
+    """``state`` is a content column: an open row it hides is counted, not skipped."""
+    root, _engine, factory = accounting_db
+    repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle assumes no tampering
+    await _lost_contacts(root, broker, factory, ["lost-hidden", "lost-kept"])
+    await repository.ensure_inference_ledger()  # full pass done: the sweep takes the fast path
+    _sql(root, "UPDATE inference_cost_reservations SET state = 'released' WHERE operation_id = 'lost-hidden'")
+    monkeypatch.setattr(repository, "verify_inference_ledger_in_background", _no_background)
+    recovered = await repository.recover_inference_accounting()
+    # The sealed per-state count disagreed with the query, so the ledger was
+    # resealed from content (#1284) and read again: the decision is the one the
+    # full-ledger iteration gives, and the gap is recorded.
+    assert [item["operation_id"] for item in recovered] == ["lost-kept"]
+    assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_open_count_mismatch"]
+
+
+@pytest.mark.asyncio
+async def test_open_set_read_reseals_a_swap_of_open_states(accounting_db, monkeypatch):
+    """Per-state counts survive swapping two open rows' states; row digests do not."""
+    root, _engine, factory = accounting_db
+    repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+    await _lost_contacts(root, broker, factory, ["lost-first"])
+    await broker._prepare_accounting(request("op-second", owner="service:op-second"))
+    await repository.ensure_inference_ledger()
+    _sql(root, "UPDATE inference_cost_reservations SET state = CASE operation_id WHEN 'lost-first' THEN 'reserved' "
+        "ELSE 'contact_started' END WHERE operation_id IN ('lost-first', 'op-second')")
+    monkeypatch.setattr(repository, "verify_inference_ledger_in_background", _no_background)
+    await repository.recover_inference_accounting(job_id="no-such-job")
+    assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_row_digest_mismatch"]
+
+
+async def _no_background():
+    return {"status": "skipped_in_test"}
+
+
+async def _reader(repository, **ids):
+    async with repository._session() as db:
+        rows = await repository._verified_reader_rows(db, **ids)
+        return [(row.operation_id, row.job_id) for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_research_reader_loads_only_its_rows_whatever_the_ledger_size(accounting_db, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+    _seed_rows(root, [{"operation_id": "remote:child-a", "job_id": "child-a"}])
+    loads = []
+    for start, size in ((0, 40), (40, 400)):
+        _seed_rows(root, _settled_fillers(start, size))
+        with _counted(repository, monkeypatch) as counted:
+            assert await _reader(repository, job_ids=["child-a"], operation_ids=["remote:child-a"]) == \
+                [("remote:child-a", "child-a")]
+        assert counted.full == []
+        loads.append(sorted(set(counted.loaded)))
+    assert loads == [["remote:child-a"], ["remote:child-a"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper", ["ledger_row_digest", "job_id"])
+async def test_research_reader_falls_back_to_the_full_proof_on_a_tampered_row(accounting_db, monkeypatch, tamper):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+    _seed_rows(root, [{"operation_id": "remote:child-a", "job_id": "child-a"}])
+    value = "0" * 64 if tamper == "ledger_row_digest" else "job-elsewhere"
+    _sql(root, f"UPDATE inference_cost_reservations SET {tamper} = ? WHERE operation_id = 'remote:child-a'", value)
+    with _counted(repository, monkeypatch) as counted:
+        found = await _reader(repository, job_ids=["child-a"], operation_ids=["remote:child-a"])
+    # The fast proof failed, so the reader gave exactly the full-ledger answer.
+    assert counted.full == [True]
+    assert found == [("remote:child-a", "child-a" if tamper == "ledger_row_digest" else "job-elsewhere")]
+
+
+@pytest.mark.asyncio
+async def test_research_reader_is_not_made_busy_by_a_concurrent_accounting_writer(accounting_db, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+    _seed_rows(root, [{"operation_id": "remote:child-a", "job_id": "child-a"}])
+    with _continuity_lock(Path(settings.workspace_dir).resolve()):  # a writer holds the exclusive flock
+        assert await _reader(repository, operation_ids=["remote:child-a"]) == [("remote:child-a", "child-a")]
+
+
+@pytest.mark.asyncio
+async def test_research_reader_without_an_accounting_owner_fails_closed(accounting_db):
+    from tests.test_inference_accounting import setup_configuration
+    root, _engine, _factory = accounting_db
+    setup_configuration()  # deployment binding, but no accounting owner yet
+    repository = DurableJobRepository()
+    assert _sql(root, "SELECT count(*) FROM inference_accounting_owners") == [(0,)]
+    with pytest.raises(InferenceAccountingError, match="accounting_continuity_unavailable"):
+        await _reader(repository, operation_ids=["remote:child-a"])
+
+
+# --- #1098 review P3: programme lineage reads sealed row evidence -----------
+
+class _Binding:
+    def __init__(self, programme_id="programme-1"):
+        self.programme_id, self.owner_identity_id, self.goal_id, self.goal_revision = programme_id, "identity-1", "goal-1", 1
+
+    def __eq__(self, other):
+        return isinstance(other, _Binding) and vars(self) == vars(other)
+
+    def model_dump(self, mode="json"):
+        return dict(vars(self))
+
+
+def _programme(job_id, programme_id="programme-1"):
+    from src.work_board.research_parent import DISCOVERY_KIND, DISCOVERY_SERVICE
+    run = SimpleNamespace(run_identity=job_id, job_kind=DISCOVERY_KIND,
+        declared_authority_json=json.dumps({"programme_id": programme_id}))
+    row = SimpleNamespace(operation_id=f"remote:{job_id}:0", job_id=job_id, owner_id=DISCOVERY_SERVICE,
+        goal_id="goal-1", goal_revision=1, evidence_json=json.dumps([{"kind": "reservation"},
+            {"kind": "goal_programme_binding", "binding": _Binding(programme_id).model_dump(), "native_job_id": job_id}]))
+    return run, row
+
+
+class _Runs:
+    def __init__(self, runs):
+        self.runs = runs
+
+    async def execute(self, _query):
+        return SimpleNamespace(scalars=lambda: list(self.runs))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper", [None, "job_kind", "programme_id"])
+async def test_programme_lineage_keeps_a_prior_row_whatever_its_run_row_says(monkeypatch, tamper):
+    """An edit to the prior (unsealed) run row must not drop its request from the lineage check."""
+    from src.work_board import research_parent
+    from src.workflows import research_accounting, research_guard
+
+    async def no_authority_check(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(research_guard, "assert_discovery_authority", no_authority_check)
+    monkeypatch.setattr(research_parent, "discovery_authority",
+        lambda raw: SimpleNamespace(programme_binding=_Binding(json.loads(raw)["programme_id"])))
+    prior_run, prior_row = _programme("goal-discovery:" + "1" * 32)
+    current, _row = _programme("goal-discovery:" + "2" * 32)
+    if tamper == "job_kind":
+        prior_run.job_kind = "goal_discovery_planning_v1"
+    elif tamper == "programme_id":
+        prior_run.declared_authority_json = json.dumps({"programme_id": "programme-elsewhere"})
+    db = _Runs([prior_run, current])
+    if tamper is None:
+        result = await research_accounting.discovery_generation_budget(None, db, current, [prior_row])
+        assert result["native_job_id"] == current.run_identity
+        return
+    with pytest.raises(InferenceAccountingError, match="programme_cost_original_lineage_changed"):
+        await research_accounting.discovery_generation_budget(None, db, current, [prior_row])

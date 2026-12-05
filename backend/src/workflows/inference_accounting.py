@@ -9,12 +9,13 @@ The external lifecycle witness is written before transaction commit. Any crash
 between those two writes deliberately blocks egress until reconciliation. This
 is a continuity fence, not host-administrator tamper resistance.
 
-Ledger verification is bounded (#1086, ``src.workflows.inference_ledger``):
-hot writers check the witness, the root of stored row digests and every row
-they read or change, and admit against running totals sealed in the account
-record; the whole ledger is re-verified on the first writer of each process,
-whenever the last full pass is over 20 minutes old, on rare writers, at
-startup recovery and every 10 minutes in the background.
+Ledger verification is bounded (#1086, #1095, ``src.workflows.inference_ledger``):
+every accounting writer and reader checks the witness, the root of stored row
+digests and every row it reads or changes, and decides from running totals
+sealed in the account record; the whole ledger is re-verified on the first
+writer of each process, whenever the last full pass is over 20 minutes old,
+off the writer lock at startup recovery, and every 10 minutes in the
+background.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from src.workspace.production import (
 
 
 ACCOUNTING_LEDGER_UNINITIALIZED = "accounting_ledger_uninitialized"
+_OPEN_STATES = ("reserved", "contact_started", "unknown")
 _LEDGER_CONTEXT_KEY = "inference_ledger_context"
 _RESEAL_PENDING_KEY = "inference_ledger_reseal_pending"
 
@@ -301,10 +303,11 @@ class InferenceAccountingRepositoryMixin:
         binding = proof.denial._binding
         async with self._session() as db:
             await self._accounting_begin(db)
-            account, rows = await self._accounting_rows(db)
+            account = await db.get(InferenceAccountingOwner, "deployment")
             with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
-                self._assert_accounting_continuity(workspace, account, rows, db=db)
-                row = next((item for item in rows if item.operation_id == binding[0]), None)
+                # Bounded (#1095): the one denied row by id, digest-verified.
+                ledger = await self._open_ledger(db, workspace, account)
+                row = await self._ledger_row(db, ledger, binding[0])
                 if row is None or not _provider_contact_denied(row) or (
                     row.operation_id, row.job_id, row.owner_id, row.payload_digest,
                     row.policy_digest, binding[5], row.job_fencing_token) != binding:
@@ -325,9 +328,9 @@ class InferenceAccountingRepositoryMixin:
                     row.revision += 1
                     row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
                     db.add(row)
-                    await self._persist_accounting_witness(db, workspace, account, rows)
+                    await self._persist_accounting_witness(db, workspace, account, [row])
                 elif db.info.get(_RESEAL_PENDING_KEY):
-                    await self._persist_accounting_witness(db, workspace, account, rows)
+                    await self._persist_accounting_witness(db, workspace, account)
                 return _operation_payload(row)
 
     async def recover_inference_accounting(self, *, now: datetime | None = None, job_id: str | None = None) -> list[dict[str, object]]:
@@ -339,17 +342,34 @@ class InferenceAccountingRepositoryMixin:
         """Classify stale provider work without replaying ephemeral callbacks."""
         observed = _utc(now or datetime.now(timezone.utc))
         recovered = []
+        if job_id is None:
+            # Startup (#1095): the full verification this process's first
+            # writer owes (#1086 R7) runs first on a worker thread, without the
+            # writer lock; a failure is re-checked and resealed under the lock
+            # there. Advisory: if it cannot run, ``_open_ledger`` below still
+            # verifies in full under the lock, as before.
+            try:
+                await self.verify_inference_ledger_in_background()
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning("Startup ledger pre-verification unavailable", exc_info=True)
         async with self._session() as db:
             await self._accounting_begin(db)
             from src.workflows.repo_repair_source import _repository_startup_protected_lineage
             protected = await _repository_startup_protected_lineage(db)
-            account, rows = await self._accounting_rows(db)
+            account = await db.get(InferenceAccountingOwner, "deployment")
             if account is None:
                 return []
             with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
-                self._assert_accounting_continuity(workspace, account, rows, db=db)
+                ledger = await self._open_ledger(db, workspace, account)
                 changed = False
-                for row in rows:
+                # Only open reservations can be stale: exactly the open set,
+                # proven against the sealed per-state counts (#1095). Held in
+                # a local until the persist: the session's identity map is
+                # weak, and a row autoflushed by a later iteration (#1301) is
+                # found there by the persist only while it is still alive.
+                open_rows = await self._open_rows(db, ledger)
+                for row in open_rows:
                     if row.job_id in protected:
                         continue
                     if job_id is not None and row.job_id != job_id:
@@ -485,9 +505,11 @@ class InferenceAccountingRepositoryMixin:
                         "status": run.status, "reason": row.recovery_reason})
                 from src.workflows import inference_ledger
                 # Startup recovery also seals a v1 ledger (or restored rows
-                # without stored digests) forward to v2 after its full check.
-                if changed or db.info[inference_ledger._SESSION_KEY].backfill:
-                    await self._persist_accounting_witness(db, workspace, account, rows)
+                # without stored digests) forward to v2 after its full check,
+                # and seals any reseal its reads made (#1284).
+                if (changed or db.info[inference_ledger._SESSION_KEY].backfill
+                        or db.info.get(_RESEAL_PENDING_KEY)):
+                    await self._persist_accounting_witness(db, workspace, account)
         return recovered
 
     async def _accounting_resume_claim_allowed(self, db, run) -> bool:
@@ -503,7 +525,7 @@ class InferenceAccountingRepositoryMixin:
             return run.status == "queued" and await self._accounting_resume_claim_allowed(db, run)
 
     async def _accounting_rows(self, db: Any):
-        """The whole ledger, for the rare writers and readers that verify in full."""
+        """The whole ledger, for a due full verification or a failed fast proof."""
         from src.workflows import inference_ledger
         account = await db.get(InferenceAccountingOwner, "deployment")
         rows = list((await db.execute(select(InferenceCostReservation))).scalars())
@@ -673,6 +695,90 @@ class InferenceAccountingRepositoryMixin:
             inference_ledger.verify_loaded_rows(state, rows)
         return rows
 
+    async def _open_rows(self, db: Any, state):
+        """Exactly the open reservations, in ledger (rowid) order (#1095).
+
+        ``state`` is a content column, so an edit to an untouched row could
+        hide it from a ``state IN (...)`` query. Every returned row is
+        digest-verified, so it really is open in that state; the returned set
+        is then a subset of the true open set, and equal per-state counts with
+        the sealed ``open_rows_by_state`` prove it is all of it. A mismatch
+        reseals the whole ledger from content and reads again (#1284), exactly
+        as the full-ledger iteration this replaces would have.
+        """
+        from sqlalchemy import literal_column
+        from src.workflows import inference_ledger
+        query = (select(InferenceCostReservation).where(InferenceCostReservation.state.in_(_OPEN_STATES))
+            .order_by(literal_column("inference_cost_reservations.rowid")))
+        for _attempt in (0, 1):
+            state = db.info.get(inference_ledger._SESSION_KEY, state)
+            rows = list((await db.execute(query)).scalars())
+            try:
+                inference_ledger.verify_loaded_rows(state, rows)
+            except inference_ledger.LedgerVerificationError as exc:
+                await self._reseal_ledger(db, str(exc) or "ledger_row_digest_mismatch")
+                continue
+            sealed = state.totals["open_rows_by_state"]
+            if all(sum(row.state == open_state for row in rows) == sealed.get(open_state, 0) for open_state in _OPEN_STATES):
+                async def open_ids(candidates):
+                    return sorted(row.operation_id for row in candidates if row.state in _OPEN_STATES)
+                await self._shadow_helper(db, open_ids, rows)
+                return rows
+            await self._reseal_ledger(db, "ledger_open_count_mismatch")
+        raise InferenceAccountingError("accounting_continuity_unavailable")
+
+    async def _verified_reader_rows(self, db: Any, *, operation_ids=(), job_ids=()):
+        """Reservations by id or by job for a research readback or claim (#1095).
+
+        Verified as status reads are: in the caller's transaction, without the
+        exclusive accounting flock (so a concurrent writer cannot make the
+        proof busy), against the witness, the root of stored row digests and
+        the sealed totals, then every returned row against its stored digest.
+        Writers persist the witness before they commit, so a failed fast proof
+        may be spurious: it falls back to the full verification these readers
+        always did, under the lock, so the outcome is the one that gave.
+        """
+        from src.workflows import inference_ledger
+        root = Path(settings.workspace_dir).resolve()
+        operation_ids, job_ids = list(operation_ids), list(job_ids)
+        account = await db.get(InferenceAccountingOwner, "deployment")
+        prior = db.info.get(inference_ledger._SESSION_KEY)
+        found = None
+        if account is not None:
+            try:
+                with _continuity_lock(root, exclusive=False) as workspace:
+                    ledger = await self._read_ledger(db, workspace, account)
+                    rows = {}
+                    for operation_id in operation_ids:
+                        row = await db.get(InferenceCostReservation, operation_id)
+                        if row is not None:
+                            rows[row.operation_id] = row
+                    if job_ids:
+                        for row in (await db.execute(select(InferenceCostReservation)
+                                .where(InferenceCostReservation.job_id.in_(job_ids)))).scalars():
+                            rows[row.operation_id] = row
+                    inference_ledger.verify_loaded_rows(ledger, list(rows.values()))
+                    found = sorted(rows.values(), key=lambda row: row.operation_id)
+            except (InferenceAccountingError, inference_ledger.LedgerVerificationError):
+                found = None
+            finally:
+                # A read never leaves its verification state in the caller's session.
+                if prior is None:
+                    db.info.pop(inference_ledger._SESSION_KEY, None)
+                else:
+                    db.info[inference_ledger._SESSION_KEY] = prior
+        if found is not None:
+            async def selected(candidates):
+                return sorted(row.operation_id for row in candidates
+                    if row.operation_id in operation_ids or row.job_id in job_ids)
+            await self._shadow_helper(db, selected, found)
+            return found
+        account, rows = await self._accounting_rows(db)
+        with _continuity_lock(root) as workspace:
+            self._assert_accounting_continuity(workspace, account, rows)
+        return sorted((row for row in rows if row.operation_id in operation_ids or row.job_id in job_ids),
+            key=lambda row: row.operation_id)
+
     async def _group_rows(self, db: Any, state, group_id: str):
         """Exact general-task group members via the private lookup key.
 
@@ -792,15 +898,22 @@ class InferenceAccountingRepositoryMixin:
         existing ledger is verified and returned unchanged. A second account is
         never created when the external witness already names one.
         """
+        from src.workflows import inference_ledger
         root = Path(settings.workspace_dir).resolve()
         async with self._session() as db:
             await self._accounting_begin(db)
-            account, rows = await self._accounting_rows(db)
+            account = await db.get(InferenceAccountingOwner, "deployment")
+            rows = []
+            if account is None:
+                # Bootstrap needs an empty ledger; one row disproves it (#1095).
+                rows = list((await db.execute(select(InferenceCostReservation).limit(1))).scalars())
+                db.info[inference_ledger._SESSION_KEY] = inference_ledger.full_state(None, rows)
             with _continuity_lock(root, initialize=account is None, held_workspace=continuity_workspace) as workspace:
                 if account is not None:
-                    self._assert_accounting_continuity(workspace, account, rows, db=db)
+                    # Bounded (#1095): full only when this process owes it (R7).
+                    await self._open_ledger(db, workspace, account)
                     if db.info.get(_RESEAL_PENDING_KEY):
-                        await self._persist_accounting_witness(db, workspace, account, rows)
+                        await self._persist_accounting_witness(db, workspace, account)
                     return _witness(account)
                 prior = read_lifecycle_receipt(workspace)
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -814,7 +927,7 @@ class InferenceAccountingRepositoryMixin:
                 account.settings_history_json = _json([{"kind": "ledger_created", "recorded_at": now.isoformat()}])
                 db.add(account)
                 await db.flush()
-                await self._persist_accounting_witness(db, workspace, account, rows)
+                await self._persist_accounting_witness(db, workspace, account)
                 return _witness(account)
 
     async def reserve_inference_cost(self, *, operation_id: str, job_id: str, owner_id: str,

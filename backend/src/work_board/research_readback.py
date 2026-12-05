@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 from sqlalchemy import select
 
-from config.settings import settings
 from src.db.models import WorkflowRunState
 from src.work_board.pipeline_contracts import digest
 from src.work_board.pipelines import root_binding
@@ -130,7 +128,7 @@ async def original_group_binds(db, run, *, typed_inputs):
     """Read exact original child/accounting group without renewing any authority."""
     from datetime import timezone
     from src.workflows.job_runtime import DurableJobRepository, _digest
-    from src.workflows.inference_accounting import _continuity_lock, InferenceAccountingError
+    from src.workflows.inference_accounting import InferenceAccountingError
     model = ResearchDossierInput.model_validate(typed_inputs)
     authority = json.loads(run.declared_authority_json)
     creation = _checkpoint(run, "research:creation")
@@ -170,10 +168,11 @@ async def original_group_binds(db, run, *, typed_inputs):
             or row.deadline_at is None or row.deadline_at.replace(tzinfo=timezone.utc) > run.deadline_at.replace(tzinfo=timezone.utc)):
             raise ValueError("research original child identity changed")
     jobs = DurableJobRepository()
-    account, costs = await jobs._accounting_rows(db)
     try:
-        with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
-            jobs._assert_accounting_continuity(workspace, account, costs)
+        # Bounded (#1095): rows naming a child, plus each fixed slot id so a
+        # slot row moved off its child by an edit is still digest-checked.
+        costs = await jobs._verified_reader_rows(db, job_ids=creation["child_ids"],
+            operation_ids=["remote:"+child for child in creation["child_ids"]])
     except InferenceAccountingError as exc:
         raise ValueError("research original accounting proof unavailable") from exc
     group = [cost for cost in costs if cost.job_id in creation["child_ids"]]
@@ -213,7 +212,6 @@ async def _materialized_dossier(db, task, attempt, run):
     from src.security.trust_contract import canonical_digest
     from src.work_board.dispatcher import _parse_typed_input
     from src.workflows.job_runtime import DurableJobRepository, _digest
-    from src.workflows.inference_accounting import _continuity_lock
     await original_admission_current(db, task, attempt, run)
     inputs = ResearchDossierInput.model_validate(_parse_typed_input(task))
     await original_group_binds(db, run, typed_inputs=inputs)
@@ -227,9 +225,8 @@ async def _materialized_dossier(db, task, attempt, run):
     if not creation_binds(run, creation, authority.get("research_authority_schema_version")):
         raise ValueError("research original creation identity changed")
     jobs = DurableJobRepository()
-    account, costs = await jobs._accounting_rows(db)
-    with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
-        jobs._assert_accounting_continuity(workspace, account, costs)
+    # Bounded (#1095): each child's fixed request row by id, digest-verified.
+    costs = await jobs._verified_reader_rows(db, operation_ids=["remote:"+child_id for child_id in creation["child_ids"]])
     children = []
     refs = []
     for slot, child_id in enumerate(creation["child_ids"]):

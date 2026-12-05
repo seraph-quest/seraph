@@ -1290,8 +1290,12 @@ or vault content. The live dump is `composition` in `/api/runtime/status` and
 composition dump [--node /absolute/node]` prints the offline dump: it runs
 keyless (`env -i`), opens the managed local workspace's `seraph.db` read-only,
 checks the reviewed Cordis package without starting the child, and exits
-non-zero unless the inventory decodes and the profile validates. It is dev-only; production reads the
-status route.
+non-zero unless the inventory decodes, every declared domain has an owner row
+(a partially seeded inventory shows those domains as `state: "missing"` and
+fails; the next Seraph start seeds them) and the profile validates. It is
+dev-only and refused for `-e prod` before any env file is read; production
+reads the status route. A Cordis host snapshot that fails is reported as
+kernel `state: "unavailable"` in the live dump instead of failing the route.
 
 ### Bundles, named profiles and the patch layer (#1204)
 
@@ -3227,9 +3231,17 @@ fenced `transition_domain` writer (`ready → draining → blocked@E+1 → ready
 one transaction), then reactivation at E+1. Only one transition per domain runs
 at a time, and the domain stays claimed (status `transition: reactivating`)
 until that reactivation settles, so a released domain already shows its new
-activation or its block reason. A failure leaves the domain visibly blocked with its fix, or, when
+activation or its block reason. Only the transition's own task, in its
+`reactivating` phase, may activate a claimed domain; no caller can assert that
+claim. A failure leaves the domain visibly blocked with its fix, or, when
 the row never moved, reactivates it at E without a "recovered" entry; the
-status shows `last_transition` (`succeeded` or `failed` with its reason).
+status shows `last_transition` (`succeeded` or `failed` with its reason). If
+the closing reactivation itself fails (a database or audit error, or a
+cancellation outside shutdown), the domain shows `blocked` with
+`<domain>_reactivation_failed` at the new epoch and the next tick re-reads the
+row at once. A transition is finished when the domain status has no
+`transition` field, not when `last_transition.status` is `succeeded`: the
+latter is set before the closing reactivation runs.
 
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,
@@ -6495,7 +6507,12 @@ daemon never receives limits: its archive is then never pruned. A 200 that
 lacks either limit, or a backend whose `screen-analysis-settings.json` is
 unreadable (the GET then omits both limits), also leaves the last received
 limits in force; the backend skips its own pruning with `settings_unreadable`
-and reports `capture_store.limits_status`. A non-zero `archive_max_mb` below 8
+and reports `capture_store.limits_status`. While the file is unreadable,
+`PUT /api/settings/screen-analysis` and the folder picker return 409
+`settings_unreadable` unless the PUT carries both `archive_retention_days` and
+`archive_max_mb`; `POST .../disable` always succeeds but stores only
+`enabled: false` and `limits_unknown: true`, which every reader treats as
+unreadable until both limits are saved (#1266). A non-zero `archive_max_mb` below 8
 (one capture can be 8 MiB) is refused with 422, and the file a request just
 wrote is never pruned by that request. The settings file is written atomically.
 `PUT /api/settings/screen-analysis` no longer accepts the legacy capture fields

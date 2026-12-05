@@ -36,6 +36,32 @@ class TestConsolidateSession:
             await consolidate_session("s1")
             mock_completion.assert_not_called()
 
+    async def test_a_flush_whose_root_was_revoked_is_skipped_not_reported_as_a_guardian_block(self, async_db, sm):
+        """#1140: an operator logout before an operator-owned flush is a skipped flush."""
+        from src.runtime_plugins.guardian_turns import GuardianBlocked
+        from src.scheduler import background_inference
+        from src.security.trust_contract import PrincipalType, TrustPrincipal
+        await sm.get_or_create("s1")
+        await sm.add_message("s1", "user", "My name is Alice and I work at ACME Corp as a software engineer.")
+        await sm.add_message("s1", "assistant", "Nice to meet you, Alice! That sounds like a great position.")
+        root = TrustPrincipal(principal_id="operator:alice", principal_type=PrincipalType.OPERATOR,
+                              authenticated=True, revoked=True, operator_session_id="root-1")
+
+        with patch("src.memory.consolidator.extract_session_memories",
+                   AsyncMock(side_effect=GuardianBlocked("native_original_root_inactive"))), patch(
+                "src.observer.delivery.deliver_or_queue", AsyncMock()) as deliver:
+            result = await consolidate_session("s1", manager=sm, root_principal=root)
+
+        assert (result.outcome, result.should_cache_fingerprint) == ("skipped", False)
+        deliver.assert_not_awaited()  # no proactive "Memory consolidation is blocked" message
+        row = next(job for job in (await background_inference.background_inference_status())["jobs"]
+                   if job["job_id"] == "memory_consolidation")
+        assert row["blocked"] is False
+        events = await audit_repository.list_events(limit=10)
+        assert any(event["event_type"] == "background_task_skipped" and event["tool_name"] == "session_consolidation"
+                   and event["details"]["reason"] == "native_original_root_inactive" for event in events)
+        assert not any(event["event_type"] == "scheduler_job_blocked" for event in events)
+
     async def test_extracts_facts(self, async_db, sm):
         await sm.get_or_create("s1")
         await sm.add_message("s1", "user", "My name is Alice and I work at ACME Corp as a software engineer.")

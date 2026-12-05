@@ -220,7 +220,12 @@ async def live_composition_dump(host) -> dict[str, Any]:
     from sqlalchemy import select
     from src.db.engine import get_session
     from src.db.models import RuntimeCompositionState
-    facts, plugins = _cordis_facts(host)
+    try:
+        facts, plugins = _cordis_facts(host)
+    except Exception:  # noqa: BLE001 - a failing host snapshot is reported, never a 500 (#1201)
+        from .composition import CORDIS_VERSION
+        facts, plugins = ({"cordis_version": CORDIS_VERSION, "state": "unavailable",
+                           "reason": "cordis_snapshot_unavailable"}, {})
     try:
         async with get_session() as db:
             raw = list((await db.execute(select(RuntimeCompositionState)
@@ -295,7 +300,9 @@ def main(argv: list[str] | None = None) -> int:
     dump = offline_composition_dump(args.workspace, node_path=args.node, profile=args.profile,
                                     deployment_environment=args.deployment_environment)
     print(json.dumps(dump, indent=2, sort_keys=True))
-    return 0 if dump["inventory"]["state"] == "ok" and dump["profile"]["state"] == "valid" else 1
+    # A partially seeded inventory decodes, but its missing domains fail the dump (#1201).
+    complete = all(domain["state"] != "missing" for bundle in dump["bundles"] for domain in bundle["domains"])
+    return 0 if dump["inventory"]["state"] == "ok" and complete and dump["profile"]["state"] == "valid" else 1
 
 
 if __name__ == "__main__":

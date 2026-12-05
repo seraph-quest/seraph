@@ -1168,6 +1168,129 @@ async def test_unreadable_screen_analysis_settings_hide_capture_limits(client, t
 
 
 @pytest.mark.asyncio
+async def test_unreadable_screen_analysis_settings_are_never_replaced_by_default_limits(client, tmp_path, monkeypatch):
+    """#1266: a save while the file is unreadable is refused unless it carries both limits."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(settings, "screen_capture_archive_dir", str(tmp_path / "archive"))
+    monkeypatch.delenv("SERAPH_SCREENSHOT_FOLDER", raising=False)
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text("{\"archive_max_mb\": 10", encoding="utf-8")
+
+    for body in ({"enabled": True}, {"archive_retention_days": 30}, {"archive_max_mb": 64}):
+        refused = await client.put("/api/settings/screen-analysis", json=body)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "settings_unreadable"
+    dialog = AsyncMock(return_value=str(picked))
+    with patch("src.api.settings._choose_screenshot_folder_with_native_dialog", new=dialog):
+        picker = await client.post("/api/settings/screen-analysis/screenshot-folder/pick")
+    assert picker.status_code == 409 and picker.json()["detail"]["code"] == "settings_unreadable"
+    dialog.assert_not_awaited()  # refused before the native dialog opens
+    assert path.read_text(encoding="utf-8") == "{\"archive_max_mb\": 10"  # nothing persisted
+
+    # Both limits re-entered explicitly: the file is replaced with them.
+    accepted = await client.put("/api/settings/screen-analysis",
+                                json={"enabled": True, "archive_retention_days": 30, "archive_max_mb": 64})
+    assert accepted.status_code == 200, accepted.text
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert (stored["archive_retention_days"], stored["archive_max_mb"], stored["enabled"]) == (30, 64, True)
+    assert "settings_unreadable" not in stored
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_consent_on_unreadable_settings_never_invents_limits(client, tmp_path, monkeypatch):
+    """#1266 review: disable always succeeds but stores only consent-off and a "limits unknown"
+    marker, so the PUT guard, the limits reader and the cleanup stay closed until both limits
+    are re-entered."""
+    import os
+    from datetime import datetime
+
+    from src.observer.local_capture_upload import LOCAL_CAPTURE_UPLOAD_DIRNAME, capture_store_limits
+    from src.scheduler.jobs.screen_cleanup import _cleanup_capture_uploads
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shots = tmp_path / "shots"
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(settings, "screen_capture_archive_dir", str(tmp_path / "archive"))
+    monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(shots))
+    monkeypatch.setenv("SERAPH_SCREEN_CAPTURE_ARCHIVE_DIR", str(tmp_path / "archive"))
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text('{"archive_max_mb": 10, "archive_retention_days": 3', encoding="utf-8")
+    ancient = datetime.now().timestamp() - 400 * 24 * 3600
+    upload = shots / LOCAL_CAPTURE_UPLOAD_DIRNAME / "2025-01-01" / "cap-0.png"
+    upload.parent.mkdir(parents=True, mode=0o700)
+    shots.chmod(0o700)
+    (shots / LOCAL_CAPTURE_UPLOAD_DIRNAME).chmod(0o700)
+    upload.write_bytes(b"x" * 1024)
+    os.utime(upload, (ancient, ancient))
+
+    disabled = await client.post("/api/settings/screen-analysis/disable")
+    assert disabled.status_code == 200, disabled.text
+    body = disabled.json()
+    assert body["enabled"] is False and body["settings_unreadable"] is True
+    assert "archive_max_mb" not in body and "archive_retention_days" not in body
+    assert json.loads(path.read_text(encoding="utf-8")) == {"enabled": False, "limits_unknown": True}
+    assert capture_store_limits() is None
+
+    enabled = await client.put("/api/settings/screen-analysis", json={"enabled": True})
+    assert enabled.status_code == 409 and enabled.json()["detail"]["code"] == "settings_unreadable"
+    result, max_mb, retention_days = await _cleanup_capture_uploads()
+    assert (result.skipped_reason, max_mb, retention_days) == ("settings_unreadable", None, None)
+    assert upload.exists()  # nothing pruned on unknown limits
+    # Withdrawing again stays possible and still invents nothing.
+    assert (await client.post("/api/settings/screen-analysis/disable")).status_code == 200
+    assert json.loads(path.read_text(encoding="utf-8")) == {"enabled": False, "limits_unknown": True}
+
+    accepted = await client.put("/api/settings/screen-analysis",
+                                json={"enabled": True, "archive_retention_days": 30, "archive_max_mb": 64})
+    assert accepted.status_code == 200, accepted.text
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert "limits_unknown" not in stored
+    assert (stored["enabled"], stored["archive_retention_days"], stored["archive_max_mb"]) == (True, 30, 64)
+    assert accepted.json()["settings_unreadable"] is False
+    assert capture_store_limits() is not None
+
+
+def test_screen_analysis_settings_write_drops_the_unreadable_flag_and_stages_under_a_declared_name(
+        tmp_path, monkeypatch):
+    """#1266/#1141: the read-time flag is never stored; a killed write's temp is a declared staging
+    file, and the next write removes it; a symlinked settings path is replaced, not written through."""
+    import os
+
+    from src.observer import screen_analysis_settings as module
+    from src.workspace.state_registry import canonical_workspace_registry
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    path = workspace / "screen-analysis-settings.json"
+    module.write_screen_analysis_settings({"archive_max_mb": 64, "settings_unreadable": True})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"archive_max_mb": 64}
+
+    dead_pid = 2 ** 22 + 1  # above every platform's pid limit: never a live process
+    for name in (f".screen-analysis-settings.json.{dead_pid}.tmp",):
+        (workspace / name).write_text("{}", encoding="utf-8")
+    registry = canonical_workspace_registry(workspace)
+    assert registry.classify_path(f".screen-analysis-settings.json.{dead_pid}.tmp").value == "cache"
+    (workspace / ".screen-analysis-settings-abc123.tmp").write_text("{}", encoding="utf-8")  # old temp form
+    module.write_screen_analysis_settings({"archive_max_mb": 128})
+    assert sorted(os.listdir(workspace)) == ["screen-analysis-settings.json"]
+
+    target = tmp_path / "outside.json"
+    target.write_text("{}", encoding="utf-8")
+    path.unlink()
+    path.symlink_to(target)
+    module.write_screen_analysis_settings({"archive_max_mb": 256})
+    assert not path.is_symlink()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"archive_max_mb": 256}
+    assert target.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.asyncio
 async def test_screen_analysis_settings_reject_capture_cap_below_one_capture(client, tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

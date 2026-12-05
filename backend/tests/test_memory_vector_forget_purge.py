@@ -395,3 +395,82 @@ async def test_pending_marker_is_found_whatever_the_json_spacing(lance_workspace
     assert _lance_files_containing(lance_dir, secret) == []
     assert _lance_files_containing(lance_dir, "KEEP-malformed-12")
     assert await _marker(memory_id) == DERIVED_VECTOR_PURGE_COVERED
+
+
+class _ForbiddenLock:
+    """A write lock that fails the test if a reader takes it."""
+
+    def __init__(self):
+        self.entered = 0
+
+    def __enter__(self):
+        self.entered += 1
+        raise AssertionError("recall took the vector write lock")
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def test_recall_opens_an_existing_table_without_the_write_lock(lance_workspace, monkeypatch):
+    """#1421 item 1: recall never queues behind a purge rewrite or an add."""
+    secret = "RECALL-without-lock-41: an existing row"
+    assert vector_store.add_memory(secret, category="fact", source_session_id=_OWNER)
+    forbidden = _ForbiddenLock()
+    monkeypatch.setattr(vector_store, "_write_lock", forbidden)
+    table = vector_store._get_or_create_table(metadata=_METADATA)
+    assert [row["text"] for row in table.to_arrow().to_pylist()] == [secret]
+    rows, degraded = vector_store._search_with_status(secret, top_k=1)
+    assert degraded is False
+    assert [row["text"] for row in rows] == [secret]
+    assert forbidden.entered == 0
+
+
+def test_creating_a_missing_table_still_takes_the_write_lock(lance_workspace, monkeypatch):
+    recording = _RecordingLock(vector_store._write_lock)
+    monkeypatch.setattr(vector_store, "_write_lock", recording)
+    table = vector_store._get_or_create_table(metadata=_METADATA)
+    assert table.count_rows() == 0
+    assert [event for event, _name in recording.events] == ["acquire", "release"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_vector_write_still_records_its_embedding_id():
+    """#1421 item 3: an add that waits behind a purge is never abandoned.
+
+    The writer runs in a thread gated by the test. While it is blocked, the
+    event loop's clock jumps an hour ahead, so any timer around the write
+    would fire. The write then finishes, and its row id is recorded, so the
+    row stays purgeable by memory id.
+    """
+    import asyncio
+
+    from src.memory.pipeline.merge import _write_embedding
+    from src.memory.types import ConsolidatedMemoryItem, MemoryCategory, MemoryKind
+
+    started, release = threading.Event(), threading.Event()
+
+    def gated_writer(**_kwargs):
+        started.set()
+        release.wait()
+        return "row-written-after-a-long-wait"
+
+    item = ConsolidatedMemoryItem(text="slow write", kind=MemoryKind.fact, category=MemoryCategory.fact)
+    writing = asyncio.create_task(_write_embedding(item=item, session_id=_OWNER, vector_writer=gated_writer))
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, started.wait)
+    real_time = loop.time
+    turn_after_timers = loop.create_future()
+    # Due once the clock jumps; any earlier timer (a write timeout) fires in
+    # the same loop turn, before this one, and its cancellation is queued
+    # before this test resumes.
+    loop.call_at(real_time() + 1800, turn_after_timers.set_result, None)
+    loop.time = lambda: real_time() + 3600  # type: ignore[method-assign]
+    try:
+        await turn_after_timers
+        assert not writing.done()
+    finally:
+        loop.time = real_time  # type: ignore[method-assign]
+        release.set()
+    result = await writing
+    assert result.embedding_id == "row-written-after-a-long-wait"
+    assert result.stored is True and result.failed is False

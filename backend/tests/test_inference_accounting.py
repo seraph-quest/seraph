@@ -847,6 +847,47 @@ async def test_shared_sync_async_stream_broker_one_active(accounting_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [True, False])
+async def test_early_stopped_broker_stream_releases_lease_before_aclose_returns(accounting_db, durable):
+    """#1245: closing a broker stream early closes its inner streams now.
+
+    The lease is released, the provider iterator is finalized and (durable
+    accounting) the operation is settled before ``aclose()`` returns, so none
+    of it waits for the collector's finalizer task at loop close.
+    """
+    setup_configuration()
+    repository = DurableJobRepository()
+    await repository.ensure_inference_ledger()
+    broker = RemoteInferenceAdmissionBroker(durable_accounting=durable)
+    events = []
+    async def provider():
+        try:
+            yield {"usage": {"cost": "0.000002"}}
+            events.append("second delta requested")
+            yield {"usage": {"cost": "0.000003"}}
+        finally:
+            events.append("provider closed")
+    stream = broker.stream(request(f"early-stop-{durable}"), provider)
+    first = await anext(stream)
+    assert first == {"usage": {"cost": "0.000002"}}
+    assert broker._active_operation_id == f"early-stop-{durable}"
+    # A contacted stream stopped by its consumer is an uncertain provider
+    # outcome; the broker reports it from the close (see the cancel test below).
+    from src.model_fabric.gpu_admission import GpuAdmissionUncertainError
+    with pytest.raises(GpuAdmissionUncertainError):
+        await stream.aclose()
+    assert events == ["provider closed"]
+    assert broker._active_operation_id is None
+    assert broker._active_task is None
+    if durable:
+        snapshot = await repository.inference_accounting_snapshot()
+        (row,) = snapshot["operations"]
+        assert row["operation_id"] == "early-stop-True"
+        assert row["state"] == "settled"
+        assert row["actual_cost_microusd"] == 2
+
+
+@pytest.mark.asyncio
 async def test_cancel_before_and_after_contact_retains_unknown_without_replay(accounting_db):
     _root, engine, _factory = accounting_db
     setup_configuration()

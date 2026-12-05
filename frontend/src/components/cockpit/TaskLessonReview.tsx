@@ -73,7 +73,11 @@ function OwnedTaskLessonReview({ task, ownerPrincipalId, ownerSessionId, proposa
   const [autoAck, setAutoAck] = useState(false);
   const generation = useRef(0);
   const owned = Boolean(ownerPrincipalId && ownerSessionId && task.owner_principal_id === ownerPrincipalId && task.owner_session_id === ownerSessionId && task.ownership_access !== "recovered_read_only");
-  useEffect(() => { ++generation.current; setSource(null); setLesson(null); setCorrection(""); setBusy(false); setError(null); setAutoAck(false); return () => { ++generation.current; }; }, [task.task_id, task.task_revision, ownerPrincipalId, ownerSessionId]);
+  // TaskLessonReview keys this component on the task and owner, so a change
+  // remounts it with fresh state; unmount fences work in flight. No
+  // mount-time reset, which could discard a click made before passive
+  // effects flushed (#1246).
+  useEffect(() => () => { ++generation.current; }, []);
   useEffect(() => {
     if (!proposalId || !owned) return;
     const version = ++generation.current; setBusy(true); setError(null); setLesson(null);

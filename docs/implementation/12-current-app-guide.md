@@ -6487,7 +6487,12 @@ daemon never receives limits: its archive is then never pruned. A 200 that
 lacks either limit, or a backend whose `screen-analysis-settings.json` is
 unreadable (the GET then omits both limits), also leaves the last received
 limits in force; the backend skips its own pruning with `settings_unreadable`
-and reports `capture_store.limits_status`. A non-zero `archive_max_mb` below 8
+and reports `capture_store.limits_status`. While the file is unreadable,
+`PUT /api/settings/screen-analysis` and the folder picker return 409
+`settings_unreadable` unless the PUT carries both `archive_retention_days` and
+`archive_max_mb`; `POST .../disable` always succeeds but stores only
+`enabled: false` and `limits_unknown: true`, which every reader treats as
+unreadable until both limits are saved (#1266). A non-zero `archive_max_mb` below 8
 (one capture can be 8 MiB) is refused with 422, and the file a request just
 wrote is never pruned by that request. The settings file is written atomically. After a topology
 switch or a long run of failed uploads, the two stores together can hold up

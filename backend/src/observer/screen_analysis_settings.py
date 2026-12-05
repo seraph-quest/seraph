@@ -97,6 +97,12 @@ def screen_analysis_settings_path() -> Path:
     return Path(settings.workspace_dir).expanduser().resolve() / "screen-analysis-settings.json"
 
 
+# Written instead of invented limits when consent is withdrawn while the file
+# is unreadable (#1266). Every reader treats a file carrying it as unreadable
+# (``settings_unreadable``) until both archive limits are saved explicitly.
+LIMITS_UNKNOWN_KEY = "limits_unknown"
+
+
 def read_screen_analysis_settings() -> dict[str, object]:
     """Return persisted screen-analysis settings with env/config overrides applied."""
     payload = _default_screen_analysis_settings()
@@ -113,6 +119,8 @@ def read_screen_analysis_settings() -> dict[str, object]:
         if not isinstance(loaded, dict):
             payload["settings_unreadable"] = True
         else:
+            if loaded.get(LIMITS_UNKNOWN_KEY) is True:
+                payload["settings_unreadable"] = True
             for key in (
                 "enabled",
                 "provider",

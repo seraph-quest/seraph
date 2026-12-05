@@ -1254,6 +1254,13 @@ async def disable_screen_analysis():
     unlike ``PUT /settings/screen-analysis``, which can also turn it on.
     """
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable"):
+        # #1266: withdrawal always succeeds, but never invents limits. Only
+        # consent-off and an explicit "limits unknown" marker are stored; every
+        # reader stays unreadable until both limits are re-entered.
+        from src.observer.screen_analysis_settings import LIMITS_UNKNOWN_KEY
+        _write_screen_analysis_settings({"enabled": False, LIMITS_UNKNOWN_KEY: True})
+        return await get_screen_analysis_settings()
     payload["enabled"] = False
     _strip_derived_screen_fields(payload, explicit_provider=False)
     _write_screen_analysis_settings(payload)

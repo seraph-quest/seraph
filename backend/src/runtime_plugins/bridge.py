@@ -28,7 +28,7 @@ def _callback_budget(native_binding: Any) -> int:
     return BRANCH_CALLBACKS.get(getattr(getattr(original, "binding", None), "native_branch", None), MAX_CALLBACKS)
 
 
-NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported"})
+NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported", "node_probe_unresponsive"})
 BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "build_receipt_invalid",
                            "runtime_package_invalid_or_missing", "package_pin_mismatch"})
 

@@ -3372,7 +3372,10 @@ same Node: when the package is missing or stale it runs `cordis build`; like the
 frontend it never installs dependencies, so a fresh checkout first runs
 `npm ci --prefix runtime/cordis --ignore-scripts`. Otherwise it prints the
 blocked reason (`build_dependencies_missing`, `node_unsupported`, ...) and the
-exact fix while core startup continues. Runtime status (Settings → Diagnostics →
+exact fix while core startup continues. The `node --version` probe has no
+short limit, so a slow first run (macOS checking a new Node binary) never
+reads as unsupported; only a probe still running after 120 s is reported, as
+`node_probe_unresponsive`, and the next start probes again (#1424). Runtime status (Settings → Diagnostics →
 Runtime host)
 and the discovery panel carry the same fix (`recovery`): install Node 22.12+/24
 and set `CORDIS_NODE_PATH`, run the `npm ci` above, or run

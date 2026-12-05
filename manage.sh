@@ -1305,7 +1305,7 @@ function prepare_local_cordis() {
     fi
     reason="$(printf '%s' "$status" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p')"
     case "$reason" in
-        node_missing|node_unavailable|node_unsupported|build_dependencies_missing) ;;
+        node_missing|node_unavailable|node_unsupported|node_probe_unresponsive|build_dependencies_missing) ;;
         *)
             echo "Building the reviewed Cordis research runtime ($reason) ..."
             if cordis_cli build "${node_args[@]}" >>"$LOCAL_BACKEND_LOG_FILE" 2>&1 \
@@ -1319,7 +1319,7 @@ function prepare_local_cordis() {
     esac
     echo "Cordis runtime unavailable (${reason:-unknown}); chat and goal discovery are blocked with no legacy fallback (unless chat was rolled back to the legacy loop in Settings), and the cockpit shows this." >&2
     case "$reason" in
-        node_missing|node_unavailable|node_unsupported)
+        node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
             echo "  Fix: install Node 22.12+ or 24.x and set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH), then rerun." >&2 ;;
         build_dependencies_missing)
             echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0), then rerun; this run builds it." >&2 ;;

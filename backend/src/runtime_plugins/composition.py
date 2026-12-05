@@ -381,6 +381,15 @@ def _trusted_file(path: Path, *, executable: bool = False) -> None:
         raise CompositionBlocked("runtime_package_missing") from exc
 
 
+# A liveness bound, never a support test (#1424). The first time macOS runs a
+# new or copied Node binary it checks it first (Gatekeeper/XProtect), which can
+# take many seconds, so how long the probe takes never decides support. A probe
+# still running after this long is a hung binary: it is reported as
+# ``node_probe_unresponsive`` (retried on the next start), never as
+# ``node_unsupported`` or ``node_unavailable``.
+NODE_PROBE_LIVENESS_SECONDS = 120.0
+
+
 def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
     if node_path is None:
         found = shutil.which("node")
@@ -394,11 +403,13 @@ def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
     _trusted_file(node, executable=True)
     try:
         result = subprocess.run([str(node), "--version"], env=CHILD_ENV, close_fds=True,
-                                capture_output=True, timeout=1, check=True)
+                                capture_output=True, timeout=NODE_PROBE_LIVENESS_SECONDS, check=True)
         version = result.stdout.decode("ascii").strip()
         match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", version)
         if match is None or not ((int(match[1]) == 22 and int(match[2]) >= 12) or int(match[1]) == 24):
             raise CompositionBlocked("node_unsupported")
+    except subprocess.TimeoutExpired as exc:
+        raise CompositionBlocked("node_probe_unresponsive") from exc
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         raise CompositionBlocked("node_unavailable") from exc
     return node, version

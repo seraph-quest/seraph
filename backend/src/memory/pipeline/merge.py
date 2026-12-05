@@ -131,14 +131,16 @@ async def _write_embedding(
     vector_writer: Callable[..., str],
 ) -> EmbeddingWriteResult:
     try:
-        embedding_id = await asyncio.wait_for(
-            asyncio.to_thread(
-                vector_writer,
-                text=item.text,
-                category=item.category.value,
-                source_session_id=session_id,
-            ),
-            timeout=10,
+        # No timer around the write (#1421): add_memory waits for the vector
+        # write lock behind a purge rewrite, and a timed-out wait left its
+        # thread writing a lance row whose embedding_id was never recorded,
+        # so that text could never be purged by memory id. The embedder
+        # bounds its own transport; the row id is always recorded here.
+        embedding_id = await asyncio.to_thread(
+            vector_writer,
+            text=item.text,
+            category=item.category.value,
+            source_session_id=session_id,
         )
         normalized_embedding_id = (
             embedding_id.strip()
@@ -150,8 +152,6 @@ async def _write_embedding(
             stored=normalized_embedding_id is not None,
             failed=normalized_embedding_id is None,
         )
-    except asyncio.TimeoutError:
-        logger.warning("add_memory timed out for session %s", session_id[:8])
     except Exception:
         logger.exception("add_memory failed for session %s", session_id[:8])
     return EmbeddingWriteResult(failed=True)

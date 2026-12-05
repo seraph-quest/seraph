@@ -49,7 +49,10 @@ def main():
         ready=parser.stdout.readline(4097)
         packet=json.loads(ready)
         if len(ready)>4096 or packet.get("state")!="ready" or packet.get("nonce")!=binding["nonce"]:
-            reason=(packet.get("reason") if general and packet.get("reason") == "document_confinement_unavailable"
+            # Only fixed typed refusals pass through; anything else stays generic.
+            typed=packet.get("reason") if isinstance(packet,dict) else None
+            reason=(typed if typed == "document_memory_limit_unsupported"
+                or (general and typed == "document_confinement_unavailable")
                 else "document_resource_self_check_failed")
         else:
             if build and (set(packet) != {"state", "nonce", "network_denied", "profile"}

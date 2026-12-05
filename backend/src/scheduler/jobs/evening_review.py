@@ -2,8 +2,7 @@
 
 import asyncio
 import logging
-from datetime import date
-from time import perf_counter
+from src.utils.clock import get_clock
 
 from config.settings import settings
 from src.audit.runtime import log_background_task_event, log_scheduler_job_event
@@ -47,7 +46,7 @@ async def _count_messages_today() -> tuple[int, bool]:
         from sqlmodel import select, func
 
         async with get_db_session() as db:
-            today = date.today()
+            today = get_clock().now().date()
             result = await db.execute(
                 select(func.count(Message.id)).where(
                     func.date(Message.created_at) == today
@@ -74,7 +73,7 @@ async def _get_completed_goals_today() -> tuple[list[str], bool]:
         from src.goals.repository import goal_repository
 
         goals = await goal_repository.list_goals(status="completed")
-        today = date.today()
+        today = get_clock().now().date()
         return [
             g.title for g in goals
             if g.updated_at and g.updated_at.date() == today
@@ -95,7 +94,7 @@ async def _get_completed_goals_today() -> tuple[list[str], bool]:
 
 async def run_evening_review() -> None:
     """Generate and send the evening review to connected clients."""
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
     try:
         from src.observer.manager import context_manager
 
@@ -152,7 +151,7 @@ async def run_evening_review() -> None:
                 job_name="evening_review",
                 outcome="timed_out",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "timeout_seconds": settings.agent_briefing_timeout,
                 },
             )
@@ -178,7 +177,7 @@ async def run_evening_review() -> None:
             job_name="evening_review",
             outcome="succeeded",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "response_length": len(review_text),
                 "completed_goal_count": len(completed_titles),
                 "message_count": message_count,
@@ -194,7 +193,7 @@ async def run_evening_review() -> None:
             job_name="evening_review",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
             },
         )

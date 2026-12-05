@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sys
 import json
 import asyncio
 import httpx
@@ -14,6 +15,13 @@ from tests.test_inference_accounting import accounting_db
 from config.settings import settings
 from src.auth.middleware import OperatorAuthMiddleware
 from src.db.models import WorkBoardInputArtifact
+
+# #1350/#1391: the comparison parser runs only under a hard RLIMIT_AS memory
+# bound, which macOS cannot set, so it refuses there by design. Modes that need
+# the parser to succeed run on Linux; the darwin mode asserts the typed refusal.
+LINUX_PARSER = pytest.mark.skipif(sys.platform != "linux", reason="parser needs RLIMIT_AS; macOS refuses (#1350)")
+DARWIN_PARSER_REFUSAL = pytest.mark.skipif(sys.platform != "darwin", reason="macOS memory-limit refusal (#1350)")
+_PARSER_SUCCESS_MODES = {"native", "recovery", "interruption", "cancel", "expiry_idle_touch", "priority"}
 
 
 @pytest.mark.asyncio
@@ -77,8 +85,10 @@ async def test_document_typed_workflow_controls_require_original_executor(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode",["ingest","native","recovery","interruption","cancel","unsupported",
-    "expiry_goal","expiry_budget","expiry_pair","expiry_root","expiry_changed","expiry_idle_touch","priority"])
+@pytest.mark.parametrize("mode",[pytest.param(mode,marks=LINUX_PARSER) if mode in _PARSER_SUCCESS_MODES else mode
+    for mode in ["ingest","native","recovery","interruption","cancel","unsupported",
+    "expiry_goal","expiry_budget","expiry_pair","expiry_root","expiry_changed","expiry_idle_touch","priority"]]
+    +[pytest.param("darwin_memory_limit",marks=DARWIN_PARSER_REFUSAL)])
 async def test_authenticated_private_pair_reserve_stream_seal_and_exact_bind(accounting_db, monkeypatch,mode):
     from src.api import auth, goals, work_board
     from src.vault import crypto
@@ -400,6 +410,16 @@ async def test_authenticated_private_pair_reserve_stream_seal_and_exact_bind(acc
             else:receipt=await dispatcher.run_pass()
             detail=await client.get('/api/work-board/tasks/'+task.json()['task']['task_id'])
             (root/'document-native-readback.json').write_text(json.dumps({"dispatch":receipt,"detail":detail.json()},indent=2))
+            if mode=="darwin_memory_limit":
+                task_id=task.json()['task']['task_id']
+                state=await client.get(f'/api/work-board/tasks/{task_id}/document-comparison')
+                assert state.status_code==200,state.text
+                assert state.json()['status']=='failed' and state.json()['reason_code']=='document_memory_limit_unsupported',state.text
+                assert state.json()['message']==("Seraph can't compare documents on this computer. It needs a memory limit "
+                    "that this operating system can't set. This works on Linux.")
+                assert state.json()['cleanup_proven'] and not state.json()['report_available']
+                assert (await client.get(f'/api/work-board/tasks/{task_id}/document-output/report')).status_code==409
+                return
             if mode=="interruption":
                 from src.db.models import WorkflowRunState
                 task_id=task.json()['task']['task_id']

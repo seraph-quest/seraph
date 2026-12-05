@@ -2,8 +2,7 @@
 
 import asyncio
 import logging
-from datetime import date
-from time import perf_counter
+from src.utils.clock import get_clock
 
 from config.settings import settings
 from src.audit.runtime import log_background_task_event, log_scheduler_job_event
@@ -67,19 +66,19 @@ def _normalize_summary(summary: dict) -> tuple[dict, list[str]]:
 
 async def run_activity_digest() -> None:
     """Generate and send the daily activity digest to connected clients."""
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
     try:
         from src.observer.screen_repository import screen_observation_repo
         from src.memory.soul import read_soul
 
-        summary = await screen_observation_repo.get_daily_summary(date.today())
+        summary = await screen_observation_repo.get_daily_summary(get_clock().now().date())
 
         if summary.get("total_observations", 0) == 0:
             await log_scheduler_job_event(
                 job_name="activity_digest",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "no_observations",
                 },
             )
@@ -147,7 +146,7 @@ async def run_activity_digest() -> None:
                 job_name="activity_digest",
                 outcome="timed_out",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "timeout_seconds": settings.agent_briefing_timeout,
                 },
             )
@@ -173,7 +172,7 @@ async def run_activity_digest() -> None:
             job_name="activity_digest",
             outcome="succeeded",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "response_length": len(digest_text),
                 "total_tracked_minutes": summary.get("total_tracked_minutes", 0),
                 "switch_count": summary.get("switch_count", 0),
@@ -189,7 +188,7 @@ async def run_activity_digest() -> None:
             job_name="activity_digest",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
             },
         )

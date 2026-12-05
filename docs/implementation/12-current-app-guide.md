@@ -585,6 +585,12 @@ the cockpit flow. Structural checks do not certify files malware-clean, and
 literal comparison does not establish general document understanding. Missing
 or ineffective parser resource limits block this profile; macOS native execution
 remains unverified. Availability follows the reviewed installed revision above.
+The parser runs only under a hard memory limit, which macOS cannot set. On macOS
+the comparison therefore refuses before reading any source, with the reason
+`document_memory_limit_unsupported` and the text "Seraph can't compare documents
+on this computer. It needs a memory limit that this operating system can't set.
+This works on Linux." It never runs without the limit
+([#1350](https://github.com/seraph-quest/seraph/issues/1350)).
 
 The accepted operator flow selects one PDF and one CSV against a bounded Goal,
 reserves their immutable private pair, and creates the typed comparison on the
@@ -3456,6 +3462,13 @@ cross-process upload-lock proof is ready; an unproved, stopped or changed
 filesystem profile blocks new uploads with a readable recovery state. Restart
 the managed document service to obtain a fresh local proof. That runtime check
 applies on each peer host; this receipt does not establish native macOS execution.
+Reading needs the same hard parser memory limit as comparison. On macOS, which
+cannot set it, a read returns `blocked` with reason
+`document_memory_limit_unsupported` and a plain `message` ("Seraph can't read
+documents on this computer. It needs a memory limit that this operating system
+can't set. This works on Linux."); the cockpit shows that text instead of asking
+for a replacement file. Document reading runs on Linux
+([#1350](https://github.com/seraph-quest/seraph/issues/1350)).
 Interrupted uploads show their upload writer kind and a separate cleanup-only
 reconcile control. Recovery must exclusively acquire the original generation/
 slot/nonce/source/owner-bound private lease inode before releasing the writer;

@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from time import perf_counter
+from src.utils.clock import get_clock
 
 from config.settings import settings
 from src.audit.runtime import log_background_task_event, log_scheduler_job_event
@@ -70,7 +70,7 @@ async def _get_relevant_memories() -> tuple[str, bool]:
 
 async def run_daily_briefing() -> None:
     """Generate and send the morning briefing to connected clients."""
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
     try:
         from src.observer.manager import context_manager
 
@@ -127,7 +127,7 @@ async def run_daily_briefing() -> None:
                 job_name="daily_briefing",
                 outcome="timed_out",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "timeout_seconds": settings.agent_briefing_timeout,
                 },
             )
@@ -153,7 +153,7 @@ async def run_daily_briefing() -> None:
             job_name="daily_briefing",
             outcome="succeeded",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "response_length": len(briefing_text),
                 "upcoming_event_count": len(ctx.upcoming_events),
                 "data_quality": data_quality,
@@ -168,7 +168,7 @@ async def run_daily_briefing() -> None:
             job_name="daily_briefing",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
             },
         )

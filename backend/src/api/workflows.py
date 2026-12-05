@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import errno
 import os
 import re
 from pathlib import Path, PurePosixPath
@@ -5398,7 +5399,7 @@ def _repo_change_open_workspace_file(
             raise RepoSandboxError("repository artifact hardlink is not allowed")
         return descriptor
     except OSError as exc:
-        if exc.errno in {getattr(os, "ELOOP", 40), getattr(os, "ENOTDIR", 20)}:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
             raise RepoSandboxError("repository artifact path contains a symlink") from exc
         raise
     finally:

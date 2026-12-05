@@ -681,6 +681,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
     *_excluded("utility", {
         "src.utils.background:track_task": ("background_task", "the tracked-task primitive every owner calls"),
         "src.utils.background:start_tracked_thread": ("thread", "the tracked-thread primitive every owner calls"),
+        "src.utils.background:run_in_tracked_thread": ("thread", "joins its own finished tracked thread off the loop before returning"),
         "src.runtime_plugins.guardian_turns:_on_loop": ("lifecycle_method", "cross-loop call helper; start is a local closure"),
         "src.runtime_plugins.guardian_turns:_on_loop.start": ("background_task", "the same helper's per-call task"),
         "src.model_fabric.execution:_run_awaitable_sync": ("thread", "sync-to-async bridge for repository coroutines"),

@@ -55,7 +55,7 @@ multiplication/subtraction. Missing is empty, never zero. Every result records
 source SHA-256, physical PDF page/extraction ordinal or CSV row and operands/
 formula. Extraction ordinals are not geometric PDF line claims.
 
-Pin pypdf6.19.0 and use its context-local configuration in a trusted child.
+Pin pypdf6.21.4 and use its context-local configuration in a trusted child.
 Support only classic xref, one Contents stream per page, uncompressed or one
 FlateDecode/Predictor1, fixed standard Type1 fonts and named standard encoding.
 Reject arrays, XObjects/images, embedded fonts/ToUnicode, forms/annotations,

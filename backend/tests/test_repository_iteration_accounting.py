@@ -142,7 +142,9 @@ class _Rows:
         self.rows = rows
 
     async def execute(self, _query):
-        return SimpleNamespace(scalars=lambda: list(self.rows))
+        # Every read returns these rows; no row has a NULL or invalid group key
+        # (the scoped reader's blocker probe, #1114, finds nothing).
+        return SimpleNamespace(scalars=lambda: list(self.rows), first=lambda: None)
 
 
 @pytest.mark.asyncio

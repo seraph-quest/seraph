@@ -91,7 +91,8 @@ if not os.environ.get("WORKSPACE_DIR") or (
     _SESSION_WORKSPACE = _create_private_workspace()
 
 os.environ.setdefault("OPENROUTER_API_KEY", "test-key")
-os.environ.setdefault("SCHEDULER_ENABLED", "false")
+# SCHEDULER_ENABLED is retired (#1337): tests keep the scheduler off through the
+# ``test_scheduler_default`` fixture (tests/support/composition.py), not the env.
 # Ordinary route tests run with the test-only auth bypass. Tests that need
 # another value set it in their own monkeypatch scope.
 os.environ["DEPLOYMENT_ENVIRONMENT"] = "test"

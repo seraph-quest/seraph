@@ -765,7 +765,9 @@ _EGRESS = "egress authority: "
 _CONSENT = "consent: "
 _PINNED_INFERENCE = "a setting of the pinned seraph.inference.v1 trust service (ADR-036 §3): "
 ENV_FLAGS: tuple[EnvFlag, ...] = (
-    _flag("SCHEDULER_ENABLED", "row", "selects whether the scheduler and its lifecycle domain start",
+    # #1337: retired; the row alone selects the scheduler. Still listed so boot
+    # ignores a default value and refuses a non-default one with no patch row.
+    _flag("SCHEDULER_ENABLED", "removed", "retired base of the row selecting whether the scheduler starts",
           row_id="seraph.scheduler.v1#enabled",
           gates=(f"{_LS}init_scheduler]", f"{_LS}runtime_lifecycle.start]")),
     _flag("USE_DELEGATION", "row", "selects the orchestrator and specialists instead of the single chat agent",

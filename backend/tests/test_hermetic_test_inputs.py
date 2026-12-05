@@ -143,7 +143,7 @@ def test_test_process_loads_no_env_file_and_runs_in_utc():
     # the values the root conftest sets itself.
     assert os.environ["DEPLOYMENT_ENVIRONMENT"] == "test"
     leftover = set(root_conftest.ambient_settings_variables(os.environ, frozenset(Settings.model_fields)))
-    assert leftover <= {"OPENROUTER_API_KEY", "SCHEDULER_ENABLED", "DEPLOYMENT_ENVIRONMENT",
+    assert leftover <= {"OPENROUTER_API_KEY", "DEPLOYMENT_ENVIRONMENT",
                         "OPERATOR_AUTH_ALLOW_UNAUTHENTICATED_TESTS", "CAPABILITY_JOURNAL_SECRET"}
     assert settings.operator_auth_local_no_login is False
     assert settings.operator_auth_secret == ""
@@ -185,7 +185,9 @@ def test_restore_undoes_direct_and_nested_settings_changes():
     # Order-independent check of the helpers the teardown hook calls.
     before_timeout = settings.agent_chat_timeout
     before_max_files = settings.repo_sandbox.max_files
+    before_fields_set = set(settings.model_fields_set)
     snapshot = snapshot_settings()
+    # The assignment also marks the field as explicitly set, which boot reads (#1337).
     settings.agent_chat_timeout = _LEAK_SENTINEL
     settings.repo_sandbox.max_files = -1
     settings.__dict__["not_a_field"] = 1
@@ -193,6 +195,7 @@ def test_restore_undoes_direct_and_nested_settings_changes():
     assert settings.agent_chat_timeout == before_timeout
     assert settings.repo_sandbox.max_files == before_max_files
     assert "not_a_field" not in settings.__dict__
+    assert set(settings.model_fields_set) == before_fields_set
 
 
 def _table_model_modules_in_src() -> set[str]:

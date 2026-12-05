@@ -34,6 +34,7 @@ const sidebars: SidebarsConfig = {
         },
         'docs-contract',
         'screenshot-folder-source',
+        'release-next',
         'release-2026-12-01',
         'release-2026-11-23',
         'release-2026-11-19',

@@ -1330,11 +1330,11 @@ catalogues:
 
   | Row | Env base layer | Values | Default | Env stage | Removal |
   | --- | --- | --- | --- | --- | --- |
-  | `seraph.scheduler.v1#enabled` | `SCHEDULER_ENABLED` | `false`, `true` | `true` | deprecated | #1337 |
-  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | supported | #1338 |
-  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | supported | #1339 |
-  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | supported | #1340 |
-  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | supported | #1341 |
+  | `seraph.scheduler.v1#enabled` | none (retired, #1337) | `false`, `true` | `true` | retired | #1337 |
+  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | deprecated | #1338 |
+  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | deprecated | #1339 |
+  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | deprecated | #1340 |
+  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | deprecated | #1341 |
 
   The two screenshot rows and the end-of-day report row are disable-only: they
   start observation, a screen-derived prompt or a screen-derived report, so a
@@ -1395,8 +1395,10 @@ id from the file is `redacted`.
 `delegation_enabled()`, `screenshot_folder_ingest_enabled()`,
 `screenshot_observation_digest_enabled()`, `end_of_day_report_enabled()`)
 returns the last patch layer's value, or the live environment setting when no
-layer set it. With no patch file an install behaves exactly as its environment
-says. The readers are:
+layer set it, except for a retired row, whose catalogue default applies (the
+scheduler row, #1337). With no patch file an install behaves as its
+environment says for every row that is not retired; boot refuses a retired
+flag whose value would change. The readers are:
 - scheduler: the engine (`init_scheduler`), the runtime lifecycle's scheduler
   domain, the background-inference status and the programme digest gate;
 - delegation: the agent factory, the `delegate_task` tool, the native tool
@@ -1418,13 +1420,18 @@ one of:
   sets the flag logs a warning naming the row and writes one
   `composition_env_flag_deprecated` audit event (also when a patch row overrides
   it: "deprecated; overridden by patch row …"). The row's stage, not where its
-  value came from, chooses the event. `SCHEDULER_ENABLED` is the first and so
-  far only deprecated flag;
+  value came from, chooses the event. `USE_DELEGATION`,
+  `SCREENSHOT_FOLDER_INGEST_ENABLED`, `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
+  and `END_OF_DAY_REPORT_ENABLED` are deprecated (#1338 to #1341); each can be
+  retired no earlier than the release after the first release that ships it
+  deprecated;
 - `retired`: the flag is no longer read. A value still set to the default is
   ignored, as is any value a patch row covers (audited
   `composition_env_flag_ignored`). A non-default value with no patch row refuses
-  boot with `env_flag_retired`, and the logged fix names the row to add. No row
-  is retired yet.
+  boot with `env_flag_retired`, and the logged fix names the row to add. The
+  scheduler row is retired (#1337): only the `seraph.scheduler.v1#enabled` row
+  in `<workspace>/composition.patch.json` turns the scheduler off. The
+  inventory lists the old flag as `removed` so a stale value is still handled.
 
 "Set" means the environment or the env file supplies the flag (pydantic's
 `model_fields_set`); a default never counts. The audit step runs in the
@@ -3184,8 +3191,8 @@ Timers keep their phase: a tick whose domain is not active returns at entry
 a visible block, rather than the scheduler being paused and resumed; an
 `EVENT_JOB_MISSED` listener records `skipped / missed_fire`. A non-active
 domain is re-evaluated on a gated tick at most every 5 s, so a restarted host
-or a finished transition resumes work without a restart. `SCHEDULER_ENABLED=false`
-shows the scheduler domain as `disabled`, never `blocked`, with no notification.
+or a finished transition resumes work without a restart. The
+`seraph.scheduler.v1#enabled` row set to `false` shows the scheduler domain as `disabled`, never `blocked`, with no notification.
 
 Fences: a tick carries its activation in a context variable, and its durable
 effects re-check the exact ready owner (`domain_ready` `EXISTS` on

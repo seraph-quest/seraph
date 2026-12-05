@@ -141,19 +141,23 @@ def _row(row_id: str, env_setting: str, *, values: tuple[bool, ...] = (False, Tr
 
 # The closed patchable-row catalogue. ADR-036 §6: each composition-selecting
 # environment flag gets a row and a removal issue; SCHEDULER_ENABLED was the
-# first row (#1204) and is the first on the removal path (#1206). Every other
-# boolean setting and launcher flag is classified in ``inventory.ENV_FLAGS``.
+# first row (#1204) and the first retired (#1337): its env value is no longer
+# read. Every other boolean setting and launcher flag is classified in
+# ``inventory.ENV_FLAGS``.
 PATCH_ROWS: dict[str, PatchRow] = {row.row_id: row for row in (
-    _row("seraph.scheduler.v1#enabled", "scheduler_enabled", default=True, env_stage="deprecated",
+    _row("seraph.scheduler.v1#enabled", "scheduler_enabled", default=True, env_stage="retired",
          removal_issue="#1337"),
-    _row("seraph.delegation.v1#enabled", "use_delegation", default=False, removal_issue="#1338"),
+    # Deprecated (#1338-#1341): still the base layer, noticed at each boot that sets them. They can
+    # be retired no earlier than the release after the first one that ships them deprecated.
+    _row("seraph.delegation.v1#enabled", "use_delegation", default=False, env_stage="deprecated",
+         removal_issue="#1338"),
     _row("seraph.scheduler.v1#screenshot_folder_ingest", "screenshot_folder_ingest_enabled", values=(False,),
-         default=True, removal_issue="#1339"),
+         default=True, env_stage="deprecated", removal_issue="#1339"),
     _row("seraph.scheduler.v1#screenshot_observation_digest", "screenshot_observation_digest_enabled",
-         values=(False,), default=True, removal_issue="#1340"),
+         values=(False,), default=True, env_stage="deprecated", removal_issue="#1340"),
     # Disable-only: a patch never undoes an operator's END_OF_DAY_REPORT_ENABLED=false.
     _row("seraph.scheduler.v1#end_of_day_report", "end_of_day_report_enabled", values=(False,), default=True,
-         removal_issue="#1341"),
+         env_stage="deprecated", removal_issue="#1341"),
 )}
 SCHEDULER_ROW = "seraph.scheduler.v1#enabled"
 DELEGATION_ROW = "seraph.delegation.v1#enabled"
@@ -584,26 +588,27 @@ def effective_row(row_id: str, base: Any = _UNSET) -> Any:
 
 
 def scheduler_enabled(base: Any = _UNSET) -> bool:
+    """The ``seraph.scheduler.v1#enabled`` row; SCHEDULER_ENABLED is retired (#1337), so ``base`` is never read."""
     return bool(effective_row(SCHEDULER_ROW, base))
 
 
 def delegation_enabled(base: Any = _UNSET) -> bool:
-    """USE_DELEGATION, or the ``seraph.delegation.v1#enabled`` row."""
+    """Deprecated USE_DELEGATION (still the base layer), or the ``seraph.delegation.v1#enabled`` row."""
     return bool(effective_row(DELEGATION_ROW, base))
 
 
 def screenshot_folder_ingest_enabled(base: Any = _UNSET) -> bool:
-    """SCREENSHOT_FOLDER_INGEST_ENABLED, or the disable-only screenshot-folder ingest row."""
+    """Deprecated SCREENSHOT_FOLDER_INGEST_ENABLED (still the base), or the disable-only ingest row."""
     return bool(effective_row(SCREENSHOT_FOLDER_INGEST_ROW, base))
 
 
 def screenshot_observation_digest_enabled(base: Any = _UNSET) -> bool:
-    """SCREENSHOT_OBSERVATION_DIGEST_ENABLED, or the disable-only digest row."""
+    """Deprecated SCREENSHOT_OBSERVATION_DIGEST_ENABLED (still the base layer), or the disable-only digest row."""
     return bool(effective_row(SCREENSHOT_OBSERVATION_DIGEST_ROW, base))
 
 
 def end_of_day_report_enabled(base: Any = _UNSET) -> bool:
-    """END_OF_DAY_REPORT_ENABLED, or the end-of-day report row."""
+    """Deprecated END_OF_DAY_REPORT_ENABLED (still the base layer), or the end-of-day report row."""
     return bool(effective_row(END_OF_DAY_REPORT_ROW, base))
 
 

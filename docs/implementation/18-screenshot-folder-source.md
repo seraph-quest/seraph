@@ -176,7 +176,7 @@ The Seraph settings UI describes this as a local screenshot folder, not as Serap
 - inspection endpoint
 - stored artifact type: `image`
 
-The settings panel saves `screenshot_folder` through `/api/settings/screen-analysis`. The manual scan action calls Seraph's local `/api/observer/screenshot-folder/scan` endpoint. Seraph can also run its own `screenshot_folder_ingest` scheduler job, controlled by `SCREENSHOT_FOLDER_INGEST_ENABLED`, `SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN`, and `SCREENSHOT_FOLDER_INGEST_LIMIT`. The local default is enabled, every 1 minute, up to 100 images per tick so a newly mounted backlog is ingested quickly enough for the remote analysis lane to stay supplied.
+The settings panel saves `screenshot_folder` through `/api/settings/screen-analysis`. The manual scan action calls Seraph's local `/api/observer/screenshot-folder/scan` endpoint. Seraph can also run its own `screenshot_folder_ingest` scheduler job, controlled by the disable-only patch row `seraph.scheduler.v1#screenshot_folder_ingest` (its env base `SCREENSHOT_FOLDER_INGEST_ENABLED` is deprecated, #1339), `SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN`, and `SCREENSHOT_FOLDER_INGEST_LIMIT`. The local default is enabled, every 1 minute, up to 100 images per tick so a newly mounted backlog is ingested quickly enough for the remote analysis lane to stay supplied.
 
 Semantic analysis is a second scheduler lane, controlled by `SCREENSHOT_FOLDER_ANALYSIS_LIMIT`, `SCREENSHOT_FOLDER_ANALYSIS_CONCURRENCY`, and `SCREENSHOT_FOLDER_ANALYSIS_INTERVAL_SECONDS`. In the OpenRouter-only phase, Seraph feeds a bounded remote-inference window on each scheduler tick and admits work through the shared process-local remote lane. The active request finishes before the highest-priority ready request starts; Seraph does not silently retry an uncertain paid request. The analysis job records `succeeded`, `failed`, or `blocked` receipts. Missing or stale capability proofs consume one bounded worker attempt so the observation receives an operator-visible blocked reason instead of remaining pending forever. Candidate selection and result persistence use short DB sessions with bounded retry/backoff for SQLite lock errors. If a lock is exhausted, Seraph records the batch as degraded or failed and leaves pending work available for a later scheduler pass instead of holding the scheduler lane forever. This keeps folder scanning cheap, avoids long scheduler-owned batches, and prevents duplicate observations.
 
@@ -506,7 +506,7 @@ Seraph condenses analyzed screenshot-folder observations into rolling memory epi
 
 Default settings:
 
-- `SCREENSHOT_OBSERVATION_DIGEST_ENABLED=true`
+- `SCREENSHOT_OBSERVATION_DIGEST_ENABLED=true` (deprecated, #1340: turn the digest off with the disable-only patch row `seraph.scheduler.v1#screenshot_observation_digest`)
 - `SCREENSHOT_OBSERVATION_DIGEST_INTERVAL_MIN=15`
 - `SCREENSHOT_OBSERVATION_DIGEST_WINDOW_MIN=30`
 - `SCREENSHOT_OBSERVATION_DIGEST_MAX_CHARS=6000`

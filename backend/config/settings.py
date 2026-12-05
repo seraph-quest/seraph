@@ -192,6 +192,10 @@ class Settings(BaseSettings):
     orchestrator_max_steps: int = 8          # max delegation steps for orchestrator
 
     # Phase 3 — Scheduler & Proactivity
+    # SCHEDULER_ENABLED is retired (#1337): the seraph.scheduler.v1#enabled
+    # patch row selects the scheduler. The field stays only so boot can see a
+    # stale value and ignore (default) or refuse (non-default) it; nothing
+    # else reads it.
     scheduler_enabled: bool = True
     # ADR-035 amendment #1178: background, informational re-read of NEAR's
     # public catalog for enabled NEAR TEE slots (never blocks dispatch).

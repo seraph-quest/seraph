@@ -16,6 +16,15 @@ from src.work_board.documents import DocumentReadInput, DocumentService
 from src.work_board.document_read_parser import extract, DocumentReadError, office_package
 
 
+# #1350: the read parser runs only under a hard RLIMIT_AS memory bound, which
+# macOS cannot set, so parsing refuses there by design. Cases that need the
+# parser to run are Linux-only; the darwin test asserts the typed refusal.
+LINUX_PARSER = pytest.mark.skipif(sys.platform != "linux", reason="parser needs RLIMIT_AS; macOS refuses (#1350)")
+DARWIN_PARSER_REFUSAL = pytest.mark.skipif(sys.platform != "darwin", reason="macOS memory-limit refusal (#1350)")
+_PARSER_UPLOAD_MODES = {"pdf", "docx", "xlsx", "csv", "restart", "cancel", "parent_open", "root_revoke",
+    "root_expire", "goal_pause", "goal_revision", "original_deadline", "late_cancel", "upload_orphan"}
+
+
 def fixture_bytes(fmt):
     if fmt == "pdf":
         return invoice_pdf(["Selected owner document", "A literal source statement"])
@@ -70,6 +79,7 @@ async def test_upload_profile_failed_child_is_reaped_and_restart_proves_real_fil
         await service.stop()
 
 
+@LINUX_PARSER
 @pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "csv"])
 async def test_real_format_confined_process_exact_citations(fmt):
     service = DocumentService(); await service.start()
@@ -91,6 +101,23 @@ async def test_real_format_confined_process_exact_citations(fmt):
         assert "cell=C2" in formula["source_ref"]
     if fmt == "xlsx":
         assert "Skipped XLSX sheets: Skipped" in evidence["warnings"]
+
+
+@DARWIN_PARSER_REFUSAL
+@pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "csv"])
+async def test_darwin_parse_is_a_typed_memory_limit_refusal(fmt):
+    """macOS cannot set the parser memory limit: a plain typed refusal, no evidence (#1350)."""
+    service = DocumentService(); await service.start()
+    try:
+        result = await service.parse(fixture_bytes(fmt), read_request(fmt))
+    finally:
+        await service.stop()
+    assert result["status"] == "blocked" and result["reason"] == "document_memory_limit_unsupported", result
+    assert result["message"] == ("Seraph can't read documents on this computer. It needs a memory limit "
+        "that this operating system can't set. This works on Linux.")
+    assert result["cleanup"] == "wait_reaped" and result["provider_contacts"] == 0 and result["no_learning"] is True
+    assert "evidence" not in result
+    assert not service._processes and not service._capacity.locked()
 
 
 @pytest.mark.parametrize("name,raw,reason", [
@@ -132,6 +159,7 @@ async def test_timeout_cleanup_and_inactive_state():
     await service.stop()
 
 
+@LINUX_PARSER
 async def test_parser_scanned_protected_malformed_and_crash(monkeypatch):
     from pypdf import PdfWriter
     service = DocumentService(); await service.start()
@@ -147,6 +175,7 @@ async def test_parser_scanned_protected_malformed_and_crash(monkeypatch):
     await service.stop()
 
 
+@LINUX_PARSER
 async def test_spreadsheet_literal_formula_and_cached_value_are_separate():
     original = fixture_bytes("xlsx")
     output = io.BytesIO()
@@ -178,6 +207,7 @@ def formula_fixture(formula_xml):
     return output.getvalue()
 
 
+@LINUX_PARSER
 async def test_array_formula_exact_literal_cache_and_deterministic_child_readback():
     raw = formula_fixture(b'<f t="array" ref="C2:C3">SUM(B2:B3)</f>')
     service = DocumentService(); await service.start()
@@ -194,6 +224,7 @@ async def test_array_formula_exact_literal_cache_and_deterministic_child_readbac
     assert " object at " not in json.dumps(results)
 
 
+@LINUX_PARSER
 @pytest.mark.parametrize("formula_xml,reason", [
     (b'<f t="dataTable" ref="C2:C3" r1="B2"/>', "document_spreadsheet_data_table_formula_unsupported"),
     (b'<f t="array" ref="C2:C3"/>', "document_spreadsheet_formula_literal_unsupported"),
@@ -218,10 +249,11 @@ def test_unknown_formula_objects_never_serialize_repr():
         spreadsheet_formula_literal(UnsupportedFormula())
 
 
-@pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "csv", "restart", "cancel",
+@pytest.mark.parametrize("fmt", [pytest.param(mode, marks=LINUX_PARSER) if mode in _PARSER_UPLOAD_MODES else mode
+    for mode in ["pdf", "docx", "xlsx", "csv", "restart", "cancel",
     "upload_cancel", "upload_restart", "upload_inode", "upload_symlink", "parent_open",
     "root_revoke", "root_expire", "goal_pause", "goal_revision", "original_deadline", "late_cancel",
-    "profile_missing", "profile_moved", "profile_stop", "upload_orphan"])
+    "profile_missing", "profile_moved", "profile_stop", "upload_orphan"]])
 async def test_authenticated_private_source_upload_seal_read_delete(accounting_db, monkeypatch, fmt):
     from config.settings import settings
     from src.api import auth

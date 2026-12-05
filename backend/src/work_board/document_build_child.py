@@ -11,9 +11,12 @@ PROFILE = 'document-build-renderer.v1'
 def main():
     # Fixed package location; no caller module/path or executable selection.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from src.work_board.document_read_child import confine
+    from src.work_board.document_read_child import MEMORY_LIMIT_UNSUPPORTED, MemoryLimitUnsupported, confine
     try:
         confine()
+    except MemoryLimitUnsupported:
+        print(json.dumps({'state': 'blocked', 'reason': MEMORY_LIMIT_UNSUPPORTED}), flush=True)
+        return 2
     except (RuntimeError, OSError, ImportError):
         return 2
     if len(sys.argv) != 2 or len(sys.argv[1]) != 32 or any(c not in '0123456789abcdef' for c in sys.argv[1]):

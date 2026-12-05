@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import io
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -170,7 +171,7 @@ def load_persisted_repo_sandbox_settings() -> tuple[RepoSandboxSettings, str | N
         except FileNotFoundError:
             return settings.repo_sandbox, None
         except OSError as exc:
-            if exc.errno == getattr(os, "ELOOP", 40):
+            if exc.errno == errno.ELOOP:
                 return _blocked_repo_sandbox_settings(), "repo_sandbox_settings_symlinked"
             raise
         finally:

@@ -72,6 +72,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class AgentNetworkAllowListRequest(BaseModel):
+    """The operator's full allow-list for agent commands' private network (#1130 slice 3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entries: list[dict] = Field(max_length=64)
+
+
 class InterruptionModeRequest(BaseModel):
     mode: str
 
@@ -1629,6 +1637,74 @@ async def set_background_inference_settings(body: BackgroundInferenceSettingsReq
             detail={"code": "background_inference_settings_persist_failed", "message": "Toggles were not saved."},
         ) from exc
     return await background_inference_status()
+
+
+def _agent_network_allowlist_payload() -> dict:
+    """The saved allow-list, the entries in effect, and why any are not (#1130 slice 3)."""
+    from src.execution import agent_network_allowlist as allowlist_store
+    from src.tools.process_tools import _sandbox_posture
+
+    current = allowlist_store.state()
+    try:
+        posture = _sandbox_posture()
+    except Exception:
+        logger.warning("Process sandbox probe raised", exc_info=True)
+        posture = None
+    if posture is None or not posture.isolated:
+        reason = "sandbox_unavailable"
+    elif posture.egress != "pasta":
+        reason = "internet_off"
+    else:
+        reason = None
+    effective = current.effective if reason is None else None
+    return {
+        "schema_version": allowlist_store.SCHEMA_VERSION,
+        "entries": allowlist_store.entries(current.configured),
+        "error_code": current.error_code,
+        # In effect only with internet through pasta: without it there is no
+        # path to this computer's loopback or the local network at all.
+        "status": "inactive" if reason else ("active" if effective and not effective.empty else "empty"),
+        "inactive_reason": reason,
+        "inactive_detail": (None if reason is None else posture.internet_note if reason == "internet_off"
+                            else "agent commands are unavailable on this host"),
+        "effective_entries": allowlist_store.entries(effective) if effective is not None else [],
+        "inactive_entries": list(current.inactive),
+        "consent_note": effective.note() if effective is not None else None,
+        "refused_ports": sorted(allowlist_store.seraph_ports()),
+    }
+
+
+@router.get("/settings/agent-network-allowlist")
+async def get_agent_network_allowlist():
+    """Local services agent commands may reach: ports on this computer and local-network hosts."""
+    return await asyncio.to_thread(_agent_network_allowlist_payload)
+
+
+@router.put("/settings/agent-network-allowlist")
+async def set_agent_network_allowlist(body: AgentNetworkAllowListRequest):
+    """Replace the allow-list (operator Settings only); a real change restarts each live network's pasta.
+
+    Agents cannot reach this API (their private network has no path to
+    Seraph) and their tools cannot write the file (registry: read-only).
+    The entries in effect are part of the sandbox posture digest, so an
+    approval given before the change no longer matches.
+    """
+    from src.execution import agent_network_allowlist as allowlist_store
+    from src.tools.process_tools import process_runtime_manager
+
+    try:
+        _saved, changed = await asyncio.to_thread(allowlist_store.write, body.entries)
+    except allowlist_store.AllowListInvalid as exc:
+        raise HTTPException(status_code=422, detail={"code": allowlist_store.INVALID, "reason": exc.reason,
+                                                     "entry": exc.index, "message": exc.message}) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail={"code": "agent_network_allowlist_persist_failed",
+                                                     "message": "The allow-list was not saved."}) from exc
+    applied = {"restarted": 0, "failed": 0}
+    if changed:
+        applied = await asyncio.to_thread(process_runtime_manager.apply_agent_network_allowlist)
+    payload = await asyncio.to_thread(_agent_network_allowlist_payload)
+    return {**payload, "changed": changed, "applied": applied}
 
 
 @router.get("/settings/tool-policy-mode")

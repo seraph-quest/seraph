@@ -45,6 +45,12 @@ setup helper. DNS goes only to the host's resolver through pasta's
 ``--dns-forward`` address. Without pasta the network has no internet and a
 typed ``agent_egress_unavailable:*`` reason; never the host network.
 
+Allow-list (#1130 slice 3): the operator may open host loopback ports (pasta
+``-T``/``-U``) and single local-network hosts (/32 routes through pasta, more
+specific than the ``prohibit`` ranges) in Settings only. The entries in effect
+are part of the posture digest and named in every approval; a change restarts
+each live network's pasta.
+
 Reused from #1065 (``repo_isolation``): the runtime binding helpers, the
 runtime-root safety check and the host secret/forbidden path lists.
 """
@@ -224,6 +230,72 @@ BLOCKED_RANGES_SHA256 = hashlib.sha256("\n".join(BLOCKED_RANGES).encode()).hexdi
 # Where pasta and ip are looked up: system directories only, never the agent's PATH.
 EGRESS_TOOL_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 TUN_DEVICE = "/dev/net/tun"
+
+
+# #1130 slice 3 (ADR-039): the operator allow-list. Host loopback entries are
+# pasta's own ``-T``/``-U`` forwards (the agent network's 127.0.0.1:<port>
+# reaches the host's 127.0.0.1:<port>); local-network entries are single
+# hosts, routed through pasta by a /32 route more specific than the
+# ``prohibit`` range. Only these ranges may hold a local-network entry:
+# link-local (cloud metadata), loopback and every other blocked range never.
+ALLOWLIST_MAX_ENTRIES = 32
+ALLOWLIST_LAN_RANGES = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+
+
+@dataclass(frozen=True)
+class AgentNetworkAllowList:
+    """Validated allow-list entries: host loopback ports (TCP, UDP) and local-network hosts.
+
+    Built only from the operator's Settings (``agent_network_allowlist``);
+    nothing an agent sends reaches it. Kept sorted and unique, so equal lists
+    compare (and digest) equal.
+    """
+
+    tcp_ports: tuple[int, ...] = ()
+    udp_ports: tuple[int, ...] = ()
+    lan_hosts: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tcp_ports", tuple(sorted(set(self.tcp_ports))))
+        object.__setattr__(self, "udp_ports", tuple(sorted(set(self.udp_ports))))
+        object.__setattr__(self, "lan_hosts", tuple(sorted(set(self.lan_hosts), key=ipaddress.IPv4Address)))
+
+    @property
+    def empty(self) -> bool:
+        return not (self.tcp_ports or self.udp_ports or self.lan_hosts)
+
+    def canonical(self) -> dict:
+        return {"tcp": list(self.tcp_ports), "udp": list(self.udp_ports), "lan": list(self.lan_hosts)}
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(json.dumps(self.canonical(), sort_keys=True).encode()).hexdigest()
+
+    def note(self) -> str | None:
+        """The approval's consent line naming every active entry, or None when there is none."""
+        if self.empty:
+            return None
+        parts = []
+        loopback = [f"127.0.0.1:{port} (TCP)" for port in self.tcp_ports]
+        loopback += [f"127.0.0.1:{port} (UDP)" for port in self.udp_ports]
+        if loopback:
+            parts.append(", ".join(loopback) + " on this computer")
+        if self.lan_hosts:
+            parts.append(", ".join(self.lan_hosts) + " on your local network (all ports)")
+        return "You also allowed: " + "; ".join(parts) + "."
+
+    def lan_routes_batch(self) -> str:
+        """The setup helper's routes for local-network entries: each /32 through pasta's gateway,
+        more specific than the ``prohibit`` range that covers it."""
+        return "".join(f"route replace {host}/32 via {PASTA_GATEWAY} dev {PASTA_INTERFACE}\n"
+                       for host in self.lan_hosts)
+
+
+EMPTY_ALLOWLIST = AgentNetworkAllowList()
+
+
+def _port_spec(ports: Sequence[int]) -> str:
+    return ",".join(str(port) for port in ports) if ports else "none"
 
 
 def interfaces_up(egress: str) -> list[str]:
@@ -778,6 +850,10 @@ class ProcessIsolationPosture:
     pasta_sha256: str | None = None
     ip_path: str | None = None
     ip_sha256: str | None = None
+    # #1130 slice 3: the operator allow-list in effect (only with internet
+    # through pasta; empty otherwise). Not probed: ``_sandbox_posture`` sets
+    # it from Settings at each read, so a change re-keys the digest at once.
+    allowlist: AgentNetworkAllowList = EMPTY_ALLOWLIST
 
     @property
     def isolated(self) -> bool:
@@ -801,8 +877,8 @@ class ProcessIsolationPosture:
     def network_fields(self) -> dict:
         """The agent network's posture (#1130, ADR-039), bound into the posture digest.
 
-        A change of egress, its reason, the pasta binary or the blocked ranges
-        invalidates earlier approvals.
+        A change of egress, its reason, the pasta binary, the blocked ranges
+        or the operator allow-list invalidates earlier approvals.
         """
         fields: dict = {"network_namespace": "session_agent_network", "network_egress": self.egress}
         if self.egress == "pasta":
@@ -810,7 +886,12 @@ class ProcessIsolationPosture:
             fields["network_ip_sha256"] = self.ip_sha256
         else:
             fields["network_egress_reason"] = self.egress_reason or "not_probed"
-        fields.update({"network_blocked_ranges_sha256": BLOCKED_RANGES_SHA256, "host_loopback_reachable": False,
+        allowlist = self.allowlist
+        fields.update({"network_blocked_ranges_sha256": BLOCKED_RANGES_SHA256,
+                       "network_allowlist_sha256": allowlist.digest,
+                       "host_loopback_reachable": ("allow_listed_ports_only" if allowlist.tcp_ports
+                                                   or allowlist.udp_ports else False),
+                       "local_network_reachable": "allow_listed_hosts_only" if allowlist.lan_hosts else False,
                        "host_abstract_unix_sockets_reachable": False})
         return fields
 
@@ -819,8 +900,24 @@ class ProcessIsolationPosture:
         return INTERNET_ON_NOTE if self.egress == "pasta" else internet_off_note(self.egress_reason)
 
     @property
+    def allowlist_note(self) -> str | None:
+        return self.allowlist.note()
+
+    @property
     def digest(self) -> str:
         return self.approval_fields()["process_isolation_posture_sha256"]
+
+
+def with_allowlist(posture: ProcessIsolationPosture, allowlist: AgentNetworkAllowList) -> ProcessIsolationPosture:
+    """``posture`` with the operator allow-list in effect: only with internet through pasta.
+
+    Without pasta there is no path to host loopback or the local network at
+    all, so the allow-list is inactive and the posture carries none.
+    """
+    effective = allowlist if posture.isolated and posture.egress == "pasta" else EMPTY_ALLOWLIST
+    if effective == posture.allowlist:
+        return posture
+    return ProcessIsolationPosture(**{**posture.__dict__, "allowlist": effective})
 
 
 def _unavailable(reason: str, *, in_container: bool = False) -> ProcessIsolationPosture:
@@ -1219,16 +1316,21 @@ class AgentNetworkInterrupted(AgentNetworkFailed):
     """A workspace fence or session teardown stopped a network setup that was waiting."""
 
 
-def pasta_argv(pasta_path: str, userns_fd: int, netns_fd: int) -> list[str]:
+def pasta_argv(pasta_path: str, userns_fd: int, netns_fd: int,
+               allowlist: AgentNetworkAllowList = EMPTY_ALLOWLIST) -> list[str]:
     """pasta's fixed invocation (#1130): no agent input, no port mapping in either direction.
 
     ``-t/-u none``: nothing on the host reaches into the agent network.
-    ``-T/-U none``: the agent network's 127.0.0.1 never reaches host loopback.
+    ``-T/-U none``: the agent network's 127.0.0.1 never reaches host loopback;
+    with an operator allow-list (slice 3) exactly its ports, so
+    ``127.0.0.1:<port>`` inside reaches the host's ``127.0.0.1:<port>`` and
+    nothing else does (pasta holds that port, so no agent server can bind it).
     ``--no-map-gw``: the gateway address is not host loopback. IPv4 only. The
     namespaces are the held fds (as ``/proc/self/fd`` paths of pasta itself).
     """
     return [pasta_path, "--foreground", "--quiet", "-4", "--config-net", "--no-dhcp", "--no-map-gw",
-            "-t", "none", "-u", "none", "-T", "none", "-U", "none", "-I", PASTA_INTERFACE,
+            "-t", "none", "-u", "none", "-T", _port_spec(allowlist.tcp_ports), "-U", _port_spec(allowlist.udp_ports),
+            "-I", PASTA_INTERFACE,
             "-a", PASTA_ADDRESS, "-n", PASTA_PREFIX, "-g", PASTA_GATEWAY, "--dns-forward", PASTA_DNS,
             "--userns", f"/proc/self/fd/{userns_fd}", "--netns", f"/proc/self/fd/{netns_fd}"]
 
@@ -1238,17 +1340,8 @@ def classify_pasta_failure(stderr: str) -> str:
     return "tun_unavailable" if "tun" in (stderr or "").lower() else "pasta_denied"
 
 
-def host_addresses(fib_trie: str | None = None) -> tuple[str, ...]:
-    """This host's own IPv4 local routes that the blocked ranges do not cover, as CIDR blocks.
-
-    Read from the kernel's local routing table (``/proc/self/net/fib_trie``,
-    the backend's network namespace, which is where pasta opens its
-    sockets): every ``/<n> host LOCAL`` entry, so an interface address is a
-    ``/32`` and an AnyIP local route (``ip route add local 203.0.113.0/24 dev
-    lo``) is its whole prefix. A public server address would otherwise reach
-    host services listening on 0.0.0.0 through pasta, so each gets a
-    ``prohibit`` route.
-    """
+def _local_routes(fib_trie: str | None) -> set[ipaddress.IPv4Network]:
+    """Every ``/<n> host LOCAL`` entry of the kernel's routing tables (this host's own addresses)."""
     if fib_trie is None:
         fib_trie = Path("/proc/self/net/fib_trie").read_text()
     found: set[ipaddress.IPv4Network] = set()
@@ -1265,6 +1358,32 @@ def host_addresses(fib_trie: str | None = None) -> tuple[str, ...]:
             found.add(ipaddress.IPv4Network(f"{last}{fields[0]}", strict=False))
         except ValueError:
             continue
+    return found
+
+
+def local_networks(fib_trie: str | None = None) -> tuple[str, ...]:
+    """Every address (or AnyIP prefix) of this host, private ones included, loopback excluded.
+
+    A local-network allow-list entry that is one of these would reach every
+    service of this computer listening on that address (Seraph's API
+    included), so such an entry is never in effect (#1130 slice 3).
+    """
+    return tuple(str(network) for network in sorted(_local_routes(fib_trie))
+                 if not network.network_address.is_loopback)
+
+
+def host_addresses(fib_trie: str | None = None) -> tuple[str, ...]:
+    """This host's own IPv4 local routes that the blocked ranges do not cover, as CIDR blocks.
+
+    Read from the kernel's local routing table (``/proc/self/net/fib_trie``,
+    the backend's network namespace, which is where pasta opens its
+    sockets): every ``/<n> host LOCAL`` entry, so an interface address is a
+    ``/32`` and an AnyIP local route (``ip route add local 203.0.113.0/24 dev
+    lo``) is its whole prefix. A public server address would otherwise reach
+    host services listening on 0.0.0.0 through pasta, so each gets a
+    ``prohibit`` route.
+    """
+    found = _local_routes(fib_trie)
     ranges = [ipaddress.IPv4Network(item) for item in BLOCKED_RANGES]
     return tuple(str(network) for network in sorted(found) if not network.network_address.is_loopback
                  and not any(network.subnet_of(blocked) for blocked in ranges))
@@ -1328,6 +1447,8 @@ class AgentNetwork:
         self.pasta_stderr_fd: int | None = None
         self.ip_path: str | None = None
         self.host_blocks: tuple[str, ...] = ()
+        # #1130 slice 3: the operator allow-list pasta and the routes were built with.
+        self.allowlist: AgentNetworkAllowList = EMPTY_ALLOWLIST
         # A route update that failed leaves the routes unproven: the network
         # is then treated as lost (rebuilt, or refused while commands run).
         self.broken = False
@@ -1420,7 +1541,7 @@ class AgentNetwork:
                    stderr_fd=stderr_fd, scope=scope)
 
     def attach_pasta(self, posture: ProcessIsolationPosture, host_blocks: Sequence[str], *,
-                     interrupted: Callable[[], bool] | None = None) -> None:
+                     interrupted: Callable[[], bool] | None = None, restart: bool = False) -> None:
         """Attach pasta to this anchor and set the blocked routes (#1130 slice 2).
 
         pasta starts from the calling (launcher) thread through the bootstrap,
@@ -1428,16 +1549,22 @@ class AgentNetwork:
         backend. Readiness has no clock: the setup helper waits on netlink
         events for pasta's interface, and this waits for the helper's result
         or for pasta's exit on its pidfd, whichever comes first.
+
+        The operator allow-list (``posture.allowlist``, slice 3) gives pasta
+        its ``-T``/``-U`` ports and the helper its local-network /32 routes.
+        ``restart`` (``restart_pasta``) re-adds only those routes: the
+        ``prohibit`` routes have no device and outlive the old interface.
         """
         if not posture.pasta_path or not posture.ip_path:
             raise AgentNetworkFailed("pasta or ip is not available", egress="pasta_missing")
         self.ip_path = posture.ip_path
         self.pasta_stderr_fd = _anonymous_file()
+        allowlist = posture.allowlist
         # ``--ignore-sigxfsz``: pasta's stderr file stays bounded by its RLIMIT_FSIZE,
         # and a write past it fails with EFBIG instead of killing pasta.
         argv = [sys.executable, "-I", "-S", "-B", str(_BOOTSTRAP), "--parent-death-signal", str(os.getpid()),
                 "--ignore-sigxfsz", *_PASTA_CEILINGS, "--",
-                *pasta_argv(posture.pasta_path, self.userns_fd, self.netns_fd)]
+                *pasta_argv(posture.pasta_path, self.userns_fd, self.netns_fd, allowlist)]
         self.pasta = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=self.pasta_stderr_fd, pass_fds=[self.userns_fd, self.netns_fd],
                                       close_fds=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
@@ -1445,8 +1572,48 @@ class AgentNetwork:
         self.pasta_pidfd = os.pidfd_open(self.pasta.pid)
         self.egress = "pasta"
         hosts = tuple(host_blocks)
-        self._setup(blocked_routes_batch(hosts), wait_interface=PASTA_INTERFACE, interrupted=interrupted)
+        batch = "" if restart else blocked_routes_batch(hosts)
+        self._setup(batch + allowlist.lan_routes_batch(), wait_interface=PASTA_INTERFACE, interrupted=interrupted)
         self.host_blocks = hosts
+        self.allowlist = allowlist
+
+    def restart_pasta(self, posture: ProcessIsolationPosture, *,
+                      interrupted: Callable[[], bool] | None = None) -> None:
+        """Restart this network's pasta with ``posture.allowlist`` (#1130 slice 3).
+
+        Called on a real change of the operator allow-list, for a network that
+        keeps running commands. The old pasta is killed and reaped first, so
+        its forwards and its interface (with every route through it) are gone
+        before the new one starts: a removed entry stops working at once, for
+        open connections too (every connection through pasta is reset). A
+        failure leaves the network without pasta and marked broken, so it is
+        never used again (rebuilt, or ``agent_network_lost`` while commands
+        run): never an unproven allow-list, never the host network.
+        """
+        if self.egress != "pasta" or self.pasta is None:
+            raise AgentNetworkFailed("this agent network has no internet to restart")
+        try:
+            if self.pasta.poll() is None:
+                self.pasta.kill()
+            self.pasta.wait()
+        except BaseException:
+            self.broken = True
+            raise
+        finally:
+            _close_quietly(self.pasta_pidfd, self.pasta_stderr_fd)
+            self.pasta_pidfd = self.pasta_stderr_fd = None
+        try:
+            self.attach_pasta(posture, self.host_blocks, interrupted=interrupted, restart=True)
+        except BaseException:
+            self.broken = True
+            if self.pasta is not None:
+                try:
+                    if self.pasta.poll() is None:
+                        self.pasta.kill()
+                    self.pasta.wait()
+                except OSError:
+                    pass
+            raise
 
     def refresh_host_blocks(self, current: Sequence[str], *,
                             interrupted: Callable[[], bool] | None = None) -> bool:
@@ -1960,16 +2127,21 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
         egress_reason = posture.egress_reason or "not_probed"
         network.update({"egress_reason": egress_reason, "egress_code": f"{EGRESS_PREFIX}:{egress_reason}",
                         "egress_remedy": EGRESS_REASONS.get(egress_reason, EGRESS_REASONS["not_probed"])[1]})
+    if not posture.allowlist.empty:
+        # #1130 slice 3: the operator allow-list in effect (present only when there is one).
+        network.update({"allowlist": posture.allowlist.canonical(), "allowlist_note": posture.allowlist_note})
     payload["agent_network"] = network
     return payload
 
 
 def approval_lines(tool: Literal["run_command", "start_process"], view_counts: Mapping[str, int] | None = None, *,
-                   session_scoped: bool = True, internet_note: str | None = None) -> list[str]:
+                   session_scoped: bool = True, internet_note: str | None = None,
+                   allowlist_note: str | None = None) -> list[str]:
     """Operator-visible approval text for a sandboxed process launch.
 
     Both tools join the same agent network (#1130), so they get the same
-    network lines (``internet_note`` is the posture's internet line);
+    network lines (``internet_note`` is the posture's internet line, and
+    ``allowlist_note`` names every operator allow-list entry in effect);
     ``start_process`` adds that its servers are not reachable from the
     operator's browser.
     """
@@ -1981,6 +2153,8 @@ def approval_lines(tool: Literal["run_command", "start_process"], view_counts: M
              READ_ONLY_LEVEL_NOTE, NOT_VISIBLE_NOTE, STALE_INODE_NOTE]
     lines.append(SESSION_NETWORK_NOTE if session_scoped else UNSCOPED_NETWORK_NOTE)
     lines.append(internet_note or internet_off_note(None))
+    if allowlist_note:
+        lines.append(allowlist_note)
     if tool == "start_process":
         lines.append(BROWSER_NOTE)
     return lines

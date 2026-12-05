@@ -102,7 +102,7 @@ view:
   the workspace top level, `artifacts/` or `artifacts/mail/`.
 - **Network:** both tools run in their session's private agent network
   ([#1130](https://github.com/seraph-quest/seraph/issues/1130) slices 1
-  and 2, [ADR-039](./decisions/039-agent-session-network.md)): commands reach
+  to 3, [ADR-039](./decisions/039-agent-session-network.md)): commands reach
   the session's own servers on `127.0.0.1`, but not Seraph's API, other host
   loopback services, host abstract sockets (X11, D-Bus) or other sessions.
   With `pasta` (package `passt`), `iproute2` and `/dev/net/tun` they reach
@@ -111,7 +111,12 @@ view:
   `prohibit` routes, and DNS goes only to this computer's resolver through
   pasta's forward. Without them, commands run with no internet and a typed
   `agent_egress_unavailable:<reason>` in the approval and status, never on
-  the host network. The operator allow-list is slice 3.
+  the host network. The operator can allow single local services in
+  Settings (slice 3): a port on this computer's loopback (pasta `-T`/`-U`) or
+  one local-network host (a `/32` route through pasta); Seraph's own ports
+  and the reserved backend and ingress ports are always refused, the entries
+  in effect are bound into the posture digest and named in every approval,
+  and a real change restarts each live network's pasta at once.
 
 All capabilities are dropped. Outside the workspace a command sees only
 read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and `/dev`,
@@ -151,8 +156,11 @@ Proof and limits:
   pasta tests run in CI and the Debian 12 image with a test-owned stand-in
   internet (no real internet), and pasta under Ubuntu 24.04's AppArmor
   profile and the #1138 native host have no receipt yet; the operator
-  allow-list for local services is
-  [#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 3;
+  allow-list's real-pasta test (an allowed loopback port reaches only that
+  port, and a live change takes effect in the same namespace) runs in CI
+  and the Debian 12 image; a local-network entry is proven by its route
+  only (no packet is sent to a real LAN host), and an entry opens what the
+  operator chose to every agent command;
 - agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
   Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))

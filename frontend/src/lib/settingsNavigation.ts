@@ -26,6 +26,8 @@ export type SettingsSectionId =
   | "native"
   | "telegram"
   | "repo-sandbox"
+  /** #1130 slice 3: local services agent commands may reach. */
+  | "agent-network"
   | "policies"
   | "audit"
   | "workflows"
@@ -77,6 +79,7 @@ export const SETTINGS_SECTION_TARGETS: Readonly<Record<SettingsSectionId, Settin
   workflows: { tab: "automation", anchor: "workflows" },
   guardian: { tab: "automation", anchor: "guardian" },
   "repo-sandbox": { tab: "automation", anchor: "repo-sandbox" },
+  "agent-network": { tab: "automation", anchor: "agent-network" },
   "background-jobs": { tab: "automation", anchor: "background-jobs" },
   "screenshot-folder": { tab: "automation", anchor: "screenshot-folder" },
   reports: { tab: "automation", anchor: "reports" },

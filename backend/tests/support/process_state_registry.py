@@ -115,6 +115,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.specialist_lifecycle:_WAIT_SOURCES": Entry("container", RESTORE),
     # ── rebound ───────────────────────────────────────────
     "src.agent.context_window:_encoding_failure_logged": Entry("rebound", RESTORE),
+    "src.execution.process_isolation:EMPTY_ALLOWLIST": Entry("singleton", Shared(
+        "#1130 slice 3 the empty operator allow-list: a frozen dataclass of empty tuples, never mutated")),
     "src.execution.process_isolation:_libc": Entry("rebound", Shared(
         "#1103 the process's own libc handle for the openat2 syscall, loaded once; holds no test input")),
     "src.agent.context_window:completion_with_fallback_sync": Entry("rebound", RESTORE),
@@ -182,6 +184,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.observer.native_notification_queue:native_notification_queue": Entry("primitive", RESTORE),
     "src.observer.screenshot_folder_source:_SCAN_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.background_inference:_lock": Entry("primitive", RESTORE),
+    "src.execution.agent_network_allowlist:_lock": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_ANALYSIS_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_ingest:_INGEST_LOCK": Entry("primitive", RESTORE),
     "src.vault.refs:_lock": Entry("primitive", RESTORE),

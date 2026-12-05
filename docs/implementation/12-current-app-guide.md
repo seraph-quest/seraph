@@ -1290,8 +1290,12 @@ or vault content. The live dump is `composition` in `/api/runtime/status` and
 composition dump [--node /absolute/node]` prints the offline dump: it runs
 keyless (`env -i`), opens the managed local workspace's `seraph.db` read-only,
 checks the reviewed Cordis package without starting the child, and exits
-non-zero unless the inventory decodes and the profile validates. It is dev-only; production reads the
-status route.
+non-zero unless the inventory decodes, every declared domain has an owner row
+(a partially seeded inventory shows those domains as `state: "missing"` and
+fails; the next Seraph start seeds them) and the profile validates. It is
+dev-only and refused for `-e prod` before any env file is read; production
+reads the status route. A Cordis host snapshot that fails is reported as
+kernel `state: "unavailable"` in the live dump instead of failing the route.
 
 ### Bundles, named profiles and the patch layer (#1204)
 

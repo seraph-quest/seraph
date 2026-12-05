@@ -177,6 +177,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.memory.flush:_inflight_flush_guard": Entry("primitive", RESTORE),
     "src.memory.near_embedding_reindex:_STATE_LOCK": Entry("primitive", RESTORE),
     "src.memory.vector_store:_db_lock": Entry("primitive", RESTORE),
+    "src.memory.vector_store:_write_lock": Entry("primitive", RESTORE),
     "src.model_fabric.configuration:_policy_publication_lock": Entry("primitive", RESTORE),
     "src.model_fabric.effective_policy:configuration_mutation_lock": Entry("primitive", RESTORE),
     "src.model_fabric.runtime_status:_LOCK": Entry("primitive", RESTORE),

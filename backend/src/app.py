@@ -886,6 +886,19 @@ async def _lifespan_services(app: FastAPI):
                 "Audio documentary cleanup failed; private staging remains charged"
             )
         ensure_soul_exists()
+        # Finish any forgotten memory's pending lance vector purge (#1119)
+        # left by a failed purge or a crash after the forget committed.
+        try:
+            from src.memory.repository import memory_repository
+
+            startup_purge = await memory_repository.purge_pending_derived_vectors()
+            if startup_purge.get("derived_vector_purge") != "covered":
+                logging.getLogger(__name__).warning(
+                    "Forgotten memory vectors are still pending purge: %s",
+                    startup_purge.get("reason_code"),
+                )
+        except Exception:
+            logging.getLogger(__name__).exception("Pending memory vector purge failed at startup")
         init_llm_logging()
         # Load persisted settings before scheduler starts
         try:

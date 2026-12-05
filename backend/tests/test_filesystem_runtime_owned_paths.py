@@ -52,6 +52,12 @@ _READ_ONLY_PATHS = (
     ".near-tee-catalog-receipts.json.4242.tmp",
     ".near-tee-catalog-observations.json.4242.tmp",
     ".near-tee-credential-binding.json.4242.tmp",
+    # The settings writers' staging files and pre-#1141 temp names (#1141).
+    ".background-inference-settings.json.4242.tmp",
+    ".model-fabric-settings.json.4242.tmp",
+    ".screen-analysis-settings.json.4242.tmp",
+    "background-inference-settings.tmp",
+    "model-fabric-settings.tmp",
     "local-runtime-profile-receipts/receipt.json",
     ".seraph-extension-snapshots/pack.json",
     "cache/entry.txt",

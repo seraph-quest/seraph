@@ -6477,7 +6477,13 @@ unreadable (the GET then omits both limits), also leaves the last received
 limits in force; the backend skips its own pruning with `settings_unreadable`
 and reports `capture_store.limits_status`. A non-zero `archive_max_mb` below 8
 (one capture can be 8 MiB) is refused with 422, and the file a request just
-wrote is never pruned by that request. The settings file is written atomically. After a topology
+wrote is never pruned by that request. The settings file is written atomically.
+`PUT /api/settings/screen-analysis` no longer accepts the legacy capture fields
+`preserve_captures`, `archive_dir`, `min_seconds_between_captures` and
+`max_daily_captures` (422, [#664](https://github.com/seraph-quest/seraph/issues/664)):
+Seraph reads local image files and does not own capture cadence. An existing
+settings file that holds them still loads; the GET projects them read-only for
+the optional daemon and lists them in `deprecated_compatibility_fields`. After a topology
 switch or a long run of failed uploads, the two stores together can hold up
 to twice the cap until retention ages the idle store out. A record whose
 image was pruned stays readable: `GET /api/observer/screen-artifacts` reports

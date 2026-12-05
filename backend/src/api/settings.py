@@ -90,11 +90,10 @@ class ScreenAnalysisSettingsRequest(BaseModel):
     enabled: bool | None = None
     provider: str | None = None
     model: str | None = None
-    preserve_captures: bool | None = None
-    archive_dir: str | None = None
+    # The legacy capture fields (LEGACY_CAPTURE_SETTINGS_FIELDS) are not
+    # accepted here (#664): Seraph reads local image files and does not own
+    # capture cadence or preservation. ``extra="forbid"`` rejects them.
     screenshot_folder: str | None = None
-    min_seconds_between_captures: int | None = None
-    max_daily_captures: int | None = None
     archive_retention_days: int | None = None
     archive_max_mb: int | None = None
 
@@ -521,7 +520,7 @@ def _strip_derived_screen_fields(payload: dict[str, object], *, explicit_provide
     state and is never persisted here."""
     selected = payload.pop("provider_selected", None)
     for derived in ("provider_blocked_reason", "daemon_cloud_provider", "daemon_capture_handoff",
-            "near_tee_vision_available", "settings_unreadable"):
+            "near_tee_vision_available", "settings_unreadable", "deprecated_compatibility_fields"):
         payload.pop(derived, None)
     if payload.get("provider") in {"", None} and selected == "near_tee" and not explicit_provider:
         # Keep the operator's NEAR TEE choice across a temporarily unavailable slot.
@@ -1184,35 +1183,16 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
                 detail="Screenshot analysis model must be an OpenRouter-qualified id such as openrouter/provider/model",
             )
         payload["model"] = model
-    if body.preserve_captures is not None:
-        payload["preserve_captures"] = body.preserve_captures
-    if body.archive_dir is not None:
-        archive_dir = Path(body.archive_dir).expanduser().resolve()
-        archive_status = _archive_dir_status(archive_dir)
-        if (
-            archive_status["creation_error"]
-            or not archive_status["exists"]
-            or not archive_status["writable"]
-            or not archive_status["private"]
-        ):
-            raise HTTPException(status_code=422, detail="Screen archive directory must be private and writable")
-        payload["archive_dir"] = str(archive_dir)
     if body.screenshot_folder is not None:
         configured_root = body.screenshot_folder.strip()
         if configured_root:
             payload["screenshot_folder"] = _normalize_screenshot_folder_for_save(configured_root)
         else:
             payload.pop("screenshot_folder", None)
-    for field_name in (
-        "min_seconds_between_captures",
-        "max_daily_captures",
-        "archive_max_mb",
-    ):
-        value = getattr(body, field_name)
-        if value is not None:
-            if value < 0:
-                raise HTTPException(status_code=422, detail=f"{field_name} must be >= 0")
-            payload[field_name] = value
+    if body.archive_max_mb is not None:
+        if body.archive_max_mb < 0:
+            raise HTTPException(status_code=422, detail="archive_max_mb must be >= 0")
+        payload["archive_max_mb"] = body.archive_max_mb
     from src.observer.local_capture_upload import MIN_CAPTURE_STORE_CAP_MB
 
     if body.archive_max_mb is not None and 0 < body.archive_max_mb < MIN_CAPTURE_STORE_CAP_MB:

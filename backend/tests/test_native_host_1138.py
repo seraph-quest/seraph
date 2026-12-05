@@ -208,7 +208,7 @@ def test_every_compose_forced_key_has_a_native_override_or_is_named_container_on
     assert not missing, f"Compose forces these keys with no native override: {missing}"
     assert set(CONTAINER_ONLY) <= forced
     # The literal pins agree with Compose.
-    for name in ("DEPLOYMENT_ENVIRONMENT", "LLM_API_BASE", "OPENROUTER_PROVIDER_ONLY", "OPENROUTER_ALLOW_FALLBACKS",
+    for name in ("DEPLOYMENT_ENVIRONMENT", "SERAPH_LAUNCHER_ENV_FILE", "LLM_API_BASE", "OPENROUTER_PROVIDER_ONLY", "OPENROUTER_ALLOW_FALLBACKS",
                  "LOCAL_LLM_API_BASE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL", "SERAPH_VLM_MODE"):
         value = re.search(rf"^      {name}: (.*)$", environment, re.M).group(1).strip().strip('"')
         assert overrides[name] == value, name

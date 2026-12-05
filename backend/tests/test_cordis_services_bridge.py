@@ -228,7 +228,7 @@ async def test_actual_host_post_ack_wait_timeout_requires_original_ack_and_posit
 
 
 def test_managed_constructor_is_pure_and_default_host_keeps_explicit_dispatch():
-    with patch("src.runtime_plugins.bridge.reviewed_composition") as preflight, \
+    with patch("src.runtime_plugins.bridge.reviewed_composition_async") as preflight, \
          patch("src.runtime_plugins.dispatch.NativeServiceDispatcher") as dispatcher:
         managed = CordisHost(native_services=True)
         explicit = object()

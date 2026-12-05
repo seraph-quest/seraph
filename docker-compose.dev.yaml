@@ -28,6 +28,8 @@ services:
       SERAPH_DAEMON_STATUS_FILE: /app/data/daemon-status.json
       # The image's reviewed Node; a host value in the shared env file never applies here.
       CORDIS_NODE_PATH: /usr/local/bin/node
+      # The env file this service reads; the backend refuses a profile that names another (#1417).
+      SERAPH_LAUNCHER_ENV_FILE: .env.dev
     networks:
       - seraph-network-dev
     ports:

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import errno
 import os
 from pathlib import PurePosixPath
 import re
@@ -257,8 +258,8 @@ def _open_private_parent(relative_path: str, *, create_parents: bool = False):
         yield parent_fd, parts[-1], nofollow, cloexec, owner_uid
     except OSError as exc:
         if exc.errno in {
-            getattr(os, "ELOOP", 40),
-            getattr(os, "ENOTDIR", 20),
+            errno.ELOOP,
+            errno.ENOTDIR,
         }:
             raise OSError("mail reply artifact path contains a symlink") from exc
         raise

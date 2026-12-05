@@ -5,6 +5,7 @@ import asyncio
 from sqlalchemy import select, text, update
 from src.db.models import WorkBoardTask, WorkBoardAttempt, WorkBoardStatus, WorkflowRunState
 from src.work_board.repository import BoardError
+from src.work_board.document_read_child import MEMORY_LIMIT_UNSUPPORTED, memory_limit_unsupported_message
 from src.work_board.document_compare_native import (
     CAPABILITY, JOB_KIND, job_id, stage, current, read_output, witness,
     checkpoints, cleanup_proven, adopt_output, canonical, now, utc,
@@ -85,7 +86,8 @@ async def snapshot(db, owner, task_id):
         "cancel_requested": attempt.cancel_requested_at is not None,
         "report_available": readable,
         "no_learning": True,
-        "recovery_limit": "Only original verified output with an exact parser reap witness can be adopted. Lost output is blocked; expiry alone never releases parser capacity."}
+        "recovery_limit": "Only original verified output with an exact parser reap witness can be adopted. Lost output is blocked; expiry alone never releases parser capacity.",
+        **({"message": memory_limit_unsupported_message("compare")} if reason == MEMORY_LIMIT_UNSUPPORTED else {})}
 
 
 async def recover(dispatcher, owner, task_id, request):

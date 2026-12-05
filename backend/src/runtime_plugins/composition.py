@@ -1,6 +1,7 @@
 """Fixed reviewed profile and package/toolchain validation; no dynamic loading."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -11,6 +12,8 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from typing import Any
+
+from src.utils.clock import get_clock
 
 from .protocol import ProtocolError, closed, decode_json
 
@@ -384,13 +387,18 @@ def _trusted_file(path: Path, *, executable: bool = False) -> None:
 # A liveness bound, never a support test (#1424). The first time macOS runs a
 # new or copied Node binary it checks it first (Gatekeeper/XProtect), which can
 # take many seconds, so how long the probe takes never decides support. A probe
-# still running after this long is a hung binary: it is reported as
-# ``node_probe_unresponsive`` (retried on the next start), never as
-# ``node_unsupported`` or ``node_unavailable``.
+# still running after this long is a hung binary: it is killed and reported as
+# ``node_probe_unresponsive`` (probed again on the next start), never as
+# ``node_unsupported`` or ``node_unavailable``. The host's start path awaits the
+# probe as an asyncio child (``reviewed_composition_async``), so the event loop
+# keeps serving while it runs and a cancellation (shutdown, a fence) kills and
+# reaps it at once. The synchronous ``reviewed_node`` is only for the offline
+# CLI and composition dump, which run with no event loop to block.
 NODE_PROBE_LIVENESS_SECONDS = 120.0
+_NODE_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 
 
-def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
+def _node_candidate(node_path: Path | None) -> Path:
     if node_path is None:
         found = shutil.which("node")
         if found is None:
@@ -401,22 +409,78 @@ def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
     except OSError as exc:
         raise CompositionBlocked("node_missing") from exc
     _trusted_file(node, executable=True)
+    return node
+
+
+def _supported_version(stdout: bytes) -> str:
+    try:
+        version = stdout.decode("ascii").strip()
+    except UnicodeError as exc:
+        raise CompositionBlocked("node_unavailable") from exc
+    match = _NODE_VERSION.fullmatch(version)
+    if match is None or not ((int(match[1]) == 22 and int(match[2]) >= 12) or int(match[1]) == 24):
+        raise CompositionBlocked("node_unsupported")
+    return version
+
+
+def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
+    """Synchronous probe for callers with no event loop (CLI, offline dump)."""
+    node = _node_candidate(node_path)
     try:
         result = subprocess.run([str(node), "--version"], env=CHILD_ENV, close_fds=True,
                                 capture_output=True, timeout=NODE_PROBE_LIVENESS_SECONDS, check=True)
-        version = result.stdout.decode("ascii").strip()
-        match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", version)
-        if match is None or not ((int(match[1]) == 22 and int(match[2]) >= 12) or int(match[1]) == 24):
-            raise CompositionBlocked("node_unsupported")
     except subprocess.TimeoutExpired as exc:
         raise CompositionBlocked("node_probe_unresponsive") from exc
-    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         raise CompositionBlocked("node_unavailable") from exc
-    return node, version
+    return node, _supported_version(result.stdout)
+
+
+async def _probe_node_version(node: Path) -> bytes:
+    """Run ``node --version`` as an asyncio child; kill and reap it on any early exit."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            str(node), "--version", env=CHILD_ENV, close_fds=True, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError as exc:
+        raise CompositionBlocked("node_unavailable") from exc
+    try:
+        stdout, _ = await get_clock().wait_for(process.communicate(), NODE_PROBE_LIVENESS_SECONDS)
+    except BaseException as exc:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        # Reap even while cancelled, so no probe child outlives its caller.
+        await asyncio.shield(process.wait())
+        if isinstance(exc, TimeoutError):
+            raise CompositionBlocked("node_probe_unresponsive") from exc
+        raise
+    if process.returncode != 0:
+        raise CompositionBlocked("node_unavailable")
+    return stdout
+
+
+async def reviewed_node_async(node_path: Path | None = None) -> tuple[Path, str]:
+    """The reviewed Node and its version, probed without blocking the event loop (#1424)."""
+    node = _node_candidate(node_path)
+    return node, _supported_version(await _probe_node_version(node))
+
+
+async def reviewed_composition_async(*, node_path: Path | None = None,
+                                     root: Path = PACKAGE_ROOT) -> ReviewedComposition:
+    """``reviewed_composition`` for the host's async start path: the Node probe never blocks the loop."""
+    node, version = await reviewed_node_async(node_path)
+    return _reviewed_package(node, version, root)
 
 
 def reviewed_composition(*, node_path: Path | None = None, root: Path = PACKAGE_ROOT) -> ReviewedComposition:
     node, version = reviewed_node(node_path)
+    return _reviewed_package(node, version, root)
+
+
+def _reviewed_package(node: Path, version: str, root: Path) -> ReviewedComposition:
     try:
         if root != root.resolve(strict=True) or not root.is_dir() or root.stat().st_mode & stat.S_IWOTH:
             raise CompositionBlocked("unreviewed_runtime_path")

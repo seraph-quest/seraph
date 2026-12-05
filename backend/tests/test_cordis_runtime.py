@@ -117,14 +117,12 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             node = Path(directory) / "node"
             node.write_text("version probe is mocked; this fixture never executes\n")
             node.chmod(0o700)
-            with patch("src.runtime_plugins.composition.subprocess.run", return_value=Mock(stdout=b"v22.11.0\n")) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+            with patch("src.runtime_plugins.composition._probe_node_version", new=AsyncMock(return_value=b"v22.11.0\n")) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start()); spawn.assert_not_called()
                 self.assertEqual(host.snapshot()["reason"], "node_unsupported")
                 # The probe runs the resolved path: macOS tmp lives under the /var -> /private/var symlink.
-                version_probe.assert_called_once_with([str(node.resolve()), "--version"],
-                    env=CHILD_ENV, close_fds=True, capture_output=True,
-                    timeout=composition.NODE_PROBE_LIVENESS_SECONDS, check=True)
+                version_probe.assert_awaited_once_with(node.resolve())
 
     def test_a_slow_first_node_run_is_never_judged_unsupported(self):
         """#1424: the probe's duration never decides support; only a hung probe has its own reason."""
@@ -153,11 +151,11 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             node = Path(directory) / "node"
             node.write_text("untrusted fixture must never execute\n")
             node.chmod(0o777)
-            with patch("src.runtime_plugins.composition.subprocess.run") as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+            with patch("src.runtime_plugins.composition._probe_node_version", new=AsyncMock()) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start())
                 self.assertEqual(host.snapshot()["reason"], "unreviewed_runtime_path")
-                version_probe.assert_not_called()
+                version_probe.assert_not_awaited()
                 spawn.assert_not_called()
 
     async def test_unknown_cleanup_retains_capacity_and_blocks_restart(self):

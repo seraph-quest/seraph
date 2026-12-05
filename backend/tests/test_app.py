@@ -365,7 +365,7 @@ async def test_optional_cordis_failure_preserves_health_and_redacted_runtime_sta
 
     monkeypatch.setattr(httpx.AsyncClient, "send", deny_external_transport)
     host = CordisHost()
-    with patch("src.runtime_plugins.bridge.reviewed_composition", side_effect=CompositionBlocked("node_unsupported")):
+    with patch("src.runtime_plugins.bridge.reviewed_composition_async", side_effect=CompositionBlocked("node_unsupported")):
         assert await host.start() is False
     monkeypatch.setattr("src.app.cordis_host", host)
     assert (await client.get("/health")).json() == {"status": "ok"}

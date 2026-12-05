@@ -677,6 +677,8 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.runtime_plugins.cli:build": ("subprocess", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build)"),
         "src.runtime_plugins.cli:reviewed_npm": ("subprocess", _BOOTSTRAP + "reviewed npm invocation for that build"),
         "src.runtime_plugins.composition:reviewed_node": ("subprocess", _BOOTSTRAP + "reviewed Node version probe"),
+        "src.runtime_plugins.composition:_probe_node_version": (
+            "subprocess", _BOOTSTRAP + "the same probe as an asyncio child on the host's start path (#1424)"),
     }),
     *_excluded("utility", {
         "src.utils.background:track_task": ("background_task", "the tracked-task primitive every owner calls"),

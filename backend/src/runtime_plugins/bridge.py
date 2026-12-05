@@ -12,7 +12,7 @@ from typing import Any
 
 from src.utils.clock import get_clock
 
-from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition
+from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async
 from .contracts import SERVICE_METHODS, validate_request, validate_result
 from .protocol import MAX_PENDING, ProtocolError, encode_frame, read_frame, rpc_deadline
 
@@ -243,8 +243,10 @@ class CordisHost:
             if self._cleanup_state != "clean":
                 return False
         try:
-            self.reviewed = (reviewed_composition(node_path=self.node_path) if self.package_root is None
-                             else reviewed_composition(node_path=self.node_path, root=self.package_root))
+            # #1424: awaited, so the loop keeps serving while ``node --version`` runs.
+            self.reviewed = (await reviewed_composition_async(node_path=self.node_path)
+                             if self.package_root is None else
+                             await reviewed_composition_async(node_path=self.node_path, root=self.package_root))
         except CompositionBlocked as exc:
             self.state, self.reason = "blocked", exc.reason
             self._plugins = []

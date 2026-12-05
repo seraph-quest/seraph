@@ -94,8 +94,9 @@ def _new_key() -> bytes:
 def _read_key_file(key_path) -> bytes | None:
     """Bounded ``O_NOFOLLOW`` read of the key file; ``None`` when it is absent.
 
-    Matches the redaction reader: a symlink, a non-regular file or a file
-    over 4096 bytes raises ``OSError``.
+    Matches the redaction reader: a symlink, a non-regular file, a file
+    over 4096 bytes, or a file with group/other bits or another owner raises
+    ``OSError``.
     """
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
@@ -108,6 +109,10 @@ def _read_key_file(key_path) -> bytes | None:
         metadata = os.fstat(key_fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _MAX_KEY_BYTES:
             raise OSError("vault key is not a bounded regular file")
+        # The same handle checks as the provider worker's startup check (#1203):
+        # owned by the backend user, with no group or other permission bits.
+        if metadata.st_mode & 0o077 or metadata.st_uid != os.geteuid():
+            raise OSError("vault key file is not private to the backend user")
         raw_key = os.read(key_fd, _MAX_KEY_BYTES + 1).strip()
     finally:
         os.close(key_fd)

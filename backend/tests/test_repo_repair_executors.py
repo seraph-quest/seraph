@@ -27,6 +27,7 @@ from src.execution.repo_sandbox import (
     load_persisted_repo_sandbox_settings,
     persist_repo_sandbox_settings,
 )
+from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
 pytestmark = [
@@ -422,6 +423,92 @@ def test_local_fresh_executor_fences_exact_unreaped_worker_pid(tmp_path: Path):
         assert marker["status"] == "cancellation_requested"
     finally:
         process.wait(timeout=2.0)
+
+
+@pytest.mark.parametrize("case", ["reaped_by_wait", "reaped_in_waitpid", "not_started_phase", "pid_reused"])
+def test_local_cancel_fences_an_owned_child_reaped_after_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                             spawned, case: str):  # noqa: F811 - fixture
+    """A child reaped by its owner between poll() and the /proc read is fenced (#1425).
+
+    While the owning thread waits in ``Popen.wait()`` it holds the waitpid
+    lock, so ``poll()`` from the cancel path returns None even after the child
+    exits; that thread can then reap it before cancel reads /proc. The owner
+    still holds the job, so cancel must set the fence, not report an unknown
+    effect. ``reaped_in_waitpid`` is the window where waitpid has returned but
+    ``returncode`` is not yet set. A marker no longer at a started phase, or a
+    PID that answers again (reused), stays unknown.
+    """
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    runner = LocalRepoRepairExecutor(_local_settings(), workspace_dir=workspace)
+    process = spawned.popen(["/bin/sh", "-c", "exit 0"], start_new_session=True)
+    identity = runner._pid_start_identity(process.pid)
+    assert identity
+    if case == "reaped_in_waitpid":
+        os.waitpid(process.pid, 0)  # reaped, but Popen has not recorded it yet
+        assert process.returncode is None
+    else:
+        process.wait(timeout=2.0)  # the owner thread reaps the child, as Popen.wait() does
+    assert runner._pid_start_identity(process.pid) is None
+    binding = {
+        "executor_kind": "local",
+        "job_id": "reaped-cancel-job",
+        "attempt_id": "attempt-reaped",
+        "fencing_token": 7,
+        "authority_digest": "authority-reaped",
+    }
+    runner._write_job_marker(
+        "reaped-cancel-job",
+        {
+            "schema": "seraph.repo_repair_local_job.v1",
+            **binding,
+            "phase": "worker_finished" if case == "not_started_phase" else "worker_started",
+            "status": "running",
+            "pid": process.pid,
+            "pid_start_identity": identity,
+            "stage_binding": binding,
+        },
+    )
+    with runner._active_lock:
+        runner._active["reaped-cancel-job"] = {
+            "process": process,
+            "cancelled": False,
+            "pid_start_identity": identity,
+            "process_group_id": process.pid,
+        }
+    with monkeypatch.context() as scoped:
+        # What poll() returns while another thread holds the waitpid lock.
+        scoped.setattr(process, "poll", lambda: None)
+        if case == "pid_reused":
+            scoped.setattr(process, "returncode", None)
+            scoped.setattr(repo_sandbox.os, "kill", lambda pid, signum: None)  # the PID answers again
+        result = runner.cancel(
+            job_id="reaped-cancel-job",
+            authority={
+                "job_id": "reaped-cancel-job",
+                "authority_digest": "authority-reaped",
+                "attempt_id": "attempt-reaped",
+                "fencing_token": 7,
+            },
+        )
+    if case == "reaped_in_waitpid":
+        process.returncode = 0  # what Popen records once its waitpid returns
+    marker = runner._read_job_marker("reaped-cancel-job")
+    assert marker is not None
+    if case in {"reaped_by_wait", "reaped_in_waitpid"}:
+        assert result == {"status": "cancel_requested", "cleanup_proven": False, "job_id": "reaped-cancel-job"}
+        assert runner._active["reaped-cancel-job"]["cancelled"] is True
+        assert marker["phase"] == "cancel_requested"
+        assert marker["status"] == "cancellation_requested"
+    else:
+        expected = ({"status": "unknown_external_effect", "reason": "local_process_not_found", "cleanup_proven": False}
+                    if case == "not_started_phase" else
+                    {"status": "unknown_external_effect", "reason": "local_process_identity_changed",
+                     "cleanup_proven": False, "job_id": "reaped-cancel-job"})
+        assert result == expected
+        assert runner._active["reaped-cancel-job"]["cancelled"] is False
+        assert marker["status"] == "running"
 
 
 def test_local_cancel_between_worker_processes_sets_durable_fence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

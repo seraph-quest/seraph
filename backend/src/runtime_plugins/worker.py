@@ -51,11 +51,11 @@ if __name__ == "__main__":
     raise SystemExit(_entry_main())
 
 import asyncio
+import errno
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import logging
 import os
-from pathlib import Path
 import stat
 import weakref
 
@@ -145,6 +145,10 @@ def _pbkdf2_shape_valid(value: str) -> bool:
     return len(salt) == 16 and len(digest) == 32
 
 
+# Same bound as the vault's own key reader (src/vault/crypto.py).
+_VAULT_KEY_MAX_BYTES = 4096
+
+
 def _vault_key_resolves(prefix: str = "authority_vault") -> str | None:
     """Configured key, or a readable 0600 key file; absent is generated on first use.
 
@@ -163,10 +167,26 @@ def _vault_key_resolves(prefix: str = "authority_vault") -> str | None:
         path = canonical_workspace_root(settings.workspace_dir) / ".vault-key"
         if not os.path.lexists(path):
             return None
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            return f"{prefix}_key_unsafe"
-        Fernet(Path(path).read_bytes().strip())
+        # Open without following a link, then check the handle that is read:
+        # a lexical lstat followed by a path read could be swapped between
+        # the two (#1203).
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+                                 | getattr(os, "O_NONBLOCK", 0))
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return f"{prefix}_key_unsafe"
+            raise
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+                return f"{prefix}_key_unsafe"
+            raw = os.read(descriptor, _VAULT_KEY_MAX_BYTES + 1)
+        finally:
+            os.close(descriptor)
+        if len(raw) > _VAULT_KEY_MAX_BYTES:
+            return f"{prefix}_key_unavailable"
+        Fernet(raw.strip())
         return None
     except (OSError, ValueError, TypeError):
         return f"{prefix}_key_unavailable"
@@ -326,6 +346,26 @@ async def _vault_predicate() -> None:
             await db.execute(text("SELECT id FROM secrets LIMIT 1"))
     except Exception as exc:  # noqa: BLE001 - startup reports one typed reason
         raise ProviderActivationError("vault", "vault_storage_unavailable") from exc
+    # The provider is the pinned owner of ``seraph.vault.v1``: in a partial
+    # inventory without its ready owner row it must not report active (#1203).
+    # An empty inventory is one no composition has been written to yet (init_db
+    # seeds it whole, vault row included), as an absent key file is one not yet
+    # generated; the state predicate accepts it the same way.
+    from .ownership import VAULT_DOMAIN, CompositionBindingError, inventory
+    try:
+        async with db_engine.get_session() as db:
+            rows = await inventory(db)
+    except CompositionBindingError as exc:
+        raise ProviderActivationError("vault", "composition_inventory_invalid") from exc
+    except Exception as exc:  # noqa: BLE001 - startup reports one typed reason
+        raise ProviderActivationError("vault", "vault_storage_unavailable") from exc
+    if not rows:
+        return
+    row = rows.get(VAULT_DOMAIN)
+    if row is None:
+        raise ProviderActivationError("vault", "vault_owner_missing")
+    if row.state != "ready":
+        raise ProviderActivationError("vault", "vault_owner_not_ready")
 
 
 _PREDICATES = {

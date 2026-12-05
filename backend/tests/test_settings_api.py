@@ -1349,8 +1349,6 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
                 "enabled": True,
                 "provider": "openrouter",
                 "model": "openrouter/google/gemini-2.5-flash",
-                "preserve_captures": True,
-                "archive_dir": str(archive),
                 "screenshot_folder": str(screenshot_root),
             },
         )
@@ -1358,12 +1356,23 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
         assert refused.json()["detail"]["code"] == "openrouter_retired"
         assert (await client.get("/api/settings/screen-analysis")).json() == before
 
+        # #664: the legacy capture fields are no longer accepted, alone or
+        # alongside valid fields, and a rejected request saves nothing.
+        for legacy in (
+            {"preserve_captures": True},
+            {"archive_dir": str(archive)},
+            {"min_seconds_between_captures": 60},
+            {"max_daily_captures": 10},
+            {"enabled": True, "preserve_captures": True, "screenshot_folder": str(screenshot_root)},
+        ):
+            rejected = await client.put("/api/settings/screen-analysis", json=legacy)
+            assert rejected.status_code == 422, legacy
+            assert (await client.get("/api/settings/screen-analysis")).json() == before
+
         resp = await client.put(
             "/api/settings/screen-analysis",
             json={
                 "enabled": True,
-                "preserve_captures": True,
-                "archive_dir": str(archive),
                 "screenshot_folder": str(screenshot_root),
             },
         )
@@ -1373,12 +1382,22 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
         assert data["enabled"] is True
         assert data["provider"] == ""
         assert data["model"] == ""
-        assert data["preserve_captures"] is True
-        assert data["archive_dir"] == str(archive)
+        # Read-only compatibility projection: unchanged defaults, marked deprecated.
+        assert data["preserve_captures"] is before["preserve_captures"]
+        assert data["archive_dir"] == before["archive_dir"]
+        assert data["archive_dir"] != str(archive)
+        assert data["deprecated_compatibility_fields"] == [
+            "preserve_captures",
+            "archive_dir",
+            "min_seconds_between_captures",
+            "max_daily_captures",
+        ]
         assert data["screenshot_folder"] == str(screenshot_root)
         assert "framekeeper_screenshot_folder" not in data
         assert "framekeeper_artifact_root" not in data
         assert data["max_daily_captures"] == 0
+        stored = json.loads((tmp_path / "workspace" / "screen-analysis-settings.json").read_text(encoding="utf-8"))
+        assert "deprecated_compatibility_fields" not in stored
 
         storage = (await client.get("/api/settings/artifact-storage")).json()
         assert storage["screen"]["analysis_enabled"] is True
@@ -1397,6 +1416,42 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
         assert "screenshot_folder" not in cleared.json()
         assert "framekeeper_screenshot_folder" not in cleared.json()
         assert "framekeeper_artifact_root" not in cleared.json()
+
+
+@pytest.mark.asyncio
+async def test_existing_settings_file_with_legacy_capture_fields_still_loads_and_round_trips(client, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    archive = tmp_path / "legacy-archive"
+    legacy = {
+        "preserve_captures": False,
+        "archive_dir": str(archive),
+        "min_seconds_between_captures": 120,
+        "max_daily_captures": 40,
+        "archive_retention_days": 30,
+    }
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    with patch.object(settings, "workspace_dir", str(workspace)):
+        loaded = (await client.get("/api/settings/screen-analysis")).json()
+        assert loaded["settings_unreadable"] is False
+        assert loaded["preserve_captures"] is False
+        assert loaded["archive_dir"] == str(archive.resolve())
+        assert loaded["min_seconds_between_captures"] == 120
+        assert loaded["max_daily_captures"] == 40
+        assert loaded["archive_retention_days"] == 30
+        assert "max_daily_captures" in loaded["deprecated_compatibility_fields"]
+
+        # Saving another field keeps the stored legacy values unchanged.
+        saved = await client.put("/api/settings/screen-analysis", json={"enabled": False})
+        assert saved.status_code == 200, saved.text
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert stored["enabled"] is False
+        assert stored["preserve_captures"] is False
+        assert stored["archive_dir"] == str(archive.resolve())
+        assert stored["min_seconds_between_captures"] == 120
+        assert stored["max_daily_captures"] == 40
+        assert "deprecated_compatibility_fields" not in stored
 
 
 @pytest.mark.asyncio
@@ -1526,19 +1581,27 @@ async def test_screen_analysis_settings_persist_budget_controls(client, tmp_path
         resp = await client.put(
             "/api/settings/screen-analysis",
             json={
-                "min_seconds_between_captures": 45,
-                "max_daily_captures": 200,
                 "archive_retention_days": 180,
                 "archive_max_mb": 1024,
             },
         )
+        # #664: capture cadence is not Seraph's to set; the request is refused
+        # whole and the stored limits above stay as they were.
+        legacy = await client.put(
+            "/api/settings/screen-analysis",
+            json={"min_seconds_between_captures": 45, "max_daily_captures": 200, "archive_max_mb": 2048},
+        )
+        after = (await client.get("/api/settings/screen-analysis")).json()
 
     assert resp.status_code == 200
     data = resp.json()
-    assert data["min_seconds_between_captures"] == 45
-    assert data["max_daily_captures"] == 200
+    assert data["min_seconds_between_captures"] == 0
+    assert data["max_daily_captures"] == 0
     assert data["archive_retention_days"] == 180
     assert data["archive_max_mb"] == 1024
+    assert legacy.status_code == 422
+    assert after["archive_max_mb"] == 1024
+    assert after["min_seconds_between_captures"] == 0
 
 
 @pytest.mark.asyncio
@@ -1546,7 +1609,7 @@ async def test_screen_analysis_settings_reject_negative_budget(client, tmp_path)
     with patch.object(settings, "workspace_dir", str(tmp_path / "workspace")):
         resp = await client.put(
             "/api/settings/screen-analysis",
-            json={"max_daily_captures": -1},
+            json={"archive_max_mb": -1},
         )
 
     assert resp.status_code == 422

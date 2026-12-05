@@ -868,11 +868,20 @@ async def test_v2_native_manual_canaries_use_exact_slots_shared_accounting_and_m
             assert proven.status_code == 200 and proven.json()["outcome"] == "passed", proven.text
         restored = await asyncio.to_thread(embedder.embedding_metadata)
         assert restored == metadata
+        lance_root = Path(vector_store._lance_dir())
+        assert any(deleted_text.encode() in path.read_bytes() for path in lance_root.rglob("*") if path.is_file())
         recalled = await retrieve_hybrid_memory(query="explicit indexing fixture", limit=4)
         assert deleted_text not in recalled.context and recalled.hits == ()
         assert await memory_repository.get_memory_tombstone(canonical.memory_id) is not None
+        # #1119: recall's reconcile reapplies the tombstone, which purges the
+        # forgotten memory's vector, the only row of the restored namespace.
+        # The text is gone from the store, and the now empty index degrades
+        # recall before any query embedding is bought: 25 calls, not 26.
+        assert vector_store._get_db().open_table(table_name).count_rows() == 0
+        assert not any(deleted_text.encode() in path.read_bytes()
+                       for path in lance_root.rglob("*") if path.is_file())
         final_ledger = await durable_job_repository.inference_accounting_snapshot()
-        assert final_ledger["spent_microusd"] == len(calls) == 26
+        assert final_ledger["spent_microusd"] == len(calls) == 25
         assert final_ledger["unpriced_requests"] == 0
         assert set(vector_store._get_db().table_names()) == {table_name, target_table}
     finally:

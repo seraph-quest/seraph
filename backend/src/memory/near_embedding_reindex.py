@@ -601,6 +601,10 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
         "indexed_items": 0, "skipped_existing": 0, "oversize_items": 0, "batches": 0, "spent_microusd": 0}
     result = {"memory_status": "derived_index_only", "namespace": plan["namespace"]}
     try:
+        # Finish any forgotten memory's pending vector purge (#1119) before
+        # this run reads or writes the store.
+        from src.memory.repository import memory_repository
+        await memory_repository.purge_pending_derived_vectors()
         # The namespace entry exists (indexing, or complete) before the
         # generation is captured, so no decay can fall in an unfenced window.
         # Captured before the canonical source is read: any decay after this

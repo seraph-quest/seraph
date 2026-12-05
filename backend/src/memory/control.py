@@ -23,6 +23,9 @@ from src.memory.repository import (
     _CANONICAL_MEMORY_DELETE_EXPORT_REASON,
     _CANONICAL_MEMORY_DELETE_CONTENT,
     _CANONICAL_MEMORY_REDACTED_STATE,
+    DERIVED_VECTOR_PURGE_KEY,
+    DERIVED_VECTOR_PURGE_NOT_COVERED,
+    mark_derived_vector_purge_pending,
     _canonical_memory_deletion_marker,
     _recovery_authority,
     memory_repository,
@@ -818,7 +821,17 @@ async def forget_memory(
     if normalized_mode == "redact":
         update_kwargs["content"] = "[forgotten by operator]"
         update_kwargs["summary"] = "[forgotten by operator]"
+        # The canonical text is gone, so its derived vector must go too (#1119).
+        mark_derived_vector_purge_pending(update_kwargs["metadata_updates"])
     memory = await memory_repository.update_memory_control_metadata(memory_id, **update_kwargs)
+    if normalized_mode == "redact":
+        purge = await memory_repository.purge_pending_derived_vectors(
+            owner_session_id=memory.source_session_id
+        )
+        derived_vector_purge = purge[DERIVED_VECTOR_PURGE_KEY]
+    else:
+        # An archive keeps the canonical text restorable; its vector stays.
+        derived_vector_purge = DERIVED_VECTOR_PURGE_NOT_COVERED
     audit_event = await audit_repository.log_event(
         actor=actor,
         event_type="memory_forgotten",
@@ -853,7 +866,7 @@ async def forget_memory(
     )
     return {
         "memory": _memory_payload(memory),
-        "receipt": receipt.as_payload(),
+        "receipt": {**receipt.as_payload(), DERIVED_VECTOR_PURGE_KEY: derived_vector_purge},
         "audit_event_id": audit_event.id,
         "policy": memory_operator_policy_payload(),
     }
@@ -1583,6 +1596,10 @@ async def apply_memory_live_control_action(
             },
         )
         memory = tombstone_result.memory
+        purge = await memory_repository.purge_pending_derived_vectors(
+            owner_session_id=memory.source_session_id
+        )
+        result[DERIVED_VECTOR_PURGE_KEY] = purge[DERIVED_VECTOR_PURGE_KEY]
         result["tombstone"] = {
             "id": tombstone_result.tombstone.id,
             "memory_id": tombstone_result.tombstone.memory_id,

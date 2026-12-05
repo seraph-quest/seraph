@@ -1628,10 +1628,17 @@ class _FakeNetwork:
         self.stop_threads: list[str] = []
         self.egress = "none"
         self.refreshed: list[tuple] = []
+        # #1130 slice 3: the operator allow-list pasta was built with, and its restarts.
+        self.allowlist = process_isolation.EMPTY_ALLOWLIST
+        self.restarts: list = []
 
     def refresh_host_blocks(self, current, *, interrupted=None) -> bool:
         self.refreshed.append(tuple(current))
         return False
+
+    def restart_pasta(self, posture, *, interrupted=None) -> None:
+        self.restarts.append(posture.allowlist)
+        self.allowlist = posture.allowlist
 
     def alive(self) -> bool:
         return not self.dead and not self.stop_threads

@@ -345,6 +345,8 @@ def test_runtime_registry_declares_the_near_tee_atomic_staging_files(tmp_path):
         (".seraph-workspace-maintenance.lock", AgentWorkspaceAccess.READ_ONLY),
         ("artifacts/tool-package-runtime/profile/state.json", AgentWorkspaceAccess.READ_ONLY),
         ("background-inference-settings.json", AgentWorkspaceAccess.READ_ONLY),
+        # #1130 slice 3: the operator allow-list is Settings-owned; agents cannot widen it.
+        ("agent-network-settings.json", AgentWorkspaceAccess.READ_ONLY),
         ("notes/../seraph.db", AgentWorkspaceAccess.DENIED),
         ("/seraph.db", AgentWorkspaceAccess.DENIED),
     ],

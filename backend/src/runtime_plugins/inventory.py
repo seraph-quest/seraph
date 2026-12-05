@@ -332,7 +332,12 @@ OWNERS = (*OWNERS,
         "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
         "src.api.settings:_report_receipt_summary_fast": "thread",
         "src.api.settings:_screenshot_folder_summary_fast": "thread",
-        "src.api.settings:get_repo_sandbox_settings": "thread"}),
+        "src.api.settings:get_repo_sandbox_settings": "thread",
+        # #1130 slice 3: the agent-network allow-list reads the sandbox posture
+        # and saves off the event loop; a real change restarts pasta of live
+        # agent networks on the process launcher thread (seraph.sandbox.v1).
+        "src.api.settings:get_agent_network_allowlist": "thread",
+        "src.api.settings:set_agent_network_allowlist": "thread"}),
     *_owned("seraph.http.v1", _COCKPIT, {
         "src.app:create_app.health": "router", "src.api.router:api_router": "router",
         **{f"src.api.{name}:router": "router" for name in _HTTP_ROUTERS},
@@ -517,8 +522,10 @@ OWNERS = (*OWNERS,
         # identity at session teardown, fences, shutdown and probe end.
         "src.execution.process_isolation:AgentNetwork": "lifecycle_method",
         "src.execution.process_isolation:AgentNetwork._create_anchor": "subprocess",
-        # #1130 slice 2: pasta attached to the anchor (fixed flags, no port
-        # mapping, no agent input) and the fixed setup helper (the bootstrap
+        # #1130 slice 2: pasta attached to the anchor (fixed flags, no agent
+        # input; slice 3: only the operator allow-list's loopback ports are
+        # forwarded, and a Settings change restarts it through the same
+        # attach on the launcher thread) and the fixed setup helper (the bootstrap
         # joined to the anchor with only CAP_NET_ADMIN, running ``ip -batch``
         # on input Seraph generates); both forked with the anchor's thread and
         # stopped with it.

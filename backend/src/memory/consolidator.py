@@ -91,7 +91,7 @@ async def consolidate_session(
                     outcome="skipped",
                     session_id=session_id,
                     details={
-                        "duration_ms": int((perf_counter() - started_at) * 1000),
+                        "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                         "reason": exc.reason_code,
                         "trigger": trigger,
                         "workflow_name": workflow_name,

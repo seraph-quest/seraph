@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from contextlib import aclosing
 from collections.abc import AsyncIterator, Awaitable, Callable
 from threading import Thread, get_ident, local
 from typing import Any, Protocol, TypeVar
@@ -218,9 +219,16 @@ async def execute_streaming(
             else:
                 await hooks.attempt_started(context=attempt_context, decision=decision)
             try:
-                async for delta in transport(decision.selected, transport_body, False):
-                    emitted = True
-                    yield delta
+                deltas = transport(decision.selected, transport_body, False)
+                try:
+                    async for delta in deltas:
+                        emitted = True
+                        yield delta
+                finally:
+                    # Close the transport iterator with this callback (#1245).
+                    close = getattr(deltas, "aclose", None)
+                    if callable(close):
+                        await close()
             except BaseException:
                 if aggregate is not None:
                     aggregate.attempt_finished(
@@ -272,12 +280,15 @@ async def execute_streaming(
 
         admission_error_receipt = None
         try:
-            async for delta in get_remote_inference_admission_broker().stream(
+            # aclosing: an early-stopping consumer releases the broker lease
+            # when it closes this stream, not at garbage collection (#1245).
+            async with aclosing(get_remote_inference_admission_broker().stream(
                 admission_request,
                 admitted_transport,
                 now=now,
-            ):
-                yield delta
+            )) as admitted_stream:
+                async for delta in admitted_stream:
+                    yield delta
         except Exception as error:
             admission_error_receipt = getattr(error, "receipt", None)
             if isinstance(error, GpuAdmissionError) and not admission_callback_started:

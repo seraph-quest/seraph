@@ -72,20 +72,29 @@ runs:
         echo "SERAPH_CI_INFRA_FILE=$RUNNER_TEMP/seraph-ci-infrastructure.txt" >> "$GITHUB_ENV"
         echo "SERAPH_CI_CONFIG_FILE=$RUNNER_TEMP/seraph-ci-config.txt" >> "$GITHUB_ENV"
 
-    # The browser build depends only on the Playwright version (#1290). The
-    # -v2 entries carry the seraph-chromium.sha256 manifest checked on restore.
+    # The browser build depends only on the Playwright version (#1290). Cache
+    # keys are immutable, so entries are saved under a per-run key and
+    # restored by prefix, newest first (#1297): a restore that fails its
+    # seraph-chromium.sha256 check is reinstalled and saved under this run's
+    # key, which then shadows the corrupt entry for every later run. The
+    # primary key below never exists before this run saves it, so a restore
+    # is always a prefix match and `cache-hit` is never 'true'; the install
+    # step reads `cache-matched-key` instead.
     - name: Restore cached Playwright browsers
       id: browser-cache
       uses: actions/cache/restore@v4
       with:
         path: ~/.cache/ms-playwright
-        key: ms-playwright-chromium-${{ steps.playwright.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-v2
+        key: ms-playwright-chromium-${{ steps.playwright.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-v3-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ms-playwright-chromium-${{ steps.playwright.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-v3-
 
     - name: Install Chromium and verify its runtime libraries
+      id: chromium
       shell: bash
       working-directory: backend
       env:
-        PLAYWRIGHT_CACHE_HIT: ${{ steps.browser-cache.outputs.cache-hit }}
+        PLAYWRIGHT_CACHE_MATCHED_KEY: ${{ steps.browser-cache.outputs.cache-matched-key }}
       run: |
         timeout 120 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS /usr/bin/python3 -I -S -B scripts/prepare_ci_apt_mirrors.py
         status=0
@@ -97,10 +106,11 @@ runs:
         fi
         exit "$status"
 
-    # Saved straight after a miss, whatever the tests later do. Concurrent
-    # shards race for the same key; the losers only log a warning.
+    # Saved straight after any fresh install (a miss, or a restore that failed
+    # its checksum check), whatever the tests later do. Concurrent shards of
+    # one run share the per-run key; the losers only log a warning.
     - name: Save Playwright browsers to the cache
-      if: steps.browser-cache.outputs.cache-hit != 'true'
+      if: steps.chromium.outputs.fresh-install == 'true'
       continue-on-error: true
       uses: actions/cache/save@v4
       with:

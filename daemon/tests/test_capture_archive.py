@@ -192,3 +192,17 @@ def test_only_day_directories_emptied_by_this_run_are_removed(tmp_path):
     assert not any(path.exists() for path in group)
     assert not (tmp_path / "2026-01-01").exists()
     assert already_empty.is_dir()
+
+
+def test_keep_protects_the_capture_just_written_even_when_it_alone_exceeds_the_cap(tmp_path):
+    """#1266: the write-prune never deletes the capture it was triggered by."""
+    older = _capture(tmp_path, "2026-11-17", 0, age=timedelta(days=900))
+    newest = _capture(tmp_path, "2026-11-17", 1, age=timedelta(minutes=1), png=2_000)
+
+    result = prune_capture_archive(str(tmp_path), max_bytes=1_000, retention_days=1, now=NOW,
+                                   keep=f"2026-11-17/{newest[0].name.removesuffix('.png')}")
+
+    assert not any(path.exists() for path in older)
+    assert all(path.exists() for path in newest)
+    assert result.deleted_captures == 1
+    assert result.over_cap is True

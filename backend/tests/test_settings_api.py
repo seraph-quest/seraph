@@ -1168,6 +1168,74 @@ async def test_unreadable_screen_analysis_settings_hide_capture_limits(client, t
 
 
 @pytest.mark.asyncio
+async def test_unreadable_screen_analysis_settings_are_never_replaced_by_default_limits(client, tmp_path, monkeypatch):
+    """#1266: a save while the file is unreadable is refused unless it carries both limits."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(settings, "screen_capture_archive_dir", str(tmp_path / "archive"))
+    monkeypatch.delenv("SERAPH_SCREENSHOT_FOLDER", raising=False)
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text("{\"archive_max_mb\": 10", encoding="utf-8")
+
+    for body in ({"enabled": True}, {"archive_retention_days": 30}, {"archive_max_mb": 64}):
+        refused = await client.put("/api/settings/screen-analysis", json=body)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "settings_unreadable"
+    dialog = AsyncMock(return_value=str(picked))
+    with patch("src.api.settings._choose_screenshot_folder_with_native_dialog", new=dialog):
+        picker = await client.post("/api/settings/screen-analysis/screenshot-folder/pick")
+    assert picker.status_code == 409 and picker.json()["detail"]["code"] == "settings_unreadable"
+    dialog.assert_not_awaited()  # refused before the native dialog opens
+    assert path.read_text(encoding="utf-8") == "{\"archive_max_mb\": 10"  # nothing persisted
+
+    # Both limits re-entered explicitly: the file is replaced with them.
+    accepted = await client.put("/api/settings/screen-analysis",
+                                json={"enabled": True, "archive_retention_days": 30, "archive_max_mb": 64})
+    assert accepted.status_code == 200, accepted.text
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert (stored["archive_retention_days"], stored["archive_max_mb"], stored["enabled"]) == (30, 64, True)
+    assert "settings_unreadable" not in stored
+
+
+def test_screen_analysis_settings_write_drops_the_unreadable_flag_and_stages_under_a_declared_name(
+        tmp_path, monkeypatch):
+    """#1266/#1141: the read-time flag is never stored; a killed write's temp is a declared staging
+    file, and the next write removes it; a symlinked settings path is replaced, not written through."""
+    import os
+
+    from src.observer import screen_analysis_settings as module
+    from src.workspace.state_registry import canonical_workspace_registry
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    path = workspace / "screen-analysis-settings.json"
+    module.write_screen_analysis_settings({"archive_max_mb": 64, "settings_unreadable": True})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"archive_max_mb": 64}
+
+    dead_pid = 2 ** 22 + 1  # above every platform's pid limit: never a live process
+    for name in (f".screen-analysis-settings.json.{dead_pid}.tmp",):
+        (workspace / name).write_text("{}", encoding="utf-8")
+    registry = canonical_workspace_registry(workspace)
+    assert registry.classify_path(f".screen-analysis-settings.json.{dead_pid}.tmp").value == "cache"
+    (workspace / ".screen-analysis-settings-abc123.tmp").write_text("{}", encoding="utf-8")  # old temp form
+    module.write_screen_analysis_settings({"archive_max_mb": 128})
+    assert sorted(os.listdir(workspace)) == ["screen-analysis-settings.json"]
+
+    target = tmp_path / "outside.json"
+    target.write_text("{}", encoding="utf-8")
+    path.unlink()
+    path.symlink_to(target)
+    module.write_screen_analysis_settings({"archive_max_mb": 256})
+    assert not path.is_symlink()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"archive_max_mb": 256}
+    assert target.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.asyncio
 async def test_screen_analysis_settings_reject_capture_cap_below_one_capture(client, tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

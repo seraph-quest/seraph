@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import tempfile
 from pathlib import Path
 
 from config.settings import settings
@@ -210,7 +209,12 @@ def write_screen_analysis_settings(payload: dict[str, object]) -> None:
     """Persist local screen-analysis settings atomically with private permissions.
 
     A temp file in the same directory is written, fsynced and renamed into
-    place, so a reader never sees a half-written (corrupt) settings file.
+    place, and the directory is fsynced, so a reader never sees a half-written
+    (corrupt) settings file and the rename survives a power loss. The temp is
+    ``.screen-analysis-settings.json.<pid>.tmp``, a declared workspace staging
+    name (#1141); one left by a killed process is removed by the next write.
+    A symlinked settings path is replaced by a regular file, never written
+    through: the settings stay inside the workspace (#1266).
     """
     path = screen_analysis_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -219,7 +223,9 @@ def write_screen_analysis_settings(payload: dict[str, object]) -> None:
         indent=2,
         sort_keys=True,
     )
-    fd, temporary = tempfile.mkstemp(prefix=".screen-analysis-settings-", suffix=".tmp", dir=path.parent)
+    _remove_stale_settings_temporaries(path)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -232,6 +238,40 @@ def write_screen_analysis_settings(payload: dict[str, object]) -> None:
             os.unlink(temporary)
     with contextlib.suppress(OSError):
         path.chmod(0o600)
+    with contextlib.suppress(OSError):
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def _remove_stale_settings_temporaries(path: Path) -> None:
+    """Remove settings temps left by a hard kill: this name's dead-pid stages and the old random-name form."""
+    prefix = f".{path.name}."
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(path.parent):
+            name = entry.name
+            if not name.endswith(".tmp") or not entry.is_file(follow_symlinks=False):
+                continue
+            if name.startswith(prefix):
+                pid = name[len(prefix):-len(".tmp")]
+                if not pid.isdigit() or int(pid) == os.getpid() or _process_alive(int(pid)):
+                    continue
+            elif not name.startswith(".screen-analysis-settings-"):
+                continue
+            with contextlib.suppress(OSError):
+                os.unlink(entry.path)
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists but owned by someone else
+    return True
 
 
 def effective_screen_analysis_provider() -> str:

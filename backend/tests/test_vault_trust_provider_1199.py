@@ -231,6 +231,73 @@ async def test_the_vault_predicate_refuses_a_bad_key_and_a_missing_store(async_d
     assert excinfo.value.reason_code == "vault_tables_missing"
 
 
+@pytest.mark.asyncio
+async def test_the_vault_key_check_reads_the_opened_file_and_refuses_a_link_or_oversize(async_db, monkeypatch, tmp_path):
+    """The key file is opened with O_NOFOLLOW and its handle checked (#1203)."""
+    from cryptography.fernet import Fernet
+    from src.workspace import canonical_workspace_root
+    monkeypatch.setattr(settings, "vault_encryption_key", "")
+    key = canonical_workspace_root(settings.workspace_dir) / ".vault-key"
+    existed = key.exists()
+    original = key.read_bytes() if existed else None
+    target = tmp_path / "elsewhere-key"
+    target.write_bytes(Fernet.generate_key())
+    target.chmod(0o600)
+    try:
+        key.unlink(missing_ok=True)
+        key.symlink_to(target)
+        # A link to a valid 0600 key is still refused: the link is never followed.
+        assert worker_module._vault_key_resolves("vault") == "vault_key_unsafe"
+        assert worker_module._vault_key_resolves() == "authority_vault_key_unsafe"
+        # A swap after a lexical check: the path still looked like the regular
+        # 0600 file when it was inspected, and is a link when it is read.
+        with monkeypatch.context() as swapped:
+            swapped.setattr(worker_module.os, "lstat", lambda *_args, **_kwargs: target.lstat())
+            assert worker_module._vault_key_resolves("vault") == "vault_key_unsafe"
+        key.unlink()
+        key.write_bytes(Fernet.generate_key() + b"\n" * (worker_module._VAULT_KEY_MAX_BYTES + 1))
+        key.chmod(0o600)
+        assert worker_module._vault_key_resolves("vault") == "vault_key_unavailable"
+        key.write_bytes(Fernet.generate_key() + b"\n")
+        key.chmod(0o600)
+        assert worker_module._vault_key_resolves("vault") is None
+    finally:
+        key.unlink(missing_ok=True)
+        if existed:
+            key.write_bytes(original)
+            key.chmod(0o600)
+
+
+@pytest.mark.asyncio
+async def test_the_vault_predicate_requires_its_ready_owner_row(async_db, monkeypatch):
+    """A partial inventory never shows the vault provider active (#1203)."""
+    from sqlalchemy import update
+    from src.db.engine import get_session
+    from src.db.models import RuntimeCompositionState
+    monkeypatch.setattr(settings, "vault_encryption_key", _fernet_key())
+    await seed_composition_inventory()
+    await worker_module._vault_predicate()
+    async with get_session() as db:
+        await db.execute(update(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain == VAULT_DOMAIN)
+                         .values(state="blocked"))
+        await db.commit()
+    with pytest.raises(ProviderActivationError) as excinfo:
+        await worker_module._vault_predicate()
+    assert (excinfo.value.provider, excinfo.value.reason_code) == ("vault", "vault_owner_not_ready")
+    async with get_session() as db:
+        await db.execute(delete(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain == VAULT_DOMAIN))
+        await db.commit()
+    assert VAULT_DOMAIN not in await _rows()
+    with pytest.raises(ProviderActivationError) as excinfo:
+        await worker_module._vault_predicate()
+    assert (excinfo.value.provider, excinfo.value.reason_code) == ("vault", "vault_owner_missing")
+
+
+def _fernet_key() -> str:
+    from cryptography.fernet import Fernet
+    return Fernet.generate_key().decode()
+
+
 # ------------------------------------------------------------------ upgrade
 
 

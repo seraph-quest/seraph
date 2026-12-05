@@ -2872,6 +2872,20 @@ class LocalRepoRepairExecutor(RootlessDockerRepoSandbox):
             return None
 
     @staticmethod
+    def _owned_child_reaped(process: subprocess.Popen[bytes]) -> bool:
+        """True only when this adapter's own child is proven gone (reaped)."""
+
+        if process.returncode is not None:
+            return True
+        try:
+            os.kill(int(process.pid), 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    @staticmethod
     def _pid_state(pid: int) -> str | None:
         """Return the Linux process state for an identity-bound PID."""
 
@@ -4227,7 +4241,19 @@ class LocalRepoRepairExecutor(RootlessDockerRepoSandbox):
                     process = None
                 else:
                     current_identity = self._pid_start_identity(int(process.pid))
-                    if current_identity is None or current_identity != state.get("pid_start_identity"):
+                    if current_identity is None and self._owned_child_reaped(process):
+                        # ``poll()`` reports None while the owning thread holds
+                        # the Popen waitpid lock in ``wait()``, so a child that
+                        # exits naturally can be reaped by that thread between
+                        # the poll and the /proc read (#1425). The owner still
+                        # holds this job: set the same fence as an exited child
+                        # rather than reporting an unknown effect.
+                        if marker is None or marker.get("phase") not in {"worker_started", "cancel_requested"}:
+                            return {"status": "unknown_external_effect", "reason": "local_process_not_found", "cleanup_proven": False}
+                        state["cancelled"] = True
+                        active_cancellation_fence = True
+                        process = None
+                    elif current_identity is None or current_identity != state.get("pid_start_identity"):
                         return {
                             "status": "unknown_external_effect",
                             "reason": "local_process_identity_changed",

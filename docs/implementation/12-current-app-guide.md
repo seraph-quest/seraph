@@ -1657,7 +1657,8 @@ worker hosts it as the mandatory `vault` provider, activated after `tasks`
 (configured, or a regular 0600 `.vault-key`; an absent file is still generated
 on first use), that the encrypted `secrets` table is present and readable
 (`SELECT id ... LIMIT 1`) and that its `seraph.vault.v1` owner row exists and
-is `ready`. The key file is opened without following a link, and the opened
+is `ready` in a partial inventory. An empty inventory has not been composed
+yet (`init_db` seeds it whole, the vault row included) and is accepted. The key file is opened without following a link, and the opened
 handle must be a regular file owned by the backend user with no group or
 other permission bits. It reads no key name or ciphertext and decrypts
 nothing. Failures are typed: `vault_key_unavailable`, `vault_key_unsafe`,

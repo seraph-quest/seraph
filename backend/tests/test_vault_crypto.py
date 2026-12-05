@@ -232,6 +232,32 @@ class TestKeyFileSafety:
         with pytest.raises(OSError):
             mod.encrypt("never sealed through a symlinked key")
 
+    def test_group_or_other_readable_key_file_is_refused(self, workspace):
+        """The reader applies the same handle checks as the startup predicate (#1203)."""
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        key = workspace / ".vault-key"
+        key.write_bytes(Fernet.generate_key())
+        key.chmod(0o640)
+        with pytest.raises(OSError, match="not private"):
+            mod.encrypt("never sealed under a group-readable key")
+        key.chmod(0o600)
+        assert mod.decrypt(mod.encrypt("sealed under a private key")) == "sealed under a private key"
+
+    def test_key_file_owned_by_another_user_is_refused(self, workspace, monkeypatch):
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        key = workspace / ".vault-key"
+        key.write_bytes(Fernet.generate_key())
+        key.chmod(0o600)
+        monkeypatch.setattr(mod.os, "geteuid", lambda: key.stat().st_uid + 1)
+        with pytest.raises(OSError, match="not private"):
+            mod.encrypt("never sealed under a foreign key file")
+
     def test_oversized_key_file_is_refused(self, workspace):
         import src.vault.crypto as mod
 
@@ -297,4 +323,5 @@ class TestKeyFileSafety:
         from cryptography.fernet import Fernet
 
         (workspace / ".vault-key").write_bytes(Fernet.generate_key())
+        (workspace / ".vault-key").chmod(0o600)  # an operator-placed key is private (#1203)
         assert mod.decrypt(mod.encrypt("read path")) == "read path"

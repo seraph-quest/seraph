@@ -270,11 +270,13 @@ async def test_the_vault_key_check_reads_the_opened_file_and_refuses_a_link_or_o
 
 @pytest.mark.asyncio
 async def test_the_vault_predicate_requires_its_ready_owner_row(async_db, monkeypatch):
-    """A partial inventory never shows the vault provider active (#1203)."""
+    """A partial inventory never shows the vault provider active; an empty one is not composed yet (#1203)."""
     from sqlalchemy import update
     from src.db.engine import get_session
     from src.db.models import RuntimeCompositionState
     monkeypatch.setattr(settings, "vault_encryption_key", _fernet_key())
+    assert await _rows() == {}
+    await worker_module._vault_predicate()  # not composed yet: init_db seeds the whole inventory
     await seed_composition_inventory()
     await worker_module._vault_predicate()
     async with get_session() as db:

@@ -346,16 +346,22 @@ async def _vault_predicate() -> None:
             await db.execute(text("SELECT id FROM secrets LIMIT 1"))
     except Exception as exc:  # noqa: BLE001 - startup reports one typed reason
         raise ProviderActivationError("vault", "vault_storage_unavailable") from exc
-    # The provider is the pinned owner of ``seraph.vault.v1``: without its ready
-    # owner row (a partial inventory) it must not report active (#1203).
+    # The provider is the pinned owner of ``seraph.vault.v1``: in a partial
+    # inventory without its ready owner row it must not report active (#1203).
+    # An empty inventory is one no composition has been written to yet (init_db
+    # seeds it whole, vault row included), as an absent key file is one not yet
+    # generated; the state predicate accepts it the same way.
     from .ownership import VAULT_DOMAIN, CompositionBindingError, inventory
     try:
         async with db_engine.get_session() as db:
-            row = (await inventory(db)).get(VAULT_DOMAIN)
+            rows = await inventory(db)
     except CompositionBindingError as exc:
         raise ProviderActivationError("vault", "composition_inventory_invalid") from exc
     except Exception as exc:  # noqa: BLE001 - startup reports one typed reason
         raise ProviderActivationError("vault", "vault_storage_unavailable") from exc
+    if not rows:
+        return
+    row = rows.get(VAULT_DOMAIN)
     if row is None:
         raise ProviderActivationError("vault", "vault_owner_missing")
     if row.state != "ready":

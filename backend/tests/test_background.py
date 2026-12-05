@@ -125,6 +125,11 @@ async def test_run_in_tracked_thread_returns_and_raises_like_to_thread():
     with pytest.raises(ValueError, match="fixture failure"):
         await run_in_tracked_thread(fail, name="tracked-failure")
 
+    # The caller returns only once its thread has ended, on success and on failure.
+    assert not {"tracked-sum", "tracked-failure"} & {
+        thread.name for thread in background._threads if thread.is_alive()
+    }
+
 
 @pytest.mark.asyncio
 async def test_cancelled_caller_leaves_its_thread_owned_until_the_join(monkeypatch):

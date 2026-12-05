@@ -152,8 +152,19 @@ async def run_in_tracked_thread(function, *args, name: str):
                 logger.error("Tracked thread %s failed after its caller's loop closed", name,
                              exc_info=(type(exc), exc, exc.__traceback__))
 
-    start_tracked_thread(run, name=name)
-    return await future
+    thread = start_tracked_thread(run, name=name)
+    try:
+        result = await future
+    except asyncio.CancelledError:
+        # The caller abandoned the thread; join_tracked_threads still owns it.
+        raise
+    except BaseException:
+        # The outcome is delivered before ``run`` returns, so the thread may
+        # still be finishing its hand-off; wait for it to end.
+        await asyncio.to_thread(thread.join)
+        raise
+    await asyncio.to_thread(thread.join)
+    return result
 
 
 def join_tracked_threads(*, timeout_seconds: float | None = None) -> list[str]:

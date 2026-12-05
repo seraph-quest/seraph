@@ -87,7 +87,8 @@ async def run_proxy(
     verbose: bool,
 ) -> None:
     """Run a single stdio-to-HTTP proxy with retry logic."""
-    from fastmcp import Client, FastMCP
+    from fastmcp import Client
+    from fastmcp.server import create_proxy
     from fastmcp.client.transports import StdioTransport
 
     command = cfg["command"]
@@ -116,7 +117,7 @@ async def run_proxy(
             )
             client = Client(transport)
 
-            proxy = FastMCP.as_proxy(client, name=name)
+            proxy = create_proxy(client, name=name)
 
             # Run the proxy server — this blocks until stopped
             # We run it in a task so we can cancel on stop_event

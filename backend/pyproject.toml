@@ -5,7 +5,7 @@ description = "Seraph's backend service"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115.0",
+    "fastapi>=0.163.2",
     "uvicorn[standard]>=0.32.0",
     "litellm>=1.100.4",
     "smolagents[litellm,mcp]>=1.26.0",

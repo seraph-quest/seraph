@@ -300,7 +300,7 @@ requires-dist = [
     { name = "apscheduler", specifier = ">=3.11.0,<4.0.0" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=7.0.0" },
-    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "fastapi", specifier = ">=0.163.2" },
     { name = "gcsa", specifier = ">=2.6.0" },
     { name = "google-auth-oauthlib", specifier = ">=1.2.0" },
     { name = "httpx", specifier = ">=0.28.0" },

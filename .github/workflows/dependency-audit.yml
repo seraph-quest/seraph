@@ -67,6 +67,9 @@ jobs:
           for lock in "$RUNNER_TEMP/backend-requirements.txt" daemon/requirements.txt mcp-servers/*/requirements.txt; do
             echo "::group::pip-audit $lock"
             # --no-deps: every file is a complete pinned set; nothing is resolved.
+            # pip-audit skips lines whose environment marker is false on this
+            # Linux runner (for example pywin32 or darwin-only wheels), so this
+            # job does not audit those lines.
             if ! uvx --python 3.12 "pip-audit==$PIP_AUDIT_VERSION" \
                 --requirement "$lock" --no-deps --disable-pip \
                 --progress-spinner off --desc on "${ignore_args[@]}"; then

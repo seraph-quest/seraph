@@ -499,6 +499,66 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
 
 
 @pytest.mark.asyncio
+async def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_and_detaches_it_last(
+        client, monkeypatch, tmp_path):
+    """#1209, made behavioural by #1417: the real lifespan runs; the steps are stubs that record order."""
+    from unittest.mock import Mock
+    import src.app as app_module
+    from src.runtime_plugins import cutover as cutover_module
+    from src.runtime_plugins.adapters import adapter_gate
+    from src.runtime_plugins.lifecycle import runtime_lifecycle
+    monkeypatch.setattr(app_module, "cordis_host", CordisHost(node_path=tmp_path / "absent-node"))
+    _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path)
+    adapter_gate.detach()  # the client fixture attached it; boot starts from a detached gate
+    order = []
+    real_begin, real_attach, real_detach = adapter_gate.begin, adapter_gate.attach, adapter_gate.detach
+
+    def gate_state():
+        return {"attached": adapter_gate.attached, "pending": adapter_gate.pending}
+
+    def begin():
+        real_begin()
+        order.append(("gate.begin", gate_state()))
+
+    async def attach(*args, **kwargs):
+        result = await real_attach(*args, **kwargs)
+        order.append(("gate.attach", gate_state()))
+        return result
+
+    def detach():
+        order.append(("gate.detach", gate_state()))
+        real_detach()
+
+    async def cutover(host):
+        order.append(("cutover", gate_state()))
+        return []
+
+    async def lifecycle_start(host, *, scheduler_enabled):
+        order.append(("lifecycle.start", gate_state()))
+        return []
+
+    async def lifecycle_stop():
+        order.append(("lifecycle.stop", gate_state()))
+
+    monkeypatch.setattr(adapter_gate, "begin", begin)
+    monkeypatch.setattr(adapter_gate, "attach", attach)
+    monkeypatch.setattr(adapter_gate, "detach", detach)
+    monkeypatch.setattr(cutover_module, "run_boot_cutover", cutover)
+    monkeypatch.setattr(app_module, "init_scheduler", Mock(side_effect=lambda: order.append(("init_scheduler", gate_state()))))
+    monkeypatch.setattr(runtime_lifecycle, "start", lifecycle_start)
+    monkeypatch.setattr(runtime_lifecycle, "stop", lifecycle_stop)
+    async with app_module.lifespan(client._transport.app):
+        pass
+    pending, attached = {"attached": False, "pending": True}, {"attached": True, "pending": False}
+    # Begun before anything starts; attached after the boot cutover and before the
+    # scheduler starts, so no tick meets an undecided gate.
+    assert order == [("gate.begin", pending), ("cutover", pending), ("gate.attach", attached),
+                     ("init_scheduler", attached), ("lifecycle.start", attached),
+                     # Detached only after the lifecycle stopped, so no tick ever meets a detached gate.
+                     ("lifecycle.stop", attached), ("gate.detach", attached)]
+
+
+@pytest.mark.asyncio
 async def test_optional_cordis_app_lifespan_missing_node_keeps_core_open_and_runs_owned_stop(client, monkeypatch, tmp_path):
     """Execute actual lifespan wiring with unrelated startup owners isolated."""
     import src.app as app_module

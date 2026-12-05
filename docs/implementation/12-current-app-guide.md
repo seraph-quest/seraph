@@ -1359,6 +1359,11 @@ lock, no database, no provider. The fix is logged (`Composition refused:
 - `profile_unknown`;
 - `profile_environment_mismatch`: for example `prod` in development, or `local`
   in production;
+- `profile_env_file_mismatch`: the managed launcher read a different env file
+  than the profile names (`local`: `.env.dev`, `prod`: `.env.prod`; `headless`
+  names none). `manage.sh` and both Compose files pass the file they read as
+  `SERAPH_LAUNCHER_ENV_FILE`; a process no managed launcher started has
+  nothing to compare (#1417);
 - `profile_no_login_forbidden`;
 - `profile_trust_bundle_missing`: `seraph-trust` is absent or not first;
 - `profile_core_bundle_missing`, `profile_bundle_unknown`,

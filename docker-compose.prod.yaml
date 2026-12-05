@@ -35,6 +35,8 @@ services:
       - .env.prod
     environment:
       DEPLOYMENT_ENVIRONMENT: production
+      # The env file this service reads; the backend refuses a profile that names another (#1417).
+      SERAPH_LAUNCHER_ENV_FILE: .env.prod
       # The image's reviewed Node; a host value in the env file never applies here.
       CORDIS_NODE_PATH: /usr/local/bin/node
       WORKSPACE_DIR: /app/data

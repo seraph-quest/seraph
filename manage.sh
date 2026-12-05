@@ -769,6 +769,8 @@ function host_backend_env() {
     done < <(host_env_file_keys)
     HOST_BACKEND_ENV+=(
         "DEPLOYMENT_ENVIRONMENT=production"
+        # The env file read above; the backend refuses a profile that names another (#1417).
+        "SERAPH_LAUNCHER_ENV_FILE=.env.prod"
         "BACKEND_DATA_PATH_PROD=$data_path"
         "WORKSPACE_DIR=$data_path"
         "BACKEND_LOGS_PATH_PROD=$logs_path"
@@ -1224,7 +1226,8 @@ function start_local_backend() {
         "$LOCAL_WORKSPACE_DIR" || echo "Accounting continuity unavailable; inference stays off until the workspace binding is restored." >&2
     check_local_accounting_binding
     echo "Starting local backend on http://127.0.0.1:$LOCAL_BACKEND_PORT ..."
-    nohup /bin/bash -c '
+    # The env file sourced above; the backend refuses a profile that names another (#1417).
+    SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup /bin/bash -c '
         cd "$1" || exit 1
         # BACKEND_BIND_HOST states the listener below; local no-login mode
         # (OPERATOR_AUTH_LOCAL_NO_LOGIN) refuses to start unless it is loopback.

@@ -769,13 +769,16 @@ function host_backend_env() {
     done < <(host_env_file_keys)
     HOST_BACKEND_ENV+=(
         "DEPLOYMENT_ENVIRONMENT=production"
+        # The env file read above; the backend refuses a profile that names another (#1417).
+        "SERAPH_LAUNCHER_ENV_FILE=.env.prod"
         "BACKEND_DATA_PATH_PROD=$data_path"
         "WORKSPACE_DIR=$data_path"
         "BACKEND_LOGS_PATH_PROD=$logs_path"
         "LLM_LOG_DIR=$logs_path"
         "SERAPH_WORKSPACE_LIFECYCLE_PATH=${SERAPH_WORKSPACE_LIFECYCLE_PATH:-}"
         "SERAPH_PRODUCTION_BIND_IDENTITY=${SERAPH_PRODUCTION_BIND_IDENTITY:-}"
-        # Retired-route pins, kept identical to Compose (ADR-035; #1398).
+        # Retired-route lock, identical to Compose (ADR-035; #1398): OpenRouter is
+        # never contacted; these keep its retained settings at their strict defaults.
         "LLM_API_BASE=https://openrouter.ai/api/v1"
         "OPENROUTER_PROVIDER_ONLY=true"
         "OPENROUTER_ALLOW_FALLBACKS=false"
@@ -1223,7 +1226,8 @@ function start_local_backend() {
         "$LOCAL_WORKSPACE_DIR" || echo "Accounting continuity unavailable; inference stays off until the workspace binding is restored." >&2
     check_local_accounting_binding
     echo "Starting local backend on http://127.0.0.1:$LOCAL_BACKEND_PORT ..."
-    nohup /bin/bash -c '
+    # The env file sourced above; the backend refuses a profile that names another (#1417).
+    SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup /bin/bash -c '
         cd "$1" || exit 1
         # BACKEND_BIND_HOST states the listener below; local no-login mode
         # (OPERATOR_AUTH_LOCAL_NO_LOGIN) refuses to start unless it is loopback.
@@ -1307,7 +1311,7 @@ function prepare_local_cordis() {
     fi
     reason="$(printf '%s' "$status" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p')"
     case "$reason" in
-        node_missing|node_unavailable|node_unsupported|build_dependencies_missing) ;;
+        node_missing|node_unavailable|node_unsupported|node_probe_unresponsive|build_dependencies_missing) ;;
         *)
             echo "Building the reviewed Cordis research runtime ($reason) ..."
             if cordis_cli build "${node_args[@]}" >>"$LOCAL_BACKEND_LOG_FILE" 2>&1 \
@@ -1321,7 +1325,7 @@ function prepare_local_cordis() {
     esac
     echo "Cordis runtime unavailable (${reason:-unknown}); chat and goal discovery are blocked with no legacy fallback (unless chat was rolled back to the legacy loop in Settings), and the cockpit shows this." >&2
     case "$reason" in
-        node_missing|node_unavailable|node_unsupported)
+        node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
             echo "  Fix: install Node 22.12+ or 24.x and set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH), then rerun." >&2 ;;
         build_dependencies_missing)
             echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0), then rerun; this run builds it." >&2 ;;

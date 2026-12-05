@@ -686,6 +686,9 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.runtime_plugins.cli:build": ("subprocess", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build)"),
         "src.runtime_plugins.cli:reviewed_npm": ("subprocess", _BOOTSTRAP + "reviewed npm invocation for that build"),
         "src.runtime_plugins.composition:reviewed_node": ("subprocess", _BOOTSTRAP + "reviewed Node version probe"),
+        "src.runtime_plugins.composition:_probe_node_version": (
+            "subprocess background_task", _BOOTSTRAP + "the same probe as an asyncio child on the host's start path (#1424);"
+            " its spawn runs as a shielded future so a cancelled start still reaps the child"),
     }),
     *_excluded("utility", {
         "src.utils.background:track_task": ("background_task", "the tracked-task primitive every owner calls"),
@@ -851,6 +854,8 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "WORKSPACE_DIR": ("path", "the workspace root, checked against the production bind"),
     "container": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
     "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "SERAPH_LAUNCHER_ENV_FILE": ("server_process", "the env file the managed launcher read, checked against "
+                                 "the composition profile's env_file (#1417)"),
     "SERAPH_WORKER_PARENT_PID": ("server_process", "the passive worker's supervising parent, for the parent-loss check"),
     "SERAPH_PRODUCTION_MOUNT_SOURCE": ("server_process", "production container mount source check"),
     "SERAPH_PRODUCTION_BIND_IDENTITY": ("server_process", "production container bind identity check"),

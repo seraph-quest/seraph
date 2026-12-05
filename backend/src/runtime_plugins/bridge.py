@@ -12,7 +12,7 @@ from typing import Any
 
 from src.utils.clock import get_clock
 
-from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition
+from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async
 from .contracts import SERVICE_METHODS, validate_request, validate_result
 from .protocol import MAX_PENDING, ProtocolError, encode_frame, read_frame, rpc_deadline
 
@@ -28,7 +28,7 @@ def _callback_budget(native_binding: Any) -> int:
     return BRANCH_CALLBACKS.get(getattr(getattr(original, "binding", None), "native_branch", None), MAX_CALLBACKS)
 
 
-NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported"})
+NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported", "node_probe_unresponsive"})
 BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "build_receipt_invalid",
                            "runtime_package_invalid_or_missing", "package_pin_mismatch"})
 
@@ -243,8 +243,10 @@ class CordisHost:
             if self._cleanup_state != "clean":
                 return False
         try:
-            self.reviewed = (reviewed_composition(node_path=self.node_path) if self.package_root is None
-                             else reviewed_composition(node_path=self.node_path, root=self.package_root))
+            # #1424: awaited, so the loop keeps serving while ``node --version`` runs.
+            self.reviewed = (await reviewed_composition_async(node_path=self.node_path)
+                             if self.package_root is None else
+                             await reviewed_composition_async(node_path=self.node_path, root=self.package_root))
         except CompositionBlocked as exc:
             self.state, self.reason = "blocked", exc.reason
             self._plugins = []

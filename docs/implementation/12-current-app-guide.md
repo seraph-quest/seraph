@@ -1290,8 +1290,12 @@ or vault content. The live dump is `composition` in `/api/runtime/status` and
 composition dump [--node /absolute/node]` prints the offline dump: it runs
 keyless (`env -i`), opens the managed local workspace's `seraph.db` read-only,
 checks the reviewed Cordis package without starting the child, and exits
-non-zero unless the inventory decodes and the profile validates. It is dev-only; production reads the
-status route.
+non-zero unless the inventory decodes, every declared domain has an owner row
+(a partially seeded inventory shows those domains as `state: "missing"` and
+fails; the next Seraph start seeds them) and the profile validates. It is
+dev-only and refused for `-e prod` before any env file is read; production
+reads the status route. A Cordis host snapshot that fails is reported as
+kernel `state: "unavailable"` in the live dump instead of failing the route.
 
 ### Bundles, named profiles and the patch layer (#1204)
 
@@ -3232,9 +3236,17 @@ fenced `transition_domain` writer (`ready → draining → blocked@E+1 → ready
 one transaction), then reactivation at E+1. Only one transition per domain runs
 at a time, and the domain stays claimed (status `transition: reactivating`)
 until that reactivation settles, so a released domain already shows its new
-activation or its block reason. A failure leaves the domain visibly blocked with its fix, or, when
+activation or its block reason. Only the transition's own task, in its
+`reactivating` phase, may activate a claimed domain; no caller can assert that
+claim. A failure leaves the domain visibly blocked with its fix, or, when
 the row never moved, reactivates it at E without a "recovered" entry; the
-status shows `last_transition` (`succeeded` or `failed` with its reason).
+status shows `last_transition` (`succeeded` or `failed` with its reason). If
+the closing reactivation itself fails (a database or audit error, or a
+cancellation outside shutdown), the domain shows `blocked` with
+`<domain>_reactivation_failed` at the new epoch and the next tick re-reads the
+row at once. A transition is finished when the domain status has no
+`transition` field, not when `last_transition.status` is `succeeded`: the
+latter is set before the closing reactivation runs.
 
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,
@@ -4614,7 +4626,27 @@ while the lock is held, present that transition as terminal until it persists.
 Chat turns and the memory panes check canonical memory tombstones in a
 read-only snapshot and take the writer lock only to re-apply one after a stale
 restore (#1074); one guardian-state build checks once, and its snapshot cache
-write waits at most 250 ms. Expired queued insights and pending approvals are
+write waits at most 250 ms. Forgetting a memory's text (delete/export
+tombstone, redacting forget, restore redaction or tombstone reapply) also
+removes its rows from the `<workspace>/lance` vector store at rest: the rows
+keyed by the memory id and its `embedding_id` are removed from every
+namespace by writing the remaining rows as a new table version and pruning
+every older version, so no data file keeps the text (#1119). Every lance
+write in the backend process (add, re-index upsert, delete, purge) is
+serialised by one lock, so the purge's cleanup never removes the data file of
+an add in progress. The canonical row carries a durable `derived_vector_purge`
+marker with a per-mark token: `pending` in the forgetting transaction, and
+`covered` only after the purge, and only if the token is unchanged (a row
+marked again meanwhile stays `pending`). A failed purge stays `pending`, is
+reported as `not_covered` (logged once per distinct failure), and is finished
+by the next forget, restore, tombstone reapply, backend startup or NEAR
+re-index. A reconcile with nothing to reapply never purges, so ordinary
+recall does no vector-store work. Forget receipts report this field; an archive-only forget keeps
+restorable text and reports `not_covered`. Side effect: `add_memory` stores
+near-identical text once and gives later memories the same `embedding_id`,
+so forgetting one of them also deletes the vector the others share. Their
+canonical text is untouched, but their semantic recall falls back to lexical
+recall (the NEAR namespace is marked incomplete) until a re-index. Expired queued insights and pending approvals are
 never shown as active; their cleanup is best-effort on read. Diagnostic audits
 emitted by reads and idle daemon polls wait at most 250 ms and are otherwise
 retried in the background, not dropped (empty polls are audited once per worker
@@ -6485,7 +6517,12 @@ daemon never receives limits: its archive is then never pruned. A 200 that
 lacks either limit, or a backend whose `screen-analysis-settings.json` is
 unreadable (the GET then omits both limits), also leaves the last received
 limits in force; the backend skips its own pruning with `settings_unreadable`
-and reports `capture_store.limits_status`. A non-zero `archive_max_mb` below 8
+and reports `capture_store.limits_status`. While the file is unreadable,
+`PUT /api/settings/screen-analysis` and the folder picker return 409
+`settings_unreadable` unless the PUT carries both `archive_retention_days` and
+`archive_max_mb`; `POST .../disable` always succeeds but stores only
+`enabled: false` and `limits_unknown: true`, which every reader treats as
+unreadable until both limits are saved (#1266). A non-zero `archive_max_mb` below 8
 (one capture can be 8 MiB) is refused with 422, and the file a request just
 wrote is never pruned by that request. The settings file is written atomically. After a topology
 switch or a long run of failed uploads, the two stores together can hold up

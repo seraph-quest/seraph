@@ -174,11 +174,13 @@ def prune_capture_archive(
     now: datetime,
     max_scan: int = MAX_SCAN_ENTRIES,
     max_delete: int = MAX_DELETE_CAPTURES,
+    keep: str | None = None,
 ) -> ArchivePruneResult:
     """Prune whole captures oldest first: age pass, then size pass. Never raises.
 
     ``max_bytes`` of ``0`` keeps no size cap; ``retention_days`` of ``None``
-    skips the age pass.
+    skips the age pass. ``keep`` (``YYYY-MM-DD/<stem>``, the capture the
+    caller just archived) is never deleted, even when it alone exceeds the cap.
     """
     try:
         root = Path(archive_dir).expanduser().resolve()
@@ -214,7 +216,7 @@ def prune_capture_archive(
             else None
         )
         for capture in captures:
-            if cutoff_ns is not None and capture.mtime_ns < cutoff_ns:
+            if cutoff_ns is not None and capture.mtime_ns < cutoff_ns and capture.key != keep:
                 if deleted_captures < max_delete:
                     delete(capture)
                 else:
@@ -227,6 +229,8 @@ def prune_capture_archive(
             for capture in survivors:
                 if total <= max_bytes:
                     break
+                if capture.key == keep:
+                    continue
                 if deleted_captures >= max_delete:
                     bound_hit = True
                     break

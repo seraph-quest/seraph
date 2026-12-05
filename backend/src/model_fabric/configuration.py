@@ -902,7 +902,8 @@ def write_model_fabric_configuration(configuration: ModelFabricConfiguration, *,
                 target_path=path,expected_revision=expected_revision))
         return
     def publish_legacy():
-        temporary = path.with_suffix(".tmp")
+        # ``.<name>.<pid>.tmp`` is a declared staging name (#1141).
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(_configuration_payload(validated),indent=2,sort_keys=True),encoding="utf-8")
         temporary.chmod(0o600)
         os.replace(temporary,path)

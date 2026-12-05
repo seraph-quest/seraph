@@ -373,6 +373,10 @@ def test_managed_cli_backup_restore_is_redacted_and_staged(tmp_path):
     environment = os.environ.copy()
     environment.update(_env(root))
     environment["PYTHONPATH"] = str(ROOT / "backend")
+    # #1141: a live daemon status file and a crash-left settings temp neither
+    # block the backup nor make it unrestorable.
+    (root / "daemon-status.json").write_text("{}", encoding="utf-8")
+    (root / "background-inference-settings.tmp").write_text("{}", encoding="utf-8")
 
     backup = subprocess.run(
         [sys.executable, str(CLI), "--base-dir", str(tmp_path), "backup", "--archive", "roundtrip.zip"],

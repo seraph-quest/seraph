@@ -832,6 +832,39 @@ async def test_a_flush_inside_an_operator_turn_is_owned_by_that_root_and_a_revok
 
 @needs_cordis
 @pytest.mark.asyncio
+async def test_a_manual_end_of_day_report_runs_under_the_requesting_operators_root(  # noqa: F811
+        accounting_db, real_auth, monkeypatch, tmp_path, mocked_canonical_inference_context):
+    """#1140: the operator triggers a manual report, so its guardian turn carries that Root's lineage."""
+    deny_sockets(monkeypatch)
+    from unittest.mock import AsyncMock
+    from config.settings import settings
+    from src.db.engine import get_session
+    from src.integrations.github_activity import RequestLineage
+    from src.scheduler.jobs import end_of_day_goal_report as job
+    from src.scheduler.screen_llm_policy import ScreenDerivedLlmDecision
+    from tests.test_cordis_agent_loop import _session
+    monkeypatch.setattr(settings, "report_archive_dir", str(tmp_path / "reports"))
+    monkeypatch.setattr(job, "_collect_github_activity", AsyncMock(return_value=None))
+    monkeypatch.setattr(job, "screen_derived_llm_decision", AsyncMock(return_value=ScreenDerivedLlmDecision(
+        allowed=True, reason="test_ready", runtime_path="end_of_day_goal_report", runtime_profile="")))
+    monkeypatch.setattr(job, "completion_with_fallback", AsyncMock(return_value=_response("Operator report")))
+    async with guardian_host() as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        operator = await _session()
+        lineage = RequestLineage(principal_id=operator.principal.principal_id, session_id=operator.session_id)
+        result = await job.run_manual_end_of_day_goal_report(requested_by=lineage)
+    assert result["status"] == "ok" and result["report"]["body"] == "Operator report"
+    (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
+    assert turn["status"] == "succeeded"
+    async with get_session() as db:
+        run = await durable_job_repository._fetch(db, turn["job_id"])
+        assert (run.owner_kind, run.owner_principal_id, run.service_id) == (
+            "user", operator.principal.principal_id, None)
+        assert run.operator_session_id == run.session_id == operator.session_id
+
+
+@needs_cordis
+@pytest.mark.asyncio
 async def test_a_blocked_guardian_domain_skips_every_flush_and_keeps_its_fingerprint_uncached(  # noqa: F811
         accounting_db, monkeypatch, mocked_canonical_inference_context):
     deny_sockets(monkeypatch)

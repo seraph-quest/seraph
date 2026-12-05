@@ -153,7 +153,10 @@ def _archive_capture(
     )
     prune = getattr(screen_runtime, "prune_archive", None)
     if callable(prune):
-        prune(reason="write")
+        # #1266: never prune the capture just written (it may alone exceed a cap
+        # near the 8 MiB minimum, e.g. one the backend refused as oversize).
+        image_path = Path(artifacts["image_path"])
+        prune(reason="write", keep=f"{image_path.parent.name}/{image_path.name.removesuffix('.png')}")
     return artifacts
 
 
@@ -720,7 +723,7 @@ class ScreenAnalysisRuntime:
             self._daily_capture_count = 0
             self.prune_archive(reason="day_rollover")
 
-    def prune_archive(self, *, reason: str) -> None:
+    def prune_archive(self, *, reason: str, keep: str | None = None) -> None:
         """Enforce received ``archive_retention_days`` / ``archive_max_mb`` on the archive.
 
         ``write`` prunes for size only, and only when a cap is set. Never raises.
@@ -735,6 +738,7 @@ class ScreenAnalysisRuntime:
                 max_bytes=self.archive_max_mb * MIB,
                 retention_days=None if reason == "write" else self.archive_retention_days,
                 now=self._now(),
+                keep=keep,
             )
         except Exception:  # pragma: no cover - prune_capture_archive never raises
             logger.warning("Capture archive prune failed", exc_info=True)

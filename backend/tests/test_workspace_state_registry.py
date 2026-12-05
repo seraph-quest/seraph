@@ -275,6 +275,12 @@ def test_runtime_registry_binds_existing_persistence_roots_without_scanning(tmp_
     assert registry.classify_path("artifacts/reports/daily.md") is WorkspaceStateClass.CANONICAL
     assert registry.classify_path("lance/memories") is WorkspaceStateClass.DERIVED
     assert registry.classify_path(".vault-key") is WorkspaceStateClass.SECRET_RECOVERY
+    # #1141: runtime-written status and pre-#1141 settings temps are optional
+    # cache (never archived, never refused by restore) and read-only to agents.
+    for runtime_written in ("daemon-status.json", "background-inference-settings.tmp", "model-fabric-settings.tmp"):
+        assert registry.classify_path(runtime_written) is WorkspaceStateClass.CACHE
+        assert registry.path_spec(runtime_written).required is False
+        assert registry.agent_workspace_access(runtime_written) is AgentWorkspaceAccess.READ_ONLY
     with pytest.raises(UnknownWorkspacePathError):
         registry.classify_path("backup-archive.tar")
     calendar_spec = next(
@@ -288,13 +294,17 @@ def test_runtime_registry_declares_the_near_tee_atomic_staging_files(tmp_path):
     """#1186: a crash-left ``.<name>.<pid>.tmp`` of a NEAR TEE writer is optional cache."""
     registry = canonical_workspace_registry(tmp_path)
     for name in ("near-tee-catalog-receipts.json", "near-tee-catalog-observations.json",
-                 "near-tee-credential-binding.json"):
+                 "near-tee-credential-binding.json",
+                 # #1141: the settings writers that stage in the workspace root.
+                 "background-inference-settings.json", "model-fabric-settings.json",
+                 "screen-analysis-settings.json"):
         staging = f".{name}.4242.tmp"
         assert registry.classify_path(staging) is WorkspaceStateClass.CACHE
         assert registry.path_spec(staging).required is False
         assert registry.agent_workspace_access(staging) is AgentWorkspaceAccess.READ_ONLY
     # Only the declared targets and only the exact ``.<name>.<pid>.tmp`` shape.
-    for unknown in (".model-fabric-settings.json.4242.tmp", ".near-tee-catalog-receipts.json.tmp",
+    for unknown in (".mcp-servers.json.4242.tmp", "screen-analysis-settings.tmp",
+                    ".near-tee-catalog-receipts.json.tmp",
                     ".near-tee-catalog-receipts.json.42a.tmp", "near-tee-catalog-receipts.json.4242.tmp",
                     "projects/.near-tee-catalog-receipts.json.4242.tmp"):
         with pytest.raises(UnknownWorkspacePathError):

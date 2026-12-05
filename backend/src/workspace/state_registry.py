@@ -1610,12 +1610,19 @@ _RUNTIME_PATH_SPECS = (
     ("screen-analysis-settings.json", WorkspaceStateClass.CANONICAL),
     ("background-inference-settings.json", WorkspaceStateClass.CANONICAL),
     ("evolution", WorkspaceStateClass.CANONICAL),
-    ("daemon-status.json", WorkspaceStateClass.DERIVED),
+    # Written by the screen daemon (#1141). CACHE, not DERIVED: restore
+    # refuses stored derived files, and the daemon rewrites it on its next
+    # heartbeat. Never archived; read-only to agents.
+    ("daemon-status.json", WorkspaceStateClass.CACHE),
     # Runtime-written Settings truth; agents must not forge or hide a block.
     # CACHE, not DERIVED: restore refuses stored derived files, and the next
     # run of each job records its status again after a restore.
     ("background-inference-status.json", WorkspaceStateClass.CACHE),
     ("background-inference-status.tmp", WorkspaceStateClass.CACHE),
+    # Temp names of the settings writers before #1141 (now ``.<name>.<pid>.tmp``):
+    # a crash-left one from an older build must not block inventory or backup.
+    ("background-inference-settings.tmp", WorkspaceStateClass.CACHE),
+    ("model-fabric-settings.tmp", WorkspaceStateClass.CACHE),
     # NEAR TEE catalog-check receipts (ADR-035). Re-acquirable by running the
     # catalog check again, so cache state: never archived, read-only to agents
     # (a forged receipt would open a route), absent until the first check.
@@ -1663,6 +1670,10 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     # Written on the first scheduler tick; the .tmp exists only mid-write.
     "background-inference-status.json",
     "background-inference-status.tmp",
+    "background-inference-settings.tmp",
+    "model-fabric-settings.tmp",
+    # Written by the screen daemon only while it runs with WORKSPACE_DIR set.
+    "daemon-status.json",
     # Written by the first NEAR TEE catalog check / background catalog read.
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
@@ -1676,6 +1687,11 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
     "near-tee-credential-binding.json",
+    # #1141: background inference toggles, the legacy model-fabric settings
+    # write and the screen-analysis settings write stage the same way.
+    "background-inference-settings.json",
+    "model-fabric-settings.json",
+    "screen-analysis-settings.json",
 )
 # Canonical runtime state agent file tools may neither read nor write: MCP
 # server and stdio proxy settings (inline credentials are possible, and an

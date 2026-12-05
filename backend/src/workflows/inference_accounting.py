@@ -705,6 +705,10 @@ class InferenceAccountingRepositoryMixin:
         the sealed ``open_rows_by_state`` prove it is all of it. A mismatch
         reseals the whole ledger from content and reads again (#1284), exactly
         as the full-ledger iteration this replaces would have.
+
+        Call it straight after ``_open_ledger``, before the session changes any
+        reservation: a row already changed in the session is counted in its
+        new state, which would read as a mismatch and reseal needlessly.
         """
         from sqlalchemy import literal_column
         from src.workflows import inference_ledger
@@ -773,9 +777,15 @@ class InferenceAccountingRepositoryMixin:
                     if row.operation_id in operation_ids or row.job_id in job_ids)
             await self._shadow_helper(db, selected, found)
             return found
-        account, rows = await self._accounting_rows(db)
-        with _continuity_lock(root) as workspace:
-            self._assert_accounting_continuity(workspace, account, rows)
+        try:
+            account, rows = await self._accounting_rows(db)
+            with _continuity_lock(root) as workspace:
+                self._assert_accounting_continuity(workspace, account, rows)
+        finally:
+            if prior is None:
+                db.info.pop(inference_ledger._SESSION_KEY, None)
+            else:
+                db.info[inference_ledger._SESSION_KEY] = prior
         return sorted((row for row in rows if row.operation_id in operation_ids or row.job_id in job_ids),
             key=lambda row: row.operation_id)
 

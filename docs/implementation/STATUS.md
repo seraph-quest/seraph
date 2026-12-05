@@ -1403,7 +1403,8 @@ they touch, and admit against digest-sealed running totals; full verification
 startup and every 10 minutes in the background. Since #1095 the rare writers
 and readers (recovery, settings saves, denial quiescence, research funding,
 cancel and readback) use the same bounded verification, and startup's full pass
-runs on a worker thread without the writer lock.
+runs on a worker thread without the writer lock (only a failed pass is
+re-checked in full under the lock, and resealed).
 
 Private handoff publication derives at most twelve specialist callback identities
 from validated original-group reservations and uses exact unique run-identity

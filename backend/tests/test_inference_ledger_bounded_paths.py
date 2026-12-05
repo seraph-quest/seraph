@@ -118,7 +118,8 @@ async def test_open_set_read_finds_a_row_hidden_by_a_state_edit_and_reseals(acco
     repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle assumes no tampering
     await _lost_contacts(root, broker, factory, ["lost-hidden", "lost-kept"])
-    await repository.ensure_inference_ledger()  # full pass done: the sweep takes the fast path
+    # This process's owed full pass ran with the first writers above, so the
+    # sweep takes the fast path.
     _sql(root, "UPDATE inference_cost_reservations SET state = 'released' WHERE operation_id = 'lost-hidden'")
     monkeypatch.setattr(repository, "verify_inference_ledger_in_background", _no_background)
     recovered = await repository.recover_inference_accounting()
@@ -151,7 +152,11 @@ async def _no_background():
 
 async def _reader(repository, **ids):
     async with repository._session() as db:
+        marker = object()
+        db.info[inference_ledger._SESSION_KEY] = marker
         rows = await repository._verified_reader_rows(db, **ids)
+        # A read never leaves its verification state in the caller's session.
+        assert db.info[inference_ledger._SESSION_KEY] is marker
         return [(row.operation_id, row.job_id) for row in rows]
 
 
@@ -220,6 +225,15 @@ class _Binding:
 
     def model_dump(self, mode="json"):
         return dict(vars(self))
+
+    @classmethod
+    def model_validate(cls, value):
+        if not isinstance(value, dict) or set(value) != {"programme_id", "owner_identity_id", "goal_id", "goal_revision"}:
+            raise ValueError("binding invalid")
+        binding = cls(value["programme_id"])
+        binding.owner_identity_id, binding.goal_id, binding.goal_revision = (
+            value["owner_identity_id"], value["goal_id"], value["goal_revision"])
+        return binding
 
 
 def _programme(job_id, programme_id="programme-1"):

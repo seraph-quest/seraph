@@ -212,6 +212,17 @@ def _sealed_programme_binding(row):
     return {"binding": entries[0].get("binding"), "native_job_id": entries[0].get("native_job_id")}
 
 
+def _sealed_binding_model(joined, sealed):
+    """The sealed binding as the current model, compared model to model.
+
+    A field later added with a default keeps earlier sealed rows equal.
+    """
+    try:
+        return type(joined).model_validate(sealed)
+    except (TypeError, ValueError) as exc:
+        raise InferenceAccountingError("programme_cost_original_lineage_changed") from exc
+
+
 async def discovery_generation_budget(jobs, db, run, rows, *, operation_id=None, payload_digest=None):
     """A programme's request lineage and prompt checks in the sole ledger writer.
 
@@ -256,8 +267,8 @@ async def discovery_generation_budget(jobs, db, run, rows, *, operation_id=None,
             continue
         joined = (discovery_authority(parent.declared_authority_json).programme_binding
             if parent.job_kind == DISCOVERY_KIND else None)
-        if sealed is not None and (joined is None or sealed != {"binding": joined.model_dump(mode="json"),
-                                                                 "native_job_id": parent.run_identity}):
+        if sealed is not None and (joined is None or sealed["native_job_id"] != parent.run_identity
+                or _sealed_binding_model(joined, sealed["binding"]) != joined):
             raise InferenceAccountingError("programme_cost_original_lineage_changed")
         if joined is None:
             continue

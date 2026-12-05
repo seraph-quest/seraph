@@ -4946,7 +4946,8 @@ writer once the last full pass is over 20 minutes old, every 10 minutes from the
 `inference_ledger_verification` scheduler job (a deferred read that, after an
 in-lock re-check, reseals and records a history gap instead of latching
 accounting), and in every workspace CLI tool. Startup recovery runs that same
-lock-free verifier first, so its sweep is bounded too (#1095). The rare
+lock-free verifier first, so its sweep is bounded too (#1095); only a failed
+pass is re-checked in full under the lock, where it reseals. The rare
 writers and readers (recovery, settings saves, denial quiescence, research
 funding, rebind and cancel, research readback and the research claim check)
 use the same bounded verification as the hot writers: they read rows by id or

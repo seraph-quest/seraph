@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
-from time import perf_counter
+from src.utils.clock import get_clock
 
 from config.settings import settings
 from src.agent.session import session_manager
@@ -39,7 +39,7 @@ async def consolidate_session(
 
     Runs as a background task after each conversation.
     """
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
     session_manager_ref = manager or session_manager
     try:
         capture = await capture_session_memory(
@@ -54,7 +54,7 @@ async def consolidate_session(
                 outcome="skipped",
                 session_id=session_id,
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "insufficient_history",
                     "history_length": len(history),
                     "trigger": trigger,
@@ -96,7 +96,7 @@ async def consolidate_session(
                 outcome="timed_out",
                 session_id=session_id,
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "timeout_seconds": settings.consolidation_llm_timeout,
                     "history_length": len(history),
                     "trigger": trigger,
@@ -188,7 +188,7 @@ async def consolidate_session(
             outcome=outcome,
             session_id=session_id,
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "history_length": len(history),
                 "captured_source_message_count": len(capture.source_messages),
                 "stored_memory_count": persist_result.stored_count,
@@ -226,7 +226,7 @@ async def consolidate_session(
             outcome="failed",
             session_id=session_id,
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
                 "trigger": trigger,
                 "workflow_name": workflow_name,

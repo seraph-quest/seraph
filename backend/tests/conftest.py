@@ -44,6 +44,24 @@ from config.settings import settings
 TABLE_MODEL_MODULES = ("src.db.models", "src.db.task_method_models")
 for _module in TABLE_MODEL_MODULES:
     importlib.import_module(_module)
+# Register every capability seam before any test snapshots the registry (#1390).
+# A seam registers itself when its module is first imported, and the seam
+# registry is restored after every test, so a seam first imported inside one
+# test vanished for every later test while its module stayed cached.
+# ``test_hermetic_test_inputs`` keeps this list equal to the seam owners in src.
+CAPABILITY_SEAM_MODULES = (
+    "src.runtime_plugins.browser_seam",
+    "src.runtime_plugins.documents",
+    "src.runtime_plugins.sandbox_seam",
+    "src.runtime_plugins.repository_seam",
+    "src.runtime_plugins.external_adapters",
+    "src.runtime_plugins.mail_seam",
+    "src.runtime_plugins.calendar_seam",
+    "src.runtime_plugins.github_seam",
+    "src.runtime_plugins.connectors_seam",
+)
+for _module in CAPABILITY_SEAM_MODULES:
+    importlib.import_module(_module)
 from src.app import create_app
 from src.audit.repository import AuditRepository, audit_repository
 from src.llm_runtime import _reset_target_health

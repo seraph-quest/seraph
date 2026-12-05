@@ -8,9 +8,9 @@ per transition into blocked. The next successful run clears it.
 from __future__ import annotations
 
 import logging
-from time import perf_counter
 
 from src.runtime_plugins.guardian_turns import GuardianBlocked, guardian_completion, guardian_completion_fn
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 __all__ = ["GuardianBlocked", "guardian_completion", "guardian_completion_fn", "report_guardian_blocked",
@@ -26,7 +26,7 @@ async def report_guardian_blocked(job_id: str, exc: GuardianBlocked, *, started_
     if state["activity_due"]:
         await log_scheduler_job_event(job_name=job_id, outcome="blocked", details={
             **(details or {}), "reason": exc.reason_code, "recovery": exc.recovery,
-            **({"duration_ms": int((perf_counter() - started_at) * 1000)} if started_at is not None else {})})
+            **({"duration_ms": int((get_clock().perf_counter() - started_at) * 1000)} if started_at is not None else {})})
     if state["transition"]:
         try:
             from src.models.schemas import WSResponse

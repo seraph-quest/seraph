@@ -145,7 +145,9 @@ def write_background_inference_settings(jobs: dict[str, bool], *, replace_unread
         merged = {**current, **jobs}
         path = background_inference_settings_path()
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = path.with_suffix(".tmp")
+        # Staged as ``.<name>.<pid>.tmp`` (#1141): a crash-left file is a
+        # declared atomic staging file and never blocks inventory or backup.
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps({
             "schema_version": SCHEMA_VERSION,
             "updated_at": datetime.now(timezone.utc).isoformat(),

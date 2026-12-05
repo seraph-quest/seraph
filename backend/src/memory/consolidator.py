@@ -82,6 +82,22 @@ async def consolidate_session(
         except GuardianBlocked as exc:
             # Never adopted: the fingerprint stays uncached, so a later catch-up
             # consolidates once the guardian loop is ready again.
+            if root_principal is not None and exc.reason_code == "native_original_root_inactive":
+                # #1140: the operator logged out (their Root was revoked) before
+                # this operator-owned flush ran. The guardian runtime is fine, so
+                # this is a skipped flush, not a guardian block or notification.
+                await log_background_task_event(
+                    task_name="session_consolidation",
+                    outcome="skipped",
+                    session_id=session_id,
+                    details={
+                        "duration_ms": int((perf_counter() - started_at) * 1000),
+                        "reason": exc.reason_code,
+                        "trigger": trigger,
+                        "workflow_name": workflow_name,
+                    },
+                )
+                return ConsolidationResult(outcome="skipped", should_cache_fingerprint=False)
             await report_guardian_blocked("memory_consolidation", exc, started_at=started_at,
                                           details={"trigger": trigger, "workflow_name": workflow_name})
             return ConsolidationResult(outcome="blocked", should_cache_fingerprint=False)

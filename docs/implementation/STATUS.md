@@ -257,9 +257,11 @@ end-of-day goal reports only; they cannot generate a report and make no model
 or external call. A report whose `analysis_provider` is `blocked:<reason>` is
 shown as blocked, not as a report. The mix breakdown is shown only when the
 report's archive verifies by path and SHA-256, and so are the GitHub evidence
-items and their links (#1264). Missing boundaries: no
-cockpit generation, no pagination past 100 reports, and the blocked-run
-scheduler receipt remains [#1140](https://github.com/seraph-quest/seraph/issues/1140).
+items and their links (#1264). A report the guardian runtime blocked is
+stored and shown as blocked, is never e-mailed, and its scheduler receipt and
+report receipt say `blocked` (#1140); a manual report's guardian turn carries
+the requesting operator's Root lineage. Missing boundaries: no
+cockpit generation and no pagination past 100 reports.
 Verified with offline backend route tests and frontend component tests.
 
 **Cordis presets and unattended guardian turns: Partial (#1020, part 1).**
@@ -271,7 +273,9 @@ Verified with offline backend route tests and frontend component tests.
   through the Cordis sequencer, with no tools and no approvals. Its output is
   used only while the turn, its scheduler parent and the epoch are current.
 - **Blocked guardian loop:** work stops visibly in Settings, Activity and the
-  cockpit, with no fallback.
+  cockpit, with no fallback. An operator-owned memory flush whose Root was
+  revoked (the operator logged out) is a skipped flush, not a guardian block,
+  and sends no notification (#1140).
 - **Delegation (#1020, part 2):** with `use_delegation`, each specialist runs as
   a durable child turn of the chat turn. It has the same Root, its own reviewed
   preset, depth 1, at most 4 children per turn and the parent's deadline less

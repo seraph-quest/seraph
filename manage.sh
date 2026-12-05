@@ -1498,6 +1498,10 @@ if [ "$COMMAND" = "cordis" ]; then
     exec env -i PATH="$PATH" PYTHONPATH="$SCRIPT_DIR/backend" LANG=C.UTF-8 TZ=UTC \
         "$(cordis_cli_python)" -B -m src.runtime_plugins.cli "$@"
 fi
+if [ "$COMMAND" = "composition" ] && [ "$ENV" != "dev" ]; then
+    # Refused before any env file is required or sourced (#1201).
+    error_exit "'composition' is supported only with '-e dev'; in production read /api/runtime/status.composition."
+fi
 COMPOSE_FILES=(
     -f "$SCRIPT_DIR/docker-compose.$ENV.yaml"
 )
@@ -1561,9 +1565,6 @@ fi
 # (COMPOSITION_PROFILE, DEPLOYMENT_ENVIRONMENT; #1204) and an optional --node
 # are passed in.
 if [ "$COMMAND" = "composition" ]; then
-    if [ "$ENV" != "dev" ]; then
-        error_exit "'composition' is supported only with '-e dev'; in production read /api/runtime/status.composition."
-    fi
     if [ "${1:-}" != "dump" ]; then
         error_exit "Unknown composition subcommand '${1:-}'. Use: dump"
     fi

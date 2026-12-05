@@ -1160,10 +1160,25 @@ async def get_screen_analysis_settings():
     return payload
 
 
+def _raise_screen_analysis_settings_unreadable() -> None:
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "settings_unreadable",
+            "message": "Stored screenshot settings are unreadable. Re-enter the archive retention days and "
+                       "size cap to replace them.",
+        },
+    )
+
+
 @router.put("/settings/screen-analysis")
 async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
     """Persist screenshot analysis settings for local image-folder ingestion."""
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable") and (body.archive_retention_days is None or body.archive_max_mb is None):
+        # #1266: the stored limits are unknown. Saving now would persist the
+        # defaults and a later prune would run under limits nobody chose.
+        _raise_screen_analysis_settings_unreadable()
     if body.enabled is not None:
         payload["enabled"] = body.enabled
     if body.provider is not None:
@@ -1247,6 +1262,13 @@ async def disable_screen_analysis():
     unlike ``PUT /settings/screen-analysis``, which can also turn it on.
     """
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable"):
+        # #1266: withdrawal always succeeds, but never invents limits. Only
+        # consent-off and an explicit "limits unknown" marker are stored; every
+        # reader stays unreadable until both limits are re-entered.
+        from src.observer.screen_analysis_settings import LIMITS_UNKNOWN_KEY
+        _write_screen_analysis_settings({"enabled": False, LIMITS_UNKNOWN_KEY: True})
+        return await get_screen_analysis_settings()
     payload["enabled"] = False
     _strip_derived_screen_fields(payload, explicit_provider=False)
     _write_screen_analysis_settings(payload)
@@ -1260,9 +1282,13 @@ async def pick_screenshot_folder(request: Request):
         raise HTTPException(status_code=403, detail="Screenshot folder picker is only available from localhost")
     if os.environ.get(_SCREENSHOT_FOLDER_ENV, "").strip():
         raise HTTPException(status_code=409, detail="Screenshot folder is locked by SERAPH_SCREENSHOT_FOLDER")
+    if _read_screen_analysis_settings().get("settings_unreadable"):
+        _raise_screen_analysis_settings_unreadable()  # #1266: never persist default limits
     selected = await _choose_screenshot_folder_with_native_dialog()
     normalized = _normalize_screenshot_folder_for_save(selected)
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable"):
+        _raise_screen_analysis_settings_unreadable()
     payload["screenshot_folder"] = normalized
     payload["screenshot_folder_source"] = "screen-analysis-settings"
     _strip_derived_screen_fields(payload)

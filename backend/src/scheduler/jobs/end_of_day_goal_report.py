@@ -1090,7 +1090,9 @@ def _report_llm_label(runtime_profile: str) -> str:
 
 
 async def build_end_of_day_goal_report(report_day: date | None = None, *,
-                                       github_collection: dict[str, Any] | None = None) -> dict[str, Any]:
+                                       github_collection: dict[str, Any] | None = None,
+                                       root: Any = None) -> dict[str, Any]:
+    """Build the report; ``root`` is the operator principal of a manual run (#1140 lineage)."""
     tz = _safe_timezone()
     target_day = report_day or datetime.now(tz).date()
     from src.integrations.github_activity import github_activity_for_report
@@ -1162,10 +1164,13 @@ async def build_end_of_day_goal_report(report_day: date | None = None, *,
 
     transport_messages = [{"role": "user", "content": prompt}]
     try:
-        response = await _report_completion(transport_messages)
+        response = await _report_completion(transport_messages, root=root)
     except GuardianBlocked as exc:
-        # The deterministic report still runs; the analysis is marked blocked.
-        await report_guardian_blocked("end_of_day_goal_report", exc)
+        # The deterministic report is stored and shown as blocked in Reports;
+        # its callers email nothing and write a "blocked" receipt (#1140).
+        if root is None or exc.reason_code != "native_original_root_inactive":
+            # An operator who logged out mid-report is not a guardian block.
+            await report_guardian_blocked("end_of_day_goal_report", exc, log_activity=False)
         return {
             "date": target_day.isoformat(),
             "timezone": str(tz),
@@ -1178,6 +1183,7 @@ async def build_end_of_day_goal_report(report_day: date | None = None, *,
             "active_goal_count": len(active_goals),
             "analysis_provider": f"blocked:{exc.reason_code}",
             "artifact_schema": "seraph.end_of_day_goal_report.v1",
+            "guardian_blocked": {"reason": exc.reason_code, "recovery": exc.recovery},
             **blocked_evidence,
         }
     await report_guardian_succeeded("end_of_day_goal_report")
@@ -1205,9 +1211,10 @@ async def build_end_of_day_goal_report(report_day: date | None = None, *,
     }
 
 
-async def _report_completion(transport_messages):
-    # #1020: the same call, on the guardian loop its owner row selects.
-    return await guardian_completion_fn("guardian.end_of_day_goal_report", completion_with_fallback)(
+async def _report_completion(transport_messages, *, root: Any = None):
+    # #1020: the same call, on the guardian loop its owner row selects. A
+    # manual run is the operator's: its turn carries that Root's lineage.
+    return await guardian_completion_fn("guardian.end_of_day_goal_report", completion_with_fallback, root=root)(
         messages=transport_messages,
         temperature=0.4,
         max_tokens=900,
@@ -1384,21 +1391,26 @@ async def run_manual_end_of_day_goal_report(
 ) -> dict[str, Any]:
     target_day = report_day or datetime.now(_safe_timezone()).date()
     collection = await _collect_github_activity(target_day, trigger="manual_report", requested_by=requested_by)
-    report = await build_end_of_day_goal_report(target_day, github_collection=collection)
+    report = await build_end_of_day_goal_report(target_day, github_collection=collection,
+                                                root=await _manual_report_root(requested_by))
     episode_id = await store_end_of_day_goal_report(report)
-    email_result = (
-        await deliver_report_email(report, preview_acknowledged=preview_acknowledged)
-        if send_email
-        else EmailDeliveryResult(status="preview_only", reason="manual_preview")
-    )
+    blocked = report.get("guardian_blocked")
+    if blocked:
+        # #1140: a guardian-blocked report is stored (shown as blocked) but never emailed.
+        email_result = EmailDeliveryResult(status="blocked", reason="guardian_blocked")
+    elif send_email:
+        email_result = await deliver_report_email(report, preview_acknowledged=preview_acknowledged)
+    else:
+        email_result = EmailDeliveryResult(status="preview_only", reason="manual_preview")
     receipt = archive_end_of_day_report_receipt(
         action="manual-send" if send_email else "manual-preview",
         report=report,
         episode_id=episode_id,
         email_result=email_result,
+        **({"status": "blocked", "reason": blocked["reason"]} if blocked else {}),
     )
     return {
-        "status": "ok",
+        "status": "blocked" if blocked else "ok",
         "action": "manual-send" if send_email else "manual-preview",
         "report": {
             "date": report["date"],
@@ -1419,6 +1431,30 @@ async def run_manual_end_of_day_goal_report(
         },
         "receipt": public_report_receipt(receipt),
     }
+
+
+async def _manual_report_root(requested_by: Any):
+    """The operator Root a manual report's guardian turn runs under (#1140), or None.
+
+    ``requested_by`` is the authenticated request's lineage. Its Root is
+    re-read from the session store; one that is no longer live yields a
+    revoked principal, so the turn is refused, never re-owned by the service.
+    """
+    principal_id = str(getattr(requested_by, "principal_id", "") or "")
+    if not principal_id:
+        return None
+    from src.auth.service import AuthFailure, authenticate_principal, bind_operator_principal
+    from src.security.trust_contract import PrincipalType, TrustPrincipal
+    try:
+        operator = await authenticate_principal(principal_id)
+    except AuthFailure:
+        return TrustPrincipal(principal_id=principal_id, principal_type=PrincipalType.OPERATOR,
+                              authenticated=False, revoked=True)
+    session_id = getattr(requested_by, "session_id", None)
+    if session_id and session_id != operator.session_id:
+        return TrustPrincipal(principal_id=principal_id, principal_type=PrincipalType.OPERATOR,
+                              authenticated=False, revoked=True)
+    return bind_operator_principal(operator, "end_of_day_goal_report")
 
 
 async def _collect_github_activity(target_day: date, *, trigger: str,
@@ -1471,17 +1507,23 @@ async def run_end_of_day_goal_report() -> None:
         await _collect_github_activity(target_day, trigger="scheduled")
         report = await build_end_of_day_goal_report(target_day)
         episode_id = await store_end_of_day_goal_report(report)
-        email_result = await deliver_report_email(report)
+        blocked = report.get("guardian_blocked")
+        # #1140: a guardian-blocked report is stored (shown as blocked in
+        # Reports), never emailed, and its receipt says blocked.
+        email_result = (EmailDeliveryResult(status="blocked", reason="guardian_blocked") if blocked
+                        else await deliver_report_email(report))
         receipt = archive_end_of_day_report_receipt(
             action="scheduled",
             report=report,
             episode_id=episode_id,
             email_result=email_result,
+            **({"status": "blocked", "reason": blocked["reason"]} if blocked else {}),
         )
         await log_scheduler_job_event(
             job_name="end_of_day_goal_report",
-            outcome="succeeded",
+            outcome="blocked" if blocked else "succeeded",
             details={
+                **({"reason": blocked["reason"], "recovery": blocked["recovery"]} if blocked else {}),
                 "duration_ms": int((perf_counter() - started_at) * 1000),
                 "episode_id": episode_id,
                 "date": report["date"],

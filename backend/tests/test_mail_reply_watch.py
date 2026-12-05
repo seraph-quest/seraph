@@ -1051,13 +1051,13 @@ def test_private_reply_artifact_is_descriptor_safe_and_exact_replayable(tmp_path
     assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
     assert read_private_draft(relative, expected_digest)["plainbody"] == "Draft"
 
-    # Repeated private readbacks must not accumulate descriptors.  Keep this
-    # bounded to the Linux workspace used by the backend tests; one transient
-    # descriptor for the directory listing itself is tolerated.
-    fd_count_before = len(os.listdir("/proc/self/fd"))
+    # Repeated private readbacks must not accumulate descriptors. /dev/fd lists
+    # this process's open descriptors on Linux and macOS (/proc/self/fd is
+    # Linux-only, #1393); one transient descriptor for the listing is tolerated.
+    fd_count_before = len(os.listdir("/dev/fd"))
     for _ in range(16):
         assert read_private_draft(relative, expected_digest)["plainbody"] == "Draft"
-    fd_count_after = len(os.listdir("/proc/self/fd"))
+    fd_count_after = len(os.listdir("/dev/fd"))
     assert fd_count_after <= fd_count_before + 1
 
     # A lost response may replay the exact already-published bytes, but a

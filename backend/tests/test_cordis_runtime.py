@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from src.runtime_plugins.bridge import CordisHost, HostBlocked, Pending
-from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
+from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, NPM_VERSION, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
 from src.runtime_plugins.protocol import ProtocolError, decode_json, encode_frame, read_frame, validate_frame
 from src.runtime_plugins.cli import _npm_env, build, reviewed_npm
 from tests.support.sync import within
@@ -120,7 +120,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start()); spawn.assert_not_called()
                 self.assertEqual(host.snapshot()["reason"], "node_unsupported")
-                version_probe.assert_called_once_with([str(node), "--version"],
+                # The probe runs the resolved path: macOS tmp lives under the /var -> /private/var symlink.
+                version_probe.assert_called_once_with([str(node.resolve()), "--version"],
                     env=CHILD_ENV, close_fds=True, capture_output=True, timeout=1, check=True)
 
     async def test_untrusted_node_blocks_before_version_probe_or_child(self):
@@ -153,9 +154,16 @@ class ActualNpmCliTests(unittest.TestCase):
         if not selected:
             self.skipTest("explicit reviewed Node required for actual npm CLI checks")
         self.node24, version = reviewed_node(Path(selected))
+        self.version = version
+        self.npm11 = self.node24.parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
         if not version.startswith("v24."):
             self.skipTest("Node24 exact bundled npm receipt required")
-        self.npm11 = self.node24.parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
+
+    def _bundled_npm_version(self):
+        try:
+            return json.loads((self.npm11.parent.parent / "package.json").read_text())["version"]
+        except (OSError, ValueError, KeyError):
+            return None
 
     def node22(self):
         selected = os.environ.get("SERAPH_CORDIS_TEST_NODE22")
@@ -166,6 +174,10 @@ class ActualNpmCliTests(unittest.TestCase):
         return node
 
     def test_node24_valid_bundle_remains_preferred(self):
+        if self._bundled_npm_version() != NPM_VERSION:
+            # The pinned npm ships only with the reviewed Node 24 (24.13.1 in CI); another
+            # Node 24 bundles another npm, which reviewed_npm rightly refuses (#1332).
+            self.skipTest("Node24 exact bundled npm receipt required")
         with patch.dict(os.environ, {"PATH":"/absent-global-npm"}):
             self.assertEqual(reviewed_npm(self.node24), self.npm11.resolve())
 
@@ -256,7 +268,13 @@ class ActualNpmCliTests(unittest.TestCase):
             node = Path(directory)/"bin/node"
             node.parent.mkdir()
             shutil.copy2(self.node24, node)
-            reviewed, _ = reviewed_node(node)
+            # The copy's version probe is a fixed runner: macOS assesses a freshly copied
+            # binary on its first run, which can outlast the probe's 1 s bound (#1332).
+            with patch("src.runtime_plugins.composition.subprocess.run",
+                       return_value=Mock(stdout=self.version.encode() + b"\n")) as version_probe:
+                reviewed, _ = reviewed_node(node)
+            version_probe.assert_called_once()
+            self.assertEqual(reviewed, node.resolve())
             with patch.dict(os.environ, {"PATH":directory}):
                 with self.assertRaisesRegex(CompositionBlocked, "npm_missing"):
                     reviewed_npm(reviewed)
@@ -515,7 +533,8 @@ class ActualHostTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_source_build_and_bad_integrity_fail_preflight(self):
         with tempfile.TemporaryDirectory(prefix="seraph-cordis-package-") as directory:
-            root = Path(directory)
+            # A symlinked root is refused as unreviewed (macOS /var -> /private/var).
+            root = Path(directory).resolve()
             for name in [*PACKAGE_FILES, "node_modules/cordis/package.json"]:
                 target = root / name; target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(PACKAGE_ROOT / name, target)

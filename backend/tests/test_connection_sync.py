@@ -34,6 +34,12 @@ from src.vault import crypto, encrypt, vault_repository
 from src.work_board.contracts import WorkBoardOwner
 from src.workflows.job_runtime import durable_job_repository
 
+# The Linux process witness is /proc's start ticks in one PID namespace (#1393).
+# Darwin has its own witness (boot session and proc_pidinfo start time), tested
+# natively by the darwin tests next to the Linux ones.
+LINUX_PROC_IDENTITY = pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc process identity witness")
+DARWIN_PROCESS_IDENTITY = pytest.mark.skipif(sys.platform != "darwin", reason="Darwin proc_pidinfo process identity witness")
+
 OWNER = WorkBoardOwner(principal_id="operator:test-bypass", session_id="test-auth-bypass")
 
 
@@ -735,12 +741,23 @@ async def test_physical_owner_requires_exact_awaited_callback_not_elapsed_time()
     assert owners.proof("job", {**witness, "runtime_nonce": "other"}) is None
 
 
+@LINUX_PROC_IDENTITY
 def test_live_or_foreign_namespace_process_is_not_positive_death():
     from src.integrations.native_physical_owner import positive_owner_death, process_identity
     witness = process_identity()
     assert positive_owner_death(witness) is None
     assert positive_owner_death({**witness, "pid_namespace": witness["pid_namespace"] + 1}) is None
     assert positive_owner_death({**witness, "pid_start_ticks": str(int(witness["pid_start_ticks"]) + 1)}) == "positive_process_death"
+
+
+@DARWIN_PROCESS_IDENTITY
+def test_darwin_live_process_is_not_positive_death_and_a_changed_start_or_boot_is():
+    from src.integrations.native_physical_owner import positive_owner_death, process_identity
+    witness = process_identity()
+    assert witness["platform"] == "darwin" and "pid_namespace" not in witness
+    assert positive_owner_death(witness) is None
+    assert positive_owner_death({**witness, "pid_start_usec": (witness["pid_start_usec"] + 1) % 1_000_000}) == "positive_process_death"
+    assert positive_owner_death({**witness, "boot_id": "12345678-1234-4234-8234-123456789abc"}) == "darwin_boot_changed"
 
 
 @pytest.mark.asyncio
@@ -919,6 +936,7 @@ async def test_physical_reservation_is_durable_before_first_provider_contact(sou
     assert result["status"] == "succeeded"
 
 
+@LINUX_PROC_IDENTITY
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_dead_original_process_positive_identity_releases_only_physical_slot(source, async_db):
@@ -945,6 +963,37 @@ async def test_dead_original_process_positive_identity_releases_only_physical_sl
     assert receipts[0]["payload"]["proof_kind"] == "positive_process_death"
 
 
+@DARWIN_PROCESS_IDENTITY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_darwin_dead_original_process_keeps_the_physical_slot_unknown(source, async_db):
+    """On Darwin a missing PID is unknown, never positive death: the slot stays held."""
+    runtime, timestamp, db_factory, workspace = source
+    async with db_factory() as db:
+        database_url = str(db.bind.url)
+    input_path = workspace / "owned-process-request.json"
+    input_path.write_text(request(timestamp, uuid="old-process").model_dump_json())
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    result = await asyncio.to_thread(subprocess.run, [sys.executable, str(Path(__file__).parent / "fixtures" / "connection_sync_process.py"), database_url, str(workspace), str(input_path), "unknown-owner"], capture_output=True, text=True, timeout=30, env=environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1])["external_contacts"] == 0
+    async with db_factory() as db:
+        connection = await db.get(GoogleServiceConnection, "connection")
+        job_id = connection.sync_active_job_id
+    root = await durable_job_repository.get_job(job_id)
+    assert root["status"] == "unknown_external_effect" and job_id not in runtime._physical_owners.callbacks
+    reservation = next(item for item in root["checkpoints"] if item["checkpoint_id"] == "native-physical-resource-reservation")
+    assert reservation["payload"]["witness"]["platform"] == "darwin"
+    with pytest.raises(sync.SyncError, match="quiescence is not proven"):
+        await runtime.reconcile(OWNER, "connection", job_id, root["revision"], expected_cursor_revision=0, authenticated_token_hash="fixture-only")
+    unchanged = await durable_job_repository.get_job(job_id)
+    assert unchanged["status"] == root["status"] and unchanged["effects"] == root["effects"]
+    assert not [item for item in unchanged["checkpoints"] if item.get("checkpoint_id") == "native-physical-resource-cleanup"]
+    assert (await runtime.status(OWNER, "connection"))["reservation_state"] != "available"
+
+
+@LINUX_PROC_IDENTITY
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_process_crash_before_first_effect_preserves_none_and_releases_capacity(source, async_db):

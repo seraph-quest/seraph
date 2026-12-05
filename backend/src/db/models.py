@@ -1092,6 +1092,9 @@ class ConnectorConnection(SQLModel, table=True):
     access_expires_at: Optional[datetime] = Field(default=None)
     # Disconnect's provider-side revoke: "", "revoked", "failed", "not_supported" or "not_attempted".
     provider_revoke: str = Field(default="", max_length=32)
+    # Reconnect (slice 5): the operator's own older connection this sign-in replaces, bound when the
+    # sign-in starts; only that one is disconnected when it finishes. A plain Connect replaces nothing.
+    replaces_connection_id: Optional[str] = Field(default=None, max_length=64)
     created_at: datetime = Field(default_factory=_now, index=True)
     updated_at: datetime = Field(default_factory=_now, index=True)
 

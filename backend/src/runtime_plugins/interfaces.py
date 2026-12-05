@@ -129,11 +129,14 @@ CONSENT_WITHDRAWAL_PATHS = frozenset({
     "/api/telegram/revoke", "/api/nodes/pairings/revoke", "/api/nodes/pairings/clear",
     "/api/nodes/pairings/expire", "/api/settings/screen-analysis/disable"})
 _CONSENT_REVOKE = re.compile(r"/api/telegram/consent/[^/]+/revoke\Z")
+# #1309 slice 5: Disconnect and a connector read-grant revoke only withdraw.
+_CONNECTOR_WITHDRAWAL = re.compile(r"/api/connectors/(?:connections/[^/]+/disconnect|grants/[^/]+/revoke)\Z")
 
 
 def is_consent_withdrawal(path: str) -> bool:
     """Whether ``path`` only withdraws consent (revoke, expire, clear, turn off): never gated."""
-    return path in CONSENT_WITHDRAWAL_PATHS or _CONSENT_REVOKE.fullmatch(path) is not None
+    return (path in CONSENT_WITHDRAWAL_PATHS or _CONSENT_REVOKE.fullmatch(path) is not None
+            or _CONNECTOR_WITHDRAWAL.fullmatch(path) is not None)
 
 
 def route_domain(path: str, *, websocket: bool = False) -> str | None:

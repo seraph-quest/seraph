@@ -1112,7 +1112,7 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 to 4 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 5 of 7). One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
@@ -1139,8 +1139,15 @@ bound to the payload digest (consumed in the transaction that admits the send,
 with the seam as its last step; a refusal spends nothing), the send-once intent
 in the job ledger (no outbox table), one fenced contact that Disconnect, a
 grant revoke or a takeover stops before it leaves, and an explicit unknown
-effect resolved by one `effect_readback` read, never by a resend. Routes and
-the Accounts card are later slices. See the
+effect resolved by one `effect_readback` read, never by a resend. Slice 5 adds
+the `/api/connectors/*` routes and the generic Accounts card with the design §6
+copy: approval through the existing approve route with the digest of the
+exact payload the card showed, an operator "check again" readback or audited
+"it was / wasn't sent" verdict for an unknown send (never a resend), plain
+"Not sent." lines, stopping a running read before its next call, and
+manifest `target_fields` that bind a send's target to the grant. Proven on
+fakes only; no provider is reviewed, so the card list is empty and nothing
+changes for the operator yet. See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from

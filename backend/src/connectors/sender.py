@@ -55,7 +55,10 @@ ledger entry is the send-once intent (design question 5).
    effect, the send job becomes ``succeeded`` in the read's own adoption
    transaction; otherwise the observation is appended and the job stays
    ``unknown_external_effect`` for the operator. No generic transition or
-   reconciliation takes a send out of ``unknown_external_effect``.
+   reconciliation takes a send out of ``unknown_external_effect``; only the
+   operator does (slice 5): ``readback_send`` with a fresh ``readback_key``
+   reads again, and ``record_send_verdict`` records "it was sent" or "it was
+   not sent". Neither ever sends.
 
 A crash after the intent but before the dispatch mark never sent anything:
 boot recovery settles such a running job ``failed`` (intent ``not_sent``),
@@ -94,6 +97,9 @@ APPROVAL_TOOL = "connector.send"
 JOB_LEASE_SECONDS = 300
 MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_PROVIDER_REF = 256
+# The operator's "check again" key (slice 5); the read request key stays within 128 characters.
+MAX_READBACK_KEY = 64
+VERDICTS = frozenset({"sent", "not_sent"})
 SEND_STATUSES = frozenset({"sent", "rejected", "in_doubt"})
 # Effect statuses of the send-once intent. ``claimed`` is not a liability in the job ledger (nothing
 # left Seraph yet, so the job can be claimed); ``dispatched`` and ``unknown`` are
@@ -265,11 +271,176 @@ def _checked_draft_request(request: Any) -> DraftRequest:
     return request
 
 
+# What a payload string may hold (review of #1411): an allowlist, so the operator reads on the
+# approve surface exactly what is sent and nothing can ride along invisibly.
+#
+# * Letters, numbers, punctuation and symbols (categories L*, N*, P*, S*), the plain space,
+#   tab, line feed, and carriage return only as part of CR LF. No other space or control.
+# * Combining marks (Mn, Mc, Me) only directly after a letter or number, at most two in a row
+#   (accents in decomposed form, e + U+0301). Never the invisible marks below.
+# * U+FE0E / U+FE0F only directly after a pictographic character, and U+FE0F after 0-9, # or *
+#   only when the keycap U+20E3 follows. Never after a letter, a joiner, another selector or a mark.
+# * U+200D (zero-width joiner) only between two pictographic characters; the left one may carry
+#   one U+FE0F or one skin-tone modifier (as in a heart on fire, or a family with skin tones).
+# * Skin-tone modifiers U+1F3FB..U+1F3FF only directly after a pictographic character.
+# * Regional indicators U+1F1E6..U+1F1FF only in pairs (flags).
+# * Refused even though their category would pass: every Default_Ignorable_Code_Point (table
+#   below), the Hangul fillers, the blank Braille pattern and a few other blank characters.
+# * A ZWJ sequence has at most seven parts.
+# * No space or tab at the end of a line: the approve view renders it as nothing, so it could
+#   carry data unseen.
+#
+# Python's ``unicodedata`` has no Extended_Pictographic property, so ``_PICTOGRAPHIC`` is a
+# small explicit table of the Unicode 15 Extended_Pictographic ranges (emoji-data.txt), coarse
+# where whole blocks are pictographic. Characters outside it are still allowed as ordinary
+# symbols; the table only decides where a joiner or a skin tone may go.
+_PICTOGRAPHIC = (
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122),
+    (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B), (0x2328, 0x2328),
+    (0x2388, 0x2388), (0x23CF, 0x23CF), (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2),
+    (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x27BF),
+    (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
+    (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299),
+    (0x1F000, 0x1F0FF), (0x1F10D, 0x1F10F), (0x1F12F, 0x1F12F), (0x1F16C, 0x1F171),
+    (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F1AD, 0x1F1E5),
+    (0x1F201, 0x1F20F), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A),
+    (0x1F23C, 0x1F23F), (0x1F249, 0x1F3FA), (0x1F400, 0x1F53D), (0x1F546, 0x1F64F),
+    (0x1F680, 0x1F6FF), (0x1F774, 0x1F77F), (0x1F7D5, 0x1F7FF), (0x1F80C, 0x1F80F),
+    (0x1F848, 0x1F84F), (0x1F85A, 0x1F85F), (0x1F888, 0x1F88F), (0x1F8AE, 0x1F8FF),
+    (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1FAFF), (0x1FC00, 0x1FFFD),
+)
+_ZWJ = 0x200D
+_SELECTORS = frozenset({0xFE0E, 0xFE0F})
+_SKIN_TONES = range(0x1F3FB, 0x1F400)
+_REGIONAL = range(0x1F1E6, 0x1F200)
+# Letters and symbols by category that render as nothing.
+_BLANK = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
+# Unicode Default_Ignorable_Code_Point (DerivedCoreProperties.txt, Unicode 15.1.0): characters
+# that render as nothing. All are refused, except where a rule above allows one exactly
+# (U+200D between pictographs, U+FE0E/FE0F after a pictograph or in a keycap).
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+    (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
+    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
+# Further characters that render as nothing but are not Default_Ignorable (review of #1411):
+# U+16FE4 (Khitan small script filler), U+2D7F (Tifinagh consonant joiner) and U+1D159
+# (musical symbol null notehead).
+_ALSO_INVISIBLE = frozenset({0x16FE4, 0x2D7F, 0x1D159})
+MAX_MARKS = 2
+# A ZWJ sequence (pictograph, joiner, pictograph...) has at most this many parts.
+MAX_ZWJ_PARTS = 7
+_KEYCAP_BASES = frozenset(map(ord, "0123456789#*"))
+_KEYCAP = 0x20E3
+
+
+def _pictographic(point: int) -> bool:
+    return any(low <= point <= high for low, high in _PICTOGRAPHIC)
+
+
+def _ignorable(point: int) -> bool:
+    return point in _ALSO_INVISIBLE or any(low <= point <= high for low, high in _DEFAULT_IGNORABLE)
+
+
+def _visible_text(value: str) -> bool:
+    """True when every character of ``value`` is one the operator can see (the allowlist above).
+
+    Residual, by design: an optional U+200D between two emoji that do not form one glyph, and a
+    redundant U+FE0F after an emoji that already shows as emoji, are visible-text no-ops and can
+    carry about one bit per visible emoji. Everything else hidden is refused.
+    """
+    import unicodedata
+    # What came before: "base", "pict", "symbol", "mark", "selector", "keycap_selector", "zwj",
+    # "tone", "space", "line".
+    previous = None
+    previous_point = None
+    selector_on_pict = False
+    marks = 0
+    zwj_parts = 0
+    open_flag = False
+    length = len(value)
+    for index, char in enumerate(value):
+        point = ord(char)
+        if open_flag and point not in _REGIONAL:
+            return False  # a lone regional indicator
+        if previous == "keycap_selector" and point != _KEYCAP:
+            return False  # U+FE0F after 0-9, # or * belongs to a keycap only
+        if char == "\n" or char == "\r":
+            if previous == "space":
+                return False  # trailing space or tab before a line break
+            if char == "\r" and (index + 1 >= length or value[index + 1] != "\n"):
+                return False  # a bare carriage return
+            previous, marks = "line", 0
+            continue
+        if char == " " or char == "\t":
+            previous, marks = "space", 0
+            continue
+        if point in _SELECTORS:
+            if previous == "pict":
+                selector_on_pict = point == 0xFE0F
+                previous, marks = "selector", 0
+                continue
+            if point == 0xFE0F and previous_point in _KEYCAP_BASES and previous == "base_keycap":
+                previous, marks = "keycap_selector", 0
+                previous_point = point
+                continue
+            return False  # after a letter, digit, mark, joiner or another selector
+        if point == _KEYCAP:
+            if previous == "keycap_selector" or (previous == "base_keycap" and previous_point in _KEYCAP_BASES):
+                previous, marks, previous_point = "symbol", 0, point
+                continue
+            return False
+        if point == _ZWJ:
+            left = previous in {"pict", "tone"} or (previous == "selector" and selector_on_pict)
+            if not left or index + 1 >= length or not _pictographic(ord(value[index + 1])):
+                return False
+            if zwj_parts >= MAX_ZWJ_PARTS:
+                return False
+            previous, marks, previous_point = "zwj", 0, point
+            continue
+        if point in _SKIN_TONES:
+            if previous != "pict":
+                return False
+            previous, marks, previous_point = "tone", 0, point
+            continue
+        if point in _REGIONAL:
+            open_flag = not open_flag
+            previous, marks, previous_point = "symbol", 0, point
+            continue
+        if point in _BLANK or _ignorable(point):
+            return False
+        category = unicodedata.category(char)
+        if category[0] == "M":
+            if previous not in {"base", "base_keycap", "mark"} or marks >= MAX_MARKS:
+                return False
+            previous, marks, previous_point = "mark", marks + 1, point
+            continue
+        if category[0] in {"L", "N"} or point in _KEYCAP_BASES:
+            # "base_keycap": a digit, # or * that may start a keycap (it is also a plain base).
+            previous = "base_keycap" if point in _KEYCAP_BASES else "base"
+            marks, previous_point = 0, point
+            continue
+        if category[0] in {"P", "S"}:
+            if _pictographic(point):
+                zwj_parts = zwj_parts + 1 if previous == "zwj" else 1
+                if zwj_parts > MAX_ZWJ_PARTS:
+                    return False
+                previous = "pict"
+            else:
+                previous = "symbol"
+            marks, previous_point = 0, point
+            continue
+        return False  # other spaces, controls, format characters, private use, unassigned
+    return not open_flag and previous not in {"space", "keycap_selector"}
+
+
 def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
-    """Only the send's declared payload fields, each a JSON scalar; bounded."""
+    """Only the send's declared payload fields, each a JSON scalar with no hidden characters; bounded."""
     if (not isinstance(payload, Mapping) or not payload
             or any(type(key) is not str or key not in capability.payload_fields for key in payload)
-            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())):
+            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())
+            or any(type(value) is str and not _visible_text(value) for value in payload.values())):
         raise ConnectorRefused("connector_draft_invalid")
     checked = {key: payload[key] for key in sorted(payload)}
     try:
@@ -281,15 +452,23 @@ def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
     return checked
 
 
-def _payload_within(payload: Mapping[str, Any], readback_selectors: Mapping[str, Any]) -> None:
+def _payload_within(capability: Any, payload: Mapping[str, Any], readback_selectors: Mapping[str, Any]) -> None:
     """Where the payload goes must be inside what the readback (and so the grant) covers.
 
-    Every payload field named like an item selector (``channel``, ``label``,
-    ``conversation``, ``calendar``, ``repository``) must be one of the draft's
-    readback selector values; the readback selectors are in turn checked
-    against the grant inside the admitting transaction. A payload aimed at a
-    place the operator never granted is refused (``connector_payload_outside_grant``).
+    The send capability's ``target_fields`` (manifest, slice 5) name where the
+    effect goes with item selector names (``channel``, ``label``,
+    ``conversation``, ``calendar``, ``repository``). Each must be present in the
+    payload and be one of the draft's readback selector values; the readback
+    selectors are in turn checked against the grant inside the admitting
+    transaction. Any other payload field named like an item selector is
+    checked the same way. A payload aimed at a place the operator never
+    granted, or that does not say where it goes, is refused
+    (``connector_payload_outside_grant``).
     """
+    for name in capability.target_fields:
+        value = payload.get(name)
+        if value is None or name not in readback_selectors or value not in readback_selectors[name]:
+            raise ConnectorRefused("connector_payload_outside_grant")
     for name, value in payload.items():
         if name in ITEM_SELECTORS and (name not in readback_selectors or value not in readback_selectors[name]):
             raise ConnectorRefused("connector_payload_outside_grant")
@@ -334,8 +513,17 @@ async def _load_run(db: Any, job_id: str) -> Any:
 
 
 def _owned(run: Any, owner: ConnectorOwner) -> bool:
+    """Drafting, approving, sending and discarding stay bound to the operator session that drafted."""
     return (run is not None and run.job_kind == JOB_KIND and run.owner_principal_id == owner.principal_id
             and run.operator_session_id == owner.session_id)
+
+
+def _owned_by_principal(run: Any, owner: ConnectorOwner) -> bool:
+    """Listing a send, its verdict and "check again" never send, so any session of the owner may (slice 5).
+
+    A send whose outcome is unknown is never stranded by a new sign-in.
+    """
+    return run is not None and run.job_kind == JOB_KIND and run.owner_principal_id == owner.principal_id
 
 
 def _seal(data_key: str, job_id: str, digest: str, payload: Mapping[str, Any]) -> str:
@@ -423,7 +611,7 @@ async def create_draft(owner: ConnectorOwner, connector_id: str, request: DraftR
         raise ConnectorRefused("connector_draft_invalid")
     payload = _checked_payload(send_capability, draft.payload)
     readback_selectors = canonical_selectors(readback_capability, draft.readback_selectors)
-    _payload_within(payload, readback_selectors)
+    _payload_within(send_capability, payload, readback_selectors)
     digest = payload_digest(connector_id, send_capability.capability_id, payload)
 
     job_id = job_id_for(owner, request.connection_id, request.request_key)
@@ -584,7 +772,7 @@ async def _outcome(owner: ConnectorOwner, job_id: str, *, replayed: bool, readba
     from src.db.engine import get_session
     async with get_session() as db:
         run = await _load_run(db, job_id)
-        if not _owned(run, owner):
+        if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         effect = _send_effect(run, _effects(run))
         return SendOutcome(job_id, run.status, None if effect is None else effect.get("status"), replayed=replayed,
@@ -617,7 +805,11 @@ async def _admit_send(owner: ConnectorOwner, connector_id: str, binding: Connect
         if code is not None:
             raise ConnectorRefused(code)
         # The sealed payload still has its digest, and still aims inside the grant.
-        _payload_within(await _payload_in(db, owner, row, job_id, cipher, inputs), inputs["readback_selectors"])
+        send_capability = binding.manifest.capability(inputs["capability_id"])
+        if send_capability is None or send_capability.kind not in {"send", "write"}:
+            raise ConnectorRefused("connector_manifest_changed")
+        _payload_within(send_capability, await _payload_in(db, owner, row, job_id, cipher, inputs),
+                        inputs["readback_selectors"])
         approval = await db.get(ApprovalRequest, inputs["approval_id"], populate_existing=True)
         if approval is None or approval.tool_name != APPROVAL_TOOL:
             raise ConnectorRefused("connector_send_approval_unavailable")
@@ -835,17 +1027,34 @@ async def _run_send(owner: ConnectorOwner, binding: ConnectorBinding, job_id: st
 
 # ------------------------------------------------------------------ readback
 
+def _checked_readback_key(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not _checked_text(value, MAX_READBACK_KEY):
+        raise ConnectorRefused("connector_readback_key_invalid")
+    return value
+
+
 async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *, provider: ConnectorSender,
-                        transport: ConnectorTransport, endpoints: OAuthEndpoints) -> SendOutcome:
-    """Run the send's ``effect_readback`` read once, as new admitted work; resolve the job if it is observed."""
+                        transport: ConnectorTransport, endpoints: OAuthEndpoints,
+                        readback_key: str | None = None) -> SendOutcome:
+    """Run the send's ``effect_readback`` read once, as new admitted work; resolve the job if it is observed.
+
+    The send runner's own readback uses the fixed request key
+    ``send-readback:<job>``, so it runs once. ``readback_key`` (slice 5) is the
+    operator's "check again": a fresh, caller-chosen key makes it a new read,
+    admitted like any other; the same key replays and never reads twice. It
+    only reads: nothing is ever sent again.
+    """
     from src.db.engine import get_session
     from src.db.models import WorkflowRunState
 
+    readback_key = _checked_readback_key(readback_key)
     binding = _binding_for(connector_id, provider)
     refusal: str | None = None
     async with get_session() as db:
         run = await _load_run(db, job_id)
-        if not _owned(run, owner):
+        if not _owned_by_principal(run, owner):
             raise ConnectorRefused("connector_send_not_found")
         inputs, cipher = _state(run)
         effect = _send_effect(run, _effects(run))
@@ -864,7 +1073,8 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
     request = ReadRequest(connection_id=inputs["connection_id"], capability_id=inputs["readback_capability_id"],
                           grant_id=inputs["grant_id"], expected_connection_revision=inputs["connection_revision"],
                           expected_grant_revision=inputs["grant_revision"],
-                          selectors=inputs["readback_selectors"], request_key=f"send-readback:{job_id}")
+                          selectors=inputs["readback_selectors"],
+                          request_key=f"send-readback:{job_id}" + (f":{readback_key}" if readback_key else ""))
     probe = EffectProbe(job_id, effect_id_for(job_id), inputs["capability_id"], inputs["payload_digest"], payload,
                         effect.get("provider_ref"))
     read_job_id = read_job_id_for(owner, request)
@@ -874,20 +1084,24 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
         current = await _load_run(db, job_id)
         effects = _effects(current) if current is not None else []
         send_effect = _send_effect(current, effects) if current is not None else None
-        if (current is None or current.status != "unknown_external_effect" or current.lease_owner is not None
-                or send_effect is None or send_effect.get("status") not in {DISPATCHED, UNKNOWN}
-                or send_effect.get("reconciled")):
+        if current is None or current.lease_owner is not None or send_effect is None:
             raise ConnectorRefused("connector_send_changed")
-        record = {"effect_id": f"{job_id}:readback", "receipt_kind": "readback", "effect_type": "connector_send",
+        # The operator's verdict may have settled the send while this read ran (slice 5): the
+        # observation is still kept as a receipt, but it changes nothing about the settled send.
+        settled = (current.status != "unknown_external_effect"
+                   or send_effect.get("status") not in {DISPATCHED, UNKNOWN} or bool(send_effect.get("reconciled")))
+        record_id = f"{job_id}:readback" + (f":{readback_key}" if readback_key else "")
+        record = {"effect_id": record_id, "receipt_kind": "readback", "effect_type": "connector_send",
                   "status": "succeeded" if observed else "not_observed",
                   "target_path": send_effect["target_path"], "target_digest": send_effect["target_digest"],
                   "original_effect_id": send_effect["effect_id"],
                   "details": {"verified": observed, "readback_job_id": read_job_id,
-                              "readback_observation_only": not observed}}
+                              "readback_observation_only": not observed or settled,
+                              "after_settlement": settled}}
         values: dict[str, Any] = {"effect_receipts_json": _canonical([*effects, record])}
-        if observed:
+        if observed and not settled:
             send_effect.update(status="succeeded", reconciled=True, reconciliation_status="resolved",
-                               resolved_by=f"{job_id}:readback")
+                               resolved_by=record_id)
             values.update(status="succeeded", failure_reason=None, finished_at=now(),
                           effect_receipts_json=_canonical([*effects, record]),
                           result_summary="connector send observed by readback")
@@ -905,7 +1119,121 @@ async def readback_send(owner: ConnectorOwner, connector_id: str, job_id: str, *
                           readback="observed" if outcome.effect_observed else "not_observed")
 
 
+# ------------------------------------------------------------------ operator verdict and projection
+
+async def record_send_verdict(owner: ConnectorOwner, job_id: str, verdict: str, *, expected_revision: int,
+                              actor: str = "operator") -> SendOutcome:
+    """The operator settles a send whose outcome is unknown: "it was sent" or "it was not sent".
+
+    Only a send in ``unknown_external_effect`` (the request may have left and
+    nothing said what happened) takes a verdict. It never sends and never
+    reads: it records what the operator checked, in one writer transaction
+    with its audit row, at the revision the operator was shown. ``sent`` ends
+    the job ``succeeded``; ``not_sent`` ends it ``failed`` with the intent
+    ``not_sent``. Either way the send is never tried again.
+    """
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+    from .store import add_audit
+    if verdict not in VERDICTS:
+        raise ConnectorRefused("connector_send_verdict_invalid")
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ConnectorRefused("connector_send_verdict_invalid")
+    async with get_session() as db:
+        await begin_write(db)
+        run = await _load_run(db, job_id)
+        if not _owned_by_principal(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        inputs, _cipher = _state(run)
+        effects = _effects(run)
+        effect = _send_effect(run, effects)
+        if (run.status != "unknown_external_effect" or run.lease_owner is not None or effect is None
+                or effect.get("status") not in {DISPATCHED, UNKNOWN} or effect.get("reconciled")):
+            raise ConnectorRefused("connector_send_not_unknown")
+        if run.revision != expected_revision:
+            raise ConnectorRefused("connector_send_changed")
+        record_id = f"{job_id}:operator-verdict"
+        record = {"effect_id": record_id, "receipt_kind": "operator_verdict", "effect_type": "connector_send",
+                  "status": "succeeded" if verdict == "sent" else "not_sent",
+                  "target_path": effect["target_path"], "target_digest": effect["target_digest"],
+                  "original_effect_id": effect["effect_id"],
+                  "details": {"verdict": verdict, "decided_by": actor, "provider_contacted": False}}
+        effect.update(status="succeeded" if verdict == "sent" else "not_sent", reconciled=True,
+                      reconciliation_status="operator_verdict", resolved_by=record_id)
+        values: dict[str, Any] = {"effect_receipts_json": _canonical([*effects, record]), "finished_at": now()}
+        if verdict == "sent":
+            values.update(status="succeeded", failure_reason=None,
+                          result_summary="connector send confirmed by the operator")
+        else:
+            values.update(status="failed", failure_reason="connector_send_operator_not_sent")
+        if not await _update_run(db, run, [WorkflowRunState.lease_owner.is_(None)], values):
+            raise ConnectorRefused("connector_send_changed")
+        add_audit(db, "connector_send_verdict_recorded", f"Connector {inputs['connector_id']}: send outcome set by the operator",
+                  {"connector_id": inputs["connector_id"], "connection_id": inputs["connection_id"], "job_id": job_id,
+                   "capability_id": inputs["capability_id"], "payload_digest": inputs["payload_digest"],
+                   "verdict": verdict, "old_revision": expected_revision}, actor=actor)
+    return await _outcome(owner, job_id, replayed=False)
+
+
+def _late_readback(effects: list[dict[str, Any]]) -> str | None:
+    """A readback that finished after the operator settled the send: "observed" or "not_observed"."""
+    late = [item for item in effects if item.get("receipt_kind") == "readback"
+            and isinstance(item.get("details"), dict) and item["details"].get("after_settlement")]
+    if not late:
+        return None
+    return "observed" if late[-1].get("status") == "succeeded" else "not_observed"
+
+
+def _project_send(run: Any, approval_status: str | None, owner: ConnectorOwner) -> dict[str, Any]:
+    inputs, _cipher = _state(run)
+    effects = _effects(run)
+    effect = _send_effect(run, effects)
+    return {"job_id": run.run_identity, "connector_id": inputs["connector_id"],
+            "connection_id": inputs["connection_id"], "capability_id": inputs["capability_id"],
+            "approval_id": inputs["approval_id"], "approval_status": approval_status,
+            "payload_digest": inputs["payload_digest"], "status": run.status, "revision": run.revision,
+            "effect": None if effect is None else effect.get("status"),
+            "resolved_by": None if effect is None else effect.get("reconciliation_status"),
+            "reason": run.failure_reason, "late_readback": _late_readback(effects),
+            # Reading the payload to approve it, approving and sending need the drafting session.
+            "drafted_here": run.operator_session_id == owner.session_id}
+
+
+async def list_sends(owner: ConnectorOwner, connection_id: str) -> list[dict[str, Any]]:
+    """The owner's drafts and sends on one connection, without their payloads (``draft_payload`` shows one)."""
+    from sqlalchemy import select
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest, WorkflowRunState
+    async with get_session() as db:
+        runs = (await db.execute(select(WorkflowRunState).where(
+            WorkflowRunState.job_kind == JOB_KIND, WorkflowRunState.idempotency_scope == idempotency_scope(connection_id),
+            WorkflowRunState.owner_principal_id == owner.principal_id).order_by(
+            WorkflowRunState.started_at, WorkflowRunState.run_identity))).scalars().all()
+        result = []
+        for run in runs:
+            if not _owned_by_principal(run, owner):
+                continue
+            try:
+                approval = await db.get(ApprovalRequest, approval_id_for(run.run_identity))
+                result.append(_project_send(run, None if approval is None else approval.status, owner))
+            except ConnectorRefused:
+                continue  # a run whose sealed binding no longer matches is never shown as a send
+        return result
+
+
+async def send_status(owner: ConnectorOwner, job_id: str) -> dict[str, Any]:
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest
+    async with get_session() as db:
+        run = await _load_run(db, job_id)
+        if not _owned_by_principal(run, owner):
+            raise ConnectorRefused("connector_send_not_found")
+        approval = await db.get(ApprovalRequest, approval_id_for(job_id))
+        return _project_send(run, None if approval is None else approval.status, owner)
+
+
 __all__ = ["APPROVAL_TOOL", "CAPABILITY_VERSION", "ClaimedIntent", "ConnectorSender", "Draft", "DraftContext",
            "DraftOutcome", "DraftRequest", "DraftView", "JOB_KIND", "JOB_LEASE_SECONDS", "SendContext", "SendOutcome",
            "SendReceipt", "approval_fingerprint", "approval_id_for", "cancel_connection_sends_in", "create_draft",
-           "discard_draft", "draft_payload", "effect_id_for", "job_id_for", "payload_digest", "readback_send", "send_draft"]
+           "discard_draft", "draft_payload", "effect_id_for", "job_id_for", "list_sends", "payload_digest", "readback_send",
+           "record_send_verdict", "send_draft", "send_status"]

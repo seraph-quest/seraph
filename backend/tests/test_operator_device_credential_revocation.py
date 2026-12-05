@@ -19,7 +19,10 @@ from tests.test_workspace_production import _workspace,_env,ROOT,CLI
 @pytest.mark.parametrize('transition',['migration','managed_restore'])
 async def test_old_device_auth_rejects_revoked_ciphertext_and_unrelated_keys_survive(tmp_path,monkeypatch,transition):
     root=_workspace(tmp_path)
-    monkeypatch.setattr(crypto,'_fernet',Fernet(Fernet.generate_key()))
+    # One vault key for the whole journey, whatever the restore does to the
+    # workspace files (the cipher cache is keyed on key material, #1133).
+    monkeypatch.setattr(crypto.settings,'vault_encryption_key',Fernet.generate_key().decode())
+    monkeypatch.setattr(crypto,'_fernet',None)
     now=datetime.now(timezone.utc)
     # The workspace file is the default database (#1241); a managed restore
     # reopens it with a fresh engine.

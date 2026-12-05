@@ -101,11 +101,17 @@ view:
 - **Read-only levels:** commands cannot create, rename or delete entries at
   the workspace top level, `artifacts/` or `artifacts/mail/`.
 - **Network:** both tools run in their session's private agent network
-  ([#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 1,
-  [ADR-039](./decisions/039-agent-session-network.md)): commands reach the
-  session's own servers on `127.0.0.1`, but not Seraph's API, other host
+  ([#1130](https://github.com/seraph-quest/seraph/issues/1130) slices 1
+  and 2, [ADR-039](./decisions/039-agent-session-network.md)): commands reach
+  the session's own servers on `127.0.0.1`, but not Seraph's API, other host
   loopback services, host abstract sockets (X11, D-Bus) or other sessions.
-  No internet yet (slice 2, `pasta`); the operator allow-list is slice 3.
+  With `pasta` (package `passt`), `iproute2` and `/dev/net/tun` they reach
+  the internet; local, private, CGNAT, link-local (cloud metadata) and
+  multicast ranges and this computer's own addresses stay refused by
+  `prohibit` routes, and DNS goes only to this computer's resolver through
+  pasta's forward. Without them, commands run with no internet and a typed
+  `agent_egress_unavailable:<reason>` in the approval and status, never on
+  the host network. The operator allow-list is slice 3.
 
 All capabilities are dropped. Outside the workspace a command sees only
 read-only `/usr`, `/etc` and the command runtime, a fresh `/proc` and `/dev`,
@@ -140,9 +146,13 @@ Proof and limits:
 - a pre-existing hard-link alias of a READ_ONLY file stays writable through
   that alias;
 - top-level files are bound by inode for the length of a command;
-- agent commands have no internet in the private session network until
-  [#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 2
-  (`pasta`); the operator allow-list for local services is slice 3;
+- internet for agent commands is IPv4 only; an address the host gains
+  mid-session is blocked from the next launch on, not at once; the real
+  pasta tests run in CI and the Debian 12 image with a test-owned stand-in
+  internet (no real internet), and pasta under Ubuntu 24.04's AppArmor
+  profile and the #1138 native host have no receipt yet; the operator
+  allow-list for local services is
+  [#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 3;
 - agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
   Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
@@ -1102,7 +1112,7 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 to 4 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 5 of 7). One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
@@ -1129,8 +1139,15 @@ bound to the payload digest (consumed in the transaction that admits the send,
 with the seam as its last step; a refusal spends nothing), the send-once intent
 in the job ledger (no outbox table), one fenced contact that Disconnect, a
 grant revoke or a takeover stops before it leaves, and an explicit unknown
-effect resolved by one `effect_readback` read, never by a resend. Routes and
-the Accounts card are later slices. See the
+effect resolved by one `effect_readback` read, never by a resend. Slice 5 adds
+the `/api/connectors/*` routes and the generic Accounts card with the design §6
+copy: approval through the existing approve route with the digest of the
+exact payload the card showed, an operator "check again" readback or audited
+"it was / wasn't sent" verdict for an unknown send (never a resend), plain
+"Not sent." lines, stopping a running read before its next call, and
+manifest `target_fields` that bind a send's target to the grant. Proven on
+fakes only; no provider is reviewed, so the card list is empty and nothing
+changes for the operator yet. See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from

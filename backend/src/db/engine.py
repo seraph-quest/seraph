@@ -536,6 +536,12 @@ async def _ensure_legacy_columns(conn) -> None:
         result = await conn.exec_driver_sql(f"PRAGMA table_info({table_name})")
         return {row[1] for row in result.fetchall()}
 
+    # #1309 slice 5: the connection a Reconnect replaces (bound at sign-in start).
+    connector_columns = await _table_columns("connector_connections")
+    if connector_columns and "replaces_connection_id" not in connector_columns:
+        await conn.exec_driver_sql(
+            "ALTER TABLE connector_connections ADD COLUMN replaces_connection_id VARCHAR")
+
     goal_columns = await _table_columns("goals")
     if goal_columns and "revision" not in goal_columns:
         await conn.exec_driver_sql(

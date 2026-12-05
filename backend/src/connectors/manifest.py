@@ -22,6 +22,11 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * a send or write declares ``effect: external_write``, ``approval: exact``,
   ``at_most_once: true`` and a ``readback`` naming a read marked
   ``effect_readback``; a send without all four is refused;
+* a send or write names where its effect goes in ``target_fields``: payload
+  fields named exactly like the item grant selectors of its readback (for
+  example ``channel``), so the grant check binds the target. A payload field
+  named like an item selector, or like an address (``TARGET_LIKE_FIELDS``,
+  any ``*_id``), must be a target field (S5, reviews of #1406 and #1411);
 * free text is only ``display_name`` and each scope's ``why``, length-bounded,
   with no control, format (bidi override) or separator characters.
 
@@ -67,9 +72,10 @@ _COMMON_CAPABILITY_FIELDS = frozenset({"id", "kind", "auth_method", "scopes", "d
 _READ_FIELDS = _COMMON_CAPABILITY_FIELDS | {"grant_selectors"}
 _READ_OPTIONAL = frozenset({"evidence", "effect_readback"})
 _DRAFT_FIELDS = _COMMON_CAPABILITY_FIELDS | {"drafts_for"}
-_EFFECT_FIELDS = _COMMON_CAPABILITY_FIELDS | {"effect", "approval", "at_most_once", "readback", "payload_fields"}
+_EFFECT_FIELDS = _COMMON_CAPABILITY_FIELDS | {"effect", "approval", "at_most_once", "readback", "payload_fields",
+                                              "target_fields"}
 # Fields only a send or write may carry; a read or draft naming one is refused by name.
-_EFFECT_ONLY = frozenset({"effect", "approval", "at_most_once", "readback", "payload_fields"})
+_EFFECT_ONLY = frozenset({"effect", "approval", "at_most_once", "readback", "payload_fields", "target_fields"})
 
 _CONNECTOR_ID = re.compile(r"[a-z][a-z0-9_]{0,47}\Z")
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
@@ -119,6 +125,9 @@ class ConnectorCapability:
     # observes the effect, and the closed set of payload fields a draft may carry.
     readback: str | None = None
     payload_fields: tuple[str, ...] = ()
+    # ``kind: send`` / ``write`` only (slice 5): the payload fields that say where the
+    # effect goes, each named like an item grant selector of the readback.
+    target_fields: tuple[str, ...] = ()
 
     @property
     def stores_evidence(self) -> bool:
@@ -136,6 +145,8 @@ class ConnectorAuthMethod:
     token_host: str | None
     # Whether Disconnect may ask the provider to revoke the credential (design question 10).
     revoke_supported: bool
+    # Each scope's plain ``why`` line, in ``scopes`` order: what the Accounts card shows (slice 5).
+    scope_whys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,6 +196,15 @@ CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({})
 def manifest_digest(data: bytes) -> str:
     """The sha256 the profile config pins for one manifest file."""
     return hashlib.sha256(data).hexdigest()
+
+
+# Payload field names that usually say where a send goes (review of #1411): such a field is
+# refused unless it is a declared target, so a target can never hide under another name.
+TARGET_LIKE_FIELDS = frozenset({"recipient", "recipients", "to", "cc", "bcc", "email", "user", "thread"})
+
+
+def _target_like(name: str) -> bool:
+    return name in TARGET_LIKE_FIELDS or name.endswith("_id")
 
 
 def _fail(rule: str) -> None:
@@ -288,11 +308,12 @@ def validate_manifest(value: Any) -> ConnectorManifest:
         if type(revoke["supported"]) is not bool:
             _fail("revoke_invalid")
         scopes: list[str] = []
+        whys: list[str] = []
         for entry in _list(method["scopes"], where="scopes"):
             entry = _fields(entry, frozenset({"scope", "why"}), where="scope")
             if type(entry["scope"]) is not str or not _SCOPE.fullmatch(entry["scope"]) or "*" in entry["scope"]:
                 _fail("scope_invalid")
-            _text(entry["why"], MAX_WHY, where="scope_why")
+            whys.append(_text(entry["why"], MAX_WHY, where="scope_why"))
             if entry["scope"] in scopes:
                 _fail("scope_duplicate")
             scopes.append(entry["scope"])
@@ -300,7 +321,8 @@ def validate_manifest(value: Any) -> ConnectorManifest:
         auth_kinds.append(kind)
         auth_methods.append(ConnectorAuthMethod(method["id"], kind, tuple(scopes),
                                                 method["authorize_host"] if oauth else None,
-                                                method["token_host"] if oauth else None, revoke["supported"]))
+                                                method["token_host"] if oauth else None, revoke["supported"],
+                                                tuple(whys)))
 
     raw_capabilities = _list(top["capabilities"], where="capabilities", empty=False)
     by_id: dict[str, dict] = {}
@@ -338,8 +360,20 @@ def validate_manifest(value: Any) -> ConnectorManifest:
             if target is None or target.get("kind") != "read" or target.get("effect_readback") is not True:
                 _fail("send_readback_not_effect_readback")
             _fields(raw, _EFFECT_FIELDS, where="capability")
-            read_fields = {"readback": readback,
-                           "payload_fields": _names(raw["payload_fields"], _NAME, where="payload_fields", empty=False)}
+            payload_fields = _names(raw["payload_fields"], _NAME, where="payload_fields", empty=False)
+            target_fields = _names(raw["target_fields"], _NAME, where="target_fields", empty=False)
+            readback_selectors = target.get("grant_selectors")
+            if any(item not in payload_fields or item not in ITEM_GRANT_SELECTORS
+                   or type(readback_selectors) is not list or item not in readback_selectors
+                   for item in target_fields):
+                # A target is a payload field named like an item selector the readback's grant covers.
+                _fail("send_target_field_invalid")
+            if any((item in ITEM_GRANT_SELECTORS or _target_like(item)) and item not in target_fields
+                   for item in payload_fields):
+                # A payload field named like a selector or an address says where the effect goes:
+                # it must be a declared target (and so a selector the grant covers).
+                _fail("send_target_field_undeclared")
+            read_fields = {"readback": readback, "payload_fields": payload_fields, "target_fields": target_fields}
         elif kind == "read":
             if _EFFECT_ONLY & set(raw):
                 _fail("read_has_effect")

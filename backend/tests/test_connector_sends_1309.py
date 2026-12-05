@@ -325,6 +325,8 @@ DRAFT_REFUSALS = {
     "payload_field_not_declared": "connector_draft_invalid",
     # Review of #1406 (S2): the post would go to C9 while its readback watches the granted C1.
     "payload_target_outside_grant": "connector_payload_outside_grant",
+    # Slice 5: a send that does not say where it goes (its target field is empty) is refused too.
+    "payload_without_target": "connector_payload_outside_grant",
 }
 
 
@@ -350,6 +352,8 @@ async def test_every_draft_refusal_leaves_no_job_approval_or_key(case, db, api, 
         request = _draft_request(connection, grant, extra={"attachments": "x"})
     elif case == "payload_target_outside_grant":
         request = _draft_request(connection, grant, channel="C9", readback_channel="C1")
+    elif case == "payload_without_target":
+        request = _draft_request(connection, grant, extra={"channel": None})
     before, calls = await _counts(), len(api.calls)
     with pytest.raises(ConnectorRefused) as caught:
         await _draft(sender, request)

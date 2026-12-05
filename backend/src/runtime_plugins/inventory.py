@@ -305,7 +305,8 @@ OWNERS: tuple[Owner, ...] = (
 
 _HTTP_ROUTERS = (
     "activity", "approvals", "audit", "auth", "automation", "browser", "calendar", "calendar_reschedule", "canvas",
-    "capabilities", "capability_packs", "catalog", "chat", "documents", "evolution", "extensions", "forgejo",
+    "capabilities", "capability_packs", "catalog", "chat", "connectors", "documents", "evolution", "extensions",
+    "forgejo",
     "goals", "guardian_inbox", "mail", "mcp", "memory", "moltbook", "nodes", "operator", "reports", "sessions",
     "skills", "task_evidence", "tools", "work_board", "workflows",
 )
@@ -513,7 +514,14 @@ OWNERS = (*OWNERS,
         # (the probe's own anchor on the probe's thread); ``stop`` ends it by
         # identity at session teardown, fences, shutdown and probe end.
         "src.execution.process_isolation:AgentNetwork": "lifecycle_method",
-        "src.execution.process_isolation:AgentNetwork.create": "subprocess",
+        "src.execution.process_isolation:AgentNetwork._create_anchor": "subprocess",
+        # #1130 slice 2: pasta attached to the anchor (fixed flags, no port
+        # mapping, no agent input) and the fixed setup helper (the bootstrap
+        # joined to the anchor with only CAP_NET_ADMIN, running ``ip -batch``
+        # on input Seraph generates); both forked with the anchor's thread and
+        # stopped with it.
+        "src.execution.process_isolation:AgentNetwork.attach_pasta": "subprocess",
+        "src.execution.process_isolation:AgentNetwork._setup": "subprocess",
         "src.app:_stop_agent_processes": "thread",
         f"{_PW}_stop_agent_processes]": "lifespan_step",
         f"{_PW}_log_agent_command_host]": "lifespan_step",

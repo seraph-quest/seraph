@@ -295,7 +295,11 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
             await durable_job_repository.renew_fenced_lease(job_id, owner=lease_owner, fencing_token=fence,
                                                             lease_seconds=JOB_LEASE_SECONDS)
         except DurableJobError:
-            # Another claim or boot recovery took the job (the fence moved): this owner stops.
+            # The operator cancelled it (slice 5), or another claim or boot recovery took the job (the
+            # fence moved): this owner stops before its next contact or write.
+            job = await durable_job_repository.get_job(job_id) or {}
+            if job.get("status") == "cancelled":
+                raise ConnectorRefused("connector_read_cancelled") from None
             raise ConnectorRefused("connector_read_lease_lost") from None
 
     async def fail(code: str) -> None:
@@ -388,6 +392,92 @@ async def run_read(owner: ConnectorOwner, connector_id: str, request: ReadReques
                        effect_observed=result.effect_observed)
 
 
-__all__ = ["CAPABILITY_VERSION", "ConnectorReader", "EffectProbe", "JOB_KIND", "JOB_LEASE_SECONDS", "ReadContext",
+# ------------------------------------------------------------------ operator cancel and projection
+
+CANCEL_REASON = "connector_read_cancelled_by_operator"
+
+
+def _project_read(run: Any) -> dict[str, Any]:
+    try:
+        inputs = json.loads(run.declared_authority_json or "{}")
+    except (TypeError, ValueError):
+        inputs = {}
+    inputs = inputs if isinstance(inputs, dict) else {}
+    return {"job_id": run.run_identity, "connection_id": inputs.get("connection_id"),
+            "capability_id": inputs.get("capability_id"), "status": run.status, "revision": run.revision,
+            "reason": run.failure_reason}
+
+
+def _owned_read(run: Any, owner: ConnectorOwner) -> bool:
+    return run is not None and run.job_kind == JOB_KIND and run.owner_principal_id == owner.principal_id
+
+
+async def _load_read(db: Any, job_id: str) -> Any:
+    from sqlalchemy import select
+    from src.db.models import WorkflowRunState
+    return (await db.execute(select(WorkflowRunState).where(WorkflowRunState.run_identity == job_id)
+                             .execution_options(populate_existing=True))).scalars().first()
+
+
+async def list_reads(owner: ConnectorOwner, connection_id: str) -> list[dict[str, Any]]:
+    """The owner's read jobs on one connection: status only, never items."""
+    from sqlalchemy import select
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+    async with get_session() as db:
+        runs = (await db.execute(select(WorkflowRunState).where(
+            WorkflowRunState.job_kind == JOB_KIND,
+            WorkflowRunState.idempotency_scope == f"connector-read:{connection_id}",
+            WorkflowRunState.owner_principal_id == owner.principal_id).order_by(
+            WorkflowRunState.started_at, WorkflowRunState.run_identity))).scalars().all()
+        return [_project_read(run) for run in runs]
+
+
+async def cancel_read(owner: ConnectorOwner, job_id: str) -> dict[str, Any]:
+    """The operator stops a read; effective at commit. Never gated by any seam.
+
+    A read not yet claimed is cancelled outright. A running read is cancelled
+    under its current lease owner and fencing token (a compare-and-set on the
+    fence the runner holds), so the runner's next lease renewal, which comes
+    before every provider call and before adoption, is refused: the call in
+    flight finishes, no further call is made, and nothing is adopted. A read
+    that already ended is returned as it is. One audit row in the same
+    transaction. No timer.
+    """
+    from src.db.engine import get_session
+    from src.workflows.job_runtime import DURABLE_JOB_TERMINAL_STATUSES, DurableJobError, durable_job_repository
+    from .store import add_audit
+    async with get_session() as db:
+        run = await _load_read(db, job_id)
+        if not _owned_read(run, owner):
+            raise ConnectorRefused("connector_read_not_found")
+        status, revision, lease_owner, fence = run.status, run.revision, run.lease_owner, run.fencing_token
+        projected = _project_read(run)
+    if status in DURABLE_JOB_TERMINAL_STATUSES or status not in {"accepted", "queued", "running"}:
+        return projected
+
+    async def check(db: Any, current: Any) -> None:
+        # Inside the cancelling writer transaction.
+        if not _owned_read(current, owner):
+            raise ConnectorRefused("connector_read_not_found")
+        add_audit(db, "connector_read_cancelled", "Connector read stopped by the operator",
+                  {"job_id": job_id, "connection_id": projected["connection_id"],
+                   "capability_id": projected["capability_id"], "status_before": current.status},
+                  actor="operator", risk_level="low")
+
+    try:
+        if status == "running":
+            await durable_job_repository.transition_job(job_id, "cancelled", owner=lease_owner, fencing_token=fence,
+                                                        reason=CANCEL_REASON, cancellation_authority_check=check)
+        else:
+            await durable_job_repository.transition_job(job_id, "cancelled", expected_revision=revision,
+                                                        reason=CANCEL_REASON, cancellation_authority_check=check)
+    except DurableJobError:
+        raise ConnectorRefused("connector_read_changed") from None
+    async with get_session() as db:
+        return _project_read(await _load_read(db, job_id))
+
+
+__all__ = ["CANCEL_REASON", "CAPABILITY_VERSION", "ConnectorReader", "cancel_read", "list_reads", "EffectProbe", "JOB_KIND", "JOB_LEASE_SECONDS", "ReadContext",
            "ReadOutcome",
            "ReadRequest", "ReadResult", "job_id_for", "run_read"]

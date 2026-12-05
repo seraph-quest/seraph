@@ -88,3 +88,178 @@ class TestAutoKeyGeneration:
                 # Second call should reuse the same key and decrypt correctly
                 assert mod.decrypt(ciphertext) == "reuse-test"
                 mod._fernet = None
+
+
+class TestCipherFollowsKeyMaterial:
+    """#1133: the cached cipher is keyed on the key bytes, with no restart."""
+
+    @pytest.fixture
+    def workspace(self, tmp_path, monkeypatch):
+        import src.vault.crypto as mod
+
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", "")
+        monkeypatch.setattr(mod.settings, "workspace_dir", str(tmp_path))
+        monkeypatch.setattr(mod, "_fernet", None)
+        return tmp_path
+
+    def test_swapped_key_file_decrypts_with_the_new_key_without_a_restart(self, workspace):
+        from cryptography.fernet import Fernet, InvalidToken
+
+        import src.vault.crypto as mod
+
+        old_ciphertext = mod.encrypt("before-rotation")
+        old_cipher = mod._get_fernet()
+        new_key = Fernet.generate_key()
+        (workspace / ".vault-key").write_bytes(new_key)
+
+        # The same process, no reset: the new key is used at once.
+        new_ciphertext = mod.encrypt("after-rotation")
+        assert Fernet(new_key).decrypt(new_ciphertext.encode()) == b"after-rotation"
+        assert mod.decrypt(new_ciphertext) == "after-rotation"
+        assert mod._get_fernet() is not old_cipher
+        # Ciphertext from the replaced key is a typed, visible failure.
+        with pytest.raises(InvalidToken):
+            mod.decrypt(old_ciphertext)
+
+    def test_changed_configured_key_selects_a_new_cipher(self, workspace, monkeypatch):
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        first, second = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", first)
+        first_ciphertext = mod.encrypt("first")
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", second)
+        second_ciphertext = mod.encrypt("second")
+
+        assert Fernet(first.encode()).decrypt(first_ciphertext.encode()) == b"first"
+        assert Fernet(second.encode()).decrypt(second_ciphertext.encode()) == b"second"
+
+    def test_unchanged_key_reuses_one_cipher(self, workspace):
+        import src.vault.crypto as mod
+
+        assert mod._get_fernet() is mod._get_fernet()
+
+    def test_malformed_replacement_key_is_a_typed_error_not_a_placeholder(self, workspace):
+        import src.vault.crypto as mod
+
+        mod.encrypt("valid key first")
+        (workspace / ".vault-key").write_text("not-a-fernet-key")
+
+        with pytest.raises(ValueError):
+            mod.encrypt("never stored under a broken key")
+
+
+class TestKeyFileSafety:
+    """#1133 review: never silently mint a second key; read the key file safely."""
+
+    @pytest.fixture
+    def workspace(self, tmp_path, monkeypatch):
+        import src.vault.crypto as mod
+
+        monkeypatch.setattr(mod.settings, "vault_encryption_key", "")
+        monkeypatch.setattr(mod.settings, "workspace_dir", str(tmp_path))
+        monkeypatch.setattr(mod, "_fernet", None)
+        return tmp_path
+
+    def test_deleted_key_file_after_load_is_a_typed_error_not_a_new_key(self, workspace):
+        import src.vault.crypto as mod
+
+        ciphertext = mod.encrypt("stored under the first key")
+        (workspace / ".vault-key").unlink()
+
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.encrypt("must not be sealed under a fresh key")
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.decrypt(ciphertext)
+        assert not (workspace / ".vault-key").exists()
+        assert sorted(path.name for path in workspace.iterdir()) == []
+
+    def test_racing_first_generation_agrees_on_one_key(self, workspace, monkeypatch):
+        import threading
+
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        # Both threads see the key missing before either creates it: the race
+        # is forced, not timed.
+        both_saw_missing = threading.Barrier(2)
+        real_read = mod._read_key_file
+        waited: set[str] = set()
+
+        def gated_read(key_path):
+            raw = real_read(key_path)
+            name = threading.current_thread().name
+            if raw is None and name not in waited:
+                waited.add(name)
+                both_saw_missing.wait()
+            return raw
+
+        monkeypatch.setattr(mod, "_read_key_file", gated_read)
+        results: dict[int, bytes] = {}
+        errors: list[BaseException] = []
+
+        def first_use(index: int) -> None:
+            try:
+                results[index] = mod._vault_key()
+            except BaseException as exc:  # surfaced below
+                errors.append(exc)
+                both_saw_missing.abort()
+
+        threads = [threading.Thread(target=first_use, args=(index,), name=f"first-use-{index}") for index in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert errors == []
+        on_disk = (workspace / ".vault-key").read_bytes().strip()
+        assert results[0] == results[1] == on_disk
+        Fernet(on_disk)
+        assert oct((workspace / ".vault-key").stat().st_mode & 0o777) == "0o600"
+        assert [path.name for path in workspace.iterdir()] == [".vault-key"]
+
+    def test_symlinked_key_file_is_refused(self, workspace, tmp_path_factory):
+        from cryptography.fernet import Fernet
+
+        import src.vault.crypto as mod
+
+        elsewhere = tmp_path_factory.mktemp("elsewhere") / "key"
+        elsewhere.write_bytes(Fernet.generate_key())
+        (workspace / ".vault-key").symlink_to(elsewhere)
+
+        with pytest.raises(OSError):
+            mod.encrypt("never sealed through a symlinked key")
+
+    def test_oversized_key_file_is_refused(self, workspace):
+        import src.vault.crypto as mod
+
+        (workspace / ".vault-key").write_bytes(b"A" * 4097)
+
+        with pytest.raises(OSError):
+            mod.encrypt("never sealed under an unbounded key file")
+
+    def test_empty_key_file_after_load_is_a_typed_error_not_a_new_key(self, workspace):
+        import src.vault.crypto as mod
+
+        mod.encrypt("stored under the first key")
+        (workspace / ".vault-key").write_bytes(b"")
+
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.encrypt("must not be sealed under a fresh key")
+        assert (workspace / ".vault-key").read_bytes() == b""
+
+    def test_first_generation_needs_no_hard_link_or_temporary_file(self, workspace, monkeypatch):
+        """#1422: works on filesystems without hard links; nothing extra is left."""
+        import os
+
+        import src.vault.crypto as mod
+
+        def no_links(*_args, **_kwargs):
+            raise OSError("hard links are not supported here")
+
+        monkeypatch.setattr(os, "link", no_links)
+        monkeypatch.setattr(os, "unlink", no_links)
+        assert mod.decrypt(mod.encrypt("first use")) == "first use"
+        assert [path.name for path in workspace.iterdir()] == [".vault-key"]

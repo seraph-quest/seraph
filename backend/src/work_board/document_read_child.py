@@ -10,6 +10,19 @@ import struct
 import sys
 
 _IO_URING_SYSCALLS = ("io_uring_setup", "io_uring_enter", "io_uring_register")
+# Typed refusal (#1350): the parsers only run under a hard address-space bound.
+# macOS cannot set RLIMIT_AS, so reading stays refused there; never run unbounded.
+MEMORY_LIMIT_UNSUPPORTED = "document_memory_limit_unsupported"
+
+
+class MemoryLimitUnsupported(RuntimeError):
+    """This host cannot set the mandatory parser memory limit."""
+
+
+def memory_limit_unsupported_message(action="read"):
+    """Plain operator text for the typed refusal; action is read, compare or build."""
+    return (f"Seraph can't {action} documents on this computer. It needs a memory limit "
+        "that this operating system can't set. This works on Linux.")
 
 
 def _probe_io_uring_denial(syscalls):
@@ -32,7 +45,10 @@ def _probe_io_uring_denial(syscalls):
 def confine():
     import resource
     import mmap
-    resource.setrlimit(resource.RLIMIT_AS, (512*1024*1024,)*2)
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (512*1024*1024,)*2)
+    except (ValueError, OSError):
+        raise MemoryLimitUnsupported(MEMORY_LIMIT_UNSUPPORTED) from None
     resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
@@ -128,6 +144,7 @@ def main():
             "cleanup": "parser_exit_required", "provider_contacts": 0})
     except Exception as exc:
         reason = str(exc) if exc.__class__.__name__ == "DocumentReadError" else (
+            MEMORY_LIMIT_UNSUPPORTED if isinstance(exc, MemoryLimitUnsupported) else
             "document_confinement_unavailable" if isinstance(exc, (RuntimeError, OSError, ImportError)) else "document_parser_failed")
         output = json.dumps({"status": "blocked", "reason": reason, "no_learning": True, "provider_contacts": 0}).encode()
     if len(output) > 1024*1024 + 4096:

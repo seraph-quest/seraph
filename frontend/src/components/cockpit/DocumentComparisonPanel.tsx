@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import type { GoalInfo, WorkBoardTask } from "../../types";
+import { documentReasonText } from "../../lib/documentReasons";
 
 const CAPABILITY = "work.document-compare.v1";
 type Descriptor = { size_bytes: number; sha256: string };
@@ -143,7 +144,7 @@ export function DocumentComparisonPanel({ ownerPrincipalId, ownerSessionId, task
           if(version!==generation.current)return;updateNative(value as NativeState);
         }).catch(failure => {if(version===generation.current)outputFailure(failure);}).finally(() => {if(version===generation.current)setBusy(false);});
       }}>Read original parser and recovery state</button>
-      {native && <p>{native.status} · {native.reason_code ?? "original attempt"} · parser cleanup {native.cleanup_proven ? "verified" : "unknown; capacity held"} · original window ends {native.deadline_at}. {native.recovery_limit}</p>}
+      {native && <p>{native.status} · {documentReasonText(native.reason_code, "compare") ?? native.reason_code ?? "original attempt"} · parser cleanup {native.cleanup_proven ? "verified" : "unknown; capacity held"} · original window ends {native.deadline_at}. {native.recovery_limit}</p>}
       {native?.status === "cancelled" && <p>Comparison cancelled; no external action was performed. The blocked card preserves its cancellation record. Parser capacity is {native.quiescence_recorded ? "released with the recorded reap witness" : "held pending a recorded exact reap witness"}.</p>}
       <button type="button" disabled={busy || !native || native.quiescence_recorded} onClick={() => {
         if(!native)return;const version=generation.current;setBusy(true);setError(null);

@@ -36,6 +36,7 @@ TOOL_SHAPE = {
     './share/man/man1/patchelf.1': ('regular', 6231),
     './bin': ('directory', 0), './bin/patchelf': ('regular', 1477296),
 }
+TOOL_CACHE_ENV = 'SERAPH_CI_TOOL_ARCHIVE'
 RECEIPT = '.seraph-ci-loader.json'
 RUNPATH = '$ORIGIN/../lib'
 
@@ -158,6 +159,7 @@ def file_bytes(path, tree, authenticated_vendor_input=False, max_bytes=48 * 1024
 
 
 def download_tool():
+    """Network fetch of the pinned archive bytes; authentication is the caller's."""
     class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, request, response, code, message, headers, new_url):
             require(new_url.startswith('https://'), 'non-HTTPS tool redirect')
@@ -174,7 +176,48 @@ def download_tool():
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
-    return tool_member(raw)
+    return raw
+
+
+def read_cached_archive(path):
+    """Bounded read of a cached archive; None only when no cache entry exists."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_size == TOOL_ARCHIVE[0], 'unsafe cached tool archive')
+        chunks = []
+        count = 0
+        while chunk := os.read(fd, 1024 * 1024):
+            count += len(chunk)
+            require(count <= TOOL_ARCHIVE[0], 'cached tool archive read bound')
+            chunks.append(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def obtain_tool(cache_path=None):
+    """Return the authenticated tool from the digest-keyed CI cache, else the release (#1376).
+
+    The release asset redirects to a short-lived signed URL that intermittently
+    answers HTTP 618 jwt:expired. CI restores the archive from actions/cache
+    keyed on version and digest, so the network is touched only on a cache
+    miss, and a miss that fails still fails the step. A cached archive is
+    authenticated exactly like a downloaded one; a corrupt entry fails closed.
+    """
+    raw = read_cached_archive(cache_path) if cache_path else None
+    if raw is not None:
+        return tool_member(raw)
+    raw = download_tool()
+    binary = tool_member(raw)
+    if cache_path:
+        os.makedirs(os.path.dirname(cache_path), mode=0o700, exist_ok=True)
+        write_private(cache_path, raw, 0o400)
+    return binary
 
 
 def write_private(path, data, mode, dir_fd=None):
@@ -362,7 +405,7 @@ def main():
     prefix = shared.TOOLCACHE / 'Python/3.12.15/x64'
     require(os.environ.get('RUNNER_TOOL_CACHE') == str(shared.TOOLCACHE)
             and os.environ.get('pythonLocation') == str(prefix), 'exact selected hosted prefix required')
-    print(json.dumps(derive(prefix, download_tool())))
+    print(json.dumps(derive(prefix, obtain_tool(os.environ.get(TOOL_CACHE_ENV) or None))))
 
 
 if __name__ == '__main__':

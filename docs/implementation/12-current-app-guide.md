@@ -1359,6 +1359,11 @@ lock, no database, no provider. The fix is logged (`Composition refused:
 - `profile_unknown`;
 - `profile_environment_mismatch`: for example `prod` in development, or `local`
   in production;
+- `profile_env_file_mismatch`: the managed launcher read a different env file
+  than the profile names (`local`: `.env.dev`, `prod`: `.env.prod`; `headless`
+  names none). `manage.sh` and both Compose files pass the file they read as
+  `SERAPH_LAUNCHER_ENV_FILE`; a process no managed launcher started has
+  nothing to compare (#1417);
 - `profile_no_login_forbidden`;
 - `profile_trust_bundle_missing`: `seraph-trust` is absent or not first;
 - `profile_core_bundle_missing`, `profile_bundle_unknown`,
@@ -3372,7 +3377,12 @@ same Node: when the package is missing or stale it runs `cordis build`; like the
 frontend it never installs dependencies, so a fresh checkout first runs
 `npm ci --prefix runtime/cordis --ignore-scripts`. Otherwise it prints the
 blocked reason (`build_dependencies_missing`, `node_unsupported`, ...) and the
-exact fix while core startup continues. Runtime status (Settings → Diagnostics →
+exact fix while core startup continues. The host's `node --version` probe
+runs as an asyncio child, so the backend keeps serving while it runs, and
+shutdown kills and reaps it. It has no short limit, so a slow first run (macOS
+checking a new Node binary) never reads as unsupported; only a probe still
+running after 120 s is killed and reported as `node_probe_unresponsive`, and
+the next start probes again (#1424). Runtime status (Settings → Diagnostics →
 Runtime host)
 and the discovery panel carry the same fix (`recovery`): install Node 22.12+/24
 and set `CORDIS_NODE_PATH`, run the `npm ci` above, or run

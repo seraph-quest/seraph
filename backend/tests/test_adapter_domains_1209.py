@@ -514,17 +514,8 @@ async def test_the_boot_window_refuses_adapter_jobs_until_the_gate_is_attached(d
     assert await gate.admit("screenshot_folder") is None and gate.pending is False
 
 
-def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_and_detaches_it_last():
-    import inspect
-    from src import app as app_module
-    source = inspect.getsource(app_module._lifespan_services)
-    begin = source.index("_boot_adapter_gate.begin()")
-    attach = source.index("adapter_gate.attach(")
-    cutover = source.index("run_boot_cutover(cordis_host)")
-    # Begun before anything starts; attached after the boot cutover and before the scheduler starts.
-    assert begin < cutover < attach < source.index("init_scheduler()") < source.index("runtime_lifecycle.start(")
-    # Detached only after the lifecycle stopped, so no tick ever meets a detached gate.
-    assert source.index("await runtime_lifecycle.stop()") < source.index("adapter_gate.detach()")
+# The lifespan order (gate begun, cutover, gate attached, scheduler, lifecycle; lifecycle
+# stopped before the gate detaches) is checked behaviourally in test_app.py (#1417).
 
 
 @pytest.mark.asyncio

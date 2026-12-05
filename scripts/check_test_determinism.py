@@ -165,6 +165,7 @@ CLOCK_SEAM_MODULES = (
     "observer/native_notification_queue.py",
     "observer/sources/time_source.py",
     "runtime_plugins/bridge.py",
+    "runtime_plugins/composition.py",
     "runtime_plugins/lifecycle.py",
     "scheduler/job_status.py",
     "security/http_transport.py",

@@ -10,6 +10,12 @@ from src.work_board.document_build_contracts import DocumentBuildSpec, Spreadshe
 from src.work_board.document_build_formula import calculate, FormulaError
 from src.work_board.document_build_renderer import render
 
+# #1350: the build renderer child runs only under a hard RLIMIT_AS memory bound,
+# which macOS cannot set, so it refuses there by design. Child round trips are
+# Linux-only; the darwin test asserts the typed refusal before readiness.
+LINUX_PARSER = pytest.mark.skipif(sys.platform != 'linux', reason='renderer needs RLIMIT_AS; macOS refuses (#1350)')
+DARWIN_PARSER_REFUSAL = pytest.mark.skipif(sys.platform != 'darwin', reason='macOS memory-limit refusal (#1350)')
+
 
 def report(**changes):
     data = {'kind': 'report', 'title': 'Quarterly report', 'sections': [{'heading': 'Progress', 'paragraphs': ['Original local paragraph'], 'citation_refs': ['task:evidence:one']}], 'tables': [{'title': 'Results', 'columns': ['Item', 'Value'], 'rows': [['Work', 7]], 'citation_refs': []}], 'citations': [{'source_ref': 'task:evidence:one', 'label': 'Selected evidence'}], 'style_preset': 'plain'}
@@ -156,6 +162,7 @@ def test_closed_output_four_fields_and_missing_pdf():
             DocumentOutput.model_validate(value | change)
 
 
+@LINUX_PARSER
 @pytest.mark.parametrize('wire', [struct.pack('!II', 65537, 0), struct.pack('!II', 1, 16385), struct.pack('!II', 1, 0)+b'x'+b'extra'])
 def test_actual_child_pipe_bounds_closed_reaped(wire):
     child = Path(__file__).parents[1] / 'src/work_board/document_build_child.py'
@@ -175,6 +182,7 @@ def test_actual_child_pipe_bounds_closed_reaped(wire):
             stream.close()
 
 
+@LINUX_PARSER
 def test_actual_confined_child_roundtrip_positive_reap():
     child = Path(__file__).parents[1] / 'src/work_board/document_build_child.py'
     process = subprocess.Popen([sys.executable, '-I', '-B', str(child), 'a'*32], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={}, close_fds=True)
@@ -196,6 +204,16 @@ def test_actual_confined_child_roundtrip_positive_reap():
             process.wait(timeout=5)
         for stream in (process.stdin, process.stdout, process.stderr):
             stream.close()
+
+
+@DARWIN_PARSER_REFUSAL
+def test_darwin_confined_child_refuses_with_typed_memory_reason_before_ready():
+    child = Path(__file__).parents[1] / 'src/work_board/document_build_child.py'
+    # Bounds a hang only; the child imports the backend package before refusing.
+    result = subprocess.run([sys.executable, '-I', '-B', str(child), 'a'*32], input=b'', stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env={}, timeout=120, check=False)
+    assert result.returncode == 2, result.stderr.decode()
+    assert json.loads(result.stdout) == {'state': 'blocked', 'reason': 'document_memory_limit_unsupported'}
 
 
 @pytest.mark.parametrize('entry', ['calculate', 'spec_validation'])

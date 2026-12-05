@@ -95,10 +95,12 @@ def test_readiness_probe_requires_actual_eperm(monkeypatch, result, error):
 # sys.platform; the darwin test below uses the real macOS limit.
 _NO_MEMORY_LIMIT = """
 import resource, sys
-sys.platform = {platform!r}
 original = resource.setrlimit
 def setrlimit(limit, value):
     if limit == resource.RLIMIT_AS:
+        # Patch the platform only at the failing call, after every import, so
+        # the standard library never takes another platform's import branches.
+        sys.platform = {platform!r}
         raise ValueError('current limit exceeds maximum limit')
     return original(limit, value)
 resource.setrlimit = setrlimit

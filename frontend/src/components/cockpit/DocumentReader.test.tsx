@@ -45,6 +45,15 @@ it("shows parser block and supports exact revision cleanup after an interrupted 
   expect(String(vi.mocked(apiFetch).mock.calls[3][0])).toContain("expected_revision=4");
   expect(vi.mocked(apiFetch).mock.calls[3][1]?.method).toBe("DELETE");
 });
+it("shows the plain memory-limit refusal instead of blaming the file (#1350)", async () => {
+  const message = "Seraph can't read documents on this computer. It needs a memory limit that this operating system can't set. This works on Linux.";
+  vi.mocked(apiFetch).mockResolvedValueOnce(response(source)).mockResolvedValueOnce(response({ ...source, revision: 2, state: "uploading" })).mockResolvedValueOnce(response({ ...source, revision: 3, state: "sealed" }))
+    .mockResolvedValueOnce(response({ status: "blocked", reason: "document_memory_limit_unsupported", message, cleanup: "wait_reaped", no_learning: true, provider_contacts: 0 }));
+  render(<DocumentReader {...props} goals={[goal]} />); await upload();
+  fireEvent.click(screen.getByRole("button", { name: "Read cited document evidence" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/malformed|supported replacement/);
+});
 it("does not adopt evidence with a changed source digest", async () => {
   vi.mocked(apiFetch).mockResolvedValueOnce(response(source)).mockResolvedValueOnce(response({ ...source, revision: 2 })).mockResolvedValueOnce(response({ ...source, revision: 3, state: "sealed" })).mockResolvedValueOnce(response({ status: "succeeded", provider_contacts: 0, evidence: { source_digest: "ff".repeat(32), no_learning: true, warnings: [], sections: [] } }));
   render(<DocumentReader {...props} goals={[goal]} />); await upload(); fireEvent.click(screen.getByRole("button", { name: "Read cited document evidence" }));

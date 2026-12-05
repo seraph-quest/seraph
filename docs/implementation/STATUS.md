@@ -1257,6 +1257,15 @@ data-table formulas and objects without literal expression text are unsupported.
 OCR, protected/macro/external-linked sources and general question
 answering are outside this profile; Linux mechanics do not establish native
 macOS execution or model quality.
+Document reading, comparison and building run their parsers only under a hard
+memory limit (`RLIMIT_AS`). macOS cannot set that limit, so on macOS these
+profiles refuse before any private input with the typed reason
+`document_memory_limit_unsupported` and the plain text "Seraph can't read
+documents on this computer. It needs a memory limit that this operating system
+can't set. This works on Linux." There is no unbounded fallback. Their success
+tests are Linux-only and macOS tests assert this refusal
+([#1350](https://github.com/seraph-quest/seraph/issues/1350),
+[#1391](https://github.com/seraph-quest/seraph/issues/1391)).
 
 **Document generation #1011: Planned target, feature-branch implementation.**
 [ADR-031](./decisions/031-bounded-general-documents.md#explicit-operator-authored-generation)

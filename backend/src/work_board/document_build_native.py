@@ -12,6 +12,7 @@ from src.work_board.contracts import WorkBoardOwner
 from src.work_board.general_task import digest
 from src.work_board.repository import BoardError
 from src.work_board.pipelines import now, utc
+from src.work_board.document_read_child import MEMORY_LIMIT_UNSUPPORTED, memory_limit_unsupported_message
 
 _SEAL = object()
 
@@ -930,6 +931,8 @@ async def invoke(principal, job_id, fencing_token, inputs):
                 or packet.get("nonce") != capacity["nonce"] or packet.get("network_denied") is not True
                 or packet.get("profile") != "document-build-renderer.v1"
                 or packet.get("supervisor_pid") != process.pid or type(packet.get("parser_pid")) is not int):
+            if packet.get("reason") == MEMORY_LIMIT_UNSUPPORTED:
+                raise BoardError(MEMORY_LIMIT_UNSUPPORTED, memory_limit_unsupported_message("build"), status_code=409)
             raise BoardError("document_build_profile_changed", "The actual confined renderer self-check failed", status_code=409)
         child_binding = {**capacity, "supervisor_pid": packet["supervisor_pid"], "parser_pid": packet["parser_pid"]}
         async with jobs._session() as db:

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from src.work_board.repository import BoardError
 from src.work_board import document_pairs as sources
 from src.work_board.document_read_parser import canonical, SOURCE_LIMIT, OUTPUT_LIMIT
+from src.work_board.document_read_child import MEMORY_LIMIT_UNSUPPORTED, memory_limit_unsupported_message
 from src.work_board.input_artifacts import _begin_immediate, _metadata_digest
 from src.work_board.input_artifacts import _open_input_artifact_parent, _private_input_file_metadata
 from src.work_board.pipelines import root_binding
@@ -405,6 +406,8 @@ class DocumentService:
                     raise ValueError()
             except (ValueError, TypeError, KeyError):
                 result = {"status": "blocked", "reason": "document_parser_output_invalid", "no_learning": True}
+            if result.get("reason") == MEMORY_LIMIT_UNSUPPORTED:
+                result["message"] = memory_limit_unsupported_message("read")
             return {**result, "cleanup": "wait_reaped", "provider_contacts": 0}
 
     async def read(self, db, owner, request: DocumentReadInput, *, operator=None):

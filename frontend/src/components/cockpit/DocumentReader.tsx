@@ -9,6 +9,7 @@ import {
   type DocumentPreparationTask,
   type DocumentPreparationView,
 } from "../../lib/documentPreparation";
+import { documentReasonText } from "../../lib/documentReasons";
 import type { GoalInfo } from "../../types";
 
 type Format = "pdf" | "docx" | "xlsx" | "csv";
@@ -119,6 +120,8 @@ export function DocumentReader({ goals, ownerPrincipalId, ownerSessionId, onOpen
       const result = await request("/read", "POST", body({ artifact_ref: source.artifact_ref, format: source.format,
         selection: { pages: source.format === "pdf" ? selectedPages : [], sheets: source.format === "xlsx" ? selectedSheets : [] }, page_sheet_limits: { max_pages: 100, max_sheets: 16, max_cells: 100000 } }), { "Content-Type": "application/json" });
       if (!record(result) || result.provider_contacts !== 0) throw Error("Extraction readback is unconfirmed.");
+      const plainReason = documentReasonText(result.reason, "read");
+      if (result.status === "blocked" && result.no_learning === true && plainReason) throw Error(typeof result.message === "string" ? result.message : plainReason);
       if (result.status === "blocked" && result.no_learning === true) throw Error(`Document extraction blocked: ${String(result.reason)}. Inspect the source; unsupported, encrypted or malformed files need a supported replacement. Cleanup: ${String(result.cleanup)}.`);
       if (result.status !== "succeeded" || result.cleanup !== "wait_reaped" || !record(result.evidence) || result.evidence.source_digest !== source.source_digest || result.evidence.no_learning !== true
         || !Array.isArray(result.evidence.sections) || !Array.isArray(result.evidence.warnings)
@@ -177,7 +180,7 @@ export function DocumentReader({ goals, ownerPrincipalId, ownerSessionId, onOpen
     </fieldset>
     {(!source || source.state === "deleted") && <button type="button" disabled={busy || !owned || (!pending.current && (!file || !goal || !ack))} onClick={() => void selectAndUpload()}>{pending.current ? "Reconcile exact source reservation" : "Store selected document"}</button>}
     {source && <>
-      <p role="status">Source {source.state} · {source.reason_code ?? "no active block"} · cleanup {source.cleanup}</p>
+      <p role="status">Source {source.state} · {documentReasonText(source.reason_code, "read") ?? source.reason_code ?? "no active block"} · cleanup {source.cleanup}</p>
       <p className="font-mono break-all">{source.artifact_ref} · revision {source.revision} · SHA-256 {source.source_digest}</p>
       <button type="button" disabled={busy} onClick={() => void inspect()}>Inspect document source</button>
       {source.cleanup === "unknown_writer_retained" && <><p>Cleanup is unknown. The original {source.writer_kind === "upload" ? "upload lease must prove its writer is closed" : "parser must prove it was reaped"}. Capacity remains held until exact positive closure.</p><button type="button" disabled={busy} onClick={() => void reconcile()}>{source.writer_kind === "upload" ? "Reconcile original document upload cleanup" : "Reconcile original document reader cleanup"}</button></>}

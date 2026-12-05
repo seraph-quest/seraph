@@ -183,9 +183,20 @@ describe("Home first run and everyday copy", () => {
   it.each(["degraded", "blocked"] as const)("never says nothing needs you while a source is %s", async (state) => {
     const snapshot = emptySnapshot();
     snapshot.approvals = { items: [], state, source_as_of: null };
-    fetch.mockResolvedValue(response(snapshot));
+    // The section cards render before the first read lands, so finding a card
+    // does not mean Home has loaded: on a slow runner the assertions used to
+    // read the loading cards ("Metadata unavailable"). Hold the response, check
+    // the loading state, then deliver it and wait for Home to finish reading.
+    let deliver!: (value: Response) => void;
+    fetch.mockReturnValueOnce(new Promise<Response>(resolve => { deliver = resolve; }));
     render(<CockpitHome onOpenSection={vi.fn()} />);
-    const approvals = await screen.findByRole("article", { name: "Pending approvals" });
+    const home = screen.getByTestId("cockpit-home");
+    expect(home).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByRole("article", { name: "Nothing waiting" })).not.toBeInTheDocument();
+    deliver(response(snapshot));
+    await waitFor(() => expect(home).toHaveAttribute("aria-busy", "false"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const approvals = screen.getByRole("article", { name: "Pending approvals" });
     expect(approvals).toHaveTextContent(`Metadata ${state}`);
     expect(approvals).toHaveTextContent("absence of rows does not confirm empty work");
     expect(approvals).not.toHaveTextContent("Nothing waiting");

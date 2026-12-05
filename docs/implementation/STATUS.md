@@ -160,7 +160,9 @@ Proof and limits:
   port, and a live change takes effect in the same namespace) runs in CI
   and the Debian 12 image; a local-network entry is proven by its route
   only (no packet is sent to a real LAN host), and an entry opens what the
-  operator chose to every agent command;
+  operator chose to every agent command; Seraph refuses its own, the ingress
+  and the frontend dev-server ports but cannot detect another proxy an
+  operator runs in front of it, so Settings says not to add one;
 - agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
   Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))

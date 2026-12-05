@@ -3156,33 +3156,50 @@ class ProcessRuntimeManager:
         """Bring every live agent network to the operator allow-list now in effect (#1130 slice 3).
 
         Called by the Settings write after a real change of the allow-list (an
-        event, no watcher, no clock). Each network with internet whose pasta
-        was built with another list gets pasta restarted on the launcher
-        thread (where networks are created and launches fork), so a removed
-        entry stops working at once, for open connections too. A network
-        whose restart fails is marked broken and never used again; launches
-        then rebuild it or refuse with ``agent_network_lost``. During a
-        workspace fence nothing is touched: the fence stops every network.
-        """
-        posture = _sandbox_posture()
-        if not posture.isolated:
-            return {"restarted": 0, "failed": 0}
+        event, no watcher, no clock). It runs wholly on the launcher thread,
+        where networks are created and launches fork, and reads the posture
+        (so the saved allow-list) there: applies run in the order they were
+        asked for and each applies the list saved when it runs, so an older
+        list can never be applied after a newer one. Each network with
+        internet whose pasta was built with another list gets pasta restarted:
+        a removed entry stops working at once, for open connections too.
 
+        Fail closed: a network whose restart fails for any reason, and every
+        internet network when the posture cannot be read, loses pasta and is
+        marked broken (``drop_egress``), so no network keeps an older, wider
+        allow-list; launches then rebuild it or refuse with
+        ``agent_network_lost``. During a workspace fence nothing is touched:
+        the fence stops every network.
+        """
         def apply() -> dict[str, int]:
             result = {"restarted": 0, "failed": 0}
             with self._lock:
                 if self._launches_blocked:
                     return result
                 networks = list(self._networks.items())
+            try:
+                posture = _sandbox_posture()
+            except Exception:
+                logger.warning("The sandbox posture could not be read to apply the allow-list; agent networks "
+                               "lose internet until rebuilt", exc_info=True)
+                posture = None
             for key, network in networks:
-                if network.egress != "pasta" or network.allowlist == posture.allowlist or not network.alive():
+                if network.egress != "pasta" or not network.alive():
+                    continue
+                if posture is not None and network.allowlist == posture.allowlist:
                     continue
                 try:
+                    if posture is None or not posture.isolated or posture.egress != "pasta":
+                        raise process_sandbox.AgentNetworkFailed("no internet posture to apply the allow-list to")
                     network.restart_pasta(posture, interrupted=self._network_setup_interrupted(key))
                     result["restarted"] += 1
-                except (process_sandbox.AgentNetworkFailed, OSError):
-                    logger.warning("An agent network could not apply the new allow-list; it is not used again",
-                                   exc_info=True)
+                except Exception:
+                    logger.warning("An agent network could not apply the new allow-list; it loses internet and "
+                                   "is not used again", exc_info=True)
+                    try:
+                        network.drop_egress()
+                    except Exception:
+                        logger.exception("Dropping an agent network's internet failed")
                     result["failed"] += 1
             return result
 

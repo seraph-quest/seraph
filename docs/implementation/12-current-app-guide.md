@@ -2254,8 +2254,12 @@ the agent network `127.0.0.1:<port>` reaches the host's `127.0.0.1:<port>`
 and no other port does, and no agent server can bind that port. A host entry
 is a `/32` route through pasta, more specific than the blocked range. Seraph's
 own listener ports (read from the running backend), `PROD_HOST_BACKEND_PORT`,
-and 80, 443, 2019, 8003 and 8004 are always refused, as are metadata,
-loopback, public and this computer's own addresses as host entries. The
+`LOCAL_BACKEND_PORT`, `LOCAL_FRONTEND_PORT` (passed by `./manage.sh`), and 80,
+443, 2019, 3000, 3001, 5173 (the frontend dev servers proxy `/api` to Seraph),
+8003 and 8004 are always refused, as are metadata, loopback, Tailscale's
+`100.100.100.100`, public and this computer's own addresses as host entries;
+when this computer's addresses cannot be read every host entry is out of
+effect (`host_addresses_unreadable`). The
 entries live in `agent-network-settings.json` in the workspace (optional
 canonical state, read-only to agent tools and the sandbox view; there is no
 agent tool for it), validated again at every read: an unreadable file means no
@@ -2269,8 +2273,10 @@ computer; 192.168.1.50 on your local network (all ports)." A save that really
 changes the list restarts pasta of every live session network at once (a
 removed entry stops working for open connections too; every connection through
 those networks' pasta is reset); a launch also restarts pasta of a network
-built with another list. A failed restart leaves that network unused (rebuilt,
-or `agent_network_lost` while its commands run). `GET`/`PUT
+built with another list. The list is read when the restart runs, so the later
+of two quick saves wins. A failed restart leaves that network without pasta and
+unused (rebuilt, or `agent_network_lost` while its commands run), never on the
+older list. `GET`/`PUT
 /api/settings/agent-network-allowlist` carry the saved and effective entries,
 the inactive ones with reasons, the consent line and the refused ports.
 

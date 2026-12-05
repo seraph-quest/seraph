@@ -1702,7 +1702,13 @@ async def set_agent_network_allowlist(body: AgentNetworkAllowListRequest):
                                                      "message": "The allow-list was not saved."}) from exc
     applied = {"restarted": 0, "failed": 0}
     if changed:
-        applied = await asyncio.to_thread(process_runtime_manager.apply_agent_network_allowlist)
+        try:
+            applied = await asyncio.to_thread(process_runtime_manager.apply_agent_network_allowlist)
+        except Exception:
+            # The list is saved; every launch also checks it (a stale network
+            # has pasta restarted before use), so report rather than hide it.
+            logger.exception("Applying the agent-network allow-list to live networks failed")
+            applied = {"restarted": 0, "failed": 0, "error": "apply_failed"}
     payload = await asyncio.to_thread(_agent_network_allowlist_payload)
     return {**payload, "changed": changed, "applied": applied}
 

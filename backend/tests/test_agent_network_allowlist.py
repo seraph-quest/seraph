@@ -77,6 +77,54 @@ def test_an_entry_naming_seraphs_port_is_refused_by_the_settings_validator(allow
     assert not allowlist_store.settings_path().exists()
 
 
+def test_frontend_dev_server_ports_that_proxy_to_seraph_are_refused(allowlist_workspace, monkeypatch):
+    """#1426 review: the Vite dev server proxies /api and /ws to the backend (X-Forwarded-For from
+    127.0.0.1), so its ports would let an agent act as the operator and rewrite this very list:
+    3001 (./manage.sh local), 5173 (Vite's default), 3000 (the dev compose port) and the frontend
+    port manage.sh passes to the backend are refused like the backend's own."""
+    for port in (3000, 3001, 5173):
+        assert port in allowlist_store.RESERVED_PORTS
+        with pytest.raises(allowlist_store.AllowListInvalid) as refused:
+            allowlist_store.parse_entries([_tcp(port)])
+        assert refused.value.reason == "seraph_port"
+    monkeypatch.setenv("LOCAL_FRONTEND_PORT", "13001")
+    with pytest.raises(allowlist_store.AllowListInvalid, match="Seraph's own"):
+        allowlist_store.parse_entries([_udp(13001)])
+
+
+def test_manage_sh_passes_the_local_ports_to_the_backend():
+    """manage.sh sets LOCAL_FRONTEND_PORT's default after ``set +a`` (not exported), so the local
+    backend launch passes both ports explicitly for the refusal above."""
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[2] / "manage.sh").read_text()
+    assert 'LOCAL_BACKEND_PORT="$6" LOCAL_FRONTEND_PORT="$7"' in script
+    assert '"$LOCAL_DEFAULT_MODEL" "$LOCAL_BACKEND_PORT" "$LOCAL_FRONTEND_PORT" </dev/null' in script
+
+
+def test_unreadable_host_addresses_make_every_lan_entry_inactive(allowlist_workspace, monkeypatch):
+    """#1426 review: without this computer's own addresses no LAN host can be shown not to be this
+    computer (it would reach 0.0.0.0 listeners, Seraph's included): every LAN entry is out of
+    effect with a visible reason, and a new one cannot be saved; port entries are unaffected."""
+    allowlist_store.write([_tcp(11434), _lan("192.168.77.7")])
+
+    def unreadable():
+        raise OSError("fib_trie unreadable")
+
+    with monkeypatch.context() as on_linux:
+        on_linux.setattr(allowlist_store, "sys", type("Linux", (), {"platform": "linux"}))
+        on_linux.setattr(allowlist_store, "local_networks", unreadable)
+        assert allowlist_store._host_networks() is None  # unreadable, not "no addresses"
+    monkeypatch.setattr(allowlist_store, "_host_networks", lambda: None)
+    state = allowlist_store.state()
+    assert state.effective == AllowList((11434,))
+    assert state.inactive == ({"entry": _lan("192.168.77.7"), "reason": "host_addresses_unreadable"},)
+    with pytest.raises(allowlist_store.AllowListInvalid) as refused:
+        allowlist_store.write([_lan("192.168.77.8")])
+    assert refused.value.reason == "host_addresses_unreadable"
+    assert allowlist_store.write([_tcp(11434)])[0] == AllowList((11434,))
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="this process's listeners are read from /proc")
 def test_the_port_this_backend_listens_on_is_refused_whatever_it_is():
     """#1130 test 9, live: a port this process listens on (the backend's own listener) is refused."""
@@ -97,6 +145,7 @@ def test_the_port_this_backend_listens_on_is_refused_whatever_it_is():
     (_lan("127.0.0.1"), "address_loopback"),
     (_lan("8.8.8.8"), "address_not_local"),
     (_lan("192.0.2.1"), "address_reserved"),
+    (_lan("100.100.100.100"), "address_reserved"),  # Tailscale's local service on this computer
     (_lan("192.168.1.0/24"), "address_invalid"),
     (_lan("printer.lan"), "address_invalid"),
     (_lan("fd00::1"), "address_invalid"),
@@ -338,6 +387,103 @@ def test_a_settings_change_restarts_only_live_internet_networks_built_with_anoth
         process_runtime_manager._networks.clear()
 
 
+def test_applies_run_in_order_and_each_applies_the_list_saved_when_it_runs(allowlist_workspace, monkeypatch):
+    """#1426 review: two quick saves never leave the older list applied. The posture is read on the
+    launcher thread inside the apply, so an apply queued before a newer save applies the newer list.
+    Gated on events: the launcher is held, the first apply is queued, then the second save lands."""
+    import threading
+
+    from tests.test_process_isolation import _FakeNetwork
+
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture",
+                        lambda: process_tools_module._with_operator_allowlist(_posture()))
+    network = _FakeNetwork("session")
+    network.egress = "pasta"
+    process_runtime_manager._networks["a"] = network
+    launcher = process_tools_module._launcher
+    held, release, queued = threading.Event(), threading.Event(), threading.Event()
+    real_queue = launcher._queue
+
+    class _Watched:  # the same queue; a put also signals that the apply is queued
+        def put(self, item):
+            real_queue.put(item)
+            queued.set()
+
+        def get(self):
+            return real_queue.get()
+
+    holder = threading.Thread(target=lambda: launcher.run(lambda: (held.set(), release.wait())))
+    holder.start()
+    try:
+        assert held.wait(60), "liveness watchdog: the launcher never ran the holder"
+        allowlist_store.write([_tcp(11434)])  # save A
+        monkeypatch.setattr(launcher, "_queue", _Watched())
+        outcome: dict = {}
+        first = threading.Thread(target=lambda: outcome.update(
+            first=process_runtime_manager.apply_agent_network_allowlist()))
+        first.start()
+        assert queued.wait(60), "liveness watchdog: the first apply was never queued"
+        allowlist_store.write([_tcp(5432)])  # save B, while A's apply waits
+        release.set()
+        first.join(60)
+        assert outcome["first"] == {"restarted": 1, "failed": 0}
+        assert network.restarts == [AllowList((5432,))]  # B, never A
+        assert process_runtime_manager.apply_agent_network_allowlist() == {"restarted": 0, "failed": 0}
+    finally:
+        release.set()
+        holder.join(60)
+        process_runtime_manager._networks.clear()
+
+
+def test_a_change_that_cannot_be_applied_leaves_no_network_on_the_wider_list(allowlist_workspace, monkeypatch):
+    """#1426 review: any failure (not only AgentNetworkFailed/OSError), and a posture that cannot be
+    read, drops the network's pasta and marks it broken; nothing keeps the older, wider list."""
+    from tests.test_process_isolation import _FakeNetwork
+
+    class _Failing(_FakeNetwork):
+        def __init__(self, name, error):
+            super().__init__(name)
+            self.egress, self.error, self.dropped = "pasta", error, 0
+
+        def restart_pasta(self, posture, *, interrupted=None):
+            raise self.error
+
+        def drop_egress(self):
+            self.dropped += 1
+
+    wide = AllowList((11434, 5432))
+    posture = _posture(allowlist=AllowList((11434,)))
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: posture)
+    odd, failed = _Failing("odd", RuntimeError("unexpected")), _Failing("failed", OSError("pasta"))
+    for network in (odd, failed):
+        network.allowlist = wide
+    process_runtime_manager._networks.update({"a": odd, "b": failed})
+    try:
+        assert process_runtime_manager.apply_agent_network_allowlist() == {"restarted": 0, "failed": 2}
+        assert odd.dropped == failed.dropped == 1
+
+        def broken_posture():
+            raise RuntimeError("probe raised")
+
+        monkeypatch.setattr(process_tools_module, "_sandbox_posture", broken_posture)
+        healthy = _FakeNetwork("healthy")
+        healthy.egress, healthy.allowlist = "pasta", wide
+        healthy.dropped = 0
+        healthy.drop_egress = lambda: setattr(healthy, "dropped", healthy.dropped + 1)
+        process_runtime_manager._networks.clear()
+        process_runtime_manager._networks["c"] = healthy
+        assert process_runtime_manager.apply_agent_network_allowlist() == {"restarted": 0, "failed": 1}
+        assert healthy.dropped == 1 and healthy.restarts == []
+    finally:
+        process_runtime_manager._networks.clear()
+
+
+def test_dropping_egress_kills_pasta_and_retires_the_network():
+    network = _RestartingNetwork()
+    network.drop_egress()
+    assert network.old.killed is True and network.broken is True
+
+
 # --------------------------------------------------------------- Settings API
 
 @pytest.mark.asyncio
@@ -353,6 +499,9 @@ async def test_the_allowlist_round_trips_through_settings_and_refuses_seraphs_po
     refused = await client.put("/api/settings/agent-network-allowlist", json={"entries": [_tcp(8004)]})
     assert refused.status_code == 422
     assert refused.json()["detail"]["reason"] == "seraph_port" and refused.json()["detail"]["entry"] == 0
+    for port in (3001, 5173):  # the dev servers proxy /api to Seraph
+        proxied = await client.put("/api/settings/agent-network-allowlist", json={"entries": [_tcp(port)]})
+        assert proxied.status_code == 422 and proxied.json()["detail"]["reason"] == "seraph_port"
     assert not allowlist_store.settings_path().exists() and applied == []
 
     saved = await client.put("/api/settings/agent-network-allowlist",

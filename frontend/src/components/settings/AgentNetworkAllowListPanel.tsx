@@ -24,6 +24,7 @@ const ENDPOINT = "/api/settings/agent-network-allowlist";
 const INACTIVE_REASONS: Record<string, string> = {
   seraph_port: "it is one of Seraph's own ports",
   address_this_computer: "this address now belongs to this computer",
+  host_addresses_unreadable: "this computer's own addresses could not be read, so no local-network host is trusted",
 };
 
 function recordOf(value: unknown): Record<string, unknown> | null {
@@ -179,7 +180,8 @@ export function AgentNetworkAllowListPanel() {
       <div className="mb-1 text-retro-text/50">
         Agent commands run in a private network: they cannot reach Seraph, other services on this computer or your
         local network. Add only a service you want every agent command to use. A local-network host opens all of its
-        ports. Seraph's own ports are always refused. A change asks for new approvals and applies to running agent
+        ports. Seraph's own ports and its dev-server and ingress ports are always refused; never add another port
+        that forwards to Seraph. A change asks for new approvals and applies to running agent
         networks at once (their open connections are reset).
       </div>
       {status?.error_code && (

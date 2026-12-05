@@ -1721,6 +1721,25 @@ class AgentNetwork:
         return [line.strip() for line in text.splitlines()
                 if line.strip() and not (line.startswith("Failed to send") and "syslog" in line)]
 
+    def drop_egress(self) -> None:
+        """Kill and reap this network's pasta and mark it broken (#1130 slice 3 review).
+
+        Used when an allow-list change cannot be applied to this network: it
+        then keeps no path out at all (no internet, no allow-listed service)
+        instead of an older, wider allow-list, and is never used again
+        (rebuilt when idle, ``agent_network_lost`` while its commands run).
+        """
+        self.broken = True
+        if self.pasta is not None:
+            try:
+                if self.pasta.poll() is None:
+                    self.pasta.kill()
+                self.pasta.wait()
+            except OSError:
+                pass
+        _close_quietly(self.pasta_pidfd, self.pasta_stderr_fd)
+        self.pasta_pidfd = self.pasta_stderr_fd = None
+
     def alive(self) -> bool:
         """Whether the anchor (and pasta, in internet mode) still runs: seen at a launch, no watcher, no clock."""
         return (not self.stopped and not self.broken and self.anchor.poll() is None and not _readable(self.pidfd)

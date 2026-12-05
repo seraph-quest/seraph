@@ -39,14 +39,25 @@ SETTINGS_FILE = "agent-network-settings.json"
 SETTINGS_UNREADABLE = "agent_network_allowlist_unreadable"
 INVALID = "agent_network_allowlist_invalid"
 _MAX_SETTINGS_BYTES = 16_384
-# Seraph's own listener ports are always refused, so a loopback entry can
+# Every port that reaches Seraph is always refused, so a loopback entry can
 # never hand an agent the operator authority that local requests get (no-login
-# mode). Besides the ports this process listens on right now: the default
-# development and native production backend ports, and the common loopback
-# HTTPS-ingress ports (an ingress forwards to Seraph from 127.0.0.1; 2019 is
-# Caddy's admin API). The environment's configured backend ports are added.
-RESERVED_PORTS = frozenset({80, 443, 2019, 8003, 8004})
-_PORT_ENVIRONMENT = ("PROD_HOST_BACKEND_PORT", "LOCAL_BACKEND_PORT")
+# mode), nor let it rewrite this very list through Settings. Besides the ports
+# this process listens on right now:
+# - the default backend ports: 8003 (native production), 8004 (development);
+# - the frontend dev servers, which proxy /api and /ws to the backend with
+#   X-Forwarded-For from 127.0.0.1: 3001 (./manage.sh local), 5173 (Vite's
+#   default) and 3000 (the dev compose file's published port);
+# - the common loopback HTTPS-ingress ports, which forward to Seraph from
+#   127.0.0.1 (80, 443; 2019 is Caddy's admin API).
+# The configured ports are added from the backend's environment: manage.sh
+# passes LOCAL_BACKEND_PORT and LOCAL_FRONTEND_PORT to the local backend and
+# PROD_HOST_BACKEND_PORT to the native production backend. A proxy to Seraph
+# on any other port is not knowable here: the Settings page says so.
+RESERVED_PORTS = frozenset({80, 443, 2019, 3000, 3001, 5173, 8003, 8004})
+_PORT_ENVIRONMENT = ("PROD_HOST_BACKEND_PORT", "LOCAL_BACKEND_PORT", "LOCAL_FRONTEND_PORT")
+# Tailscale's local service (MagicDNS and its API) inside 100.64/10: never a LAN host.
+TAILSCALE_SERVICE = ipaddress.IPv4Address("100.100.100.100")
+HOST_ADDRESSES_UNREADABLE = "host_addresses_unreadable"
 _LAN_RANGES = tuple(ipaddress.IPv4Network(item) for item in ALLOWLIST_LAN_RANGES)
 _PASTA_SUBNET = ipaddress.IPv4Network(f"{PASTA_ADDRESS}/24", strict=False)
 _lock = threading.Lock()
@@ -129,7 +140,7 @@ def _port(value: Any, index: int) -> int:
     return value
 
 
-def _lan_host(value: Any, index: int, host_networks: Iterable[str]) -> str:
+def _lan_host(value: Any, index: int, host_networks: Iterable[str] | None) -> str:
     if not isinstance(value, str):
         raise AllowListInvalid("address_invalid", "a local-network entry is one IPv4 address", index)
     try:
@@ -145,22 +156,33 @@ def _lan_host(value: Any, index: int, host_networks: Iterable[str]) -> str:
                                "metadata) can never be allowed", index)
     if address in _PASTA_SUBNET:
         raise AllowListInvalid("address_reserved", "192.0.2.0/24 is the agent network's own subnet", index)
+    if address == TAILSCALE_SERVICE:
+        raise AllowListInvalid("address_reserved", "100.100.100.100 is Tailscale's local service on this "
+                               "computer and can never be allowed", index)
     if not any(address in network for network in _LAN_RANGES):
         raise AllowListInvalid("address_not_local", "only private (10/8, 172.16/12, 192.168/16) and CGNAT "
                                "(100.64/10) hosts can be allowed; public addresses already need no entry", index)
+    if host_networks is None:
+        raise AllowListInvalid(HOST_ADDRESSES_UNREADABLE, "this computer's own addresses could not be read, so "
+                               "a local-network host cannot be checked; try again", index)
     if any(address in ipaddress.IPv4Network(network) for network in host_networks):
         raise AllowListInvalid("address_this_computer", "this address belongs to this computer, so it would "
                                "reach Seraph itself; add a port entry for the one service instead", index)
     return str(address)
 
 
-def _host_networks() -> tuple[str, ...]:
+def _host_networks() -> tuple[str, ...] | None:
+    """This computer's own addresses, or None when they cannot be read (then no LAN host is trusted).
+
+    Off Linux there is no agent network at all (the tools are blocked), so
+    there is nothing to compare against.
+    """
     if sys.platform != "linux":
         return ()
     try:
         return local_networks()
-    except OSError:
-        return ()
+    except (OSError, ValueError):
+        return None
 
 
 def parse_entries(entries: Any, *, refused_ports: Iterable[int] | None = None,
@@ -178,7 +200,7 @@ def parse_entries(entries: Any, *, refused_ports: Iterable[int] | None = None,
     if len(entries) > ALLOWLIST_MAX_ENTRIES:
         raise AllowListInvalid("too_many_entries", f"at most {ALLOWLIST_MAX_ENTRIES} entries")
     refused = seraph_ports() if refused_ports is None else frozenset(refused_ports)
-    hosts = tuple(_host_networks() if host_networks is None else host_networks)
+    hosts = _host_networks() if host_networks is None else tuple(host_networks)
     tcp: list[int] = []
     udp: list[int] = []
     lan: list[str] = []
@@ -250,7 +272,8 @@ def state() -> AllowListState:
     """The saved entries and those in effect now (Seraph's ports and this computer's addresses re-read)."""
     configured, error = read_configured()
     refused = seraph_ports()
-    hosts = [ipaddress.IPv4Network(network) for network in _host_networks()]
+    readable = _host_networks()
+    hosts = None if readable is None else [ipaddress.IPv4Network(network) for network in readable]
     inactive: list[dict] = []
     tcp, udp, lan = [], [], []
     for protocol, ports, kept in (("tcp", configured.tcp_ports, tcp), ("udp", configured.udp_ports, udp)):
@@ -261,7 +284,12 @@ def state() -> AllowListState:
             else:
                 kept.append(port)
     for host in configured.lan_hosts:
-        if any(ipaddress.IPv4Address(host) in network for network in hosts):
+        if hosts is None:
+            # Fail closed: without this computer's addresses no host can be
+            # shown not to be this computer (it would reach Seraph itself).
+            inactive.append({"entry": {"kind": "local_network", "address": host},
+                             "reason": HOST_ADDRESSES_UNREADABLE})
+        elif any(ipaddress.IPv4Address(host) in network for network in hosts):
             inactive.append({"entry": {"kind": "local_network", "address": host}, "reason": "address_this_computer"})
         else:
             lan.append(host)

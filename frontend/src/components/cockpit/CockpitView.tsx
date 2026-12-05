@@ -13894,6 +13894,12 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       setOperatorStatus("Approval decision locked until the backend owner, scope, and expiry are current.");
       return;
     }
+    if (approval.tool_name === "connector.send" && decision === "approve") {
+      // #1309: a connector send is approved only where its exact message is shown (Settings → Accounts).
+      setApprovalState((current) => ({ ...current, [approval.id]: "read the exact message in Accounts first" }));
+      openSettingsSection("connectors");
+      return;
+    }
     setApprovalState((current) => ({ ...current, [approval.id]: "saving" }));
 
     try {

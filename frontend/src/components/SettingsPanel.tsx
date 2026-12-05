@@ -21,6 +21,7 @@ import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfile
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
 import { GitHubActivityPanel } from "./settings/GitHubActivityPanel";
+import { ConnectorAccounts } from "./settings/ConnectorAccounts";
 import { MoltbookConnectionPanel } from "./settings/MoltbookConnectionPanel";
 import { ForgejoTitlePanel } from "./settings/ForgejoTitlePanel";
 import { RepoSandboxPanel } from "./settings/RepoSandboxPanel";
@@ -862,6 +863,9 @@ export function SettingsPanel() {
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
             />
+          </SettingsGroup>
+          <SettingsGroup anchor="connectors">
+            <ConnectorAccounts />
           </SettingsGroup>
           <SettingsGroup anchor="native" title="Native">
             <DaemonStatus />

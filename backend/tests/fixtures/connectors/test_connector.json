@@ -65,7 +65,8 @@
       "approval": "exact",
       "at_most_once": true,
       "readback": "test.message.observe",
-      "payload_fields": ["channel", "thread_ts", "text"]
+      "payload_fields": ["channel", "thread_ts", "text"],
+      "target_fields": ["channel"]
     }
   ]
 }

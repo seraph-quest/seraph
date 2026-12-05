@@ -34,6 +34,8 @@ export type SettingsSectionId =
   | "mail"
   | "github"
   | "moltbook"
+  /** #1309: SDK connectors (one generic card each). */
+  | "connectors"
   | "forgejo"
   | "skills"
   | "discover"
@@ -69,6 +71,7 @@ export const SETTINGS_SECTION_TARGETS: Readonly<Record<SettingsSectionId, Settin
   github: { tab: "accounts", anchor: "github" },
   forgejo: { tab: "accounts", anchor: "forgejo" },
   moltbook: { tab: "accounts", anchor: "moltbook" },
+  connectors: { tab: "accounts", anchor: "connectors" },
   native: { tab: "accounts", anchor: "native" },
   automation: { tab: "automation" },
   workflows: { tab: "automation", anchor: "workflows" },

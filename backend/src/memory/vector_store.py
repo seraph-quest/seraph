@@ -131,6 +131,11 @@ def _get_or_create_table(*, metadata: EmbeddingMetadata | None = None):
         metadata = _active_embedding_metadata()
     db = _get_db()
     table_name = _table_name(metadata)
+    # Opening an existing table is a read: recall must not wait behind a
+    # purge rewrite or an add holding the write lock (#1421). Only creation
+    # takes the lock, and rechecks under it.
+    if table_name in db.table_names():
+        return db.open_table(table_name)
     with _write_lock:
         if table_name in db.table_names():
             return db.open_table(table_name)

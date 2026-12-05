@@ -13,7 +13,7 @@ from src.db.models import InferenceCostReservation as Row, InferenceAccountingOw
 from src.work_board.general_task import digest
 from src.workflows.inference_accounting import InferenceAccountingError, _operation_payload, _ledger_digest
 from src.workflows.inference_group_lookup import (classify_group_lookup, group_reservation_rows,
-    assert_group_lookup, INDEX_NAME)
+    assert_group_lookup, scoped_reservation_rows, INDEX_NAME)
 from tests.test_general_task_specialist_accounting import group as original_group, entry as specialist_entry
 from tests.test_inference_accounting import accounting_db, setup_configuration, request
 from tests.test_general_task_persistence import task_runtime
@@ -218,6 +218,76 @@ async def test_indexed_inventory_blocks_ambiguity_and_keeps_unknown_released(tmp
                 group_digest=digest(group.model_dump(mode="json")), original_root_id=group.owner_session_id,
                 original_deadline_at=group.original_deadline_at)
             assert [row.state for row in selected] == ["unknown", "released"]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scoped_reservation_rows_match_the_full_table_read_without_loading_it(tmp_path, monkeypatch):
+    """#1114/#1121: the bounded reader returns exactly the full-table rows, in table order."""
+    from src.workflows import inference_ledger
+    group = original_group()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rows.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    statements = []
+    event.listen(engine.sync_engine, "before_cursor_execute",
+        lambda conn, cursor, statement, parameters, context, many: statements.append(statement))
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        # Inserted out of operation_id order: the full-table read is in table order.
+        members = [reservation(group, ordinal) for ordinal in (3, 1, 2)]
+        for row in members:
+            row.group_lookup_key = classify_group_lookup(row)
+        unrelated = []
+        for ordinal in range(30, 60):
+            row = reservation(group, ordinal, evidence='[{"kind":"reservation"}]')
+            row.group_lookup_key = "none"
+            unrelated.append(row)
+        unrelated[5].job_id = "repository-root"
+        unrelated[9].job_id = "repository-root"
+        db.add_all([members[0], unrelated[9], members[1], *unrelated, members[2]])
+        await db.commit()
+        full = list((await db.execute(select(Row))).scalars())
+
+        def oracle(*, with_group, job_ids=(), operation_ids=()):
+            return [row.operation_id for row in full
+                if (with_group and classify_group_lookup(row) == "g:" + group.group_id)
+                or row.job_id in job_ids or row.operation_id in operation_ids]
+
+        # The in-helper full-table oracle is off here so only the bounded SQL is measured.
+        monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+        cases = [
+            ({"group": group}, oracle(with_group=True)),
+            ({"group": group, "job_ids": ("repository-root",)},
+             oracle(with_group=True, job_ids=("repository-root",))),
+            ({"job_ids": ("repository-root",), "operation_ids": (unrelated[20].operation_id,)},
+             oracle(with_group=False, job_ids=("repository-root",), operation_ids=(unrelated[20].operation_id,))),
+            ({"job_ids": ("absent",)}, []),
+        ]
+        for kwargs, expected in cases:
+            statements.clear()
+            assert [row.operation_id for row in await scoped_reservation_rows(db, **kwargs)] == expected
+            selects = [statement for statement in statements if statement.startswith("SELECT")]
+            # Every read is filtered: none loads the whole table.
+            assert selects and all("WHERE" in statement for statement in selects), selects
+        assert len(oracle(with_group=True)) == 3
+        assert len(oracle(with_group=True, job_ids=("repository-root",))) == 5
+
+        # The test-only shadow oracle catches a key that drifted from its evidence.
+        monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", True)
+        assert [row.operation_id for row in await scoped_reservation_rows(db, group=group)] == oracle(with_group=True)
+        members[1].group_lookup_key = "none"
+        await db.commit()
+        with pytest.raises(AssertionError, match="scoped reservation read drift"):
+            await scoped_reservation_rows(db, group=group)
+        # A NULL or invalid key anywhere blocks a group read, as the writer's lookup does.
+        for blocker in (None, "invalid"):
+            members[1].group_lookup_key = blocker
+            await db.commit()
+            with pytest.raises(InferenceAccountingError, match="lookup_invalid"):
+                await scoped_reservation_rows(db, group=group)
+            # A job-only read needs no group key.
+            assert [row.operation_id for row in await scoped_reservation_rows(db, job_ids=("repository-root",))] == \
+                oracle(with_group=False, job_ids=("repository-root",))
     await engine.dispose()
 
 

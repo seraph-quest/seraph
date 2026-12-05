@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -714,8 +714,12 @@ class DurableInferenceBrokerMixin:
         if request.runtime_path == "near_text_native":
             raise InferenceAccountingError("near_async_nonstreaming_required")
         if not self.durable_accounting:
-            async for item in super().stream(request, operation, **kwargs):
-                yield item
+            # aclosing: a consumer that stops early closes the broker stream
+            # now, so its lease releases before this generator's aclose()
+            # returns rather than when the collector finalizes it (#1245).
+            async with aclosing(super().stream(request, operation, **kwargs)) as inner:
+                async for item in inner:
+                    yield item
             return
         handle = await self._prepare_accounting(request)
         usage: dict[str, object] = {}
@@ -733,16 +737,27 @@ class DurableInferenceBrokerMixin:
 
         async def callback():
             await self._contact_accounting(handle)
-            async for item in operation():
-                capture_inference_usage(item)
-                assert_current_inference_policy()
-                yield item
+            provider_stream = operation()
+            try:
+                async for item in provider_stream:
+                    capture_inference_usage(item)
+                    assert_current_inference_policy()
+                    yield item
+            finally:
+                # Close the provider iterator with this callback (#1245); an
+                # iterator without aclose() has nothing to finalize.
+                close = getattr(provider_stream, "aclose", None)
+                if callable(close):
+                    await close()
             settlement_context.answered = True
 
         try:
             self._restore_order(handle)
-            async for item in super().stream(handle.request, callback, **kwargs):
-                yield item
+            # The inner broker stream closes (releasing its lease) before the
+            # settlement below runs, also when the consumer stops early.
+            async with aclosing(super().stream(handle.request, callback, **kwargs)) as inner:
+                async for item in inner:
+                    yield item
             settlement = await self._settlement_after_release(settlement_context)
             completed = True
             if not settlement["result_adoption_allowed"]:

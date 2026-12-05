@@ -15,7 +15,12 @@
 # config defect (for example after a Playwright upgrade), in
 # $SERAPH_CI_CONFIG_FILE. This script has no retry loop of its own; the only
 # retries are the ones Playwright's downloader makes internally. A restored
-# cache that fails its checksum is discarded and installed once from scratch.
+# cache that fails its checksum is discarded and installed once from scratch;
+# the action then saves the fresh install under a new key (#1297).
+#
+# The checksum manifest travels inside the same cache entry as the browser, so
+# it detects a corrupt or truncated entry. It is not a defence against a
+# malicious writer of the cache, who could rewrite the manifest as well.
 set -euo pipefail
 
 infra_file="${SERAPH_CI_INFRA_FILE:?}"
@@ -32,25 +37,46 @@ config() {
 }
 
 browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
-# Written into the cached directory on a miss, so it travels with the cache.
+# Written into the cached directory after a fresh install, so it travels with
+# the cache entry.
 manifest_name="seraph-chromium.sha256"
+# Relative to $browsers, as the manifest records them.
+relative_executables() {
+  (cd "$browsers" && find . -maxdepth 3 -type f \( -name chrome -o -name chrome-headless-shell \) | sort)
+}
 find_executables() {
   find "$browsers" -maxdepth 3 -type f \( -name chrome -o -name chrome-headless-shell \) | sort
+}
+# A usable manifest lists exactly the executables on disk, among them both a
+# chrome and a chrome-headless-shell, and every checksum matches. A manifest
+# truncated to one entry, or one missing a file that is present, fails.
+manifest_verifies() {
+  [ -f "$browsers/$manifest_name" ] || return 1
+  local listed present
+  listed="$(awk '{print $2}' "$browsers/$manifest_name" | sort)"
+  present="$(relative_executables)"
+  [ -n "$listed" ] && [ "$listed" = "$present" ] || return 1
+  grep -q '/chrome$' <<< "$listed" && grep -q '/chrome-headless-shell$' <<< "$listed" || return 1
+  (cd "$browsers" && sha256sum --check --strict --quiet "$manifest_name")
 }
 
 # 1. Browser build. A restored cache must match the checksums recorded when
 #    it was saved; otherwise it is discarded and installed fresh (once).
 fresh_install=true
-if [ "${PLAYWRIGHT_CACHE_HIT:-}" = "true" ]; then
-  if (cd "$browsers" && sha256sum --check --strict --quiet "$manifest_name"); then
-    echo "Playwright browsers restored from cache; checksums match $manifest_name"
+if [ -n "${PLAYWRIGHT_CACHE_MATCHED_KEY:-}" ]; then
+  if manifest_verifies; then
+    echo "Playwright browsers restored from $PLAYWRIGHT_CACHE_MATCHED_KEY; both executables match $manifest_name"
     fresh_install=false
   else
-    echo "::warning::Restored Playwright cache failed its checksum check; discarding it and installing fresh"
+    echo "::warning::Restored Playwright cache $PLAYWRIGHT_CACHE_MATCHED_KEY failed its manifest check; discarding it, installing fresh and saving under a new key"
     rm -rf "${browsers:?}"
   fi
 else
   echo "Playwright browser cache miss: downloading from the Playwright CDN"
+fi
+# Read by the action's save step: only a fresh install is saved.
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "fresh-install=$fresh_install" >> "$GITHUB_OUTPUT"
 fi
 timeout 300 uv run playwright install chromium \
   || infra "Playwright Chromium download failed or timed out (exit $?)"
@@ -106,7 +132,8 @@ for executable in "${executables[@]}"; do echo "verified: $executable"; done
 
 # 4. After a fresh install, record the checksums the next restore verifies.
 if [ "$fresh_install" = true ]; then
-  (cd "$browsers" && find . -maxdepth 3 -type f \( -name chrome -o -name chrome-headless-shell \) | sort | xargs sha256sum > "$manifest_name")
+  (cd "$browsers" && relative_executables | xargs sha256sum > "$manifest_name")
+  manifest_verifies || config "the recorded $manifest_name does not list both Chromium executables"
   echo "recorded checksums for the cache:"
   cat "$browsers/$manifest_name"
 fi

@@ -76,6 +76,46 @@ async def test_screenshot_folder_ingest_job_uses_configured_limit(async_db, tmp_
         assert len(result.scalars().all()) == 12
 
 
+@pytest.mark.asyncio
+async def test_legacy_capture_settings_do_not_affect_folder_ingest_or_duplicates(async_db, tmp_path, monkeypatch):
+    """#664: the deprecated capture fields never limit or archive folder ingestion."""
+    from src.scheduler.jobs.screenshot_folder_ingest import run_screenshot_folder_ingest
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "screen-analysis-settings.json").write_text(
+        json.dumps(
+            {
+                "preserve_captures": True,
+                "archive_dir": str(tmp_path / "legacy-archive"),
+                "min_seconds_between_captures": 86_400,
+                "max_daily_captures": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.workspace_dir", str(workspace))
+    root = tmp_path / "screenshots"
+    for index in range(3):
+        _write_screenshot(root, f"legacy-{index}.png")
+    monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(root))
+    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_enabled", True)
+    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_limit", 20)
+
+    await run_screenshot_folder_ingest()
+    # A second pass over the same images is deduplicated as before.
+    await run_screenshot_folder_ingest()
+
+    async with async_db() as db:
+        result = await db.execute(select(ScreenObservation))
+        assert sorted(row.window_title for row in result.scalars().all()) == [
+            "legacy-0.png",
+            "legacy-1.png",
+            "legacy-2.png",
+        ]
+    assert not (tmp_path / "legacy-archive").exists()
+
+
 def _write_screenshot(root: Path, name: str) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     image = root / name

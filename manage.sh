@@ -775,7 +775,8 @@ function host_backend_env() {
         "LLM_LOG_DIR=$logs_path"
         "SERAPH_WORKSPACE_LIFECYCLE_PATH=${SERAPH_WORKSPACE_LIFECYCLE_PATH:-}"
         "SERAPH_PRODUCTION_BIND_IDENTITY=${SERAPH_PRODUCTION_BIND_IDENTITY:-}"
-        # Retired-route pins, kept identical to Compose (ADR-035; #1398).
+        # Retired-route lock, identical to Compose (ADR-035; #1398): OpenRouter is
+        # never contacted; these keep its retained settings at their strict defaults.
         "LLM_API_BASE=https://openrouter.ai/api/v1"
         "OPENROUTER_PROVIDER_ONLY=true"
         "OPENROUTER_ALLOW_FALLBACKS=false"

@@ -438,28 +438,44 @@ def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
 
 async def _probe_node_version(node: Path) -> bytes:
     """Run ``node --version`` as an asyncio child; kill and reap it on any early exit."""
+    # The spawn is shielded: a start cancelled while the child is being created
+    # still gets its handle, so the child is killed and reaped, never lost.
+    spawn = asyncio.ensure_future(asyncio.create_subprocess_exec(
+        str(node), "--version", env=CHILD_ENV, close_fds=True, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL))
     try:
-        process = await asyncio.create_subprocess_exec(
-            str(node), "--version", env=CHILD_ENV, close_fds=True, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        process = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        try:
+            process = await spawn
+        except OSError:
+            raise asyncio.CancelledError() from None
+        await _reap_probe(process)
+        raise
     except OSError as exc:
         raise CompositionBlocked("node_unavailable") from exc
     try:
         stdout, _ = await get_clock().wait_for(process.communicate(), NODE_PROBE_LIVENESS_SECONDS)
     except BaseException as exc:
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        # Reap even while cancelled, so no probe child outlives its caller.
-        await asyncio.shield(process.wait())
+        await _reap_probe(process)
         if isinstance(exc, TimeoutError):
             raise CompositionBlocked("node_probe_unresponsive") from exc
         raise
     if process.returncode != 0:
         raise CompositionBlocked("node_unavailable")
     return stdout
+
+
+async def _reap_probe(process: asyncio.subprocess.Process) -> None:
+    """Kill the probe child, reap it and drain its pipe, so no transport outlives the probe."""
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    # Shielded so a second cancellation cannot leave the child or its pipe behind;
+    # communicate() reads stdout to EOF and waits for exit, which closes the transport.
+    await asyncio.shield(process.communicate())
 
 
 async def reviewed_node_async(node_path: Path | None = None) -> tuple[Path, str]:

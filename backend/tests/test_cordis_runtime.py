@@ -430,6 +430,10 @@ class ActualHostTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         async def delayed_return(*args, **kwargs):
             process = await original(*args, **kwargs)
+            if args[1:] == ("--version",):
+                # The #1424 Node version probe; its own mid-spawn cancellation is
+                # covered in test_node_probe_1424.py. This test gates the host child.
+                return process
             created.set()
             await release.wait()
             return process

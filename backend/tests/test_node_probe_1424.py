@@ -115,3 +115,30 @@ async def test_cancelling_the_probe_kills_and_reaps_its_child(slow_node, fake_cl
     with pytest.raises(asyncio.CancelledError):
         await probe
     assert _reaped(pid)
+
+
+@pytest.mark.asyncio
+async def test_a_probe_cancelled_while_its_child_is_spawning_still_reaps_the_child(slow_node, fake_clock):  # noqa: F811
+    """The spawn is shielded: cancelling before the handle is returned never loses the child or its pipe."""
+    from unittest.mock import patch
+    original = asyncio.create_subprocess_exec
+    created, release = asyncio.Event(), asyncio.Event()
+    spawned = []
+
+    async def delayed_return(*args, **kwargs):
+        process = await original(*args, **kwargs)
+        spawned.append(process)
+        created.set()
+        await release.wait()
+        return process
+
+    with patch("asyncio.create_subprocess_exec", side_effect=delayed_return):
+        probe = asyncio.ensure_future(reviewed_node_async(slow_node.path))
+        await created.wait()
+        probe.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await probe
+    [process] = spawned
+    assert process.returncode is not None  # killed and reaped
+    assert _reaped(process.pid)

@@ -18,12 +18,13 @@ __all__ = ["GuardianBlocked", "guardian_completion", "guardian_completion_fn", "
 
 
 async def report_guardian_blocked(job_id: str, exc: GuardianBlocked, *, started_at: float | None = None,
-                                  details: dict | None = None) -> None:
+                                  details: dict | None = None, log_activity: bool = True) -> None:
+    """Persist and announce a guardian block; ``log_activity=False`` when the caller writes its own receipt."""
     from src.audit.runtime import log_scheduler_job_event
     from src.scheduler.background_inference import _JOBS, record_background_inference_blocked
     state = await record_background_inference_blocked(job_id, exc.reason_code, exc.recovery)
     logger.warning("%s blocked by the guardian runtime: %s", job_id, exc.reason_code)
-    if state["activity_due"]:
+    if log_activity and state["activity_due"]:
         await log_scheduler_job_event(job_name=job_id, outcome="blocked", details={
             **(details or {}), "reason": exc.reason_code, "recovery": exc.recovery,
             **({"duration_ms": int((get_clock().perf_counter() - started_at) * 1000)} if started_at is not None else {})})

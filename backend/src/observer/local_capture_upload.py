@@ -609,7 +609,12 @@ def prune_local_capture_uploads(
     if retention_days is None and max_bytes <= 0:
         return CaptureStorePruneResult()
 
-    keep_path = keep.resolve() if keep is not None else None
+    # Resolved once, then compared by store-relative name: no per-candidate
+    # path resolution while the ingest lock is held (#1266).
+    keep_relative: str | None = None
+    if keep is not None:
+        with contextlib.suppress(ValueError, OSError):
+            keep_relative = keep.resolve().relative_to(upload_root).as_posix()
     entries, truncated = _scan_capture_store(upload_root, max_scan=max_scan)
     entries.sort(key=lambda entry: (entry.mtime_ns, entry.relative))
     deleted_expired = 0
@@ -619,7 +624,7 @@ def prune_local_capture_uploads(
     touched_dirs: set[Path] = set()
 
     def protected(entry: _StoreEntry) -> bool:
-        return keep_path is not None and entry.path.resolve() == keep_path
+        return keep_relative is not None and entry.relative == keep_relative
 
     def delete(entry: _StoreEntry) -> bool:
         nonlocal freed

@@ -1,0 +1,42 @@
+---
+slug: /release-next
+title: Seraph Next Release Notes (Draft)
+---
+
+# Seraph Next Release Notes (Draft)
+
+These notes collect changes merged to `develop` after v2026.12.1. The release
+that ships them renames this page to its dated release-notes page and adds the
+rest of its changes.
+
+## Upgrade notes
+
+- **`SCHEDULER_ENABLED` is removed** ([#1337](https://github.com/seraph-quest/seraph/issues/1337)).
+  It was deprecated in v2026.12.1. Its replacement is the patch row
+  `seraph.scheduler.v1#enabled` in `<workspace>/composition.patch.json`. The
+  environment value is no longer read, but an install that still sets it is
+  never changed silently:
+  - set to `true` (the default), or set to any value a patch row covers: it is
+    ignored, and each boot logs a warning and writes one
+    `composition_env_flag_ignored` audit event;
+  - set to `false` with no patch row: boot refuses with `env_flag_retired`. The
+    logged fix names the row `seraph.scheduler.v1#enabled` to add with the value
+    you set. To keep the scheduler off, add
+    `{"id": "seraph.scheduler.v1#enabled", "value": false}` to
+    `<workspace>/composition.patch.json` (or delete `SCHEDULER_ENABLED` from the
+    environment file to turn it back on), then restart.
+- **Four more composition flags are deprecated**:
+  `USE_DELEGATION` ([#1338](https://github.com/seraph-quest/seraph/issues/1338)),
+  `SCREENSHOT_FOLDER_INGEST_ENABLED` ([#1339](https://github.com/seraph-quest/seraph/issues/1339)),
+  `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` ([#1340](https://github.com/seraph-quest/seraph/issues/1340))
+  and `END_OF_DAY_REPORT_ENABLED` ([#1341](https://github.com/seraph-quest/seraph/issues/1341)).
+  Their values are still honoured. Each boot that sets one logs a warning and
+  writes one `composition_env_flag_deprecated` audit event. Move each to its
+  patch row (`seraph.delegation.v1#enabled`,
+  `seraph.scheduler.v1#screenshot_folder_ingest`,
+  `seraph.scheduler.v1#screenshot_observation_digest`,
+  `seraph.scheduler.v1#end_of_day_report`); the three screenshot and report
+  rows are disable-only. The env examples no longer set
+  `SCREENSHOT_FOLDER_INGEST_ENABLED` or `END_OF_DAY_REPORT_ENABLED`; both
+  defaults stay on. They can be removed no earlier than the release after this
+  one.

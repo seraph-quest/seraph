@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from tests.test_goal_programmes import programme_setup, deny_external_contacts, accept
 from src.guardian import programme_digest as digest
+from tests.support.composition import set_scheduler_default
 from src.db.models import ProgrammeDigestReceipt, ProgrammeFindingAction, NativeNotificationOutbox, Goal
 
 
@@ -37,7 +38,7 @@ async def test_source_eligibility_uses_real_scheduler_daily_occurrence_and_nativ
     now = datetime(2026, 10, 9, 23, 59, tzinfo=timezone.utc)
     programme = {"id": "original", "state": "active", "reason_code": None,
         "cadence": "daily", "expires_at": (now + timedelta(days=2)).isoformat()}
-    monkeypatch.setattr(digest.settings, "scheduler_enabled", True)
+    set_scheduler_default(monkeypatch, True)
     scheduler = AsyncIOScheduler()
     scheduler.add_job(run_goal_discovery_tick, IntervalTrigger(seconds=60), id="goal_public_discovery",
         next_run_time=datetime.now(timezone.utc) + timedelta(days=1))
@@ -81,7 +82,7 @@ async def test_source_eligibility_uses_real_scheduler_daily_occurrence_and_nativ
         assert digest.source_schedule(programme, [], now).next_source_reason == "scheduler_job_unavailable"
         monkeypatch.setattr(engine, "get_scheduler", lambda: None)
         assert digest.source_schedule(programme, [], now).next_source_reason == "scheduler_unavailable"
-        monkeypatch.setattr(digest.settings, "scheduler_enabled", False)
+        set_scheduler_default(monkeypatch, False)
         disabled = digest.source_schedule(programme, [], now)
         assert disabled.next_source_state == "unavailable" and disabled.next_source_reason == "scheduler_disabled"
     finally:

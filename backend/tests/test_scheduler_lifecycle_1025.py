@@ -70,9 +70,10 @@ async def _status_entry(job_id: str) -> dict:
 # ------------------------------------------------------------------ classification and naming
 
 async def test_every_system_job_is_classified_and_deletion_jobs_are_exempt(service_db, monkeypatch):  # noqa: F811
-    from config.settings import settings
     from src.scheduler.engine import init_scheduler, shutdown_scheduler
-    monkeypatch.setattr(settings, "scheduler_enabled", True)
+    from tests.support.composition import set_scheduler_default
+    # SCHEDULER_ENABLED is retired (#1337); the test seam turns the scheduler row on.
+    set_scheduler_default(monkeypatch, True)
     scheduler = init_scheduler()
     try:
         ids = {job.id for job in scheduler.get_jobs()}

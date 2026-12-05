@@ -212,29 +212,31 @@ def test_the_operator_patch_file_is_read_safely(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_patch_row_changes_the_actual_scheduler_activation(tmp_path, monkeypatch):
+async def test_a_patch_row_changes_the_actual_scheduler_activation(tmp_path, monkeypatch,
+                                                                    catalogue_scheduler_default):
     from config.settings import settings
     from src.scheduler.engine import init_scheduler, shutdown_scheduler
     from src.scheduler.background_inference import _scheduler_enabled
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(settings, "deployment_environment", "development")
     monkeypatch.setattr(settings, "composition_profile", "")
-    monkeypatch.setattr(settings, "scheduler_enabled", True)
-    # No patch: the environment flag is the base layer, read live.
+    # No patch: the row's default applies (SCHEDULER_ENABLED is retired, #1337).
     assert boot_profile().effective_patch == [] and scheduler_enabled() is True
+    # The retired env value is never read, and a non-default one with no patch row refuses boot.
     monkeypatch.setattr(settings, "scheduler_enabled", False)
-    assert scheduler_enabled() is False
-    monkeypatch.setattr(settings, "scheduler_enabled", True)
-    monkeypatch.setattr(settings, "scheduler_enabled", False)
+    assert scheduler_enabled() is True and scheduler_enabled(False) is True
+    with pytest.raises(CompositionProfileInvalid) as refused:
+        boot_profile()
+    assert (refused.value.reason, refused.value.row_id) == ("env_flag_retired", SCHEDULER_ROW)
     _write_patch(tmp_path, [{"id": SCHEDULER_ROW, "value": True}])
     assert boot_profile().value(SCHEDULER_ROW) == (True, True)
-    # The patch row wins over the environment base layer, in every reader.
+    # The patch row decides, in every reader.
     assert scheduler_enabled() is True and scheduler_enabled(False) is True
     monkeypatch.setattr(settings, "scheduler_enabled", True)
     _write_patch(tmp_path, [{"id": SCHEDULER_ROW, "value": False}])
     composed = boot_profile()
     assert composed.effective_patch == [{"id": SCHEDULER_ROW, "value": False, "layer": "operator"}]
-    assert scheduler_enabled() is False and _scheduler_enabled() is False
+    assert scheduler_enabled() is False and scheduler_enabled(True) is False and _scheduler_enabled() is False
     try:
         assert init_scheduler() is None
     finally:
@@ -390,7 +392,6 @@ async def test_the_lifecycle_and_programme_digest_gates_see_the_booted_patch(db,
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(settings, "deployment_environment", "development")
     monkeypatch.setattr(settings, "composition_profile", "")
-    monkeypatch.setattr(settings, "scheduler_enabled", True)
     _write_patch(tmp_path, [{"id": SCHEDULER_ROW, "value": False}])
     boot_profile()
     programme = {"state": "active", "reason_code": None, "cadence": "daily"}
@@ -398,11 +399,11 @@ async def test_the_lifecycle_and_programme_digest_gates_see_the_booted_patch(db,
     assert (blocked.next_source_state, blocked.next_source_reason) == ("unavailable", "scheduler_disabled")
     lifecycle = RuntimeLifecycle()
     lifecycle.managed = True
-    lifecycle.scheduler_enabled = scheduler_enabled(settings.scheduler_enabled)
+    lifecycle.scheduler_enabled = scheduler_enabled()
     status = await lifecycle.activate(SCHEDULER_DOMAIN)
     assert (status["state"], status["reason"]) == ("disabled", "scheduler_disabled")
     assert SCHEDULER_ROW in status["recovery"]
     # The lifespan hands runtime_lifecycle.start this same effective value.
     import inspect
     from src import app as app_module
-    assert "scheduler_enabled=profile_scheduler_enabled(settings.scheduler_enabled)" in inspect.getsource(app_module)
+    assert "scheduler_enabled=profile_scheduler_enabled())" in inspect.getsource(app_module)

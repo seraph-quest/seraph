@@ -329,7 +329,7 @@ async def record_missed(job_id: str) -> None:
 
 async def record_disabled(job_id: str, reason: str, recovery: str, *, epoch: int | None = None,
                           source: str = SOURCE_LIFECYCLE) -> None:
-    """The operator disabled this work (``SCHEDULER_ENABLED=false``, or an optional adapter it did not
+    """The operator disabled this work (the ``seraph.scheduler.v1#enabled`` patch row, or an optional adapter it did not
     select or consent to, #1209): visible, never blocked, never notified."""
     now = _iso(_now())
     async with _Write(job_id, epoch) as write:

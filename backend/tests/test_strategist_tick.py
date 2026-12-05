@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from config.settings import settings
+
 from src.audit.repository import audit_repository
 from src.guardian.state import GuardianState, GuardianStateConfidence
 from src.guardian.goal_snapshot_to_file import GoalSnapshotToFileResult
@@ -26,6 +28,17 @@ from src.scheduler.jobs.strategist_tick import (
     run_strategist_tick,
 )
 from src.workflows.job_runtime import durable_job_repository
+from tests.support.clock import fake_clock  # noqa: F401 - fixture
+
+
+@pytest.fixture(autouse=True)
+def _strategist_clock(fake_clock):  # noqa: F811 - the fixture imported above
+    """The tick and these tests read one clock (#1361).
+
+    ``_occurrence_identity()`` buckets the wall time; on the real clock a tick
+    that crossed an interval boundary was looked up under the next bucket.
+    """
+    return fake_clock
 
 
 class _RecordingDurableJobs:
@@ -446,25 +459,32 @@ async def test_malformed_explicit_web_brief_target_does_not_downgrade_to_snapsho
 
 
 @pytest.mark.asyncio
-async def test_strategist_tick_logs_skip(async_db):
+async def test_strategist_tick_logs_skip(async_db, _strategist_clock):
     mock_cm = MagicMock()
     mock_cm.refresh = AsyncMock(return_value=_make_context())
+    # Start one second before a scheduler interval boundary.
+    interval_seconds = max(int(settings.strategist_interval_min or 1), 1) * 60
+    _strategist_clock.advance(interval_seconds - _strategist_clock.time() % interval_seconds - 1)
+    occurrence = _occurrence_identity()
+
+    async def decide_across_the_interval_boundary(*_args, **_kwargs):
+        # The tick keeps the occurrence it observed at its start, even when
+        # its decision ends in the next scheduler interval (#1361).
+        _strategist_clock.advance(2)
+        return ('{"should_intervene": false, "content": "", "intervention_type": "nudge", '
+                '"urgency": 0, "reasoning": "All good"}')
 
     with (
         patch("src.scheduler.jobs.strategist_tick.build_guardian_state", AsyncMock(return_value=_make_guardian_state())),
         patch(
             "src.scheduler.jobs.strategist_tick.run_strategist_decision_completion",
-            AsyncMock(
-                return_value=(
-                    '{"should_intervene": false, "content": "", "intervention_type": "nudge", '
-                    '"urgency": 0, "reasoning": "All good"}'
-                )
-            ),
+            AsyncMock(side_effect=decide_across_the_interval_boundary),
         ) as mock_decision,
     ):
         await run_strategist_tick()
 
     mock_decision.assert_awaited_once()
+    assert _occurrence_identity() != occurrence
     events = await audit_repository.list_events(limit=10)
     assert any(
         event["event_type"] == "scheduler_job_skipped"
@@ -472,7 +492,7 @@ async def test_strategist_tick_logs_skip(async_db):
         and event["details"]["reason"] == "All good"
         for event in events
     )
-    durable_job = await durable_job_repository.get_job(_occurrence_identity())
+    durable_job = await durable_job_repository.get_job(occurrence)
     assert durable_job is not None
     assert durable_job["status"] == "succeeded"
     assert durable_job["result"]["summary"] == "no intervention required"

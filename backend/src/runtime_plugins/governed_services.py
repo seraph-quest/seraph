@@ -298,7 +298,10 @@ async def _invoke_capability(run, candidate) -> dict:
         request = build_capability_request(capability_id=tool, arguments=candidate["arguments"],
                                            idempotency_key=run.run_identity)
         host = current_capability_execution_host()
-        receipt = await asyncio.to_thread(host.execute, request)
+        # A cancelled owner leaves the effect running; its thread stays tracked
+        # so shutdown joins it instead of abandoning it (#1345).
+        from src.utils.background import run_in_tracked_thread
+        receipt = await run_in_tracked_thread(host.execute, request, name="cordis-governed-capability")
     except CapabilityExecutionError as exc:
         raise NativeServiceBlocked("native_capability_denied") from exc
     finally:

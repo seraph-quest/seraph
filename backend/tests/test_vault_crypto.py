@@ -263,3 +263,38 @@ class TestKeyFileSafety:
         monkeypatch.setattr(os, "unlink", no_links)
         assert mod.decrypt(mod.encrypt("first use")) == "first use"
         assert [path.name for path in workspace.iterdir()] == [".vault-key"]
+
+    def test_a_key_read_only_through_vault_key_material_counts_as_loaded(self, workspace):
+        """#1422: signers and HKDF users never build a cipher, but their key read still counts."""
+        import src.vault.crypto as mod
+
+        material = mod.vault_key_material()
+        assert (workspace / ".vault-key").read_bytes().strip() == material
+        (workspace / ".vault-key").unlink()
+
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.vault_key_material()
+        with pytest.raises(mod.VaultKeyMissingError):
+            mod.encrypt("must not be sealed under a fresh key")
+        assert sorted(path.name for path in workspace.iterdir()) == []
+
+    def test_an_unlockable_workspace_directory_is_a_typed_operator_error(self, workspace, monkeypatch):
+        """#1422: NFS/CIFS/FUSE may refuse flock on a directory; first-key creation says what to do."""
+        import errno
+
+        import src.vault.crypto as mod
+
+        def refuse(_fd, _operation):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(mod.fcntl, "flock", refuse)
+        with pytest.raises(mod.VaultKeyLockUnavailableError) as refused:
+            mod.encrypt("never sealed without the creation lock")
+        assert "VAULT_ENCRYPTION_KEY" in str(refused.value) and ".vault-key" in str(refused.value)
+        assert isinstance(refused.value.__cause__, OSError)
+        assert sorted(path.name for path in workspace.iterdir()) == []
+        # An existing key needs no lock: reads still work on such a filesystem.
+        from cryptography.fernet import Fernet
+
+        (workspace / ".vault-key").write_bytes(Fernet.generate_key())
+        assert mod.decrypt(mod.encrypt("read path")) == "read path"

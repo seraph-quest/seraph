@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock
 from config.settings import settings
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+from src.utils.clock import FakeClock, set_clock
+from tests.support.clock import install_clock
 
 
 @pytest.mark.openrouter_legacy  # ADR-035: screenshot analysis loop over the intercepted historical OpenRouter vision route
@@ -181,14 +183,16 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     finally:
         reset_runtime_context(tokens)
 
-    # This loop asserts the summaries' contents, so they must finish. On a slow
-    # runner the 0.25 s production budgets can expire, and cancelling a summary
-    # mid-query invalidates the single in-memory test connection: the next
-    # session then reconnects to an empty database ("no such table").
-    for budget in ("_SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S", "_SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S",
-                   "_REPORT_RECEIPT_SUMMARY_TIMEOUT_S", "_LOCAL_RUNTIME_PROOF_SUMMARY_TIMEOUT_S"):
-        monkeypatch.setattr("src.api.settings." + budget, 30.0)
-    status = (await client.get("/api/settings/artifact-storage")).json()
+    # This loop asserts the summaries' contents, so they must finish. The
+    # endpoint bounds each summary with ``get_clock().wait_for`` (#670); on the
+    # fake clock a bound fires only when a test advances it, so the production
+    # budgets stay unchanged and the summaries finish however slow the runner
+    # is (#1408, the pattern from test_settings_api.py).
+    previous_clock = install_clock(FakeClock())
+    try:
+        status = (await client.get("/api/settings/artifact-storage")).json()
+    finally:
+        set_clock(previous_clock)
     async with async_db() as db:
         observations = list((await db.execute(select(ScreenObservation))).scalars().all())
         episodes = list((await db.execute(select(MemoryEpisode))).scalars().all())

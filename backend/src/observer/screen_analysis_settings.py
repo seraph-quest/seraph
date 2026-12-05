@@ -62,6 +62,19 @@ def near_tee_vision_route() -> tuple[str, str] | None:
     return NEAR_TEE_VISION_PROFILE_ID, slot.model_id
 OPENROUTER_SCREEN_MODEL_PREFIX = "openrouter/"
 SCREENSHOT_FOLDER_ENV = "SERAPH_SCREENSHOT_FOLDER"
+# Deprecated compatibility fields (#664). Seraph reads local image files and
+# does not own capture cadence or preservation, so the settings API no longer
+# accepts these. An existing settings file that carries them still loads, and
+# the reader still projects them read-only for the optional desktop daemon,
+# which owns its own capture. No screenshot-folder ingestion, duplicate
+# detection, analysis, digest or report path reads them.
+LEGACY_CAPTURE_SETTINGS_FIELDS = (
+    "preserve_captures",
+    "archive_dir",
+    "min_seconds_between_captures",
+    "max_daily_captures",
+)
+_READ_ONLY_PROJECTIONS = ("settings_unreadable", "deprecated_compatibility_fields")
 
 
 def _saved_vision_route():
@@ -203,6 +216,7 @@ def read_screen_analysis_settings() -> dict[str, object]:
         payload["archive_retention_days"] = max(1, int(payload.get("archive_retention_days") or 365))
     except (TypeError, ValueError):
         payload["archive_retention_days"] = 365
+    payload["deprecated_compatibility_fields"] = list(LEGACY_CAPTURE_SETTINGS_FIELDS)
     return payload
 
 
@@ -215,7 +229,7 @@ def write_screen_analysis_settings(payload: dict[str, object]) -> None:
     path = screen_analysis_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     content = json.dumps(
-        {key: value for key, value in payload.items() if key != "settings_unreadable"},
+        {key: value for key, value in payload.items() if key not in _READ_ONLY_PROJECTIONS},
         indent=2,
         sort_keys=True,
     )

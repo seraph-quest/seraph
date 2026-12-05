@@ -3227,9 +3227,17 @@ fenced `transition_domain` writer (`ready → draining → blocked@E+1 → ready
 one transaction), then reactivation at E+1. Only one transition per domain runs
 at a time, and the domain stays claimed (status `transition: reactivating`)
 until that reactivation settles, so a released domain already shows its new
-activation or its block reason. A failure leaves the domain visibly blocked with its fix, or, when
+activation or its block reason. Only the transition's own task, in its
+`reactivating` phase, may activate a claimed domain; no caller can assert that
+claim. A failure leaves the domain visibly blocked with its fix, or, when
 the row never moved, reactivates it at E without a "recovered" entry; the
-status shows `last_transition` (`succeeded` or `failed` with its reason).
+status shows `last_transition` (`succeeded` or `failed` with its reason). If
+the closing reactivation itself fails (a database or audit error, or a
+cancellation outside shutdown), the domain shows `blocked` with
+`<domain>_reactivation_failed` at the new epoch and the next tick re-reads the
+row at once. A transition is finished when the domain status has no
+`transition` field, not when `last_transition.status` is `succeeded`: the
+latter is set before the closing reactivation runs.
 
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,

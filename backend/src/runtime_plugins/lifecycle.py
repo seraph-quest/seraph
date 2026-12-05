@@ -111,6 +111,10 @@ def lifecycle_recovery(reason: str) -> str:
                 "Work Board (their durable jobs keep their recovery text), then retry the transition.")
     if reason == "lifecycle_shutdown":
         return "Seraph is shutting down; scheduled work resumes after the restart."
+    if reason.endswith("_reactivation_failed"):
+        return ("The owner transition finished but its closing reactivation did not complete; the next tick "
+                "re-reads the owner row and activates the domain. If it stays blocked check "
+                "/api/runtime/status for the owning domain.")
     if reason.endswith("_owner_draining"):
         return "An owner transition is draining in-flight work; scheduled work resumes when it finishes."
     if reason.endswith("_owner_blocked"):
@@ -332,13 +336,24 @@ class RuntimeLifecycle:
             boot_nonce = host.boot_nonce
         return Activation(domain, row.owner_kind, row.epoch, row.composition_digest, boot_nonce, _now()), None
 
-    async def activate(self, domain: str, *, transition_reactivation: bool = False) -> dict[str, Any]:
+    def _is_transition_reactivation(self, domain: str) -> bool:
+        """True only inside the live transition's own task, once it reached its closing reactivation.
+
+        The claim is derived from state, never asserted by a caller (#1269), so
+        no other activation can pass a live transition.
+        """
+        task = asyncio.current_task()
+        return (task is not None and self._transition_tasks.get(domain) is task
+                and self._transitioning.get(domain) == "reactivating")
+
+    async def activate(self, domain: str) -> dict[str, Any]:
         """Activate one domain's provider at its current ready epoch; a second call is a no-op.
 
         While a live transition holds the domain nothing activates it, except
-        the transition's own closing reactivation (``transition_reactivation``):
-        the domain stays claimed until that reactivation settles, so no reader
-        sees the transition finished while the domain is still blocked at E.
+        the transition's own closing reactivation (run by the transition task
+        in its ``reactivating`` phase): the domain stays claimed until that
+        reactivation settles, so no reader sees the transition finished while
+        the domain is still blocked at E.
         """
         if domain not in LIFECYCLE_DOMAINS:
             raise CompositionBindingError("composition_domain_unknown")
@@ -351,7 +366,7 @@ class RuntimeLifecycle:
             self._set_status(domain, "disabled", "scheduler_disabled")
             return self.status(domain)
         async with self._lock(domain):
-            if (self.closing or (domain in self._transitioning and not transition_reactivation)
+            if (self.closing or (domain in self._transitioning and not self._is_transition_reactivation(domain))
                     or self.current(domain) is not None):
                 return self.status(domain)
             self._last_attempt[domain] = get_clock().monotonic()
@@ -751,7 +766,7 @@ class RuntimeLifecycle:
             try:
                 if not self.closing:
                     self._transitioning[domain] = "reactivating"
-                    await self.activate(domain, transition_reactivation=True)
+                    await self._reactivate(domain, epoch=None, owner_kind=None)
             finally:
                 self._release_transition(domain, task)
             raise
@@ -764,10 +779,29 @@ class RuntimeLifecycle:
         # also sees the new activation (or the reason it is blocked).
         self._transitioning[domain] = "reactivating"
         try:
-            await self.activate(domain, transition_reactivation=True)
+            await self._reactivate(domain, epoch=receipt.get("epoch"), owner_kind=receipt.get("owner_kind"))
         finally:
             self._release_transition(domain, task)
         return receipt
+
+    async def _reactivate(self, domain: str, *, epoch: int | None, owner_kind: str | None) -> None:
+        """The transition's closing reactivation; a failure leaves an honest blocked status (#1269).
+
+        If it raises (a database or audit error) or is cancelled outside
+        shutdown, the status must not keep the drain's ``*_owner_draining`` at
+        the old epoch beside a succeeded ``last_transition``: it says the
+        reactivation failed, and the next tick re-evaluates at once.
+        """
+        try:
+            await self.activate(domain)
+        except BaseException:
+            if not self.closing and self.current(domain) is None:
+                self._set_status(domain, "blocked", f"{_SHORT[domain]}_reactivation_failed")
+                if epoch is not None:
+                    # The row moved: report the epoch and owner it moved to.
+                    self._status[domain].update(epoch=epoch, owner_kind=owner_kind)
+                self._last_attempt.pop(domain, None)
+            raise
 
     def _release_transition(self, domain: str, task: asyncio.Task | None) -> None:
         self._transitioning.pop(domain, None)

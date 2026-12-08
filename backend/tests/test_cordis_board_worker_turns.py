@@ -318,10 +318,10 @@ async def test_a_refused_procedure_step_is_never_retried_outside_its_procedure(a
         await host.stop()
         _result, task, root = await _draft(async_db, "reply-step")
         async with async_db() as db:
-            row = await db.get(WorkBoardTask, task.task_id)
+            row = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == task.task_id))
             row.idempotency_scope = PROCEDURE_LEAF_SCOPE
         async with async_db() as db:
-            task = await db.get(WorkBoardTask, task.task_id)
+            task = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == task.task_id))
         assert "run the procedure again" in _card(task)["block_recovery"]
         assert await host.start(), host.snapshot()
         with pytest.raises(HTTPException) as refused:
@@ -337,8 +337,11 @@ async def _retry(async_db, task, refused_root, operator=None):
     from src.api import work_board as board_api
     from src.work_board.contracts import WorkBoardActionRequest
     from src.work_board.dispatcher import _parse_typed_input
-    request = mail._request({})
-    if operator is not None:
+    if operator is None:
+        request = mail._request({})
+    else:
+        from starlette.requests import Request
+        request = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "query_string": b""})
         request.state.operator = operator
     await board_api.action_work_board_task(request, task.task_id, WorkBoardActionRequest(
         action="retry", expected_revision=task.task_revision))

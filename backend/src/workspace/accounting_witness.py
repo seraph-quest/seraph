@@ -174,8 +174,10 @@ def empty_ledger_totals(schema_version=LEDGER_TOTALS_VERSION):
     if schema_version == 1:
         totals["overruns"] = {}
     else:
-        # Display only: how many requests are open per state (an ``unknown``
-        # row is "not priced yet"). Sealed so the shown count is verified.
+        # How many requests are open per state. Not cosmetic: ``_open_rows``
+        # compares it with the open rows it can query, which is what finds a
+        # row hidden from recovery or research cancel by a ``state`` edit. The
+        # ``unknown`` ("not priced yet") count is also shown to the operator.
         totals["open_rows_by_state"] = {state: 0 for state in _OPEN_STATES}
     return totals
 

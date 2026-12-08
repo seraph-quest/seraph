@@ -126,6 +126,89 @@ async def test_selected_original_provider_event_creates_one_task_and_replays_ori
     await boundary.http.aclose()
 
 
+async def test_concurrent_captures_under_database_and_vault_contention_keep_their_text(
+        client, async_db, setup_workspace, monkeypatch):
+    """Contention on the database and the vault never turns captured text into the redaction placeholder (#1128)."""
+    from src.vault import redaction
+    from src.vault.repository import vault_repository
+    from src.work_board.dispatcher import _parse_typed_input
+    _adapter, boundary, _chosen, _service = await selected_pair(client, monkeypatch)
+    captures, secret = 8, "capture-contention-secret-value"
+    await vault_repository.store("capture-secret", secret)
+    done, redacted, readonly = asyncio.Event(), [], redaction.redact_secrets_in_text_readonly
+
+    async def recorded(*args, **kwargs):
+        redacted.append(await readonly(*args, **kwargs))
+        return redacted[-1]
+    monkeypatch.setattr(redaction, "redact_secrets_in_text_readonly", recorded)
+
+    async def vault_churn(worker):
+        # Real writers and readers of the same key file and rows, for as long as captures run.
+        rounds = 0
+        while not done.is_set():
+            await vault_repository.store(f"contention-{worker}", f"contention-value-{worker}-{rounds}")
+            assert secret in {value for _key, value in await vault_repository.list_secret_values()}
+            rounds += 1
+        return rounds
+
+    async def capture(index):
+        response = await client.post("/api/telegram/updates", json={"update_id": 500 + index, "message": {
+            "message_id": 600 + index, "from": {"id": 42}, "chat": {"id": 77},
+            "text": f"/task Contended capture {index}"}})
+        assert (response.status_code, response.json().get("status")) == (200, "accepted"), response.text
+        task_id = response.json()["channel_task_capture"]["task_id"]
+        plan = await client.get(f"/api/work-board/tasks/{task_id}/plan")
+        assert plan.status_code == 200 and plan.json()["proposal_error"] == "channel_intent_review_required", plan.text
+        detail = await client.get(f"/api/work-board/tasks/{task_id}")
+        assert detail.status_code == 200, detail.text
+        return task_id, response.text + plan.text + detail.text
+
+    churn = [asyncio.create_task(vault_churn(worker)) for worker in range(3)]
+    try:
+        captured = await asyncio.gather(*(capture(index) for index in range(captures)))
+    finally:
+        done.set()
+        rounds = await asyncio.gather(*churn)
+    assert all(rounds), rounds
+    async with async_db() as db:
+        tasks = {task.task_id: task for task in (await db.execute(select(WorkBoardTask))).scalars()}
+    assert len(tasks) == captures == len({task_id for task_id, _text in captured})
+    for index, (task_id, _text) in enumerate(captured):
+        assert f"Contended capture {index}" in json.dumps(_parse_typed_input(tasks[task_id]), default=str)
+    # The redactor really ran on this path against the stored secrets, and was never unavailable.
+    assert len(redacted) >= captures and "[redaction unavailable]" not in redacted
+    assert not [text for _task_id, text in captured if "[redaction unavailable]" in text or secret in text]
+    await boundary.http.aclose()
+
+
+@pytest.mark.parametrize("cause,logged", [
+    ("rows", "could not read the secret rows"),
+    ("key", "found no usable vault key"),
+    ("cipher", "could not decrypt a stored secret"),
+])
+async def test_unavailable_redaction_withholds_the_text_and_logs_its_cause(
+        async_db, setup_workspace, monkeypatch, caplog, cause, logged):
+    """Each cause of the placeholder is told apart in the log, which never holds the text or a secret (#1128)."""
+    from cryptography.fernet import Fernet
+    from config.settings import settings
+    from src.vault.redaction import redact_secrets_in_text_readonly
+    from src.vault.repository import vault_repository
+    await vault_repository.store("cause-secret", "cause-secret-value")
+    caplog.clear()
+    async with async_db() as db:
+        if cause == "rows":
+            async def unreadable(*_args, **_kwargs):
+                raise RuntimeError("storage fault")
+            monkeypatch.setattr(db, "execute", unreadable)
+        else:
+            monkeypatch.setattr(settings, "vault_encryption_key",
+                                "not-a-key" if cause == "key" else Fernet.generate_key().decode())
+        assert await redact_secrets_in_text_readonly(db, "private captured text") == "[redaction unavailable]"
+    [record] = [item for item in caplog.records if item.name == "src.vault.redaction"]
+    assert logged in record.getMessage()
+    assert "private captured text" not in caplog.text and "cause-secret-value" not in caplog.text
+
+
 async def test_captured_origin_tampering_and_missing_source_deny_before_private_input(client, async_db, setup_workspace, monkeypatch):
     adapter, boundary, chosen, service = await selected_pair(client, monkeypatch)
     response = await client.post("/api/telegram/updates", json={"update_id": 31, "message": {

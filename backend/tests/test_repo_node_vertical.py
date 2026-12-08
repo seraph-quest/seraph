@@ -25,6 +25,7 @@ from src.workflows.job_runtime import durable_job_repository
 from tests import test_repo_repair_local_vertical as native
 from tests.test_repo_node import make_fixture, NODE, PROFILE
 from tests.support.sync import wait_until
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
 
 
 pytestmark=[pytest.mark.filterwarnings("error::ResourceWarning"),
@@ -121,7 +122,7 @@ async def _prepare_node_flow(client,async_db,tmp_path,monkeypatch,*,typescript=F
 
 async def _approve_node_flow(client,flow,*,typescript=False):
     job_id=flow["job_id"];packet=flow["packet"]
-    consent=await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent",json={"expected_job_revision":flow["job"]["revision"],"source_packet_digest":packet.artifact_sha256,"expected_source_manifest_digest":packet.source_manifest_digest,"expected_profile_id":"near_tee.text","acknowledged_selected_source":True,"idempotency_key":"node-egress-"+job_id},headers={"Origin":"http://localhost:3001"})
+    consent=await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent",json={"expected_job_revision":flow["job"]["revision"],"source_packet_digest":packet.artifact_sha256,"expected_source_manifest_digest":packet.source_manifest_digest,"expected_profile_id":"near_tee.text","expected_model_id":NEAR_TEE_TEXT_MODEL,"acknowledged_selected_source":True,"idempotency_key":"node-egress-"+job_id},headers={"Origin":"http://localhost:3001"})
     assert consent.status_code==200,consent.text
     await flow["dispatcher"].run_pass()
     pending=await client.get(f"/api/workflows/repo-repair/{job_id}")

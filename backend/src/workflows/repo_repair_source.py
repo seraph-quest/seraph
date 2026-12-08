@@ -1915,6 +1915,7 @@ async def repository_source_preview(service, jobs, *, job_id, owner):
         async with jobs._session() as db:
             remaining = await _repository_remaining(db, context)
         profile_id, upstream = _repository_route_identity()
+        from src.model_fabric.near_tee_vertical import repository_repair_egress_disclosure
         return {"job_id": job_id, "status": context["run"].status, "revision": context["run"].revision,
             "recovery_action": "review_code_egress" if projection["contact_state"] == "not_started" else "refresh_repair_status",
             "repository_review": {key: value for key, value in projection.items() if key not in
@@ -1926,6 +1927,7 @@ async def repository_source_preview(service, jobs, *, job_id, owner):
                 "selected_files": envelope["source_packet"]["files"], "omissions": []},
             "egress": {"runtime_path": "strategist_agent", "effective_profile_id": profile_id,
                 "effective_upstream": upstream, "maximum_input_bytes": 65536,
+                "provider_plaintext_disclosure": repository_repair_egress_disclosure(upstream),
                 # #1184: the exact consented NEAR body's output bound (the slot's).
                 "maximum_output_tokens": int(body["max_tokens"]),
                 "request_body": body, "request_body_digest": prepared["request_body_digest"],

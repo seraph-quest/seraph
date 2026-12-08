@@ -829,9 +829,14 @@ id. Cordis readiness, the direct-chat route preflight and the turn admission run
 before `reserve_ingress_message`, so a refused message is never a duplicate on
 retry; a replayed message admits no new turn and keeps today's
 `chat_message_duplicate` 409. Admission and reservation are two transactions: a
-crash between them leaves a claimed turn with no user row, which stale-lease
-recovery blocks (a later resend of that id gets `agent_turn_replayed`), so a user
-row never exists without its turn. Guardian state is still built once per turn
+crash between them leaves a turn with no user row; stale-lease recovery blocks
+it if it was claimed (a later resend of that id gets `agent_turn_replayed` and writes
+no user row), so a user row never exists without its turn. Only the request that
+admitted the turn reserves the user row (#1137): a duplicate that arrives while
+the original is still between the two steps gets `chat_message_duplicate`, and
+the original still runs, so concurrent duplicates reach the model exactly once.
+On the legacy loop the message id is the row's primary key, which decides the
+same race. Guardian state is still built once per turn
 as legacy does; each step re-validates only the cheap Root, epoch, deadline and
 memory markers. Turn state persists only digests, step kinds, decisions and
 tool receipts (tool name and outcome); observations, arguments and model text
@@ -953,7 +958,11 @@ Unattended presets hold no tools, so no approval row can arise from them.
 
 `/api/runtime/status` reports `guardian_runtime` and `runtime_domains` (every
 owner row, with the reason and fix for any that is not ready). The Settings
-Cordis panel and a cockpit banner show them.
+Cordis panel and a cockpit banner show them. A running guardian build that is
+not the one the owner row names is refused as `guardian_composition_drift`, in
+the status and at turn admission, as for chat; restart Seraph. An unexpected
+error after the model call is `guardian_turn_settlement_refused`: the inference
+was spent and its output is not used (#1144).
 
 **Inventory upgrade.** `seraph.agent-presets.v1` and `seraph.guardian.v1` are
 new domains.
@@ -1059,23 +1068,33 @@ How a worker turn runs:
    owner, bound to that owner's live Root and grants, and is a durable child
    of the attempt root at that root's lease and fence. If the runtime is not
    ready there, the attempt is blocked as `board_worker_runtime_unavailable`
-   with nothing contacted, and a retry is safe.
+   with nothing contacted, and a retry is safe. The same refusal covers a
+   running build that is not the one the owner row names
+   (`board_workers_composition_drift`) and, on either owner, a draft call whose
+   route, temperature or token limit differs from its reviewed preset
+   (`agent_preset_changed`) (#1144).
 2. Python makes exactly today's source reads and model call: the same
    principal, `high_risk` context, ledger binding, accounting group, messages,
    `response_format`, `max_tokens`, timeouts and route-receipt check.
 3. After the route receipt, one `board-workers.startTurn` step may stage only
    `settlement`, and the fenced settlement commits. Only then does the
    dispatcher parse the output, re-read the source and stage the draft.
-4. **A refusal at that point** (a stale epoch, a lost lease, a revoked Root
-   or a moved attempt root) blocks the attempt as
+4. **A refusal at that point** (a stale epoch, a lost lease, a revoked Root,
+   a moved attempt root or an unexpected error) blocks the attempt as
    `board_worker_settlement_refused`: "Inference was spent, no external effect
    was made; safe to retry." The spend stays on the attempt root's ledger row,
    and the draft is never adopted. A model timeout or a missing route receipt
    keeps today's reconcile path.
 
 Both refusals block the attempt root with the code (it is never left
-running), and the Board card shows the code with its recovery text. A legacy
-owner runs today's path holding the drain gate; a Cordis owner that is not
+running), and the Board card shows the code with the exact fix for the
+underlying reason (`block_recovery`, derived from the stored codes). Retry on a
+mail draft closes the refused root as `cancelled`, so it no longer holds the
+Goal's slot, and starts the second attempt. After two attempts the card says to
+create a new task. A procedure run whose draft is refused ends as `cancelled`,
+and its card says to start a new run; neither the run nor its step can be retried.
+`/api/runtime/status` reports `board_worker_runtime`, and the Settings Cordis panel shows where drafts run and the fix when they are blocked.
+A legacy owner runs today's path holding the drain gate; a Cordis owner that is not
 ready never falls back. The domain is introduced into an existing inventory as
 `legacy@1` at boot and cut over after the presets, like guardian. The cutover
 manifest is registered in one fixed order in `runtime_plugins/cutover.py`
@@ -3826,7 +3845,9 @@ The production compose path keeps the backend on a private Docker network and
 does not publish its API port. The managed direct local stack is a development
 HTTP surface only; do not run `./manage.sh -e prod local up` or use it as a
 production browser path because the production auth cookie is secure and
-requires HTTPS. The production command is the private compose path:
+requires HTTPS. The recommended production install is the native host
+(`./manage.sh -e prod host build`, then `./manage.sh -e prod host up`). The
+private compose path also works, without agent commands:
 
 ```bash
 python3 backend/production_preflight.py --env-file .env.prod --format json
@@ -5204,21 +5225,33 @@ writes may record a started provider contact, so every writer refuses with
 retained checkpoint for one interrupted commit or the latest ledger is
 restored. A content-only edit to a row no operation touches is found by full
 verification. That re-validates every row's evidence, key, content digest and
-the totals, and runs on the first accounting writer of each process, on any
-writer once the last full pass is over 20 minutes old, every 10 minutes from the
-`inference_ledger_verification` scheduler job (a deferred read that, after an
-in-lock re-check, reseals and records a history gap instead of latching
-accounting), and in every workspace CLI tool. Startup recovery runs that same
-lock-free verifier first, so its sweep is bounded too (#1095); only a failed
-pass is re-checked in full under the lock, where it reseals. The rare
+the totals. It reads one database snapshot on a worker thread without the
+writer lock (#1095), so no writer waits for it: first in startup recovery,
+before any writer; then after a commit once 256 ledger writes
+(`FULL_VERIFICATION_WRITES`, about 85 requests) followed the snapshot the last
+pass read, one pass at a time; and every 10 minutes from the
+`inference_ledger_verification` scheduler job, which finds an edit while nothing
+is written. Every workspace CLI tool also verifies in full. Such an edit is
+therefore unnoticed for at most 256 ledger writes plus those committed while
+the next pass runs. The age of the last pass never makes a writer wait or
+fail. A pass that fails, or cannot read its snapshot, is checked again under
+the lock, where it reseals and records a history gap. Invalid group evidence, or
+a row that no longer loads, is never resealed: the pass logs it, any operation that reads that row refuses,
+and the check repeats after another 256 writes. A writer itself reads the
+whole ledger under the lock only when its own bounded check fails (a
+hand-edited or damaged database, or a restored one whose witness does not
+match) and once after an upgrade that changes the ledger format. The rare
 writers and readers (recovery, settings saves, denial quiescence, research
 funding, rebind and cancel, research readback and the research claim check)
 use the same bounded verification as the hot writers: they read rows by id or
 by job. Recovery loads only open requests of running jobs without a live lease,
 and research cancel only its own group's open requests, so unpriced requests do
-not add up; a request whose job row is gone is skipped. Research readback verifies without
-the exclusive accounting lock, as status reads do, and falls back to the full
-check under the lock when that fast proof fails. The programme lineage check
+not add up. A request whose job row is gone is skipped; startup logs a warning
+naming each `reserved` or `contact_started` one (at most 20), because a near-text
+one keeps its owner at `near_owner_outstanding_limit`. Research readback verifies without
+the exclusive accounting lock, as status reads do. When that fast proof fails it
+proves again in a serialized transaction, so a writer that was just committing
+costs it no full check; only a real failure reads the whole ledger. The programme lineage check
 takes each row's programme from its digest-covered admission evidence, so an
 edit to the unsealed run row is refused rather than hiding that row. Consumer
 reads outside the accounting writer path (opportunity runtime, research
@@ -5901,7 +5934,9 @@ unknown artifact or task response retains the exact original keys and payload;
 the operator must reconcile or retry that exact request before another
 mutation is allowed. Artifact reads expose only safe identity, digest, expiry,
 and lifecycle metadata. The server then inspects a private snapshot, pauses
-for explicit code-egress consent, and asks the governed `strategist_agent`
+for explicit code-egress consent (its source preview shows the model and what
+the provider can read, and the consent must name that model; a model changed
+since the preview is refused, #1195), and asks the governed `strategist_agent`
 route for one strict patch proposal. The operator reviews the exact proposal
 and approval target before the selected executor's staged test/readback path
 can run.

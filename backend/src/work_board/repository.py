@@ -39,6 +39,7 @@ from src.vault import redaction as vault_redaction
 from src.goals.repository import deserialize_admission_budget
 from src.work_board.authored_packages import stage_package_request, is_authored, is_tool_package
 from src.work_board.contracts import (
+    PROCEDURE_LEAF_SCOPE,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
     WorkBoardActionRequest,
     WorkBoardCommentCreate,
@@ -2204,6 +2205,15 @@ class WorkBoardRepository:
         if task.idempotency_scope == "communication-source":
             raise BoardError("communication_original_source_publication_required",
                 "Inspect the original preparation; generic source replay is unavailable", status_code=409)
+        if task.idempotency_scope == PROCEDURE_LEAF_SCOPE:
+            # A new attempt here would run outside the procedure's authority and limits.
+            raise BoardError("procedure_leaf_retry_unavailable",
+                "This step belongs to a procedure and cannot be retried on its own", status_code=409)
+        if task.capability_id == "guardian-routine.v2" and await db.scalar(select(WorkBoardAttempt.attempt_id).where(
+                WorkBoardAttempt.task_id == task.task_id, WorkBoardAttempt.workflow_run_id.is_not(None)).limit(1)):
+            # The run's id is its invocation's, so a second attempt could never be admitted.
+            raise BoardError("procedure_new_run_required",
+                "This procedure run cannot be retried", status_code=409)
         expected = int(expected_revision)
         if task.task_revision != expected:
             raise BoardRevisionConflict(task.task_id, expected, task.task_revision)
@@ -2304,11 +2314,15 @@ class WorkBoardRepository:
                 )
             except (TypeError, ValueError):
                 latest_receipts = []
+            from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+            # A draft runtime refusal made no external effect: it came before any contact, or its
+            # spent inference is already on the attempt's ledger row and its output was not used.
             safe_no_effect = bool(latest_receipts) and all(
                 str(item.get("status") or "") in {"failed", "blocked", "cancelled", "no_external_effect", "not_dispatched"}
                 and not str(item.get("status") or "") in _UNRESOLVED_RECEIPT_STATUSES
                 and str(item.get("reason_code") or item.get("outcome") or "")
-                in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability"}
+                in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability",
+                    *BOARD_WORKER_REFUSALS}
                 for item in latest_receipts
             )
             if not safe_no_effect:
@@ -2335,6 +2349,8 @@ class WorkBoardRepository:
                 "review_request_evidence_json": "[]",
                 "review_requested_at": None,
                 "review_expires_at": None,
+                # The binding names the ended attempt's run, which keeps it. The next attempt records its own.
+                "idempotency_binding": None,
                 "task_revision": expected + 1,
                 "updated_at": _now(),
             },

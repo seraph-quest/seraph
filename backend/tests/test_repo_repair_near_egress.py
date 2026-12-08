@@ -21,7 +21,7 @@ from src.execution.repo_sandbox import RootlessDockerRepoSandbox
 from src.security.trust_contract import canonical_digest
 from src.work_board.contracts import WorkBoardOwner
 from src.workflows.repo_repair import RepoRepairError, RepoRepairInput, RepoRepairService, single_shot_transport
-from tests.near_tee_support import near_completion_requests, prepare_repository_near_route
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL, near_completion_requests, prepare_repository_near_route
 from tests.test_near_tee_text_slot import isolated_broker  # noqa: F401  (fresh broker per test)
 from tests.test_repo_repair import _repair_input, _seed_canonical_repair
 
@@ -75,6 +75,14 @@ async def _consented(async_db, tmp_path, monkeypatch, key):
         consent=consent, principal=principal, db=async_db)
 
 
+async def _grant(flow, key, **kwargs):
+    async with flow.db() as db:
+        return await flow.service.grant_egress_consent(owner=flow.owner, work_board_task_id=f"task:{key}",
+            work_board_attempt_id=f"attempt:{key}", workflow_run_id=f"job:{key}", packet=flow.packet,
+            effective_profile_id="near_tee.text", effective_upstream="near_tee", request_key=f"request:{key}",
+            expires_at=flow.consent.expires_at, db=db, **kwargs)
+
+
 async def _generate(flow):
     async with flow.db() as db:
         return await flow.service.generate_proposal(flow.packet, flow.request, owner=flow.owner,
@@ -113,12 +121,17 @@ async def test_consent_pins_the_exact_near_request_and_only_it_is_sent(async_db,
 async def test_a_slot_change_after_consent_is_refused_before_any_reservation(async_db, tmp_path, monkeypatch):
     """A new reviewed slot (another contract hash) is another route: fresh consent required."""
     from src.model_fabric.configuration import read_model_fabric_configuration, write_model_fabric_configuration
+    from src.api.workflows import _repo_repair_egress_facts
     flow = await _consented(async_db, tmp_path, monkeypatch, "near-slot-change")
+    assert _repo_repair_egress_facts(flow.consent, None)["effective_model_id"] == NEAR_TEE_TEXT_MODEL
     configured = read_model_fabric_configuration()
     revision = configured.egress_revision + 1
     slot = replace(configured.near_tee.slots["text"], temperature=0.7, purpose_consent_revision=revision)
     write_model_fabric_configuration(replace(configured, egress_revision=revision,
         near_tee=replace(configured.near_tee, slots={"text": slot})), expected_revision=configured.egress_revision)
+    # The changed slot is no longer named as what this consent allows (#1195).
+    facts = _repo_repair_egress_facts(flow.consent, None)
+    assert facts["effective_model_id"] is None and "plaintext" in facts["provider_plaintext_disclosure"]
     with pytest.raises(RepoRepairError) as refused:
         await _generate(flow)
     assert refused.value.code == "repair_finalized_request_changed"
@@ -163,8 +176,12 @@ async def test_a_consent_without_the_pinned_request_never_reaches_near(async_db,
     flow.consent = row
     with pytest.raises(RepoRepairError) as refused:
         await _generate(flow)
-    assert refused.value.code in {"repair_finalized_request_changed", "repair_authority_changed",
-        "egress_consent_authority_invalid"}
+    assert refused.value.code == "egress_consent_unpinned"
+    assert "Create a new repair task" in str(refused.value)
+    # Granting again with the same request key gives the same guidance, not an idempotency conflict (#1195).
+    with pytest.raises(RepoRepairError) as regrant:
+        await _grant(flow, "near-unpinned")
+    assert regrant.value.code == "egress_consent_unpinned"
     await _no_contact(flow)
     async with flow.db() as db:
         assert list((await db.execute(select(InferenceCostReservation))).scalars()) == []

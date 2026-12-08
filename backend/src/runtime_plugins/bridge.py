@@ -54,13 +54,25 @@ def cordis_recovery(state: str, reason: str | None, *, management_only: bool = F
     """
     if state == "ready":
         return None
-    from config.settings import settings
-    native = settings.seraph_host_mode.strip().lower() == "native"
+    native, restart = _restart_commands()
     manage = "./manage.sh -e prod" if native else "./manage.sh -e dev"
-    restart = ("./manage.sh -e prod host down and ./manage.sh -e prod host up (or restart your systemd unit)" if native
-               else "./manage.sh -e dev local down and ./manage.sh -e dev local up")
     fix = _recovery_steps(state, reason, native=native, manage=manage, restart=restart)
     return fix if native or management_only else f"{fix} {DOCKER_RECOVERY}"
+
+
+def _restart_commands() -> tuple[bool, str]:
+    """Whether this is the native production host, and its stop-then-start commands."""
+    from config.settings import settings
+    if settings.seraph_host_mode.strip().lower() == "native":
+        return True, "./manage.sh -e prod host down and ./manage.sh -e prod host up (or restart your systemd unit)"
+    return False, "./manage.sh -e dev local down and ./manage.sh -e dev local up"
+
+
+def drift_recovery() -> str:
+    """The fix for a running build its owner row does not name: a full restart, whose boot records it."""
+    native, restart = _restart_commands()
+    fix = f"Restart Seraph so boot records the running Cordis build: {restart}."
+    return fix if native else f"{fix} {DOCKER_RECOVERY}"
 
 
 def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str, restart: str) -> str:

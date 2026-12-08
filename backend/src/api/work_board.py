@@ -28,7 +28,9 @@ from src.db.models import (
     Goal,
 )
 from src.vault import redaction as vault_redaction
+from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS, board_block_recovery
 from src.work_board.contracts import (
+    PROCEDURE_LEAF_SCOPE,
     WorkBoardActionRequest,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
     WorkBoardCommentCreate,
@@ -975,6 +977,11 @@ def _browser_task_policy(
     }
 
 
+def _in_procedure(task: WorkBoardTask) -> bool:
+    """A procedure run or one of its steps: never retried, only run again."""
+    return task.capability_id == "guardian-routine.v2" or task.idempotency_scope == PROCEDURE_LEAF_SCOPE
+
+
 def _recovery_action(
     task: WorkBoardTask,
     *,
@@ -1022,6 +1029,9 @@ def _recovery_action(
         return "reconcile_external_effect"
     if block_kind == "needs_input":
         return "approve_existing_run"
+    if (task.capability_id == "guardian-routine.v2" and latest_attempt is not None and latest_attempt.workflow_run_id
+            and block_kind in {"capability", "transient", "cancelled"}):
+        return None  # The server refuses to retry a procedure run that was already admitted.
     if block_kind == "capability":
         if (
             task.block_reason == "external_mutation_grant_required"
@@ -1030,6 +1040,9 @@ def _recovery_action(
             and attempt_count < 2
         ):
             return "retry"
+        if task.block_reason in BOARD_WORKER_REFUSALS and (
+                attempt_count >= 2 or _in_procedure(task)):
+            return None  # No retry is left here; the card says what to run instead.
         # A pre-admission capability gate has no effect to reconcile. Once
         # its prerequisite is restored, Retry re-runs the live gate before
         # returning the card to Todo; no attempt or effect is replayed here.
@@ -1176,6 +1189,12 @@ def _task_payload(
             else None
         ),
         "block_reason": task.block_reason,
+        "block_recovery": (
+            board_block_recovery(task.block_reason, _safe_receipt_refs(_decode_json_list(task.result_refs_json)),
+                                 attempts_used=attempt_count >= 2,
+                                 in_procedure=_in_procedure(task))
+            if task.status is WorkBoardStatus.blocked else None
+        ),
         "block_source_status": (
             task.block_source_status
             if isinstance(task.block_source_status, str)
@@ -2870,6 +2889,7 @@ async def action_work_board_task(request: Request, task_id: str, body: WorkBoard
                     task_id,
                     expected_revision=body.expected_revision,
                 )
+                await dispatcher.release_refused_draft(owner, task_id)
             async with get_session() as db:
                 if body.action.value == "request_review":
                     mutation = await review_service.request_review(

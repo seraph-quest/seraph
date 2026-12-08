@@ -139,6 +139,12 @@ rest of its changes.
     such end), so revoke or disconnect to remove them;
   - a secret reference used to end after an hour. It now ends when the stored
     secret changes, the conversation is deleted or the login ends.
+- **Repository repair consent names the model**
+  ([#1195](https://github.com/seraph-quest/seraph/issues/1195)). The source
+  preview now shows the NEAR model and what NEAR can read before you allow a
+  packet. Scripts that post a single-shot `code-egress-consent` must send
+  `expected_model_id`, the preview's `effective_model_id`; without it the request
+  is refused and nothing is sent.
 - **Ordinary proactive messages are delivered again**
   ([#1361](https://github.com/seraph-quest/seraph/issues/1361)). Seraph was
   holding back unscheduled messages of normal urgency, because it treated goals
@@ -177,3 +183,29 @@ rest of its changes.
 - **Held calendar alerts now reach the cockpit.** Messages of Seraph's own checks that
   were held could only go out through the desktop daemon. Held goal states no longer
   show up as empty lines.
+
+## Fixes
+
+- **A chat message sent twice at the same moment is answered once**
+  ([#1137](https://github.com/seraph-quest/seraph/issues/1137)). On the Cordis
+  loop, a duplicate could take the message from the original request, so neither
+  was answered. The duplicate is now refused and the original runs.
+- **Blocked mail and meeting drafts show the exact fix**
+  ([#1144](https://github.com/seraph-quest/seraph/issues/1144)). The Board card
+  names what to do. Retry works on a blocked mail draft: before, the server
+  refused it, and the first attempt's run would have blocked the second. A
+  procedure run stopped by a refused meeting draft ends at once, and its card says
+  to start a new run. Settings shows whether drafts run on Cordis or the
+  legacy path. Drafts and scheduled guardian work now refuse to run on a Cordis
+  build that boot did not record.
+- **Selected-meeting procedures start again**
+  ([#1144](https://github.com/seraph-quest/seraph/issues/1144)). Their stored
+  parameters held two empty fields that the dispatcher then rejected, so no such
+  run could start.
+- **An old repair consent that names no exact NEAR request says so**
+  ([#1195](https://github.com/seraph-quest/seraph/issues/1195)), and says to
+  create a new repair task, instead of reporting a key conflict.
+- **Unavailable secret redaction is logged with its cause**
+  ([#1128](https://github.com/seraph-quest/seraph/issues/1128)): the secret rows
+  could not be read, no usable vault key was found, or a secret did not decrypt.
+  The text is still withheld, as before.

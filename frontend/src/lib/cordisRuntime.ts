@@ -82,6 +82,25 @@ export function guardianRuntimeLabel(status: GuardianRuntimeStatus): string {
   return `Scheduled guardian work: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
 }
 
+/** Which path WorkBoard mail and meeting drafts take (#1144): the server's board-workers owner row, never inferred. */
+export interface BoardWorkerRuntimeStatus {
+  loop: "cordis.board-workers.v1" | "legacy.board-workers" | "blocked";
+  owner_epoch: number | null; reason: string | null; recovery: string | null;
+}
+export function normalizeBoardWorkerRuntime(value: unknown): BoardWorkerRuntimeStatus | null {
+  if (!record(value) || !["cordis.board-workers.v1", "legacy.board-workers", "blocked"].includes(String(value.loop))
+    || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
+    || !nullableText(value.reason) || !recoveryText(value.recovery)
+    || (value.loop === "blocked") !== (value.reason !== null)) return null;
+  return { loop: value.loop as BoardWorkerRuntimeStatus["loop"], owner_epoch: value.owner_epoch as number | null,
+    reason: value.reason as string | null, recovery: value.recovery as string | null };
+}
+export function boardWorkerRuntimeLabel(status: BoardWorkerRuntimeStatus): string {
+  if (status.loop === "blocked") return `Task drafts blocked · ${status.reason}`;
+  const loop = status.loop === "cordis.board-workers.v1" ? "Cordis board-workers loop" : "legacy draft path";
+  return `Task drafts: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
+}
+
 /** One runtime domain owner row; a non-ready row carries the reason and its fix. */
 export interface RuntimeDomainStatus {
   domain: string; owner_kind: "legacy" | "cordis" | null; epoch: number | null;

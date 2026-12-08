@@ -156,7 +156,7 @@ def validate_step_candidate(candidate) -> dict:
 async def chat_runtime_status(host=None) -> dict:
     """Which loop chat runs on now, and the exact fix when it cannot run."""
     from src.db.engine import get_session
-    from .bridge import cordis_host, cordis_recovery
+    from .bridge import cordis_host, cordis_recovery, drift_recovery
     from .ownership import inventory
     from .ownership import CompositionBindingError, _checked_row
     host = host or cordis_host
@@ -207,11 +207,11 @@ async def chat_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
                 "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
                 "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
-    if (host.reviewed.plugin_digests or {}).get(AGENT_LOOP_DOMAIN) != row.composition_digest:
+    if composition_drifted(host.reviewed, AGENT_LOOP_DOMAIN, row.composition_digest):
         # The running build is not the one the owner row names (boot refreshes it; a failed refresh stays visible).
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
                 "reason": "agent_loop_composition_drift",
-                "recovery": f"Restart Seraph so boot records the running Cordis build ({RESTART_COMMANDS})."}
+                "recovery": drift_recovery()}
     from config.settings import settings
     from .profiles import delegation_enabled
     if delegation_enabled(settings.use_delegation) and _delegation_denial(rows, host) is not None:
@@ -231,11 +231,54 @@ def _delegation_denial(rows, host) -> str | None:
         return "composition_dependency_missing"
     if row.owner_kind != "cordis" or row.state != "ready":
         return "delegation_owner_not_ready"
-    reviewed = getattr(host, "reviewed", None)
-    if reviewed is None or (reviewed.plugin_digests or {}).get(DELEGATION_DOMAIN) != row.composition_digest:
+    if composition_drifted(getattr(host, "reviewed", None), DELEGATION_DOMAIN, row.composition_digest):
         # As for agent-loop: a failed boot refresh stays visible instead of running a drifted build.
         return "delegation_composition_drift"
     return None
+
+
+def composition_drifted(reviewed, domain: str, composition_digest: str) -> bool:
+    """The running plugin build is not the one the domain's owner row names (a failed boot refresh)."""
+    return reviewed is None or (reviewed.plugin_digests or {}).get(domain) != composition_digest
+
+
+# Turns this process is admitting: their row exists, but they may not be claimed yet (#1137).
+_admitting_turns: set[str] = set()
+
+
+def _turn_job_id(root_session_id: str, conversation_session_id: str, message_id: str) -> str:
+    return "cordis-turn:" + _digest({"root": root_session_id, "session": conversation_session_id,
+                                     "message": message_id})
+
+
+async def replayed_ingress_is_duplicate(*, operator, conversation_session_id: str, message_id: str,
+                                        metadata_json: str, host=None, jobs=None) -> bool:
+    """Whether a replayed ingress (``CordisTurn.admit`` returned no turn) was already accepted (#1137).
+
+    Only the request that admitted the turn reserves the user row. A concurrent
+    duplicate must never write it: the original request would then find its own
+    message "already accepted", block its turn, and nothing would be dispatched.
+
+    True: the original request is still running in this boot, or its row exists.
+    False: the earlier attempt ended without a row (``agent_turn_replayed``).
+    """
+    from src.agent.session import session_manager
+    from .bridge import cordis_host
+    from .service_jobs import _jobs
+    host = host or cordis_host
+    # The turn is read before the row: an original that ends in between has already written its row.
+    job_id = _turn_job_id(operator.session_id, conversation_session_id, message_id)
+    # Read first: once an admission left the set, its turn is claimed or closed.
+    admitting = job_id in _admitting_turns
+    job = await _jobs(jobs).get_job(job_id)
+    row = await session_manager.find_ingress_message(conversation_session_id, message_id=message_id,
+                                                     metadata_json=metadata_json)
+    if row is not None or admitting:
+        return True
+    if job is None or job["status"] not in {"accepted", "queued", "running"}:
+        return False
+    # A turn that was never claimed, or was claimed by an earlier boot, is an interrupted attempt.
+    return (job.get("lease") or {}).get("owner") == "cordis-turn:" + str(host.boot_nonce)[:24]
 
 
 def chat_route(status: dict) -> str:
@@ -488,8 +531,7 @@ class CordisTurn:
         candidate = {"schema_version": 1, "conversation_session_id": conversation_session_id, "message_id": message_id,
                      "profile": profile, "max_steps": max_steps, "preset_id": preset_id,
                      "preset_digest": preset_digest(preset_id), "timeout_seconds": float(timeout_seconds)}
-        job_id = "cordis-turn:" + _digest({"root": operator.session_id, "session": conversation_session_id,
-                                           "message": message_id})
+        job_id = _turn_job_id(operator.session_id, conversation_session_id, message_id)
         deadline = datetime.now(timezone.utc) + timedelta(seconds=float(timeout_seconds)) + SETTLEMENT_GRACE
         from src.auth.service import AuthFailure
         try:
@@ -528,22 +570,40 @@ class CordisTurn:
         if await jobs.get_job(job_id) is not None:
             # A duplicate ingress resolves to its original turn, which never re-runs.
             return None, True
+        if job_id in _admitting_turns:
+            return None, True
+        _admitting_turns.add(job_id)
         try:
-            job = await jobs.admit_job(spec)
-        except DurableJobIdempotencyConflict:
-            return None, True
-        if (job.get("receipt") or {}).get("status") == "deduped" or job["status"] != "accepted":
-            return None, True
-        queued = await jobs.transition_job(job_id, "queued", expected_revision=job["revision"])
-        owner = "cordis-turn:" + host.boot_nonce[:24]
-        lease = int((deadline - datetime.now(timezone.utc)).total_seconds()) + 1
-        claimed = await jobs.claim_job(job_id, owner=owner, lease_seconds=max(lease, 1),
-                                       expected_revision=queued["revision"])
-        turn = cls(operator=operator, job=job, owner=owner, fence=int(claimed["lease"]["fencing_token"]), host=host,
-                   jobs=jobs, profile=profile, max_steps=max_steps, deadline=deadline, memory_revision=memory_revision,
-                   preset_id=preset_id)
-        await turn._write_context(lambda context: None, initial=True)
-        return turn, False
+            try:
+                job = await jobs.admit_job(spec)
+            except DurableJobIdempotencyConflict:
+                return None, True
+            if (job.get("receipt") or {}).get("status") == "deduped" or job["status"] != "accepted":
+                return None, True
+            queued = await jobs.transition_job(job_id, "queued", expected_revision=job["revision"])
+            owner = "cordis-turn:" + host.boot_nonce[:24]
+            lease = int((deadline - datetime.now(timezone.utc)).total_seconds()) + 1
+            claimed = await jobs.claim_job(job_id, owner=owner, lease_seconds=max(lease, 1),
+                                           expected_revision=queued["revision"])
+            turn = cls(operator=operator, job=job, owner=owner, fence=int(claimed["lease"]["fencing_token"]), host=host,
+                       jobs=jobs, profile=profile, max_steps=max_steps, deadline=deadline,
+                       memory_revision=memory_revision, preset_id=preset_id)
+            try:
+                await turn._write_context(lambda context: None, initial=True)
+            except BaseException as exc:
+                # As for guardian: the claimed turn is closed at its own lease, so a resend is never "still running".
+                reason = exc.reason_code if isinstance(exc, TurnBlocked) else "agent_turn_first_write_failed"
+                try:
+                    await asyncio.shield(jobs.transition_job(
+                        job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=reason,
+                        result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": reason},
+                        result_summary="Cordis chat turn refused before any model call"))
+                except Exception:
+                    logger.warning("Chat turn %s could not be closed after a refused first write", job_id, exc_info=True)
+                raise
+            return turn, False
+        finally:
+            _admitting_turns.discard(job_id)
 
     # -------------------------------------------------------- fenced state
 

@@ -40,6 +40,8 @@ async def accounting_db(tmp_path, monkeypatch):
     # The connections are the production ones: a cancelled query releases its locks (#1361).
     engine = create_async_engine(f"sqlite+aiosqlite:///{root / 'seraph.db'}",
                                  connect_args={"timeout": 5, "async_creator_fn": open_connection})
+    from src.db.engine import mark_write_transactions
+    mark_write_transactions(engine.sync_engine)
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)

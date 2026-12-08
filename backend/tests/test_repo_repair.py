@@ -56,6 +56,7 @@ from src.workflows.repo_repair import (
     _repair_approval_fingerprint,
 )
 from src.workflows.job_runtime import DurableJobTransitionError, durable_job_repository
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
 
 
 @pytest.mark.asyncio
@@ -684,6 +685,7 @@ async def test_repo_repair_real_input_producer_reaches_private_source_review(
             "source_packet_digest": packet.artifact_sha256,
             "expected_source_manifest_digest": packet.source_manifest_digest,
             "expected_profile_id": "near_tee.text",
+            "expected_model_id": NEAR_TEE_TEXT_MODEL,
             "acknowledged_selected_source": True,
             "idempotency_key": "producer-consent",
         },

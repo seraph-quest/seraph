@@ -339,9 +339,9 @@ async def test_the_sql_row_count_sees_a_direct_whole_table_query(accounting_db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario, expected", [
-    ("completed", {"fund_fixed_group", "_materialized_dossier", "original_group_binds"}),
-    ("restart_funded_queued", {"fund_fixed_group", "precontact_intent_reusable", "original_group_binds"}),
-    ("cancel_funded_queued", {"fund_fixed_group", "finish_cancel", "original_group_binds"}),
+    ("completed", {"fund_fixed_group", "_materialized_dossier", "_original_group_costs"}),
+    ("restart_funded_queued", {"fund_fixed_group", "precontact_intent_reusable", "_original_group_costs"}),
+    ("cancel_funded_queued", {"fund_fixed_group", "finish_cancel", "_original_group_costs"}),
     ("cancel_policy_denial", {"record_provider_denial_quiescence", "finish_cancel"}),
 ])
 async def test_research_and_denial_paths_never_read_the_whole_ledger(
@@ -369,7 +369,7 @@ async def test_research_and_denial_paths_never_read_the_whole_ledger(
     watch_path("fund_fixed_group", research_accounting, research_coordinator)
     watch_path("finish_cancel", research_control)
     watch_path("precontact_intent_reusable", research_control)
-    watch_path("original_group_binds", research_readback)
+    watch_path("_original_group_costs", research_readback)
     watch_path("_materialized_dossier", research_readback)
     watch_path("record_provider_denial_quiescence", DurableJobRepository)
     with _ledger_rows_returned(engine, active) as returned:

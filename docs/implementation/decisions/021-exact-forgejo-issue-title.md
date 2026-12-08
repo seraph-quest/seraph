@@ -384,3 +384,12 @@ The optional adapter leaves CPU core startup and public browser grammar unchange
 The AC/validation map above controls actual Forgejo, Chromium, native job and managed cockpit verification. Official signature verification precedes fixture execution. Source, actual private artifacts, bounded logs and immutable physical inventories must support the final independent whole review.
 
 The mediator validates Chromium’s original exact UTF-8 form Content-Type and URLSearchParams ASCII body. The existing trusted transport normalizes the MIME header to `application/x-www-form-urlencoded`; the charset header is not claimed byte-identical. Actual Origin, Referer and observed Fetch metadata remain unchanged, and UTF-8 percent-encoded approved body bytes remain exact. This normalization grants no new permission or CSRF exception.
+
+## Addendum: read consent has no expiry (#1400)
+
+The operator rejected time-based validity. This replaces the 900-second limit
+and every read-consent expiry above. Read consent stays bound to the exact owner
+Root, site, account and connection, and lasts until the operator revokes it, the
+connection is configured again (including a credential rotation) or the Root
+ends. A limited-time grant from before this change must be given again. Job
+deadlines and approvals are unchanged.

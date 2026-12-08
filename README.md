@@ -64,6 +64,8 @@ For a fresh development checkout:
 ```bash
 git clone https://github.com/seraph-quest/seraph.git
 cd seraph
+# Linux: use an installed Python 3.12, not one that uv downloads (skip on macOS)
+uv venv --python-preference only-system --python 3.12 backend/.venv
 uv sync --project backend --locked --group dev
 npm ci --prefix frontend
 npm ci --prefix runtime/cordis --ignore-scripts
@@ -71,6 +73,12 @@ cp env.dev.example .env.dev
 ./manage.sh -e dev local up
 ./manage.sh -e dev local status
 ```
+
+The `uv venv` line matters on Linux: some Python builds that uv downloads lack
+functions the agent-command sandbox needs, and agent commands are then blocked
+(`python_build_unsupported`). It uses your system Python 3.12, or a python.org
+release built on this machine. To repair an existing install, stop Seraph,
+delete `backend/.venv`, then run the `uv venv` and `uv sync` lines again.
 
 Open the **[cockpit](http://127.0.0.1:3001)** or
 [API documentation](http://127.0.0.1:8004/docs). The core starts without a provider

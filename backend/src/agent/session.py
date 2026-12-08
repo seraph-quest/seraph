@@ -40,6 +40,7 @@ from src.memory.episodes import build_message_episode
 from src.memory.flush import flush_session_memory
 from src.security.trust_contract import TrustPrincipal
 from src.tools.process_tools import SessionProcessCleanupError, process_runtime_manager
+from src.vault.refs import revoke_session_secret_refs
 
 logger = logging.getLogger(__name__)
 
@@ -435,7 +436,8 @@ class SessionManager:
                 )
             )
             await db.delete(session)
-            return True
+        revoke_session_secret_refs(session_id)
+        return True
 
     async def list_sessions(
         self,

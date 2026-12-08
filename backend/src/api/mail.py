@@ -1689,6 +1689,18 @@ async def _complete_connection_revoke(
         return {"connection": _metadata(connection)}
 
 
+async def _purge_cordis_reads(owner: WorkBoardOwner, *, consent_id: str | None = None) -> None:
+    """Cordis-originated reads whose consent is revoked lose their encrypted owner artifacts (#1092, #1400).
+
+    The revocation is already committed, so a purge that fails is left to the periodic retention job.
+    """
+    from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
+    try:
+        await purge_cordis_mail_results(owner=owner, consent_id=consent_id)
+    except Exception:
+        logger.warning("Cordis mail result purge deferred after revoke", exc_info=True)
+
+
 @router.delete("/capabilities/mail/connections/{connection_id}")
 async def revoke_connection(request: Request, connection_id: str) -> dict[str, Any]:
     operator = _operator(request)
@@ -1740,6 +1752,7 @@ async def revoke_connection(request: Request, connection_id: str) -> dict[str, A
                 "recovery_action": "retry_cleanup",
             },
         )
+    await _purge_cordis_reads(owner)  # the reservation revoked every consent of this connection
     try:
         return await _complete_connection_revoke(
             owner,
@@ -1995,12 +2008,7 @@ async def revoke_consent(request: Request, consent_id: str) -> dict[str, Any]:
         row.updated_at = _now()
         await db.flush()
         revoked = {"consent": _consent_metadata(row)}
-    # Cordis-originated reads under this consent lose their encrypted owner artifacts (#1092).
-    from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
-    try:
-        await purge_cordis_mail_results(owner=owner, consent_id=consent_id)
-    except Exception:
-        logger.warning("Cordis mail result purge deferred after consent revoke", exc_info=True)
+    await _purge_cordis_reads(owner, consent_id=consent_id)
     return revoked
 
 

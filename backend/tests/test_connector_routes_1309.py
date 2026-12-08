@@ -460,7 +460,7 @@ async def test_a_draft_with_hidden_characters_is_refused(client, composed, api, 
         "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
         "request_key": "hidden"}, headers=ORIGIN)
     assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
-    for key, ordinary in (("lines", "Line one\nLine two\twith a tab"), ("crlf", "Line one\r\nLine two"),
+    for key, ordinary in (("lines", "Line one\nLine two\twith a tab"),
                           ("family", "Team \U0001F468\u200d\U0001F469\u200d\U0001F467 \u2764\ufe0f \u263a\ufe0e")):
         assert (await _draft(client, connection, grant, key=key, text=ordinary))["status"] == "accepted"
 
@@ -587,7 +587,7 @@ async def test_invisible_characters_in_allowed_categories_are_refused(client, co
     assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
     family = chr(0x1F468) + chr(0x200D) + chr(0x1F469) + chr(0x200D) + chr(0x1F467)
     for key, ordinary in (("family", "Team " + family), ("heart", "Thanks " + chr(0x2764) + chr(0xFE0F)),
-                          ("crlf", "Line one" + chr(13) + chr(10) + "Line two")):
+                          ("lines", "Line one" + chr(10) + "Line two")):
         assert (await _draft(client, connection, grant, key=key, text=ordinary))["status"] == "accepted"
 
 
@@ -603,9 +603,8 @@ ZWJ, VS15, VS16 = chr(0x200D), chr(0xFE0E), chr(0xFE0F)
     "Ship it on Friday." + chr(9),                                 # a trailing tab
     "Ship" + chr(0xA0) + "it",                                     # a no-break space
     "Ship" + chr(0x2003) + "it",                                   # an em space
-    "Ship it" + chr(13) + "on Friday.",                            # a bare carriage return
     chr(0x1F1EB) + " half a flag",
-    "e" + chr(0x301) * 3,                                          # more than two marks in a row
+    "x" + chr(0x301) * 3,                                          # more than two marks in a row
     "Ship" + chr(0xE0041) + "it",                                  # a tag character
 ])
 async def test_the_payload_allowlist_refuses_every_reviewer_probe(client, composed, api, text_value):
@@ -619,6 +618,55 @@ async def test_the_payload_allowlist_refuses_every_reviewer_probe(client, compos
     assert response.status_code == 409 and response.json()["detail"]["code"] == "connector_draft_invalid"
 
 
+NOT_NORMALIZED, CARRIAGE_RETURN, LOOK_ALIKE = (
+    "connector_draft_not_normalized", "connector_draft_carriage_return", "connector_draft_look_alike")
+
+
+def _points(*points):
+    return "".join(map(chr, points))
+
+
+@pytest.mark.parametrize(("code", "text_value"), [
+    (CARRIAGE_RETURN, "Ship it" + chr(13) + "on Friday."),
+    (CARRIAGE_RETURN, "Line one" + chr(13) + chr(10) + "Line two"),           # CR LF looks like LF
+    (NOT_NORMALIZED, "cafe" + chr(0x301)),                                    # looks like the composed accent
+    (NOT_NORMALIZED, chr(0x212B) + "ngstrom"),                                # a singleton that NFC replaces
+    (LOOK_ALIKE, "Please p" + chr(0x430) + "y today"),                        # a Cyrillic a in a Latin word
+    (LOOK_ALIKE, "Please p" + chr(0x4D1) + "y today"),                        # the same with a breve
+    (LOOK_ALIKE, "Please " + _points(0x440, 0x430, 0x443) + " today"),        # "pay" entirely in Cyrillic
+    (LOOK_ALIKE, chr(0x435) + "-mail me"),                                    # a lone Cyrillic e
+    (LOOK_ALIKE, "G" + chr(0x3BF) + "od"),                                    # a Greek omicron in a Latin word
+    (LOOK_ALIKE, _points(0x39F, 0x39A) + " then"),                            # "OK" entirely in Greek
+    (LOOK_ALIKE, "5" + chr(0x3BC) + "m then " + _points(0x39F, 0x39A)),       # a unit does not put Greek in use
+    (LOOK_ALIKE, "5 " + chr(0x3BC) + " then " + _points(0x39F, 0x39A)),       # nor does a lone symbol
+    (LOOK_ALIKE, "G" + chr(0x585) + "od"),                                    # an Armenian oh in a Latin word
+    (LOOK_ALIKE, "Привет, p" + chr(0x430) + "y"),                             # still mixed when the script is in use
+    (LOOK_ALIKE, "Go " + _points(0x570, 0x578, 0x585)),                       # whole words: Armenian
+    (LOOK_ALIKE, "Go " + _points(0xA4E0, 0xA4F3, 0xA4EA)),                    # Lisu
+    (LOOK_ALIKE, "Go now " + chr(0xA4F8)),                                    # a Lisu tone drawn like a full stop
+    (LOOK_ALIKE, "Go " + _points(0x13D9, 0x13A0)),                            # Cherokee capitals
+    (LOOK_ALIKE, "Go " + _points(0xABA9, 0xAB70)),                            # Cherokee small letters
+    (LOOK_ALIKE, "Go " + _points(0x2C9E, 0x2C94)),                            # Coptic
+    (LOOK_ALIKE, "Go " + _points(0x15C5, 0x146D)),                            # Canadian syllabics
+    (LOOK_ALIKE, "Go " + _points(0x2D54, 0x2D5D)),                            # Tifinagh
+    (LOOK_ALIKE, "Chapter " + chr(0x2163)),                                   # Roman numeral characters
+    (LOOK_ALIKE, "M" + chr(0x2170) + "x"),
+    (LOOK_ALIKE, "P" + chr(0x251) + "y today"),                               # a Latin alpha
+    (LOOK_ALIKE, "Bu" + chr(0x261)),                                          # a Latin script g
+    (LOOK_ALIKE, chr(0xFB01) + "x"),                                          # an fi ligature
+    (LOOK_ALIKE, "Ship " + chr(0x1D5C2) + "t"),                               # a mathematical sans-serif i
+])
+async def test_text_that_looks_like_other_text_is_refused_with_its_reason(client, composed, api, code, text_value):
+    """#1423: two payloads that read the same must not differ in what is sent."""
+    connection = await _connect(client)
+    grant = await _grant(client, connection)
+    response = await client.post(f"/api/connectors/connections/{connection['connection_id']}/drafts", json={
+        "capability_id": DRAFT, "grant_id": grant["grant_id"], "expected_connection_revision": connection["revision"],
+        "expected_grant_revision": grant["revision"], "content": {"channel": "C1", "text": text_value},
+        "request_key": "look-alike"}, headers=ORIGIN)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == code
+
+
 async def test_the_payload_allowlist_keeps_ordinary_text_and_emoji(client, composed, api):
     connection = await _connect(client)
     grant = await _grant(client, connection)
@@ -629,9 +677,18 @@ async def test_the_payload_allowlist_keeps_ordinary_text_and_emoji(client, compo
         "heart-on-fire": chr(0x2764) + VS16 + ZWJ + chr(0x1F525),
         "thumbs-up": "Done " + chr(0x1F44D) + chr(0x1F3FD),
         "flag": "Paris " + chr(0x1F1EB) + chr(0x1F1F7),
-        "crlf": "Line one" + chr(13) + chr(10) + "Line two",
+        "lines": "Line one" + chr(10) + "Line two",
         "composed": "caf" + chr(0xE9) + " cr" + chr(0xE8) + "me br" + chr(0xFB) + "l" + chr(0xE9) + "e",
-        "decomposed": "cafe" + chr(0x301),
+        "mark-with-no-composed-form": "x" + chr(0x301),
+        "russian": "Привет, оплата в пятницу. А у нас всё хорошо.",
+        "russian-and-english": "Обсудили API и demo, а с README всё ок.",
+        "greek": "Καλημέρα, το σχέδιο είναι έτοιμο.",
+        "units": "10kΩ, 5μm, Δx and 3π",
+        "armenian": "Բարև, հանդիպումը ուրբաթ է։",
+        "cherokee": "ᏣᎳᎩ ᎦᏬᏂᎯᏍᏗ",
+        "information-sign": chr(0x2139) + " Note",
+        "ordinals": "1º, 2ª, x² and ½",
+        "japanese": "TシャツとLINEで送信",
         "punctuation": "Price: $5, 10% off! (Really?) " + chr(0x20AC) + "3 & co. -- \"quoted\" 'single' [x] {y} #team @nat",
     }
     for key, text_value in accepted.items():

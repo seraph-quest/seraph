@@ -1,36 +1,79 @@
-"""Session-scoped opaque references for secret values."""
+"""Session-scoped opaque references for secret values.
+
+A reference has no expiry (#1400). It ends with a real change: the stored
+secret is updated, revoked or deleted, its owner's login ends, the
+conversation is deleted, or a one-time reference is used. Writers drop the
+references they invalidate (``revoke_*``); the resolving tool also compares
+``SecretSource.binding`` with the vault and checks the owner's login at each
+use, so a change made by any other writer stops the next call too.
+"""
 
 from __future__ import annotations
 
 import re
-import time
+from dataclasses import dataclass
 from threading import Lock
 from uuid import uuid4
 
 _REF_PREFIX = "secret://"
 _REF_RE = re.compile(r"secret://([0-9a-f]{32})")
-_REF_TTL_SECONDS = 3600
 
 _lock = Lock()
 _issued_refs: dict[str, dict[str, dict[str, object]]] = {}
 
 
-def _prune_expired(now: float) -> None:
-    expired_sessions: list[str] = []
-    for session_id, refs in _issued_refs.items():
-        expired_tokens = []
-        for token, ref in refs.items():
-            issued_at = float(ref.get("issued_at", 0.0))
-            ttl_seconds = float(ref.get("ttl_seconds", _REF_TTL_SECONDS))
-            if now - issued_at > ttl_seconds:
-                expired_tokens.append(token)
-        for token in expired_tokens:
-            refs.pop(token, None)
-        if not refs:
-            expired_sessions.append(session_id)
+@dataclass(frozen=True)
+class SecretSource:
+    """The vault row a reference stands for; ``binding`` changes whenever that row does."""
 
-    for session_id in expired_sessions:
-        _issued_refs.pop(session_id, None)
+    owner_principal_id: str
+    key: str
+    binding: str
+
+
+def _revoke(matches) -> None:
+    with _lock:
+        for session_id in list(_issued_refs):
+            refs = {token: ref for token, ref in _issued_refs[session_id].items() if not matches(session_id, ref)}
+            if refs:
+                _issued_refs[session_id] = refs
+            else:
+                del _issued_refs[session_id]
+
+
+def revoke_secret_refs(key: str, *, owner_principal_id: str | None) -> None:
+    """The stored secret changed or is gone: drop every reference to it, with its value."""
+    _revoke(lambda _session, ref: ref["source"] is not None and ref["source"].key == key
+            and ref["source"].owner_principal_id == owner_principal_id)
+
+
+def revoke_owner_secret_refs(owner_principal_id: str) -> None:
+    """The owner's login ended: logout, revoked ownership, or the login's own end."""
+    _revoke(lambda _session, ref: ref["source"] is not None
+            and ref["source"].owner_principal_id == owner_principal_id)
+
+
+def revoke_session_secret_refs(session_id: str) -> None:
+    """The conversation was deleted."""
+    _revoke(lambda session, _ref: session == session_id)
+
+
+def secret_ref_owners() -> set[str]:
+    """Every principal that holds a reference now."""
+    with _lock:
+        return {ref["source"].owner_principal_id for refs in _issued_refs.values() for ref in refs.values()
+                if ref["source"] is not None}
+
+
+def secret_ref_sources(value, session_id: str) -> set[SecretSource]:
+    """The vault rows behind every known reference inside ``value``."""
+    if isinstance(value, str):
+        with _lock:
+            refs = _issued_refs.get(session_id, {})
+            return {refs[token]["source"] for token in _REF_RE.findall(value)
+                    if token in refs and refs[token]["source"] is not None}
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
+    return {source for item in items for source in secret_ref_sources(item, session_id)}
 
 
 def issue_secret_ref(
@@ -46,9 +89,13 @@ def issue_secret_ref(
     secret_version: str | None = None,
     revocation_epoch: int = 0,
     one_time: bool = False,
-    ttl_seconds: int = _REF_TTL_SECONDS,
+    source: SecretSource | None = None,
 ) -> str:
-    """Create an opaque reference bound to the current session and required scope."""
+    """Create an opaque reference bound to the current session and required scope.
+
+    Asking again for the same secret and scope returns the same reusable
+    reference, so a long conversation holds one per secret and scope.
+    """
     normalized_tool = _normalize_scope_value(tool_name)
     normalized_field = _normalize_scope_value(field_name)
     normalized_host = _normalize_scope_value(destination_host)
@@ -57,7 +104,6 @@ def issue_secret_ref(
         raise ValueError("Secret references require tool, field, and destination scope.")
 
     token = uuid4().hex
-    now = time.time()
     scope = {
         "tool_name": normalized_tool,
         "field_name": normalized_field,
@@ -70,11 +116,14 @@ def issue_secret_ref(
         "one_time": bool(one_time),
     }
     with _lock:
-        _prune_expired(now)
-        _issued_refs.setdefault(session_id, {})[token] = {
+        refs = _issued_refs.setdefault(session_id, {})
+        if source is not None and not one_time:
+            for existing, ref in refs.items():
+                if ref["source"] == source and ref["scope"] == scope:
+                    return f"{_REF_PREFIX}{existing}"
+        refs[token] = {
             "secret_value": secret_value,
-            "issued_at": now,
-            "ttl_seconds": int(ttl_seconds),
+            "source": source,
             "scope": scope,
             "used": False,
         }
@@ -195,11 +244,6 @@ def _resolve_secret_refs_in_string(
     if _REF_PREFIX not in value:
         return value, []
 
-    now = time.time()
-    with _lock:
-        _prune_expired(now)
-        session_refs = _issued_refs.get(session_id, {})
-
     secret_values: list[str] = []
     consumed_tokens: list[str] = []
 
@@ -207,7 +251,7 @@ def _resolve_secret_refs_in_string(
         token = match.group(1)
         ref = session_refs.get(token)
         if ref is None:
-            raise ValueError("Secret reference is expired, unknown, or belongs to another session.")
+            raise ValueError("Secret reference is unknown, revoked, or belongs to another session.")
         scope = ref.get("scope")
         if not isinstance(scope, dict):
             scope = {}
@@ -230,13 +274,12 @@ def _resolve_secret_refs_in_string(
             consumed_tokens.append(token)
         return secret_value
 
-    resolved = _REF_RE.sub(_replace, value)
-    if consumed_tokens:
-        with _lock:
-            refs = _issued_refs.get(session_id, {})
-            for token in consumed_tokens:
-                if token in refs:
-                    refs[token]["used"] = True
+    # One lock over check and use, so two calls at once cannot both use a one-time reference.
+    with _lock:
+        session_refs = _issued_refs.get(session_id, {})
+        resolved = _REF_RE.sub(_replace, value)
+        for token in consumed_tokens:
+            session_refs[token].update(used=True, secret_value="")
     return resolved, secret_values
 
 

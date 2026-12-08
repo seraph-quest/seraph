@@ -26,7 +26,7 @@ def secure_capability_host_dimensions() -> list[dict[str, str]]:
         {
             "name": "credential_egress",
             "label": "Credential egress",
-            "summary": "Secret references must be session-bound, unexpired, field-scoped, and destination-host allowlisted before resolution.",
+            "summary": "Secret references must be session-bound, unrevoked, field-scoped, and destination-host allowlisted before resolution.",
         },
         {
             "name": "workspace_secret_files",
@@ -76,7 +76,7 @@ def secure_capability_host_failure_taxonomy() -> list[dict[str, str]]:
         {
             "name": "secret_ref_replay",
             "severity": "high",
-            "summary": "An expired, cross-session, or destination-mismatched secret reference resolves instead of failing closed.",
+            "summary": "A revoked, cross-session, or destination-mismatched secret reference resolves instead of failing closed.",
         },
         {
             "name": "ambient_process_secret_leak",

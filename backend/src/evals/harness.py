@@ -10288,7 +10288,7 @@ async def _eval_observer_delivery_gate_audit() -> dict[str, Any]:
     delivered_ctx = _make_context(user_state="available", interruption_mode="balanced", attention_budget_remaining=3)
     queued_ctx = _make_context(user_state="deep_work", interruption_mode="balanced", attention_budget_remaining=3)
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [delivered_ctx, queued_ctx]
+    mock_context_manager.get_context.return_value = delivered_ctx
     mock_context_manager.decrement_attention_budget = MagicMock()
     mock_ws_manager = MagicMock()
     mock_ws_manager.active_count = 2
@@ -10315,6 +10315,7 @@ async def _eval_observer_delivery_gate_audit() -> dict[str, Any]:
         await deliver_or_queue(
             WSResponse(type="proactive", content="Ship it", intervention_type="advisory", urgency=3)
         )
+        mock_context_manager.get_context.return_value = queued_ctx
         await deliver_or_queue(
             WSResponse(type="proactive", content="Queue it", intervention_type="advisory", urgency=3)
         )
@@ -10342,7 +10343,7 @@ async def _eval_observer_delivery_transport_audit() -> dict[str, Any]:
     delivered_ctx = _make_context(user_state="available", interruption_mode="balanced", attention_budget_remaining=3)
     failed_ctx = _make_context(user_state="available", interruption_mode="balanced", attention_budget_remaining=3)
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [delivered_ctx, failed_ctx]
+    mock_context_manager.get_context.return_value = delivered_ctx
     mock_context_manager.is_daemon_connected.return_value = False
     mock_context_manager.decrement_attention_budget = MagicMock()
     # Keep the transport audit deterministic: websocket failures should stay
@@ -10383,6 +10384,7 @@ async def _eval_observer_delivery_transport_audit() -> dict[str, Any]:
         await deliver_or_queue(
             WSResponse(type="proactive", content="Ship it", intervention_type="advisory", urgency=3)
         )
+        mock_context_manager.get_context.return_value = failed_ctx
         await deliver_or_queue(
             WSResponse(type="proactive", content="Missed transport", intervention_type="advisory", urgency=3)
         )
@@ -10494,7 +10496,7 @@ async def _eval_observer_delivery_decision_behavior() -> dict[str, Any]:
         attention_budget_remaining=3,
     )
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [available_ctx, blocked_ctx]
+    mock_context_manager.get_context.return_value = available_ctx
     mock_context_manager.decrement_attention_budget = MagicMock()
     mock_ws_manager = MagicMock()
     mock_ws_manager.active_count = 1
@@ -10522,6 +10524,7 @@ async def _eval_observer_delivery_decision_behavior() -> dict[str, Any]:
         patch.object(audit_repository, "log_event", mock_log_event),
     ):
         delivered = await deliver_or_queue(message)
+        mock_context_manager.get_context.return_value = blocked_ctx
         queued = await deliver_or_queue(message)
 
     delivered_event = _find_audit_call(
@@ -25632,7 +25635,7 @@ async def _eval_observer_delivery_salience_confidence_behavior() -> dict[str, An
         interruption_cost="high",
     )
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [calibrated_ctx, degraded_ctx]
+    mock_context_manager.get_context.return_value = calibrated_ctx
     mock_context_manager.decrement_attention_budget = MagicMock()
     mock_context_manager.is_daemon_connected.return_value = False
     mock_ws_manager = MagicMock()
@@ -25669,6 +25672,7 @@ async def _eval_observer_delivery_salience_confidence_behavior() -> dict[str, An
         patch.object(audit_repository, "log_event", mock_log_event),
     ):
         calibrated = await deliver_or_queue(calibrated_message, guardian_confidence="grounded")
+        mock_context_manager.get_context.return_value = degraded_ctx
         degraded = await deliver_or_queue(degraded_message, guardian_confidence="grounded")
 
     delivered_event = _find_audit_call(

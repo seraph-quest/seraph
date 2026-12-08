@@ -2220,5 +2220,5 @@ async def test_a_switch_to_focus_while_a_message_is_prepared_decides_that_messag
     finally:
         for p in reversed(patches):
             p.stop()
-    assert decision.action == InterventionAction.bundle
+    assert (decision.action, decision.reason) == (InterventionAction.bundle, "focus_mode")
     mock_ws.broadcast.assert_not_called()

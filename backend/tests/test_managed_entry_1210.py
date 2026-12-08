@@ -412,8 +412,13 @@ async def test_the_headless_child_composes_no_cockpit_or_edge_plugin(monkeypatch
                                    "--drop=seraph-edge,seraph-edge", "seraph-edge"])
 def test_the_child_refuses_any_other_scope(scope):
     reviewed = reviewed_composition(node_path=Path(support.NODE))
-    result = subprocess.run([*reviewed.child_argv, scope], cwd=reviewed.root, env=managed_entry.SUPERVISOR_ENV,
-                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+    reader, writer = os.pipe()  # stays open: an accepted scope would wait for its first frame
+    try:
+        result = subprocess.run([*reviewed.child_argv, scope], cwd=reviewed.root, env=managed_entry.SUPERVISOR_ENV,
+                                stdin=reader, capture_output=True, text=True, timeout=120, check=False)
+    finally:
+        os.close(reader)
+        os.close(writer)
     assert result.returncode == 1 and "fenced" in result.stderr and result.stdout == ""
 
 

@@ -290,7 +290,7 @@ export const DROPPABLE_BUNDLES: Readonly<Record<string, readonly string[]>> = Ob
 export function parseDropped(args: readonly string[]): string[] {
   if (args.length === 0) return [];
   const dropped = args.length === 1 && args[0]!.startsWith('--drop=') ? args[0]!.slice('--drop='.length).split(',') : [];
-  if (!dropped.length || dropped.join() !== Object.keys(DROPPABLE_BUNDLES).filter(bundle => dropped.includes(bundle)).join()) throw new ProtocolError('invalid composition scope');
+  if (!dropped[0] || dropped.join() !== Object.keys(DROPPABLE_BUNDLES).filter(bundle => dropped.includes(bundle)).join()) throw new ProtocolError('invalid composition scope');
   return dropped;
 }
 /** The reviewed profile without the plugins of the dropped bundles. Dropping nothing changes nothing. */

@@ -156,9 +156,12 @@ def test_original_sandbox_method_and_bootstrap_are_source_pinned():
     # Re-pinned for #1350: the persisted-settings symlink check now compares errno.ELOOP
     # (``getattr(os, "ELOOP", 40)`` was always the Linux value, so macOS reported a symlink as
     # invalid). The added ``import errno`` moved the same raise one line down (3981 -> 3982).
-    assert hashlib.sha256(sandbox).hexdigest() == '0abb6ed321193dcc2f2f4c62391dde998a6c8de7f0e591120f5f54961735011a'
+    # Re-pinned for #1425: ``cancel`` fences a job whose owned child has already exited. Its
+    # ``_owned_child_reaped`` helper sits above ``execute_job`` and moved the same raise 14 lines
+    # down (3982 -> 3996); ``execute_job`` itself is unchanged.
+    assert hashlib.sha256(sandbox).hexdigest() == '3962a6d2925d7435ad10fb8625ee873c6dd341a92664ea22a160037b47faaecd'
     assert native._PUBLICATION_ORIGINAL_EXECUTE_CODE is native._PUBLICATION_ORIGINAL_EXECUTE.__code__
-    raises = [node for node in ast.walk(ast.parse(sandbox)) if isinstance(node, ast.Raise) and node.lineno == 3982]
+    raises = [node for node in ast.walk(ast.parse(sandbox)) if isinstance(node, ast.Raise) and node.lineno == 3996]
     assert len(raises) == 1
     assert raises[0].exc.args[0].value == 'local worker was blocked before terminal readback'
     source = (root / 'src/execution/repo_publication_runtime.py').read_bytes()

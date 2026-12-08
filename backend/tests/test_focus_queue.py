@@ -185,3 +185,124 @@ async def test_focus_that_starts_between_two_notifications_holds_the_rest(async_
         assert await delivery.deliver_queued_bundle() == 1
     assert len(bodies) == 1 and "First owner." in bodies[0]
     assert [item.content for item in await insight_queue.peek_all()] == ["Second owner."]
+
+
+def _connect(connected):
+    from src.scheduler import connection_manager
+
+    connection_manager.ws_manager.active_count = int(connected)
+
+
+async def _refresh():
+    await context_manager.refresh()
+    await drain_tracked_tasks()
+
+
+@pytest.mark.asyncio
+async def test_focus_that_ends_in_the_evening_sends_the_next_morning(client, async_db, sent, monkeypatch):
+    day = {"time_of_day": "evening", "day_of_week": "Monday", "is_working_hours": False}
+    monkeypatch.setattr("src.observer.sources.time_source.gather_time", lambda: day)
+    await insight_queue.enqueue("Review the launch notes.")
+    await _set_mode(client, "focus")
+    await _refresh()
+    assert context_manager.get_context().user_state == "winding_down"
+    await _set_mode(client, "balanced")
+    await _refresh()
+    assert sent == []
+    day["time_of_day"] = "morning"
+    await _refresh()
+    await _refresh()
+    assert len(sent) == 1 and await insight_queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_focus_that_ends_with_nothing_connected_sends_once_something_is(client, async_db, sent):
+    await insight_queue.enqueue("Review the launch notes.")
+    await _set_mode(client, "focus")
+    _connect(False)
+    await _set_mode(client, "balanced")
+    await _refresh()
+    assert sent == [] and await insight_queue.count() == 1
+    _connect(True)
+    await _refresh()
+    assert len(sent) == 1 and await insight_queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_focus_that_ends_while_the_observer_is_blocked_sends_once_it_is_active(client, async_db, sent):
+    await insight_queue.enqueue("Review the launch notes.")
+    await _set_mode(client, "focus")
+    block = SimpleNamespace(reason="cordis_boot_proof_missing")
+    with patch("src.runtime_plugins.adapters.adapter_gate.check", return_value=block):
+        await _set_mode(client, "balanced")
+        assert sent == []
+    await _refresh()
+    assert len(sent) == 1 and await insight_queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_messages_left_from_the_last_run_go_out_after_a_restart(async_db, sent):
+    from src.db.models import UserProfile
+
+    await insight_queue.enqueue("Review the launch notes.")
+    context_manager.use_saved_modes(UserProfile(id="singleton"))
+    await _refresh()
+    assert len(sent) == 1 and await insight_queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_release_that_fails_is_tried_again_only_when_a_transport_changes(client, async_db, sent, monkeypatch):
+    await insight_queue.enqueue("Review the launch notes.")
+    tries = AsyncMock(return_value=0)
+    monkeypatch.setattr("src.observer.delivery.deliver_queued_bundle", tries)
+    await _set_mode(client, "focus")
+    await _set_mode(client, "balanced")
+    await _refresh()
+    await _refresh()
+    assert tries.await_count == 1
+    context_manager.update_screen_context("Safari", None)  # the daemon connects
+    await _refresh()
+    await _refresh()
+    assert tries.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_message_queued_just_after_focus_ended_goes_out(async_db, sent, monkeypatch):
+    from src.models.schemas import WSResponse
+    from src.observer.delivery import deliver_or_queue
+
+    context_manager.update_interruption_mode("focus")
+    enqueue = insight_queue.enqueue
+
+    async def focus_ends_first(**kwargs):
+        # The delivery for the end of focus finds the queue still empty.
+        context_manager.update_interruption_mode("balanced")
+        await drain_tracked_tasks()
+        assert sent == []
+        return await enqueue(**kwargs)
+
+    monkeypatch.setattr(insight_queue, "enqueue", focus_ends_first)
+    decision = await deliver_or_queue(WSResponse(
+        type="proactive", content="Review the launch notes.", intervention_type="advisory", urgency=2))
+    await drain_tracked_tasks()
+    assert decision.reason == "focus_mode"
+    assert len(sent) == 1 and await insight_queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_restarting_the_expiry_keeps_the_order_and_messages_still_expire(client, async_db, sent):
+    now = datetime.now(timezone.utc)
+    await _set_mode(client, "focus")
+    async with async_db() as db:
+        db.add_all([QueuedInsight(content=f"Note {index}.", created_at=now - timedelta(hours=40 - index))
+                    for index in range(5)])
+    before = [item.content for item in await insight_queue.peek_all()]
+    context_manager._context.user_state = "in_meeting"
+    for mode in ("balanced", "focus", "balanced"):
+        await _set_mode(client, mode)
+        assert [item.content for item in await insight_queue.peek_all()] == before
+    # Focus is off: a day later they expire as usual.
+    async with async_db() as db:
+        from sqlalchemy import update
+        await db.execute(update(QueuedInsight).values(created_at=now - timedelta(hours=25)))
+    assert await insight_queue.peek_all() == [] and sent == []

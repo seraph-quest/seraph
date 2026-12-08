@@ -527,7 +527,8 @@ def test_the_inventory_owns_the_gated_and_the_deliberately_ungated_observer_rows
     for symbol in ("src.observer.sources.calendar_source:gather_calendar",
                    "src.observer.manager:ContextManager._start_bundle_delivery",
                    f"{_LS}context_manager.refresh]",
-                   f"{_LS}context_manager.update_approval_mode]",
+                   f"{_LS}context_manager.use_saved_modes]",
+                   f"{_LS}context_manager.use_strictest_modes]",
                    f"{_JOB}screen_cleanup]",
                    "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads"):
         assert owned.get(symbol) == OBSERVER_DOMAIN, symbol

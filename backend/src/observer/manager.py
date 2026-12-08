@@ -171,6 +171,8 @@ class ContextManager:
         self._lock = asyncio.Lock()
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
         self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
+        self._release_due = False  # messages held by focus, or left from the last run, still have to go out
+        self._release_tried: tuple[bool, bool] | None = None  # the transports at the last try
         self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
 
     def _with_shared_fields(self, context: CurrentContext) -> CurrentContext:
@@ -477,6 +479,8 @@ class ContextManager:
                 )
                 if triggered_bundle_delivery:
                     self._start_bundle_delivery(f"state transition {old.user_state} → {new_user_state}")
+                elif scope_key is None:
+                    triggered_bundle_delivery = self._release_held_messages()
 
                 await log_background_task_event(
                     task_name="observer_context_refresh",
@@ -511,6 +515,34 @@ class ContextManager:
             )
             raise
 
+    def release_held_messages(self) -> None:
+        """Focus is over: send what it held now, or at the first refresh that finds it possible."""
+        self._release_due, self._release_tried = True, None
+        self._release_held_messages()
+
+    def _release_held_messages(self) -> bool:
+        """Start the delivery still owed, if the user is free and a transport is connected.
+
+        After a try that left messages behind, only a change of transport starts another from here.
+        """
+        from src.scheduler.connection_manager import ws_manager
+
+        context = self.get_context()
+        transports = (ws_manager.active_count > 0, self.is_daemon_connected())
+        if (
+            not self._release_due
+            or context.interruption_mode == InterruptionMode.focus.value
+            or context.user_state not in _UNBLOCKED_STATES
+            # A blocked observer does not know whether the user is free.
+            or (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
+            or not any(transports)
+            or transports == self._release_tried
+        ):
+            return False
+        self._release_tried = transports
+        self._start_bundle_delivery("focus mode or a restart held messages")
+        return True
+
     def _start_bundle_delivery(self, cause: str) -> None:
         self._transition_epoch += 1
         epoch = self._transition_epoch
@@ -535,13 +567,21 @@ class ContextManager:
             return
         try:
             from src.observer.delivery import deliver_queued_bundle
-            from src.observer.insight_queue import PEEK_ALL_LIMIT
+            from src.observer.insight_queue import insight_queue
 
             async with self._bundle_lock:
-                delivered_count = batch = await deliver_queued_bundle()
-                while batch == PEEK_ALL_LIMIT:  # a full read: there may be more
-                    batch = await deliver_queued_bundle()
-                    delivered_count += batch
+                # Cleared first: a release asked for while this one runs stays owed.
+                still_due, self._release_due = self._release_due, False
+                try:
+                    delivered_count = batch = await deliver_queued_bundle()
+                    left = await insight_queue.count()
+                    while batch and left:  # one bundle holds a limited number of messages
+                        batch = await deliver_queued_bundle()
+                        delivered_count += batch
+                        left = await insight_queue.count()
+                    still_due = still_due and left > 0
+                finally:
+                    self._release_due = self._release_due or still_due
             await log_background_task_event(
                 task_name="observer_queued_bundle_delivery",
                 outcome="succeeded",
@@ -657,8 +697,8 @@ class ContextManager:
     def update_interruption_mode(self, mode: str) -> None:
         """Change interruption mode and reset budget to mode default.
 
-        Focus holds queued messages. When it ends they go out at once if the user is free,
-        otherwise when the meeting or other blocked state ends.
+        Focus holds queued messages. When it ends they go out at once if the user is free and
+        reachable, otherwise as soon as that is so.
         """
         focus = InterruptionMode.focus.value
         focus_ended = self._context.interruption_mode == focus and mode != focus
@@ -667,14 +707,8 @@ class ContextManager:
         self._context.attention_budget_remaining = user_state_machine.get_default_budget(mode)
         self._context.attention_budget_last_reset = get_clock().now(timezone.utc)
         logger.info("Interruption mode set to %s (budget=%d)", mode, self._context.attention_budget_remaining)
-        current = self.get_context()
-        if (
-            focus_ended
-            and current.user_state in _UNBLOCKED_STATES
-            # A blocked observer (a management-only start, say) does not know whether the user is free.
-            and not (current.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
-        ):
-            self._start_bundle_delivery("the end of focus mode")
+        if focus_ended:
+            self.release_held_messages()
 
     def use_strictest_modes(self) -> None:
         """Startup could not read the saved modes: never run looser than the operator may have chosen."""
@@ -682,7 +716,8 @@ class ContextManager:
         self._unread_modes = set(_STRICTEST_MODES)
 
     def use_saved_modes(self, profile) -> None:
-        """Apply every mode saved in ``profile``."""
+        """Apply every mode saved in ``profile`` at startup."""
+        self._release_due = True  # the last run may have ended before it could send what focus held
         self._apply_modes({name: getattr(profile, name) for name in _STRICTEST_MODES})
 
     async def restore_saved_modes(self, profile) -> None:
@@ -703,7 +738,7 @@ class ContextManager:
             try:
                 from src.profile.service import get_or_create_profile
 
-                await self.restore_saved_modes(await get_or_create_profile())
+                await get_or_create_profile()  # restores them
             except Exception:
                 logger.warning("The saved modes still cannot be read", exc_info=True)
 

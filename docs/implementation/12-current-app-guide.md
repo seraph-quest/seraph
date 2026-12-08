@@ -2160,15 +2160,18 @@ Deliberately not gated, though owned by the domain:
   Skipping it would silently widen tool and MCP policy to `full`, so it always
   runs. If the profile cannot be read, `use_strictest_modes` sets tools `safe`,
   MCP `disabled`, approvals `high_risk`, interruption `focus` and capture
-  `on_switch`. The mode settings routes then return a `reason`, which the status
-  bar and Settings show. Every later successful profile read (a chat turn, a
-  mode settings read, a context refresh) restores the modes that were not
+  `on_switch`. The mode settings routes then return a `reason`, which Settings
+  shows, and the status bar too for tools, MCP and approvals. Every later successful profile read (a chat turn, a
+  mode settings read, an admitted context refresh) restores the modes that were not
   changed meanwhile. A missing profile row is not a failure: it is created with
   the defaults.
 
 **Queued messages and focus.** `deliver_queued_bundle` sends nothing in `focus`
 mode. Queued messages go out when a meeting or other blocked state ends outside
-focus, or when focus ends while the user is free; one delivery runs at a time.
+focus, or when focus ends while the user is free and a cockpit or the daemon is
+connected. Otherwise the release stays owed: a later refresh starts it once that
+is so, also after a restart, and tries again only when a transport connects or
+disconnects. One delivery runs at a time.
 The queue's 24-hour expiry pauses in focus and starts again when focus ends.
 
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail

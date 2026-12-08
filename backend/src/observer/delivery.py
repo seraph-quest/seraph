@@ -1189,6 +1189,10 @@ async def deliver_or_queue(
             await insight_queue.enqueue(
                 **insight_kwargs,
             )
+            focus = InterruptionMode.focus.value
+            if ctx.interruption_mode == focus and context_manager.get_context().interruption_mode != focus:
+                # Focus ended after the decision, and the delivery that followed may have missed this message.
+                context_manager.release_held_messages()
             logger.info("Queued proactive message (state=%s, mode=%s)", ctx.user_state, ctx.interruption_mode)
             await log_observer_delivery_event(
                 decision="queued",

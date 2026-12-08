@@ -28,6 +28,7 @@ import httpx
 from src.audit.formatting import redact_for_audit
 from src.audit.runtime import log_integration_event_sync
 from src.security.site_policy import evaluate_site_access
+from src.utils.http_body import closing_body
 from src.vault.repository import vault_repository
 
 logger = logging.getLogger(__name__)
@@ -197,17 +198,19 @@ class _BoundedMCPStream(httpx.AsyncByteStream):
         total = 0
         pending = bytearray()
         try:
-            async for chunk in self.stream:
-                total += len(chunk)
-                if total > TASK_OUTPUT_BYTES:
-                    raise MCPTaskOutputLimit("mcp_task_output_byte_limit")
-                pending.extend(chunk)
-                if self.sse:
-                    while match := re.search(rb"\r\n\r\n|\n\n|\r\r", pending):
-                        event = bytes(pending[:match.end()])
-                        del pending[:match.end()]
-                        self._check_event(event)
-                        yield event
+            # The limits raise mid-stream: close httpx's nested generators too (#1244).
+            async with closing_body(aiter(self.stream)) as chunks:
+                async for chunk in chunks:
+                    total += len(chunk)
+                    if total > TASK_OUTPUT_BYTES:
+                        raise MCPTaskOutputLimit("mcp_task_output_byte_limit")
+                    pending.extend(chunk)
+                    if self.sse:
+                        while match := re.search(rb"\r\n\r\n|\n\n|\r\r", pending):
+                            event = bytes(pending[:match.end()])
+                            del pending[:match.end()]
+                            self._check_event(event)
+                            yield event
             if pending:
                 if self.sse:
                     self._check_event(pending)

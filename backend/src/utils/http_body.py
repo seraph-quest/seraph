@@ -35,19 +35,23 @@ async def close_body(iterator: Any) -> None:
     stream's own). Closing the outer one does not close the inner ones: they
     would be left to the collector, whose ``aclose()`` tasks run after the
     request, and possibly after its event loop, has ended. Every generator is
-    closed even if closing one fails; the first failure is raised.
+    closed even if closing one fails; the first failure is raised, but a
+    cancellation that arrives while closing wins over an ordinary error.
     """
 
     generators = _nested_generators(iterator)
     if not generators:
-        await iterator.aclose()
+        # A stream may return a plain iterator, which need not have ``aclose``.
+        if (aclose := getattr(iterator, "aclose", None)) is not None:
+            await aclose()
         return
     failure: BaseException | None = None
     for generator in generators:
         try:
             await generator.aclose()
         except BaseException as error:  # noqa: BLE001 - re-raised once all are closed
-            failure = failure or error
+            if failure is None or (isinstance(failure, Exception) and not isinstance(error, Exception)):
+                failure = error
     if failure is not None:
         raise failure
 

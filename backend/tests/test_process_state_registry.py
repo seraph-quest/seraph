@@ -237,7 +237,9 @@ def _unclosed_body_iterators(tree: ast.AST) -> list[int]:
     Each httpx ``aiter_*()`` nests further generators, so it must be the
     argument of ``closing_body`` or be bound to a name the same function passes
     to ``close_body`` (#1244). Starlette's ``request.stream()`` is one flat
-    generator: ``contextlib.aclosing`` or ``aclose()`` is enough. Delegation between the inference
+    generator: ``contextlib.aclosing`` or ``aclose()`` is enough. A transport
+    stream held as an attribute (``self.stream``) is read through
+    ``closing_body(aiter(self.stream))``, never by a bare ``async for``. Delegation between the inference
     broker's own streams is tracked separately (#1245).
     """
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
@@ -273,11 +275,18 @@ def _unclosed_body_iterators(tree: ast.AST) -> list[int]:
 
         return any(closes(call) for call in ast.walk(scope))
 
+    def is_stream_attribute(node: ast.AST) -> bool:
+        return isinstance(node, ast.Attribute) and node.attr == "stream"
+
     lines = []
     for node in ast.walk(tree):
-        if not is_body_iterator(node):
+        if isinstance(node, (ast.AsyncFor, ast.comprehension)) and is_stream_attribute(node.iter):
+            lines.append(node.iter.lineno)
             continue
-        nested = node.func.attr in AITER_METHODS
+        stream_aiter = called_name(node) == "aiter" and any(is_stream_attribute(item) for item in node.args)
+        if not (stream_aiter or is_body_iterator(node)):
+            continue
+        nested = stream_aiter or node.func.attr in AITER_METHODS
         parent = parents.get(node)
         wrapped = (called_name(parent) == ("closing_body" if nested else "aclosing") and node in parent.args)
         if wrapped or closed_by_name(node, nested):
@@ -315,5 +324,10 @@ def test_body_iterator_guard_detects_unclosed_iterators():
             async with contextlib.aclosing(request.stream()) as chunks:
                 pass
             yield response.aiter_bytes()
+            async for chunk in self.stream:
+                pass
+            async with closing_body(aiter(self.stream)) as chunks:
+                pass
+            bare = aiter(self.stream)
     """))
-    assert sorted(_unclosed_body_iterators(tree)) == [4, 8, 10, 11, 15, 19]
+    assert sorted(_unclosed_body_iterators(tree)) == [4, 8, 10, 11, 15, 19, 20, 24]

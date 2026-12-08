@@ -8,6 +8,8 @@ from contextlib import aclosing, asynccontextmanager
 import httpx
 import pytest
 
+from src.tools import mcp_manager
+from src.utils import http_body
 from src.utils.http_body import _nested_generators, close_body, closing_body
 
 
@@ -102,3 +104,45 @@ async def test_an_iterator_that_is_not_a_generator_is_closed_once():
     async with closing_body(body):
         pass
     assert body.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_while_closing_is_not_replaced_by_an_earlier_error():
+    async def inner():
+        try:
+            yield b"x"
+        finally:
+            raise asyncio.CancelledError
+
+    async def outer():
+        try:
+            async for chunk in inner():
+                yield chunk
+        finally:
+            raise RuntimeError("close failed")
+
+    body = outer()
+    await anext(body)
+    with pytest.raises(asyncio.CancelledError):
+        await close_body(body)
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_output_limit_closes_every_nested_generator(monkeypatch):
+    monkeypatch.setattr(mcp_manager, "TASK_OUTPUT_BYTES", 3)
+    closed = []
+
+    async def recording_close(iterator):
+        generators = _nested_generators(iterator)
+        await close_body(iterator)
+        closed.extend(generators)
+
+    monkeypatch.setattr(http_body, "close_body", recording_close)
+    async with unfinished_response() as (response, disconnected):
+        stream = mcp_manager._BoundedMCPStream(response.stream, sse=False)
+        async with aclosing(aiter(stream)) as chunks:
+            with pytest.raises(mcp_manager.MCPTaskOutputLimit, match="byte_limit"):
+                await anext(chunks)
+        assert len(closed) > 1
+        assert [generator for generator in closed if generator.ag_frame is not None] == []
+        await disconnected.wait()

@@ -91,11 +91,27 @@ def _new_key() -> bytes:
     return Fernet.generate_key()
 
 
+def key_file_is_private(metadata: os.stat_result, key_path) -> bool:
+    """No group/other bits, and owned by the backend user (#1203).
+
+    A root backend (Compose) also accepts the owner of the workspace directory:
+    native host mode creates the key as the operator in the same workspace, and
+    that user can replace the file anyway. ``production_preflight`` repeats
+    this rule because it runs without the settings and crypto dependencies.
+    """
+    if metadata.st_mode & 0o077:
+        return False
+    user = os.geteuid()
+    return metadata.st_uid == user or (
+        user == 0 and metadata.st_uid == os.stat(os.path.dirname(key_path)).st_uid)
+
+
 def _read_key_file(key_path) -> bytes | None:
     """Bounded ``O_NOFOLLOW`` read of the key file; ``None`` when it is absent.
 
-    Matches the redaction reader: a symlink, a non-regular file or a file
-    over 4096 bytes raises ``OSError``.
+    Like the redaction reader, a symlink, a non-regular file or a file over
+    4096 bytes raises ``OSError``. So does a file that fails
+    ``key_file_is_private``.
     """
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
@@ -108,6 +124,8 @@ def _read_key_file(key_path) -> bytes | None:
         metadata = os.fstat(key_fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _MAX_KEY_BYTES:
             raise OSError("vault key is not a bounded regular file")
+        if not key_file_is_private(metadata, key_path):
+            raise OSError("vault key file is not private to the backend user")
         raw_key = os.read(key_fd, _MAX_KEY_BYTES + 1).strip()
     finally:
         os.close(key_fd)

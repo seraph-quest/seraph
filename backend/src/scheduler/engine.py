@@ -160,8 +160,8 @@ def init_scheduler() -> AsyncIOScheduler | None:
 
     from src.runtime_plugins.profiles import (scheduler_enabled, screenshot_folder_ingest_enabled,
                                               screenshot_observation_digest_enabled)
-    if not scheduler_enabled(settings.scheduler_enabled):
-        logger.info("Scheduler disabled (SCHEDULER_ENABLED=false or seraph.scheduler.v1#enabled patch row)")
+    if not scheduler_enabled():
+        logger.info("Scheduler disabled (seraph.scheduler.v1#enabled patch row)")
         return None
 
     _scheduler = AsyncIOScheduler()

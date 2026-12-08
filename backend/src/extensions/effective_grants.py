@@ -241,8 +241,8 @@ async def inventory(request):
             from src.extensions.github_consent import projection
             consent = await projection(c, root)
             rows.append(_entry('github',c.id,boundary='external_mutation',purpose='reviewed_followthrough',source='reviewed_evidence',destination='github_repository',
-                state=consent['state'],revision=c.revision,expiry=c.consent_expires_at,
-                limits={'actions':','.join(consent['actions']),'root_bound':consent['root_bound'], 'credential_is_consent':False, 'maximum_duration_seconds':3600},
+                state=consent['state'],revision=c.revision,
+                limits={'actions':','.join(consent['actions']),'root_bound':consent['root_bound'], 'credential_is_consent':False},
                 controls=['revoke'],jobs=[{'job_id':c.active_job_id,'state':'reserved','kind':'publication'}] if c.active_job_id else []))
         # #1264: the first ambient-credential source. The local gh login holds
         # the account's full access; these rows say so and offer revoke.

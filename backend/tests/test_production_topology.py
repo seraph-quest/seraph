@@ -87,6 +87,9 @@ def test_stock_hash_only_production_env_resolves_the_channel_signing_key(tmp_pat
     assert check == {"name": "channel_signing_key", "status": "ready",
                      "detail": "derived from the workspace vault key, generated on first use"}
     (tmp_path / ".vault-key").write_text("vault\n", encoding="utf-8")
+    (tmp_path / ".vault-key").chmod(0o644)
+    assert channel_check(stock)[1]["status"] == "invalid"  # startup refuses it too (#1203)
+    (tmp_path / ".vault-key").chmod(0o600)
     assert channel_check(stock)[1]["detail"] == "derived from the workspace vault key"
     (tmp_path / ".vault-key").unlink()
     (tmp_path / ".vault-key").mkdir()

@@ -826,8 +826,8 @@ async def _lifespan_services(app: FastAPI):
         # is fail-closed and operator-visible; a failed recovery is not hidden as
         # a healthy startup.
         try:
-            # Retention for Cordis-originated Gmail reads (#1092): revoked, expired or
-            # TTL-elapsed encrypted owner artifacts are deleted at startup as well.
+            # Retention for Cordis-originated Gmail reads (#1092): encrypted owner
+            # artifacts of a revoked consent or an ended login are deleted at startup as well.
             from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
 
             await purge_cordis_mail_results()
@@ -1037,7 +1037,7 @@ async def _lifespan_services(app: FastAPI):
                     from src.runtime_plugins.lifecycle import runtime_lifecycle
                     from src.runtime_plugins.profiles import scheduler_enabled as profile_scheduler_enabled
                     for status in await runtime_lifecycle.start(cordis_host,
-                                                                scheduler_enabled=profile_scheduler_enabled(settings.scheduler_enabled)):
+                                                                scheduler_enabled=profile_scheduler_enabled()):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime lifecycle %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))

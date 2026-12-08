@@ -15,7 +15,7 @@ from src.vault.repository import vault_repository
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["configure_revoke", "vault_stage_drift", "root_replaced", "expired_unstarted", "expired_started",
-    "local_revoke", "local_read_expired", "local_rotate", "local_goal_changed", "local_wrong_root",
+    "local_revoke", "local_limited_time_grant", "local_rotate", "local_goal_changed", "local_wrong_root",
     "local_effect_intent", "local_started_revoked"])
 async def test_actual_auth_vault_connection_cas_without_provider_contact(accounting_db, monkeypatch, mode):
     from src.api import auth, forgejo, goals
@@ -79,7 +79,7 @@ async def test_actual_auth_vault_connection_cas_without_provider_contact(account
         if mode.startswith(("expired_","local_")):
             assert saved.status_code==200,saved.text
             assert (await client.put("/api/capabilities/forgejo/connection/read-consent",json={
-                "expected_revision":1,"duration_seconds":900,"read_ack":True})).status_code==200
+                "expected_revision":1,"read_ack":True})).status_code==200
             import uuid
             prepared=await client.post("/api/capabilities/forgejo/jobs",json={"operation":"provision","fields":{},
                 "request_key":str(uuid.uuid4()),"goal_id":goal.json()["id"],"goal_revision":goal.json()["revision"],"expected_revision":1})
@@ -103,17 +103,29 @@ async def test_actual_auth_vault_connection_cas_without_provider_contact(account
             connection_revision=1
             goal_revision=goal.json()["revision"]
             if mode in {"local_revoke","local_started_revoked"}:
+                # #1400: a grant given long ago is still a grant; only an event ends it.
+                async with factory.accounting_sessions() as db:
+                    row=await db.scalar(select(ForgejoConnection).where(ForgejoConnection.owner_principal_id==principal))
+                    row.read_consent_granted_at=datetime.now(timezone.utc)-timedelta(days=400);db.add(row)
+                assert (await client.get("/api/capabilities/forgejo/connection")).json()["read_consent_active"] is True
                 revoked=await client.post("/api/capabilities/forgejo/connection/revoke",json={"expected_revision":1})
                 assert revoked.status_code==200,revoked.text
+                assert revoked.json()["read_consent_active"] is False
+                again=await client.put("/api/capabilities/forgejo/connection/read-consent",json={
+                    "expected_revision":revoked.json()["revision"],"read_ack":True})
+                assert again.status_code==409 and again.json()["detail"]["code"]=="forgejo_connection_revoked_configure_again"
                 connection_revision=revoked.json()["revision"]
             elif mode=="local_rotate":
                 rotated=await client.put("/api/capabilities/forgejo/connection",json={"vault_key":"forgejo-input","expected_revision":1})
                 assert rotated.status_code==200,rotated.text
                 connection_revision=rotated.json()["revision"]
-            elif mode=="local_read_expired":
+            elif mode=="local_limited_time_grant":
                 async with factory.accounting_sessions() as db:
                     row=await db.scalar(select(ForgejoConnection).where(ForgejoConnection.owner_principal_id==principal))
-                    row.read_consent_expires_at=datetime.now(timezone.utc)-timedelta(seconds=1);db.add(row)
+                    # A grant from before #1400: limited in time, never open-ended by itself.
+                    assert row.read_consent_granted_at is not None and row.read_consent_expires_at is None
+                    row.read_consent_granted_at,row.read_consent_expires_at=None,datetime.now(timezone.utc)+timedelta(hours=1);db.add(row)
+                assert (await client.get("/api/capabilities/forgejo/connection")).json()["read_consent_active"] is False
             elif mode=="local_goal_changed":
                 changed=await client.patch("/api/goals/"+goal.json()["id"],json={"description":"Withdraw old preparation after Goal correction","status":"completed","expected_revision":goal_revision})
                 assert changed.status_code==200,changed.text
@@ -143,7 +155,7 @@ async def test_actual_auth_vault_connection_cas_without_provider_contact(account
                 isolated.setattr(forgejo_native,"encrypt",no_private_io)
                 isolated.setattr(vault_repository,"snapshot",no_private_io)
                 cancelled=await client.post("/api/capabilities/forgejo/jobs/"+bound["job_id"]+"/cancel",json=body)
-            positive=mode in {"expired_unstarted","local_revoke","local_read_expired","local_rotate","local_goal_changed"}
+            positive=mode in {"expired_unstarted","local_revoke","local_limited_time_grant","local_rotate","local_goal_changed"}
             if positive:
                 assert cancelled.status_code==200,cancelled.text
                 assert cancelled.json()["status"]=="cancelled" and cancelled.json()["forgejo"]["calls"]==[]
@@ -164,7 +176,7 @@ async def test_actual_auth_vault_connection_cas_without_provider_contact(account
                     configured=await client.put("/api/capabilities/forgejo/connection",json={"vault_key":"forgejo-input","expected_revision":connection_revision})
                     assert configured.status_code==200,configured.text
                     connection_revision=configured.json()["revision"]
-                    assert (await client.put("/api/capabilities/forgejo/connection/read-consent",json={"expected_revision":connection_revision,"duration_seconds":900,"read_ack":True})).status_code==200
+                    assert (await client.put("/api/capabilities/forgejo/connection/read-consent",json={"expected_revision":connection_revision,"read_ack":True})).status_code==200
                     fresh=await client.post("/api/capabilities/forgejo/jobs",json={"operation":"provision","fields":{},"request_key":str(uuid.uuid4()),"goal_id":goal.json()["id"],"goal_revision":goal_revision,"expected_revision":connection_revision})
                     assert fresh.status_code==200 and fresh.json()["status"]=="accepted",fresh.text
                     assert fresh.json()["job_id"]!=bound["job_id"]
@@ -186,7 +198,7 @@ async def test_actual_auth_vault_connection_cas_without_provider_contact(account
             assert saved.status_code == 200, saved.text
             value = saved.json()
             assert value["configured"] and value["state"] == "configured"
-            assert value["provider_user_id"] is None and value["read_consent_expires_at"] is None
+            assert value["provider_user_id"] is None and value["read_consent_active"] is False
             assert value["available"] is False and value["production_acceptance"] == "blocked_unverified"
             assert "local-fixture-password" not in saved.text
             assert value["reviewed_form_profile_ids"] == []

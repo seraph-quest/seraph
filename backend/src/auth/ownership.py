@@ -223,6 +223,10 @@ async def revoke_identity(operator):
         await _write(db)
         identity = await _identity(db, operator)
         now = _now()
+        ended = (await db.execute(select(OperatorSession.principal_id).where(
+            OperatorSession.operator_identity_id == identity.id,
+            OperatorSession.revoked_at.is_(None),
+        ))).scalars().all()
         identity.revoked_at = now
         await db.execute(update(OperatorContinuityCredential).where(
             OperatorContinuityCredential.identity_id == identity.id,
@@ -239,6 +243,9 @@ async def revoke_identity(operator):
             GitHubActivitySource.state == "active",
         ).values(state="stopped", stopped_reason="owner_identity_revoked",
                  revision=GitHubActivitySource.revision + 1, updated_at=now))
+    from src.vault.refs import revoke_owner_secret_refs
+    for principal_id in ended:
+        revoke_owner_secret_refs(principal_id)
 
 
 def _record_statement(kind, identity_id):

@@ -242,6 +242,8 @@ object, as before.
   - `platform_unsupported`, `bwrap_missing`, `bwrap_unsupported`,
     `openat2_unavailable`, `userns_denied`, `probe_failed`, `probe_mismatch`,
     `runtime_root_unsafe`, `agent_network_unavailable` (ADR-039);
+  - `python_build_unsupported:<functions>` when Seraph's own Python was built
+    without `os.pidfd_open`, `signal.pidfd_send_signal` or `os.setns`;
   - `container_unsupported` inside any container (see Deployment posture).
 - **Blocked hosts.** Hosts that cannot provide the sandbox, including macOS
   and Windows (`platform_unsupported`, decided without probing), block

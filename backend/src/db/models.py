@@ -1040,6 +1040,7 @@ class GitHubFollowthroughConnection(SQLModel, table=True):
     consent_owner_session_id: Optional[str] = Field(default=None)
     consent_actions_json: Optional[str] = Field(default=None)
     consent_issued_at: Optional[datetime] = Field(default=None)
+    # Retired (#1400): only consent given before then has a value, and it must be given again.
     consent_expires_at: Optional[datetime] = Field(default=None)
     consent_connection_revision: Optional[int] = Field(default=None)
     consent_payload_digest: Optional[str] = Field(default=None)
@@ -3686,6 +3687,9 @@ class ForgejoConnection(SQLModel, table=True):
     provider_user_id: Optional[int] = Field(default=None)
     provider_login: str = Field(default="", max_length=128)
     read_consent_revision: int = Field(default=0)
+    # Set by the explicit grant; cleared by revoke and by a new configuration.
+    read_consent_granted_at: Optional[datetime] = Field(default=None)
+    # Retired (#1400): never read. An old limited-time grant has no granted_at, so it must be given again.
     read_consent_expires_at: Optional[datetime] = Field(default=None)
     provisioning_job_id: Optional[str] = Field(default=None)
     # Derive at import, before writers, from the same owner as migration and

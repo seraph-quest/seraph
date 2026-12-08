@@ -618,6 +618,13 @@ def test_channel_signing_key_needs_no_new_setting_and_never_uses_a_password_hash
     monkeypatch.setattr(settings, "operator_auth_secret_hash", password_hash)
     vault_key = Fernet.generate_key()
     (workspace / ".vault-key").write_bytes(vault_key + b"\n")
+    # A key file other users can read is refused, typed, and never replaced (#1203).
+    (workspace / ".vault-key").chmod(0o644)
+    with pytest.raises(BoardError) as exposed:
+        _output_signing_key()
+    assert exposed.value.code == "channel_output_signer_unavailable"
+    assert (workspace / ".vault-key").read_bytes() == vault_key + b"\n"
+    (workspace / ".vault-key").chmod(0o600)
     key = _output_signing_key()
     assert key == hkdf(vault_key) and key == _output_signing_key()
     assert key != hkdf(password_hash.encode())

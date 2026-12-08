@@ -717,8 +717,9 @@ receipt that never relaxes anything) reaches the Python caller once, in memory.
 Gmail's only plaintext at rest is the owner's existing encrypted control
 artifact under `artifacts/mail/private/`, which no Cordis capability can read;
 for Cordis-originated reads, whatever their outcome (the owner job id is derived
-from the governed run), it is deleted when the consent is revoked or expires, or
-after 24 hours: in the revoke route, at each adapter admission (this owner), at
+from the governed run), it is deleted when the consent is revoked, when Gmail is
+disconnected or when the login that owns it has ended, never because of its age
+(#1400): in the revoke route, at each adapter admission (this owner), at
 startup and every 15 minutes (`cordis_mail_retention`), each purge audited as
 `cordis_adapter_result_purged`. The sweep selects only terminal Cordis Gmail reads
 with no purge audit and pages through all of them, so newer runs never starve an
@@ -1074,7 +1075,8 @@ before anything else. Each activation runs a readiness predicate: `state` runs
 `init_db`, decodes the composition inventory and answers a read; `authority`
 validates the operator auth configuration (and the PBKDF2 hash shape in
 production), the session tables and a resolvable Vault key (configured, or a
-regular 0600 `.vault-key`; an absent file is still generated on first use);
+regular 0600 `.vault-key` that passes the ownership rule
+[below](#pinned-credential-vault-1199), opened without following a link; an absent file is still generated on first use);
 `audit` writes a probe `runtime_audit_ready` row inside a savepoint that is
 always rolled back; `tasks` checks the job and board tables and opens the
 durable job repository; `vault` (#1199) is described
@@ -1330,11 +1332,11 @@ catalogues:
 
   | Row | Env base layer | Values | Default | Env stage | Removal |
   | --- | --- | --- | --- | --- | --- |
-  | `seraph.scheduler.v1#enabled` | `SCHEDULER_ENABLED` | `false`, `true` | `true` | deprecated | #1337 |
-  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | supported | #1338 |
-  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | supported | #1339 |
-  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | supported | #1340 |
-  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | supported | #1341 |
+  | `seraph.scheduler.v1#enabled` | none (retired, #1337) | `false`, `true` | `true` | retired | #1337 |
+  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | deprecated | #1338 |
+  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | deprecated | #1339 |
+  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | deprecated | #1340 |
+  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | deprecated | #1341 |
 
   The two screenshot rows and the end-of-day report row are disable-only: they
   start observation, a screen-derived prompt or a screen-derived report, so a
@@ -1400,8 +1402,10 @@ id from the file is `redacted`.
 `delegation_enabled()`, `screenshot_folder_ingest_enabled()`,
 `screenshot_observation_digest_enabled()`, `end_of_day_report_enabled()`)
 returns the last patch layer's value, or the live environment setting when no
-layer set it. With no patch file an install behaves exactly as its environment
-says. The readers are:
+layer set it, except for a retired row, whose catalogue default applies (the
+scheduler row, #1337). With no patch file an install behaves as its
+environment says for every row that is not retired; boot refuses a retired
+flag whose value would change. The readers are:
 - scheduler: the engine (`init_scheduler`), the runtime lifecycle's scheduler
   domain, the background-inference status and the programme digest gate;
 - delegation: the agent factory, the `delegate_task` tool, the native tool
@@ -1423,13 +1427,18 @@ one of:
   sets the flag logs a warning naming the row and writes one
   `composition_env_flag_deprecated` audit event (also when a patch row overrides
   it: "deprecated; overridden by patch row …"). The row's stage, not where its
-  value came from, chooses the event. `SCHEDULER_ENABLED` is the first and so
-  far only deprecated flag;
+  value came from, chooses the event. `USE_DELEGATION`,
+  `SCREENSHOT_FOLDER_INGEST_ENABLED`, `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
+  and `END_OF_DAY_REPORT_ENABLED` are deprecated (#1338 to #1341); each can be
+  retired no earlier than the release after the first release that ships it
+  deprecated;
 - `retired`: the flag is no longer read. A value still set to the default is
   ignored, as is any value a patch row covers (audited
   `composition_env_flag_ignored`). A non-default value with no patch row refuses
-  boot with `env_flag_retired`, and the logged fix names the row to add. No row
-  is retired yet.
+  boot with `env_flag_retired`, and the logged fix names the row to add. The
+  scheduler row is retired (#1337): only the `seraph.scheduler.v1#enabled` row
+  in `<workspace>/composition.patch.json` turns the scheduler off. The
+  inventory lists the old flag as `removed` so a stale value is still handled.
 
 "Set" means the environment or the env file supplies the flag (pydantic's
 `model_fields_set`); a default never counts. The audit step runs in the
@@ -1654,14 +1663,27 @@ ADR-036 §3 names the credential vault a pinned trust service. The provider
 worker hosts it as the mandatory `vault` provider, activated after `tasks`
 (dependency: `state`). Its predicate checks that the vault key resolves
 (configured, or a regular 0600 `.vault-key`; an absent file is still generated
-on first use) and that the encrypted `secrets` table is present and readable
-(`SELECT id ... LIMIT 1`). It reads no key name or ciphertext and decrypts
+on first use), that the encrypted `secrets` table is present and readable
+(`SELECT id ... LIMIT 1`) and that its `seraph.vault.v1` owner row exists and
+is `ready` in a partial inventory. An empty inventory has not been composed
+yet (`init_db` seeds it whole, the vault row included) and is accepted. The
+key file is opened without following a link, and the opened handle must be a
+regular file owned by the backend user with no group or other permission bits.
+A root backend (Compose) also accepts a key owned by the workspace directory's
+owner, so a workspace created in native host mode keeps starting. Production
+preflight applies the same rule when channel signing uses the key file. The predicate
+reads no key name or ciphertext and decrypts
 nothing. Failures are typed: `vault_key_unavailable`, `vault_key_unsafe`,
-`vault_tables_missing`, `vault_storage_unavailable`.
-At startup a failure aborts boot. On a status recheck it marks the provider
-`failed` and `mandatory_ready: false`. `authority` keeps its own vault-key check
-and `authority_vault_key_*` codes, because operator local keys derive from the
-vault key.
+`vault_tables_missing`, `vault_storage_unavailable`, `vault_owner_missing`,
+`vault_owner_not_ready`, and `composition_inventory_invalid` for a malformed
+inventory. A restored `.vault-key` must meet the same ownership rule (for
+example `chown` it to the user the backend runs as after copying a backup into
+the workspace); otherwise startup refuses it as unsafe.
+At startup a failure aborts boot. `authority` runs the same key check first,
+because operator local keys derive from the vault key, so a bad key at startup
+aborts with `authority_vault_key_unavailable` or `authority_vault_key_unsafe`;
+`vault_key_*` appears only on a later status recheck. A recheck failure marks
+the provider `failed` and `mandatory_ready: false`.
 
 The vault has its own owner row, `seraph.vault.v1`, in `seraph-trust`. The row
 is pinned and frozen at the legacy Python owner like tasks: the same
@@ -2359,7 +2381,10 @@ container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
 Ubuntu's AppArmor user-namespace restriction; the remedy names the
 `bwrap-userns-restrict` profile), `openat2_unavailable`, `probe_failed`,
-`probe_mismatch` and `runtime_root_unsafe`. The backend logs the macOS,
+`probe_mismatch`, `runtime_root_unsafe` and `python_build_unsupported` (the
+Python build lacks functions the sandbox needs, as some uv-managed Linux
+builds do; rebuild `backend/.venv` with a system or python.org Python 3.12).
+The backend logs the macOS,
 Windows and container cases once at startup. A launch is also blocked with
 `workspace_view_unsafe:<reason>` when:
 - a top-level symlink points outside the workspace;
@@ -2733,7 +2758,7 @@ not repository work. Not this seam, so nothing is gated twice:
   follow-through transport (`request_repo_publication`) and re-reads its
   project-source item (`project_source_publication_binding`);
 - MCP GitHub servers are external adapters (`seraph.external-adapters.v1`);
-- the GitHub connection (`/api/capabilities/github/connection*`), its finite
+- the GitHub connection (`/api/capabilities/github/connection*`), its
   consent and revocation never contact GitHub and stay with trust and
   connections;
 - Seraph has no GitHub webhook receiver and no GitHub sync service.
@@ -3134,8 +3159,11 @@ the operator until one is (Slack is #1310).
   through the plain, never-gated revoke, so it works after an upgrade changed
   the manifest.
 - **Nothing hidden in a payload:** payload strings pass an allowlist
-  (`sender._visible_text`), else `connector_draft_invalid`. Allowed: letters,
-  numbers, punctuation and symbols, the plain space, tab, line feed and CR LF;
+  (`sender._text_refusal`), else `connector_draft_invalid`, or the more exact
+  `connector_draft_carriage_return`, `connector_draft_not_normalized` or
+  `connector_draft_look_alike`. Allowed: letters,
+  numbers, punctuation and symbols, the plain space, tab and line feed (no
+  carriage return), in NFC form only;
   combining marks only right after a letter or number, at most two in a row;
   U+FE0E/FE0F only right after a pictographic character, and U+FE0F after 0-9,
   `#` or `*` only when the keycap U+20E3 follows; the zero-width joiner only
@@ -3147,9 +3175,22 @@ the operator until one is (Slack is #1310).
   U+2D7F, U+1D159, the Hangul fillers, U+2800, controls and format
   characters, and a space or tab at the end of a line. Python has no
   Extended_Pictographic property, so a small documented range table stands
-  in for it. Known residual, about one bit per visible emoji: an optional
-  joiner between two emoji that do not form one glyph, and a redundant
-  U+FE0F after an emoji that already shows as emoji.
+  in for it. Look-alike letters are refused too (#1423): a word that mixes
+  Latin with Cyrillic, Armenian, Cherokee, Lisu, Canadian syllabics, Tifinagh
+  or Osage letters or with Greek look-alikes; a word of only look-alikes from
+  one of these scripts when no other word of that field shows the script is in
+  use (so a one-word message such as "Ура!" is refused); Roman numeral
+  characters, ligatures, mathematical alphanumerics and Latin look-alikes such
+  as U+0251, U+0261, U+0269 and U+01C3, so text in the few Latin spellings that
+  use those letters (Kabiye, Khoisan clicks) cannot be sent; and Coptic and
+  other historic scripts altogether.
+  Units such as kΩ and μm pass. Known residual, about 2 to 2.6
+  bits per visible emoji: after a pictograph with no variation sequence, no
+  selector, U+FE0E and U+FE0F look the same (about 1.6 bits), and an optional
+  joiner between two emoji that do not form one glyph adds about one. Also a
+  look-alike word in a text that really uses that script, characters that
+  only resemble each other (l, I and 1; the micro sign and mu; dashes; quotes;
+  full-width letters), and look-alikes outside the tables in the code.
   Address-like payload field names (`recipient`, `to`, `cc`, `bcc`, `email`,
   `user`, `thread`, any `*_id`) must be declared targets, which a manifest
   cannot do, so they are refused.
@@ -3220,8 +3261,8 @@ Timers keep their phase: a tick whose domain is not active returns at entry
 a visible block, rather than the scheduler being paused and resumed; an
 `EVENT_JOB_MISSED` listener records `skipped / missed_fire`. A non-active
 domain is re-evaluated on a gated tick at most every 5 s, so a restarted host
-or a finished transition resumes work without a restart. `SCHEDULER_ENABLED=false`
-shows the scheduler domain as `disabled`, never `blocked`, with no notification.
+or a finished transition resumes work without a restart. The
+`seraph.scheduler.v1#enabled` row set to `false` shows the scheduler domain as `disabled`, never `blocked`, with no notification.
 
 Fences: a tick carries its activation in a context variable, and its durable
 effects re-check the exact ready owner (`domain_ready` `EXISTS` on
@@ -4451,7 +4492,11 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   owner lease), and while `frontend/.env*` files other than `*.example` exist,
   since Vite would build their values into the cockpit. It installs into this checkout's `backend/.venv` without dev
   dependencies, so use a separate checkout for production rather than a
-  development one.
+  development one. On Linux, create that environment with a system or
+  python.org Python 3.12 first
+  (`uv venv --python-preference only-system --python 3.12 backend/.venv`);
+  `host build` then keeps it. Some Python builds that uv downloads lack
+  functions the agent-command sandbox needs (`python_build_unsupported`).
 - **One process.** uvicorn with `src.app:create_app` on `127.0.0.1` and
   `PROD_HOST_BACKEND_PORT` (default 8003): one worker, no reload,
   `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not
@@ -5716,7 +5761,7 @@ operator explicitly selects another backend.
 
 The bounded tested-publication profile implements the accepted
 [tested repair publication](./decisions/009-tested-repository-publication.md)
-and [finite GitHub consent](./decisions/011-finite-github-connection-consent.md)
+and [GitHub connection consent](./decisions/011-finite-github-connection-consent.md)
 targets. Its selected `repo-python-pytest-publication-v1` profile reports the
 recorded successful preflight from `ok=true`; a `ready` label alone cannot
 establish that proof. Preparation does not approve local host execution, and
@@ -7810,4 +7855,4 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
-In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant a finite read window, and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation/expiry, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.

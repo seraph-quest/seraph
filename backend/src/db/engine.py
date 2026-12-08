@@ -2297,6 +2297,7 @@ async def _ensure_forgejo_form_profiles(conn) -> None:
     additions = {
         "reviewed_form_profiles_json": "VARCHAR DEFAULT '" + EMPTY_FORM_PROFILES + "'",
         "form_profiles_revision": "INTEGER DEFAULT 0",
+        "read_consent_granted_at": "DATETIME",
     }
     for column, sql_type in additions.items():
         if column not in existing:

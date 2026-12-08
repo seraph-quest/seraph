@@ -4,7 +4,7 @@ import { ForgejoFormsPanel } from "./ForgejoFormsPanel";
 
 const connection = { configured: true, revision: 7, form_profiles_revision: 3,
   reviewed_form_profile_ids: [], state: "active", available: true, provider_login: "fixture",
-  provider_user_id: 1, read_consent_expires_at: new Date(Date.now() + 600000).toISOString() };
+  provider_user_id: 1, read_consent_active: true };
 const props = { connection, goalId: "goal", goalRevision: 1, ownerPrincipalId: "owner",
   ownerSessionId: "root", onConnection: vi.fn() };
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); vi.clearAllMocks(); });

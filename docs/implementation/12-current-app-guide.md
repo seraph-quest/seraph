@@ -2758,7 +2758,7 @@ not repository work. Not this seam, so nothing is gated twice:
   follow-through transport (`request_repo_publication`) and re-reads its
   project-source item (`project_source_publication_binding`);
 - MCP GitHub servers are external adapters (`seraph.external-adapters.v1`);
-- the GitHub connection (`/api/capabilities/github/connection*`), its finite
+- the GitHub connection (`/api/capabilities/github/connection*`), its
   consent and revocation never contact GitHub and stay with trust and
   connections;
 - Seraph has no GitHub webhook receiver and no GitHub sync service.
@@ -3159,8 +3159,11 @@ the operator until one is (Slack is #1310).
   through the plain, never-gated revoke, so it works after an upgrade changed
   the manifest.
 - **Nothing hidden in a payload:** payload strings pass an allowlist
-  (`sender._visible_text`), else `connector_draft_invalid`. Allowed: letters,
-  numbers, punctuation and symbols, the plain space, tab, line feed and CR LF;
+  (`sender._text_refusal`), else `connector_draft_invalid`, or the more exact
+  `connector_draft_carriage_return`, `connector_draft_not_normalized` or
+  `connector_draft_look_alike`. Allowed: letters,
+  numbers, punctuation and symbols, the plain space, tab and line feed (no
+  carriage return), in NFC form only;
   combining marks only right after a letter or number, at most two in a row;
   U+FE0E/FE0F only right after a pictographic character, and U+FE0F after 0-9,
   `#` or `*` only when the keycap U+20E3 follows; the zero-width joiner only
@@ -3172,9 +3175,22 @@ the operator until one is (Slack is #1310).
   U+2D7F, U+1D159, the Hangul fillers, U+2800, controls and format
   characters, and a space or tab at the end of a line. Python has no
   Extended_Pictographic property, so a small documented range table stands
-  in for it. Known residual, about one bit per visible emoji: an optional
-  joiner between two emoji that do not form one glyph, and a redundant
-  U+FE0F after an emoji that already shows as emoji.
+  in for it. Look-alike letters are refused too (#1423): a word that mixes
+  Latin with Cyrillic, Armenian, Cherokee, Lisu, Canadian syllabics, Tifinagh
+  or Osage letters or with Greek look-alikes; a word of only look-alikes from
+  one of these scripts when no other word of that field shows the script is in
+  use (so a one-word message such as "Ура!" is refused); Roman numeral
+  characters, ligatures, mathematical alphanumerics and Latin look-alikes such
+  as U+0251, U+0261, U+0269 and U+01C3, so text in the few Latin spellings that
+  use those letters (Kabiye, Khoisan clicks) cannot be sent; and Coptic and
+  other historic scripts altogether.
+  Units such as kΩ and μm pass. Known residual, about 2 to 2.6
+  bits per visible emoji: after a pictograph with no variation sequence, no
+  selector, U+FE0E and U+FE0F look the same (about 1.6 bits), and an optional
+  joiner between two emoji that do not form one glyph adds about one. Also a
+  look-alike word in a text that really uses that script, characters that
+  only resemble each other (l, I and 1; the micro sign and mu; dashes; quotes;
+  full-width letters), and look-alikes outside the tables in the code.
   Address-like payload field names (`recipient`, `to`, `cc`, `bcc`, `email`,
   `user`, `thread`, any `*_id`) must be declared targets, which a manifest
   cannot do, so they are refused.

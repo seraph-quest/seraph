@@ -93,6 +93,7 @@ from src.workflows.routines import (
     RoutinePackageDecisionRequest,
     RoutineService,
 )
+from tests.test_inference_accounting import accounting_db  # noqa: F401
 
 from tests.test_browser_task_runtime import _input as browser_input
 from tests.test_browser_task_lifecycle import _html_responses
@@ -2331,25 +2332,34 @@ async def test_native_browser_schedule_package_revocation_stops_before_occurrenc
             await browser.close()
 
 
-async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(async_db, monkeypatch, tmp_path):
+async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(accounting_db, monkeypatch):  # noqa: F811
     """#1144: the procedure card shows the exact fix, Retry is refused, and the Goal's slot is free for a new run."""
     from src.api.work_board import _recovery_action, _task_payload
     from src.runtime_plugins.board_worker_turns import RUNTIME_UNAVAILABLE, BoardWorkerBlocked
     from src.work_board.repository import BoardError
-    provider_requests: list[tuple[str, str]] = []
-    model_calls: list[dict[str, Any]] = []
-    source = await _seed_calendar_source(async_db=async_db, monkeypatch=monkeypatch, tmp_path=tmp_path,
-                                         provider_requests=provider_requests, model_calls=model_calls)
-    provider_requests.clear()
-    model_calls.clear()
+    from tests.near_tee_support import near_inference_requests
+    from tests.test_near_tee_vertical_journeys import _calendar_world, _task
+    async_db, jobs, near, task_id, claim, typed_input, dispatcher, calendar_reads = await _calendar_world(
+        accounting_db, monkeypatch, key="calendar-procedure-source")
+    async with async_db() as db:
+        goal = await db.scalar(select(Goal).where(Goal.id == typed_input["goal_id"]))
+        goal.admission_budget_json = serialize_admission_budget(GoalAdmissionBudget(
+            reviewed_grant=True, grant_id="procedure-refusal", max_outstanding_jobs=1, max_attempts=2,
+            max_runtime_seconds=300, period_started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            period_expires_at=datetime.now(timezone.utc) + timedelta(days=2), timezone="UTC"))
+    assert (await dispatcher._admit_execute_direct(claim, typed_input, runtime_seconds=120))["completed"] is True
+    done = await _task(async_db, task_id)
+    source = {"owner": WorkBoardOwner(principal_id=done.owner_principal_id, session_id=done.owner_session_id),
+              "goal_id": done.goal_id, "goal_revision": done.goal_revision, "typed_input": typed_input,
+              "source_task_id": task_id, "source_revision": int(done.task_revision),
+              "repository": dispatcher.repository}
     routines, prepared, active_revision = await _activate_v2_routine(source, async_db=async_db)
+    contacted = (len(calendar_reads), len(near_inference_requests(near)))
     owner = source["owner"]
 
     async def refused(*_args, **_kwargs):
         raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "board_workers_composition_drift")
     monkeypatch.setattr("src.runtime_plugins.board_worker_turns.begin_board_worker", refused)
-    dispatcher = WorkBoardDispatcher(repository=source["repository"], jobs=DurableJobRepository(),
-                                     session_provider=async_db)
     # The second run is admitted only if the first one no longer holds the Goal's slot.
     for _run in range(2):
         invocation_uuid = str(uuid.uuid4())
@@ -2360,12 +2370,12 @@ async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(as
                                      invocation_uuid=invocation_uuid),
             owner_principal_id=owner.principal_id, owner_session_id=owner.session_id)
         assert status_code == 201
-        await dispatcher.run_pass()
+        receipt = await dispatcher.run_pass()
         async with async_db() as db:
             task = await source["repository"].get_task(db, owner, accepted["task_id"])
             attempt = await db.scalar(select(WorkBoardAttempt).where(WorkBoardAttempt.task_id == task.task_id))
         assert (task.status, task.block_kind, task.block_reason) == (
-            WorkBoardStatus.blocked, "capability", RUNTIME_UNAVAILABLE)
+            WorkBoardStatus.blocked, "capability", RUNTIME_UNAVAILABLE), receipt
         parent = await dispatcher.jobs.get_job(f"procedure-v2:{prepared['routine_id']}:1:{invocation_uuid}")
         assert parent["status"] == "cancelled"
         recovery = _task_payload(task)["block_recovery"]
@@ -2375,4 +2385,4 @@ async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(as
             async with async_db() as db:
                 await source["repository"].retry_task(db, owner, task.task_id, expected_revision=task.task_revision)
         assert retried.value.code == "procedure_new_run_required"
-    assert (provider_requests, model_calls) == ([], [])
+    assert (len(calendar_reads), len(near_inference_requests(near))) == contacted

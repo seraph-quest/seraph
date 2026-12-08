@@ -16,9 +16,11 @@ from tests.support.db import (
     create_test_database,
     install_database,
     install_session_factory,
+    park_query_until_cancelled,
     remove_test_database,
     take_canonical_engine_violations,
 )
+from tests.support.sync import settle, within
 
 _LISTENERS = (
     ("connect", db_engine._configure_sqlite_connection),
@@ -329,6 +331,37 @@ async def test_a_second_cancel_during_the_cancellation_rollback_keeps_the_cancel
         rows = (await session.execute(
             select(AuditEvent).where(AuditEvent.event_type == "cancelled_twice"))).scalars().all()
     assert rows == []
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_query_cancelled_inside_a_write_transaction_releases_the_writer_lock(db, cancels):
+    """#1361: the cancelled connection's close ends its transaction, not the garbage collector."""
+
+    async def unit_of_work():
+        async with db_engine.get_session() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            await session.execute(text("SELECT name FROM sqlite_master"))
+
+    with park_query_until_cancelled(db.engine, lambda sql: "sqlite_master" in sql,
+                                    release_when_cancelled=False) as query:
+        task = asyncio.create_task(unit_of_work())
+        await query.parked.wait(task=task)
+        task.cancel()
+        await query.cancelled.wait(task=task)
+        await settle()  # the first close now waits behind the running query
+        if cancels == 2:
+            task.cancel()
+            await settle()
+        query.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await within(task, what="the cancelled unit of work ends")
+        # The cancellation's traceback is still alive here; the lock must not be.
+        async with db() as session:
+            session.add(AuditEvent(event_type="after_cancel", summary="next writer"))
+    async with db() as session:
+        rows = (await session.execute(
+            select(AuditEvent).where(AuditEvent.event_type == "after_cancel"))).scalars().all()
+    assert len(rows) == 1
 
 
 async def test_a_cancel_during_a_non_cancellation_rollback_propagates(db, monkeypatch):

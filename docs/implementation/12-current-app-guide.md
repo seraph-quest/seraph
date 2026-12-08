@@ -1110,6 +1110,9 @@ is open; once activation failed or shutdown began it raises
 `StateProviderUnavailable` before yielding a session. `override_session_factory`
 scopes (the isolated evaluation databases) are the reviewed bypass, and a guard
 test lists every engine or session-factory constructor outside `db/engine.py`.
+Every engine opens its SQLite connections through `db/connection.py`, whose
+close resets open cursors and rolls back first, so a query cancelled inside a
+write transaction releases the writer lock at once (#1361).
 One outer `try/finally` follows the lease, so every failure point disconnects
 MCP, drains tracked tasks, closes the gate, disposes the engine and releases
 the lease. Shutdown runs the service `.stop()` calls with the gate still open,

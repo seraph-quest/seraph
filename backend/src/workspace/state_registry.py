@@ -1609,6 +1609,9 @@ _RUNTIME_PATH_SPECS = (
     ("model-fabric-settings.json", WorkspaceStateClass.CANONICAL),
     ("screen-analysis-settings.json", WorkspaceStateClass.CANONICAL),
     ("background-inference-settings.json", WorkspaceStateClass.CANONICAL),
+    # The operator allow-list for agent commands' private network (#1130
+    # slice 3): Settings-owned, so agents may read it but never widen it.
+    ("agent-network-settings.json", WorkspaceStateClass.CANONICAL),
     ("evolution", WorkspaceStateClass.CANONICAL),
     # Written by the screen daemon (#1141). CACHE, not DERIVED: restore
     # refuses stored derived files, and the daemon rewrites it on its next
@@ -1664,7 +1667,7 @@ _OPTIONAL_RUNTIME_SECRET_PATHS = frozenset({"google_calendar_token.json"})
 # The extension lifecycle lock is an fcntl lock file: never archived.
 # The NEAR TEE credential binding appears on the first NEAR TEE key save.
 _OPTIONAL_RUNTIME_CANONICAL_PATHS = frozenset({"background-inference-settings.json", "evolution",
-                                               "near-tee-credential-binding.json"})
+                                               "near-tee-credential-binding.json", "agent-network-settings.json"})
 _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     ".seraph-extension-lifecycle.lock",
     # Written on the first scheduler tick; the .tmp exists only mid-write.
@@ -1687,6 +1690,8 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
     "near-tee-credential-binding.json",
+    # agent_network_allowlist.write (#1130 slice 3).
+    "agent-network-settings.json",
     # #1141: background inference toggles, the legacy model-fabric settings
     # write and the screen-analysis settings write stage the same way.
     "background-inference-settings.json",
@@ -1713,6 +1718,7 @@ _AGENT_READ_ONLY_RUNTIME_PATHS = frozenset(
         "near-tee-credential-binding.json",
         "screen-analysis-settings.json",
         "background-inference-settings.json",
+        "agent-network-settings.json",
         # Operator proposal state; only the evolution runtime writes it.
         "evolution",
         # A runtime writer nested inside the canonical ``artifacts`` root,

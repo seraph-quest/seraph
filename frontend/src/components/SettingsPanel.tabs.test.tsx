@@ -46,6 +46,7 @@ vi.mock("./settings/SelectedContextPairing", () => ({ SelectedContextPairing: st
 vi.mock("./settings/WorkflowPanel", () => ({ WorkflowPanel: stub("workflows") }));
 vi.mock("./settings/SourceWatchPanel", () => ({ SourceWatchPanel: stub("guardian") }));
 vi.mock("./settings/RepoSandboxPanel", () => ({ RepoSandboxPanel: stub("repo-sandbox") }));
+vi.mock("./settings/AgentNetworkAllowListPanel", () => ({ AgentNetworkAllowListPanel: stub("agent-network") }));
 vi.mock("./settings/BackgroundInferencePanel", () => ({ BackgroundInferencePanel: stub("background-jobs") }));
 vi.mock("./settings/AuditLogPanel", () => ({ AuditLogPanel: stub("audit") }));
 
@@ -80,6 +81,7 @@ const OLD_SECTIONS: ReadonlyArray<[SettingsSectionId, SettingsTabId, string | nu
 const MOVED_SECTIONS: ReadonlyArray<[SettingsSectionId, SettingsTabId, string, string]> = [
   ["screenshot-folder", "automation", "screenshot-folder", "panel-screenshot-folder"],
   ["reports", "automation", "reports", "panel-reports"],
+  ["agent-network", "automation", "agent-network", "panel-agent-network"],
   ["runtime-host", "diagnostics", "runtime-host", "panel-runtime-host"],
   ["model-routes", "diagnostics", "model-routes", "panel-model-routes"],
   ["near-slots", "diagnostics", "near-slots", "panel-near-slots"],
@@ -130,7 +132,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   it.each([
     ["General", ["panel-interruption", "panel-tool-policy", "panel-mcp-policy", "panel-approval"]],
     ["Accounts", ["panel-telegram", "panel-calendar", "panel-calendar-reschedule", "panel-mail", "panel-github", "panel-github-activity", "panel-forgejo", "panel-moltbook", "panel-native", "panel-selected-context"]],
-    ["Automation", ["panel-workflows", "panel-guardian", "panel-repo-sandbox", "panel-screenshot-folder", "panel-background-jobs", "panel-reports"]],
+    ["Automation", ["panel-workflows", "panel-guardian", "panel-repo-sandbox", "panel-agent-network", "panel-screenshot-folder", "panel-background-jobs", "panel-reports"]],
     ["Extensions", ["settings-section-skills", "settings-section-discover", "settings-section-mcp"]],
     ["Diagnostics", DIAGNOSTICS_FOLDS.map((fold) => settingsAnchorId(fold))],
   ])("%s holds every panel it absorbs", (label, panels) => {

@@ -655,7 +655,7 @@ async def request_optional_notification(opportunity_id):
     async with db_engine.get_session() as db:
         intervention = await db.get(GuardianIntervention, row.intervention_id)
         if intervention:
-            intervention.delivery_status = notification.status
+            intervention.delivery_status = notification.delivery_status
             db.add(intervention)
 
 

@@ -82,7 +82,9 @@ async def test_an_unreadable_calendar_alone_never_holds_an_opportunity_notificat
     await request_optional_notification(row.id)
     async with sessions() as db:
         count = (await db.execute(select(func.count()).select_from(NativeNotificationOutbox))).scalar()
+        intervention = await db.get(GuardianIntervention, "opportunity:" + row.id)
     assert count == queued
+    assert intervention.delivery_status == ("queued" if queued else "not_requested")
 
 
 # Unlike the historical admission-only fixture above, these regressions run

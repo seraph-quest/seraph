@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { decodeJson } from '../src/protocol.js';
-import { DROPPABLE_BUNDLES, parseDropped, scopeProfile, validateProfile } from '../src/composition.js';
+import { decodeJson, type Json } from '../src/protocol.js';
+import { canonical, DROPPABLE_BUNDLES, parseDropped, scopeProfile, validateProfile } from '../src/composition.js';
 import { parseArguments, unexpectedEnvironment } from '../src/managed.js';
 import { WORKER_BOOTSTRAP, workerLaunch } from '../src/worker_host.js';
 
@@ -22,7 +22,9 @@ test('the worker inherits nothing: its argv and environment are literal', () => 
 });
 test('a profile scope is closed and removes exactly the dropped bundles', () => {
   const profile = validateProfile(decodeJson(readFileSync('profile.json')));
-  assert.deepEqual(scopeProfile(profile, []), profile);
+  // The digest is taken over this text, so dropping nothing keeps it.
+  const text = (value: unknown): string => canonical(value as Json);
+  assert.equal(text(scopeProfile(profile, [])), text(profile));
   assert.deepEqual(parseDropped([]), []);
   const dropped = parseDropped(['--drop=seraph-cockpit,seraph-edge']);
   const removed = dropped.flatMap(bundle => DROPPABLE_BUNDLES[bundle]!);

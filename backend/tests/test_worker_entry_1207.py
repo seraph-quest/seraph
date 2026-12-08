@@ -244,6 +244,13 @@ def test_frames_are_a_closed_method_set():
             validate_frame(bad, kind="request")
     with pytest.raises(ProtocolError):
         encode({**good, "kind": "response", "payload": {"state": "ready"}}, kind="response")
+    # #1210: a provider that failed after activation is reported; it does not make the hello invalid.
+    hello = {"state": "ready", "pid": 5, "workspace_lock": "held", "activation_order": [], "providers": [],
+             "mandatory_ready": False, "env_names": [],
+             "hardening": {"platform": "linux", "dumpable": 0, "parent_death_signal": 1, "parent_watch": ["stdin_eof"]}}
+    encode({**good, "kind": "response", "payload": hello}, kind="response")
+    with pytest.raises(ProtocolError):
+        encode({**good, "kind": "response", "payload": {**hello, "workspace_lock": "released"}}, kind="response")
 
 
 # ------------------------------------------------------------------ component: the spawned entry

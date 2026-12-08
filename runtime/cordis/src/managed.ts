@@ -31,8 +31,10 @@ const report = (event: string, fields: Record<string, string | number | string[]
 function writeReady(path: string | null, worker: number): void {
   if (path === null) return;
   const temporary = `${path}.${process.pid}`;
-  writeFileSync(temporary, JSON.stringify({ supervisor: process.pid, worker, state: 'ready' }) + '\n', { mode: 0o600 });
-  renameSync(temporary, path);
+  try {
+    writeFileSync(temporary, JSON.stringify({ supervisor: process.pid, worker, state: 'ready' }) + '\n', { mode: 0o600 });
+    renameSync(temporary, path);
+  } catch (error) { rmSync(temporary, { force: true }); throw error; }
 }
 /** Only this process's own file: another start may have replaced it. */
 function removeReady(path: string | null): void {

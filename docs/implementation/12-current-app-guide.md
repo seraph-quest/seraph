@@ -1902,7 +1902,8 @@ started. It needs it because `lsof` cannot see the ports of a hardened Linux pro
 
 **Stop.** SIGTERM or SIGINT to the supervisor asks the worker for its orderly stop
 and waits, with no deadline. A stop during startup waits for the startup to finish.
-A second SIGINT, or `host down --force`, kills the worker's process group.
+A second SIGINT kills the worker's process group. `host down --force` kills the
+whole process tree and that group.
 `host up` and `local up` ignore SIGHUP; in the foreground it stops Seraph like SIGTERM.
 
 | What happens | Result |

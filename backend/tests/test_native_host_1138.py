@@ -173,11 +173,13 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
         "print(json.dumps({k: (\"<set>\" if k == \"OPERATOR_AUTH_SECRET\" else x) for k, x in v.items()}))'",
     ))
     # Names that are no shell identifiers cannot be un-exported by bash.
-    result = _manage(tmp_path, body, env_file=env_file, ambient={"npm_config_//registry/:_authToken": "leak", "a.b": "leak"})
+    result = _manage(tmp_path, body, env_file=env_file, ambient={
+        "npm_config_//registry/:_authToken": "leak", "a.b": "leak", "CORDIS_NODE_PATH": "/opt/node"})
     assert result.returncode == 0, result.stderr
     assert SENTINEL not in result.stdout + result.stderr
     environment = json.loads(result.stdout)
-    assert "AMBIENT_SHELL_ONLY" not in environment
+    assert "AMBIENT_SHELL_ONLY" not in environment and "leak" not in environment.values()
+    assert environment["CORDIS_NODE_PATH"] == "/opt/node"  # the Node this launcher checked, also from the shell
     assert "LD_PRELOAD" not in environment and "PYTHONPATH" not in environment
     assert "NODE_OPTIONS" not in environment and "GCONV_PATH" not in environment
     assert environment["OPERATOR_AUTH_SECRET"] == "<set>"
@@ -192,7 +194,7 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
     assert environment["LOCAL_LLM_API_BASE"] == ""
     assert environment["BACKEND_BIND_HOST"] == "127.0.0.1"
     assert environment["OPERATOR_AUTH_TRUSTED_PROXY_IPS"] == environment["FORWARDED_ALLOW_IPS"] == "127.0.0.1,::1"
-    base = {"PATH", "HOME", "USER", "LANG", "TZ"}
+    base = {"PATH", "HOME", "USER", "LANG", "TZ", "CORDIS_NODE_PATH"}
     file_keys = {line.split("=", 1)[0] for line in env_file.read_text().splitlines()}
     overrides = set(_native_overrides())
     assert set(environment) <= base | file_keys | overrides

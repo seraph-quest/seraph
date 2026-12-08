@@ -3392,7 +3392,10 @@ def extension_lifecycle_from_payload(extension: dict[str, Any]) -> dict[str, Any
         "extension": extension,
         "lifecycle": lifecycle,
         "rollback": {
-            "available": bool(rollback_snapshots),
+            # A restored workspace still lists the copies, but no archive holds them (#1138).
+            "available": isinstance(rollback_snapshots, list) and any(
+                isinstance(item, dict) and item.get("path") and Path(str(item["path"])).is_dir()
+                for item in rollback_snapshots),
             "snapshots": rollback_snapshots if isinstance(rollback_snapshots, list) else [],
         },
         "quarantine": (

@@ -204,6 +204,11 @@ def _vault_key() -> bytes:
     return _create_key_file(key_path, may_create=_fernet is None)
 
 
+def ensure_vault_key() -> None:
+    """Create the key file if no key is configured or stored yet."""
+    _vault_key()
+
+
 def encrypt(plaintext: str) -> str:
     """Encrypt a plaintext string, returning base64-encoded ciphertext."""
     f = _get_fernet()

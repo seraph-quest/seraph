@@ -7,7 +7,6 @@ import hashlib
 import fcntl
 import os
 import re
-import tempfile
 import stat
 from contextlib import contextmanager
 from collections.abc import Mapping, Sequence
@@ -260,6 +259,23 @@ def held_extension_state_lock(*, shared: bool):
         os.close(descriptor)
 
 
+def open_state_staging_file(path: str | os.PathLike[str]) -> tuple[int, str]:
+    """A new private file beside ``path`` to write its next content to (#1138).
+
+    It has the staging name the workspace registry declares, so one left by a crash
+    never blocks a backup. The caller holds the exclusive state lock, so an existing
+    file of that name is such a leftover.
+    """
+    parent, name = os.path.split(os.fspath(path))
+    temporary_path = os.path.join(parent or ".", f".{name}.{os.getpid()}.tmp")
+    try:
+        os.unlink(temporary_path)
+    except FileNotFoundError:
+        pass
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(temporary_path, flags, 0o600), temporary_path
+
+
 def save_extension_state_payload(
     payload: dict[str, Any],
     *,
@@ -296,7 +312,7 @@ def save_extension_state_payload(
             raise ExtensionStateRevisionConflict(expected_revision, current_revision)
         new_revision = current_revision + 1
         payload["revision"] = new_revision
-        fd, temporary_path = tempfile.mkstemp(prefix=f".{STATE_FILE_NAME}.", dir=parent)
+        fd, temporary_path = open_state_staging_file(path)
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:

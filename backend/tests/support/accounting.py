@@ -37,6 +37,8 @@ async def accounting_db(tmp_path, monkeypatch):
     # violate foreign keys, which production pragmas enforce. Tracked as a
     # follow-up to #1222 in #1241.
     engine = create_async_engine(f"sqlite+aiosqlite:///{root / 'seraph.db'}", connect_args={"timeout": 5})
+    from src.db.engine import mark_write_transactions
+    mark_write_transactions(engine.sync_engine)
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)

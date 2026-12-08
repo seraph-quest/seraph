@@ -11,11 +11,17 @@ incremental without weakening what admission trusts:
   account digest. Every row the operation reads to decide, or modifies, must
   hash to its stored digest. Decisions read only the running totals, so
   editing an untouched row cannot change one.
-* **Full verification** (first writer per process and deployment, any writer
-  once the last full pass is older than ``2 * FULL_VERIFICATION_INTERVAL``,
-  the background verifier, which startup recovery runs first off the writer
-  lock, and the maintenance tools). It re-validates every row's evidence and group key,
-  recomputes every row digest from content and the totals from every row.
+* **Full verification** re-validates every row's evidence and group key and
+  recomputes every row digest from content and the totals from every row. It
+  runs off the writer lock, over one read snapshot on a worker thread
+  (``verify_offline``): at startup before the first writer, after a commit once
+  ``FULL_VERIFICATION_WRITES`` ledger writes followed the revision the last
+  pass read (or no pass ran yet), and from the 10-minute scheduler job, which
+  also finds an edit while nothing is written. No writer waits for a pass, and
+  the age of the last one never sends a writer down the full path. The whole
+  ledger is read under the lock only for an event that needs it: a failed fast
+  check, a failed or unreadable snapshot pass (checked again before it
+  reseals), or a v1 or digest-less ledger that has to be sealed forward once.
 
 Scoped reads select rows by unhashed or content columns (the private
 ``group_lookup_key``, owner, job). Each must return exactly the count sealed in
@@ -42,10 +48,10 @@ hidden from them is caught by the next full verification.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import asyncio
 import bisect
 import json
 import logging
-import time
 from typing import Any
 
 from sqlalchemy import inspect, text
@@ -55,14 +61,16 @@ from src.workspace import accounting_witness as witness_codec
 
 logger = logging.getLogger(__name__)
 
-FULL_VERIFICATION_INTERVAL_SECONDS = 600.0
-_STALE_AFTER_SECONDS = 2 * FULL_VERIFICATION_INTERVAL_SECONDS
+# Ledger writes (account revisions) after the last verified snapshot before a
+# commit starts the next off-lock pass. One request makes about three.
+FULL_VERIFICATION_WRITES = 256
 _DERIVED_COLUMNS = frozenset({"group_lookup_key", witness_codec.ROW_DIGEST_COLUMN})
 _SESSION_KEY = "inference_ledger_state"
 
-# Process-local verification state per (workspace root, deployment id). A
-# fresh process has no entry, so its first writer always verifies in full.
-_verified_at: dict[tuple[str, str], float] = {}
+# Process-local, per (workspace root, deployment id): the account revision the
+# last full pass verified, and the running write-triggered pass (one at a time).
+_verified_revision: dict[tuple[str, str], int] = {}
+_running_pass: dict[tuple[str, str], asyncio.Task] = {}
 # Test-only: also compute every hot-path decision from the full ledger with
 # the pre-#1086 code and fail on any difference.
 SHADOW_FULL_LEDGER = False
@@ -154,16 +162,44 @@ def _key(workspace, account) -> tuple[str, str]:
 
 
 def record_full_verification(workspace, account) -> None:
-    _verified_at[_key(workspace, account)] = time.monotonic()
+    _verified_revision[_key(workspace, account)] = account.revision
+
+
+def forget_full_verification(workspace, account) -> None:
+    """A pass found a failure: the next write asks again until one succeeds."""
+    _verified_revision.pop(_key(workspace, account), None)
 
 
 def full_verification_due(workspace, account) -> bool:
-    last = _verified_at.get(_key(workspace, account))
-    return last is None or time.monotonic() - last > _STALE_AFTER_SECONDS
+    """Whether a commit should start an off-lock pass; never a reason to wait.
+
+    A revision below the verified one (a restored database, or a reseal that
+    rolled back) is unknown content, so it is due too.
+    """
+    last = _verified_revision.get(_key(workspace, account))
+    return last is None or not 0 <= account.revision - last < FULL_VERIFICATION_WRITES
+
+
+def start_due_full_pass(workspace, account, run_pass) -> None:
+    """Start ``run_pass()`` as a tracked task if one is due and none is running."""
+    from src.utils.background import track_task
+    if not full_verification_due(workspace, account):
+        return
+    key = _key(workspace, account)
+    running = _running_pass.get(key)
+    if running is not None and not running.done() and not running.get_loop().is_closed():
+        return
+    _running_pass[key] = task = track_task(run_pass(), name="inference-ledger-full-pass")
+
+    def finished(done) -> None:
+        if _running_pass.get(key) is done:
+            del _running_pass[key]
+    task.add_done_callback(finished)
 
 
 def reset_process_state() -> None:
-    _verified_at.clear()
+    _verified_revision.clear()
+    _running_pass.clear()
 
 
 def row_values(row: InferenceCostReservation) -> dict[str, Any]:
@@ -389,6 +425,22 @@ async def _shadow_check_totals(db, account) -> None:
             raise AssertionError(f"ledger row digest drifted: {row.operation_id}")
 
 
+def read_snapshot(database_path) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """The account and every row as one committed state; None without exactly one account."""
+    import sqlite3
+    connection = sqlite3.connect(f"file:{database_path}?mode=ro", uri=True, timeout=5)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN")
+        owners = connection.execute("SELECT * FROM inference_accounting_owners").fetchall()
+        if len(owners) != 1:
+            return None
+        return dict(owners[0]), [dict(row) for row in connection.execute(
+            "SELECT * FROM inference_cost_reservations ORDER BY operation_id")]
+    finally:
+        connection.close()
+
+
 def verify_offline(database_path) -> tuple[str | None, str | None, int | None]:
     """DB-internal full verification on a worker thread (stdlib sqlite3).
 
@@ -396,21 +448,13 @@ def verify_offline(database_path) -> tuple[str | None, str | None, int | None]:
     an unserialized reader can legitimately see it ahead (R6). Returns
     ``(deployment_id, failure_reason_or_None, revision)``.
     """
-    import sqlite3
     from types import SimpleNamespace
     from src.workflows.general_task_accounting import entry_for
     from src.workflows.inference_group_lookup import assert_group_lookup
-    connection = sqlite3.connect(f"file:{database_path}?mode=ro", uri=True, timeout=5)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute("BEGIN")
-        owners = connection.execute("SELECT * FROM inference_accounting_owners").fetchall()
-        if len(owners) != 1:
-            return None, None, None
-        account = dict(owners[0])
-        rows = [dict(row) for row in connection.execute("SELECT * FROM inference_cost_reservations ORDER BY operation_id")]
-    finally:
-        connection.close()
+    snapshot = read_snapshot(database_path)
+    if snapshot is None:
+        return None, None, None
+    account, rows = snapshot
     deployment_id, revision = account["deployment_id"], account["revision"]
     if not witness_codec.is_v2_digest(account["ledger_digest"]):
         # Not verified here: a v1 ledger is fully checked by every writer

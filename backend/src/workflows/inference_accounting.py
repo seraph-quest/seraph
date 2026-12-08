@@ -12,10 +12,10 @@ is a continuity fence, not host-administrator tamper resistance.
 Ledger verification is bounded (#1086, #1095, ``src.workflows.inference_ledger``):
 every accounting writer and reader checks the witness, the root of stored row
 digests and every row it reads or changes, and decides from running totals
-sealed in the account record; the whole ledger is re-verified on the first
-writer of each process, whenever the last full pass is over 20 minutes old,
-off the writer lock at startup recovery, and every 10 minutes in the
-background.
+sealed in the account record. The whole ledger is re-verified off the writer
+lock: at startup recovery, after a commit once enough writes followed the last
+pass, and every 10 minutes. A writer reads all of it only when its own bounded
+check fails, or once to seal an older ledger format forward.
 """
 
 from __future__ import annotations
@@ -29,9 +29,10 @@ import json
 import os
 from pathlib import Path
 import re
+from types import SimpleNamespace
 from typing import Any, Mapping
 
-from sqlalchemy import text, inspect, or_
+from sqlalchemy import event, text, inspect, or_
 from sqlmodel import select
 
 from config.settings import settings
@@ -343,11 +344,11 @@ class InferenceAccountingRepositoryMixin:
         observed = _utc(now or datetime.now(timezone.utc))
         recovered = []
         if job_id is None:
-            # Startup (#1095): the full verification this process's first
-            # writer owes (#1086 R7) runs first on a worker thread, without the
-            # writer lock; a failure is re-checked and resealed under the lock
-            # there. Advisory: if it cannot run, ``_open_ledger`` below still
-            # verifies in full under the lock, as before.
+            # Startup (#1095): this process's first full verification (#1086
+            # R7) runs before any writer, on a worker thread without the
+            # writer lock; a failure, or a snapshot that cannot be read, is
+            # checked under the lock there. If even that cannot run, the first
+            # committed write starts the pass again.
             try:
                 await self.verify_inference_ledger_in_background()
             except Exception:
@@ -387,6 +388,8 @@ class InferenceAccountingRepositoryMixin:
                             found.append(row.operation_id)
                     return sorted(found)
                 open_rows = await self._open_rows(db, ledger, *scope, oracle=stale_ids)
+                if job_id is None:
+                    await self._warn_records_without_job(db)
                 for row in open_rows:
                     if row.job_id in protected:
                         continue
@@ -530,6 +533,28 @@ class InferenceAccountingRepositoryMixin:
                     await self._persist_accounting_witness(db, workspace, account)
         return recovered
 
+    @staticmethod
+    async def _warn_records_without_job(db) -> None:
+        """Name in-flight records no recovery can act on: their job row is gone (#1095).
+
+        Such a record stays open, and a near-text one keeps counting as its
+        owner's outstanding request, so admission keeps refusing that owner
+        with ``near_owner_outstanding_limit``.
+        """
+        import logging
+        from sqlalchemy import exists
+        orphans = (await db.execute(select(InferenceCostReservation.operation_id, InferenceCostReservation.job_id,
+                InferenceCostReservation.owner_id, InferenceCostReservation.state, InferenceCostReservation.runtime_path)
+            .where(InferenceCostReservation.state.in_(("reserved", "contact_started")),
+                ~exists().where(WorkflowRunState.run_identity == InferenceCostReservation.job_id))
+            .order_by(InferenceCostReservation.operation_id).limit(20))).all()
+        for operation_id, job_id, owner_id, state, runtime_path in orphans:
+            logging.getLogger(__name__).warning(
+                "Inference request record %s (%s, %s) names job %s, which no longer exists; startup recovery cannot "
+                "close it%s", operation_id, state, runtime_path, job_id,
+                f", and it blocks new NEAR text requests of owner {owner_id} (near_owner_outstanding_limit)"
+                if runtime_path == "near_text_native" else "")
+
     async def _accounting_resume_claim_allowed(self, db, run) -> bool:
         rows = list((await db.execute(select(InferenceCostReservation).where(InferenceCostReservation.job_id == run.run_identity))).scalars())
         return bool(run.job_kind in {"calendar_meeting_prep", "mail_reply_draft", "audio_transcription_v1"} and len(rows) == 1
@@ -543,7 +568,7 @@ class InferenceAccountingRepositoryMixin:
             return run.status == "queued" and await self._accounting_resume_claim_allowed(db, run)
 
     async def _accounting_rows(self, db: Any):
-        """The whole ledger, for a due full verification or a failed fast proof."""
+        """The whole ledger, for a failed proof or a ledger to seal forward."""
         from src.workflows import inference_ledger
         account = await db.get(InferenceAccountingOwner, "deployment")
         rows = list((await db.execute(select(InferenceCostReservation))).scalars())
@@ -661,9 +686,13 @@ class InferenceAccountingRepositoryMixin:
         return state
 
     async def _open_ledger(self, db: Any, workspace, account):
-        """Verify continuity for one hot writer; full when due (R7) or required.
+        """Verify continuity for one hot writer with the bounded fast check.
 
-        A failed verification reseals the ledger instead of blocking (#1284).
+        A failed check reads the whole ledger before any decision and reseals
+        it instead of blocking (#1284). Otherwise only a v1 or digest-less
+        ledger, or totals of an older schema, is read in full here, once: the
+        writer's persist seals it forward. An old or missing full pass never
+        does (#1095); ``_persist_accounting_witness`` starts that off the lock.
         """
         from src.workflows import inference_ledger
         if account is None:
@@ -671,8 +700,7 @@ class InferenceAccountingRepositoryMixin:
         db.info[_LEDGER_CONTEXT_KEY] = (workspace, account)
         digests, usable = await inference_ledger.scan_row_digests(db)
         from src.workspace.accounting_witness import is_v2_digest
-        if (usable and is_v2_digest(account.ledger_digest) and inference_ledger.totals_current(account)
-                and not inference_ledger.full_verification_due(workspace, account)):
+        if usable and is_v2_digest(account.ledger_digest) and inference_ledger.totals_current(account):
             receipt = read_lifecycle_receipt(workspace)
             expected = receipt.get("inference_accounting") if receipt is not None else None
             try:
@@ -763,8 +791,11 @@ class InferenceAccountingRepositoryMixin:
         proof busy), against the witness, the root of stored row digests and
         the sealed totals, then every returned row against its stored digest.
         Writers persist the witness before they commit, so a failed fast proof
-        may be spurious: it falls back to the full verification these readers
-        always did, under the lock, so the outcome is the one that gave.
+        may only mean that one was committing. A caller without the writer
+        lock therefore proves again in its own serialized transaction, where
+        that cannot happen: bounded unless the ledger really fails, and then
+        resealed as any writer does (#1284). A caller that holds the lock saw a
+        real failure and gets the full verification these readers always did.
         """
         from src.workflows import inference_ledger
         root = Path(settings.workspace_dir).resolve()
@@ -801,6 +832,18 @@ class InferenceAccountingRepositoryMixin:
                     if row.operation_id in operation_ids or row.job_id in job_ids)
             await self._shadow_helper(db, selected, found)
             return found
+        from src.db.engine import transaction_wrote
+        if not await db.run_sync(transaction_wrote):
+            async with self._session() as own:
+                await self._accounting_begin(own)
+                account = await own.get(InferenceAccountingOwner, "deployment")
+                with _continuity_lock(root) as workspace:
+                    ledger = await self._open_ledger(own, workspace, account)
+                    rows = await self._ledger_rows(own, ledger, or_(
+                        InferenceCostReservation.operation_id.in_(operation_ids),
+                        InferenceCostReservation.job_id.in_(job_ids)))
+                    await self._seal_pending_reseal(own, workspace, account)
+                    return rows
         try:
             account, rows = await self._accounting_rows(db)
             with _continuity_lock(root) as workspace:
@@ -924,6 +967,19 @@ class InferenceAccountingRepositoryMixin:
         write_lifecycle_receipt(workspace, receipt, _accounting_lock_held=True)
         if resealed:
             inference_ledger.record_full_verification(workspace, account)
+        elif inference_ledger.full_verification_due(workspace, account):
+            # Change-driven (#1095): started once this write committed and the
+            # writer lock is free; a rolled-back write starts nothing.
+            written = SimpleNamespace(deployment_id=account.deployment_id, revision=account.revision)
+            event.listen(db.sync_session, "after_commit", lambda _session:
+                inference_ledger.start_due_full_pass(workspace, written, self._run_write_triggered_pass), once=True)
+
+    async def _run_write_triggered_pass(self) -> None:
+        """One off-lock pass for a committed write; a failure to run is logged by its task."""
+        from src.db.engine import commit_guard
+        # The writer's own commit fence must not govern this pass's reseal.
+        with commit_guard(None):
+            await self.verify_inference_ledger_in_background()
 
     async def ensure_inference_ledger(self, *, continuity_workspace=None) -> dict[str, object]:
         """Create the deployment's spend ledger once; it holds no amount (#1284).
@@ -944,7 +1000,7 @@ class InferenceAccountingRepositoryMixin:
                 db.info[inference_ledger._SESSION_KEY] = inference_ledger.full_state(None, rows)
             with _continuity_lock(root, initialize=account is None, held_workspace=continuity_workspace) as workspace:
                 if account is not None:
-                    # Bounded (#1095): full only when this process owes it (R7).
+                    # Bounded (#1095).
                     await self._open_ledger(db, workspace, account)
                     if db.info.get(_RESEAL_PENDING_KEY):
                         await self._persist_accounting_witness(db, workspace, account)
@@ -962,6 +1018,8 @@ class InferenceAccountingRepositoryMixin:
                 db.add(account)
                 await db.flush()
                 await self._persist_accounting_witness(db, workspace, account)
+                # The ledger is empty, so this seal covers all of it.
+                inference_ledger.record_full_verification(workspace, account)
                 return _witness(account)
 
     async def reserve_inference_cost(self, *, operation_id: str, job_id: str, owner_id: str,
@@ -1429,29 +1487,42 @@ class InferenceAccountingRepositoryMixin:
     async def verify_inference_ledger_in_background(self) -> dict[str, object]:
         """Background full verification (#1086 R6).
 
-        Reads a deferred snapshot with stdlib sqlite3 on a worker thread and
-        checks only DB-internal consistency (never the external witness, which
-        writers persist before commit). A failure is re-checked with the full
-        in-process verification under the writer lock, which reseals the ledger
-        and records a ``history_gap`` instead of blocking (#1284).
+        Reads one snapshot with stdlib sqlite3 on a worker thread and checks
+        only DB-internal consistency (never the external witness, which
+        writers persist before commit). Writers commit freely meanwhile: the
+        pass vouches for the revision its snapshot shows, and later writes
+        count towards the next one. A failure, or a snapshot that cannot be
+        read, is checked with the full in-process verification under the
+        writer lock, which reseals the ledger and records a ``history_gap``
+        instead of blocking (#1284).
         """
-        import asyncio
-        from types import SimpleNamespace
+        import logging
+        import sqlite3
+        from src.utils.background import run_in_tracked_thread
         from src.workflows import inference_ledger
         from src.workspace import canonical_workspace_database_path
         root = Path(settings.workspace_dir).resolve()
         database = canonical_workspace_database_path(settings.workspace_dir)
         if not Path(database).is_file():
             return {"status": "not_initialized"}
-        deployment_id, failure, revision = await asyncio.to_thread(inference_ledger.verify_offline, database)
+        try:
+            # The session opens no connection: it only makes a maintenance step
+            # wait for this reader, as it does for every other database user.
+            async with self._session():
+                deployment_id, failure, revision = await run_in_tracked_thread(
+                    inference_ledger.verify_offline, database, name="inference-ledger-verify")
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Ledger snapshot unavailable; verifying under the writer lock", exc_info=True)
+            deployment_id, failure, revision = "", "ledger_snapshot_unavailable", None
         if deployment_id is None:
             return {"status": "not_initialized"}
-        key = (SimpleNamespace(host_root=root), SimpleNamespace(deployment_id=deployment_id))
+        verified = (SimpleNamespace(host_root=root), SimpleNamespace(deployment_id=deployment_id, revision=revision))
         if failure == inference_ledger.V1_LEDGER_SKIPPED:
             return {"status": "skipped_v1_ledger", "revision": revision}
         if failure is None:
-            inference_ledger.record_full_verification(*key)
+            inference_ledger.record_full_verification(*verified)
             return {"status": "verified", "revision": revision}
+        inference_ledger.forget_full_verification(*verified)
         try:
             async with self._session() as db:
                 await self._accounting_begin(db)
@@ -1461,11 +1532,11 @@ class InferenceAccountingRepositoryMixin:
                     if db.info.get(_RESEAL_PENDING_KEY):
                         await self._persist_accounting_witness(db, workspace, account, rows)
                         return {"status": "resealed", "reason": failure}
+                    revision = account.revision
         except InferenceAccountingError as exc:
             if exc.code == "accounting_continuity_busy":
                 return {"status": "deferred", "reason": failure}
             raise
-        del key
         return {"status": "verified_under_lock", "revision": revision}
 
     async def _read_ledger(self, db: Any, workspace, account):

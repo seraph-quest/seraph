@@ -345,7 +345,7 @@ def test_new_settings_carry_no_amounts_and_need_no_lane():
 
 
 @pytest.mark.asyncio
-async def test_tampered_ledger_row_records_a_history_gap_and_the_request_still_runs(accounting_db):
+async def test_tampered_ledger_row_records_a_history_gap_and_the_request_still_runs(accounting_db, monkeypatch):
     """Design test 11 (#1284 part 2): ledger continuity is display only."""
     root, _engine, _factory = accounting_db
     _no_limit_configuration()
@@ -357,9 +357,15 @@ async def test_tampered_ledger_row_records_a_history_gap_and_the_request_still_r
     with sqlite3.connect(root / "seraph.db") as db:
         db.execute("UPDATE inference_cost_reservations SET actual_cost_microusd=999 WHERE operation_id='before-tamper'")
         db.commit()
+    from src.utils.background import drain_tracked_tasks
     from src.workflows import inference_ledger
     inference_ledger.reset_process_state()
-    result = await broker.execute(_request("after-tamper"), _charged("0.000002"))
+    with monkeypatch.context() as patched:
+        patched.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle assumes no tampering
+        result = await broker.execute(_request("after-tamper"), _charged("0.000002"))
+        # No full pass ran yet, so the first committed write started one off
+        # the writer lock (#1095); it finds the edit and reseals.
+        await drain_tracked_tasks()
     assert result["choices"][0]["message"]["content"] == "answer"
     snapshot = await repository.inference_accounting_snapshot()
     assert snapshot["status"] == "ready"

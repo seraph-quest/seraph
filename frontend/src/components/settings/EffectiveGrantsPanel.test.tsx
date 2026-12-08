@@ -229,4 +229,19 @@ describe("Effective grant bindings", () => {
     await screen.findByText("No grants in this login scope.");
     expect(screen.queryByText(/task-a/)).toBeNull();
   });
+  it("says that stored results remain after a disconnect and lets the operator delete them", async () => {
+    const left={...grant,grant_id:"mail_connection:a",kind:"mail_connection",state:"revoked",limits:{stored_results_remaining:2}};
+    const clean={...left,limits:{}};
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({...inventory,grants:[{...left,state:"active",limits:{}}]}))
+      .mockResolvedValueOnce(response({status:"partial_failure",local_state:"revoked",stored_results_remaining:2,readback:{...inventory,grants:[left]}}))
+      .mockResolvedValueOnce(response({status:"local_revocation_confirmed",readback:{...inventory,grants:[clean]}}));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    fireEvent.click(await screen.findByText("Revoke local authority"));
+    await screen.findByText(/Disconnected\. 2 stored results could not be deleted/);
+    expect(screen.queryByText(/Local revocation confirmed/)).toBeNull();
+    fireEvent.click(screen.getByText("Delete stored results"));
+    await screen.findByText(/Local revocation confirmed/);
+    expect(screen.queryByText("Delete stored results")).toBeNull();
+    expect((screen.getByText("Revoke local authority") as HTMLButtonElement).disabled).toBe(true);
+  });
 });

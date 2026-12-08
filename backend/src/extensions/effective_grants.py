@@ -126,6 +126,9 @@ async def inventory(request):
     operator = await _operator(request)
     principal, root = operator.principal.principal_id, operator.session_id
     rows, unavailable, truncated = [], [], []
+    # Files that reads of a disconnected account still have on disk; an account missing here has none.
+    from src.integrations.disconnected_reads import stored_read_counts
+    stored_reads = await stored_read_counts()
     async with database.get_session() as db:
         tasks = (await db.execute(select(WorkBoardTask).where(
             WorkBoardTask.owner_principal_id == principal, WorkBoardTask.owner_session_id == root,
@@ -149,7 +152,9 @@ async def inventory(request):
             kind = 'mail_connection' if c.service.startswith('gmail') or c.service.startswith('mail') else 'calendar_connection'
             rows.append(_entry(kind,c.connection_id,boundary='credential',purpose='adapter_connection',
                 source='mail' if kind.startswith('mail') else 'calendar',destination='local_adapter',
-                state=c.state,revision=c.revision,controls=['revoke'],limits={'credential_is_grant':False}))
+                state=c.state,revision=c.revision,controls=['revoke'],limits={'credential_is_grant':False,
+                    **({'stored_results_remaining':'unknown' if stored_reads[c.connection_id] is None else stored_reads[c.connection_id]}
+                       if c.connection_id in stored_reads else {})}))
         for model, kind in ((CalendarReadConsent,'calendar_consent'),(MailReadConsent,'mail_consent')):
             for c in await owned(model):
                 connection=connections.get(c.connection_id)
@@ -352,7 +357,11 @@ async def revoke(request, body):
     from src.api import calendar, mail, goals, approvals, nodes
     target=_with_body(request,controls)
     try:
-        if kind.startswith('calendar_consent'):
+        if kind in {'mail_connection','calendar_connection'} and selected['state']=='revoked':
+            # Already disconnected: only the removal of what its reads stored is left to retry.
+            from src.integrations.disconnected_reads import remove_after_disconnect
+            result={'stored_results':await remove_after_disconnect(record)}
+        elif kind.startswith('calendar_consent'):
             result=await calendar.revoke_consent(target,record)
         elif kind=='calendar_connection':
             result=await calendar.revoke_connection(target,record)
@@ -405,5 +414,11 @@ async def revoke(request, body):
     readback=await inventory(request)
     if isinstance(result,dict) and result.get('outcome')=='already_consumed':
         return {'status':'already_consumed','external_revocation':'not_confirmed','grant_id':body.grant_id,'readback':readback,'no_learning':True}
+    stored=result.get('stored_results') if isinstance(result,dict) else None
+    if stored is not None and stored['remaining']!=0:
+        return {'status':'partial_failure','local_state':'revoked','local_fence_confirmed':True,
+            'stored_results_remaining':'unknown' if stored['remaining'] is None else stored['remaining'],
+            'external_revocation':'not_requested','recovery_action':'retry_stored_result_removal',
+            'grant_id':body.grant_id,'readback':readback,'no_learning':True}
     return {'status':'local_revocation_confirmed','external_revocation':'not_requested',
         'grant_id':body.grant_id,'readback':readback,'no_learning':True}

@@ -728,6 +728,23 @@ if no caller takes it; the periodic sweep expires it too. Backups taken before t
 the backup itself is pruned. No Gmail/Calendar operation is a native capability
 through `capabilities.invoke`.
 
+**Disconnecting a Google account removes what its reads stored.** Every Gmail
+read and every Gmail or Calendar sync page keeps an encrypted file in
+`artifacts/mail/private/`. `integrations/disconnected_reads.py` finds the files
+of a disconnected connection through the job: the file name follows from the job
+id, and the job's declared authority names the opaque `connection_id` (job inputs
+are stored redacted). It runs when the operator disconnects, when a read ends
+after that (its result is dropped and not returned), and at startup, which also
+covers a crash and disconnects made before this existed. Connection state drives
+it, never a timer, and an active connection's files are never selected. A read
+whose outcome is unknown does not hold up the disconnect; its file is removed
+with the others and its job stays on record as unknown. If a file cannot be
+deleted, the account is still disconnected: the answer's
+`stored_results.remaining` is the number of files left (`null` when the folder
+could not be checked), and Permissions shows it with **Delete stored results**.
+Reply drafts, calendar lists and meeting preparation results are separate stores
+and are not removed by this.
+
 ### Cordis agent loop (#1019)
 
 Chat routes on the `seraph.agent-loop.v1` owner row. While the row's owner is

@@ -40,6 +40,15 @@ rest of its changes.
   `SCREENSHOT_FOLDER_INGEST_ENABLED` or `END_OF_DAY_REPORT_ENABLED`; both
   defaults stay on. They can be removed no earlier than the release after this
   one.
+- **Disconnecting Gmail or Calendar now deletes what its reads stored.** Before,
+  the encrypted results of ordinary Gmail reads and of Gmail and Calendar sync
+  stayed on disk after a disconnect. They are now deleted with it, and the first
+  start after the upgrade deletes those left by earlier disconnects. If a file
+  cannot be deleted, the account is still disconnected and Settings → Permissions
+  shows how many results remain, with a button to try again. Backups taken
+  earlier still contain them. Scripts: the two disconnect answers have a new
+  `stored_results` field, and a Gmail read with an unknown outcome no longer makes
+  Disconnect answer 503.
 - **GitHub and Forgejo consents no longer expire, and must be given once more**
   ([#1400](https://github.com/seraph-quest/seraph/issues/1400)). A consent given
   before this release had a time limit, so it is not extended silently: give it

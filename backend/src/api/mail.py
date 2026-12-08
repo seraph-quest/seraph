@@ -56,6 +56,7 @@ from src.integrations.gmail_read import (
     message_key,
     thread_key,
 )
+from src.integrations.disconnected_reads import remove_after_disconnect
 from src.integrations.gmail_controls import (
     MailSourceRequest,
     _artifact_path,
@@ -597,10 +598,6 @@ def _json_list(value: str | None) -> list[dict[str, Any]]:
     except (TypeError, ValueError):
         return []
     return [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
-
-
-async def _cleanup_connection_mail_artifacts(owner: WorkBoardOwner, connection_id: str) -> bool:
-    return await _cleanup_mail_artifacts(owner, lambda _run_id, inputs: inputs.get("connection_id") == connection_id)
 
 
 async def _cleanup_mail_artifacts(owner: WorkBoardOwner, select_job, *, require_live_session: bool = True) -> bool:
@@ -1729,38 +1726,32 @@ async def revoke_connection(request: Request, connection_id: str) -> dict[str, A
             },
         ) from exc
     if phase == "complete":
-        return {"connection": completed}
+        # The same request again is also how an operator retries a failed removal.
+        return {"connection": completed, "stored_results": await remove_after_disconnect(connection_id)}
     try:
         if vault_key:
             await vault_repository.delete(vault_key)
-        cleanup_complete = await _cleanup_connection_mail_artifacts(owner, connection_id)
     except Exception as exc:
         raise HTTPException(
             status_code=503,
             detail={
                 "code": "mail_connection_cleanup_required",
-                "message": "Gmail credential or private artifact cleanup requires reconciliation",
+                "message": "Gmail credential cleanup requires reconciliation",
                 "recovery_action": "retry_cleanup",
             },
         ) from exc
-    if not cleanup_complete:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "mail_connection_cleanup_required",
-                "message": "Private Mail artifacts require exact owner/job/hash reconciliation",
-                "recovery_action": "retry_cleanup",
-            },
-        )
     await _purge_cordis_reads(owner)  # the reservation revoked every consent of this connection
+    # Never blocks the disconnect: what could not be deleted is reported instead.
+    stored_results = await remove_after_disconnect(connection_id)
     try:
-        return await _complete_connection_revoke(
+        completion = await _complete_connection_revoke(
             owner,
             connection_id,
             idempotency_key=body.idempotency_key,
             request_digest=request_digest,
             expected_revision=int(reservation_revision or 0),
         )
+        return {**completion, "stored_results": stored_results}
     except Exception as exc:
         raise HTTPException(
             status_code=503,

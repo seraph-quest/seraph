@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import stat
 import uuid
@@ -33,6 +34,7 @@ from src.workflows.job_runtime import (
 )
 from src.workspace import canonical_workspace_root
 
+logger = logging.getLogger(__name__)
 
 MAIL_SOURCE_VERSION = "mail-source-v1"
 MAIL_SOURCE_MAX_SECONDS = 120
@@ -285,6 +287,26 @@ def _publish_artifact(path: str, encrypted: bytes) -> None:
             except OSError:
                 pass
         os.close(parent)
+
+
+async def finish_in_thread(function: Callable[..., Any], *args: Any) -> Any:
+    """``asyncio.to_thread`` that a cancelled caller still waits for.
+
+    A cancelled plain ``to_thread`` leaves its thread running, so a file could
+    appear after the caller has already dropped the read's stored result.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                continue
+        if not work.cancelled():
+            work.exception()  # retrieved: the cancellation is what the caller reports
+        raise
 
 
 def _write_artifact(job_id: str, payload: Mapping[str, Any]) -> tuple[str, bytes, str]:
@@ -608,6 +630,28 @@ async def _settle_unknown_after_intent(
 
 async def run_mail_source_control(request: MailSourceRequest, execute: MailSourceExecutor, *,
                                   seam_admitted: bool = False) -> dict[str, Any]:
+    """Run one Mail read; a result that arrives after its account was disconnected is dropped, not returned."""
+    from src.integrations.disconnected_reads import drop_if_disconnected
+    try:
+        payload = await _run_mail_source_control(request, execute, seam_admitted=seam_admitted)
+    except BaseException:
+        try:
+            await drop_if_disconnected(request.connection_id, request.job_id)
+        except Exception:
+            logger.warning("A failed Mail read could not be checked against its connection", exc_info=True)
+        raise
+    if await drop_if_disconnected(request.connection_id, request.job_id):
+        raise _disconnected()
+    return payload
+
+
+def _disconnected() -> GmailControlError:
+    return GmailControlError("mail_connection_unavailable", "The Gmail connection was disconnected during the read",
+                             status_code=409, recovery_action="restore_prerequisite")
+
+
+async def _run_mail_source_control(request: MailSourceRequest, execute: MailSourceExecutor, *,
+                                   seam_admitted: bool = False) -> dict[str, Any]:
     """Admit, claim, execute, artifact/read back, and settle one Mail read.
 
     #1333: the mail capability seam decides inside the admission insert (the
@@ -616,6 +660,7 @@ async def run_mail_source_control(request: MailSourceRequest, execute: MailSourc
     Cordis governed intent) passes ``seam_admitted=True`` and is never re-decided.
     """
 
+    from src.integrations.disconnected_reads import is_disconnected
     spec, input_digest, authority_digest = _spec(request)
     try:
         prior = await _prior(request, input_digest, authority_digest)
@@ -672,6 +717,8 @@ async def run_mail_source_control(request: MailSourceRequest, execute: MailSourc
             if not isinstance(payload, dict):
                 raise GmailControlError("mail_read_reconciliation_required", "Mail read returned an invalid result", status_code=409, recovery_action="reconcile_existing_read")
             await assert_mail_source_lease(lease_obj)
+            if await is_disconnected(request.connection_id):
+                raise _disconnected()
             path, encrypted, encrypted_sha = await asyncio.to_thread(_prepare_artifact, request.job_id, payload)
             checkpoint_state = {
                 "job_id": request.job_id,
@@ -697,7 +744,7 @@ async def run_mail_source_control(request: MailSourceRequest, execute: MailSourc
                 int(checkpoint.get("revision") or 0),
             )
             await assert_mail_source_lease(lease_obj)
-            await asyncio.to_thread(_publish_artifact, path, encrypted)
+            await finish_in_thread(_publish_artifact, path, encrypted)
             published_artifact_path = path
             published_artifact_sha256 = encrypted_sha
             await assert_mail_source_lease(lease_obj)

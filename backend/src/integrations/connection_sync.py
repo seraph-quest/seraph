@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,8 @@ from src.work_board.contracts import WorkBoardOwner
 from src.scheduler.governed_schedules import _begin_serialized
 from src.utils.clock import get_clock
 from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec, NativePhysicalCleanupBinding, NativePhysicalCleanupProof, ConnectedSourcePhysicalCleanupOwner, native_external_effect_state, durable_job_repository
+
+logger = logging.getLogger(__name__)
 
 SYNC_SECONDS = 120
 MAX_PAGES = 3
@@ -163,6 +166,10 @@ def page_identity(job_id: str, page: int) -> str:
     return f"{job_id}:page:{page}"
 
 
+def sync_job_id(owner: WorkBoardOwner, request: "SyncRequest") -> str:
+    return "connection-sync:" + uuid.uuid5(uuid.NAMESPACE_URL, f"{owner.principal_id}|{owner.session_id}|{request.input.connection_ref.id}|{request.request_uuid}").hex
+
+
 def public_page(payload: dict[str, Any]) -> dict[str, Any]:
     return {"items": [item["ref"] for item in payload.get("items", [])], "coverage": payload.get("coverage", {}), "freshness": payload.get("freshness", {}), "memory_status": "no_learning"}
 
@@ -268,8 +275,21 @@ class ConnectionSyncService:
     async def synchronize(self, owner: WorkBoardOwner, request: SyncRequest, *, authenticated_token_hash: str | None = None) -> dict[str, Any]:
         self._ready()
         async def callback():
-            async with get_clock().timeout(SYNC_SECONDS):
-                return await self._synchronize(owner, request, authenticated_token_hash=authenticated_token_hash)
+            # A page that arrives after its account was disconnected is dropped.
+            from src.integrations.disconnected_reads import drop_if_disconnected
+            connection_id, job_id = request.input.connection_ref.id, sync_job_id(owner, request)
+            try:
+                async with get_clock().timeout(SYNC_SECONDS):
+                    result = await self._synchronize(owner, request, authenticated_token_hash=authenticated_token_hash)
+            except BaseException:
+                try:
+                    await drop_if_disconnected(connection_id, job_id)
+                except Exception:
+                    logger.warning("A failed source synchronization could not be checked against its connection", exc_info=True)
+                raise
+            if await drop_if_disconnected(connection_id, job_id):
+                raise SyncError("connection_sync_authority_changed", "The source connection was disconnected during synchronization", recovery_action="reload_connection")
+            return result
         task = asyncio.create_task(callback())
         self._tasks.add(task)
         try:
@@ -293,7 +313,7 @@ class ConnectionSyncService:
             expected_cursor_revision = original.connection.sync_cursor_revision
             expected_scope = original.connection.sync_scope_digest
         # The original authority, not a later grant refresh, defines this root.
-        job_id = "connection-sync:" + uuid.uuid5(uuid.NAMESPACE_URL, f"{owner.principal_id}|{owner.session_id}|{value.connection_ref.id}|{request.request_uuid}").hex
+        job_id = sync_job_id(owner, request)
         exact_digest = digest({"request": request.model_dump(mode="json"), "authority": original.snapshot_digest})
         prior = await durable_job_repository.get_job(job_id)
         if prior:
@@ -480,7 +500,7 @@ class ConnectionSyncService:
                 completed_at = now().isoformat()
                 payload = {"schema": "connection-sync-page-v1", "input": value.model_dump(mode="json"), "authority_digest": original.snapshot_digest, "owner_principal_id": owner.principal_id, "owner_session_id": owner.session_id, "cursor": ConnectionCursor(connection_id=value.connection_ref.id, revision=cursor_revision, scope_digest=scope_digest(value), provider_cursor=token, last_complete_at=completed_at).model_dump(), "items": items, "coverage": {"pages_read": page_count, "returned": len(items), "metadata_examined": value.max_items - remaining, "max_items": value.max_items, "page_complete": True, "more_available": token is not None, "partial": token is not None, "scope_digest": scope_digest(value), "window": value.window.model_dump(mode="json"), "scope_reset": value.source_scope.reset_cursor}, "freshness": {"last_complete_at": completed_at, "expires_at": original.expires_at.isoformat()}, "memory_status": "no_learning"}
                 await check()
-                path, ciphertext, sha = await asyncio.to_thread(gmail_controls._write_artifact, artifact_identity, payload)
+                path, ciphertext, sha = await gmail_controls.finish_in_thread(gmail_controls._write_artifact, artifact_identity, payload)
                 artifact = await durable_job_repository.record_artifact(job_id, file_path=path, artifact_type="connected_source_page", content=ciphertext, owner=lease_owner, fencing_token=fence, expected_revision=current_revision)
                 readback = await durable_job_repository.record_readback(job_id, target_path=path, status="succeeded", effect_id=effect_id, effect_type=SYNC_KIND, target_digest=exact_digest, content_sha256=sha, readback_id=effect_id + ":readback", verified_at=completed_at, details={"verified": True, "memory_status": "no_learning", "page": page_count}, owner=lease_owner, fencing_token=fence, expected_revision=artifact["revision"])
                 checkpoint = await durable_job_repository.record_checkpoint(job_id, checkpoint_id=f"connection-sync-page-{page_count}", state={"page": page_count, "cursor_revision": cursor_revision, "artifact_sha256": sha}, checkpoint_payload={"job_id": job_id, "page": page_count, "cursor_revision": cursor_revision, "scope_digest": scope_digest(value), "artifact_sha256": sha, "artifact_path": path, "effect_id": effect_id, "readback_id": effect_id + ":readback", "target_digest": exact_digest}, safe=True, owner=lease_owner, fencing_token=fence, expected_revision=readback["revision"])
@@ -623,7 +643,8 @@ class ConnectionSyncService:
                 active_row = (await db.execute(select(WorkflowRunState).where(WorkflowRunState.run_identity == root_id))).scalar_one_or_none()
                 if active_row is not None:
                     active_external_state = native_external_effect_state(active_row)
-            page = await self._current_page(connection)
+            # A disconnected account's pages are removed, so there is none to show.
+            page = None if connection.state in {"revoked", "blocked_cleanup"} else await self._current_page(connection)
         root = await durable_job_repository.get_job(root_id) if root_id else None
         state = "not_started" if not page else "ready"
         if connection.state != "active":

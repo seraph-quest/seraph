@@ -158,6 +158,7 @@ CLOCK_SEAM_MODULES = (
     "connectors/store.py",
     "conversation/identity.py",
     "integrations/connection_sync.py",
+    "integrations/disconnected_reads.py",
     "integrations/github_activity.py",
     "integrations/gmail_read.py",
     "memory/consolidator.py",

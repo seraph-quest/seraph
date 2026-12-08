@@ -322,6 +322,22 @@ def test_a_concurrent_duplicate_never_takes_the_message_from_its_own_turn(  # no
             "open a session please", message]
 
 
+def test_a_turn_that_was_never_claimed_is_an_interrupted_attempt(tmp_path, monkeypatch, real_auth):  # noqa: F811
+    """A crash between the turn's admission and its claim never reads as "already accepted" (#1137)."""
+    from src.workflows.job_runtime import DurableJobRepository
+    with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:
+        session_id = ws_turn(env, "open a session please", message_id="open-1")[-1]["session_id"]
+        payload = {"message": "summarize my week please", "message_id": "unclaimed-1", "session_id": session_id}
+        with monkeypatch.context() as broken:
+            broken.setattr(DurableJobRepository, "claim_job", AsyncMock(side_effect=RuntimeError("crashed")))
+            with pytest.raises(RuntimeError, match="crashed"):
+                env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert env.turns()[-1][0] == "queued"
+        retried = env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert (retried.status_code, retried.json()["detail"]["code"]) == (409, "agent_turn_replayed")
+        assert len(env.model.calls) == 1
+
+
 def test_a_retry_of_an_interrupted_attempt_is_replayed_and_writes_no_user_row(tmp_path, monkeypatch, real_auth):  # noqa: F811
     from src.agent.session import session_manager
     with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:

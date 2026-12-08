@@ -79,6 +79,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.model_fabric.caller_context:CANONICAL_ROUTE_SPECS": Entry("container", RESTORE),
     "src.model_fabric.runtime_status:_LATEST_BY_RUNTIME_PATH": Entry("container", RESTORE),
     "src.observer.screenshot_folder_source:_PERSISTENCE_STATS": Entry("container", RESTORE),
+    "src.runtime_plugins.agent_turns:_admitting_turns": Entry("container", RESTORE),
     "src.runtime_plugins.bound_adapters:_handoff": Entry("container", RESTORE),
     "src.runtime_plugins.composition:PLUGIN_CONFIG_FIELDS": Entry("container", RESTORE),
     "src.runtime_plugins.cutover:_MANIFEST": Entry("container", RESTORE),

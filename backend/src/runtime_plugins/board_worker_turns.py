@@ -83,11 +83,14 @@ def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
     if detail.startswith("cordis_") or detail == "board_worker_host_unavailable":
         # The host's exact fix for its reason, as Settings shows it.
         from .bridge import cordis_recovery
-        return f"{cordis_recovery('blocked', detail.removeprefix('cordis_'))} Then retry; nothing was contacted."
+        reason = detail.removeprefix("cordis_")
+        state = "cleanup_unknown" if reason == "owned_cleanup_unknown" else "blocked"
+        return f"{cordis_recovery(state, reason)} Then retry; nothing was contacted."
+    if detail == "native_original_root_inactive":
+        return "The sign-in this task belongs to has ended; nothing was contacted. Sign in and create the task again."
     if detail == COMPOSITION_DRIFT:
-        from .agent_turns import RESTART_COMMANDS
-        return (f"Restart Seraph so boot records the running Cordis build ({RESTART_COMMANDS}), then retry; "
-                "nothing was contacted.")
+        from .bridge import drift_recovery
+        return f"{drift_recovery()} Then retry; nothing was contacted."
     if detail == "board_workers_inventory_invalid":
         return INVENTORY_INVALID_RECOVERY
     if detail == "composition_transition_in_progress":
@@ -102,13 +105,14 @@ def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
     return "Nothing was contacted; retry once the runtime is ready."
 
 
-def board_block_recovery(block_reason: str | None, refs: list) -> str | None:
+def board_block_recovery(block_reason: str | None, refs: list, *, attempts_used: bool = False) -> str | None:
     """The fix a blocked Board card shows for a draft runtime refusal, from its stored codes; None for any other block."""
     if block_reason not in BOARD_WORKER_REFUSALS:
         return None
     detail = next((item.get("error_code") for item in reversed(refs)
                    if isinstance(item, dict) and item.get("reason_code") == block_reason), None)
-    return board_worker_recovery(block_reason, detail if isinstance(detail, str) else None)
+    fix = board_worker_recovery(block_reason, detail if isinstance(detail, str) else None)
+    return f"{fix} This task has no attempts left: create a new task instead of retrying." if attempts_used else fix
 
 
 def _sha(value: str) -> str:
@@ -472,7 +476,6 @@ class WorkerTurn:
 
     async def settle(self, outcome: str, *, reason: str | None = None) -> bool:
         """Fenced settlement CAS, then the terminal transition. Returns whether it settled."""
-        from src.workflows.job_runtime import DurableJobError
         if self.settled:
             return False
         readback = None
@@ -502,7 +505,8 @@ class WorkerTurn:
                                            reason=None if terminal == "succeeded" else (reason or outcome),
                                            result={"no_learning": True, "outcome": outcome},
                                            result_summary="Cordis board worker turn settled by its Python owner")
-        except DurableJobError:
+        except Exception:
+            # The settlement is committed; a fault here never turns it into a refusal.
             logger.warning("Board worker turn %s settled but its terminal transition was refused", self.job_id,
                            exc_info=True)
         return True

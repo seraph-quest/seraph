@@ -71,8 +71,8 @@ def guardian_recovery(reason: str) -> str:
     if reason.startswith("guardian_owner_") or reason.startswith("agent_presets_owner_"):
         return "Finish the guardian owner transition (cutover or rollback) at a higher epoch."
     if reason == COMPOSITION_DRIFT:
-        from .agent_turns import RESTART_COMMANDS
-        return f"Restart Seraph so boot records the running Cordis build ({RESTART_COMMANDS})."
+        from .bridge import drift_recovery
+        return drift_recovery()
     if reason == SETTLEMENT_REFUSED:
         return "Inference was spent, but its output was not used; the next scheduled run tries again."
     return "The next scheduled run tries again; no external effect was made."
@@ -488,7 +488,6 @@ class GuardianTurn:
 
     async def settle(self, outcome: str, *, reason: str | None = None) -> bool:
         """Fenced settlement CAS, then the terminal transition. Returns whether it settled."""
-        from src.workflows.job_runtime import DurableJobError
         if self.settled:
             return False
         readback = None
@@ -519,7 +518,8 @@ class GuardianTurn:
                                            reason=None if terminal == "succeeded" else (reason or outcome),
                                            result={"no_learning": True, "outcome": outcome},
                                            result_summary="Cordis guardian turn settled by its Python owner")
-        except DurableJobError:
+        except Exception:
+            # The settlement is committed; a fault here never turns it into a refusal.
             logger.warning("Guardian turn %s settled but its terminal transition was refused", self.job_id, exc_info=True)
         return True
 
@@ -671,6 +671,9 @@ async def _cordis_completion(preset_id, call, *, timeout_seconds, parent, root, 
             raise GuardianBlocked(turn.blocked_reason or SETTLEMENT_REFUSED)
     except GuardianBlocked as exc:
         await turn.close_refused(exc.reason_code)
+        raise
+    except asyncio.CancelledError:
+        await asyncio.shield(turn.close_refused("guardian_call_cancelled"))
         raise
     except Exception as exc:
         # Inference was spent; any fault before the settlement committed means its output is not used (#1144).

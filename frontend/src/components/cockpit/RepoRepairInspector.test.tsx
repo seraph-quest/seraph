@@ -329,6 +329,28 @@ describe("RepoRepairInspector", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("allows the newly inspected model after a consent was refused for a changed model (#1195)", async () => {
+    const preview = sourcePreviewPayload();
+    const changed = { ...preview, egress: { ...preview.egress, effective_model_id: "another/model" } };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(projection()))
+      .mockResolvedValueOnce(response(preview))
+      .mockResolvedValueOnce(response({ detail: { code: "repair_model_changed", message: "The NEAR TEE model changed after this preview." } }, false, 409))
+      .mockResolvedValueOnce(response(changed))
+      .mockResolvedValue(response(consentReceipt()));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<RepoRepairInspector {...inspectorProps} jobId="job-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect selected source" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Allow exact source packet" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/model changed/);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect selected source" }));
+    expect(await screen.findByText(/Model: another\/model/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Allow exact source packet" }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("code-egress-consent"))).toHaveLength(2));
+    const last = fetchMock.mock.calls.filter(([url]) => String(url).includes("code-egress-consent"))[1];
+    expect(JSON.parse(String(last[1]?.body))).toMatchObject({ expected_model_id: "another/model" });
+  });
+
   it("shows exact approval navigation and readback recovery without exposing content", async () => {
     const onOpenApprovals = vi.fn();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response(projection({

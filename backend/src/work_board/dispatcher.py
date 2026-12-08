@@ -3594,6 +3594,36 @@ class WorkBoardDispatcher:
         except Exception as exc:
             gate_error(_safe_error_code(exc), "A current capability prerequisite is unavailable")
 
+    async def release_refused_draft(self, owner: WorkBoardOwner, task_id: str) -> None:
+        """Close the root of a refused Board draft so its retry can be admitted (#1144).
+
+        A blocked root stays outstanding and holds the Goal's slot, so the next
+        attempt would be denied. A draft runtime refusal made no external effect
+        and its spend is on the ledger: the root is cancelled, keeping its code.
+        Any other root state is not proven closed, so the retry is refused.
+        """
+        from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+        async with self.session_provider() as db:
+            task = await self.repository.get_task(db, owner, task_id)
+            if (task.status is not WorkBoardStatus.blocked or task.block_reason not in BOARD_WORKER_REFUSALS
+                    or task.idempotency_scope == "communication-source"):
+                return
+            job_id = await db.scalar(select(WorkBoardAttempt.workflow_run_id).where(
+                WorkBoardAttempt.task_id == task_id).order_by(WorkBoardAttempt.created_at.desc()).limit(1))
+        current = await self.jobs.get_job(job_id) if job_id else None
+        if not isinstance(current, Mapping) or _status(current) == "cancelled":
+            return
+        code = _text(current.get("failure_reason"))
+        if _status(current) == "blocked" and code in BOARD_WORKER_REFUSALS:
+            current = await self.jobs.transition_job(
+                job_id, "cancelled", expected_state="blocked", expected_revision=int(current.get("revision") or 0),
+                reason=code, result={"memory_status": "no_learning", "refused": code},
+                result_summary="Refused Board draft closed by the operator's retry")
+            if _status(current) == "cancelled":
+                return
+        raise BoardError("attempt_reconcile_required",
+                         "The refused attempt is not closed yet, so it cannot be retried", status_code=409)
+
     async def validate_unblock(
         self,
         owner: WorkBoardOwner,

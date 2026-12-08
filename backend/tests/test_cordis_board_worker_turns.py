@@ -173,13 +173,84 @@ async def test_cordis_unavailable_before_contact_blocks_retry_safe_with_nothing_
         assert refs[-1]["error_code"] == status["reason"]
         card = _card(task)
         assert card["block_recovery"] == f"{status['recovery']} Then retry; nothing was contacted."
-        # The retry it names is really accepted: the refusal proves nothing was contacted.
-        async with async_db() as db:
-            retried = await WorkBoardRepository().retry_task(db, WorkBoardOwner(principal_id=mail.OWNER,
-                                                                                session_id=mail.SESSION), task.task_id,
-                                                             expected_revision=task.task_revision)
-            assert retried.task.status is WorkBoardStatus.todo
-        assert _card(retried.task)["block_recovery"] is None
+        # The retry it names really runs: the restored host drafts on the second attempt.
+        assert await host.start(), host.snapshot()
+        result, task, refused = await _retry(async_db, task, root)
+    assert result["completed"] is True, (result, task.block_reason)
+    assert task.status is WorkBoardStatus.done and _card(task)["block_recovery"] is None
+    assert (io.reads, len(io.model_bodies), refused.status) == (2, 1, "cancelled")
+
+
+async def test_a_retry_after_a_refused_settlement_drafts_once_more(accounting_db, monkeypatch):  # noqa: F811
+    """Both attempts' inference is on the ledger; only the second attempt's draft is used (#1144)."""
+    async_db = await _setup(accounting_db, monkeypatch)
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        await cutover(host, PRESETS_DOMAIN)
+        await cutover(host, BOARD_WORKERS_DOMAIN)
+        io = Scripted(monkeypatch)
+
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("storage fault")
+        with monkeypatch.context() as faulted:
+            faulted.setattr(host, "request_service", broken)
+            _result, task, root = await _draft(async_db, "reply-again")
+        assert task.block_reason == SETTLEMENT_REFUSED
+        result, task, refused = await _retry(async_db, task, root)
+    assert result["completed"] is True, (result, task.block_reason)
+    assert (io.reads, len(io.model_bodies), refused.status) == (3, 2, "cancelled")
+
+
+async def test_a_fault_after_the_settlement_committed_keeps_the_draft(accounting_db, monkeypatch):  # noqa: F811
+    """The terminal transition is only bookkeeping once the settlement is written (#1144)."""
+    async_db = await _setup(accounting_db, monkeypatch)
+    transition = DurableJobRepository.transition_job
+
+    async def faulted(self, job_id, to_status, **kwargs):
+        if job_id.startswith("cordis-board-worker:") and to_status == "succeeded":
+            raise RuntimeError("storage fault")
+        return await transition(self, job_id, to_status, **kwargs)
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        await cutover(host, PRESETS_DOMAIN)
+        await cutover(host, BOARD_WORKERS_DOMAIN)
+        Scripted(monkeypatch)
+        monkeypatch.setattr(DurableJobRepository, "transition_job", faulted)
+        result, task, _root = await _draft(async_db, "reply-late-fault")
+    assert result["completed"] is True and task.status is WorkBoardStatus.done, (result, task.block_reason)
+
+
+async def test_a_card_with_no_attempts_left_never_says_only_to_retry():
+    from src.runtime_plugins.board_worker_turns import board_block_recovery
+    refs = [{"reason_code": SETTLEMENT_REFUSED, "error_code": "board_worker_parent_moved"}]
+    assert "create a new task" not in board_block_recovery(SETTLEMENT_REFUSED, refs)
+    assert "create a new task" in board_block_recovery(SETTLEMENT_REFUSED, refs, attempts_used=True)
+
+
+async def _retry(async_db, task, refused_root):
+    """The operator's real Retry action, then the dispatcher's second attempt."""
+    from src.api import work_board as board_api
+    from src.work_board.contracts import WorkBoardActionRequest
+    from src.work_board.dispatcher import _parse_typed_input
+    await board_api.action_work_board_task(mail._request({}), task.task_id, WorkBoardActionRequest(
+        action="retry", expected_revision=task.task_revision))
+    repository, owner = WorkBoardRepository(), WorkBoardOwner(principal_id=mail.OWNER, session_id=mail.SESSION)
+    async with async_db() as db:
+        task = await repository.get_task(db, owner, task.task_id)
+        assert task.status is WorkBoardStatus.todo
+        ready = await repository.promote_task_ready(db, task.task_id, expected_revision=task.task_revision,
+                                                    actor_principal_id=mail.OWNER, actor_session_id=mail.SESSION)
+        claim = await repository.claim_ready_task(
+            db, task.task_id, expected_revision=ready.task.task_revision, lease_owner="service:work-board",
+            lease_seconds=300, actor_principal_id="service:work-board",
+            actor_session_id="service-session:work-board")
+    dispatcher = WorkBoardDispatcher(repository=repository, jobs=DurableJobRepository(), session_provider=async_db)
+    result = await dispatcher._admit_execute_direct(claim, _parse_typed_input(claim.task), runtime_seconds=120)
+    async with async_db() as db:
+        task = await repository.get_task(db, owner, task.task_id)
+        root = await db.scalar(select(WorkflowRunState).where(
+            WorkflowRunState.run_identity == refused_root.run_identity))
+    return result, task, root
 
 
 def _card(task) -> dict:
@@ -349,7 +420,7 @@ async def test_a_refused_settlement_after_contact_adopts_nothing_and_is_retry_sa
                     raise ownership.CompositionBindingError("composition_owner_changed")
                 monkeypatch.setattr(ownership, "validate_invocation", changed)
             elif fault in {"job_error", "unexpected"}:
-                # The step's own terminal write fails with an untyped error (#1144).
+                # The sequencer request fails with an untyped error (#1144).
                 error = DurableJobError("job lease lost") if fault == "job_error" else RuntimeError("storage fault")
 
                 async def broken(*_args, **_kwargs):

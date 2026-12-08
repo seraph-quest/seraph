@@ -28,7 +28,7 @@ from src.db.models import (
     Goal,
 )
 from src.vault import redaction as vault_redaction
-from src.runtime_plugins.board_worker_turns import board_block_recovery
+from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS, board_block_recovery
 from src.work_board.contracts import (
     WorkBoardActionRequest,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
@@ -1031,6 +1031,8 @@ def _recovery_action(
             and attempt_count < 2
         ):
             return "retry"
+        if task.block_reason in BOARD_WORKER_REFUSALS and attempt_count >= 2:
+            return None  # Both attempts are used; the card says to create a new task.
         # A pre-admission capability gate has no effect to reconcile. Once
         # its prerequisite is restored, Retry re-runs the live gate before
         # returning the card to Todo; no attempt or effect is replayed here.
@@ -1178,7 +1180,8 @@ def _task_payload(
         ),
         "block_reason": task.block_reason,
         "block_recovery": (
-            board_block_recovery(task.block_reason, _safe_receipt_refs(_decode_json_list(task.result_refs_json)))
+            board_block_recovery(task.block_reason, _safe_receipt_refs(_decode_json_list(task.result_refs_json)),
+                                 attempts_used=attempt_count >= 2)
             if task.status is WorkBoardStatus.blocked else None
         ),
         "block_source_status": (
@@ -2875,6 +2878,7 @@ async def action_work_board_task(request: Request, task_id: str, body: WorkBoard
                     task_id,
                     expected_revision=body.expected_revision,
                 )
+                await dispatcher.release_refused_draft(owner, task_id)
             async with get_session() as db:
                 if body.action.value == "request_review":
                     mutation = await review_service.request_review(

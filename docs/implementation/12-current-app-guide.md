@@ -810,8 +810,8 @@ id. Cordis readiness, the direct-chat route preflight and the turn admission run
 before `reserve_ingress_message`, so a refused message is never a duplicate on
 retry; a replayed message admits no new turn and keeps today's
 `chat_message_duplicate` 409. Admission and reservation are two transactions: a
-crash between them leaves a claimed turn with no user row, which stale-lease
-recovery blocks (a later resend of that id gets `agent_turn_replayed` and writes
+crash between them leaves a turn with no user row; stale-lease recovery blocks
+it if it was claimed (a later resend of that id gets `agent_turn_replayed` and writes
 no user row), so a user row never exists without its turn. Only the request that
 admitted the turn reserves the user row (#1137): a duplicate that arrives while
 the original is still between the two steps gets `chat_message_duplicate`, and
@@ -1069,8 +1069,9 @@ How a worker turn runs:
 
 Both refusals block the attempt root with the code (it is never left
 running), and the Board card shows the code with the exact fix for the
-underlying reason (`block_recovery`, derived from the stored codes). Retry is
-accepted for both. `/api/runtime/status` reports `board_worker_runtime`, and the
+underlying reason (`block_recovery`, derived from the stored codes). Retry
+closes the refused root as `cancelled`, so it no longer holds the Goal's slot, and
+starts the second attempt. After two attempts the card says to create a new task. `/api/runtime/status` reports `board_worker_runtime`, and the
 Settings Cordis panel shows where drafts run and the fix when they are blocked.
 A legacy owner runs today's path holding the drain gate; a Cordis owner that is not
 ready never falls back. The domain is introduced into an existing inventory as

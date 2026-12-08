@@ -1161,7 +1161,8 @@ export function RepoRepairInspector({
     setSourceError(null);
     setNotice(null);
     try {
-      const fingerprint = [current.revision ?? "", packet.artifact_sha256, packet.source_manifest_sha256, profile, model].join(":");
+      // Not the model: after a refused model change, the newly inspected one must still be allowable.
+      const fingerprint = [current.revision ?? "", packet.artifact_sha256, packet.source_manifest_sha256, profile].join(":");
       const payload = await requestJson(`${endpoint}/code-egress-consent`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

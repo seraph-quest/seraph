@@ -192,6 +192,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.vault.refs:_lock": Entry("primitive", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTION_LOCK": Entry("primitive", RESTORE),
     "src.utils.background:_threads_lock": Entry("primitive", RESTORE),
+    "src.workflows.inference_ledger:_pass_lock": Entry("primitive", RESTORE),
     # ── singleton ─────────────────────────────────────────
     "src.agent.session:session_manager": Entry("singleton", RESTORE),
     "src.api.calendar:repository": Entry("singleton", RESTORE),

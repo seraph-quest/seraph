@@ -975,7 +975,7 @@ class InferenceAccountingRepositoryMixin:
                 inference_ledger.start_due_full_pass(workspace, written, self._run_write_triggered_pass), once=True)
 
     async def _run_write_triggered_pass(self) -> None:
-        """One off-lock pass for a committed write; a failure to run is logged by its task."""
+        """One off-lock pass for a committed write, on its own thread and loop."""
         from src.db.engine import commit_guard
         # The writer's own commit fence must not govern this pass's reseal.
         with commit_guard(None):

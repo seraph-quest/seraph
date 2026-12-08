@@ -22,6 +22,7 @@ is appended to ``--out`` as one JSON line:
 from __future__ import annotations
 
 import argparse
+import asyncio
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -79,7 +80,7 @@ import pytest  # noqa: E402
 from sqlalchemy import event, select, text  # noqa: E402
 
 from src.db.models import WorkflowRunState  # noqa: E402
-from src.utils.background import drain_tracked_tasks  # noqa: E402
+from src.utils.background import join_tracked_threads  # noqa: E402
 from src.workflows import inference_ledger  # noqa: E402
 from src.workflows.job_runtime import DurableJobRepository  # noqa: E402
 from tests.test_inference_accounting import accounting_db, request  # noqa: E402,F401
@@ -270,11 +271,11 @@ async def test_direct(accounting_db, monkeypatch, unpriced):  # noqa: F811
         with holds.measured("recovery_per_job" + tag):
             assert len(await repository.recover_inference_accounting(job_id=job_id)) == 1
         await lose(root, broker, factory, f"lost-start-{index:03d}")
-        await drain_tracked_tasks()
+        await asyncio.to_thread(join_tracked_threads)
         inference_ledger.reset_process_state()
         with holds.measured("recovery_startup" + tag):
             assert len(await repository.recover_inference_accounting()) == 1
-        await drain_tracked_tasks()
+        await asyncio.to_thread(join_tracked_threads)
         with holds.measured("settings_save" + tag):
             await repository.ensure_inference_ledger()
         with holds.measured("one_write" + tag):
@@ -284,13 +285,13 @@ async def test_direct(accounting_db, monkeypatch, unpriced):  # noqa: F811
         inference_ledger.reset_process_state()
         with holds.measured("first_write_of_process" + tag):
             await write_one(repository, root)
-        while getattr(inference_ledger, "_running_pass", None):
+        while any(thread.is_alive() for thread in getattr(inference_ledger, "_running_pass", {}).values()):
             with holds.measured("write_during_full_pass" + tag):
                 await write_one(repository, root)
-        await drain_tracked_tasks()
+        await asyncio.to_thread(join_tracked_threads)
         with holds.measured("full_pass_off_lock" + tag):
             await repository.verify_inference_ledger_in_background()
         _sql(root, "UPDATE inference_cost_reservations SET ledger_row_digest = ? WHERE operation_id = 'fill-000000'", "0" * 64)
         with holds.measured("write_after_failed_fast_check" + tag):
             await write_one(repository, root)
-        await drain_tracked_tasks()
+        await asyncio.to_thread(join_tracked_threads)

@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from config.settings import settings
-from src.utils.background import drain_tracked_tasks
+from src.utils.background import join_tracked_threads
 from src.workflows import inference_ledger
 from src.workflows.inference_accounting import _continuity_lock
 from tests.support.sync import Gate, Signal, within
@@ -42,6 +42,10 @@ def offlock(monkeypatch):
     return passes
 
 
+async def _passes_done():
+    await asyncio.to_thread(join_tracked_threads)
+
+
 async def _write(repository, root, operation_id="op-b"):
     """One ledger write: exactly one new account revision."""
     async def change_one_row(db, ledger):
@@ -60,7 +64,7 @@ def _edit_untouched_row(root):
 
 async def _verified(repository, root):
     """A ledger whose full pass is fresh: returns the verified revision."""
-    await drain_tracked_tasks()
+    await _passes_done()
     assert (await repository.verify_inference_ledger_in_background())["status"] == "verified"
     return _revisions(root)[0]
 
@@ -76,13 +80,13 @@ async def test_a_process_without_a_full_pass_does_not_make_its_first_writer_read
     root, _engine, _factory = accounting_db
     repository, broker = await _ledger(root)
     _seed_rows(root, _settled_fillers(0, 200))
-    await drain_tracked_tasks()
+    await _passes_done()
     offlock.clear()
     inference_ledger.reset_process_state()
     with _counted(repository, monkeypatch) as counted:
         await _write(repository, root)
         assert counted.full == [] and set(counted.loaded) == {"op-b"}
-        await drain_tracked_tasks()
+        await _passes_done()
         # The committed write started one pass, which also loaded no ORM row
         # and did not take the writer lock.
         assert counted.full == [] and set(counted.loaded) == {"op-b"}
@@ -101,11 +105,11 @@ async def test_an_untouched_edit_is_found_after_the_stated_number_of_writes(acco
     _edit_untouched_row(root)
     for count in range(1, WRITES):
         await _write(repository, root)
-        await drain_tracked_tasks()
+        await _passes_done()
         assert offlock == [] and not _history_gaps(root), count
     await _write(repository, root)
     assert _revisions(root)[0] == base + WRITES
-    await drain_tracked_tasks()
+    await _passes_done()
     assert offlock == [base + WRITES]
     assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_digest_mismatch"]
     _assert_sealed_from_content(root)
@@ -117,7 +121,7 @@ async def test_an_untouched_edit_is_found_after_the_stated_number_of_writes(acco
 async def test_a_write_that_rolls_back_starts_no_pass(accounting_db, offlock):
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root)
-    await drain_tracked_tasks()
+    await _passes_done()
     inference_ledger.reset_process_state()
     offlock.clear()
 
@@ -131,7 +135,7 @@ async def test_a_write_that_rolls_back_starts_no_pass(accounting_db, offlock):
         raise RuntimeError("refused after the persist")
     with pytest.raises(RuntimeError, match="refused"):
         await _scoped(repository, root, persist_then_fail)
-    await drain_tracked_tasks()
+    await _passes_done()
     assert offlock == []
 
 
@@ -172,13 +176,13 @@ async def test_writers_commit_while_a_write_triggered_pass_runs_and_start_no_sec
         _edit_untouched_row(root)
     finally:
         paused.gate.release()
-    await drain_tracked_tasks()
+    await _passes_done()
     assert len(paused.snapshots) == 1 and not _history_gaps(root)
     # The pass vouches for what it read, not for the writes made meanwhile ...
     assert _recorded() == paused.snapshots[0] < _revisions(root)[0]
     # ... so the next write is already due, and that pass finds the edit.
     await _write(repository, root)
-    await drain_tracked_tasks()
+    await _passes_done()
     assert len(paused.snapshots) == 2
     assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_digest_mismatch"]
 
@@ -188,7 +192,7 @@ async def test_a_writer_commits_while_the_startup_pass_runs(accounting_db, offlo
     root, _engine, factory = accounting_db
     repository, broker = await _ledger(root)
     await _lost_contacts(root, broker, factory, ["lost-one"])
-    await drain_tracked_tasks()
+    await _passes_done()
     inference_ledger.reset_process_state()
     before = _revisions(root)[0]
     paused = _PausedPass(monkeypatch)
@@ -202,7 +206,7 @@ async def test_a_writer_commits_while_the_startup_pass_runs(accounting_db, offlo
         finally:
             paused.gate.release()
         recovered = await within(startup, what="startup recovery to finish")
-        await drain_tracked_tasks()
+        await _passes_done()
     # The concurrent write is neither mistaken for an edit nor lost, and
     # recovery still works from the state after it.
     assert [item["operation_id"] for item in recovered] == ["lost-one"]
@@ -231,7 +235,7 @@ async def test_a_failed_fast_check_still_checks_in_full_before_deciding(accounti
 async def test_an_unreadable_snapshot_is_checked_under_the_lock_instead_of_skipped(accounting_db, offlock, monkeypatch):
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root)
-    await drain_tracked_tasks()
+    await _passes_done()
     inference_ledger.reset_process_state()
     _edit_untouched_row(root)
 
@@ -254,7 +258,7 @@ async def test_a_found_edit_that_could_not_be_resealed_is_retried_by_the_next_wr
         assert (await repository.verify_inference_ledger_in_background())["status"] == "deferred"
     assert not _history_gaps(root)
     await _write(repository, root)  # far below the write threshold
-    await drain_tracked_tasks()
+    await _passes_done()
     assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_digest_mismatch"]
 
 
@@ -263,7 +267,7 @@ async def test_a_write_triggered_pass_does_not_inherit_the_writers_commit_guard(
     from src.db.engine import commit_guard
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root)
-    await drain_tracked_tasks()
+    await _passes_done()
     inference_ledger.reset_process_state()
     _edit_untouched_row(root)
     allowed = [True]
@@ -274,7 +278,7 @@ async def test_a_write_triggered_pass_does_not_inherit_the_writers_commit_guard(
     with commit_guard(guard):
         await _write(repository, root)
     allowed[0] = False
-    await drain_tracked_tasks()
+    await _passes_done()
     assert len(_history_gaps(root)) == 1
 
 
@@ -337,3 +341,23 @@ async def test_startup_names_an_open_record_whose_job_is_gone(accounting_db, cap
     assert "orphan-near" in messages[0] and "gone-near" in messages[0]
     assert "blocks new NEAR text requests of owner service:near" in messages[0]
     assert "orphan-other" in messages[1] and "blocks" not in messages[1]
+
+
+def test_a_pass_outlives_the_short_lived_loop_of_a_synchronous_writer():
+    """A synchronous caller's write runs under ``asyncio.run``: the pass it
+    starts must not be cancelled with that loop."""
+    from types import SimpleNamespace
+    workspace, account = SimpleNamespace(host_root="/nowhere"), SimpleNamespace(deployment_id="d", revision=7)
+    writer_loop_closed, finished = Signal("writer loop closed"), []
+
+    async def run_pass():
+        await writer_loop_closed.wait()
+        finished.append(True)
+        inference_ledger.record_full_verification(workspace, account)
+
+    async def committed_write():
+        inference_ledger.start_due_full_pass(workspace, account, run_pass)
+    asyncio.run(committed_write())
+    writer_loop_closed.set()
+    join_tracked_threads()
+    assert finished == [True] and not inference_ledger.full_verification_due(workspace, account)

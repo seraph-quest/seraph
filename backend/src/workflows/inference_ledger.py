@@ -52,6 +52,7 @@ import asyncio
 import bisect
 import json
 import logging
+import threading
 from typing import Any
 
 from sqlalchemy import inspect, text
@@ -70,7 +71,8 @@ _SESSION_KEY = "inference_ledger_state"
 # Process-local, per (workspace root, deployment id): the account revision the
 # last full pass verified, and the running write-triggered pass (one at a time).
 _verified_revision: dict[tuple[str, str], int] = {}
-_running_pass: dict[tuple[str, str], asyncio.Task] = {}
+_running_pass: dict[tuple[str, str], threading.Thread] = {}
+_pass_lock = threading.Lock()
 # Test-only: also compute every hot-path decision from the full ledger with
 # the pre-#1086 code and fail on any difference.
 SHADOW_FULL_LEDGER = False
@@ -181,20 +183,25 @@ def full_verification_due(workspace, account) -> bool:
 
 
 def start_due_full_pass(workspace, account, run_pass) -> None:
-    """Start ``run_pass()`` as a tracked task if one is due and none is running."""
-    from src.utils.background import track_task
-    if not full_verification_due(workspace, account):
-        return
-    key = _key(workspace, account)
-    running = _running_pass.get(key)
-    if running is not None and not running.done() and not running.get_loop().is_closed():
-        return
-    _running_pass[key] = task = track_task(run_pass(), name="inference-ledger-full-pass")
+    """Run ``run_pass()`` on a tracked thread if a pass is due and none is running.
 
-    def finished(done) -> None:
-        if _running_pass.get(key) is done:
-            del _running_pass[key]
-    task.add_done_callback(finished)
+    Its own thread and event loop, not a task: a synchronous caller's write
+    runs on a loop that closes right after it, which would cancel a task.
+    """
+    from src.utils.background import start_tracked_thread
+    key = _key(workspace, account)
+    with _pass_lock:
+        running = _running_pass.get(key)
+        if (running is not None and running.is_alive()) or not full_verification_due(workspace, account):
+            return
+
+        def run() -> None:
+            try:
+                asyncio.run(run_pass())
+            except Exception:
+                # Nothing was recorded, so the next write asks again.
+                logger.warning("Inference ledger full pass could not run", exc_info=True)
+        _running_pass[key] = start_tracked_thread(run, name="inference-ledger-full-pass")
 
 
 def reset_process_state() -> None:

@@ -1533,6 +1533,26 @@ describe("WorkBoardPanel", () => {
       "Blocked: board_worker_settlement_refused · Inference was spent, no external effect was made; safe to retry.")).toBeInTheDocument();
   });
 
+  it("shows the server's exact fix for a Board draft runtime refusal (#1144)", async () => {
+    const recovery = "Start the Cordis runtime (./manage.sh -e dev local up). Then retry; nothing was contacted.";
+    taskResponse(fetchMock, task({
+      status: "blocked",
+      title: "Mail reply draft",
+      block_kind: "capability",
+      block_reason: "board_worker_runtime_unavailable",
+      block_recovery: recovery,
+      recovery_action: "restore_prerequisite",
+      latest_attempt: null,
+    }));
+
+    render(<WorkBoardPanel />);
+    const card = await screen.findByRole("button", { name: "Open task Mail reply draft" });
+    const text = `Blocked: board_worker_runtime_unavailable · ${recovery}`;
+    expect(within(card).getByText(text)).toBeInTheDocument();
+    fireEvent.click(card);
+    expect(within(screen.getByRole("region", { name: "Task details for Mail reply draft" })).getByText(text)).toBeInTheDocument();
+  });
+
   it("shows review reviewer and evidence without inventing a verdict action", async () => {
     const review = task({
       status: "review",

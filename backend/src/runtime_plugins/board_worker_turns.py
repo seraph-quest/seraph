@@ -49,9 +49,13 @@ AUTHORITY_TYPE = "board_worker_turn_v1"
 CONTEXT_TAG = "cordis-board-worker-turn.v1"
 STEP_TIMEOUT = timedelta(seconds=30)
 SETTLEMENT_GRACE = timedelta(seconds=30)
+INVENTORY_INVALID_RECOVERY = "Repair the runtime composition inventory (a malformed owner row fails closed)."
+COMPOSITION_DRIFT = "board_workers_composition_drift"
+DECISION_FAILED = "board_worker_turn_decision_failed"
 LOOP_NAMES = {"cordis": "cordis.board-workers.v1", "legacy": "legacy.board-workers", "blocked": "blocked"}
 RUNTIME_UNAVAILABLE = "board_worker_runtime_unavailable"
 SETTLEMENT_REFUSED = "board_worker_settlement_refused"
+BOARD_WORKER_REFUSALS = frozenset({RUNTIME_UNAVAILABLE, SETTLEMENT_REFUSED})
 SETTLEMENT_REFUSED_RECOVERY = "Inference was spent, no external effect was made; safe to retry."
 # The #1019 cutover manifest lists this domain after the presets every turn
 # binds; boot moves it once to Cordis and an operator rollback is sticky.
@@ -64,25 +68,63 @@ class BoardWorkerBlocked(Exception):
     underlying owner, host or fence reason.
     """
 
-    def __init__(self, reason_code: str, detail: str | None = None, recovery: str | None = None):
+    def __init__(self, reason_code: str, detail: str | None = None):
         self.reason_code = reason_code
         self.detail = detail or reason_code
-        self.recovery = recovery or board_worker_recovery(reason_code, self.detail)
+        # The Board card derives the same text from the two stored codes.
+        self.recovery = board_worker_recovery(reason_code, self.detail)
         super().__init__(reason_code)
 
 
 def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
     if reason_code == SETTLEMENT_REFUSED:
+        if detail == "native_original_root_inactive":
+            return ("Inference was spent, no external effect was made. The sign-in this task belongs to has ended: "
+                    "sign in and create the task again.")
         return SETTLEMENT_REFUSED_RECOVERY
     detail = detail or ""
     if detail.startswith("cordis_") or detail == "board_worker_host_unavailable":
-        return ("Start the Cordis runtime (./manage.sh -e dev local up locally, or ./manage.sh -e prod up -d --build "
-                "under Docker), then retry; nothing was contacted.")
+        # The host's exact fix for its reason, as Settings shows it.
+        from .bridge import cordis_recovery
+        reason = detail.removeprefix("cordis_")
+        state = "cleanup_unknown" if reason == "owned_cleanup_unknown" else "blocked"
+        return f"{cordis_recovery(state, reason)} Then retry; nothing was contacted."
+    if detail == "native_original_root_inactive":
+        return "The sign-in this task belongs to has ended; nothing was contacted. Sign in and create the task again."
+    if detail == COMPOSITION_DRIFT:
+        from .bridge import drift_recovery
+        return f"{drift_recovery()} Then retry; nothing was contacted."
+    if detail == "board_workers_inventory_invalid":
+        return INVENTORY_INVALID_RECOVERY
+    if detail == "composition_transition_in_progress":
+        return "The draft runtime owner is changing; retry in a moment. Nothing was contacted."
+    if detail == "agent_preset_changed":
+        return ("This Seraph build's draft settings do not match their reviewed preset; nothing was contacted. "
+                "Update Seraph, then retry.")
     if detail == "composition_dependency_missing":
         return "Restart Seraph to seed the runtime inventory, then retry; nothing was contacted."
+    if detail == "composition_dependency_unavailable":
+        return ("A runtime part this draft needs is changing owner; nothing was contacted. Finish that owner "
+                "transition (cutover or rollback), then retry.")
     if detail.startswith("board_workers_owner_") or detail.startswith("agent_presets_owner_"):
         return "Finish the board-workers owner transition (cutover or rollback), then retry; nothing was contacted."
     return "Nothing was contacted; retry once the runtime is ready."
+
+
+def board_block_recovery(block_reason: str | None, refs: list, *, attempts_used: bool = False,
+                         in_procedure: bool = False) -> str | None:
+    """The fix a blocked Board card shows for a draft runtime refusal, from its stored codes; None for any other block."""
+    if block_reason not in BOARD_WORKER_REFUSALS:
+        return None
+    detail = next((item.get("error_code") for item in reversed(refs)
+                   if isinstance(item, dict) and item.get("reason_code") == block_reason), None)
+    fix = board_worker_recovery(block_reason, detail if isinstance(detail, str) else None)
+    if in_procedure:
+        for retry, without in ((" Then retry; nothing", " Nothing"), (", then retry", ""), ("; safe to retry", ""),
+                               ("; retry in a moment", ""), ("; retry once the runtime is ready", "")):
+            fix = fix.replace(retry, without)
+        return f"{fix} A procedure run cannot be retried: start a new run of the procedure."
+    return f"{fix} This task has no attempts left: create a new task instead of retrying." if attempts_used else fix
 
 
 def _sha(value: str) -> str:
@@ -103,7 +145,7 @@ async def board_worker_runtime_status(host=None) -> dict:
             rows = await inventory(db)
     except CompositionBindingError:
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": None, "reason": "board_workers_inventory_invalid",
-                "recovery": "Repair the runtime composition inventory (a malformed owner row fails closed)."}
+                "recovery": INVENTORY_INVALID_RECOVERY}
     except OperationalError as exc:
         # As for guardian: a database that predates the inventory table was never cut over.
         if "no such table: runtime_composition_states" not in str(exc):
@@ -132,6 +174,10 @@ async def board_worker_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
                 "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
                 "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
+    from .agent_turns import composition_drifted
+    if composition_drifted(host.reviewed, BOARD_WORKERS_DOMAIN, row.composition_digest):
+        return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch, "reason": COMPOSITION_DRIFT,
+                "recovery": board_worker_recovery(RUNTIME_UNAVAILABLE, COMPOSITION_DRIFT)}
     return {"loop": LOOP_NAMES["cordis"], "owner_epoch": row.epoch, "reason": None, "recovery": None}
 
 
@@ -200,6 +246,7 @@ class WorkerTurn:
         from src.auth.service import AuthFailure, authenticate_principal
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobError, DurableJobIdentity, DurableJobSpec
+        from .agent_turns import composition_drifted
         from .bridge import cordis_host
         from .dispatch import current_operator_root
         from .ownership import CompositionBindingError, bind_invocation
@@ -233,9 +280,12 @@ class WorkerTurn:
             raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.reason_code) from exc
         except CompositionBindingError as exc:
             raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.reason_code) from exc
-        if not any(item.runtime_domain == BOARD_WORKERS_DOMAIN and item.owner_kind == "cordis"
-                   for item in binding.dependency_vector):
+        bound = next((item for item in binding.dependency_vector
+                      if item.runtime_domain == BOARD_WORKERS_DOMAIN and item.owner_kind == "cordis"), None)
+        if bound is None:
             raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "board_workers_owner_not_cordis")
+        if composition_drifted(host.reviewed, BOARD_WORKERS_DOMAIN, bound.composition_digest):
+            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, COMPOSITION_DRIFT)
         key = uuid.uuid4().hex
         job_id = "cordis-board-worker:" + _digest({"preset": preset_id, "parent": parent["job_id"], "key": key})
         deadline = datetime.now(timezone.utc) + timedelta(seconds=float(timeout_seconds)) + SETTLEMENT_GRACE
@@ -267,22 +317,25 @@ class WorkerTurn:
                    job_owner={**job_owner, "authority": owner_authority})
         try:
             await turn._write_context(initial=True)
-        except BoardWorkerBlocked as exc:
-            # The root or epoch moved between the claim and the first write: still nothing was
+        except BaseException as exc:
+            # The root or epoch moved between the claim and the first write, or that write failed: nothing was
             # contacted, so this is a pre-contact refusal, never "inference spent". settle() cannot
             # run here (no context was written and the parent moved), so the turn is closed directly
             # at its own still-valid lease. "cancelled" is terminal and, unlike "blocked", is not
             # gated on the parent and epoch fences that just failed; the turn's own lease still is.
+            detail = exc.detail if isinstance(exc, BoardWorkerBlocked) else "board_worker_first_write_failed"
             try:
                 await asyncio.shield(jobs.transition_job(
-                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=exc.detail,
-                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": exc.detail},
+                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=detail,
+                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": detail},
                     result_summary="Cordis board worker turn refused before any contact"))
                 turn.settled = True
-            except DurableJobError:
+            except Exception:
                 logger.warning("Board worker turn %s could not be closed after a refused first write", job_id,
                                exc_info=True)
-            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.detail) from exc
+            if not isinstance(exc, Exception):
+                raise
+            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, detail) from exc
         return turn
 
     # -------------------------------------------------------- fenced state
@@ -391,6 +444,13 @@ class WorkerTurn:
             if scope is not None:
                 await asyncio.shield(_block(self.jobs, scope, "native_board_worker_cancelled"))
             raise
+        except BoardWorkerBlocked:
+            raise
+        except Exception:
+            # A lost job fence or a storage fault after the spend: close the step, then the caller refuses the output.
+            if scope is not None:
+                await _block(self.jobs, scope, DECISION_FAILED)
+            raise
         await self._write_context(step={"step_index": 1, "kind": "final_answer", "decisions": decisions,
                                         "step_job": job["job_id"]})
         self._output_digest = output_digest
@@ -431,7 +491,6 @@ class WorkerTurn:
 
     async def settle(self, outcome: str, *, reason: str | None = None) -> bool:
         """Fenced settlement CAS, then the terminal transition. Returns whether it settled."""
-        from src.workflows.job_runtime import DurableJobError
         if self.settled:
             return False
         readback = None
@@ -461,10 +520,18 @@ class WorkerTurn:
                                            reason=None if terminal == "succeeded" else (reason or outcome),
                                            result={"no_learning": True, "outcome": outcome},
                                            result_summary="Cordis board worker turn settled by its Python owner")
-        except DurableJobError:
+        except Exception:
+            # The settlement is committed; a fault here never turns it into a refusal.
             logger.warning("Board worker turn %s settled but its terminal transition was refused", self.job_id,
                            exc_info=True)
         return True
+
+    async def close_refused(self, reason: str) -> None:
+        """Record a refused output; a fault here leaves the turn to stale-lease recovery, never hides the refusal."""
+        try:
+            await self.settle("blocked", reason=reason)
+        except Exception:
+            logger.warning("Board worker turn %s could not record its refusal", self.job_id, exc_info=True)
 
 
 # ---------------------------------------------------------------- the dispatcher's handle
@@ -486,14 +553,18 @@ class BoardWorkerRun:
             return
         try:
             await self.turn.decide_final(_sha(output_text))
+            if not await self.turn.settle("succeeded"):
+                # A refused adoption (a revoked Root) is still recorded; a lost lease leaves it to recovery.
+                raise BoardWorkerBlocked(SETTLEMENT_REFUSED, self.turn.blocked_reason
+                                         or "board_worker_turn_settlement_refused")
         except BoardWorkerBlocked as exc:
-            await self.turn.settle("blocked", reason=exc.detail)
+            await self.turn.close_refused(exc.detail)
             raise
-        if not await self.turn.settle("succeeded"):
-            detail = self.turn.blocked_reason or "board_worker_turn_settlement_refused"
-            # A refused adoption (a revoked Root) is still recorded; a lost lease leaves it to recovery.
-            await self.turn.settle("blocked", reason=detail)
-            raise BoardWorkerBlocked(SETTLEMENT_REFUSED, detail)
+        except Exception as exc:
+            # Inference was spent; any fault before the settlement committed means its output is not used (#1144).
+            logger.warning("Board worker turn %s failed after its model call", self.turn.job_id, exc_info=True)
+            await self.turn.close_refused(DECISION_FAILED)
+            raise BoardWorkerBlocked(SETTLEMENT_REFUSED, DECISION_FAILED) from exc
 
     async def abandon(self, reason: str) -> None:
         if self.turn is not None and not self.turn.settled:
@@ -506,21 +577,27 @@ class BoardWorkerRun:
 
 
 async def begin_board_worker(preset_id: str, *, owner_principal_id: str, owner_session_id: str, parent: dict,
-                             timeout_seconds: float, host=None, jobs=None) -> BoardWorkerRun:
+                             timeout_seconds: float, runtime_path: str, temperature: float, max_tokens: int,
+                             host=None, jobs=None) -> BoardWorkerRun:
     """Route one draft before its first provider contact.
 
     A legacy owner holds the drain gate and runs today's path. A Cordis owner
     admits the worker turn. Anything else refuses the draft with
     ``board_worker_runtime_unavailable``; nothing has been contacted yet.
     """
+    from src.agent.presets import PresetError, require_call
     from .ownership import CompositionBindingError
+    try:
+        # As for guardian, on either owner: the draft's call must be exactly its reviewed preset's.
+        require_call(preset_id, runtime_path=runtime_path, temperature=temperature, max_tokens=max_tokens)
+    except PresetError as exc:
+        raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.reason_code) from exc
     status = await board_worker_runtime_status(host)
     if status["loop"] == LOOP_NAMES["legacy"]:
         try:
             legacy_turns.enter(BOARD_WORKERS_DOMAIN)
         except CompositionBindingError as exc:
-            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.reason_code,
-                                     "The draft runtime owner is changing; retry in a moment.") from exc
+            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.reason_code) from exc
         # The owner may have moved between the read and the gate; the gate now holds it.
         try:
             status = await board_worker_runtime_status(host)
@@ -531,7 +608,7 @@ async def begin_board_worker(preset_id: str, *, owner_principal_id: str, owner_s
             return BoardWorkerRun(legacy_gate=True)
         legacy_turns.leave(BOARD_WORKERS_DOMAIN)
     if status["loop"] != LOOP_NAMES["cordis"]:
-        raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, status["reason"], status.get("recovery"))
+        raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, status["reason"])
     turn = await WorkerTurn.admit(preset_id=preset_id, owner_principal_id=owner_principal_id,
                                   owner_session_id=owner_session_id, parent=parent, timeout_seconds=timeout_seconds,
                                   host=host, jobs=jobs)
@@ -551,5 +628,6 @@ def output_text(raw) -> str:
 
 
 __all__ = ["BOARD_WORKERS_DOMAIN", "RUNTIME_UNAVAILABLE", "SETTLEMENT_REFUSED", "BoardWorkerBlocked", "BoardWorkerRun",
+           "BOARD_WORKER_REFUSALS", "board_block_recovery",
            "WorkerTurn", "begin_board_worker", "board_worker_runtime_status", "current_board_worker_authority",
            "output_text"]

@@ -832,7 +832,7 @@ class ProcedureV2Runtime:
             raise ProcedureV2RuntimeError("procedure_leaf_board_binding_unavailable")
         from sqlalchemy import select
         from src.db.models import WorkBoardAttempt, WorkBoardStatus
-        from src.work_board.contracts import WorkBoardInputArtifactCreate, WorkBoardTaskCreate
+        from src.work_board.contracts import PROCEDURE_LEAF_SCOPE, WorkBoardInputArtifactCreate, WorkBoardTaskCreate
         from src.work_board.input_artifacts import prepare_input_artifact
         from src.work_board.repository import WorkBoardOwner
 
@@ -948,7 +948,7 @@ class ProcedureV2Runtime:
                             input_artifact_id=artifact.artifact_id,
                             executor_id=f"seraph-work-board:{capability_id}",
                             priority=int(parent.get("priority") or 50),
-                            idempotency_scope="guardian-routine-v2-leaf",
+                            idempotency_scope=PROCEDURE_LEAF_SCOPE,
                             idempotency_key=f"{parent_id}:{step_id}:{child_id}",
                             origin_thread_id=session_id,
                         ),
@@ -2239,6 +2239,12 @@ class ProcedureV2Runtime:
                 reason = _text(result.get("reason_code")) or ("reconcile_external_effect" if child_status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else "procedure_leaf_blocked")
                 latest_parent = await self.jobs.get_job(parent_job_id) or current_parent
                 to_status = "unknown_external_effect" if child_status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else "blocked"
+                from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+                refused = to_status == "blocked" and reason in BOARD_WORKER_REFUSALS
+                if refused:
+                    # A refused draft made no external change and this run cannot be resumed (its id is the
+                    # invocation's). Close it, so it does not hold the Goal's slot against a new run (#1144).
+                    to_status = "cancelled"
                 try:
                     latest_parent = await self.jobs.transition_job(
                         parent_job_id,
@@ -2257,7 +2263,8 @@ class ProcedureV2Runtime:
                     )
                 except DurableJobError:
                     latest_parent = await self.jobs.get_job(parent_job_id) or latest_parent
-                return {"status": _text(latest_parent.get("status")) or to_status, "job_id": parent_job_id, "child_job_id": child_id, "child": child_outcome, "outcomes": outcomes, "reason_code": reason, "memory_status": "no_learning"}
+                return {"status": _text(latest_parent.get("status")) or to_status, "job_id": parent_job_id, "child_job_id": child_id, "child": child_outcome, "outcomes": outcomes, "reason_code": reason, "memory_status": "no_learning",
+                        **({"detail": _text(result.get("detail"))[:128]} if refused else {})}
             parent = current_parent
             parent_owner, parent_fence = _lease(parent)
             if result.get("no_change") is True and index + 1 < len(steps):

@@ -61,6 +61,7 @@ from src.vault import decrypt
 from src.workspace import canonical_workspace_root
 from config.settings import settings
 from src.goals.repository import deserialize_admission_budget, deserialize_success_criterion
+from src.work_board.contracts import PROCEDURE_LEAF_SCOPE
 from src.work_board.repository import (
     BoardError,
     BoardAttemptProjection,
@@ -82,6 +83,7 @@ from src.workflows.job_runtime import (
     DurableJobSpec,
     DurableJobTransitionError,
     UNCERTAIN_EXTERNAL_EFFECT_STATUSES,
+    _job_has_unsafe_effects,
     _terminal_remote_settlement_effect,
     durable_job_repository,
 )
@@ -1323,6 +1325,16 @@ def _browser_verified_artifact_reference(
     return reference
 
 
+# The refused root keeps its underlying code here, so a recovery pass can still show the exact fix (#1144).
+_REFUSED_DRAFT_SUMMARY = "Board draft runtime refused before any external effect: "
+
+
+def _refused_draft_detail(projection: Mapping[str, Any]) -> str:
+    result = projection.get("result")
+    summary = _text(result.get("summary")) if isinstance(result, Mapping) else ""
+    return summary.removeprefix(_REFUSED_DRAFT_SUMMARY)[:128] if summary.startswith(_REFUSED_DRAFT_SUMMARY) else ""
+
+
 def _safe_error_code(exc: BaseException) -> str:
     code = _text(getattr(exc, "code", None))
     if code and len(code) <= 128 and all(char.isalnum() or char in {"_", "-", ":", "."} for char in code):
@@ -1478,6 +1490,12 @@ def _route_provider(context: Any) -> str:
     """The provider class of a governed Mail/Calendar context (#1159)."""
     from src.model_fabric.near_tee_vertical import is_near_tee_context
     return "near_tee" if is_near_tee_context(context) else "openrouter"
+
+
+# The one model call of a Mail reply draft and a meeting brief. It is checked against the
+# reviewed worker preset before any contact, and the same values build the call (#1144).
+# The call sites spell the route out: the inference inventory test pins it there.
+_BOARD_DRAFT_CALL = {"runtime_path": "strategist_agent", "temperature": 0.2, "max_tokens": 2048}
 
 
 def _strategist_output_tokens(requested: int) -> int:
@@ -2962,6 +2980,7 @@ class WorkBoardDispatcher:
         *,
         proof: Mapping[str, Any] | None,
     ) -> None:
+        from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
         status = _status(projection)
         if proof is not None and status == "succeeded":
             await self._project(
@@ -2983,7 +3002,8 @@ class WorkBoardDispatcher:
             outcome="unknown_effect" if status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else "capability",
             block_kind="unknown_effect" if status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else "capability",
             block_reason="reconcile_admission_binding" if status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else _text(result.get("reason_code")) or "leaf_blocked",
-            result_refs=[{"job_id": _text(projection.get("job_id")), "workflow_run_id": _text(projection.get("job_id")), "status": "unknown" if status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else "blocked", "reason_code": _text(result.get("reason_code")) or "leaf_blocked"}],
+            result_refs=[{"job_id": _text(projection.get("job_id")), "workflow_run_id": _text(projection.get("job_id")), "status": "unknown" if status in UNCERTAIN_EXTERNAL_EFFECT_STATUSES else "blocked", "reason_code": _text(result.get("reason_code")) or "leaf_blocked",
+                **({"error_code": _text(result.get("detail"))[:128]} if result.get("reason_code") in BOARD_WORKER_REFUSALS else {})}],
         )
 
     async def _expire_review_windows(self, *, now: datetime, limit: int = 100) -> int:
@@ -3588,6 +3608,48 @@ class WorkBoardDispatcher:
             raise
         except Exception as exc:
             gate_error(_safe_error_code(exc), "A current capability prerequisite is unavailable")
+
+    async def release_refused_draft(self, owner: WorkBoardOwner, task_id: str) -> None:
+        """Close the root of a refused Board draft so its retry can be admitted (#1144).
+
+        A blocked or failed root stays outstanding and holds the Goal's slot, so the
+        next attempt would be denied. A mail draft makes no external
+        change: a refused root, or one whose worker died, is cancelled when its
+        ledger has nothing unresolved. A refused draft whose root
+        is in any other state is not proven closed, so its retry is refused.
+        """
+        from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+        async with self.session_provider() as db:
+            task = await self.repository.get_task(db, owner, task_id)
+            refused = task.block_reason in BOARD_WORKER_REFUSALS
+            if (task.status is not WorkBoardStatus.blocked
+                    or _text(task.capability_id) != "work.mail-reply-draft.v1"
+                    or task.idempotency_scope in {"communication-source", PROCEDURE_LEAF_SCOPE}
+                    or not (refused or task.block_kind == "transient")):
+                return
+            job_id = await db.scalar(select(WorkBoardAttempt.workflow_run_id).where(
+                WorkBoardAttempt.task_id == task_id).order_by(WorkBoardAttempt.created_at.desc()).limit(1))
+        current = await self.jobs.get_job(job_id) if job_id else None
+        if not isinstance(current, Mapping) or _status(current) == "cancelled":
+            return
+        code = _text(current.get("failure_reason"))
+        if (_status(current) in {"blocked", "failed"} and not _job_has_unsafe_effects(current.get("effects"))
+                and code in {*BOARD_WORKER_REFUSALS, "deadline_expired", "stale_lease_requires_reconciliation"}):
+            try:
+                current = await self.jobs.transition_job(
+                    job_id, "cancelled", expected_state=_status(current),
+                    expected_revision=int(current.get("revision") or 0),
+                    reason=code, result={"memory_status": "no_learning", "refused": code},
+                    result_summary="Board draft closed by the operator's retry")
+            except DurableJobError as exc:
+                raise BoardError("attempt_reconcile_required",
+                                 "The earlier attempt changed during the retry; refresh the task",
+                                 status_code=409) from exc
+            if _status(current) == "cancelled":
+                return
+        if refused:
+            raise BoardError("attempt_reconcile_required",
+                             "The refused attempt is not closed yet, so it cannot be retried", status_code=409)
 
     async def validate_unblock(
         self,
@@ -6598,6 +6660,7 @@ class WorkBoardDispatcher:
                     raise DurableJobError("durable_run_projection_missing_after_execution")
             safe_status = _status(adapter_result.get("status")) or _status(projection)
             raw_reason = _text(adapter_result.get("reason_code")) or _text(projection.get("failure_reason"))
+            from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
             from src.work_board.authored_packages import is_authored
             authored_wait = is_authored(task.capability_id) and raw_reason in {
                 "authored_package_capacity_held", "authored_package_higher_priority_ready"}
@@ -6715,11 +6778,15 @@ class WorkBoardDispatcher:
                 result["completed"] = True
                 return result
             block_kind = "needs_input" if safe_status in {"awaiting_approval", "needs_input"} else (
-                "capability" if safe_status in {"blocked", "deferred"} else "transient"
+                "capability" if safe_status in {"blocked", "deferred"} or reason in BOARD_WORKER_REFUSALS else "transient"
             )
             recovery = "approve_existing_run" if block_kind == "needs_input" else (
                 "retry_after_prerequisite" if block_kind == "capability" else "operator_retry"
             )
+            blocked_ref = {"job_id": job_id, "workflow_run_id": job_id, "status": "blocked", "reason_code": reason or _stable_reason_code(safe_status), "recovery_action": recovery}
+            if reason in BOARD_WORKER_REFUSALS:
+                # The underlying owner, host or fence code: the card derives the exact fix from it (#1144).
+                blocked_ref["error_code"] = _text(adapter_result.get("detail"))[:128]
             await self._project(
                 task,
                 attempt,
@@ -6728,7 +6795,7 @@ class WorkBoardDispatcher:
                 outcome=reason or _stable_reason_code(safe_status),
                 block_kind=block_kind,
                 block_reason=reason or _stable_reason_code(safe_status),
-                result_refs=[{"job_id": job_id, "workflow_run_id": job_id, "status": "blocked", "reason_code": reason or _stable_reason_code(safe_status), "recovery_action": recovery}],
+                result_refs=[blocked_ref],
             )
             result["blocked"] = True
         except Exception as exc:
@@ -7078,7 +7145,7 @@ class WorkBoardDispatcher:
             parent={"job_id": job_id, "owner": _text(lease.get("owner")),
                     "fence": int(lease.get("fencing_token") or projection.get("fencing_token") or 0),
                     "deadline": deadline},
-            timeout_seconds=float(timeout_seconds))
+            timeout_seconds=float(timeout_seconds), **_BOARD_DRAFT_CALL)
 
     async def _refuse_board_worker(self, job_id: str, exc: BaseException,
                                    projection: Mapping[str, Any]) -> dict[str, Any]:
@@ -7107,7 +7174,7 @@ class WorkBoardDispatcher:
                     fencing_token=admitted_fence, expected_state="running",
                     expected_revision=int(current.get("revision") or 0), reason=code,
                     result={"memory_status": "no_learning", "board_worker_detail": detail},
-                    result_summary="Board draft runtime refused before any external effect")
+                    result_summary=_REFUSED_DRAFT_SUMMARY + detail)
             except Exception:
                 # A concurrent recovery owns the root; the Board still shows the refusal.
                 logger.info("board worker refusal settlement raced for %s", job_id)
@@ -8389,7 +8456,7 @@ class WorkBoardDispatcher:
                 context = build_canonical_inference_context(
                     "strategist_agent",
                     payload=payload,
-                    output_tokens=_strategist_output_tokens(2048),
+                    output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]),
                     timeout_seconds=MAIL_RUNTIME_SECONDS,
                     principal=principal,
                     session_id=task.owner_session_id,
@@ -8413,7 +8480,7 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(temperature=0.2, max_tokens=2048, runtime_path="strategist_agent")
+                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="strategist_agent")
                         route_metadata = {
                             "runtime_path": "strategist_agent",
                             "provider": _route_provider(context),
@@ -8440,7 +8507,7 @@ class WorkBoardDispatcher:
                         mark_provider_contact()
                         try:
                             raw = await (_await_communication_model_call if communication_binding is not None else partial(_await_bounded_model_call, name="mail_reply_late_model_call"))(
-                                asyncio.to_thread(model.generate, messages, response_format={"type": "json_object"}, request_context=copy(context), max_tokens=2048),
+                                asyncio.to_thread(model.generate, messages, response_format={"type": "json_object"}, request_context=copy(context), max_tokens=_BOARD_DRAFT_CALL["max_tokens"]),
                                 timeout=timeout,
                             )
                         except asyncio.TimeoutError as exc:
@@ -9134,7 +9201,7 @@ class WorkBoardDispatcher:
                 lease_owner = _text(lease.get("owner")) or self.runner_id
                 principal = TrustPrincipal(principal_id=task.owner_principal_id, principal_type=PrincipalType.OPERATOR, authenticated=True, revoked=False, grants=(AuthorityGrant.MODEL_INFERENCE,), session_id=task.owner_session_id, operator_session_id=task.owner_session_id, job_id=job_id)
                 payload = {"event": event_payload, "capability_id": capability_id, "event_key": event_payload.get("event_key"), "event_revision": event_payload.get("event_revision")}
-                context = build_canonical_inference_context("strategist_agent", payload=payload, output_tokens=_strategist_output_tokens(2048), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
+                context = build_canonical_inference_context("strategist_agent", payload=payload, output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
                 if communication_binding is not None:
                     context = replace(context, deadline_at=min(context.deadline_at,
                         communication_binding.source_deadline_at.timestamp()))
@@ -9145,7 +9212,7 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(temperature=0.2, max_tokens=2048, runtime_path="strategist_agent")
+                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="strategist_agent")
                         route_metadata = {
                             "runtime_path": "strategist_agent",
                             "provider": _route_provider(context),
@@ -9208,7 +9275,7 @@ class WorkBoardDispatcher:
                                     messages,
                                     response_format={"type": "json_object"},
                                     request_context=copy(context),
-                                    max_tokens=2048,
+                                    max_tokens=_BOARD_DRAFT_CALL["max_tokens"],
                                 ),
                                     timeout=model_timeout,
                             )
@@ -12647,10 +12714,22 @@ class WorkBoardDispatcher:
                     continue
 
                 if status in {"awaiting_approval", "blocked", "failed", "cancelled", "degraded"}:
+                    from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
                     reason = _stable_reason_code(_text(projection.get("failure_reason")) or status)
                     kind = "needs_input" if status == "awaiting_approval" else (
                         "unknown_effect" if status in {"unknown_external_effect", "cost_liability"} else "transient"
                     )
+                    if (status == "blocked" and _text(task.capability_id) == "work.mail-reply-draft.v1"
+                            and _text(projection.get("failure_reason")) == "stale_lease_requires_reconciliation"
+                            and not _job_has_unsafe_effects(projection.get("effects"))):
+                        # The draft's worker died with nothing unresolved: as retryable as an expired deadline.
+                        reason = "transient"
+                    blocked_ref = {"job_id": job_id, "status": "blocked", "reason_code": reason}
+                    if reason in BOARD_WORKER_REFUSALS:
+                        # The same card as a refusal on the first dispatch (#1144).
+                        kind = "capability"
+                        blocked_ref.update(recovery_action="retry_after_prerequisite",
+                                           error_code=_refused_draft_detail(projection))
                     await self._project(
                         task,
                         attempt,
@@ -12659,7 +12738,7 @@ class WorkBoardDispatcher:
                         outcome=reason,
                         block_kind=kind,
                         block_reason=reason,
-                        result_refs=[{"job_id": job_id, "status": "blocked", "reason_code": reason}],
+                        result_refs=[blocked_ref],
                         lease_owner=attempt.lease_owner or self.runner_id,
                     )
                     recovered.append(job_id)

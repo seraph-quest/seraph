@@ -928,6 +928,13 @@ def single_shot_transport(service: "RepoRepairService", packet: "RepoRepairSourc
     return {"messages": messages, "body": prepared["body"], "body_digest": canonical_digest(prepared["body"]),
         "route_digest": prepared["route_digest"]}
 
+def _unpinned_consent_error() -> "RepoRepairError":
+    """A consent that pins no exact NEAR request authorises nothing and cannot be upgraded (#1195)."""
+    return RepoRepairError("egress_consent_unpinned",
+        "This earlier consent does not name an exact NEAR request, so Seraph cannot use it. Nothing was sent now. "
+        "Create a new repair task and allow its source packet.", status_code=409)
+
+
 def repo_repair_effective_route() -> tuple[str, str]:
     """``(profile_id, upstream)`` of the strategist route repair contacts (#1184).
 
@@ -2999,9 +3006,14 @@ class RepoRepairService:
         effective_upstream: str,
         request_key: str,
         expires_at: datetime,
+        expected_model_id: str | None = None,
         db: Any | None = None,
     ) -> RepoRepairEgressConsentRow:
-        """Create or replay one exact owner-bound source-code egress grant."""
+        """Create or replay one exact owner-bound source-code egress grant.
+
+        ``expected_model_id`` is the model the operator saw in the preview: the
+        pinned NEAR request must name it, and a route that cannot pin one is refused.
+        """
 
         principal_id = _safe_identifier(owner.principal_id, field="owner_principal_id")
         session_id = _safe_identifier(owner.session_id, field="owner_session_id")
@@ -3041,8 +3053,15 @@ class RepoRepairService:
         try:
             transport = single_shot_transport(self, packet, authority.input)
             request_digest_pin, route_digest_pin = transport["body_digest"], transport["route_digest"]
-        except PermissionError:
+        except PermissionError as exc:
+            if expected_model_id is not None:
+                raise RepoRepairError("model_route_blocked", "The NEAR TEE route is unavailable; nothing was consented",
+                    status_code=409) from exc
             request_digest_pin = route_digest_pin = None
+        else:
+            if expected_model_id is not None and transport["body"].get("model") != expected_model_id:
+                raise RepoRepairError("repair_model_changed", "The NEAR TEE model changed after this preview. Inspect "
+                    "the selected source again to see the current model.", status_code=409)
         expiry = _utc(expires_at)
         now = _utc(self.clock())
         expiry_limit = now + REPO_REPAIR_MAX_CONSENT_TTL
@@ -3107,6 +3126,8 @@ class RepoRepairService:
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                if request_digest_pin and not (existing.serialized_request_sha256 and existing.request_route_digest):
+                    raise _unpinned_consent_error()
                 if existing.request_digest != request_digest:
                     raise RepoRepairError("egress_consent_idempotency_conflict", "The egress consent key is bound to different repair authority", status_code=409)
                 return existing
@@ -3407,12 +3428,13 @@ class RepoRepairService:
         if recovered_response is None:
             # #1184: the request about to be sent is exactly the consented
             # NEAR TEE body and target; anything else needs a fresh consent.
+            if not consent.serialized_request_sha256 or not consent.request_route_digest:
+                raise _unpinned_consent_error()
             try:
                 transport = single_shot_transport(self, packet, intent)
             except PermissionError as exc:
                 raise RepoRepairError("model_route_blocked", "The consented strategist route is unavailable", status_code=409) from exc
-            if (transport["messages"] != messages or not consent.serialized_request_sha256
-                    or not consent.request_route_digest
+            if (transport["messages"] != messages
                     or transport["body_digest"] != consent.serialized_request_sha256
                     or transport["route_digest"] != consent.request_route_digest):
                 raise RepoRepairError("repair_finalized_request_changed",

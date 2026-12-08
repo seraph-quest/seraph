@@ -49,6 +49,8 @@ AUTHORITY_TYPE = "guardian_turn_v1"
 CONTEXT_TAG = "cordis-guardian-turn.v1"
 STEP_TIMEOUT = timedelta(seconds=30)
 SETTLEMENT_GRACE = timedelta(seconds=30)
+COMPOSITION_DRIFT = "guardian_composition_drift"
+SETTLEMENT_REFUSED = "guardian_turn_settlement_refused"
 LOOP_NAMES = {"cordis": "cordis.guardian.v1", "legacy": "legacy.guardian", "blocked": "blocked"}
 
 
@@ -68,6 +70,11 @@ def guardian_recovery(reason: str) -> str:
         return "Restart Seraph to seed the runtime inventory."
     if reason.startswith("guardian_owner_") or reason.startswith("agent_presets_owner_"):
         return "Finish the guardian owner transition (cutover or rollback) at a higher epoch."
+    if reason == COMPOSITION_DRIFT:
+        from .bridge import drift_recovery
+        return drift_recovery()
+    if reason == SETTLEMENT_REFUSED:
+        return "Inference was spent, but its output was not used; the next scheduled run tries again."
     return "The next scheduled run tries again; no external effect was made."
 
 
@@ -119,6 +126,10 @@ async def guardian_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
                 "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
                 "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
+    from .agent_turns import composition_drifted
+    if composition_drifted(host.reviewed, GUARDIAN_DOMAIN, row.composition_digest):
+        return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch, "reason": COMPOSITION_DRIFT,
+                "recovery": guardian_recovery(COMPOSITION_DRIFT)}
     return {"loop": LOOP_NAMES["cordis"], "owner_epoch": row.epoch, "reason": None, "recovery": None}
 
 
@@ -231,6 +242,7 @@ class GuardianTurn:
         from src.approval.runtime import get_current_trust_principal
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
+        from .agent_turns import composition_drifted
         from .bridge import cordis_host
         from .ownership import CompositionBindingError, bind_invocation
         from .service_jobs import _grants, _jobs
@@ -273,9 +285,12 @@ class GuardianTurn:
                                   else exc.reason_code) from exc
         except CompositionBindingError as exc:
             raise GuardianBlocked(exc.reason_code) from exc
-        if not any(item.runtime_domain == GUARDIAN_DOMAIN and item.owner_kind == "cordis"
-                   for item in binding.dependency_vector):
+        bound = next((item for item in binding.dependency_vector
+                      if item.runtime_domain == GUARDIAN_DOMAIN and item.owner_kind == "cordis"), None)
+        if bound is None:
             raise GuardianBlocked("guardian_owner_not_cordis")
+        if composition_drifted(host.reviewed, GUARDIAN_DOMAIN, bound.composition_digest):
+            raise GuardianBlocked(COMPOSITION_DRIFT)
         key = uuid.uuid4().hex
         job_id = "cordis-guardian:" + _digest({"preset": preset_id, "key": key})
         deadline = datetime.now(timezone.utc) + timedelta(seconds=float(timeout_seconds)) + SETTLEMENT_GRACE
@@ -298,7 +313,23 @@ class GuardianTurn:
         turn = cls(job_id=job_id, owner=owner, fence=int(claimed["lease"]["fencing_token"]), host=host, jobs=jobs,
                    preset_id=preset_id, preset_digest=digest, deadline=deadline,
                    job_owner={**job_owner, "authority": owner_authority})
-        await turn._write_context(initial=True)
+        try:
+            await turn._write_context(initial=True)
+        except BaseException as exc:
+            # The parent or epoch moved between the claim and the first write, or that write failed; the model was not
+            # called. As for board workers, the turn is closed at its own still-valid lease:
+            # "cancelled" is not gated on the parent and epoch fences that just failed.
+            reason = exc.reason_code if isinstance(exc, GuardianBlocked) else "guardian_turn_first_write_failed"
+            try:
+                await asyncio.shield(jobs.transition_job(
+                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=reason,
+                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": reason},
+                    result_summary="Cordis guardian turn refused before any model call"))
+                turn.settled = True
+            except Exception:
+                logger.warning("Guardian turn %s could not be closed after a refused first write", job_id,
+                               exc_info=True)
+            raise
         return turn
 
     # -------------------------------------------------------- fenced state
@@ -369,14 +400,12 @@ class GuardianTurn:
                                                               hashlib.sha256).hexdigest()[:48]}
         candidate = {"schema_version": 1, "method": "guardian.startTurn", "turn_ref": self.job_id,
                      "projection": projection}
+        scope = None
         try:
             job = await self._admit_step(candidate)
             owner, fence = await claim_service_job(job, host=self.host, jobs=self.jobs)
             scope = await open_invocation(job_id=job["job_id"], owner=owner, fence=fence, host=self.host,
                                           admission_replayed=False, candidate=candidate, jobs=self.jobs)
-        except NativeServiceBlocked as exc:
-            raise GuardianBlocked(exc.reason_code) from exc
-        try:
             result = await self.host.request_service("guardian.startTurn", {"turn_ref": job["job_id"]},
                                                      original_scope=scope)
             if result["status"] != "succeeded":
@@ -406,10 +435,19 @@ class GuardianTurn:
                                            result_summary="Cordis guardian step decided; no_learning")
         except (NativeServiceBlocked, HostBlocked) as exc:
             reason = getattr(exc, "reason_code", None) or "native_guardian_host_unavailable"
-            await _block(self.jobs, scope, reason)
+            if scope is not None:
+                await _block(self.jobs, scope, reason)
             raise GuardianBlocked(reason) from exc
         except asyncio.CancelledError:
-            await asyncio.shield(_block(self.jobs, scope, "native_guardian_cancelled"))
+            if scope is not None:
+                await asyncio.shield(_block(self.jobs, scope, "native_guardian_cancelled"))
+            raise
+        except GuardianBlocked:
+            raise
+        except Exception:
+            # A lost job fence or a storage fault after the spend: close the step, then the caller refuses the output.
+            if scope is not None:
+                await _block(self.jobs, scope, SETTLEMENT_REFUSED)
             raise
         await self._write_context(step={"step_index": 1, "kind": "final_answer", "decisions": decisions,
                                         "step_job": job["job_id"]})
@@ -451,7 +489,6 @@ class GuardianTurn:
 
     async def settle(self, outcome: str, *, reason: str | None = None) -> bool:
         """Fenced settlement CAS, then the terminal transition. Returns whether it settled."""
-        from src.workflows.job_runtime import DurableJobError
         if self.settled:
             return False
         readback = None
@@ -482,9 +519,17 @@ class GuardianTurn:
                                            reason=None if terminal == "succeeded" else (reason or outcome),
                                            result={"no_learning": True, "outcome": outcome},
                                            result_summary="Cordis guardian turn settled by its Python owner")
-        except DurableJobError:
+        except Exception:
+            # The settlement is committed; a fault here never turns it into a refusal.
             logger.warning("Guardian turn %s settled but its terminal transition was refused", self.job_id, exc_info=True)
         return True
+
+    async def close_refused(self, reason: str) -> None:
+        """Record a refused output; a fault here leaves the turn to stale-lease recovery, never hides the refusal."""
+        try:
+            await self.settle("blocked", reason=reason)
+        except Exception:
+            logger.warning("Guardian turn %s could not record its refusal", self.job_id, exc_info=True)
 
 
 def _operator_root(principal):
@@ -622,14 +667,20 @@ async def _cordis_completion(preset_id, call, *, timeout_seconds, parent, root, 
         raise
     try:
         await turn.decide_final(_sha(_response_text(response)))
+        if not await turn.settle("succeeded"):
+            # Refused adoption (a revoked Root) is still recorded; a lost lease leaves it to recovery.
+            raise GuardianBlocked(turn.blocked_reason or SETTLEMENT_REFUSED)
     except GuardianBlocked as exc:
-        await turn.settle("blocked", reason=exc.reason_code)
+        await turn.close_refused(exc.reason_code)
         raise
-    if not await turn.settle("succeeded"):
-        reason = turn.blocked_reason or "guardian_turn_settlement_refused"
-        # Refused adoption (a revoked Root) is still recorded; a lost lease leaves it to recovery.
-        await turn.settle("blocked", reason=reason)
-        raise GuardianBlocked(reason)
+    except asyncio.CancelledError:
+        await asyncio.shield(turn.close_refused("guardian_call_cancelled"))
+        raise
+    except Exception as exc:
+        # Inference was spent; any fault before the settlement committed means its output is not used (#1144).
+        logger.warning("Guardian turn %s failed after its model call", turn.job_id, exc_info=True)
+        await turn.close_refused(SETTLEMENT_REFUSED)
+        raise GuardianBlocked(SETTLEMENT_REFUSED) from exc
     return response
 
 

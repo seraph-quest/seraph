@@ -293,7 +293,9 @@ Verified with offline backend route tests and frontend component tests.
   Mail reply draft and meeting brief run as worker turns admitted before the
   first source read; a runtime refusal is retry-safe and a refused settlement
   adopts nothing (`board_worker_runtime_unavailable`,
-  `board_worker_settlement_refused`).
+  `board_worker_settlement_refused`). Both, like guardian work, refuse a
+  running build their owner row does not name, and Settings shows where drafts
+  run (#1144).
 - **Memory flushes:** a flush inside an operator's turn is admitted under that
   operator's Root.
 - **Default cutover:** the boot cutover moves the presets owner first, then
@@ -1451,12 +1453,12 @@ require canonical startup migration before accounting readiness. Since #1086
 the hot accounting writers and status reads no longer load the deployment
 ledger: they verify the witness, the root of stored row digests and the rows
 they touch, and admit against digest-sealed running totals; full verification
-(every row) runs per process on first write, when over 20 minutes stale, at
-startup and every 10 minutes in the background. Since #1095 the rare writers
+(every row) runs in the background. Since #1095 the rare writers
 and readers (recovery, settings saves, denial quiescence, research funding,
-cancel and readback) use the same bounded verification, and startup's full pass
-runs on a worker thread without the writer lock (only a failed pass is
-re-checked in full under the lock, and resealed).
+cancel and readback) use the same bounded verification, and every full pass
+(at startup, after 256 ledger writes and every 10 minutes) runs on a worker
+thread without the writer lock; only a failed pass or a writer's own failed
+bounded check reads the whole ledger under the lock, and reseals.
 
 Private handoff publication derives at most twelve specialist callback identities
 from validated original-group reservations and uses exact unique run-identity
@@ -1735,7 +1737,8 @@ diagnostics as plaintext. While the call runs, a model-fabric egress binding
 lets the NEAR TEE adapter send only that exact request: any other body or
 target is refused in `prepare_near_tee_call`, before any reservation, and
 again at the precontact guard. The single-shot repair consent pins the same
-exact body and route digests. A repository-sized slot at real NEAR prices
+exact body and route digests, and its preview shows the model and the plaintext
+disclosure before the operator allows it (#1195). A repository-sized slot at real NEAR prices
 costs about 2.7k micro-USD per request; that is spend history only, since
 ADR-037 (#1284) removed the slot bound and the Task/Goal cost limits. Every other per-request gate
 (model echo, `x-no-aliasing`, billing readback) is unchanged; `near_tee_route_unsupported` is no longer produced and stays only

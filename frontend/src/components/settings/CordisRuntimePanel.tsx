@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
-import { blockedRuntimeDomains, chatRuntimeLabel, guardianRuntimeLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
-  lifecycleRuntimeOrUnavailable, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime,
+import { blockedRuntimeDomains, boardWorkerRuntimeLabel, chatRuntimeLabel, guardianRuntimeLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
+  lifecycleRuntimeOrUnavailable, normalizeBoardWorkerRuntime, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime,
   normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { adapterLabel, normalizeAdapterRuntime } from "../../lib/adapterRuntime";
 import type { AdapterRuntime } from "../../lib/adapterRuntime";
-import type { ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, LifecycleRuntimeStatus,
+import type { BoardWorkerRuntimeStatus, ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, LifecycleRuntimeStatus,
   RuntimeDomainStatus } from "../../lib/cordisRuntime";
 
 const CHAT_DOMAIN = "seraph.agent-loop.v1";
@@ -17,6 +17,7 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
   const [snapshot, setSnapshot] = useState<CordisRuntimeSnapshot | null>(null);
   const [chat, setChat] = useState<ChatRuntimeStatus | null>(null);
   const [guardian, setGuardian] = useState<GuardianRuntimeStatus | null>(null);
+  const [boardWorkers, setBoardWorkers] = useState<BoardWorkerRuntimeStatus | null>(null);
   const [domains, setDomains] = useState<RuntimeDomainStatus[]>([]);
   const [lifecycle, setLifecycle] = useState<LifecycleRuntimeStatus[]>([]);
   const [adapters, setAdapters] = useState<AdapterRuntime | null>(null);
@@ -39,7 +40,8 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
       const lifecycleRows = [lifecycleRuntimeOrUnavailable(raw.scheduler_runtime, "seraph.scheduler.v1"),
         lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")];
       const adapterStatus = normalizeAdapterRuntime(raw.adapter_runtime);
-      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setAdapters(adapterStatus); setError(null); }
+      const boardWorkerStatus = normalizeBoardWorkerRuntime(raw.board_worker_runtime);
+      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setBoardWorkers(boardWorkerStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setAdapters(adapterStatus); setError(null); }
     } catch { if (version === generation.current) setError("Cordis runtime metadata is unavailable. Last confirmed state remains visible; refresh after restoring the host. Artifact settings remain usable."); }
     finally { clearTimeout(timeout); if (version === generation.current) setBusy(false); }
   }
@@ -58,7 +60,9 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
         const rows = normalizeRuntimeDomains(value && typeof value === "object" && "runtime_domains" in value ? value.runtime_domains : null);
         // #1209: and the optional adapters, so a degraded one shows its fix here at once.
         const adapterStatus = normalizeAdapterRuntime(value && typeof value === "object" && "adapter_runtime" in value ? value.adapter_runtime : null);
-        if (!abort.signal.aborted) { setDomains(current => current.length > 0 ? current : rows); setAdapters(current => current ?? adapterStatus); }
+        // #1144: and where task drafts run, so Settings shows it without a manual refresh.
+        const boardWorkerStatus = normalizeBoardWorkerRuntime(value && typeof value === "object" && "board_worker_runtime" in value ? value.board_worker_runtime : null);
+        if (!abort.signal.aborted) { setBoardWorkers(current => current ?? boardWorkerStatus); setDomains(current => current.length > 0 ? current : rows); setAdapters(current => current ?? adapterStatus); }
       } catch { /* the rows stay empty; "Refresh Cordis host" reads them again */ }
     })();
     return () => abort.abort();
@@ -160,6 +164,8 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     {moveError && <p role="status" className="text-yellow-400">{moveError}</p>}
     {guardian && <p role="status" aria-label="Guardian loop">{guardianRuntimeLabel(guardian)}</p>}
     {guardian?.loop === "blocked" && guardian.recovery && <p role="status">Guardian fix: {guardian.recovery}</p>}
+    {boardWorkers && <p role="status" aria-label="Task draft loop">{boardWorkerRuntimeLabel(boardWorkers)}</p>}
+    {boardWorkers?.loop === "blocked" && boardWorkers.recovery && <p role="status">Task draft fix: {boardWorkers.recovery}</p>}
     {lifecycle.length > 0 && <ul aria-label="Scheduler and dispatch lifecycle">
       {lifecycle.map(item => <li key={item.domain}>
         <span role="status">{lifecycleRuntimeLabel(item)}</span>

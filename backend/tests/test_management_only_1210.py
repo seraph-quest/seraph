@@ -125,7 +125,7 @@ async def test_management_and_settings_answer_and_agent_work_is_the_typed_503(cl
     status = (await client.get("/api/runtime/status")).json()
     assert status["management_only"] == {"active": True, "reason": REASON, "recovery_action": RECOVERY_ACTION,
                                          "recovery": management_only_recovery(REASON)}
-    for loop in ("chat_runtime", "guardian_runtime"):
+    for loop in ("chat_runtime", "guardian_runtime", "board_worker_runtime"):
         assert (status[loop]["loop"], status[loop]["reason"]) == ("blocked", REASON), loop
 
 

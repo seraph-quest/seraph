@@ -15,6 +15,7 @@ from src.runtime_plugins.capability_seams import SeamBlock
 from src.runtime_plugins.ownership import REPOSITORY_DOMAIN
 from src.runtime_plugins.repository_seam import repository_seam
 from tests.test_repo_repair_local_vertical import accounting_db, async_db  # noqa: F401 - harness fixtures
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
 
 
 def _block():
@@ -39,6 +40,7 @@ async def _approved_native_repair(client, async_db, tmp_path, monkeypatch, *, be
     consent = await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent", json={
         "expected_job_revision": int(flow["job"]["revision"]), "source_packet_digest": packet.artifact_sha256,
         "expected_source_manifest_digest": packet.source_manifest_digest, "expected_profile_id": "near_tee.text",
+        "expected_model_id": NEAR_TEE_TEXT_MODEL,
         "acknowledged_selected_source": True, "idempotency_key": "seam-egress-consent"},
         headers={"Origin": "http://localhost:3001"})
     assert consent.status_code == 200, consent.text

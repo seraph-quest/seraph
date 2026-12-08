@@ -100,7 +100,8 @@ def test_every_settings_route_is_classified_as_configuration_or_work():
 
 
 @pytest.mark.asyncio
-async def test_management_and_settings_answer_and_agent_work_is_the_typed_503(client, db):
+async def test_management_and_settings_answer_and_agent_work_is_the_typed_503(client, db, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))  # turning screen analysis off writes a file here
     await _seed(db)
     await interface_gate.attach(cordis_host, bundles=None, management_only=CAUSE)
     for path in ("/api/tools", "/api/goals"):

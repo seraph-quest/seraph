@@ -163,7 +163,7 @@ class TestGoalSource:
 
     @pytest.mark.asyncio
     async def test_the_scheduled_strategist_is_the_only_global_read(self):
-        """Through the scheduler's own wrapper, so its identity and the goals check cannot drift apart."""
+        """Through the scheduler's own wrapper, which builds the principal from the job id."""
         mock_repo = AsyncMock()
         mock_repo.list_goals.return_value = [MagicMock(domain="work", title="Ship it")]
         results = {}
@@ -179,8 +179,8 @@ class TestGoalSource:
         mock_repo.list_goals.assert_awaited_once_with(status="active")
 
     @pytest.mark.asyncio
-    async def test_the_strategists_goals_never_leave_its_scope(self, async_db):
-        """Not by its service id, the shared context or an owner's, nor as a memory every owner can recall."""
+    async def test_no_other_context_or_memory_episode_holds_the_strategists_goals(self, async_db):
+        """Not by its service id, in the shared context or an owner's, nor as a memory every owner can recall."""
         mock_repo = AsyncMock()
         mock_repo.list_goals.return_value = [MagicMock(domain="work", title="Private launch")]
         mgr = ContextManager()

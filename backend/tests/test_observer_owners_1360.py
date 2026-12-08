@@ -311,6 +311,22 @@ async def test_an_unblock_records_no_transition_episodes_but_a_real_change_still
 
 
 @pytest.mark.asyncio
+async def test_screen_content_posted_after_the_block_stays_out_of_an_owners_blocked_context(monkeypatch):
+    """Every scope follows the shared screen content, but not a scope that was neutralised by a block."""
+    mgr, _calls = await _admitted_context_with_a_soon_event(monkeypatch)
+    scope = {"owner_principal_id": "principal", "owner_session_id": "session"}
+    await mgr.refresh(**scope)
+    mgr.update_screen_context("Terminal", "After the block")
+    mgr.update_approval_mode("high_risk")
+    _assert_neutralised(mgr.get_context(**scope), "cordis_boot_proof_missing")
+    # Admitted again, but not refreshed yet: still neutral, and the mode is current.
+    await _roll_observer_back_to_legacy()
+    ctx = mgr.get_context(**scope)
+    _assert_neutralised(ctx, "cordis_boot_proof_missing")
+    assert ctx.approval_mode == "high_risk"
+
+
+@pytest.mark.asyncio
 async def test_a_read_only_turn_sees_the_neutral_snapshot_before_any_blocked_refresh(monkeypatch):
     """Chat reads ``get_context()`` without refreshing: it never sees pre-block observations."""
     mgr, calls = await _admitted_context_with_a_soon_event(monkeypatch)

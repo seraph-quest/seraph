@@ -2197,3 +2197,28 @@ async def test_goals_stay_inside_the_scope_that_read_them(async_db, monkeypatch)
     assert (other.active_goals_summary, other.data_quality_reason) == ("", "unscoped_fallback")
     # The fallback is only a label: confidence, which chat reads, comes from the sources that were read.
     assert other.observer_confidence == "grounded"
+
+
+@pytest.mark.asyncio
+async def test_a_switch_to_focus_while_a_message_is_prepared_decides_that_message(async_db, monkeypatch):
+    """A refresh replaces the context the delivery started with, so it must not decide on the old one."""
+    manager, _ = await _default_sources_manager(monkeypatch)
+
+    async def refresh_then_focus(*_args, **_kwargs):
+        await manager.refresh()
+        manager.update_interruption_mode("focus")
+        raise RuntimeError("no guidance")
+
+    patches, mock_cm, mock_ws, _iq = _patch_deps(manager.get_context())
+    mock_cm.get_context.side_effect = manager.get_context
+    patches.append(patch("src.memory.procedural_guidance.load_procedural_memory_guidance", refresh_then_focus))
+    for p in patches:
+        p.start()
+    try:
+        decision = await deliver_or_queue(WSResponse(
+            type="proactive", content="Review the launch notes.", intervention_type="advisory", urgency=2))
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert decision.action == InterventionAction.bundle
+    mock_ws.broadcast.assert_not_called()

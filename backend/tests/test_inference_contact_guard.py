@@ -5,15 +5,19 @@ change between reservation and contact is the durable denial exercised here.
 """
 import asyncio
 import json
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
 from tests.test_inference_accounting import accounting_db, request, setup_configuration
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
 from src.workflows.inference_accounting import InferenceAccountingError
+from src.utils.clock import get_clock
 from src.workflows.job_runtime import DurableJobRepository
 from src.workspace.production import ProductionWorkspace, read_lifecycle_receipt
+from tests.support.clock import use_fake_clock
 
 # ADR-035: pins historical OpenRouter broker, ledger and settlement mechanics that still settle retained liabilities
 pytestmark = pytest.mark.openrouter_legacy
@@ -136,18 +140,26 @@ async def test_contacted_or_forged_denial_preserves_unknown_lane_and_debt(accoun
     assert broker._active_operation_id is None
 
 
-async def prepare_denied_broker(repository, monkeypatch, *, seconds=120, run_broker=True):
-    from dataclasses import replace
+@contextmanager
+def accounting_at(timestamp):
+    """Run the body at ``timestamp``: the durable runtime reads the clock seam, accounting its own ``datetime``."""
+    class SeamDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return get_clock().now(tz)
+
+    with use_fake_clock(start=timestamp), patch("src.workflows.inference_accounting.datetime", SeamDatetime):
+        yield
+
+
+async def prepare_denied_broker(repository, monkeypatch, *, run_broker=True):
     configuration = setup_configuration()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     first = await broker._prepare_accounting(request("first-slot"))
     await broker._contact_accounting(first)
     await broker._finish_accounting(first, payload={"usage": {"cost": "0.000150"}})
-    # The short expiry deadline starts only now, so the denial (not the
-    # deadline) decides the held sibling's contact.
-    pending = replace(request("held-slot"), deadline_at=__import__("time").time()+seconds)
-    sibling = await broker._prepare_accounting(pending)
+    sibling = await broker._prepare_accounting(request("held-slot"))
     change_policy(configuration)
     calls = []
     if run_broker:
@@ -170,14 +182,15 @@ async def prepare_denied_broker(repository, monkeypatch, *, seconds=120, run_bro
 async def test_authorized_quiescent_never_contacted_hold_release_survives_reopen(accounting_db, monkeypatch, terminal):
     _root, engine, _factory = accounting_db
     repository = DurableJobRepository()
-    _broker, sibling = await prepare_denied_broker(repository, monkeypatch, seconds=0.3 if terminal == "expiry" else 120)
+    _broker, sibling = await prepare_denied_broker(repository, monkeypatch)
     if terminal == "cancel":
         await repository.cancel_job(sibling.job_id)
+        released = await repository.settle_inference_cost(sibling.request.operation_id, reason="cancelled_before_contact")
     else:
-        await asyncio.sleep(0.31)
-        await repository.transition_job(sibling.job_id, "failed", reason="deadline_expired")
-    released = await repository.settle_inference_cost(sibling.request.operation_id,
-        reason="expired_before_contact" if terminal == "expiry" else "cancelled_before_contact")
+        # The denial above had its whole deadline; only now does time pass it, however slow the host is.
+        with accounting_at(sibling.request.deadline_at + 1):
+            await repository.transition_job(sibling.job_id, "failed", reason="deadline_expired")
+            released = await repository.settle_inference_cost(sibling.request.operation_id, reason="expired_before_contact")
     assert released["state"] == "released" and released["contact_started_at"] is None
     await engine.dispose()
     snapshot = await repository.inference_accounting_snapshot()

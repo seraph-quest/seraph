@@ -1,7 +1,8 @@
 """#1206 (A3.3-3, ADR-036 §6): every composition environment flag is a catalogued
 patch row or a classified security switch, env-only installs keep their
-behaviour, and the env base layer has an audited removal path that starts with
-``SCHEDULER_ENABLED``. Real files, the real settings model and the real readers;
+behaviour, and the env base layer has an audited removal path:
+``SCHEDULER_ENABLED`` is retired (#1337) and the other four are deprecated
+(#1338-#1341). Real files, the real settings model and the real readers;
 no network."""
 from __future__ import annotations
 
@@ -18,13 +19,19 @@ from src.runtime_plugins import inventory, profiles
 from src.runtime_plugins.bridge import CordisHost
 from src.runtime_plugins.composition_dump import live_composition_dump, offline_composition_dump
 from src.runtime_plugins.profiles import (DELEGATION_ROW, END_OF_DAY_REPORT_ROW, ENV_DEPRECATED_EVENT,
-                                          ENV_IGNORED_EVENT, PATCH_ROWS, SCHEDULER_ROW,
+                                          ENV_IGNORED_EVENT, OPERATOR_PATCH_FILE, PATCH_ROWS, SCHEDULER_ROW,
                                           SCREENSHOT_FOLDER_INGEST_ROW, SCREENSHOT_OBSERVATION_DIGEST_ROW,
                                           SECURITY_SETTINGS, CompositionProfileInvalid, compose_profile,
                                           env_base_layer, env_base_notices, explicit_env_values)
 
 REMOVAL_ISSUES = {SCHEDULER_ROW: "#1337", DELEGATION_ROW: "#1338", SCREENSHOT_FOLDER_INGEST_ROW: "#1339",
                   SCREENSHOT_OBSERVATION_DIGEST_ROW: "#1340", END_OF_DAY_REPORT_ROW: "#1341"}
+DEPRECATED_ROWS = [row_id for row_id in REMOVAL_ISSUES if row_id != SCHEDULER_ROW]
+
+
+@pytest.fixture(autouse=True)
+def _reviewed_catalogue(catalogue_scheduler_default):
+    """These tests check the reviewed rows, not the test process's scheduler default (#1337)."""
 
 
 def _compose(*, patch_rows=None, env_values=None, environment="development"):
@@ -66,12 +73,13 @@ def test_every_flag_the_scan_finds_is_classified_and_no_entry_is_stale():
 def test_every_composition_flag_is_a_row_or_a_security_switch():
     kinds = {flag.env_name: flag.kind for flag in inventory.ENV_FLAGS}
     assert {name for name, kind in kinds.items() if kind == "row"} == {
-        "SCHEDULER_ENABLED", "USE_DELEGATION", "SCREENSHOT_FOLDER_INGEST_ENABLED",
+        "USE_DELEGATION", "SCREENSHOT_FOLDER_INGEST_ENABLED",
         "SCREENSHOT_OBSERVATION_DIGEST_ENABLED", "END_OF_DAY_REPORT_ENABLED"}
-    # Only diagnostics are outside both classes; nothing is removed yet.
+    # Only diagnostics are outside the row, removed and security classes.
     assert {name for name, kind in kinds.items() if kind == "not_composition"} == {
         "DEBUG", "DATABASE_ECHO", "TRACE_WAS_ENABLED"}
-    assert "removed" not in kinds.values()
+    # #1337: SCHEDULER_ENABLED is retired but still listed, so a stale value is handled.
+    assert {name for name, kind in kinds.items() if kind == "removed"} == {"SCHEDULER_ENABLED"}
     # The operator's launcher flags stay environment settings.
     assert kinds["DAEMON_ENABLED"] == kinds["PROXY_ENABLED"] == "security_switch"
     assert {name.lower() for name, kind in kinds.items() if kind == "security_switch"} <= SECURITY_SETTINGS
@@ -159,8 +167,10 @@ def test_a_planted_unclassified_flag_fails_the_guard(tmp_path):
      "SCHEDULER_ENABLED: row_missing"),
     ((inventory.EnvFlag("USE_DELEGATION", "use_delegation", "row", SCHEDULER_ROW, (), "x"),),
      "USE_DELEGATION: row_env_mismatch"),
-    ((inventory.EnvFlag("SCHEDULER_ENABLED", "scheduler_enabled", "removed", SCHEDULER_ROW, (), "x"),),
+    ((inventory.EnvFlag("SCHEDULER_ENABLED", "scheduler_enabled", "row", SCHEDULER_ROW, (), "x"),),
      "SCHEDULER_ENABLED: removed_stage_mismatch"),
+    ((inventory.EnvFlag("USE_DELEGATION", "use_delegation", "removed", DELEGATION_ROW, (), "x"),),
+     "USE_DELEGATION: removed_stage_mismatch"),
     ((inventory.EnvFlag("DEBUG", "debug", "not_composition", None, ("src.nowhere:gate",), "x"),),
      "DEBUG: gate src.nowhere:gate is not an inventory row"),
     ((), f"{DELEGATION_ROW}: patch row has no flag entry"),
@@ -185,9 +195,9 @@ def test_each_row_has_a_typed_schema_a_true_default_and_a_removal_issue():
     # The end-of-day report is disable-only too: a patch never undoes END_OF_DAY_REPORT_ENABLED=false.
     assert PATCH_ROWS[END_OF_DAY_REPORT_ROW].values == (False,)
     assert PATCH_ROWS[DELEGATION_ROW].values == (False, True)
-    # SCHEDULER_ENABLED is first on the removal path.
+    # SCHEDULER_ENABLED is retired (#1337); the other four are deprecated (#1338-#1341).
     assert {row_id: row.env_stage for row_id, row in PATCH_ROWS.items()} == {
-        SCHEDULER_ROW: "deprecated", **{row_id: "supported" for row_id in REMOVAL_ISSUES if row_id != SCHEDULER_ROW}}
+        SCHEDULER_ROW: "retired", **{row_id: "deprecated" for row_id in DEPRECATED_ROWS}}
 
 
 def test_a_patch_can_disable_but_never_enable_a_consent_gated_row():
@@ -235,9 +245,9 @@ def test_the_env_file_sets_a_row_explicitly(tmp_path, monkeypatch):
     assert explicit_env_values(loaded) == {"scheduler_enabled": False, "end_of_day_report_enabled": True}
 
 
-@pytest.mark.parametrize("row_id", list(REMOVAL_ISSUES))
+@pytest.mark.parametrize("row_id", DEPRECATED_ROWS)
 def test_without_a_patch_every_reader_returns_the_environment_value(row_id, monkeypatch):
-    helper = {SCHEDULER_ROW: profiles.scheduler_enabled, DELEGATION_ROW: profiles.delegation_enabled,
+    helper = {DELEGATION_ROW: profiles.delegation_enabled,
               SCREENSHOT_FOLDER_INGEST_ROW: profiles.screenshot_folder_ingest_enabled,
               SCREENSHOT_OBSERVATION_DIGEST_ROW: profiles.screenshot_observation_digest_enabled,
               END_OF_DAY_REPORT_ROW: profiles.end_of_day_report_enabled}[row_id]
@@ -257,47 +267,65 @@ def test_without_a_patch_every_reader_returns_the_environment_value(row_id, monk
 # --- The removal path ------------------------------------------------------------------------
 
 
-def test_a_deprecated_flag_is_still_honoured_and_noticed():
-    composed = _compose(env_values={"scheduler_enabled": False})
+@pytest.mark.parametrize("row_id", DEPRECATED_ROWS)
+def test_a_deprecated_flag_is_still_honoured_and_noticed(row_id, monkeypatch):
+    spec = PATCH_ROWS[row_id]
+    stale = not spec.default
+    composed = _compose(env_values={spec.env_setting: stale})
     assert profiles.booted_profile() is None
     notices = env_base_notices(composed)
-    assert notices == [{"event_type": ENV_DEPRECATED_EVENT, "id": SCHEDULER_ROW, "env": "SCHEDULER_ENABLED",
-                        "env_stage": "deprecated", "env_set": True, "source": "env", "removal_issue": "#1337"}]
-    # Supported flags that are set raise no notice; an unset deprecated flag raises none.
-    assert env_base_notices(_compose(env_values={"use_delegation": True})) == []
+    assert notices == [{"event_type": ENV_DEPRECATED_EVENT, "id": row_id, "env": spec.env_name,
+                        "env_stage": "deprecated", "env_set": True, "source": "env",
+                        "removal_issue": REMOVAL_ISSUES[row_id]}]
+    # Still honoured: the reader returns the environment value.
+    monkeypatch.setattr(profiles, "_booted", composed)
+    assert profiles.effective_row(row_id, stale) is stale
+    # An unset deprecated flag raises no notice; a supported flag that is set raises none either.
+    assert env_base_notices(_compose(env_values={})) == []
+    monkeypatch.setitem(PATCH_ROWS, row_id, dataclasses.replace(spec, env_stage="supported"))
+    assert env_base_notices(_compose(env_values={spec.env_setting: stale})) == []
+    monkeypatch.setitem(PATCH_ROWS, row_id, spec)
     # A patch row that covers the deprecated flag: the patch wins, and the stale env value is noticed.
     # The row's stage, not the source, chooses the event: still deprecated, overridden by the patch.
-    covered = _compose(env_values={"scheduler_enabled": False}, patch_rows=[{"id": SCHEDULER_ROW, "value": True}])
-    assert covered.value(SCHEDULER_ROW) == (True, True)
+    covered = _compose(env_values={spec.env_setting: True}, patch_rows=[{"id": row_id, "value": False}])
+    assert covered.value(row_id) == (True, False)
     assert [(notice["event_type"], notice["source"], notice["env_stage"]) for notice in env_base_notices(covered)] == [
         (ENV_DEPRECATED_EVENT, "patch", "deprecated")]
 
 
-def _retired(row_id):
-    return {**PATCH_ROWS, row_id: dataclasses.replace(PATCH_ROWS[row_id], env_stage="retired")}
-
-
-def test_a_retired_flag_never_changes_behaviour_silently(monkeypatch):
-    rows = _retired(SCHEDULER_ROW)
+def test_the_retired_scheduler_flag_never_changes_behaviour_silently(monkeypatch):
+    assert PATCH_ROWS[SCHEDULER_ROW].env_stage == "retired"
     # Unset or set to the default: ignored.
-    assert {item.row_id: item.source for item in env_base_layer([], {}, rows)}[SCHEDULER_ROW] == "default"
-    assert {item.row_id: item.source for item in env_base_layer([], {"scheduler_enabled": True}, rows)}[
+    assert {item.row_id: item.source for item in env_base_layer([], {})}[SCHEDULER_ROW] == "default"
+    assert {item.row_id: item.source for item in env_base_layer([], {"scheduler_enabled": True})}[
         SCHEDULER_ROW] == "ignored"
+    ignored = _compose(env_values={"scheduler_enabled": True})
+    assert env_base_notices(ignored) == [{"event_type": ENV_IGNORED_EVENT, "id": SCHEDULER_ROW,
+                                          "env": "SCHEDULER_ENABLED", "env_stage": "retired", "env_set": True,
+                                          "source": "ignored", "removal_issue": "#1337"}]
     # A non-default value with no patch row refuses boot with recovery text naming the row.
     with pytest.raises(CompositionProfileInvalid) as refused:
-        env_base_layer([], {"scheduler_enabled": False}, rows)
+        env_base_layer([], {"scheduler_enabled": False})
     assert (refused.value.reason, refused.value.row_id) == ("env_flag_retired", SCHEDULER_ROW)
-    monkeypatch.setitem(PATCH_ROWS, SCHEDULER_ROW, rows[SCHEDULER_ROW])
     text = profiles.recovery_text(refused.value)
     assert "SCHEDULER_ENABLED" in text and SCHEDULER_ROW in text and "#1337" in text
+    assert OPERATOR_PATCH_FILE in text
     _refused("env_flag_retired", env_values={"scheduler_enabled": False})
     # The same value in a patch row: the patch applies and the env value is ignored.
     covered = _compose(env_values={"scheduler_enabled": False}, patch_rows=[{"id": SCHEDULER_ROW, "value": False}])
     assert {item.row_id: item.source for item in covered.env_base}[SCHEDULER_ROW] == "patch"
+    assert covered.value(SCHEDULER_ROW) == (True, False)
     assert [notice["event_type"] for notice in env_base_notices(covered)] == [ENV_IGNORED_EVENT]
-    # Readers never consult the retired env flag again.
-    monkeypatch.setattr(profiles, "_booted", _compose(env_values={"scheduler_enabled": True}))
+    # Readers never consult the retired env flag again, with or without a booted profile.
+    monkeypatch.setattr(profiles, "_booted", ignored)
     assert profiles.scheduler_enabled(False) is True
+    from config.settings import settings
+    monkeypatch.setattr(settings, "scheduler_enabled", False)
+    assert profiles.scheduler_enabled() is True
+    monkeypatch.setattr(profiles, "_booted", None)
+    assert profiles.scheduler_enabled() is True and profiles.scheduler_enabled(False) is True
+    monkeypatch.setattr(profiles, "_booted", covered)
+    assert profiles.scheduler_enabled(True) is False
 
 
 def test_an_unknown_env_stage_is_refused():
@@ -311,18 +339,26 @@ def test_an_unknown_env_stage_is_refused():
 async def test_boot_audits_a_deprecated_flag_the_environment_still_sets(db, monkeypatch):
     from src.db.engine import get_session
     from src.db.models import AuditEvent
-    monkeypatch.setattr(profiles, "_booted", _compose(env_values={"scheduler_enabled": False,
-                                                                    "use_delegation": False}))
+    monkeypatch.setattr(profiles, "_booted", _compose(env_values={"scheduler_enabled": True,
+                                                                    "use_delegation": True}))
     notices = await profiles.record_env_base_layer()
-    assert [notice["env"] for notice in notices] == ["SCHEDULER_ENABLED"]
+    assert [notice["env"] for notice in notices] == ["SCHEDULER_ENABLED", "USE_DELEGATION"]
     async with get_session() as session:
         events = list((await session.execute(
             select(AuditEvent).where(AuditEvent.event_type == ENV_DEPRECATED_EVENT))).scalars())
+        ignored = list((await session.execute(
+            select(AuditEvent).where(AuditEvent.event_type == ENV_IGNORED_EVENT))).scalars())
     assert len(events) == 1
-    assert json.loads(events[0].details_json) == {"id": SCHEDULER_ROW, "env": "SCHEDULER_ENABLED",
+    assert json.loads(events[0].details_json) == {"id": DELEGATION_ROW, "env": "USE_DELEGATION",
                                                   "env_stage": "deprecated", "source": "env",
-                                                  "removal_issue": "#1337"}
-    assert "composition.patch.json" in events[0].summary and "#1337" in events[0].summary
+                                                  "removal_issue": "#1338"}
+    assert "composition.patch.json" in events[0].summary and "#1338" in events[0].summary
+    # The retired SCHEDULER_ENABLED, set to its default, is ignored and audited (#1337).
+    assert len(ignored) == 1
+    assert json.loads(ignored[0].details_json) == {"id": SCHEDULER_ROW, "env": "SCHEDULER_ENABLED",
+                                                   "env_stage": "retired", "source": "ignored",
+                                                   "removal_issue": "#1337"}
+    assert "retired and was ignored" in ignored[0].summary
     # The lifespan runs this step once the provider worker opened the state gate.
     from src import app as app_module
     source = inspect.getsource(app_module._lifespan_services)
@@ -333,8 +369,8 @@ async def test_boot_audits_a_deprecated_flag_the_environment_still_sets(db, monk
 async def test_a_deprecated_flag_a_patch_overrides_is_audited_as_deprecated(db, monkeypatch, caplog):
     from src.db.engine import get_session
     from src.db.models import AuditEvent
-    monkeypatch.setattr(profiles, "_booted", _compose(env_values={"scheduler_enabled": False},
-                                                      patch_rows=[{"id": SCHEDULER_ROW, "value": True}]))
+    monkeypatch.setattr(profiles, "_booted", _compose(env_values={"use_delegation": True},
+                                                      patch_rows=[{"id": DELEGATION_ROW, "value": False}]))
     with caplog.at_level("WARNING", logger=profiles.__name__):
         notices = await profiles.record_env_base_layer()
     assert [(notice["event_type"], notice["source"]) for notice in notices] == [(ENV_DEPRECATED_EVENT, "patch")]
@@ -343,7 +379,7 @@ async def test_a_deprecated_flag_a_patch_overrides_is_audited_as_deprecated(db, 
             AuditEvent.event_type.in_([ENV_DEPRECATED_EVENT, ENV_IGNORED_EVENT])))).scalars())
     assert [event.event_type for event in events] == [ENV_DEPRECATED_EVENT]
     summary = events[0].summary
-    assert f"deprecated; overridden by patch row {SCHEDULER_ROW}" in summary
+    assert f"deprecated; overridden by patch row {DELEGATION_ROW}" in summary
     assert "retired" not in summary and "ignored" not in summary
     assert json.loads(events[0].details_json)["source"] == "patch"
     assert "retired" not in caplog.text and "overridden by patch row" in caplog.text
@@ -427,17 +463,20 @@ async def test_the_settings_api_reports_the_effective_rows(client, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_dump_shows_each_rows_env_stage_and_source(db, tmp_path, monkeypatch):
-    composed = _compose(env_values={"scheduler_enabled": False},
+    composed = _compose(env_values={"scheduler_enabled": True, "end_of_day_report_enabled": True},
                         patch_rows=[{"id": DELEGATION_ROW, "value": True}])
     monkeypatch.setattr(profiles, "_booted", composed)
     live = await live_composition_dump(CordisHost())
     assert [row["id"] for row in live["patch_rows"]] == list(PATCH_ROWS)
     assert live["patch_rows"][0] == {"id": SCHEDULER_ROW, "env": "SCHEDULER_ENABLED", "values": [False, True],
-                                     "default": True, "env_stage": "deprecated", "removal_issue": "#1337"}
+                                     "default": True, "env_stage": "retired", "removal_issue": "#1337"}
     rows = {row["id"]: row for row in live["env_base_layer"]["rows"]}
     assert live["env_base_layer"]["read"] is True
-    assert (rows[SCHEDULER_ROW]["source"], rows[SCHEDULER_ROW]["env_set"]) == ("env", True)
-    assert rows[DELEGATION_ROW]["source"] == "patch" and rows[END_OF_DAY_REPORT_ROW]["source"] == "default"
+    assert (rows[SCHEDULER_ROW]["source"], rows[SCHEDULER_ROW]["env_set"]) == ("ignored", True)
+    assert rows[SCHEDULER_ROW]["env_stage"] == "retired"
+    assert rows[DELEGATION_ROW]["source"] == "patch" and rows[END_OF_DAY_REPORT_ROW]["source"] == "env"
+    assert rows[END_OF_DAY_REPORT_ROW]["env_stage"] == "deprecated"
+    assert rows[SCREENSHOT_FOLDER_INGEST_ROW]["source"] == "default"
     # Booleans and fixed names only: no settings value is copied into the dump.
     assert all(set(row) == {"id", "env", "env_stage", "env_set", "source", "removal_issue"} for row in rows.values())
     offline = offline_composition_dump(tmp_path)

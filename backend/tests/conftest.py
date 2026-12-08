@@ -79,15 +79,27 @@ _SETTINGS_SNAPSHOT_KEY = pytest.StashKey[dict]()
 
 
 def snapshot_settings() -> dict:
-    """Return a deep copy of the shared settings object's field values."""
-    return copy.deepcopy(settings.__dict__)
+    """Return a deep copy of the shared settings object's field values and fields-set."""
+    snapshot = copy.deepcopy(settings.__dict__)
+    snapshot[_FIELDS_SET_KEY] = set(settings.__pydantic_fields_set__)
+    return snapshot
+
+
+# Not a settings field name, so it never collides with one.
+_FIELDS_SET_KEY = "__pydantic_fields_set__"
 
 
 def restore_settings(snapshot: dict) -> None:
     """Return the shared settings object to ``snapshot``, in place."""
-    # The top-level ``__pydantic_fields_set__`` is not restored: nothing reads
-    # ``settings.model_fields_set``. Nested models such as ``repo_sandbox`` are
-    # restored whole, so their own fields-set (which src does read) comes back.
+    # The top-level ``__pydantic_fields_set__`` is restored too: boot reads
+    # ``settings.model_fields_set`` to find the composition env flags the
+    # environment set (``profiles.explicit_env_values``), and an attribute
+    # assignment adds to it. Nested models such as ``repo_sandbox`` are
+    # restored whole, so their own fields-set comes back.
+    snapshot = dict(snapshot)
+    fields_set = snapshot.pop(_FIELDS_SET_KEY, None)
+    if fields_set is not None:
+        object.__setattr__(settings, "__pydantic_fields_set__", set(fields_set))
     current = settings.__dict__
     for name in [name for name in current if name not in snapshot]:
         del current[name]
@@ -238,6 +250,33 @@ def isolate_operator_auth_defaults(monkeypatch):
     monkeypatch.setattr(settings, "near_tee_catalog_refresh_enabled", False)
     yield
     _reset_login_throttle_for_tests()
+
+
+@pytest.fixture
+def catalogue_scheduler_default():
+    """Opt a test into the reviewed scheduler row (default on) instead of the test default (#1337)."""
+
+
+@pytest.fixture(autouse=True)
+def test_scheduler_default(request, monkeypatch):
+    """The scheduler stays off in tests unless a test turns it on (#1337).
+
+    SCHEDULER_ENABLED is retired, so this replaces the env default the root
+    conftest used to set; see ``tests/support/composition.py``.
+    """
+    from tests.support.composition import set_scheduler_default, use_catalogue_scheduler_default
+    if "catalogue_scheduler_default" in request.fixturenames:
+        use_catalogue_scheduler_default(monkeypatch)
+        yield
+        return
+    set_scheduler_default(monkeypatch, False)
+    explicit_before = "scheduler_enabled" in settings.model_fields_set
+    yield
+    # The retired value is never read; setting it here would invert boot's check
+    # against the test default. Use tests.support.composition.set_scheduler_default.
+    assert explicit_before or "scheduler_enabled" not in settings.model_fields_set, (
+        "this test assigned settings.scheduler_enabled; SCHEDULER_ENABLED is retired (#1337), "
+        "use tests.support.composition.set_scheduler_default instead")
 
 
 @pytest_asyncio.fixture

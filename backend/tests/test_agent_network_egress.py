@@ -10,6 +10,7 @@ and every blocked target is refused before anything is sent.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import os
 from pathlib import Path
@@ -574,6 +575,51 @@ def test_a_fence_stops_a_network_setup_still_waiting_for_pasta(internet_workspac
     assert None not in process_runtime_manager._networks
 
 
+_IPV6_STATE_CHECK = process_isolation.IPV6_STATE_SOURCE + r"""
+import json, runpy, sys
+disable_ipv6 = runpy.run_path(sys.argv[1])["disable_ipv6"]
+before = ipv6_state("seraph0")
+disable_ipv6("seraph0")
+print(json.dumps({"before": before, "after": ipv6_state("seraph0"), "missing": ipv6_state("seraph9"),
+                  "kernel_ipv6": os.path.exists("/proc/sys/net/ipv6")}))
+"""
+
+
+@_LINUX_ONLY
+def test_the_ipv6_check_sees_an_interface_whose_ipv6_was_left_on():
+    """#1418: the state the probe and the world require is "off" only because ``disable_ipv6`` ran.
+    A real interface in a test-owned network namespace; pasta is not needed."""
+    unshare, ip = shutil.which("unshare"), shutil.which("ip", path=process_isolation.EGRESS_TOOL_PATH)
+    if unshare is None or ip is None:
+        isolation_unavailable("unshare (util-linux) or ip (iproute2) is missing")
+    namespace = [unshare, "--user", "--map-root-user", "--net"]
+    create = [ip, "link", "add", "seraph0", "type", "veth", "peer", "name", "peer0"]
+    allowed = subprocess.run([*namespace, *create], capture_output=True, text=True)
+    if allowed.returncode != 0:
+        isolation_unavailable(f"no test-owned network namespace: {allowed.stderr.strip()}")
+    completed = subprocess.run(
+        [*namespace, "/bin/sh", "-c", '"$@" && exec "$PYTHON" -c "$CHECK" "$BOOTSTRAP"', "sh", *create],
+        capture_output=True, text=True,
+        env={**os.environ, "PYTHON": sys.executable, "CHECK": _IPV6_STATE_CHECK, "BOOTSTRAP": process_limit_bootstrap.__file__})
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    seen = json.loads(completed.stdout)
+    if not seen["kernel_ipv6"]:
+        isolation_unavailable("this kernel has no IPv6")
+    assert (seen["before"], seen["after"], seen["missing"]) == ("on", "off", "unknown")
+
+
+def test_the_probe_requires_ipv6_off_not_just_a_refused_connect():
+    """#1418: a link-local connect that fails for another reason does not pass the probe."""
+    candidate = process_isolation.ProcessIsolationPosture("isolated", egress="pasta")
+    result = {"visible": [], "nested_userns": "denied", "pid1": "bwrap", "rw": "ok", "ro": errno.EROFS,
+              "denied": errno.EACCES, "level": errno.EROFS, "host_abstract_socket": "ECONNREFUSED",
+              "interfaces_up": process_isolation.interfaces_up("pasta"), "blocked": ["EACCES"],
+              "ipv6": "refused", "ipv6_state": "off"}
+    assert process_isolation._probe_matches(result, candidate) is True
+    for state in ("on", "unknown"):
+        assert process_isolation._probe_matches({**result, "ipv6_state": state}, candidate) is False
+
+
 @_LINUX_ONLY
 def test_internet_reaches_a_public_stand_in_and_nothing_local(internet_workspace, tmp_path):
     """#1130 tests 4, 5, 11 and 12 in a test-owned namespace world (no real internet):
@@ -617,7 +663,8 @@ def test_internet_reaches_a_public_stand_in_and_nothing_local(internet_workspace
         assert run["gateway_to_host_loopback"] == "connected:gateway-remote", run
         # S5: an AnyIP local route of the host (203.0.112.0/24 on lo) is blocked as a whole prefix.
         assert run["anyip_host"] == "EACCES", run
-        # S2: no IPv6 at all, and v4-mapped IPv6 still meets the IPv4 blocks.
+        # S2: no IPv6 at all (the kernel's own state, #1418: an errno alone also fits IPv6 left on), and v4-mapped IPv6 still meets the IPv4 blocks.
+        assert run["ipv6_state"] == "off", run
         assert run["ipv6_link_local"] not in ("connected:host-service", "connected:host-loopback"), run
         assert run["ipv6_link_local"].startswith(("EADDRNOTAVAIL", "ENETUNREACH", "EINVAL", "EACCES", "no_interface")), run
         assert run["ipv6_mapped_private"] == "EACCES", run

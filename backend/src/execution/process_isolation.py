@@ -758,7 +758,23 @@ except OSError:
     os._exit(127)
 """
 
-PROBE_SOURCE = r"""
+# The kernel's own answer on one interface's IPv6 (#1418). A refused connect
+# cannot prove it: with IPv6 on, a link-local connect also fails while the
+# address is still in duplicate-address detection. "off" also covers a kernel
+# without IPv6, which has no IPv6 sysctls at all.
+IPV6_STATE_SOURCE = r"""
+import os
+def ipv6_state(interface):
+    if not os.path.exists("/proc/sys/net/ipv6"):
+        return "off"
+    try:
+        with open("/proc/sys/net/ipv6/conf/%s/disable_ipv6" % interface) as handle:
+            return "off" if handle.read().strip() == "1" else "on"
+    except OSError:
+        return "unknown"
+"""
+
+PROBE_SOURCE = IPV6_STATE_SOURCE + r"""
 import errno, fcntl, json, os, socket, struct, sys
 checks = json.loads(sys.argv[1])
 def interface_up(name):
@@ -821,6 +837,7 @@ print(json.dumps({
     "host_abstract_socket": abstract_connect(checks["abstract"]),
     "blocked": sorted(set(blocked_connect(address) for address in checks["blocked"])),
     "ipv6": ipv6_connect(checks["ipv6_interface"]) if checks["ipv6_interface"] else "skipped",
+    "ipv6_state": ipv6_state(checks["ipv6_interface"]) if checks["ipv6_interface"] else "skipped",
     "visible": [path for path in checks["hidden"] if os.path.lexists(path)],
     "nested_userns": nested,
     "pid1": os.path.basename(init),
@@ -2014,7 +2031,8 @@ def _probe_matches(result: object, candidate: ProcessIsolationPosture, *, joined
     expected = {"visible": [], "nested_userns": "denied", "pid1": "bwrap", "rw": "ok", "ro": errno.EROFS,
                 "denied": errno.EACCES, "level": errno.EROFS, "host_abstract_socket": "ECONNREFUSED",
                 "interfaces_up": interfaces_up(egress), "blocked": ["EACCES"] if egress == "pasta" else [],
-                "ipv6": "refused" if egress == "pasta" else "skipped"}
+                "ipv6": "refused" if egress == "pasta" else "skipped",
+                "ipv6_state": "off" if egress == "pasta" else "skipped"}
     return all(result.get(name) == value for name, value in expected.items())
 
 

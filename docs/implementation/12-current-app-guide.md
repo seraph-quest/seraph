@@ -2126,8 +2126,8 @@ the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
 executors stay with the scheduler. Each governed Gmail watch occurrence is
 admitted by the #1333 mail seam and each governed due-event observation by the
 #1334 calendar seam, inside the transaction that reserves and claims the
-occurrence (#1367, #1385; see the seam sections). A screenshot-folder scan or analysis that fails reports that
-adapter `degraded` in `adapter_runtime` with its fix until a later run works
+occurrence (#1367, #1385; see the seam sections). A screenshot-folder scan that fails or can read no image, or an
+analysis that fails for every image, reports that adapter `degraded` in `adapter_runtime` with its fix until a later run works
 (`AdapterGate.record_run`); a missing folder reports it `inactive`. Audio observer
 adapters do not exist yet.
 

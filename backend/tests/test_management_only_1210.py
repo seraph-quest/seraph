@@ -14,7 +14,7 @@ import pytest
 
 from config.settings import settings
 from src.runtime_plugins import interfaces
-from src.runtime_plugins.bridge import BUILD_REASONS, NODE_REASONS, cordis_host
+from src.runtime_plugins.bridge import BUILD_REASONS, NODE_REASONS, cordis_host, cordis_recovery
 from src.runtime_plugins.interfaces import interface_gate, route_domain
 from src.runtime_plugins.management_only import (RECOVERY_ACTION, SETTINGS_WORK_ROUTES, UNKNOWN_CAUSE,
                                                  management_only_cause, management_only_reason,
@@ -73,7 +73,10 @@ def test_the_operator_text_names_the_cause_and_fix_and_fits_the_cockpit_banner(m
         assert ("-e prod host down" in text) is (host_mode == "native"), text
         assert ("-e dev local down and ./manage.sh -e dev local up" in text) is (host_mode != "native"), text
         assert "Docker" not in text
-        assert ("npm ci --prefix runtime/cordis" in text) is (cause in NODE_REASONS | {"build_dependencies_missing"})
+        assert ("npm ci --prefix runtime/cordis" in text) is (
+            cause in NODE_REASONS | {"build_dependencies_missing", "package_pin_mismatch"})
+        # Settings, Diagnostics shows the plain host text under the same bound.
+        assert len(cordis_recovery("blocked", cause)) <= 600
         assert len(text) <= 600, (cause, len(text))  # the cockpit drops a longer recovery text
 
 

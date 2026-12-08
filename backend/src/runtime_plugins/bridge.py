@@ -39,7 +39,7 @@ DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.s
 
 # The build accepts only this npm; a Node that bundles another one cannot build the package.
 _NODE_FIX = "install Node 24.13.1 (22.12+ or another 24.x needs npm 11.8.0 beside it) and set CORDIS_NODE_PATH to it in {env}"
-_NPM_CI = "run npm ci --prefix runtime/cordis --ignore-scripts with npm 11.8.0"
+_NPM_CI = "run npm ci --prefix runtime/cordis --ignore-scripts"
 
 
 def cordis_recovery(state: str, reason: str | None, *, management_only: bool = False) -> str | None:
@@ -66,15 +66,16 @@ def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str
         steps = []
         if reason in NODE_REASONS:
             steps.append(_NODE_FIX.format(env=".env.prod" if native else ".env.dev (or put it first on PATH)"))
-        if reason not in BUILD_REASONS:
+        if reason not in BUILD_REASONS or reason == "package_pin_mismatch":
+            # A changed pin needs the locked dependencies again: no build installs them.
             steps.append(_NPM_CI)
         if native:
             # `host build` refuses while the backend runs.
             text = ", ".join(("stop the backend (./manage.sh -e prod host down, or your systemd unit)", *steps,
-                              "run ./manage.sh -e prod host build"))
+                              "run ./manage.sh -e prod host build (npm 11.8.0)"))
             text += ", then start it again."
         else:
-            text = ", ".join((*steps, "run ./manage.sh -e dev cordis build")) + f", then restart with {restart}."
+            text = ", ".join((*steps, "run ./manage.sh -e dev cordis build (npm 11.8.0)")) + f", then restart with {restart}."
         return text[0].upper() + text[1:]
     if reason == PROVIDER_HANDSHAKE_DEFERRED:
         return ("An in-process maintenance step is running; this runtime starts again through the normal "

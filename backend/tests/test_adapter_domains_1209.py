@@ -357,58 +357,120 @@ async def test_a_blocked_channel_owner_keeps_revocation_reachable(client, db):
     await _core_journeys_pass(client)
 
 
+async def _screenshot_adapter(client):
+    status = (await client.get("/api/runtime/status")).json()["adapter_runtime"]
+    entry = next(item for item in status["adapters"] if item["adapter"] == "screenshot_folder")
+    assert bool(entry["recovery"]) is (entry["state"] != "active")
+    return status["degraded"], entry["state"], entry["reason"]
+
+
 @pytest.mark.asyncio
-async def test_a_failure_inside_a_running_adapter_is_degraded_with_its_fix_until_a_run_works(
-        client, db, monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    from src.scheduler.jobs import screenshot_folder_analysis, screenshot_folder_ingest
-    await _seed()
+async def test_a_failing_screenshot_scan_is_degraded_with_its_fix_until_a_scan_works(client, db, monkeypatch, tmp_path):
     from src.runtime_plugins.bridge import cordis_host
+    from src.scheduler.jobs import screenshot_folder_ingest as ingest
+    await _seed()
     await adapter_gate.attach(cordis_host, bundles=None, audit=False)
     folder = tmp_path / "shots"
-    monkeypatch.setattr(screenshot_folder_ingest, "resolve_screenshot_folder", lambda: folder)
-    broken = True
+    monkeypatch.setattr(ingest, "resolve_screenshot_folder", lambda: folder)
+    # A folder nobody set up is a missing choice, not a fault.
+    await ingest.run_screenshot_folder_ingest()
+    assert await _screenshot_adapter(client) == (False, "inactive", "screenshot_folder_missing")
+    folder.mkdir()
+    real_scandir = ingest.os.scandir
 
-    async def scan(root, *, limit):
-        if broken:
+    def denied(path):
+        if path == folder:
             raise PermissionError("unreadable")
-        return SimpleNamespace(scanned=0, ingested=0, skipped_duplicates=0, rejected=[])
+        return real_scandir(path)
+
+    # The real unreadable folder: listing it fails (a recursive glob would read it as empty).
+    with monkeypatch.context() as patched:
+        patched.setattr(ingest.os, "scandir", denied)
+        for _ in range(2):  # admitting the next tick does not hide the failure
+            await ingest.run_screenshot_folder_ingest()
+            assert await _screenshot_adapter(client) == (True, "degraded", "screenshot_folder_scan_failed")
+    await _core_journeys_pass(client)
+    await ingest.run_screenshot_folder_ingest()
+    assert await _screenshot_adapter(client) == (False, "active", None)
+    # A scan that can read none of its images did not work either.
+    (folder / "broken.png").write_bytes(b"not an image")
+    await ingest.run_screenshot_folder_ingest()
+    assert await _screenshot_adapter(client) == (True, "degraded", "screenshot_folder_images_rejected")
+
+
+@pytest.mark.asyncio
+async def test_a_failing_vision_model_is_degraded_until_a_screenshot_is_analysed(client, db, monkeypatch):
+    from src.audit import runtime as audit_runtime
+    from src.runtime_plugins.bridge import cordis_host
+    from src.scheduler.jobs import screenshot_folder_analysis as analysis
+    await _seed()
+    await adapter_gate.attach(cordis_host, bundles=None, audit=False)
+    outcome = {}
 
     async def analyze(*, limit, concurrency):
-        if broken:
-            raise RuntimeError("model unavailable")
-        return screenshot_folder_analysis.ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0)
+        values = {"scanned": 0, "analyzed": 0, "failed": 0, "skipped": 0, **outcome}
+        outcome.clear()  # the next batch finds an empty backlog
+        return analysis.ScreenshotFolderAnalysisResult(**values)
 
     async def slots():
         return 1
 
-    monkeypatch.setattr(screenshot_folder_ingest, "scan_screenshot_folder", scan)
-    monkeypatch.setattr(screenshot_folder_analysis, "analyze_pending_screenshot_folder_observations", analyze)
-    monkeypatch.setattr(screenshot_folder_analysis, "screenshot_semantic_analysis_background_slots", slots)
+    monkeypatch.setattr(analysis, "analyze_pending_screenshot_folder_observations", analyze)
+    monkeypatch.setattr(analysis, "screenshot_semantic_analysis_background_slots", slots)
+    monkeypatch.setattr(analysis, "screenshot_semantic_analysis_enabled", lambda: True)
 
-    async def adapter():
-        status = (await client.get("/api/runtime/status")).json()["adapter_runtime"]
-        entry = next(item for item in status["adapters"] if item["adapter"] == "screenshot_folder")
-        assert bool(entry["recovery"]) is (entry["state"] != "active")
-        return status["degraded"], entry["state"], entry["reason"]
+    async def run(**values):
+        outcome.update(values)
+        await analysis.run_screenshot_folder_analysis()
+        return await _screenshot_adapter(client)
 
-    # A folder nobody set up is a missing choice, not a fault.
-    await screenshot_folder_ingest.run_screenshot_folder_ingest()
-    assert await adapter() == (False, "inactive", "screenshot_folder_missing")
-    folder.mkdir()
-    for _ in range(2):  # admitting the next tick does not hide the failure
-        await screenshot_folder_ingest.run_screenshot_folder_ingest()
-        assert await adapter() == (True, "degraded", "screenshot_folder_scan_failed")
-    await _core_journeys_pass(client)
-    broken = False
-    await screenshot_folder_ingest.run_screenshot_folder_ingest()
-    assert await adapter() == (False, "active", None)
-    broken = True
-    await screenshot_folder_analysis.run_screenshot_folder_analysis()
-    assert await adapter() == (True, "degraded", "screenshot_analysis_failed")
-    broken = False
-    await screenshot_folder_analysis.run_screenshot_folder_analysis()
-    assert await adapter() == (False, "active", None)
+    failed = (True, "degraded", "screenshot_analysis_failed")
+    # An image deleted before its analysis says nothing about the model.
+    assert await run(scanned=1, failed=1, source_missing=1) == (False, "active", None)
+    assert await run(scanned=2, failed=2) == failed
+    assert await run() == failed  # an empty backlog proves nothing
+    assert await run(scanned=2, analyzed=1, failed=1) == (False, "active", None)
+    # A later domain block is its own transition: it still writes its one Activity entry.
+    assert await run(scanned=1, failed=1) == failed
+    events = []
+
+    async def record(**kwargs):
+        events.append((kwargs["job_name"], kwargs["outcome"]))
+    monkeypatch.setattr(audit_runtime, "log_scheduler_job_event", record)
+    await _set_row(OBSERVER_DOMAIN, state="blocked", epoch=2)
+    await adapter_gate.refresh()
+    for _ in range(2):
+        await analysis.run_screenshot_folder_analysis()
+    assert events == [("screenshot_folder_analysis", "blocked")]
+
+
+@pytest.mark.asyncio
+async def test_the_analysis_counts_model_errors_apart_from_deleted_images(db, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from src.observer import screenshot_folder_source as source
+    present = tmp_path / "a.png"
+    present.write_bytes(b"x")
+    rows = [SimpleNamespace(id="a", path=present), SimpleNamespace(id="b", path=tmp_path / "gone.png")]
+
+    async def select(*, limit):
+        return rows
+
+    async def analyze(path, artifacts):
+        raise source.ScreenshotSemanticAnalysisError("model unavailable")
+
+    async def persist(observation_id, details):
+        return None
+
+    monkeypatch.setattr(source, "screenshot_semantic_analysis_enabled", lambda: True)
+    monkeypatch.setattr(source, "_select_analysis_candidates_with_retry", select)
+    monkeypatch.setattr(source, "_analysis_candidate_ready", lambda details: True)
+    monkeypatch.setattr(source, "_observation_details", lambda row: [row.path])
+    monkeypatch.setattr(source, "_capture_artifacts_from_details", lambda details: {"image_path": str(details[0])})
+    monkeypatch.setattr(source, "_replace_analysis_details", lambda details, **kwargs: details)
+    monkeypatch.setattr(source, "_persist_analysis_details_with_retry", persist)
+    monkeypatch.setattr(source, "analyze_screenshot_image", analyze)
+    result = await source.analyze_pending_screenshot_folder_observations(limit=5)
+    assert (result.analyzed, result.failed, result.source_missing) == (0, 2, 1)
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from time import perf_counter
 
 from config.settings import settings
@@ -57,23 +58,26 @@ async def run_screenshot_folder_ingest() -> None:
     if await adapter_gate.refuse_job("screenshot_folder_ingest", "screenshot_folder") is not None:
         return
 
-    if not root.exists() or not root.is_dir():
-        # Ingest is on by default, so a folder nobody set up is inactive, not a fault.
-        await adapter_gate.record_run(
-            "screenshot_folder_ingest", "screenshot_folder_missing",
-            "The screenshot folder does not exist. Pick a folder in Settings, or turn screen analysis off.", fault=False)
-        await log_scheduler_job_event(
-            job_name="screenshot_folder_ingest",
-            outcome="skipped",
-            details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
-                "reason": "screenshot_folder_missing",
-                "screenshot_folder": str(root),
-            },
-        )
-        return
-
     try:
+        if not root.is_dir():
+            # Ingest is on by default, so a folder nobody set up is inactive, not a fault.
+            await adapter_gate.record_run(
+                "screenshot_folder_ingest", "screenshot_folder_missing",
+                "The screenshot folder does not exist. Create it or pick another one in Settings, or set "
+                "SCREENSHOT_FOLDER_INGEST_ENABLED=false and restart.", fault=False)
+            await log_scheduler_job_event(
+                job_name="screenshot_folder_ingest",
+                outcome="skipped",
+                details={
+                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "reason": "screenshot_folder_missing",
+                    "screenshot_folder": str(root),
+                },
+            )
+            return
+        # The recursive listing below reads an unreadable folder as empty; this call raises.
+        with os.scandir(root):
+            pass
         async with _INGEST_LOCK:
             result = await scan_screenshot_folder(root, limit=_clamped_limit())
     except Exception as exc:
@@ -93,7 +97,13 @@ async def run_screenshot_folder_ingest() -> None:
         logger.exception("screenshot_folder_ingest failed")
         return
 
-    await adapter_gate.record_run("screenshot_folder_ingest")
+    if result.rejected and not result.ingested and not result.skipped_duplicates:
+        await adapter_gate.record_run(
+            "screenshot_folder_ingest", "screenshot_folder_images_rejected",
+            "Seraph could not read any image in the screenshot folder. Check that the images are readable PNG or JPEG "
+            "files; the next scan that works clears this.")
+    else:
+        await adapter_gate.record_run("screenshot_folder_ingest")
     outcome = "succeeded"
     if result.rejected:
         outcome = "degraded"

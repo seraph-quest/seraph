@@ -740,8 +740,9 @@ an unreadable consent store degrades only that domain or adapter: its routes
 answer the shared typed 503 and its jobs skip, while chat, settings, the
 scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
 reports `adapter_runtime`, and Settings lists each adapter that is not running
-with its fix. A failed screenshot-folder scan or analysis reports that adapter
-`degraded` with its fix until a later run works, and a screenshot folder that does
+with its fix. A screenshot-folder scan that fails or can read no image, and an analysis that
+fails for every image, report that adapter `degraded` with its fix until a later
+run works, and a screenshot folder that does
 not exist reports it `inactive`. The #1205 inventory rows for these adapters are owned. Since
 #1360 the observer's context refresh and calendar context source run only
 while `seraph.observer.v1` is active (otherwise the refresh fails closed,

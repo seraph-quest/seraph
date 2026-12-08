@@ -484,6 +484,8 @@ class AdapterGate:
             if refusal.reason == "adapter_gate_pending":
                 return refusal
             if refusal.fault:
+                # A run failure shares the row: end it first, so this block is a new transition with its own entry.
+                await job_status.clear_source(job_id, RUN_STATUS_SOURCE)
                 state = await job_status.record_blocked(job_id, refusal.reason, refusal.recovery,
                                                         source=JOB_STATUS_SOURCE)
                 if state["notify"]:

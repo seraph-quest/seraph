@@ -3807,7 +3807,9 @@ The production compose path keeps the backend on a private Docker network and
 does not publish its API port. The managed direct local stack is a development
 HTTP surface only; do not run `./manage.sh -e prod local up` or use it as a
 production browser path because the production auth cookie is secure and
-requires HTTPS. The production command is the private compose path:
+requires HTTPS. The recommended production install is the native host
+(`./manage.sh -e prod host build`, then `./manage.sh -e prod host up`). The
+private compose path also works, without agent commands:
 
 ```bash
 python3 backend/production_preflight.py --env-file .env.prod --format json

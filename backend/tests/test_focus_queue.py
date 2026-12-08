@@ -89,8 +89,8 @@ async def test_focus_that_ends_while_the_meeting_end_is_recorded_still_sends_onc
     await insight_queue.enqueue("Review the launch notes.")
     context_manager.update_interruption_mode("focus")
 
-    async def end_focus(*_args, **_kwargs):
-        if context_manager.get_context().interruption_mode == "focus":
+    async def end_focus(*, task_name, **_kwargs):
+        if task_name == "observer_context_refresh":
             # A delivery the refresh already started runs to its end first.
             await drain_tracked_tasks()
             context_manager.update_interruption_mode("balanced")

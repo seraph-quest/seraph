@@ -35,6 +35,7 @@ from src.llm_runtime import (
     set_current_llm_request_id,
 )
 from src.models.schemas import WSResponse
+from src.observer.sources.goal_source import STRATEGIST_SERVICE_ID
 from src.utils.clock import get_clock
 from src.workflows.job_runtime import (
     DurableJobIdentity,
@@ -49,7 +50,6 @@ from sqlmodel import select
 
 logger = logging.getLogger(__name__)
 
-_STRATEGIST_SERVICE_ID = "service:strategist"
 _STRATEGIST_RUNNER_ID = "scheduler:strategist_tick"
 _STRATEGIST_CAPABILITY_VERSION = "strategist-tick-v1"
 _WEB_BRIEF_CORRECTION_FALLBACK_MAX_CANDIDATES = 2
@@ -342,7 +342,7 @@ def _service_principal_id() -> str:
         raise DurableJobTransitionError("strategist scheduler authority is not active")
     if runtime_principal is not None and runtime_principal.principal_id.strip():
         return runtime_principal.principal_id
-    return _STRATEGIST_SERVICE_ID
+    return STRATEGIST_SERVICE_ID
 
 
 def _occurrence_identity(now: datetime | None = None) -> str:
@@ -379,12 +379,12 @@ async def _admit_and_claim_tick(*, observed_at: datetime) -> tuple[str, int] | N
         declared_authority={
             "principal": owner_principal_id,
             "owner_kind": "service",
-            "service_id": _STRATEGIST_SERVICE_ID,
+            "service_id": STRATEGIST_SERVICE_ID,
             "allowed_operations": ["guardian_state_read", "strategist_decision", "proactive_delivery"],
         },
         deadline_at=observed_at + timedelta(seconds=max(int(settings.agent_strategist_timeout), 1) + 30),
         max_attempts=1,
-        service_id=_STRATEGIST_SERVICE_ID,
+        service_id=STRATEGIST_SERVICE_ID,
     )
     admission = await durable_job_repository.admit_job(spec)
     status = str(admission.get("status") or "")
@@ -480,7 +480,7 @@ async def _record_unclaimed_failure(job_id: str, *, reason: str) -> bool:
         await durable_job_repository.fail_unclaimed_job(
             job_id,
             owner_principal_id=_service_principal_id(),
-            service_id=_STRATEGIST_SERVICE_ID,
+            service_id=STRATEGIST_SERVICE_ID,
             reason=reason,
             result_summary="strategist tick failed before a runner lease was claimed",
         )
@@ -1027,7 +1027,7 @@ async def run_strategist_tick() -> None:
         guardian_state = await build_guardian_state(
             refresh_observer=True,
             memory_query="current priorities, commitments, and recent intervention patterns",
-            service_id=_STRATEGIST_SERVICE_ID,
+            service_id=STRATEGIST_SERVICE_ID,
         )
         await durable_job_repository.record_checkpoint(
             durable_job_id,

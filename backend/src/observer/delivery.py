@@ -853,6 +853,8 @@ async def deliver_or_queue(
             logger.debug("Failed to load procedural learning guidance", exc_info=True)
             effective_learning_signal = learning_signal
 
+        # A refresh or a mode change may have happened during the awaits above: decide on the current context.
+        ctx = context_manager.get_context()
         policy_decision = decide_intervention(
             message_type=message.type,
             intervention_type=intervention_type,

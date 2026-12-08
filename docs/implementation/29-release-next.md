@@ -70,9 +70,10 @@ rest of its changes.
   it leaves out on purpose as a fault. They are now delivered under your usual
   interruption mode, attention budget and quiet states, so you may see more of
   them. A calendar that cannot be read no longer holds them back either.
-- **Changed modes apply everywhere at once, and the strategist sees your goals.**
+- **Changed modes apply from the next chat turn, and the strategist sees your goals.**
   A change to the approval, interruption, tool, MCP or capture mode could be
   missed by a login that already had its own observer context, or lost when it
   was made during a context refresh. Chat could then keep running without
-  approvals after you turned them on. The scheduled strategist, which decides on
+  approvals after you turned them on. A turn that is already running keeps the
+  modes it started with. The scheduled strategist, which decides on
   proactive messages, was refused your active goals by mistake; it now reads them.

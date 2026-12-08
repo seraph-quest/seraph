@@ -10,7 +10,7 @@ from src.security.trust_contract import PrincipalType
 
 logger = logging.getLogger(__name__)
 
-_STRATEGIST_SERVICE_ID = "service:strategist"
+STRATEGIST_SERVICE_ID = "service:strategist"
 # The principal ``scheduler.engine._async_job_wrapper`` binds for the ``strategist_tick`` job only.
 _STRATEGIST_PRINCIPAL_ID = "service:scheduler:strategist_tick"
 
@@ -26,7 +26,7 @@ def is_scheduled_strategist(service_id: str) -> bool:
     """
     principal = get_current_trust_principal()
     return (
-        service_id == _STRATEGIST_SERVICE_ID
+        service_id == STRATEGIST_SERVICE_ID
         and principal is not None
         and principal.authenticated
         and not principal.revoked

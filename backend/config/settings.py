@@ -149,6 +149,11 @@ class Settings(BaseSettings):
     # ``native``. The backend then refuses /api and /ws requests that did not
     # arrive through the loopback HTTPS ingress (``https_ingress_required``).
     seraph_host_mode: str = ""
+    # Management-only boot (#1210): the managed launcher sets the typed reason
+    # when the reviewed Cordis runtime is missing (for example ``node_missing``).
+    # Only status, sign-in, settings, the vault and repair then run. It can only
+    # restrict a boot; empty boots the full composition.
+    seraph_management_only: str = ""
     # Built cockpit (``frontend/dist``) the backend serves at ``/`` when set;
     # the native host launcher sets it. Empty serves no frontend.
     seraph_frontend_dist: str = ""

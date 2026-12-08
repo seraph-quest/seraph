@@ -344,3 +344,27 @@ async def test_replaying_the_setup_of_a_disconnected_account_changes_nothing(sou
         row = await db.get(GoogleServiceConnection, created["connection_id"])
         assert row.state == "revoked"
         assert await vault_repository.get(row.vault_secret_key) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", ["capabilities/mail", "calendar"])
+async def test_disconnect_works_in_a_management_only_boot(source, client, service):  # noqa: F811
+    """Without Node most routes answer 503; withdrawing access and removing its files do not."""
+    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.interfaces import interface_gate
+    _runtime, _timestamp, db_factory, root = source
+    await run_mail_source_control(read_request(), answer)
+    if service == "calendar":
+        async with db_factory() as db:
+            (await db.get(GoogleServiceConnection, "connection")).service = "calendar_readonly"
+    # The exemption is by path, so no other method may ever share these two paths.
+    path = f"/api/{service}/connections/{{connection_id}}"
+    assert {method for route in client._transport.app.routes if getattr(route, "path", "") == path
+            for method in route.methods} == {"DELETE"}
+    await interface_gate.attach(cordis_host, bundles=None, management_only="node_missing", audit=False)
+    try:
+        assert (await client.get(f"/api/{service}/connections")).status_code == 503
+        assert await disconnect(client, service=service) == 0
+    finally:
+        interface_gate.detach()
+    assert stored(root) == []

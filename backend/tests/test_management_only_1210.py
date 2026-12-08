@@ -204,20 +204,20 @@ def test_a_ledger_check_still_running_at_the_stop_ends_before_the_lease_is_relea
     import asyncio
     import threading
     from types import SimpleNamespace
-    from src.runtime_plugins.worker import ProviderWorker
+    import src.app as app_module
     from src.workflows.inference_ledger import start_due_full_pass
     from src.workspace.production import runtime_workspace_owner_held
 
     _enable_local_mode(monkeypatch)
     monkeypatch.setattr(settings, "seraph_management_only", CAUSE)
     stopping, held_at_end = threading.Event(), []
-    begin_shutdown = ProviderWorker.begin_shutdown
+    join = app_module.join_tracked_threads
 
-    def observed(worker):
-        begin_shutdown(worker)
-        stopping.set()
+    def observed(**options):
+        stopping.set()  # only the join lets the pass go on: without one it never ends
+        return join(**options)
 
-    monkeypatch.setattr(ProviderWorker, "begin_shutdown", observed)
+    monkeypatch.setattr(app_module, "join_tracked_threads", observed)
 
     async def ledger_pass():
         await asyncio.to_thread(stopping.wait)
@@ -227,9 +227,11 @@ def test_a_ledger_check_still_running_at_the_stop_ends_before_the_lease_is_relea
     try:
         start_due_full_pass(SimpleNamespace(host_root="fixture-1210"),
                             SimpleNamespace(deployment_id="fixture-1210", revision=1), ledger_pass)
-    finally:
         stack.close()
-    assert held_at_end == [True] and not runtime_workspace_owner_held()
+        assert held_at_end == [True] and not runtime_workspace_owner_held()
+    finally:
+        stopping.set()
+        stack.close()
 
 
 @pytest.mark.asyncio

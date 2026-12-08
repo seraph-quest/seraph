@@ -499,7 +499,7 @@ class AdapterGate:
         return refusal
 
     async def record_run(self, job_id: str, reason: str | None = None, recovery: str = "", *,
-                         fault: bool = True) -> None:
+                         fault: bool = True, clears: str | None = None) -> None:
         """Record how an admitted adapter tick ended: ``reason`` is why it could not do its work, None that it did.
 
         A failure inside a running adapter is then as visible as a refusal:
@@ -507,12 +507,18 @@ class AdapterGate:
         run works. It has its own source, so admitting the next tick (which
         clears only refusals) does not hide it. ``fault=False`` is a setup the
         operator has not done: reported as inactive, never as degraded.
+        ``clears`` names the one failure a run disproves when it proves nothing
+        about the others (an analysis tick that completed with no image to analyse).
         """
         if not self.attached:
             return
         try:
             from src.scheduler import job_status
             if reason is None:
+                if clears is not None:
+                    row = await job_status.status_row(job_id)
+                    if row is None or row["reason"] != clears:
+                        return
                 await job_status.clear_source(job_id, RUN_STATUS_SOURCE)
             elif fault:
                 await job_status.record_blocked(job_id, reason, recovery, source=RUN_STATUS_SOURCE)

@@ -392,8 +392,13 @@ async def test_a_failing_screenshot_scan_is_degraded_with_its_fix_until_a_scan_w
     await _core_journeys_pass(client)
     await ingest.run_screenshot_folder_ingest()
     assert await _screenshot_adapter(client) == (False, "active", None)
-    # A scan that can read none of its images did not work either.
-    (folder / "broken.png").write_bytes(b"not an image")
+    # A scan that can open none of its images did not work either.
+    from src.observer import screenshot_folder_source
+
+    async def unreadable(path, root):
+        raise PermissionError("unreadable image")
+    (folder / "locked.png").write_bytes(b"image")
+    monkeypatch.setattr(screenshot_folder_source, "_image_to_observation", unreadable)
     await ingest.run_screenshot_folder_ingest()
     assert await _screenshot_adapter(client) == (True, "degraded", "screenshot_folder_images_rejected")
 
@@ -410,6 +415,8 @@ async def test_a_failing_vision_model_is_degraded_until_a_screenshot_is_analysed
     async def analyze(*, limit, concurrency):
         values = {"scanned": 0, "analyzed": 0, "failed": 0, "skipped": 0, **outcome}
         outcome.clear()  # the next batch finds an empty backlog
+        if values.pop("error", False):
+            raise RuntimeError("database is locked")
         return analysis.ScreenshotFolderAnalysisResult(**values)
 
     async def slots():
@@ -430,6 +437,9 @@ async def test_a_failing_vision_model_is_degraded_until_a_screenshot_is_analysed
     assert await run(scanned=2, failed=2) == failed
     assert await run() == failed  # an empty backlog proves nothing
     assert await run(scanned=2, analyzed=1, failed=1) == (False, "active", None)
+    # An internal error is disproved by any completed run.
+    assert await run(error=True) == (True, "degraded", "screenshot_analysis_error")
+    assert await run() == (False, "active", None)
     # A later domain block is its own transition: it still writes its one Activity entry.
     assert await run(scanned=1, failed=1) == failed
     events = []

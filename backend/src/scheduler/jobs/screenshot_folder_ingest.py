@@ -98,10 +98,12 @@ async def run_screenshot_folder_ingest() -> None:
         return
 
     if result.rejected and not result.ingested and not result.skipped_duplicates:
+        logger.warning("screenshot_folder_ingest: no image could be ingested; first reason: %s",
+                       result.rejected[0].get("reason"))
         await adapter_gate.record_run(
             "screenshot_folder_ingest", "screenshot_folder_images_rejected",
-            "Seraph could not read any image in the screenshot folder. Check that the images are readable PNG or JPEG "
-            "files; the next scan that works clears this.")
+            "Seraph could not open or store any image in the screenshot folder. Check that the files are readable, and "
+            "see the backend log if they are; the next scan that works clears this.")
     else:
         await adapter_gate.record_run("screenshot_folder_ingest")
     outcome = "succeeded"

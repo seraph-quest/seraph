@@ -168,7 +168,7 @@ async def run_screenshot_folder_analysis() -> None:
         await adapter_gate.record_run(
             "screenshot_folder_analysis", "screenshot_analysis_error",
             "The last screenshot analysis stopped on an internal error. See the backend log, and restart Seraph if it "
-            "repeats; the next screenshot that is analysed clears this.")
+            "repeats; the next run that completes clears this.")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
             outcome="failed",
@@ -186,8 +186,11 @@ async def run_screenshot_folder_analysis() -> None:
     elif result.failed > result.source_missing:
         await adapter_gate.record_run(
             "screenshot_folder_analysis", "screenshot_analysis_failed",
-            "The last screenshot analysis failed for every image. Check the vision model in Settings; the next "
-            "screenshot that is analysed clears this.")
+            "No screenshot in the last run could be analysed. Check the vision model in Settings, and see the backend "
+            "log for the reason per image; the next screenshot that is analysed clears this.")
+    elif feeder_iterations:
+        # A completed run disproves an internal error, but says nothing about the model.
+        await adapter_gate.record_run("screenshot_folder_analysis", clears="screenshot_analysis_error")
     outcome = "succeeded"
     if result.failed:
         outcome = "degraded"

@@ -2937,14 +2937,29 @@ class WorkBoardDispatcher:
             expected_revision=queued.get("revision"),
             expected_fencing_token=queued.get("fencing_token") or (queued.get("lease") or {}).get("fencing_token"),
         )
-        result = await self._execute_direct_adapter(
-            child_task,
-            child_attempt,
-            canonical,
-            runtime_seconds=max(1, min(int(runtime_seconds), 180)),
-            admission_only=False,
-            procedure_binding=binding,
-        )
+        try:
+            result = await self._execute_direct_adapter(
+                child_task,
+                child_attempt,
+                canonical,
+                runtime_seconds=max(1, min(int(runtime_seconds), 180)),
+                admission_only=False,
+                procedure_binding=binding,
+            )
+        except Exception as exc:
+            code = _near_known_cost_failure(exc)
+            if code is None:
+                raise
+            # As for a standalone card (#1159): the answer was paid for and not used. Close this step at
+            # the lease it was claimed under, or it stays running and its blocked procedure cannot be closed.
+            lease = claimed.get("lease") if isinstance(claimed.get("lease"), Mapping) else {}
+            current = await self.jobs.get_job(job_id)
+            await self.jobs.transition_job(
+                job_id, "blocked", owner=self.runner_id, fencing_token=int(lease.get("fencing_token") or 0),
+                expected_state="running", expected_revision=int((current or {}).get("revision") or 0), reason=code,
+                result={"memory_status": "no_learning"},
+                result_summary="NEAR TEE answer not adopted; its cost settled from NEAR billing")
+            result = {"job_id": job_id, "status": "blocked", "reason_code": code, "memory_status": "no_learning"}
         latest = await self.jobs.get_job(job_id)
         await self._validate_procedure_child_binding(binding, projection=latest if isinstance(latest, Mapping) else None)
         proof = self._direct_readback(result, latest or {}, job_id)

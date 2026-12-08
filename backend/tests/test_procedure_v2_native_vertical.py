@@ -2426,6 +2426,7 @@ async def test_the_operator_can_close_a_blocked_procedure_run_and_start_a_new_on
     near.finish_reason = "length"
     receipt, stuck, parent = await run()
     assert stuck.status is WorkBoardStatus.blocked and parent["status"] == "blocked", (receipt, stuck, parent)
+    assert stuck.block_reason == "near_tee_output_truncated"  # the card names the real cause
     near.finish_reason = "stop"
     _receipt, _denied, denied_job = await run()
     assert denied_job is None  # the blocked run holds the Goal's only slot

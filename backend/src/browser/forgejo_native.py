@@ -25,7 +25,7 @@ from src.browser.forgejo_issue_title import PROVIDER_VERSION
 from src.browser.task_lane import try_acquire_browser_task_lane
 from src.db import engine
 from src.db.models import ApprovalRequest, ForgejoConnection, Goal, Secret, WorkflowRunState
-from src.integrations.forgejo_controls import original_root, now, utc, writer, credential_payload
+from src.integrations.forgejo_controls import original_root, now, utc, writer, credential_payload, read_consent_active
 from src.tools.filesystem_tool import _read_workspace_text_bounded, _safe_resolve
 from src.vault.crypto import decrypt, encrypt
 from src.vault.repository import secret_binding_digest, vault_repository
@@ -105,21 +105,23 @@ class ForgejoNative:
         self.jobs = durable_job_repository
         self.active = {}
 
-    async def consent(self, owner, *, expected_revision, duration_seconds, read_ack):
-        if read_ack is not True or type(duration_seconds) is not int or not 30 <= duration_seconds <= 900:
-            raise ForgejoError("forgejo_explicit_finite_read_consent_required",status_code=422)
+    async def consent(self, owner, *, expected_revision, read_ack):
+        if read_ack is not True:
+            raise ForgejoError("forgejo_explicit_read_consent_required",status_code=422)
         async with engine.get_session() as db:
-            await writer(db); root = await original_root(db,owner)
+            await writer(db); await original_root(db,owner)
             row = await db.scalar(select(ForgejoConnection).where(
                 ForgejoConnection.owner_principal_id==owner.principal_id))
             if row is None or row.owner_session_id != owner.session_id or row.revision != expected_revision:
                 raise ForgejoError("forgejo_configuration_revision_changed")
-            # A new explicit READ window grants no replay of an old write.
+            if row.state == "revoked":
+                raise ForgejoError("forgejo_connection_revoked_configure_again")
+            # A new explicit READ grant gives no replay of an old write.
             # Old jobs retain their original read revision/deadline; a later
             # recovery is a separate fixed GET-only canonical job.
             row.read_consent_revision += 1
-            row.read_consent_expires_at = min(now()+timedelta(seconds=duration_seconds),
-                utc(root.absolute_expires_at),utc(root.idle_expires_at))
+            row.read_consent_granted_at = now()
+            row.read_consent_expires_at = None
             row.updated_at = now(); db.add(row)
         return await self.service.connection(owner)
 
@@ -163,7 +165,7 @@ class ForgejoNative:
             or row.state=="revoked" or row.revision != authority["connection_revision"]
             or row.credential_binding != authority["vault_binding_digest"]
             or row.read_consent_revision != authority["read_consent_revision"]
-            or row.read_consent_expires_at is None or utc(row.read_consent_expires_at)<=now()):
+            or not read_consent_active(row)):
             raise ForgejoError("forgejo_current_connection_read_consent_required")
         if form_operation(authority["operation"]) and (
             authority.get("form_profile") not in active_profiles(row.reviewed_form_profiles_json)
@@ -324,8 +326,7 @@ class ForgejoNative:
                 ("form_profiles_revision",row.form_profiles_revision),
                 ("form_source_manifest_digest",SOURCE_MANIFEST_DIGEST),("read_consent_revision",row.read_consent_revision))):
                 raise ForgejoError("forgejo_original_form_activation_changed")
-            deadline=min(now()+timedelta(seconds=180 if form_operation(operation) else 120),utc(root.absolute_expires_at),utc(root.idle_expires_at),
-                utc(row.read_consent_expires_at) if row.read_consent_expires_at else now())
+            deadline=min(now()+timedelta(seconds=180 if form_operation(operation) else 120),utc(root.absolute_expires_at),utc(root.idle_expires_at))
             if goal.due_date is not None: deadline=min(deadline,utc(goal.due_date))
             if original_deadline is not None:deadline=min(deadline,original_deadline)
             authority={"principal":owner.principal_id,"owner_kind":"user","session_id":owner.session_id,

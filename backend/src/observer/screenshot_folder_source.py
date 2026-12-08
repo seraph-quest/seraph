@@ -58,6 +58,8 @@ class ScreenshotFolderAnalysisResult:
     analyzed: int
     failed: int
     skipped: int
+    # Of ``failed``: the image was deleted before its analysis, which says nothing about the model.
+    source_missing: int = 0
 
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
@@ -242,8 +244,10 @@ async def analyze_pending_screenshot_folder_observations(
     )
 
     semaphore = asyncio.Semaphore(worker_limit)
+    source_missing = 0
 
     async def analyze_one(observation: ScreenObservation) -> tuple[bool, bool, bool]:
+        nonlocal source_missing
         details = _observation_details(observation)
         artifacts = _capture_artifacts_from_details(details)
         if not artifacts:
@@ -256,6 +260,7 @@ async def analyze_pending_screenshot_folder_observations(
         try:
             if not image_path.is_file():
                 status_override = "source_missing"
+                source_missing += 1
                 raise ScreenshotFolderImageError("image file not found")
             async with semaphore:
                 logger.info("screenshot_folder_analysis: analyzing %s", image_path.name)
@@ -304,7 +309,8 @@ async def analyze_pending_screenshot_folder_observations(
     failed = sum(1 for item in results if item[1])
     skipped = sum(1 for item in results if item[2])
 
-    return ScreenshotFolderAnalysisResult(scanned=len(observations), analyzed=analyzed, failed=failed, skipped=skipped)
+    return ScreenshotFolderAnalysisResult(scanned=len(observations), analyzed=analyzed, failed=failed, skipped=skipped,
+                                          source_missing=source_missing)
 
 
 def _is_blocked_analysis_error(error: BaseException) -> bool:

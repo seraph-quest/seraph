@@ -14,6 +14,7 @@ from src.audit.runtime import log_integration_event
 from src.db.engine import get_session
 from src.db.models import Secret
 from src.vault.crypto import encrypt, decrypt
+from src.vault.refs import revoke_secret_refs
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,14 @@ class VaultRepository:
             if secret is None:
                 return None
             return SecretSnapshot(decrypt(secret.encrypted_value), secret_binding_digest(secret), secret_identity(secret))
+
+    async def current_binding(self, key: str, *, owner_principal_id: str) -> str | None:
+        """The stored secret's binding digest without decrypting it; None once revoked or deleted."""
+        async with get_session() as db:
+            secret = (await db.execute(select(Secret).where(Secret.key == key,
+                Secret.owner_principal_id == owner_principal_id,
+                Secret.revoked_at.is_(None)))).scalars().first()
+            return None if secret is None else secret_binding_digest(secret)
 
     async def bounded_snapshot(self, key: str, *, owner_principal_id: str) -> SecretSnapshot | None:
         """Single owner/name lookup; oversized ciphertext never reaches Python."""
@@ -129,6 +138,8 @@ class VaultRepository:
                     await db.flush()
                     logger.info("Vault: stored new secret '%s'", key)
 
+            if action == "updated":
+                revoke_secret_refs(key, owner_principal_id=owner_principal_id)
             await _log_vault_event(
                 "succeeded",
                 "store",
@@ -286,6 +297,7 @@ class VaultRepository:
                 await db.delete(secret)
                 logger.info("Vault: deleted secret '%s'", key)
 
+            revoke_secret_refs(key, owner_principal_id=owner_principal_id)
             await _log_vault_event("succeeded", "delete", deleted=True)
             return True
         except Exception as exc:

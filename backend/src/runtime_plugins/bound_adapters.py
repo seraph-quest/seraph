@@ -14,13 +14,14 @@ The governed job (#1018) is the outer fence; the owner's own job and callbacks a
 the inner one. The child receives only the job reference. Python seals digests,
 never mail or event text: plaintext reaches the Python caller once, in memory, and
 Gmail's only plaintext at rest stays the owner's existing encrypted control
-artifact, purged for Cordis reads on consent revocation, expiry or a 24 h TTL.
+artifact, purged for Cordis reads once their consent is revoked (which Disconnect
+does too) or the login that owns them has ended. No retention clock (#1400).
 Every item is labelled external and untrusted; nothing in it carries authority.
 """
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -36,7 +37,6 @@ SEND_OPERATION = "gmail.send_reviewed_reply"
 SEND_ROUTE_SCOPE = "mail_reply_cordis_execute_route"
 # Failures after this invocation claimed the send-once intent: the message may have gone.
 SEND_IN_DOUBT = frozenset({"mail_reply_send_in_doubt", "native_adapter_send_unverified"})
-RESULT_TTL = timedelta(hours=24)
 MAX_RESULT_BYTES = 64 * 1024
 _TEXT_FIELDS = ("summary", "location", "description", "attendees")
 
@@ -483,9 +483,13 @@ def inner_job_id(run_identity: str, owner_principal_id: str, operator_session_id
                              request_uuid="cordis:" + run_identity, request_digest="").job_id
 
 
-async def purge_cordis_mail_results(*, owner=None, consent_id: str | None = None, now: datetime | None = None) -> int:
+async def purge_cordis_mail_results(*, owner=None, consent_id: str | None = None) -> int:
     """Delete the encrypted owner artifacts of Cordis-originated Gmail reads once their
-    consent is revoked or expired, or after the TTL, whatever the read's outcome.
+    consent is revoked or gone, or the owning login has ended, whatever the read's outcome.
+
+    The elapsed time of a read or a consent never purges anything (#1400). A
+    login that ended counts because nobody can read, revoke or disconnect its
+    results any more, so nothing else would ever remove them.
 
     The inner control job id is derived from the governed run, so a read that
     failed after the owner published its artifact is purged too. Each purge is an
@@ -495,10 +499,10 @@ async def purge_cordis_mail_results(*, owner=None, consent_id: str | None = None
     from sqlalchemy import func, select, update
     from src.api.mail import _cleanup_mail_artifacts
     from src.db.engine import get_session
-    from src.db.models import AuditEvent, MailReadConsent, WorkflowRunState
+    from src.db.models import AuditEvent, MailReadConsent, OperatorSession, WorkflowRunState
     from src.work_board.contracts import WorkBoardOwner
     from .governed_services import GOVERNED_JOB_KIND
-    observed = now or datetime.now(timezone.utc)
+    observed = datetime.now(timezone.utc)
     context_json = func.iif(func.json_valid(WorkflowRunState.checkpoint_context_json),
                             WorkflowRunState.checkpoint_context_json, "{}")
     purge_json = func.iif(func.json_valid(AuditEvent.details_json), AuditEvent.details_json, "{}")
@@ -529,10 +533,9 @@ async def purge_cordis_mail_results(*, owner=None, consent_id: str | None = None
                     continue
                 arguments = candidate["arguments"]
                 consent = await db.get(MailReadConsent, arguments["mail_consent_id"])
-                started = run.started_at.replace(tzinfo=run.started_at.tzinfo or timezone.utc)
-                expired = (consent is None or consent.state != "active"
-                           or consent.expires_at.replace(tzinfo=consent.expires_at.tzinfo or timezone.utc) <= observed)
-                if consent_id == arguments["mail_consent_id"] or expired or observed - started >= RESULT_TTL:
+                login = await db.get(OperatorSession, run.operator_session_id)
+                if (consent_id == arguments["mail_consent_id"] or consent is None or consent.state == "revoked"
+                        or _login_ended(login, observed)):
                     due.append((run.run_identity, run.owner_principal_id, run.operator_session_id,
                                 inner_job_id(run.run_identity, run.owner_principal_id, run.operator_session_id,
                                              arguments["connection_ref"])))
@@ -562,6 +565,13 @@ async def purge_cordis_mail_results(*, owner=None, consent_id: str | None = None
     return purged
 
 
+def _login_ended(login, observed: datetime) -> bool:
+    """Whether a login session can never authenticate again (logout, or its own session lifetime)."""
+    return (login is None or login.revoked_at is not None or login.is_bearer_tombstone
+            or any(end.replace(tzinfo=end.tzinfo or timezone.utc) <= observed
+                   for end in (login.idle_expires_at, login.absolute_expires_at)))
+
+
 async def _audit_purge(db, job_id: str, inner: str, observed: datetime) -> None:
     from src.db.models import AuditEvent
     db.add(AuditEvent(session_id=None, actor="runtime", event_type=PURGED_EVENT,
@@ -571,7 +581,7 @@ async def _audit_purge(db, job_id: str, inner: str, observed: datetime) -> None:
 
 
 async def run_cordis_mail_retention() -> None:
-    """Scheduler entry: periodic retention, so an idle server never keeps bodies past the TTL."""
+    """Scheduler entry: periodic retention, so a purge that failed or a login that ended is picked up on an idle server."""
     # An untaken in-memory handoff must not outlive its TTL just because no
     # later adapter call or caller came along to expire it.
     _expire_handoff()
@@ -579,3 +589,9 @@ async def run_cordis_mail_retention() -> None:
         await purge_cordis_mail_results()
     except Exception:
         logger.warning("Cordis mail result retention sweep failed", exc_info=True)
+    # The same event for secret references: a login that ended on an idle server.
+    from src.auth.service import drop_ended_login_secret_refs
+    try:
+        await drop_ended_login_secret_refs()
+    except Exception:
+        logger.warning("Secret reference sweep failed", exc_info=True)

@@ -37,29 +37,61 @@ BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "bu
 DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.sh -e prod up -d --build."
 
 
-def cordis_recovery(state: str, reason: str | None) -> str | None:
-    """The exact operator fix for a host that is not ready; never a fallback."""
+# The build accepts only this npm; a Node that bundles another one cannot build the package.
+_NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
+_NPM_CI = "npm ci --prefix runtime/cordis --ignore-scripts"
+# npm looks `node` up on PATH, so CORDIS_NODE_PATH alone does not reach it.
+_ON_PATH = "with your Node's directory first on PATH"
+
+
+def cordis_recovery(state: str, reason: str | None, *, management_only: bool = False) -> str | None:
+    """The exact operator fix for a host that is not ready; never a fallback.
+
+    It names the commands of the launcher this backend runs under: the native
+    production host (#1138), or the dev stack with the Docker equivalent.
+    ``management_only`` (#1210) leaves Docker out: Compose never boots that way.
+    A running backend must be stopped first: ``up`` leaves it as it is.
+    """
     if state == "ready":
         return None
-    return f"{_local_recovery(state, reason)} {DOCKER_RECOVERY}"
+    from config.settings import settings
+    native = settings.seraph_host_mode.strip().lower() == "native"
+    manage = "./manage.sh -e prod" if native else "./manage.sh -e dev"
+    restart = ("./manage.sh -e prod host down and ./manage.sh -e prod host up (or restart your systemd unit)" if native
+               else "./manage.sh -e dev local down and ./manage.sh -e dev local up")
+    fix = _recovery_steps(state, reason, native=native, manage=manage, restart=restart)
+    return fix if native or management_only else f"{fix} {DOCKER_RECOVERY}"
 
 
-def _local_recovery(state: str, reason: str | None) -> str:
-    if reason in NODE_REASONS:
-        return ("Install Node 22.12+ or 24.x and set CORDIS_NODE_PATH to it (or put it first on PATH), "
-                "then run ./manage.sh -e dev cordis build and restart with ./manage.sh -e dev local up.")
-    if reason == "build_dependencies_missing":
-        return ("Run npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0), then restart with "
-                "./manage.sh -e dev local up, which builds the package.")
-    if reason in BUILD_REASONS:
-        return "Run ./manage.sh -e dev cordis build, then restart with ./manage.sh -e dev local up."
+def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str, restart: str) -> str:
+    if reason in NODE_REASONS or reason in BUILD_REASONS or reason == "build_dependencies_missing":
+        steps = []
+        # A changed pin needs the locked dependencies again: no build installs them.
+        install = reason not in BUILD_REASONS or reason == "package_pin_mismatch"
+        if reason in NODE_REASONS:
+            steps.append(_NODE_FIX.format(env=".env.prod" if native else ".env.dev (or put it first on PATH)"))
+        if install and not native:
+            steps.append(f"{_ON_PATH} run {_NPM_CI}")
+        if native:
+            # `host build` refuses while the backend runs.
+            text = ", ".join(("stop the backend (./manage.sh -e prod host down, or your systemd unit)", *steps,
+                              f"{_ON_PATH} (npm 11.8.0) run {_NPM_CI + ' and ' if install else ''}"
+                              "./manage.sh -e prod host build"))
+            text += ", then start it again."
+        else:
+            if reason in BUILD_REASONS:
+                # This command reads no env file, so it does not know CORDIS_NODE_PATH.
+                steps.append("run ./manage.sh -e dev cordis build (npm 11.8.0; add --node with your CORDIS_NODE_PATH "
+                             "if you set one)")
+            # Otherwise `local up` builds the package itself, with the configured Node.
+            text = ", ".join(steps) + f", then restart with {restart}."
+        return text[0].upper() + text[1:]
     if reason == PROVIDER_HANDSHAKE_DEFERRED:
         return ("An in-process maintenance step is running; this runtime starts again through the normal "
-                "start path when the step resumes successfully. If the step failed, restart with "
-                "./manage.sh -e dev local up.")
+                f"start path when the step resumes successfully. If the step failed, restart with {restart}.")
     if state == "cleanup_unknown":
-        return "Reconcile the unknown Cordis cleanup, then restart with ./manage.sh -e dev local up."
-    return "Restart with ./manage.sh -e dev local up; if it stays blocked run ./manage.sh -e dev cordis probe."
+        return f"Reconcile the unknown Cordis cleanup, then restart with {restart}."
+    return f"Restart with {restart}; if it stays blocked run {manage} cordis probe."
 
 
 class HostBlocked(RuntimeError):
@@ -182,6 +214,12 @@ class CordisHost:
                 # Typed per-call storage contention; these never fence the boot.
                 "transient_failures": getattr(self.service_dispatch, "transient_failures", 0),
                 "last_transient_reason": getattr(self.service_dispatch, "last_transient_reason", None)}
+
+    def decline(self, reason: str | None) -> None:
+        """Report why a management-only boot (#1210) never starts the child; ``None`` ends that boot."""
+        if self.process is not None and not self._reaped:
+            raise HostBlocked("resource ownership conflict")
+        self.state, self.reason = ("stopped", "not_started") if reason is None else ("blocked", reason)
 
     def _task(self, name: str, coroutine: Any) -> asyncio.Task[Any]:
         if name in self._tasks:

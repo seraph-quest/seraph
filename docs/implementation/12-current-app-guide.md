@@ -717,8 +717,9 @@ receipt that never relaxes anything) reaches the Python caller once, in memory.
 Gmail's only plaintext at rest is the owner's existing encrypted control
 artifact under `artifacts/mail/private/`, which no Cordis capability can read;
 for Cordis-originated reads, whatever their outcome (the owner job id is derived
-from the governed run), it is deleted when the consent is revoked or expires, or
-after 24 hours: in the revoke route, at each adapter admission (this owner), at
+from the governed run), it is deleted when the consent is revoked, when Gmail is
+disconnected or when the login that owns it has ended, never because of its age
+(#1400): in the revoke route, at each adapter admission (this owner), at
 startup and every 15 minutes (`cordis_mail_retention`), each purge audited as
 `cordis_adapter_result_purged`. The sweep selects only terminal Cordis Gmail reads
 with no purge audit and pages through all of them, so newer runs never starve an
@@ -1727,8 +1728,8 @@ the new rows, so the step is forward-only.
 composition API can move them, but `run_boot_cutover` skips them
 (`cutover.OPERATOR_ONLY_DOMAINS`): a boot never cuts them over, completes or
 refreshes them. An automatic cutover would let a later boot with a crashed or
-stale Cordis child close the cockpit; that waits for the #1210 management-only
-fallback.
+stale Cordis child close the cockpit. The #1210 management-only start
+covers a runtime that is missing at start, not a child lost later, so the rule stays.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
 `node`) records where a domain's implementation runs. `init_db` adds it to an
@@ -1843,12 +1844,49 @@ interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
-**Not yet built:** automatic interface cutover (after the #1210
-management-only fallback); Node does not spawn the worker (#1210); uvicorn still builds
+**Not yet built:** automatic interface cutover; Node does not spawn the worker (#1210); uvicorn still builds
 `create_app` and runs the lifespan, which still starts the home projection and
 loads profile settings whatever the profile (#1211); a lost Cordis child closes
 an idle open WebSocket only at its next client message (no timer, no child-exit
 signal yet); and the Cordis child still composes every plugin under `headless`.
+
+### Management-only start (#1210)
+
+Seraph's agent work needs the reviewed Cordis runtime: a supported Node and the
+built `runtime/cordis` package. `./manage.sh -e dev local up` and
+`./manage.sh -e prod host up|run` check both before they start the backend
+(`cordis status`; only `local up` also tries a build). If the check names a reason,
+the launcher prints it with the fix and sets `SERAPH_MANAGEMENT_ONLY=<reason>`. It
+always sets that variable itself, so an env file cannot. Compose pins it empty:
+the image carries its own runtime. A check that could not run, or a Node that
+only answered slowly (`node_probe_unresponsive`), starts Seraph in full.
+
+| In a management-only boot | Behaviour |
+| --- | --- |
+| Sign-in, `/health`, `/api/runtime/status`, composition and maintenance, consent withdrawal | work |
+| `/api/settings/*`, `/api/user/*`, `/api/vault/*` | work, with no provider key |
+| The settings routes that run work (`management_only.SETTINGS_WORK_ROUTES`: canary, embedding reindex, manual report, test email, onboarding starter) | typed 503 |
+| Every other HTTP route | typed 503 `management_only_<reason>`, `recovery_action: restore_cordis_runtime` |
+| WebSockets | accepted, then closed with 1013 `interface_blocked` |
+| Scheduled work, dispatch, capability seams, observer and channel adapters, the Cordis child | never started |
+| Retention jobs (`RETENTION_JOBS`) | run |
+| Screen daemon and stdio proxy | not started by the launcher |
+
+It is not the legacy composition (#1026 D3). Owner rows are not changed, and a
+domain rolled back to the legacy owner does not run until the next full start. No
+refresh or owner transition opens a blocked domain in this boot. The mode is
+decided once at start and ends with a restart once the runtime is there.
+
+The cockpit shows one banner with the reason and the fix. It cannot be dismissed;
+Reload checks again after a restart. `local status` and `host status` print the
+mode. When `local up` finds no Node, the cockpit's dev server cannot start either:
+the backend then keeps running and the launcher says so. The native host serves the
+built cockpit itself, so it needs no Node for that.
+
+**Not yet built (#1210):** the Node bootstrap entry that spawns the Python worker,
+its `process.env` allowlist, its PID 1 and signal handling, the Docker entry, the
+profile-scoped child composition and the Linux host receipts. A Cordis child lost
+after a full start keeps its per-domain blocks; it does not become management-only.
 
 ### Browser capability seam (#1327)
 
@@ -2105,13 +2143,15 @@ Deliberately not gated, though owned by the domain:
   Skipping them would silently widen tool and MCP policy to `full` and
   approvals to `high_risk`, so they always run.
 
-**Not yet built:** the Gmail and Calendar watchers (governed mail watches and
-the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
-executors stay with the scheduler. Each governed Gmail watch occurrence is
+**Watchers and run failures.** The Gmail and Calendar watchers (governed mail
+watches and the `calendar_scan` job) are by design not adapters of
+`seraph.channels.v1`; their executors stay with the scheduler. Each governed Gmail watch occurrence is
 admitted by the #1333 mail seam and each governed due-event observation by the
 #1334 calendar seam, inside the transaction that reserves and claims the
-occurrence (#1367, #1385; see the seam sections). A failure inside a running adapter (for example a scan error)
-is recorded by its job, not yet reported in `adapter_runtime`. Audio observer
+occurrence (#1367, #1385; see the seam sections). A screenshot-folder scan that fails or can open or store no
+image, or an analysis run in which no image could be analysed, reports that adapter
+`degraded` in `adapter_runtime` with its fix until a later scan works or a screenshot
+is analysed (`AdapterGate.record_run`); a missing folder reports it `inactive`. Audio observer
 adapters do not exist yet.
 
 ### Documents capability seam (#1330)
@@ -2380,7 +2420,10 @@ container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
 Ubuntu's AppArmor user-namespace restriction; the remedy names the
 `bwrap-userns-restrict` profile), `openat2_unavailable`, `probe_failed`,
-`probe_mismatch` and `runtime_root_unsafe`. The backend logs the macOS,
+`probe_mismatch`, `runtime_root_unsafe` and `python_build_unsupported` (the
+Python build lacks functions the sandbox needs, as some uv-managed Linux
+builds do; rebuild `backend/.venv` with a system or python.org Python 3.12).
+The backend logs the macOS,
 Windows and container cases once at startup. A launch is also blocked with
 `workspace_view_unsafe:<reason>` when:
 - a top-level symlink points outside the workspace;
@@ -2754,7 +2797,7 @@ not repository work. Not this seam, so nothing is gated twice:
   follow-through transport (`request_repo_publication`) and re-reads its
   project-source item (`project_source_publication_binding`);
 - MCP GitHub servers are external adapters (`seraph.external-adapters.v1`);
-- the GitHub connection (`/api/capabilities/github/connection*`), its finite
+- the GitHub connection (`/api/capabilities/github/connection*`), its
   consent and revocation never contact GitHub and stay with trust and
   connections;
 - Seraph has no GitHub webhook receiver and no GitHub sync service.
@@ -3155,8 +3198,11 @@ the operator until one is (Slack is #1310).
   through the plain, never-gated revoke, so it works after an upgrade changed
   the manifest.
 - **Nothing hidden in a payload:** payload strings pass an allowlist
-  (`sender._visible_text`), else `connector_draft_invalid`. Allowed: letters,
-  numbers, punctuation and symbols, the plain space, tab, line feed and CR LF;
+  (`sender._text_refusal`), else `connector_draft_invalid`, or the more exact
+  `connector_draft_carriage_return`, `connector_draft_not_normalized` or
+  `connector_draft_look_alike`. Allowed: letters,
+  numbers, punctuation and symbols, the plain space, tab and line feed (no
+  carriage return), in NFC form only;
   combining marks only right after a letter or number, at most two in a row;
   U+FE0E/FE0F only right after a pictographic character, and U+FE0F after 0-9,
   `#` or `*` only when the keycap U+20E3 follows; the zero-width joiner only
@@ -3168,9 +3214,22 @@ the operator until one is (Slack is #1310).
   U+2D7F, U+1D159, the Hangul fillers, U+2800, controls and format
   characters, and a space or tab at the end of a line. Python has no
   Extended_Pictographic property, so a small documented range table stands
-  in for it. Known residual, about one bit per visible emoji: an optional
-  joiner between two emoji that do not form one glyph, and a redundant
-  U+FE0F after an emoji that already shows as emoji.
+  in for it. Look-alike letters are refused too (#1423): a word that mixes
+  Latin with Cyrillic, Armenian, Cherokee, Lisu, Canadian syllabics, Tifinagh
+  or Osage letters or with Greek look-alikes; a word of only look-alikes from
+  one of these scripts when no other word of that field shows the script is in
+  use (so a one-word message such as "Ура!" is refused); Roman numeral
+  characters, ligatures, mathematical alphanumerics and Latin look-alikes such
+  as U+0251, U+0261, U+0269 and U+01C3, so text in the few Latin spellings that
+  use those letters (Kabiye, Khoisan clicks) cannot be sent; and Coptic and
+  other historic scripts altogether.
+  Units such as kΩ and μm pass. Known residual, about 2 to 2.6
+  bits per visible emoji: after a pictograph with no variation sequence, no
+  selector, U+FE0E and U+FE0F look the same (about 1.6 bits), and an optional
+  joiner between two emoji that do not form one glyph adds about one. Also a
+  look-alike word in a text that really uses that script, characters that
+  only resemble each other (l, I and 1; the micro sign and mu; dashes; quotes;
+  full-width letters), and look-alikes outside the tables in the code.
   Address-like payload field names (`recipient`, `to`, `cc`, `bcc`, `email`,
   `user`, `thread`, any `*_id`) must be declared targets, which a manifest
   cannot do, so they are refused.
@@ -3447,7 +3506,7 @@ same Node: when the package is missing or stale it runs `cordis build`; like the
 frontend it never installs dependencies, so a fresh checkout first runs
 `npm ci --prefix runtime/cordis --ignore-scripts`. Otherwise it prints the
 blocked reason (`build_dependencies_missing`, `node_unsupported`, ...) and the
-exact fix while core startup continues. The host's `node --version` probe
+exact fix, and starts the backend [management-only](#management-only-start-1210). The host's `node --version` probe
 runs as an asyncio child, so the backend keeps serving while it runs, and
 shutdown kills and reaps it. It has no short limit, so a slow first run (macOS
 checking a new Node binary) never reads as unsupported; only a probe still
@@ -4472,7 +4531,11 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   owner lease), and while `frontend/.env*` files other than `*.example` exist,
   since Vite would build their values into the cockpit. It installs into this checkout's `backend/.venv` without dev
   dependencies, so use a separate checkout for production rather than a
-  development one.
+  development one. On Linux, create that environment with a system or
+  python.org Python 3.12 first
+  (`uv venv --python-preference only-system --python 3.12 backend/.venv`);
+  `host build` then keeps it. Some Python builds that uv downloads lack
+  functions the agent-command sandbox needs (`python_build_unsupported`).
 - **One process.** uvicorn with `src.app:create_app` on `127.0.0.1` and
   `PROD_HOST_BACKEND_PORT` (default 8003): one worker, no reload,
   `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not
@@ -5765,7 +5828,7 @@ operator explicitly selects another backend.
 
 The bounded tested-publication profile implements the accepted
 [tested repair publication](./decisions/009-tested-repository-publication.md)
-and [finite GitHub consent](./decisions/011-finite-github-connection-consent.md)
+and [GitHub connection consent](./decisions/011-finite-github-connection-consent.md)
 targets. Its selected `repo-python-pytest-publication-v1` profile reports the
 recorded successful preflight from `ok=true`; a `ready` label alone cannot
 establish that proof. Preparation does not approve local host execution, and
@@ -7859,4 +7922,4 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
-In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant a finite read window, and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation/expiry, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.

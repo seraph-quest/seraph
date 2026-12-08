@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from fastmcp import FastMCP
 
-mcp = FastMCP("http-request", host="0.0.0.0", port=9200)
+mcp = FastMCP("http-request")
 
 _BLOCKED_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "[::1]"}
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -143,4 +143,4 @@ def http_request(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    mcp.run(transport="streamable-http", host="0.0.0.0", port=9200)

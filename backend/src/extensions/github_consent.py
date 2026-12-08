@@ -1,7 +1,12 @@
-"""Finite GitHub authority on the existing connection row; no grant store."""
+"""Exact GitHub authority on the existing connection row; no grant store.
+
+Consent has no expiry (#1400). It ends when the operator stops it, or when the
+connection, its revision, repository, actions or credential changes, or with
+the login it was given in.
+"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -22,7 +27,6 @@ PUBLICATION_ACTIONS = frozenset({"github_git_objects_write", "github_new_branch_
 class GitHubConsentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     acknowledged: Literal[True]
-    duration_seconds: int = Field(ge=60, le=3600)
     actions: list[GitHubAction] = Field(min_length=1, max_length=5)
 
     @field_validator("acknowledged", mode="before")
@@ -47,7 +51,7 @@ def deny(code):
 
 def utc(value):
     if not isinstance(value, datetime):
-        deny("github_consent_expiry_invalid")
+        deny("github_consent_metadata_invalid")
     return value.replace(tzinfo=value.tzinfo or timezone.utc).astimezone(timezone.utc)
 
 
@@ -76,22 +80,18 @@ def decoded_actions(row):
 
 
 def payload(row, vault_binding_digest):
-    return {"schema": "seraph.github-connection-consent.v1", "consent_id": row.consent_id,
+    return {"schema": "seraph.github-connection-consent.v2", "consent_id": row.consent_id,
         "principal": row.owner_principal_id, "root": row.consent_owner_session_id,
         "connection_id": row.id, "connection_revision": row.consent_connection_revision,
         "repository": row.repository, "vault_binding_digest": vault_binding_digest,
-        "actions": decoded_actions(row), "issued_at": utc(row.consent_issued_at).isoformat(),
-        "expires_at": utc(row.consent_expires_at).isoformat()}
+        "actions": decoded_actions(row), "issued_at": utc(row.consent_issued_at).isoformat()}
 
 
 def issuance(row, operator, request, vault_binding_digest, revision):
     now = datetime.now(timezone.utc)
-    expiry = min(now + timedelta(seconds=request.duration_seconds), utc(operator.absolute_expires_at), utc(operator.idle_expires_at))
-    if expiry <= now:
-        deny("owner_session_invalid")
     fields = {"consent_id": str(uuid.uuid4()), "consent_owner_session_id": operator.session_id,
         "consent_actions_json": json.dumps(request.actions), "consent_issued_at": now,
-        "consent_expires_at": expiry, "consent_connection_revision": revision,
+        "consent_expires_at": None, "consent_connection_revision": revision,
         "consent_revoked_at": None}
     # Caller writes this exact binding and its connection CAS atomically.
     from types import SimpleNamespace
@@ -102,7 +102,7 @@ def issuance(row, operator, request, vault_binding_digest, revision):
 
 
 async def require_consent(row, *, principal, root, repository, revision, required_actions, binding=None, snapshot=None):
-    operator = await live_operator(principal, root)
+    await live_operator(principal, root)
     if row is None or row.owner_principal_id != principal or row.repository != repository or row.revision != revision:
         deny("github_consent_binding_changed")
     if row.mode != "active" or not row.consent_id:
@@ -113,10 +113,9 @@ async def require_consent(row, *, principal, root, repository, revision, require
         deny("github_consent_revoked")
     if type(row.consent_connection_revision) is not int or row.consent_connection_revision != revision:
         deny("github_consent_revision_changed")
-    now = datetime.now(timezone.utc)
-    issued, expiry = utc(row.consent_issued_at), utc(row.consent_expires_at)
-    if issued > now or expiry <= now or not 0 < (expiry-issued).total_seconds() <= 3600 or expiry > utc(operator.absolute_expires_at):
-        deny("github_consent_expired")
+    if row.consent_expires_at is not None:
+        # Given for a limited time before #1400: it never becomes open-ended by itself.
+        deny("github_consent_renewal_required")
     actions = decoded_actions(row)
     if not required_actions or not set(required_actions) <= ACTIONS or not set(required_actions) <= set(actions):
         deny("github_consent_action_denied")
@@ -129,7 +128,7 @@ async def require_consent(row, *, principal, root, repository, revision, require
         "owner_principal_id": principal,
         "consent_root_id": root, "connection_id": row.id, "connection_revision": revision,
         "repository": repository, "consent_actions_digest": digest(actions),
-        "consent_expires_at": expiry.isoformat(), "vault_binding_digest": snapshot.binding_digest}
+        "vault_binding_digest": snapshot.binding_digest}
     if binding is not None and canonical != binding:
         deny("github_consent_binding_changed")
     return canonical
@@ -158,12 +157,12 @@ def mutation_action(repository, method, path, body):
 
 
 async def projection(row, root):
-    value = {"state": "needs_consent", "expires_at": None, "actions": [], "root_bound": False,
+    value = {"state": "needs_consent", "actions": [], "root_bound": False,
         "credential_is_consent": False}
     if row is None or not row.consent_id:
         return value
     try:
-        value.update(expires_at=utc(row.consent_expires_at).isoformat(), actions=decoded_actions(row), root_bound=row.consent_owner_session_id == root)
+        value.update(actions=decoded_actions(row), root_bound=row.consent_owner_session_id == root)
         await require_consent(row, principal=row.owner_principal_id, root=root,
             repository=row.repository, revision=row.revision, required_actions=value["actions"])
         value["state"] = "active"

@@ -104,7 +104,7 @@ POSTURE_CHANGED = "process_isolation_posture_changed"
 HOST_REASONS = frozenset({
     "platform_unsupported", "bwrap_missing", "bwrap_unsupported", "openat2_unavailable", "userns_denied",
     "probe_failed", "probe_mismatch", "runtime_root_unsafe", "container_unsupported", "agent_network_unavailable",
-    "namespace_limit_reached",
+    "namespace_limit_reached", "python_build_unsupported",
 })
 CONTAINER_REMEDY = ("run Seraph on the host for agent commands (production: ./manage.sh -e prod host up; "
                     "development: ./manage.sh -e dev local up); running them inside a container is tracked in #1135")
@@ -113,6 +113,9 @@ _REMEDIES = {
     "bwrap_missing": "install bubblewrap (apt install bubblewrap)",
     "bwrap_unsupported": "install bubblewrap 0.8 or newer (fd binds, --disable-userns, --perms)",
     "openat2_unavailable": "the kernel must provide openat2 (Linux 5.6 or newer)",
+    "python_build_unsupported": ("this Python build lacks functions the command sandbox needs (some uv-managed Linux "
+                                 "builds do); rebuild backend/.venv with a system or python.org Python 3.12 (the README "
+                                 "quick start has the command) and restart Seraph"),
     "userns_denied": ("allow unprivileged user namespaces for bwrap: on Ubuntu install the bwrap-userns-restrict "
                       "AppArmor profile or set kernel.apparmor_restrict_unprivileged_userns=0"),
     "probe_failed": "the sandbox self-test did not complete; check that bwrap runs for this user",
@@ -383,6 +386,17 @@ def synthetic_levels(protected: Iterable[str]) -> frozenset[str]:
 
 def _strictest(*accesses: str) -> str:
     return max(accesses, key=_ACCESS_RANK.__getitem__)
+
+
+def missing_python_functions() -> tuple[str, ...]:
+    """The Linux functions the sandbox calls that this interpreter was built without.
+
+    CPython leaves them out when the build machine's libc or kernel headers
+    were too old; the running kernel does not matter. ``os.memfd_create`` is
+    not listed: ``_anonymous_file`` works without it.
+    """
+    needed = ((os, "pidfd_open"), (signal, "pidfd_send_signal"), (os, "setns"))
+    return tuple(f"{module.__name__}.{name}" for module, name in needed if not hasattr(module, name))
 
 
 def _anonymous_file() -> int:
@@ -758,7 +772,23 @@ except OSError:
     os._exit(127)
 """
 
-PROBE_SOURCE = r"""
+# The kernel's own answer on one interface's IPv6 (#1418). A refused connect
+# cannot prove it: with IPv6 on, a link-local connect also fails while the
+# address is still in duplicate-address detection. "off" also covers a kernel
+# without IPv6, which has no IPv6 sysctls at all.
+IPV6_STATE_SOURCE = r"""
+import os
+def ipv6_state(interface):
+    if not os.path.exists("/proc/sys/net/ipv6"):
+        return "off"
+    try:
+        with open("/proc/sys/net/ipv6/conf/%s/disable_ipv6" % interface) as handle:
+            return "off" if handle.read().strip() == "1" else "on"
+    except OSError:
+        return "unknown"
+"""
+
+PROBE_SOURCE = IPV6_STATE_SOURCE + r"""
 import errno, fcntl, json, os, socket, struct, sys
 checks = json.loads(sys.argv[1])
 def interface_up(name):
@@ -821,6 +851,7 @@ print(json.dumps({
     "host_abstract_socket": abstract_connect(checks["abstract"]),
     "blocked": sorted(set(blocked_connect(address) for address in checks["blocked"])),
     "ipv6": ipv6_connect(checks["ipv6_interface"]) if checks["ipv6_interface"] else "skipped",
+    "ipv6_state": ipv6_state(checks["ipv6_interface"]) if checks["ipv6_interface"] else "skipped",
     "visible": [path for path in checks["hidden"] if os.path.lexists(path)],
     "nested_userns": nested,
     "pid1": os.path.basename(init),
@@ -1941,6 +1972,9 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
         return _unavailable("bwrap_unsupported", in_container=container)
     if not openat2_available():
         return _unavailable("openat2_unavailable", in_container=container)
+    missing = missing_python_functions()
+    if missing:
+        return _unavailable("python_build_unsupported:" + ",".join(missing), in_container=container)
     hidden = sorted(str(Path(os.path.normpath(path))) for path in hidden_paths)
     egress = egress_dependencies()
     key = (_file_sha256(Path(bwrap_path)), runtime.identity, str(runtime.interpreter), tuple(hidden), container,
@@ -2014,7 +2048,8 @@ def _probe_matches(result: object, candidate: ProcessIsolationPosture, *, joined
     expected = {"visible": [], "nested_userns": "denied", "pid1": "bwrap", "rw": "ok", "ro": errno.EROFS,
                 "denied": errno.EACCES, "level": errno.EROFS, "host_abstract_socket": "ECONNREFUSED",
                 "interfaces_up": interfaces_up(egress), "blocked": ["EACCES"] if egress == "pasta" else [],
-                "ipv6": "refused" if egress == "pasta" else "skipped"}
+                "ipv6": "refused" if egress == "pasta" else "skipped",
+                "ipv6_state": "off" if egress == "pasta" else "skipped"}
     return all(result.get(name) == value for name, value in expected.items())
 
 

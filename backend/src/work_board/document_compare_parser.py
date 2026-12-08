@@ -119,7 +119,7 @@ def pdf_rows(raw: bytes):
     from pypdf import PdfReader, apply_configuration
     from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, StreamObject, DecodedStreamObject, ContentStream
     from pypdf._page import _get_page_resources
-    if pypdf.__version__ != "6.19.0":
+    if pypdf.__version__ != "6.21.4":
         raise DocumentParseError("document_parser_version_blocked")
     warnings = []
     class RejectWarnings(logging.Handler):

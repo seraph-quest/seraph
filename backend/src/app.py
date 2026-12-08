@@ -39,21 +39,30 @@ async def _provider_readiness(app) -> dict | None:
     return None if worker is None else await worker.readiness()
 
 
+def _management_only_loop(status: dict) -> dict:
+    """No agent loop runs in a management-only boot (#1210), whichever owner its row names."""
+    management = management_only_status()
+    if not management["active"]:
+        return status
+    return {**status, "loop": "blocked", "reason": management["reason"], "recovery": management["recovery"]}
+
+
 async def _chat_runtime_or_unavailable() -> dict:
     """Runtime status never fails because the composition inventory is unreadable."""
     try:
-        return await chat_runtime_status(cordis_host)
+        return _management_only_loop(await chat_runtime_status(cordis_host))
     except Exception:
         logging.getLogger(__name__).warning("Chat runtime status unavailable", exc_info=True)
         return {"loop": "blocked", "route": "chat_agent", "owner_epoch": None, "owner_kind": None,
                 "reason": "chat_runtime_status_unavailable", "recovery": "Restart Seraph; the runtime inventory is unreadable."}
 from src.runtime_plugins.guardian_turns import guardian_runtime_status, runtime_domains_status
+from src.runtime_plugins.management_only import management_only_status
 
 
 async def _guardian_runtime_or_unavailable() -> dict:
     """Runtime status never fails because guardian routing cannot read its owner rows (#1020)."""
     try:
-        return await guardian_runtime_status(cordis_host)
+        return _management_only_loop(await guardian_runtime_status(cordis_host))
     except Exception:
         logging.getLogger(__name__).warning("Guardian runtime status unavailable", exc_info=True)
         return {"loop": "blocked", "owner_epoch": None, "reason": "guardian_runtime_status_unavailable",
@@ -699,7 +708,14 @@ async def _provider_worker_lifespan(app: FastAPI):
     # disposes the engine and disconnects MCP.
     try:
         await worker.activate()
-        async with _lifespan_services(app):
+        # #1210: without the reviewed Cordis runtime the launcher asks for the management-only boot.
+        from src.runtime_plugins.management_only import management_only_cause
+        cause = management_only_cause()
+        if cause is None:
+            services = _lifespan_services(app)
+        else:
+            services = _management_only_services(cause)
+        async with services:
             try:
                 yield
             finally:
@@ -770,6 +786,79 @@ async def _reconcile_operator_auth_mode() -> None:
 
 
 @asynccontextmanager
+async def _management_only_services(cause: str):
+    """The services of a management-only boot (#1210, #1026 D3): management, settings and retention.
+
+    Nothing of ``_lifespan_services`` starts: no agent service, scheduler or
+    dispatch lifecycle, capability seam, adapter or Cordis child. Every seam and
+    the adapter gate stay closed for the whole boot.
+    """
+    from src.runtime_plugins.adapters import adapter_gate
+    from src.runtime_plugins.browser_seam import browser_seam
+    from src.runtime_plugins.calendar_seam import calendar_seam
+    from src.runtime_plugins.connectors_seam import connectors_seam
+    from src.runtime_plugins.documents import documents_seam
+    from src.runtime_plugins.external_adapters import external_adapters_seam
+    from src.runtime_plugins.github_seam import github_seam
+    from src.runtime_plugins.interfaces import interface_gate
+    from src.runtime_plugins.lifecycle import runtime_lifecycle
+    from src.runtime_plugins.mail_seam import mail_seam
+    from src.runtime_plugins.management_only import management_only_reason, management_only_recovery
+    from src.runtime_plugins.profiles import booted_profile, record_env_base_layer
+    from src.runtime_plugins.repository_seam import repository_seam
+    from src.runtime_plugins.sandbox_seam import sandbox_seam
+
+    reason = management_only_reason(cause)
+    seams = (browser_seam, documents_seam, sandbox_seam, repository_seam, external_adapters_seam, mail_seam,
+             calendar_seam, github_seam, connectors_seam)
+    adapter_gate.begin(declined=reason)
+    for seam in seams:
+        seam.begin(reason)
+    cordis_host.decline(cause)
+    runtime_lifecycle.decline(reason)
+    logging.getLogger(__name__).error("%s", management_only_recovery(reason))
+    try:
+        await _reconcile_operator_auth_mode()
+        await record_env_base_layer()
+        try:
+            # The settings routes show and change the operator's persisted modes, never the defaults.
+            from src.api.profile import get_or_create_profile
+            from src.observer.manager import context_manager
+            profile = await get_or_create_profile()
+            if profile.interruption_mode:
+                context_manager.update_interruption_mode(profile.interruption_mode)
+            if profile.capture_mode:
+                context_manager.update_capture_mode(profile.capture_mode)
+            if profile.tool_policy_mode:
+                context_manager.update_tool_policy_mode(profile.tool_policy_mode)
+            if profile.mcp_policy_mode:
+                context_manager.update_mcp_policy_mode(profile.mcp_policy_mode)
+            if profile.approval_mode:
+                context_manager.update_approval_mode(profile.approval_mode)
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to load persisted settings", exc_info=True)
+        try:
+            # The startup retention pass (#1092) runs here as in a full boot.
+            from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
+            await purge_cordis_mail_results()
+        except Exception:
+            logging.getLogger(__name__).warning("Cordis mail result purge deferred at startup", exc_info=True)
+        init_scheduler(retention_only=True)
+        booted = booted_profile()
+        await interface_gate.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
+                                    management_only=cause)
+        yield
+    finally:
+        interface_gate.detach()
+        shutdown_scheduler()
+        adapter_gate.detach()
+        runtime_lifecycle.decline(None)
+        cordis_host.decline(None)
+        for seam in seams:
+            await seam.detach()
+
+
+@asynccontextmanager
 async def _lifespan_services(app: FastAPI):
     """Start and stop the services; their ``.stop()`` calls run with the gate open."""
     # #1209: from here until the adapter gate is attached, an optional adapter's job is refused
@@ -826,8 +915,8 @@ async def _lifespan_services(app: FastAPI):
         # is fail-closed and operator-visible; a failed recovery is not hidden as
         # a healthy startup.
         try:
-            # Retention for Cordis-originated Gmail reads (#1092): revoked, expired or
-            # TTL-elapsed encrypted owner artifacts are deleted at startup as well.
+            # Retention for Cordis-originated Gmail reads (#1092): encrypted owner
+            # artifacts of a revoked consent or an ended login are deleted at startup as well.
             from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
 
             await purge_cordis_mail_results()
@@ -1383,6 +1472,8 @@ def create_app() -> FastAPI:
             # Which owner runs scheduled work and WorkBoard dispatch, and why not (#1025).
             "scheduler_runtime": await _lifecycle_runtime_or_unavailable("seraph.scheduler.v1"),
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
+            # Whether this boot runs only management and settings, and the fix (#1210).
+            "management_only": management_only_status(),
             # Which interface domains serve their routes, and why not (#1208).
             "interface_runtime": await _interface_runtime_or_unavailable(),
             # Which optional observer and channel adapters run, and the fix when not (#1209).

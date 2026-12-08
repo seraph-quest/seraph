@@ -72,6 +72,9 @@ Hook = Callable[[], Awaitable[Any]]
 
 def seam_recovery(capability: str, reason: str) -> tuple[str, str]:
     """(recovery_action, operator text) for one block reason; names routes, never values."""
+    if reason.startswith("management_only_"):
+        from .management_only import RECOVERY_ACTION, management_only_recovery
+        return RECOVERY_ACTION, management_only_recovery(reason)
     if reason == "capability_bundle_not_selected":
         return ("select_capabilities_profile",
                 f"This process booted a profile without the seraph-capabilities bundle, so {capability} is off. "
@@ -182,15 +185,16 @@ class CapabilitySeam:
 
     # ------------------------------------------------------------ lifecycle
 
-    def begin(self) -> None:
+    def begin(self, reason: str = "capability_not_activated") -> None:
         """Close the seam at the start of a managed lifespan, before anything can use it.
 
         A process that runs the lifespan is managed from its first step: the
         capability stays closed (``capability_not_activated``) until ``attach``
-        decides, instead of serving as unmanaged in between.
+        decides, instead of serving as unmanaged in between. A management-only
+        boot (#1210) never attaches and passes its own ``reason``.
         """
         self.phase = "attaching"
-        self.activation, self.block = None, self._blocked("capability_not_activated")
+        self.activation, self.block = None, self._blocked(reason)
 
     async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True) -> dict[str, Any]:
         """Activate the seam for this boot under the booted profile's ``bundles`` (None: all)."""

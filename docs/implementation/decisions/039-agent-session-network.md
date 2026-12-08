@@ -393,6 +393,9 @@ file is not agent-writable.
   - turning IPv6 off needs a writable `/proc/sys` (the namespace's own
     sysctls); where it is not, the setup fails and commands run without
     internet;
+  - on an operator's host, a different passt version is checked only for the
+    `--no-map-gw` flag, not for what the flag does; CI covers the behaviour
+    with its own passt version;
   - pasta under Ubuntu 24.04's AppArmor profile and on the #1138 native host
     need operator receipts.
   - an allow-list entry opens what the operator chose: a local-network host

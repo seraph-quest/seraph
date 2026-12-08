@@ -500,14 +500,15 @@ def _reviewed_package(node: Path, version: str, root: Path) -> ReviewedCompositi
     try:
         if root != root.resolve(strict=True) or not root.is_dir() or root.stat().st_mode & stat.S_IWOTH:
             raise CompositionBlocked("unreviewed_runtime_path")
+        if not (root / "node_modules/cordis/package.json").is_file():
+            # Locked dependencies were never installed (npm ci from the lockfile). Checked before the
+            # built files: a fresh checkout has neither, and no build works until this is fixed (#1210).
+            raise CompositionBlocked("build_dependencies_missing")
         for name in PACKAGE_FILES:
             path = root / name
             if path.resolve(strict=True) != path:
                 raise CompositionBlocked("unreviewed_runtime_path")
             _trusted_file(path)
-        if not (root / "node_modules/cordis/package.json").is_file():
-            # Locked dependencies were never installed (npm ci from the lockfile).
-            raise CompositionBlocked("build_dependencies_missing")
         profile = validate_profile(decode_json((root / "profile.json").read_bytes()), root=root)
         manifest = decode_json((root / "package.json").read_bytes())
         lock = decode_json((root / "package-lock.json").read_bytes())

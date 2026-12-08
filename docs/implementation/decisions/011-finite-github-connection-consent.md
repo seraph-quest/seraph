@@ -480,3 +480,16 @@ reach a model only when the operator ticked the separate model-analysis box,
 and never with a URL. This read source grants no write authority and does not
 change the mutation consent above. Changes to `backend/src/integrations/github_cli.py`
 are reviewed as authority changes.
+
+## Addendum: consent has no expiry (#1400)
+
+The operator rejected time-based validity. Consent is still explicit and limited
+to one owner, login root, repository, connection revision, credential and set of
+actions, but it no longer has a duration. This replaces "finite", "duration",
+"at most one hour" and "expiry" wherever this ADR applies them to mutation
+consent. Consent ends when the operator stops it, when the connection, revision,
+repository, actions or credential changes, or when the login it was given in
+ends. Each effect boundary still checks all of these before any contact.
+Consent given earlier with an expiry is refused with
+`github_consent_renewal_required`; it never becomes open-ended by itself. Job
+deadlines, approvals and the closure read window are unchanged.

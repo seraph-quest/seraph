@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   INTERFACE_DOMAIN_BLOCKED_EVENT,
   interfaceDomainBlockLabel,
+  isManagementOnlyBlock,
   requestInterfaceDomainRetry,
   type InterfaceDomain,
   type InterfaceDomainBlock,
@@ -16,6 +17,10 @@ import {
  * connection stranded) asks for one new connection, and a still blocked
  * interface closes it again and shows here again. Status, sign-in and composition repair stay reachable
  * on the backend, so the fix it names can always be carried out.
+ *
+ * A management-only backend (#1210) blocks every interface for one reason, and
+ * only a restart with the Cordis runtime ends it. So it is one strip with the
+ * server's fix that cannot be dismissed; Reload checks again after the restart.
  */
 export function InterfaceDomainBlockBanner({ initial = [] }: { initial?: InterfaceDomainBlock[] }) {
   const [blocks, setBlocks] = useState<Partial<Record<InterfaceDomain, InterfaceDomainBlock>>>(
@@ -31,6 +36,15 @@ export function InterfaceDomainBlockBanner({ initial = [] }: { initial?: Interfa
   }, []);
   const entries = Object.values(blocks).filter((block): block is InterfaceDomainBlock => Boolean(block));
   if (entries.length === 0) return null;
+  const managementOnly = entries.find(isManagementOnlyBlock);
+  if (managementOnly) {
+    return <section role="alert" aria-label="Seraph is management-only" className="cockpit-hint-strip">
+      <span className="cockpit-hint-chip">
+        {managementOnly.recovery ?? `Seraph is running management-only: ${managementOnly.reason}`}
+      </span>
+      <button type="button" className="cockpit-hint-chip" onClick={() => window.location.reload()}>Reload</button>
+    </section>;
+  }
   return <section role="alert" aria-label="Interface unavailable" className="cockpit-hint-strip">
     {entries.map(block => <span key={block.domain} className="cockpit-hint-chip">
       {interfaceDomainBlockLabel(block)}{block.recovery ? ` · fix: ${block.recovery}` : ""}

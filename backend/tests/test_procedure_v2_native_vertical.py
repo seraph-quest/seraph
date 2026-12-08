@@ -2381,6 +2381,9 @@ async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(ac
         recovery = _task_payload(task)["block_recovery"]
         assert "Restart Seraph" in recovery and recovery.endswith("start a new run of the procedure.")
         assert _recovery_action(task, latest_attempt=attempt, attempt_count=1) is None
+        # Nor for any other block of an admitted run: the server would refuse that Retry too.
+        other = SimpleNamespace(**{**task.model_dump(), "block_reason": "procedure_leaf_admission_denied"})
+        assert _recovery_action(other, latest_attempt=attempt, attempt_count=1) is None
         with pytest.raises(BoardError) as retried:
             async with async_db() as db:
                 await source["repository"].retry_task(db, owner, task.task_id, expected_revision=task.task_revision)

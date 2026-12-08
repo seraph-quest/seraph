@@ -2213,7 +2213,7 @@ class WorkBoardRepository:
                 WorkBoardAttempt.task_id == task.task_id, WorkBoardAttempt.workflow_run_id.is_not(None)).limit(1)):
             # The run's id is its invocation's, so a second attempt could never be admitted.
             raise BoardError("procedure_new_run_required",
-                "This procedure run has ended; start a new run instead of retrying it", status_code=409)
+                "This procedure run cannot be retried", status_code=409)
         expected = int(expected_revision)
         if task.task_revision != expected:
             raise BoardRevisionConflict(task.task_id, expected, task.task_revision)

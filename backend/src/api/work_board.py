@@ -1029,6 +1029,9 @@ def _recovery_action(
         return "reconcile_external_effect"
     if block_kind == "needs_input":
         return "approve_existing_run"
+    if (task.capability_id == "guardian-routine.v2" and latest_attempt is not None and latest_attempt.workflow_run_id
+            and block_kind in {"capability", "transient", "cancelled"}):
+        return None  # The server refuses to retry a procedure run that was already admitted.
     if block_kind == "capability":
         if (
             task.block_reason == "external_mutation_grant_required"

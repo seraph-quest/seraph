@@ -876,7 +876,7 @@ async def _sse(chunks, *, status=200, content_type="text/event-stream", cap=1 <<
     async with _REAL_CLIENT(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
         try:
             async for event in stream_near_events(client, "/chat/completions", body=b"{}", key="k",
-                    stream_deadline=asyncio.get_running_loop().time() + 5, cap=cap, error=NearTeeError,
+                    stream_deadline=get_clock().monotonic() + 5, cap=cap, error=NearTeeError,
                     prefix="near_tee", on_open=opened.append):
                 events.append(event)
         except NearTeeError as exc:

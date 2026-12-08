@@ -1,12 +1,15 @@
 """The single database seam for tests (#1222) and the engine factory it shares
 with production."""
 import asyncio
+import gc
+import sqlite3
 import threading
 
 import pytest
 from sqlalchemy import event, select, text
 
 import src.db.engine as db_engine
+from src.db.connection import open_connection
 from src.db.models import AuditEvent
 from sqlmodel import SQLModel
 
@@ -438,3 +441,35 @@ async def test_late_tables_get_the_template_schema_and_indexes(db, tmp_path, _db
     assert "zz_late_registered_probe" in support_db._template.tables
     assert not database.path.exists()
     assert not database.path.with_name(database.path.name + "-wal").exists()
+
+
+async def test_close_releases_the_lock_of_a_cursor_made_by_a_connection_shortcut(tmp_path):
+    path = tmp_path / "shortcut.db"
+    with sqlite3.connect(path) as setup:
+        setup.execute("CREATE TABLE t (n INTEGER)")
+        setup.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)])
+    setup.close()
+    connection = await open_connection(str(path))
+    # The raw connection's own ``execute``, held with rows left to read.
+    held = await connection._execute(connection._conn.execute, "SELECT n FROM t")
+    await connection.close()
+    writer = sqlite3.connect(path, timeout=0)
+    try:
+        with writer:
+            writer.execute("INSERT INTO t VALUES (3)")
+    finally:
+        writer.close()
+    del held
+
+
+async def test_closing_a_connection_that_never_connected_returns(tmp_path):
+    await within(open_connection(str(tmp_path / "unused.db")).close(), what="close without a worker returns")
+
+
+async def test_a_dropped_connection_warns_and_still_ends_its_worker(tmp_path):
+    connection = await open_connection(str(tmp_path / "dropped.db"))
+    worker = connection._thread
+    with pytest.warns(ResourceWarning, match="was deleted before being closed"):
+        del connection
+        gc.collect()
+    await within(asyncio.to_thread(worker.join), what="the worker thread ends")

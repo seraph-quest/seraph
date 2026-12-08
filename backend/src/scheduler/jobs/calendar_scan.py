@@ -1,9 +1,9 @@
 import logging
 from datetime import datetime, timedelta
-from time import perf_counter
 
 from src.audit.runtime import log_scheduler_job_event
 from src.models.schemas import WSResponse
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ def _policy_action_value(result) -> str | None:
 async def run_calendar_scan() -> None:
     """Scan upcoming calendar events and alert user about imminent ones."""
     logger.info("calendar_scan started")
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
 
     try:
         from src.observer.manager import context_manager
@@ -37,7 +37,7 @@ async def run_calendar_scan() -> None:
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "observer_inactive",
                     "observer_reason": ctx.data_quality_reason.split(":", 1)[1],
                 },
@@ -50,7 +50,7 @@ async def run_calendar_scan() -> None:
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "no_upcoming_events",
                 },
             )
@@ -66,7 +66,7 @@ async def run_calendar_scan() -> None:
                 continue
 
             # Provider timestamps carry an offset; a naive one is local time.
-            delta = start - datetime.now(start.tzinfo)
+            delta = start - get_clock().now(start.tzinfo)
             if timedelta(0) < delta <= timedelta(minutes=15):
                 alerts.append(event.get("summary", "Upcoming event"))
 
@@ -75,7 +75,7 @@ async def run_calendar_scan() -> None:
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "no_imminent_events",
                     "upcoming_event_count": len(ctx.upcoming_events),
                 },
@@ -100,7 +100,7 @@ async def run_calendar_scan() -> None:
             job_name="calendar_scan",
             outcome="succeeded",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "alert_count": len(alerts),
                 "delivery": _delivery_value(result),
                 "policy_action": _policy_action_value(result),
@@ -112,7 +112,7 @@ async def run_calendar_scan() -> None:
             job_name="calendar_scan",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
             },
         )

@@ -173,6 +173,7 @@ CLOCK_SEAM_MODULES = (
     "scheduler/guardian_runtime.py",
     "scheduler/job_status.py",
     "scheduler/jobs/activity_digest.py",
+    "scheduler/jobs/calendar_scan.py",
     "scheduler/jobs/daily_briefing.py",
     "scheduler/jobs/evening_review.py",
     "scheduler/jobs/strategist_tick.py",

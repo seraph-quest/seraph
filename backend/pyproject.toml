@@ -17,7 +17,8 @@ dependencies = [
     "websockets>=14.0",
     # Phase 1 — Persistent Identity
     "sqlmodel>=0.0.22",
-    "aiosqlite>=0.21.0",
+    # src/db/connection.py owns the close through aiosqlite's 0.22 worker internals.
+    "aiosqlite>=0.22.1,<0.23",
     "alembic>=1.14.0",
     "lancedb>=0.17.0",
     # Phase 2 — Capable Executor
@@ -78,7 +79,7 @@ filterwarnings = [
     # bridges that run asyncio.run() on a helper thread, so a pooled aiosqlite
     # connection can outlive its loop. The single database seam removes the
     # per-file engines; this entry goes with them.
-    "ignore:<aiosqlite.core.Connection object at 0x[0-9a-f]+> was deleted before being closed:ResourceWarning",
+    "ignore:<(aiosqlite.core.Connection|src.db.connection._OwnedConnection) object at 0x[0-9a-f]+> was deleted before being closed:ResourceWarning",
 ]
 # Liveness watchdogs, not bounds (#1218): a test still running after
 # faulthandler_timeout dumps every thread's stack and keeps going; one still

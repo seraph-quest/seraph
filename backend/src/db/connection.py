@@ -1,4 +1,4 @@
-"""SQLite connections whose close always releases the database (#1361).
+"""SQLite connections whose close releases the database at once (#1361).
 
 A query cancelled while SQLite runs it makes SQLAlchemy close its connection.
 With the stock driver that close does not end the transaction:
@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import sqlite3
+import warnings
 import weakref
 from typing import Any
 
@@ -36,11 +37,20 @@ class _ReleasingConnection(sqlite3.Connection):
         self._open_cursors: weakref.WeakSet[sqlite3.Cursor] | None = weakref.WeakSet()
 
     def cursor(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
-        # ``Connection.execute`` and friends create their cursor here too.
         cursor = super().cursor(*args, **kwargs)
         if self._open_cursors is not None:
             self._open_cursors.add(cursor)
         return cursor
+
+    # The C shortcuts create their cursor without calling ``cursor``.
+    def execute(self, *args: Any) -> sqlite3.Cursor:
+        return self.cursor().execute(*args)
+
+    def executemany(self, *args: Any) -> sqlite3.Cursor:
+        return self.cursor().executemany(*args)
+
+    def executescript(self, *args: Any) -> sqlite3.Cursor:
+        return self.cursor().executescript(*args)
 
     def close(self) -> None:
         cursors, self._open_cursors = self._open_cursors, None
@@ -78,8 +88,18 @@ class _OwnedConnection(aiosqlite.Connection):
                 return _STOP_RUNNING_SENTINEL
 
             self._closed = closed
+            if self._thread.ident is None:  # never connected: no worker, nothing to close
+                closed.set_result(None)
+                return closed
             self._tx.put_nowait((None, close_and_stop))
         return self._closed
+
+    def __del__(self) -> None:
+        if self._connection is None:
+            return
+        # Close first: a warning turned into an error must not keep the worker and its locks.
+        self.stop()
+        warnings.warn(f"{self!r} was deleted before being closed.", ResourceWarning, stacklevel=1)
 
     def stop(self) -> None:
         """Close without waiting (a cancelled close, or garbage collection)."""

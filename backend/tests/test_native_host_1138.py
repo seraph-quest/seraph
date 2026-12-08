@@ -83,6 +83,8 @@ def _manage(tmp_path: Path, body: str, *, env_file: Path | None = None, env: str
         f"PID_DIR={shlex.quote(str(tmp_path / 'pids'))}",
         f"LOG_DIR={shlex.quote(str(tmp_path / 'run-logs'))}",
         f"HOST_BACKEND_PID_FILE={shlex.quote(str(tmp_path / 'pids' / 'host.pid'))}",
+        f"HOST_BACKEND_READY_FILE={shlex.quote(str(tmp_path / 'pids' / 'host.ready'))}",
+        f"HOST_MANAGEMENT_ONLY_FILE={shlex.quote(str(tmp_path / 'pids' / 'host-management-only'))}",
         f"HOST_BACKEND_LOG_FILE={shlex.quote(str(tmp_path / 'run-logs' / 'host.log'))}",
         f"HOST_VENV_PYTHON={shlex.quote(sys.executable)}",
         # No systemd user unit, no Docker, not in a container unless a test says so.
@@ -138,10 +140,19 @@ def test_host_up_refuses_before_starting_anything(tmp_path, stub, message):
 def test_server_argv_is_loopback_single_worker_with_loopback_proxy_trust_and_no_reload(tmp_path):
     result = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [
+    direct = [
         sys.executable, "-B", "-m", "uvicorn", "src.app:create_app", "--factory",
         "--host", "127.0.0.1", "--port", "8123", "--workers", "1", "--no-server-header",
         "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,::1"]
+    # #1210: the managed entry, which trusts FORWARDED_ALLOW_IPS from the environment; the direct
+    # server is only its management-only answer.
+    assert result.stdout.splitlines() == [
+        sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", "8123",
+        "--ready-file", str(tmp_path / "pids" / "host.ready"),
+        "--management-only-file", str(tmp_path / "pids" / "host-management-only"), "--otherwise", *direct]
+    management_only = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123 MANAGEMENT_ONLY_REASON=node_missing\n"
+                              "host_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
+    assert management_only.stdout.splitlines() == direct
     manage = (ROOT / "manage.sh").read_text()
     host_block = manage[manage.index("function host_backend_argv()"):manage.index("function host_backend_running()")]
     assert "--reload" not in host_block and "0.0.0.0" not in host_block

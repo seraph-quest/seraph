@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     os.set_inheritable(LAUNCH_FD, True)
     # exec keeps an ignored SIGHUP (nohup, `host up`), but Node resets it: pass the choice on.
     hangup = "ignore" if signal.getsignal(signal.SIGHUP) == signal.SIG_IGN else "stop"
-    return _become([str(reviewed.node), str(reviewed.managed_entrypoint), sys.executable, str(ROOT),
+    return _become([str(reviewed.node), str(reviewed.managed_entrypoint), os.path.abspath(sys.executable), str(ROOT),
                     str(args.ready_file) if args.ready_file is not None else "-", hangup], SUPERVISOR_ENV)
 
 

@@ -12,7 +12,12 @@ services:
       # Resolved relative to this Compose file (verified with `docker compose config`).
       additional_contexts:
         cordis: ./runtime/cordis
+    # An init reaps orphans and passes SIGTERM on; the managed entry refuses to be PID 1 (#1210).
+    init: true
+    # Code changes need `docker compose restart backend-dev`: one worker owns the workspace, so there is no --reload.
+    command: ["sh", "-c", "uv sync --inexact && exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003"]
     volumes:
+      - ./backend/managed_entry.py:/app/managed_entry.py
       - ./backend/src:/app/src
       - ./backend/config:/app/config
       - ./backend/tests:/app/tests

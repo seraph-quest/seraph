@@ -239,18 +239,22 @@ def apply_ledger_contribution(totals, row, sign):
         _bump(totals["rows_by_group"], group_key, sign)
     if state in _NEAR_TEXT_OPEN_STATES[totals["schema_version"]] and row.get("runtime_path") == _NEAR_TEXT_RUNTIME:
         _bump(totals["owner_near_text_open"], owner, sign)
-    _drop_zeros(totals)
+    _drop_zeros(totals, owner, period)
 
 
-def _drop_zeros(totals):
-    for period in [period for period, value in totals["rows_by_period"].items() if value == 0]:
-        del totals["rows_by_period"][period]
-    for owner in [owner for owner, value in totals["owner_open_bound"].items() if value == 0]:
-        del totals["owner_open_bound"][owner]
-    for period in [period for period, value in totals["settled_by_period"].items() if value == 0]:
-        del totals["settled_by_period"][period]
-    for owner, periods in list(totals["owner_settled_by_period"].items()):
-        for period in [period for period, value in periods.items() if value == 0]:
+def _drop_zeros(totals, owner, period):
+    """Drop the entries this one row brought to zero.
+
+    Only the row's own owner and period can have moved, so nothing else is
+    scanned: a scan per row made a full pass quadratic in owners (#1095).
+    """
+    for mapping, key in ((totals["rows_by_period"], period), (totals["owner_open_bound"], owner),
+            (totals["settled_by_period"], period)):
+        if mapping.get(key) == 0:
+            del mapping[key]
+    periods = totals["owner_settled_by_period"].get(owner)
+    if periods is not None:
+        if periods.get(period) == 0:
             del periods[period]
         if not periods:
             del totals["owner_settled_by_period"][owner]

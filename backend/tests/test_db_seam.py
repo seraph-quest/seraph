@@ -1,12 +1,19 @@
 """The single database seam for tests (#1222) and the engine factory it shares
 with production."""
 import asyncio
+import gc
+import re
+import sqlite3
+import sys
 import threading
+import warnings
 
+import aiosqlite
 import pytest
 from sqlalchemy import event, select, text
 
 import src.db.engine as db_engine
+from src.db.connection import open_connection
 from src.db.models import AuditEvent
 from sqlmodel import SQLModel
 
@@ -16,9 +23,11 @@ from tests.support.db import (
     create_test_database,
     install_database,
     install_session_factory,
+    park_query_until_cancelled,
     remove_test_database,
     take_canonical_engine_violations,
 )
+from tests.support.sync import LIVENESS_SECONDS, settle, within
 
 _LISTENERS = (
     ("connect", db_engine._configure_sqlite_connection),
@@ -331,6 +340,37 @@ async def test_a_second_cancel_during_the_cancellation_rollback_keeps_the_cancel
     assert rows == []
 
 
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_query_cancelled_inside_a_write_transaction_releases_the_writer_lock(db, cancels):
+    """#1361: the cancelled connection's close ends its transaction, not the garbage collector."""
+
+    async def unit_of_work():
+        async with db_engine.get_session() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            await session.execute(text("SELECT name FROM sqlite_master"))
+
+    with park_query_until_cancelled(db.engine, lambda sql: "sqlite_master" in sql,
+                                    release_when_cancelled=False) as query:
+        task = asyncio.create_task(unit_of_work())
+        await query.parked.wait(task=task)
+        task.cancel()
+        await query.cancelled.wait(task=task)
+        await settle()  # the first close now waits behind the running query
+        if cancels == 2:
+            task.cancel()
+            await settle()
+        query.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await within(task, what="the cancelled unit of work ends")
+        # The cancellation's traceback is still alive here; the lock must not be.
+        async with db() as session:
+            session.add(AuditEvent(event_type="after_cancel", summary="next writer"))
+    async with db() as session:
+        rows = (await session.execute(
+            select(AuditEvent).where(AuditEvent.event_type == "after_cancel"))).scalars().all()
+    assert len(rows) == 1
+
+
 async def test_a_cancel_during_a_non_cancellation_rollback_propagates(db, monkeypatch):
     """Only a cancellation absorbs a second cancel; for KeyboardInterrupt it is new."""
     rollback_entered = asyncio.Event()
@@ -405,3 +445,70 @@ async def test_late_tables_get_the_template_schema_and_indexes(db, tmp_path, _db
     assert "zz_late_registered_probe" in support_db._template.tables
     assert not database.path.exists()
     assert not database.path.with_name(database.path.name + "-wal").exists()
+
+
+async def test_close_releases_the_lock_of_a_cursor_made_by_a_connection_shortcut(tmp_path):
+    path = tmp_path / "shortcut.db"
+    with sqlite3.connect(path) as setup:
+        setup.execute("CREATE TABLE t (n INTEGER)")
+        setup.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)])
+    setup.close()
+    connection = await open_connection(str(path))
+    # The raw connection's own ``execute``, held with rows left to read.
+    held = await connection._execute(connection._conn.execute, "SELECT n FROM t")
+    await connection.close()
+    writer = sqlite3.connect(path, timeout=0)
+    try:
+        with writer:
+            writer.execute("INSERT INTO t VALUES (3)")
+    finally:
+        writer.close()
+    del held
+
+
+async def test_closing_a_connection_that_never_connected_returns(tmp_path):
+    await within(open_connection(str(tmp_path / "unused.db")).close(), what="close without a worker returns")
+
+
+async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_error(
+        tmp_path, monkeypatch, request):
+    gc.collect()  # connections earlier tests left are not this test's
+    raised = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda unraisable: raised.append(str(unraisable.exc_value)))
+    connection = await open_connection(str(tmp_path / "dropped.db"))
+    worker = connection._thread
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        del connection
+        gc.collect()
+    await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
+    assert not worker.is_alive()
+    (message,) = [text for text in raised if "was deleted before being closed" in text]
+    # The suite's one ignore for a connection that outlives its loop names this class.
+    ignored = [entry.split(":")[1] for entry in request.config.getini("filterwarnings")
+               if entry.startswith("ignore:") and entry.endswith(":ResourceWarning")]
+    assert any(re.match(pattern, message) for pattern in ignored)
+
+
+async def test_aiosqlite_still_has_the_internals_the_owned_close_uses(tmp_path):
+    """``src/db/connection.py`` depends on these private names; a driver upgrade that moves one fails here."""
+    from aiosqlite import core
+
+    connection = aiosqlite.connect(str(tmp_path / "stock.db"))
+    missing = [name for name in ("_running", "_connection", "_thread", "_tx") if name not in vars(connection)]
+    assert not missing, f"aiosqlite.Connection no longer sets {missing}; update src/db/connection.py"
+    assert connection._connection is None and connection._thread.ident is None  # no worker before the connect
+    await connection
+    raw, worker = connection._connection, connection._thread
+    assert isinstance(raw, sqlite3.Connection) and connection._running and worker.is_alive()
+    # Clearing either one refuses new queries, so nothing can queue behind the close.
+    connection._running = False
+    with pytest.raises(ValueError):
+        await within(connection.execute("SELECT 1"), what="a stopped connection refuses a query")
+    connection._running, connection._connection = True, None
+    with pytest.raises(ValueError):
+        await within(connection.execute("SELECT 1"), what="a connection without its database refuses a query")
+    # The worker runs a queued function without a future, and its sentinel result ends the thread.
+    connection._tx.put_nowait((None, lambda: (raw.close(), core._STOP_RUNNING_SENTINEL)[1]))
+    await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
+    assert not worker.is_alive(), "the sentinel no longer ends the worker"

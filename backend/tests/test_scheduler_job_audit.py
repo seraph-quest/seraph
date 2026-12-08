@@ -1,6 +1,6 @@
 """Tests for runtime audit coverage across the remaining scheduler jobs."""
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -52,7 +52,7 @@ async def test_calendar_scan_logs_skip_without_upcoming_events(async_db):
 
 @pytest.mark.asyncio
 async def test_calendar_scan_logs_success(async_db):
-    soon = (datetime.now() + timedelta(minutes=10)).isoformat()
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     mock_cm = MagicMock()
     mock_cm.refresh = AsyncMock(
         return_value=_make_context(upcoming_events=[{"summary": "Standup", "start": soon}])

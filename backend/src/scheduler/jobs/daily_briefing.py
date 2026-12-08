@@ -80,7 +80,8 @@ async def run_daily_briefing() -> None:
         from src.memory.soul import read_soul
         soul = read_soul()
 
-        events_text = "No events scheduled."
+        events_text = ("Calendar unavailable: events could not be read, so do not assume a free day."
+                       if ctx.calendar_unavailable else "No events scheduled.")
         if ctx.upcoming_events:
             lines = []
             for e in ctx.upcoming_events:
@@ -93,6 +94,8 @@ async def run_daily_briefing() -> None:
         degraded_inputs = []
         if memories_degraded:
             degraded_inputs.append("relevant_memories")
+        if ctx.calendar_unavailable:
+            degraded_inputs.append("calendar")
         data_quality = "degraded" if degraded_inputs else "good"
 
         context_text = ctx.to_prompt_block()

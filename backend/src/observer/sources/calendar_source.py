@@ -7,16 +7,24 @@ not present, it silently returns empty data.
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from src.audit.runtime import log_integration_event
+from src.observer.salience import operator_timezone
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
 # Default credential paths (match Docker mount layout)
 _CREDENTIALS_PATH = Path("/app/config/google_credentials.json")
 _CALENDAR_TOKEN_PATH = Path("/app/data/google_calendar_token.json")
+_KEPT_EVENTS = 3
+
+
+def _aware(value: datetime, zone: ZoneInfo) -> datetime:
+    return value.replace(tzinfo=zone) if value.tzinfo is None else value
 
 
 def _fetch_events() -> dict:
@@ -31,14 +39,31 @@ def _fetch_events() -> dict:
         token_path=str(_CALENDAR_TOKEN_PATH),
     )
 
-    now = datetime.now()
+    zone = operator_timezone()
+    now = get_clock().now(timezone.utc)
     end = now + timedelta(hours=24)
-    events = list(calendar.get_events(now, end, order_by="startTime"))
+    # Google orders by start time only when recurring events are expanded; gcsa
+    # refuses the request otherwise.
+    events = list(calendar.get_events(now, end, order_by="startTime", single_events=True))
+
+    current_event = None
+    ranks = []
+    for event in events:
+        # All-day events have plain dates: never current, never about to start.
+        if not (isinstance(event.start, datetime) and isinstance(event.end, datetime)):
+            ranks.append(2)
+        elif _aware(event.start, zone) > now:
+            ranks.append(0)
+        else:
+            ranks.append(1)
+            if now < _aware(event.end, zone):
+                current_event = event.summary or "Untitled"
+    # Google lists all-day and started events first; the next meetings must not
+    # fall off the end of the three that are kept. Kept events stay in order.
+    kept = sorted(sorted(range(len(events)), key=lambda index: ranks[index])[:_KEPT_EVENTS])
 
     upcoming = []
-    current_event = None
-
-    for event in events[:3]:
+    for event in (events[index] for index in kept):
         event_dict = {
             "summary": event.summary or "Untitled",
             "start": str(event.start),
@@ -47,11 +72,6 @@ def _fetch_events() -> dict:
         if event.description:
             event_dict["description"] = event.description[:100]
         upcoming.append(event_dict)
-
-        # Check if event is happening now
-        if hasattr(event.start, "hour"):
-            if event.start <= now <= event.end:
-                current_event = event.summary
 
     return {"upcoming_events": upcoming, "current_event": current_event}
 
@@ -106,7 +126,7 @@ async def _calendar_seam_refusal() -> str | None:
 
 
 async def gather_calendar() -> dict:
-    """Async wrapper — returns empty dict if credentials missing or error.
+    """Async wrapper — no events if credentials are missing; a failed fetch is also marked degraded.
 
     Runs only while ``seraph.observer.v1`` is active, and contacts Google only
     while the ``seraph.calendar.v1`` seam admits it (#1360); otherwise it
@@ -116,7 +136,7 @@ async def gather_calendar() -> dict:
 
     refusal = await refuse_observer_owner(CALENDAR_CONTEXT_STATUS_KEY)
     if refusal is not None:
-        return _empty(f"observer_inactive:{refusal.reason}")
+        return {**_empty(f"observer_inactive:{refusal.reason}"), "observer_inactive": True}
     if not _CREDENTIALS_PATH.exists():
         await log_integration_event(
             integration_type="observer_source",
@@ -163,4 +183,4 @@ async def gather_calendar() -> dict:
             details={"error": str(exc)},
         )
         logger.exception("Calendar source failed")
-        return {"upcoming_events": [], "current_event": None}
+        return _empty("calendar_fetch_failed")

@@ -73,3 +73,9 @@ rest of its changes.
     such end), so revoke or disconnect to remove them;
   - a secret reference used to end after an hour. It now ends when the stored
     secret changes, the conversation is deleted or the login ends.
+- **Ordinary proactive messages are delivered again**
+  ([#1361](https://github.com/seraph-quest/seraph/issues/1361)). Seraph was
+  holding back unscheduled messages of normal urgency, because it treated goals
+  it leaves out on purpose as a fault. They are now delivered under your usual
+  interruption mode, attention budget and quiet states, so you may see more of
+  them. A calendar that cannot be read no longer holds them back either.

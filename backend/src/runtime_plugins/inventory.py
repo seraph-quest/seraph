@@ -714,6 +714,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
             " its spawn runs as a shielded future so a cancelled start still reaps the child"),
     }),
     *_excluded("utility", {
+        "src.db.connection:_OwnedConnection": ("lifecycle_method", "one pooled SQLite connection's close; the engine's pool owns it (#1361)"),
         "src.utils.background:track_task": ("background_task", "the tracked-task primitive every owner calls"),
         "src.utils.background:start_tracked_thread": ("thread", "the tracked-thread primitive every owner calls"),
         "src.utils.background:run_in_tracked_thread": ("thread", "joins its own finished tracked thread off the loop before returning"),

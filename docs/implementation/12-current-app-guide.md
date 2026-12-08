@@ -1130,6 +1130,9 @@ is open; once activation failed or shutdown began it raises
 `StateProviderUnavailable` before yielding a session. `override_session_factory`
 scopes (the isolated evaluation databases) are the reviewed bypass, and a guard
 test lists every engine or session-factory constructor outside `db/engine.py`.
+Every engine opens its SQLite connections through `db/connection.py`, whose
+close resets open cursors and rolls back first, so a query cancelled inside a
+write transaction releases the writer lock at once (#1361).
 One outer `try/finally` follows the lease, so every failure point disconnects
 MCP, drains tracked tasks, closes the gate, disposes the engine and releases
 the lease. Shutdown runs the service `.stop()` calls with the gate still open,
@@ -2139,8 +2142,18 @@ owners have no consent of their own, so only the domain decides them
 - The calendar context source `gather_calendar` returns no events, marked
   degraded. It also contacts Google only while the `seraph.calendar.v1` seam
   admits Calendar contact, checked through `calendar_seam.evaluate()` right
-  before the fetch; a refused contact makes the refreshed context `degraded`
-  (`source_degraded:calendar`).
+  before the fetch; a refused contact or a failed fetch makes the refreshed
+  context `degraded` (`source_degraded:calendar`), and `calendar_scan` then
+  skips as `calendar_unavailable`, not `no_upcoming_events`, and the daily
+  briefing says the calendar is unavailable. An unreadable calendar alone never
+  defers messages or lowers observer confidence (`decision_quality`); any other
+  degraded source or a blocked observer still does. Goals belong to a scope, so
+  a refresh that asks for none (startup and the scheduled jobs) leaves them out
+  (`left_out`). That is expected: it changes neither `data_quality` nor
+  confidence. A refused scope (`goal_scope_required`) or a failed goals read
+  (`goal_read_failed`) is degraded. Event times
+  without an offset are in `user_timezone`; all-day events never count as
+  about to start.
 - The lifespan's initial refresh now runs after the adapter gate and every
   capability seam have attached, just before the app serves, so it is decided
   rather than refused by a boot window.
@@ -7173,7 +7186,8 @@ preview with redacted fixtures, not in a live managed cockpit.
   - `unscoped_fallback`: this operator scope has not been refreshed yet.
   - `source_error:<type>`: the source raised or has no runner.
   - `source_degraded:<type>`: the source reported itself degraded.
-  - `no_active_sources`: no observer source is enabled.
+  - `no_active_sources`: no observer source is enabled, or only goals are and
+    the refresh had no scope to read them for.
 
   Only `unscoped_fallback` is shown as expected: **Not refreshed yet**,
   **No action needed**, and **Partial context** in Seraph presence. A source

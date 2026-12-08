@@ -210,8 +210,9 @@ configuration, consent and verified capability; a configured route is
 not proof of live provider availability. The default local browser is
 `http://127.0.0.1:3001`, backend `http://127.0.0.1:8004`. Use managed lifecycle
 commands, not direct `uvicorn`, Vite or `npm run dev`, unless explicitly asked.
-Production requires the documented private compose/HTTPS deployment; the plain
-HTTP `local` stack is development-only.
+Production requires the documented HTTPS deployment: the native host install
+(`./manage.sh -e prod host up`, recommended) or the private Compose stack. The
+plain HTTP `local` stack is development-only.
 
 ## Find The Owning Module
 
@@ -225,7 +226,7 @@ HTTP `local` stack is development-only.
 | Tools, capability packs and integrations | `backend/src/tools/`, `backend/src/native_tools/`, `backend/src/extensions/`, `backend/src/execution/`, `backend/src/integrations/`, `mcp-servers/` |
 | Screenshots and selected context | `backend/src/observer/`, `backend/src/api/selected_context.py`, `daemon/`, `companions/selected-text/`; tests include `backend/tests/test_observer_screen_artifacts.py` |
 | Settings and UI truth | `backend/src/api/settings.py`, `frontend/src/components/SettingsPanel.tsx`, settings subcomponents and `frontend/src/lib/` |
-| Lifecycle and configuration loading | `manage.sh`, `env.dev.example`, `env.prod.example`, `backend/production_preflight.py` |
+| Lifecycle and configuration loading | `manage.sh`, `env.dev.example`, `env.prod.example`, `backend/production_preflight.py`, `backend/native_host.py` |
 
 ## Implementation And Runtime Rules
 

@@ -343,11 +343,15 @@ async def finish_cancel(jobs, owner, task_id, request):
         with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
             ledger = await jobs._open_ledger(db, workspace, account)
             changed = False
-            # Only open rows are acted on: exactly the open set, proven against
-            # the sealed per-state counts (#1095), so a child's in-flight
-            # request cannot be hidden from the cancel. Kept alive until the
+            # Only this group's open rows are acted on; the open counts are
+            # checked against the sealed totals (#1095). Kept alive until the
             # persist, which finds autoflushed rows in the weak identity map.
-            open_costs = await jobs._open_rows(db, ledger)
+
+            async def group_ids(candidates):
+                return sorted(cost.operation_id for cost in candidates if cost.job_id in creation["child_ids"]
+                    and cost.state in {"reserved", "contact_started", "unknown"})
+            open_costs = await jobs._open_rows(db, ledger,
+                InferenceCostReservation.job_id.in_(creation["child_ids"]), oracle=group_ids)
             for cost in open_costs:
                 if cost.job_id not in creation["child_ids"]:
                     continue

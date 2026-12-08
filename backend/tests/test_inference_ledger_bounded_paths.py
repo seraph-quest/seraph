@@ -101,8 +101,9 @@ async def test_recovery_loads_only_the_open_rows_whatever_the_ledger_size(accoun
         assert counted.full == []
         loads.append(sorted(set(counted.loaded)))
     assert _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0] > 440
-    # The first lost call is now unpriced (``unknown``): still open, so still read.
-    assert loads == [["lost-small"], ["lost-large", "lost-small"]]
+    # The first lost call stays open (``unknown``), but its job is closed, so
+    # the second sweep does not load it: unpriced requests never add up.
+    assert loads == [["lost-small"], ["lost-large"]]
     assert not _history_gaps(root)
 
 
@@ -150,7 +151,7 @@ async def test_open_set_read_reseals_a_swap_of_open_states(accounting_db, monkey
     _sql(root, "UPDATE inference_cost_reservations SET state = CASE operation_id WHEN 'lost-first' THEN 'reserved' "
         "ELSE 'contact_started' END WHERE operation_id IN ('lost-first', 'op-second')")
     monkeypatch.setattr(repository, "verify_inference_ledger_in_background", _no_background)
-    await repository.recover_inference_accounting(job_id="no-such-job")
+    await repository.recover_inference_accounting()
     assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_row_digest_mismatch"]
 
 

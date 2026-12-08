@@ -126,6 +126,12 @@ def creation_binds(run, creation, marker):
 
 async def original_group_binds(db, run, *, typed_inputs):
     """Read exact original child/accounting group without renewing any authority."""
+    await _original_group_costs(db, run, typed_inputs=typed_inputs)
+    return True
+
+
+async def _original_group_costs(db, run, *, typed_inputs):
+    """``original_group_binds``, returning the group's verified request records (none before funding)."""
     from datetime import timezone
     from src.workflows.job_runtime import DurableJobRepository, _digest
     from src.workflows.inference_accounting import InferenceAccountingError
@@ -196,7 +202,7 @@ async def original_group_binds(db, run, *, typed_inputs):
                     and item.get("slot") == slot and item.get("group_call_ids") == call_ids
                     for item in evidence)):
                 raise ValueError("research original accounting provenance changed")
-    return True
+    return costs
 
 
 async def verified_dossier(db, task, attempt, run):
@@ -214,7 +220,9 @@ async def _materialized_dossier(db, task, attempt, run):
     from src.workflows.job_runtime import DurableJobRepository, _digest
     await original_admission_current(db, task, attempt, run)
     inputs = ResearchDossierInput.model_validate(_parse_typed_input(task))
-    await original_group_binds(db, run, typed_inputs=inputs)
+    # Its verified records also prove each child's settlement below: one
+    # ledger proof per dossier (#1095).
+    costs = await _original_group_costs(db, run, typed_inputs=inputs)
     creation = _checkpoint(run, "research:creation")
     if (creation["board_task_id"] != task.task_id or creation["board_attempt_id"] != attempt.attempt_id
         or creation["parent_input_digest"] != run.input_digest
@@ -225,8 +233,6 @@ async def _materialized_dossier(db, task, attempt, run):
     if not creation_binds(run, creation, authority.get("research_authority_schema_version")):
         raise ValueError("research original creation identity changed")
     jobs = DurableJobRepository()
-    # Bounded (#1095): each child's fixed request row by id, digest-verified.
-    costs = await jobs._verified_reader_rows(db, operation_ids=["remote:"+child_id for child_id in creation["child_ids"]])
     children = []
     refs = []
     for slot, child_id in enumerate(creation["child_ids"]):

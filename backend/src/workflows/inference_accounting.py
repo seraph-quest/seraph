@@ -31,7 +31,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
-from sqlalchemy import text, inspect
+from sqlalchemy import text, inspect, or_
 from sqlmodel import select
 
 from config.settings import settings
@@ -363,12 +363,28 @@ class InferenceAccountingRepositoryMixin:
             with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
                 ledger = await self._open_ledger(db, workspace, account)
                 changed = False
-                # Only open reservations can be stale: exactly the open set,
-                # proven against the sealed per-state counts (#1095). Held in
-                # a local until the persist: the session's identity map is
-                # weak, and a row autoflushed by a later iteration (#1301) is
-                # found there by the persist only while it is still alive.
-                open_rows = await self._open_rows(db, ledger)
+                # Only an open reservation of a running job without a live
+                # lease can be stale, so only those are loaded (#1095); the
+                # loop rechecks each. Held in a local until the persist: the
+                # session's identity map is weak, and a row autoflushed by a
+                # later iteration (#1301) is found there by the persist only
+                # while it is still alive.
+                stale_jobs = select(WorkflowRunState.run_identity).where(WorkflowRunState.status == "running",
+                    or_(WorkflowRunState.lease_expires_at.is_(None),
+                        WorkflowRunState.lease_expires_at <= observed.replace(tzinfo=None)))
+                scope = [InferenceCostReservation.job_id.in_(stale_jobs)]
+                if job_id is not None:
+                    scope.append(InferenceCostReservation.job_id == job_id)
+
+                async def stale_ids(candidates):
+                    found = []
+                    for row in candidates:
+                        run = await self._fetch(db, row.job_id) if row.state in _OPEN_STATES and job_id in {None, row.job_id} else None
+                        if run is not None and run.status == "running" and (
+                                run.lease_expires_at is None or _utc(run.lease_expires_at) <= observed):
+                            found.append(row.operation_id)
+                    return sorted(found)
+                open_rows = await self._open_rows(db, ledger, *scope, oracle=stale_ids)
                 for row in open_rows:
                     if row.job_id in protected:
                         continue
@@ -695,25 +711,31 @@ class InferenceAccountingRepositoryMixin:
             inference_ledger.verify_loaded_rows(state, rows)
         return rows
 
-    async def _open_rows(self, db: Any, state):
-        """Exactly the open reservations, in ledger (rowid) order (#1095).
+    async def _open_rows(self, db: Any, state, *criteria, oracle):
+        """The open reservations matching ``criteria``, in ledger (rowid) order (#1095).
 
-        ``state`` is a content column, so an edit to an untouched row could
-        hide it from a ``state IN (...)`` query. Every returned row is
-        digest-verified, so it really is open in that state; the returned set
-        is then a subset of the true open set, and equal per-state counts with
-        the sealed ``open_rows_by_state`` prove it is all of it. A mismatch
-        reseals the whole ledger from content and reads again (#1284), exactly
-        as the full-ledger iteration this replaces would have.
+        Only those rows are loaded, each verified against its digest; the open
+        set itself grows with every request the provider never priced. ``state``
+        is a content column, so an edit could hide a row from the query: the
+        count per open state (from the ``state`` index) must also equal the
+        sealed ``open_rows_by_state``. Any mismatch reseals the whole ledger
+        from content and reads again (#1284), so the rows returned are always
+        the ones full verification would give. Offsetting edits to rows that
+        are not loaded keep the counts equal; they change no decision here and
+        the next full verification records them. ``oracle`` is the test-only
+        shadow: given every reservation, the ids the caller could act on.
 
         Call it straight after ``_open_ledger``, before the session changes any
         reservation: a row already changed in the session is counted in its
         new state, which would read as a mismatch and reseal needlessly.
         """
-        from sqlalchemy import literal_column
+        from sqlalchemy import func, literal_column
         from src.workflows import inference_ledger
-        query = (select(InferenceCostReservation).where(InferenceCostReservation.state.in_(_OPEN_STATES))
+        is_open = InferenceCostReservation.state.in_(_OPEN_STATES)
+        query = (select(InferenceCostReservation).where(is_open, *criteria)
             .order_by(literal_column("inference_cost_reservations.rowid")))
+        counts = (select(InferenceCostReservation.state, func.count()).where(is_open)
+            .group_by(InferenceCostReservation.state))
         for _attempt in (0, 1):
             state = db.info.get(inference_ledger._SESSION_KEY, state)
             rows = list((await db.execute(query)).scalars())
@@ -722,11 +744,10 @@ class InferenceAccountingRepositoryMixin:
             except inference_ledger.LedgerVerificationError as exc:
                 await self._reseal_ledger(db, str(exc) or "ledger_row_digest_mismatch")
                 continue
+            counted = dict((await db.execute(counts)).all())
             sealed = state.totals["open_rows_by_state"]
-            if all(sum(row.state == open_state for row in rows) == sealed.get(open_state, 0) for open_state in _OPEN_STATES):
-                async def open_ids(candidates):
-                    return sorted(row.operation_id for row in candidates if row.state in _OPEN_STATES)
-                await self._shadow_helper(db, open_ids, rows)
+            if all(counted.get(open_state, 0) == sealed.get(open_state, 0) for open_state in _OPEN_STATES):
+                await self._shadow_helper(db, oracle, rows)
                 return rows
             await self._reseal_ledger(db, "ledger_open_count_mismatch")
         raise InferenceAccountingError("accounting_continuity_unavailable")

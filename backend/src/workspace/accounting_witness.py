@@ -93,7 +93,7 @@ def is_v2_digest(digest):
 
 
 _ROW_DIGEST = re.compile(r"[0-9a-f]{64}")
-_HEX = re.compile(r"[0-9a-f]*")
+_HEX = b"0123456789abcdef"
 
 
 def valid_row_digest(value):
@@ -102,10 +102,10 @@ def valid_row_digest(value):
 
 def _joined_row_digests(digests):
     """Concatenate validated digests; one C-level hex check for the whole ledger."""
-    if not all(type(digest) is str and len(digest) == 64 for digest in digests):
+    if not set(map(type, digests)) <= {str} or not set(map(len, digests)) <= {64}:
         return None
     joined = "".join(digests)
-    return joined if _HEX.fullmatch(joined) is not None else None
+    return joined if joined.isascii() and not joined.encode().translate(None, _HEX) else None
 
 
 def valid_row_digests(digests):

@@ -1519,10 +1519,9 @@ composition dump` passes only `COMPOSITION_PROFILE` and `DEPLOYMENT_ENVIRONMENT`
 into its keyless run.
 
 **Not yet built:**
-- Bundles select no code: the Cordis plugin set is still the one reviewed
-  `runtime/cordis/profile.json`.
-- `headless` serves no cockpit route since #1208 (its interface domains stay
-  inactive), but the Cordis child still composes every plugin.
+- Only `seraph-cockpit` and `seraph-edge` select code: the Cordis child leaves
+  their plugins out when the profile drops them (#1210). Every other bundle is
+  always the one reviewed `runtime/cordis/profile.json`.
 - No env base layer is retired yet; each flag's removal is #1337 to #1341.
 - The offline dump cannot show a retired-flag refusal, because it never reads
   the environment.

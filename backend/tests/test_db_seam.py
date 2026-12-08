@@ -2,8 +2,11 @@
 with production."""
 import asyncio
 import gc
+import re
 import sqlite3
+import sys
 import threading
+import warnings
 
 import pytest
 from sqlalchemy import event, select, text
@@ -466,10 +469,19 @@ async def test_closing_a_connection_that_never_connected_returns(tmp_path):
     await within(open_connection(str(tmp_path / "unused.db")).close(), what="close without a worker returns")
 
 
-async def test_a_dropped_connection_warns_and_still_ends_its_worker(tmp_path):
+async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_error(
+        tmp_path, monkeypatch, request):
+    raised = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda unraisable: raised.append(str(unraisable.exc_value)))
     connection = await open_connection(str(tmp_path / "dropped.db"))
     worker = connection._thread
-    with pytest.warns(ResourceWarning, match="was deleted before being closed"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
         del connection
         gc.collect()
     await within(asyncio.to_thread(worker.join), what="the worker thread ends")
+    (message,) = [text for text in raised if "was deleted before being closed" in text]
+    # The suite's one ignore for a connection that outlives its loop names this class.
+    ignored = [entry.split(":")[1] for entry in request.config.getini("filterwarnings")
+               if entry.startswith("ignore:") and entry.endswith(":ResourceWarning")]
+    assert any(re.match(pattern, message) for pattern in ignored)

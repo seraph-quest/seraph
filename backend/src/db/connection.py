@@ -14,7 +14,7 @@ With the stock driver that close does not end the transaction:
   close queued after the worker thread ended waits forever.
 
 ``open_connection`` gives both layers one owner for the close. It is the
-``async_creator_fn`` of every engine ``create_database_engine`` builds.
+``async_creator_fn`` of every engine in ``src``.
 """
 from __future__ import annotations
 
@@ -74,6 +74,9 @@ class _OwnedConnection(aiosqlite.Connection):
             closed: concurrent.futures.Future[None] = concurrent.futures.Future()
             # Running futures cannot be cancelled: a cancelled waiter never withdraws the close.
             closed.set_running_or_notify_cancel()
+            if self._thread.ident is None:  # not connected: no worker, nothing to close yet
+                closed.set_result(None)
+                return closed
             connection, self._connection = self._connection, None
             self._running = False
 
@@ -88,9 +91,6 @@ class _OwnedConnection(aiosqlite.Connection):
                 return _STOP_RUNNING_SENTINEL
 
             self._closed = closed
-            if self._thread.ident is None:  # never connected: no worker, nothing to close
-                closed.set_result(None)
-                return closed
             self._tx.put_nowait((None, close_and_stop))
         return self._closed
 

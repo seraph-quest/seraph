@@ -9,9 +9,9 @@ title: "ADR-039: Agent session network"
 (operator decisions of 2026-10-16 and the approval of all fourteen
 recommended answers of design v2 on that issue), effective on the
 independently reviewed merge to `develop`. [Development Status](../STATUS.md)
-owns what is shipped. This ADR lands in slices: slices 1 (the private
-session network) and 2 (internet through `pasta`) are described as built;
-slice 3 (the operator allow-list) is the accepted target.
+owns what is shipped. This ADR landed in three slices, all described as
+built: 1 (the private session network), 2 (internet through `pasta`) and 3
+(the operator allow-list).
 
 **Decision class:** Target architecture
 
@@ -209,7 +209,8 @@ settings.
 
 ### Lifecycle
 
-There is no on-disk state and no timer.
+There is no on-disk network state and no timer (the operator allow-list's
+Settings file is configuration, not network state).
 
 | Event | What happens |
 | --- | --- |
@@ -236,8 +237,11 @@ There is no on-disk state and no timer.
 - The posture digest (`process_isolation_posture_sha256`) binds
   `network_namespace: session_agent_network`, `network_egress` (`pasta` or
   `none`), `network_pasta_sha256` (with internet) or `network_egress_reason`
-  (without), `network_blocked_ranges_sha256`, `host_loopback_reachable:
-  false` and `host_abstract_unix_sockets_reachable: false`. A change
+  (without), `network_blocked_ranges_sha256`, `network_allowlist_sha256`
+  (slice 3), `host_loopback_reachable` (`false`, or
+  `allow_listed_ports_only`), `local_network_reachable` (`false`, or
+  `allow_listed_hosts_only`) and `host_abstract_unix_sockets_reachable:
+  false`. A change
   invalidates earlier approvals and refuses at launch with
   `process_isolation_posture_changed`.
 - `process_sandbox_report()` has an `agent_network` block (`status`,
@@ -275,11 +279,79 @@ Without (the reason sentence follows the typed reason), for example:
 
 > Servers it starts cannot be opened from your browser.
 
-### Target slice (accepted, not built here)
+With an operator allow-list in effect (below), both tools add one consent
+line naming every entry, for example:
 
-- **Slice 3, allow-list:** operator-set local services in Settings
-  (`127.0.0.1:<port>` through `pasta -T/-U`, LAN hosts by address), Seraph's
-  own API port always refused, bound into the posture digest.
+> You also allowed: 127.0.0.1:11434 (TCP) on this computer; 192.168.1.50 on
+> your local network (all ports).
+
+### Operator allow-list (slice 3)
+
+Off by default. The operator sets it in Settings ("Local services agent
+commands may reach", `GET`/`PUT /api/settings/agent-network-allowlist`); it
+is stored in `agent-network-settings.json` in the workspace (canonical,
+optional, read-only to agent tools and the sandbox view). Agents cannot widen
+it: there is no tool for it, their network cannot reach Seraph's API, and the
+file is not agent-writable.
+
+- **Entries.** A port on this computer's loopback, TCP or UDP
+  (`127.0.0.1:<port>`), built with pasta's own `-T <ports>` / `-U <ports>`:
+  inside the agent network `127.0.0.1:<port>` reaches the host's
+  `127.0.0.1:<port>` and no other port does, and pasta holds that port, so no
+  agent server can bind it. Or one host on the local network (a single IPv4
+  address in `10/8`, `172.16/12`, `192.168/16` or `100.64/10`), built as a
+  `/32` route through pasta's gateway that is more specific than the
+  `prohibit` range covering it; it opens every port of that host. At most 32
+  entries.
+- **Always refused.** Seraph's own listener ports (every TCP port the backend
+  process listens on, read from `/proc`, plus `PROD_HOST_BACKEND_PORT`,
+  `LOCAL_BACKEND_PORT` and `LOCAL_FRONTEND_PORT` when set; `./manage.sh`
+  passes the local ones to the backend explicitly) and the reserved ports 80,
+  443, 2019 (Caddy's admin API), 3000, 3001 and 5173 (the frontend dev
+  servers, whose Vite proxy forwards `/api` and `/ws` to the backend with
+  `X-Forwarded-For` from `127.0.0.1`), 8003 and 8004, for TCP and UDP: a
+  loopback ingress or proxy forwards to Seraph from `127.0.0.1`, which in
+  no-login mode is operator authority, so an allowed one would let an agent
+  rewrite this list. Seraph cannot see every proxy an operator runs; the
+  Settings text says not to add any other port that forwards to Seraph.
+  Loopback and link-local addresses (cloud metadata), Tailscale's local
+  service address `100.100.100.100`, pasta's own
+  `192.0.2.0/24`, public addresses (they need no entry), names, ranges, IPv6
+  and any address of this computer (it would reach Seraph itself) are
+  refused as local-network entries.
+- **Validated again at every read.** An unreadable or invalid file means no
+  allow-list and a visible `agent_network_allowlist_unreadable`, never a
+  guess. A saved entry that later names a Seraph port, or a host that later
+  is this computer's address, stays in the file but is not in effect, and
+  Settings shows why. When this computer's own addresses cannot be read, no
+  host can be shown not to be this computer: every local-network entry is out
+  of effect (`host_addresses_unreadable`) and a new one cannot be saved.
+- **Only with internet.** The allow-list is in effect only when the posture
+  has internet through pasta; without pasta Settings shows it inactive with
+  the internet reason.
+- **Posture.** The entries in effect are set on the posture at each read
+  (not probed or cached) and bound into its digest as
+  `network_allowlist_sha256`, with `host_loopback_reachable:
+  allow_listed_ports_only` and `local_network_reachable:
+  allow_listed_hosts_only` when they apply. A change therefore invalidates
+  every earlier approval (`process_isolation_posture_changed` at launch).
+- **Live change.** A Settings write that really changes the file (keyed on
+  the saved content, not a clock) restarts the pasta of every live agent
+  network with internet on the launcher thread. The list is read there, inside
+  the queued apply, so of two quick saves the later list is what is applied.
+  The old pasta is killed and
+  reaped first (its forwards, interface and local-network routes go with
+  it; the `prohibit` routes have no device and stay), then a new pasta starts
+  with the new ports and the setup helper adds the new `/32` routes. A
+  removed entry stops working at once, for open connections too; every
+  connection through pasta of those networks is reset. A launch also
+  restarts pasta of a network built with another allow-list (a restore, or a
+  write whose restart failed). Any failure for a network (including a
+  posture that cannot be read) leaves that network without pasta and marked
+  broken, never on the older, wider list; the other networks are still
+  applied. It is rebuilt when nothing runs in it, and refused
+  with `agent_network_lost` while something does. During a workspace fence
+  nothing is restarted; the fence stops every network.
 
 ## Consequences
 
@@ -323,10 +395,44 @@ Without (the reason sentence follows the typed reason), for example:
     internet;
   - pasta under Ubuntu 24.04's AppArmor profile and on the #1138 native host
     need operator receipts.
-- **Follow-ups:** slice 3 of #1130, IPv6; macOS (#1129) must meet this policy
+  - an allow-list entry opens what the operator chose: a local-network host
+    entry opens every port of that host, and a loopback port entry opens that
+    host service to every agent command of every session; Seraph cannot know
+    which other loopback ports belong to a service that trusts `127.0.0.1`
+    (only its own listeners and the reserved ports are refused);
+  - a live allow-list change resets every connection through pasta of each
+    live network, internet connections included.
+- **Follow-ups:** IPv6; macOS (#1129) must meet this policy
   or stay blocked; containers (#1135) will need `/dev/net/tun` for slice 2.
 
 ## Verification
+
+Slice 3, `backend/tests/test_agent_network_allowlist.py`:
+
+- with real bwrap and pasta on Linux (test 13): an allowed
+  `127.0.0.1:<port>` reaches a host listener on that port and a second host
+  listener stays refused; a command cannot bind the allowed port; a
+  local-network entry's `/32` route is in place and the rest of its range is
+  still refused; a Settings change restarts the session network's pasta in
+  place (same namespace, its background process still running), after which
+  the old port is refused and the new one reaches its listener; teardown
+  stops the restarted pasta;
+- on every host: the validator refuses every reserved port, the frontend
+  dev-server ports (3000, 3001, 5173, also with 422 from the API) and the
+  configured backend and frontend ports (test 9), and on Linux the port this
+  process listens on; `./manage.sh` passing the local ports to the backend;
+  refused address and entry shapes, `100.100.100.100` included; unreadable
+  host addresses putting every local-network entry out of effect; the consent line word for
+  word; the digest per entry kind, and an approval given before a change
+  refused at launch; the allow-list inactive without pasta; a stale saved
+  entry kept but not in effect; an unreadable or widened file giving no
+  allow-list; a private atomic save that reports a real change; pasta's
+  `-T`/`-U` ports and the `/32` route batch; a restart that stops the old
+  pasta first and never trusts a failure; the launch-time restart and the
+  Settings-time restart of only stale live internet networks (none during a
+  fence); two saves applied in order, the later list winning (gated on
+  events, no clock); a failed apply or unreadable posture dropping that
+  network's pasta; the Settings API round trip, refusing Seraph's port with 422.
 
 Slice 2, `backend/tests/test_agent_network_egress.py`, with real bwrap and
 pasta on Linux (CI installs `passt` and `iproute2`; a missing one fails there):

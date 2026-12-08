@@ -396,10 +396,11 @@ async def _assert_source_capacity(db, group, *, source_job_id=None):
     ADR-037 (#1284): no dollar allowance is compared, and an ``unknown``
     (finished, not priced yet) request record does not block.
     """
-    from src.db.models import InferenceCostReservation
     from src.workflows.general_task_accounting import entry_for
+    from src.workflows.inference_group_lookup import scoped_reservation_rows
     members = []
-    for row in (await db.execute(select(InferenceCostReservation))).scalars():
+    # Only this group's rows, through the indexed private lookup key (#1121).
+    for row in await scoped_reservation_rows(db, group=group):
         entry = entry_for(row)
         if entry is not None and entry["group_digest"] == digest(group.model_dump(mode="json")):
             members.append(row)

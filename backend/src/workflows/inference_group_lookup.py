@@ -107,3 +107,53 @@ async def group_reservation_rows(db, *, owner_id, group_id, group_digest,
     if sorted(ordinals) != list(range(1, len(rows) + 1)):
         deny()
     return rows
+
+
+async def scoped_reservation_rows(db, *, group=None, job_ids=(), operation_ids=()):
+    """Bounded, unverified reads for proof and pre-contact readers (#1114, #1121).
+
+    Returns, in table (rowid) order like the full-table read it replaces, the
+    rows whose private lookup key names ``group`` (through the indexed
+    ``(owner_id, group_lookup_key)`` path) plus the rows of ``job_ids`` and
+    ``operation_ids``. Rows are not digest-verified: these readers prove or
+    classify; the group caps that gate spend are enforced under the accounting
+    lock by the sealed ``_group_rows`` read (#1086, #1095).
+
+    With ``group``, a NULL or ``invalid`` key anywhere blocks, as
+    ``group_reservation_rows`` and ``_assert_group_keys_present`` do, because
+    such a row could be a member the key read would miss.
+    """
+    from sqlalchemy import and_, literal_column, or_
+    from src.db.models import InferenceCostReservation as Row
+    from src.workflows import inference_ledger
+    from src.workflows.inference_accounting import InferenceAccountingError
+
+    clauses = []
+    if group is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", group.group_id):
+            raise InferenceAccountingError("general_task_group_lookup_invalid")
+        if (await db.execute(select(Row.owner_id).where(or_(Row.group_lookup_key.is_(None),
+                Row.group_lookup_key == "invalid")).limit(1))).first() is not None:
+            raise InferenceAccountingError("general_task_group_lookup_invalid")
+        clauses.append(and_(Row.owner_id == group.owner_principal_id,
+            Row.group_lookup_key == "g:" + group.group_id))
+    job_ids, operation_ids = tuple(job_ids), tuple(operation_ids)
+    if job_ids:
+        clauses.append(Row.job_id.in_(job_ids))
+    if operation_ids:
+        clauses.append(Row.operation_id.in_(operation_ids))
+    if not clauses:
+        return []
+    rows = list((await db.execute(select(Row).where(or_(*clauses))
+        .order_by(literal_column("inference_cost_reservations.rowid")))).scalars())
+    if inference_ledger.SHADOW_FULL_LEDGER:
+        # Test-only oracle: the same rows, in the same order, as the full table
+        # filtered by evidence (not by the unhashed key).
+        full = list((await db.execute(select(Row))).scalars())
+        expected = [row.operation_id for row in full
+            if (group is not None and row.owner_id == group.owner_principal_id
+                and classify_group_lookup(row) == "g:" + group.group_id)
+            or row.job_id in job_ids or row.operation_id in operation_ids]
+        if [row.operation_id for row in rows] != expected:
+            raise AssertionError(f"scoped reservation read drift: {[r.operation_id for r in rows]} != {expected}")
+    return rows

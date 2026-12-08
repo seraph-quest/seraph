@@ -72,6 +72,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class AgentNetworkAllowListRequest(BaseModel):
+    """The operator's full allow-list for agent commands' private network (#1130 slice 3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entries: list[dict] = Field(max_length=64)
+
+
 class InterruptionModeRequest(BaseModel):
     mode: str
 
@@ -90,11 +98,10 @@ class ScreenAnalysisSettingsRequest(BaseModel):
     enabled: bool | None = None
     provider: str | None = None
     model: str | None = None
-    preserve_captures: bool | None = None
-    archive_dir: str | None = None
+    # The legacy capture fields (LEGACY_CAPTURE_SETTINGS_FIELDS) are not
+    # accepted here (#664): Seraph reads local image files and does not own
+    # capture cadence or preservation. ``extra="forbid"`` rejects them.
     screenshot_folder: str | None = None
-    min_seconds_between_captures: int | None = None
-    max_daily_captures: int | None = None
     archive_retention_days: int | None = None
     archive_max_mb: int | None = None
 
@@ -521,7 +528,7 @@ def _strip_derived_screen_fields(payload: dict[str, object], *, explicit_provide
     state and is never persisted here."""
     selected = payload.pop("provider_selected", None)
     for derived in ("provider_blocked_reason", "daemon_cloud_provider", "daemon_capture_handoff",
-            "near_tee_vision_available", "settings_unreadable"):
+            "near_tee_vision_available", "settings_unreadable", "deprecated_compatibility_fields"):
         payload.pop(derived, None)
     if payload.get("provider") in {"", None} and selected == "near_tee" and not explicit_provider:
         # Keep the operator's NEAR TEE choice across a temporarily unavailable slot.
@@ -1199,35 +1206,16 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
                 detail="Screenshot analysis model must be an OpenRouter-qualified id such as openrouter/provider/model",
             )
         payload["model"] = model
-    if body.preserve_captures is not None:
-        payload["preserve_captures"] = body.preserve_captures
-    if body.archive_dir is not None:
-        archive_dir = Path(body.archive_dir).expanduser().resolve()
-        archive_status = _archive_dir_status(archive_dir)
-        if (
-            archive_status["creation_error"]
-            or not archive_status["exists"]
-            or not archive_status["writable"]
-            or not archive_status["private"]
-        ):
-            raise HTTPException(status_code=422, detail="Screen archive directory must be private and writable")
-        payload["archive_dir"] = str(archive_dir)
     if body.screenshot_folder is not None:
         configured_root = body.screenshot_folder.strip()
         if configured_root:
             payload["screenshot_folder"] = _normalize_screenshot_folder_for_save(configured_root)
         else:
             payload.pop("screenshot_folder", None)
-    for field_name in (
-        "min_seconds_between_captures",
-        "max_daily_captures",
-        "archive_max_mb",
-    ):
-        value = getattr(body, field_name)
-        if value is not None:
-            if value < 0:
-                raise HTTPException(status_code=422, detail=f"{field_name} must be >= 0")
-            payload[field_name] = value
+    if body.archive_max_mb is not None:
+        if body.archive_max_mb < 0:
+            raise HTTPException(status_code=422, detail="archive_max_mb must be >= 0")
+        payload["archive_max_mb"] = body.archive_max_mb
     from src.observer.local_capture_upload import MIN_CAPTURE_STORE_CAP_MB
 
     if body.archive_max_mb is not None and 0 < body.archive_max_mb < MIN_CAPTURE_STORE_CAP_MB:
@@ -1655,6 +1643,80 @@ async def set_background_inference_settings(body: BackgroundInferenceSettingsReq
             detail={"code": "background_inference_settings_persist_failed", "message": "Toggles were not saved."},
         ) from exc
     return await background_inference_status()
+
+
+def _agent_network_allowlist_payload() -> dict:
+    """The saved allow-list, the entries in effect, and why any are not (#1130 slice 3)."""
+    from src.execution import agent_network_allowlist as allowlist_store
+    from src.tools.process_tools import _sandbox_posture
+
+    current = allowlist_store.state()
+    try:
+        posture = _sandbox_posture()
+    except Exception:
+        logger.warning("Process sandbox probe raised", exc_info=True)
+        posture = None
+    if posture is None or not posture.isolated:
+        reason = "sandbox_unavailable"
+    elif posture.egress != "pasta":
+        reason = "internet_off"
+    else:
+        reason = None
+    effective = current.effective if reason is None else None
+    return {
+        "schema_version": allowlist_store.SCHEMA_VERSION,
+        "entries": allowlist_store.entries(current.configured),
+        "error_code": current.error_code,
+        # In effect only with internet through pasta: without it there is no
+        # path to this computer's loopback or the local network at all.
+        "status": "inactive" if reason else ("active" if effective and not effective.empty else "empty"),
+        "inactive_reason": reason,
+        "inactive_detail": (None if reason is None else posture.internet_note if reason == "internet_off"
+                            else "agent commands are unavailable on this host"),
+        "effective_entries": allowlist_store.entries(effective) if effective is not None else [],
+        "inactive_entries": list(current.inactive),
+        "consent_note": effective.note() if effective is not None else None,
+        "refused_ports": sorted(allowlist_store.seraph_ports()),
+    }
+
+
+@router.get("/settings/agent-network-allowlist")
+async def get_agent_network_allowlist():
+    """Local services agent commands may reach: ports on this computer and local-network hosts."""
+    return await asyncio.to_thread(_agent_network_allowlist_payload)
+
+
+@router.put("/settings/agent-network-allowlist")
+async def set_agent_network_allowlist(body: AgentNetworkAllowListRequest):
+    """Replace the allow-list (operator Settings only); a real change restarts each live network's pasta.
+
+    Agents cannot reach this API (their private network has no path to
+    Seraph) and their tools cannot write the file (registry: read-only).
+    The entries in effect are part of the sandbox posture digest, so an
+    approval given before the change no longer matches.
+    """
+    from src.execution import agent_network_allowlist as allowlist_store
+    from src.tools.process_tools import process_runtime_manager
+
+    try:
+        _saved, changed = await asyncio.to_thread(allowlist_store.write, body.entries)
+    except allowlist_store.AllowListInvalid as exc:
+        raise HTTPException(status_code=422, detail={"code": allowlist_store.INVALID, "reason": exc.reason,
+                                                     "entry": exc.index, "message": exc.message}) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail={"code": "agent_network_allowlist_persist_failed",
+                                                     "message": "The allow-list was not saved."}) from exc
+    applied = {"restarted": 0, "failed": 0}
+    if changed:
+        try:
+            applied = await asyncio.to_thread(process_runtime_manager.apply_agent_network_allowlist)
+        except Exception:
+            # The list is saved; every launch also checks it (a stale network
+            # has pasta restarted before use), so report rather than hide it.
+            logger.exception("Applying the agent-network allow-list to live networks failed")
+            applied = {"restarted": 0, "failed": 0, "error": "apply_failed"}
+    payload = await asyncio.to_thread(_agent_network_allowlist_payload)
+    return {**payload, "changed": changed, "applied": applied}
 
 
 @router.get("/settings/tool-policy-mode")

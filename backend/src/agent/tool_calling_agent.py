@@ -12,6 +12,12 @@ Every Seraph agent factory builds this subclass. It re-raises any
 out of ``agent.run``; all other tool errors still become observations. A
 managed or delegated sub-agent built from this class propagates the same way,
 because the parent unwraps the interrupt again from its own tool call.
+
+A ``RuntimeRevokedError`` (the operator session was revoked mid-run) also
+leaves the loop at once, so no further model request follows the revoking
+tool call (#1116). It is not an ``AgentControlFlowInterrupt``: it is not a
+pause, and the tool may already have had effects, so turn bookkeeping that
+records an interrupt as ``no_effect`` must not see it as one.
 """
 from __future__ import annotations
 
@@ -21,6 +27,7 @@ from smolagents import ToolCallingAgent as _SmolagentsToolCallingAgent
 from smolagents.utils import AgentToolExecutionError
 
 from src.agent.exceptions import AgentControlFlowInterrupt
+from src.auth.cancellation import RuntimeRevokedError
 
 
 def control_flow_interrupt(error: BaseException) -> AgentControlFlowInterrupt | None:
@@ -35,12 +42,24 @@ def control_flow_interrupt(error: BaseException) -> AgentControlFlowInterrupt | 
     return None
 
 
+def runtime_revocation(error: BaseException) -> RuntimeRevokedError | None:
+    """The revocation in ``error``'s explicit ``raise ... from`` chain, if any."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(seen) < 8:
+        if isinstance(current, RuntimeRevokedError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__
+    return None
+
+
 class ToolCallingAgent(_SmolagentsToolCallingAgent):
     def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str) -> Any:
         try:
             return super().execute_tool_call(tool_name, arguments)
         except AgentToolExecutionError as error:
-            interrupt = control_flow_interrupt(error)
-            if interrupt is None:
+            exit_error = control_flow_interrupt(error) or runtime_revocation(error)
+            if exit_error is None:
                 raise
-            raise interrupt from None
+            raise exit_error from None

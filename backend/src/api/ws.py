@@ -13,7 +13,7 @@ from config.settings import settings
 from src.approval.exceptions import ApprovalRequired
 from src.approval.repository import approval_repository
 from src.approval.runtime import get_current_approval_mode, reset_runtime_context, set_runtime_context
-from src.auth.cancellation import reset_revocation_guard, set_revocation_guard
+from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, set_revocation_guard
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import (
     direct_chat_turn_timeout,
@@ -1453,6 +1453,18 @@ async def websocket_chat(websocket: WebSocket):
                 active_turn_completed = True
                 await _cordis_blocked("native_original_root_inactive")
                 raise
+            except RuntimeRevokedError as exc:
+                # #1116: a tool saw the revocation and the agent loop left at
+                # once. This is the revoked outcome, never a generic agent
+                # error and never a success: block the turn, close the socket
+                # as the session watcher does, and leave the handler.
+                active_turn_completed = True
+                auth_revoked.set()
+                revocation_guard.set()
+                await _cordis_blocked("native_original_root_inactive")
+                with suppress(Exception):
+                    await websocket.close(code=4401, reason="session_revoked")
+                raise _OperatorSessionRevoked from exc
             except NoCompliantModelRouteError as exc:
                 await _cordis_blocked(NoCompliantModelRouteError.code)
                 safe_reason = await redact_secrets_in_text(str(exc) or NoCompliantModelRouteError.code)

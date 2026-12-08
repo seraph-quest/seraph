@@ -16,6 +16,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from src.runtime_plugins import composition
 from src.runtime_plugins.bridge import CordisHost, HostBlocked, Pending
 from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, NPM_VERSION, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
 from src.runtime_plugins.protocol import ProtocolError, decode_json, encode_frame, read_frame, validate_frame
@@ -116,24 +117,45 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             node = Path(directory) / "node"
             node.write_text("version probe is mocked; this fixture never executes\n")
             node.chmod(0o700)
-            with patch("src.runtime_plugins.composition.subprocess.run", return_value=Mock(stdout=b"v22.11.0\n")) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+            with patch("src.runtime_plugins.composition._probe_node_version", new=AsyncMock(return_value=b"v22.11.0\n")) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start()); spawn.assert_not_called()
                 self.assertEqual(host.snapshot()["reason"], "node_unsupported")
                 # The probe runs the resolved path: macOS tmp lives under the /var -> /private/var symlink.
-                version_probe.assert_called_once_with([str(node.resolve()), "--version"],
-                    env=CHILD_ENV, close_fds=True, capture_output=True, timeout=1, check=True)
+                version_probe.assert_awaited_once_with(node.resolve())
+
+    def test_a_slow_first_node_run_is_never_judged_unsupported(self):
+        """#1424: the probe's duration never decides support; only a hung probe has its own reason."""
+        with tempfile.TemporaryDirectory(prefix="seraph-node-slow-") as directory:
+            node = Path(directory) / "node"
+            node.write_text("version probe is mocked; this fixture never executes\n")
+            node.chmod(0o700)
+
+            def first_run(command, **kwargs):
+                # However long macOS takes to check a new binary, the probe waits for it to exit.
+                self.assertGreaterEqual(kwargs["timeout"], composition.NODE_PROBE_LIVENESS_SECONDS)
+                return Mock(stdout=b"v24.13.1\n")
+
+            with patch("src.runtime_plugins.composition.subprocess.run", side_effect=first_run):
+                self.assertEqual(reviewed_node(node), (node.resolve(), "v24.13.1"))
+            hung = subprocess.TimeoutExpired([str(node), "--version"], composition.NODE_PROBE_LIVENESS_SECONDS)
+            with patch("src.runtime_plugins.composition.subprocess.run", side_effect=hung):
+                with self.assertRaises(CompositionBlocked) as blocked:
+                    reviewed_node(node)
+            self.assertEqual(blocked.exception.reason, "node_probe_unresponsive")
+            from src.runtime_plugins.bridge import cordis_recovery
+            self.assertIn("CORDIS_NODE_PATH", cordis_recovery("blocked", "node_probe_unresponsive"))
 
     async def test_untrusted_node_blocks_before_version_probe_or_child(self):
         with tempfile.TemporaryDirectory(prefix="seraph-node-untrusted-") as directory:
             node = Path(directory) / "node"
             node.write_text("untrusted fixture must never execute\n")
             node.chmod(0o777)
-            with patch("src.runtime_plugins.composition.subprocess.run") as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+            with patch("src.runtime_plugins.composition._probe_node_version", new=AsyncMock()) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start())
                 self.assertEqual(host.snapshot()["reason"], "unreviewed_runtime_path")
-                version_probe.assert_not_called()
+                version_probe.assert_not_awaited()
                 spawn.assert_not_called()
 
     async def test_unknown_cleanup_retains_capacity_and_blocks_restart(self):
@@ -408,6 +430,10 @@ class ActualHostTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         async def delayed_return(*args, **kwargs):
             process = await original(*args, **kwargs)
+            if args[1:] == ("--version",):
+                # The #1424 Node version probe; its own mid-spawn cancellation is
+                # covered in test_node_probe_1424.py. This test gates the host child.
+                return process
             created.set()
             await release.wait()
             return process

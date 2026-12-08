@@ -332,7 +332,12 @@ OWNERS = (*OWNERS,
         "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
         "src.api.settings:_report_receipt_summary_fast": "thread",
         "src.api.settings:_screenshot_folder_summary_fast": "thread",
-        "src.api.settings:get_repo_sandbox_settings": "thread"}),
+        "src.api.settings:get_repo_sandbox_settings": "thread",
+        # #1130 slice 3: the agent-network allow-list reads the sandbox posture
+        # and saves off the event loop; a real change restarts pasta of live
+        # agent networks on the process launcher thread (seraph.sandbox.v1).
+        "src.api.settings:get_agent_network_allowlist": "thread",
+        "src.api.settings:set_agent_network_allowlist": "thread"}),
     *_owned("seraph.http.v1", _COCKPIT, {
         "src.app:create_app.health": "router", "src.api.router:api_router": "router",
         **{f"src.api.{name}:router": "router" for name in _HTTP_ROUTERS},
@@ -517,8 +522,10 @@ OWNERS = (*OWNERS,
         # identity at session teardown, fences, shutdown and probe end.
         "src.execution.process_isolation:AgentNetwork": "lifecycle_method",
         "src.execution.process_isolation:AgentNetwork._create_anchor": "subprocess",
-        # #1130 slice 2: pasta attached to the anchor (fixed flags, no port
-        # mapping, no agent input) and the fixed setup helper (the bootstrap
+        # #1130 slice 2: pasta attached to the anchor (fixed flags, no agent
+        # input; slice 3: only the operator allow-list's loopback ports are
+        # forwarded, and a Settings change restarts it through the same
+        # attach on the launcher thread) and the fixed setup helper (the bootstrap
         # joined to the anchor with only CAP_NET_ADMIN, running ``ip -batch``
         # on input Seraph generates); both forked with the anchor's thread and
         # stopped with it.
@@ -679,6 +686,9 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.runtime_plugins.cli:build": ("subprocess", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build)"),
         "src.runtime_plugins.cli:reviewed_npm": ("subprocess", _BOOTSTRAP + "reviewed npm invocation for that build"),
         "src.runtime_plugins.composition:reviewed_node": ("subprocess", _BOOTSTRAP + "reviewed Node version probe"),
+        "src.runtime_plugins.composition:_probe_node_version": (
+            "subprocess background_task", _BOOTSTRAP + "the same probe as an asyncio child on the host's start path (#1424);"
+            " its spawn runs as a shielded future so a cancelled start still reaps the child"),
     }),
     *_excluded("utility", {
         "src.utils.background:track_task": ("background_task", "the tracked-task primitive every owner calls"),
@@ -846,6 +856,8 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "WORKSPACE_DIR": ("path", "the workspace root, checked against the production bind"),
     "container": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
     "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "SERAPH_LAUNCHER_ENV_FILE": ("server_process", "the env file the managed launcher read, checked against "
+                                 "the composition profile's env_file (#1417)"),
     "SERAPH_WORKER_PARENT_PID": ("server_process", "the passive worker's supervising parent, for the parent-loss check"),
     "SERAPH_PRODUCTION_MOUNT_SOURCE": ("server_process", "production container mount source check"),
     "SERAPH_PRODUCTION_BIND_IDENTITY": ("server_process", "production container bind identity check"),
@@ -868,6 +880,7 @@ DYNAMIC_ENV_READS: Mapping[str, str] = MappingProxyType({
     "src.tools.mcp_manager:MCPManager._resolve_env_vars": "${VAR} references in the operator's MCP config",
     f"{_ENV}:_env_enabled": "the ENV_READER_FUNCS helper; its callers' literal names are scanned",
     "src.model_fabric.contracts:ProviderProfile.api_key": "a profile's credential env name (credentials only)",
+    "src.execution.agent_network_allowlist:seraph_ports": "Seraph's own listener ports from the literal _PORT_ENVIRONMENT tuple, only to refuse them",
 })
 # Helpers whose argument at the given position is an environment variable name.
 ENV_READER_FUNCS = frozenset({("_env_enabled", 0), ("_env_value", 1)})

@@ -1369,6 +1369,11 @@ lock, no database, no provider. The fix is logged (`Composition refused:
 - `profile_unknown`;
 - `profile_environment_mismatch`: for example `prod` in development, or `local`
   in production;
+- `profile_env_file_mismatch`: the managed launcher read a different env file
+  than the profile names (`local`: `.env.dev`, `prod`: `.env.prod`; `headless`
+  names none). `manage.sh` and both Compose files pass the file they read as
+  `SERAPH_LAUNCHER_ENV_FILE`; a process no managed launcher started has
+  nothing to compare (#1417);
 - `profile_no_login_forbidden`;
 - `profile_trust_bundle_missing`: `seraph-trust` is absent or not first;
 - `profile_core_bundle_missing`, `profile_bundle_unknown`,
@@ -2261,8 +2266,41 @@ Reason: ..." with the typed `agent_egress_unavailable:<reason>`
 native preflight's `process_sandbox` line and `host status` also show with
 the remedy. `list_processes` shows `network: session_internet` or
 `session_private`. Seraph never runs `sudo` and never changes host firewall,
-sysctl or interfaces; `host build` does not install `passt`. The operator
-allow-list for local services is #1130 slice 3.
+sysctl or interfaces; `host build` does not install `passt`.
+
+**Local services agent commands may reach (#1130 slice 3).** Off by default.
+In Settings the operator can add a port on this computer's loopback (TCP or
+UDP) or one host on the local network (a private or CGNAT IPv4 address; every
+port of that host). A port entry is pasta's own forward (`-T`/`-U`): inside
+the agent network `127.0.0.1:<port>` reaches the host's `127.0.0.1:<port>`
+and no other port does, and no agent server can bind that port. A host entry
+is a `/32` route through pasta, more specific than the blocked range. Seraph's
+own listener ports (read from the running backend), `PROD_HOST_BACKEND_PORT`,
+`LOCAL_BACKEND_PORT`, `LOCAL_FRONTEND_PORT` (passed by `./manage.sh`), and 80,
+443, 2019, 3000, 3001, 5173 (the frontend dev servers proxy `/api` to Seraph),
+8003 and 8004 are always refused, as are metadata, loopback, Tailscale's
+`100.100.100.100`, public and this computer's own addresses as host entries;
+when this computer's addresses cannot be read every host entry is out of
+effect (`host_addresses_unreadable`). The
+entries live in `agent-network-settings.json` in the workspace (optional
+canonical state, read-only to agent tools and the sandbox view; there is no
+agent tool for it), validated again at every read: an unreadable file means no
+allow-list and `agent_network_allowlist_unreadable` in Settings, and a saved
+entry that later collides with a Seraph port or this computer's address is
+shown as not in effect with its reason. The allow-list is in effect only with
+internet through pasta. The entries in effect are part of the posture digest
+(`network_allowlist_sha256`), so a change invalidates earlier approvals, and
+both tools' approvals add "You also allowed: 127.0.0.1:11434 (TCP) on this
+computer; 192.168.1.50 on your local network (all ports)." A save that really
+changes the list restarts pasta of every live session network at once (a
+removed entry stops working for open connections too; every connection through
+those networks' pasta is reset); a launch also restarts pasta of a network
+built with another list. The list is read when the restart runs, so the later
+of two quick saves wins. A failed restart leaves that network without pasta and
+unused (rebuilt, or `agent_network_lost` while its commands run), never on the
+older list. `GET`/`PUT
+/api/settings/agent-network-allowlist` carry the saved and effective entries,
+the inactive ones with reasons, the consent line and the refused ports.
 
 The approval for both tools states this network;
 the earlier notes about the shared host network are gone. A network is
@@ -2351,9 +2389,7 @@ tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
 A macOS adapter is tracked in
 [#1129](https://github.com/seraph-quest/seraph/issues/1129); inside a
 container, internet for agent commands will also need `/dev/net/tun`
-([#1135](https://github.com/seraph-quest/seraph/issues/1135)). The operator
-allow-list for local services is
-[#1130](https://github.com/seraph-quest/seraph/issues/1130) slice 3.
+([#1135](https://github.com/seraph-quest/seraph/issues/1135)).
 
 ### Repository-work capability seam (#1328)
 
@@ -3397,7 +3433,12 @@ same Node: when the package is missing or stale it runs `cordis build`; like the
 frontend it never installs dependencies, so a fresh checkout first runs
 `npm ci --prefix runtime/cordis --ignore-scripts`. Otherwise it prints the
 blocked reason (`build_dependencies_missing`, `node_unsupported`, ...) and the
-exact fix while core startup continues. Runtime status (Settings → Diagnostics →
+exact fix while core startup continues. The host's `node --version` probe
+runs as an asyncio child, so the backend keeps serving while it runs, and
+shutdown kills and reaps it. It has no short limit, so a slow first run (macOS
+checking a new Node binary) never reads as unsupported; only a probe still
+running after 120 s is killed and reported as `node_probe_unresponsive`, and
+the next start probes again (#1424). Runtime status (Settings → Diagnostics →
 Runtime host)
 and the discovery panel carry the same fix (`recovery`): install Node 22.12+/24
 and set `CORDIS_NODE_PATH`, run the `npm ci` above, or run
@@ -6534,7 +6575,13 @@ and reports `capture_store.limits_status`. While the file is unreadable,
 `enabled: false` and `limits_unknown: true`, which every reader treats as
 unreadable until both limits are saved (#1266). A non-zero `archive_max_mb` below 8
 (one capture can be 8 MiB) is refused with 422, and the file a request just
-wrote is never pruned by that request. The settings file is written atomically. After a topology
+wrote is never pruned by that request. The settings file is written atomically.
+`PUT /api/settings/screen-analysis` no longer accepts the legacy capture fields
+`preserve_captures`, `archive_dir`, `min_seconds_between_captures` and
+`max_daily_captures` (422, [#664](https://github.com/seraph-quest/seraph/issues/664)):
+Seraph reads local image files and does not own capture cadence. An existing
+settings file that holds them still loads; the GET projects them read-only for
+the optional daemon and lists them in `deprecated_compatibility_fields`. After a topology
 switch or a long run of failed uploads, the two stores together can hold up
 to twice the cap until retention ages the idle store out. A record whose
 image was pruned stays readable: `GET /api/observer/screen-artifacts` reports

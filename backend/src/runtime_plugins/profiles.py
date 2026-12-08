@@ -244,7 +244,9 @@ class Profile:
     # "non_production" (anything else, matching what operator authentication and
     # the worker already accept) or "any".
     environments: str
-    # The environment file the managed launcher reads; None means either.
+    # The environment file the managed launcher reads; None means either. The
+    # launcher names the file it read in ``LAUNCHER_ENV_FILE_ENV``, and
+    # ``compose_profile`` refuses a profile whose file differs (#1417).
     env_file: str | None
     patch: tuple[dict[str, Any], ...] = ()
 
@@ -495,13 +497,16 @@ def env_base_layer(applied: list[tuple[str, Any, str]], env_values: dict[str, An
 def compose_profile(requested: str | None, *, deployment_environment: str, local_no_login: bool,
                     operator_patch: list[Any] | None, profiles: dict[str, Profile] | None = None,
                     env_values: dict[str, Any] | None = None,
-                    connector_pins: Mapping[str, str] | None = None) -> ComposedProfile:
+                    connector_pins: Mapping[str, str] | None = None,
+                    launcher_env_file: str | None = None) -> ComposedProfile:
     """Validate the selected profile and its layers; raise ``CompositionProfileInvalid`` before boot.
 
     ``env_values`` are the row settings the environment sets explicitly; None
     means the environment was not read (the offline dump). ``connector_pins``
     are the reviewed profile's pinned connectors; None reads and validates
-    them once (``reviewed_connector_pins``).
+    them once (``reviewed_connector_pins``). ``launcher_env_file`` is the env
+    file the managed launcher says it read; None (or empty) means no managed
+    launcher started this process, so there is nothing to compare.
     """
     catalogue = PROFILES if profiles is None else profiles
     profile_id, source = resolve_profile_id(requested, deployment_environment)
@@ -514,6 +519,10 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
             profile.environments == "production" and not production) or (
             profile.environments == "non_production" and production):
         raise CompositionProfileInvalid("profile_environment_mismatch")
+    if launcher_env_file and profile.env_file is not None and launcher_env_file != profile.env_file:
+        # #1417: the profile names the env file its launcher reads; a launcher
+        # that read another one would boot this profile on the wrong settings.
+        raise CompositionProfileInvalid("profile_env_file_mismatch")
     if local_no_login and environment in PRODUCTION_ENVIRONMENTS:
         # Startup validation already refuses this; a profile never carries it either.
         raise CompositionProfileInvalid("profile_no_login_forbidden")
@@ -527,6 +536,11 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
     return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base, pins)
 
 
+# The basename of the env file the managed launcher read (``manage.sh``, and the
+# Compose files for their containers); unset when no managed launcher started
+# this process (#1417).
+LAUNCHER_ENV_FILE_ENV = "SERAPH_LAUNCHER_ENV_FILE"
+
 # The composition this process booted through (one per process, set by the
 # lifespan before any provider activates and cleared on shutdown).
 _booted: ComposedProfile | None = None
@@ -539,7 +553,8 @@ def boot_profile() -> ComposedProfile:
     composed = compose_profile(settings.composition_profile, deployment_environment=settings.deployment_environment,
                                local_no_login=bool(settings.operator_auth_local_no_login),
                                operator_patch=load_operator_patch(Path(settings.workspace_dir)),
-                               env_values=explicit_env_values(settings))
+                               env_values=explicit_env_values(settings),
+                               launcher_env_file=os.environ.get(LAUNCHER_ENV_FILE_ENV) or None)
     _booted = composed
     return composed
 
@@ -578,6 +593,12 @@ def effective_row(row_id: str, base: Any = _UNSET) -> Any:
         set_by_patch, value = _booted.value(row_id)
         if set_by_patch:
             return value
+    # #1417: with no booted composition (tests, offline tools, a process that
+    # never ran the lifespan) the patch layers are not consulted at all, so an
+    # operator patch row is not applied. Every entry point that serves the app
+    # or runs its jobs must call ``boot_profile`` first, as the lifespan does
+    # before any provider starts; tests/test_composition_profiles_1204.py pins
+    # this fallback.
     if spec.env_stage == "retired":
         # The removed env flag is never read again; boot already refused a value it would drop.
         return spec.default
@@ -682,11 +703,15 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
         where = "" if error.row_id is None else f" (row {error.row_id if error.row_id in PATCH_ROWS else 'redacted'})"
         return (f"Composition refused: {error.reason}{where}. Fix or remove <workspace>/{OPERATOR_PATCH_FILE} "
                 "(rows: " + ", ".join(sorted(PATCH_ROWS)) + "), then restart.")
+    if error.reason == "profile_env_file_mismatch":
+        return ("Composition refused: profile_env_file_mismatch. The launcher read a different env file than "
+                "the profile names (local: .env.dev, prod: .env.prod). Start with the matching ./manage.sh -e "
+                "environment or set COMPOSITION_PROFILE to the profile for that file, then restart.")
     return (f"Composition refused: {error.reason}. Set COMPOSITION_PROFILE to one of "
             + ", ".join(PROFILES) + " that matches DEPLOYMENT_ENVIRONMENT (or leave it empty), then restart.")
 
 
-__all__ = ["BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
+__all__ = ["LAUNCHER_ENV_FILE_ENV", "BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
            "ENV_IGNORED_EVENT", "ENV_STAGES", "Bundle", "ComposedProfile", "CompositionProfileInvalid", "EnvBase",
            "OPERATOR_PATCH_FILE", "PATCH_ROWS", "PATCH_SCHEMA", "PROFILES", "PatchRow", "Profile",
            "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "reviewed_connector_pins", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",

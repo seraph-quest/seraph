@@ -213,15 +213,14 @@ async def test_a_night_away_is_one_observed_change(night):
 
 
 @pytest.mark.asyncio
-async def test_a_mode_change_and_a_rest_message_are_activity(client):
-    context_manager._context.user_state = "away"
+async def test_a_mode_change_is_activity_and_a_refused_message_is_not(client):
     assert context_manager.get_context().last_interaction is None
     assert (await client.put("/api/settings/interruption-mode", json={"mode": "active"})).status_code == 200
     assert context_manager.get_context().last_interaction is not None
     context_manager._context.last_interaction = None
     with patch("src.api.chat.enter_chat_route", AsyncMock(return_value=({"reason": "blocked"}, "blocked", False))):
-        await client.post("/api/chat", json={"message": "Hello"})
-    assert context_manager.get_context().last_interaction is not None
+        assert (await client.post("/api/chat", json={"message": "Hello"})).status_code == 503
+    assert context_manager.get_context().last_interaction is None
 
 
 @pytest.mark.asyncio

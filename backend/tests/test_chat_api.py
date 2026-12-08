@@ -427,7 +427,9 @@ class TestChatAPI:
 
         monkeypatch.setattr(session_manager, "add_message", add_after_every_read)
         payload = {"message": "Send once", "message_id": "concurrent-1", "session_id": session_id}
-        responses = await asyncio.gather(*(client.post("/api/chat", json=payload) for _ in range(requests)))
+        with patch("src.observer.manager.context_manager.update_last_interaction") as user_was_active:
+            responses = await asyncio.gather(*(client.post("/api/chat", json=payload) for _ in range(requests)))
+        user_was_active.assert_called_once_with()  # for the admitted request only
 
         assert sorted(response.status_code for response in responses) == [200] + [409] * (requests - 1)
         assert {response.json()["detail"]["code"] for response in responses if response.status_code == 409} == {

@@ -223,6 +223,12 @@ async def test_a_failed_deletion_is_reported_and_can_be_retried(source, client, 
     def refuse(*_args, **_kwargs):
         raise PermissionError("injected")
 
+    async def signed_in(_session_id):
+        from src.auth import middleware
+        return middleware.test_bypass_operator()
+    # The fixture's operator is the test bypass, which the Permissions route would look up as a real login.
+    monkeypatch.setattr("src.extensions.effective_grants.authenticate_session", signed_in)
+
     async def permissions():
         rows = (await client.get("/api/extensions/effective-grants")).json()["grants"]
         return next(row for row in rows if row["record_id"] == "connection")

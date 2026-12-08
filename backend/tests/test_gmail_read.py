@@ -639,7 +639,7 @@ async def test_mail_request_body_limit_is_generic_and_does_not_echo_secret(monke
 
 
 @pytest.mark.asyncio
-async def test_cancelled_mail_control_stops_before_second_contact_and_never_publishes(monkeypatch, tmp_path: Path):
+async def test_cancelled_mail_control_stops_before_second_contact_and_never_publishes(async_db, monkeypatch, tmp_path: Path):
     class FakeRepository:
         def __init__(self):
             self.assertions = 0

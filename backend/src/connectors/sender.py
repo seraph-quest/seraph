@@ -275,9 +275,11 @@ def _checked_draft_request(request: Any) -> DraftRequest:
 # approve surface exactly what is sent and nothing can ride along invisibly.
 #
 # * Letters, numbers, punctuation and symbols (categories L*, N*, P*, S*), the plain space,
-#   tab, line feed, and carriage return only as part of CR LF. No other space or control.
+#   tab and line feed. No other space or control; no carriage return, so a line break has one form.
+# * Only NFC text: a composed and a decomposed accent look the same, so one of them is refused.
+# * No look-alike letters from another script (``_look_alike``, #1423).
 # * Combining marks (Mn, Mc, Me) only directly after a letter or number, at most two in a row
-#   (accents in decomposed form, e + U+0301). Never the invisible marks below.
+#   (marks that have no composed form). Never the invisible marks below.
 # * U+FE0E / U+FE0F only directly after a pictographic character, and U+FE0F after 0-9, # or *
 #   only when the keycap U+20E3 follows. Never after a letter, a joiner, another selector or a mark.
 # * U+200D (zero-width joiner) only between two pictographic characters; the left one may carry
@@ -335,6 +337,90 @@ _KEYCAP_BASES = frozenset(map(ord, "0123456789#*"))
 _KEYCAP = 0x20E3
 
 
+# Living scripts with letters drawn like Latin ones, by Unicode character name (Python has no Script
+# property). Greek letters such as the mu in a unit or the omega in an ohm value are distinct and
+# may stand next to Latin; only the look-alikes below count for Greek.
+_LATIN_LIKE_SCRIPTS = ("CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "LISU", "CANADIAN", "TIFINAGH", "OSAGE")
+# Scripts out of everyday use (UAX #31 Table 4) that share many Latin shapes: refused altogether.
+_HISTORIC_SCRIPTS = ("COPTIC ", "OLD ITALIC ", "LYCIAN ", "LYDIAN ", "CARIAN ", "RUNIC ", "GOTHIC ", "DESERET ",
+                     "ELBASAN ", "WARANG CITI ", "MEDEFAIDRIN ", "VITHKUQI ")
+# Latin letters drawn like another Latin letter or a mark: script a and g, iotas, clicks, small capitals c o s u v w z.
+_LATIN_LOOK_ALIKES = frozenset(map(chr, (
+    0x0251, 0x0261, 0x0196, 0x0269, 0x01C0, 0x01C3, 0x1D04, 0x1D0F, 0xA731, 0x1D1C, 0x1D20, 0x1D21, 0x1D22)))
+# Letters that most fonts draw exactly like a Latin letter (from UTS #39 confusables.txt), without marks.
+_CYRILLIC_LOOK_ALIKES = frozenset(map(chr, (
+    0x0405, 0x0406, 0x0408, 0x0410, 0x0412, 0x0415, 0x041A, 0x041C, 0x041D, 0x041E, 0x0420, 0x0421, 0x0422,
+    0x0423, 0x0425, 0x0430, 0x0435, 0x043E, 0x0440, 0x0441, 0x0443, 0x0445, 0x0455, 0x0456, 0x0458, 0x04AE,
+    0x04AF, 0x04BB, 0x04C0, 0x04CF, 0x0501, 0x050C, 0x051A, 0x051B, 0x051C, 0x051D)))
+_GREEK_LOOK_ALIKES = frozenset(map(chr, (
+    0x037F, 0x0391, 0x0392, 0x0395, 0x0396, 0x0397, 0x0399, 0x039A, 0x039C, 0x039D, 0x039F, 0x03A1, 0x03A4,
+    0x03A5, 0x03A7, 0x03BD, 0x03BF, 0x03C1, 0x03C5, 0x03F2, 0x03F3, 0x03F9)))
+_LOOK_ALIKES = {"CYRILLIC": _CYRILLIC_LOOK_ALIKES, "GREEK": _GREEK_LOOK_ALIKES, **{
+    script: frozenset(map(chr, points)) for script, points in {
+        "ARMENIAN": (0x053C, 0x0548, 0x054D, 0x054F, 0x0555, 0x0561, 0x0566, 0x0570, 0x0575, 0x0578, 0x057C, 0x057D,
+                     0x0580, 0x0581, 0x0582, 0x0585),
+        # Capitals; a small letter is judged by its capital, which has the same shape.
+        "CHEROKEE": (0x13A0, 0x13A1, 0x13A2, 0x13A5, 0x13A9, 0x13AA, 0x13AB, 0x13AC, 0x13B3, 0x13B7, 0x13BB, 0x13BD,
+                     0x13C0, 0x13C2, 0x13C3, 0x13CE, 0x13CF, 0x13D2, 0x13D4, 0x13D5, 0x13D9, 0x13DA, 0x13DE, 0x13DF,
+                     0x13E2, 0x13E6, 0x13E7, 0x13EE, 0x13F3, 0x13F4),
+        # Also the tone letters U+A4F8-A4FD, drawn like full stops, commas and colons.
+        "LISU": (0xA4D0, 0xA4D1, 0xA4D2, 0xA4D3, 0xA4D4, 0xA4D6, 0xA4D7, 0xA4D9, 0xA4DA, 0xA4DC, 0xA4DD, 0xA4DF,
+                 0xA4E0, 0xA4E1, 0xA4E2, 0xA4E3, 0xA4E6, 0xA4E7, 0xA4EA, 0xA4EB, 0xA4EC, 0xA4EE, 0xA4F0, 0xA4F2,
+                 0xA4F3, 0xA4F4, *range(0xA4F8, 0xA4FE)),
+        "CANADIAN": (0x142F, 0x144C, 0x146D, 0x146F, 0x148D, 0x14AA, 0x1541, 0x157C, 0x157D, 0x1587, 0x15AF, 0x15C5,
+                     0x15DE, 0x15EA, 0x15F0, 0x15F7),
+        "TIFINAGH": (0x2D39, 0x2D4F, 0x2D54, 0x2D55, 0x2D5D),
+        "OSAGE": (0x104B4, 0x104C2, 0x104CE, 0x104EA, 0x104F6)}.items()}}
+# Mathematical alphanumerics: whole alphabets that only restyle Latin, Greek and digits.
+_MATH_ALPHANUMERIC = range(0x1D400, 0x1D800)
+
+
+def _look_alike(value: str) -> bool:
+    """True when a letter of ``value`` can pass for a letter of another script (#1423, after UTS #39).
+
+    * A word that mixes look-alike scripts: "pay" with a Cyrillic a. Any letter of a script in
+      ``_LATIN_LIKE_SCRIPTS`` beside a Latin one counts; for Greek only its look-alike letters do.
+    * A word made only of one such script's look-alikes ("pay" entirely in Cyrillic), unless another
+      word of the same text, in that script alone, has a distinct letter: then the script is in use.
+      One Greek letter is a symbol (a mu, a delta), not Greek in use. So a short text whose every
+      letter is a look-alike is refused even when it is a real word.
+    * A character that only restyles or joins Latin letters or digits: mathematical alphanumerics,
+      Roman numeral characters, ligatures; and ``_LATIN_LOOK_ALIKES``.
+    * Any letter of a script in ``_HISTORIC_SCRIPTS``.
+    """
+    import unicodedata
+    words: list[dict[str, set[str]]] = [{}]
+    for char in unicodedata.normalize("NFD", value):  # so an accented look-alike is judged by its letter
+        if ord(char) in _MATH_ALPHANUMERIC or char in _LATIN_LOOK_ALIKES:
+            return True
+        category = unicodedata.category(char)[0]
+        if (category in {"L", "N"} and not _pictographic(ord(char))
+                and unicodedata.decomposition(char).startswith(("<compat>", "<font>"))
+                and any(part.isascii() and part.isalnum() for part in unicodedata.normalize("NFKD", char))):
+            return True
+        if category == "L":
+            name = unicodedata.name(char, "")
+            if name.startswith(_HISTORIC_SCRIPTS):
+                return True
+            script = next((item for item in ("LATIN", *_LATIN_LIKE_SCRIPTS) if item in name.split()[:2]), None)
+            if script is not None:
+                words[-1].setdefault(script, set()).add(char.upper() if script == "CHEROKEE" else char)
+        elif category not in {"M", "N"} and words[-1]:
+            words.append({})
+    in_use = {script for word in words if len(word) == 1 for script, letters in word.items()
+              if script in _LOOK_ALIKES and not letters <= _LOOK_ALIKES[script]
+              and (script != "GREEK" or len(letters) > 1)}
+    for word in words:
+        mixed = {script for script, letters in word.items() if script != "GREEK" or letters & _GREEK_LOOK_ALIKES}
+        if len(mixed) > 1:
+            return True
+        if len(word) == 1:
+            (script, letters), = word.items()
+            if script in _LOOK_ALIKES and letters <= _LOOK_ALIKES[script] and script not in in_use:
+                return True
+    return False
+
+
 def _pictographic(point: int) -> bool:
     return any(low <= point <= high for low, high in _PICTOGRAPHIC)
 
@@ -346,9 +432,12 @@ def _ignorable(point: int) -> bool:
 def _visible_text(value: str) -> bool:
     """True when every character of ``value`` is one the operator can see (the allowlist above).
 
-    Residual, by design: an optional U+200D between two emoji that do not form one glyph, and a
-    redundant U+FE0F after an emoji that already shows as emoji, are visible-text no-ops and can
-    carry about one bit per visible emoji. Everything else hidden is refused.
+    Residual, by design, about 2 to 2.6 bits per visible emoji: after a pictograph with no variation
+    sequence, no selector, U+FE0E and U+FE0F look the same (about 1.6 bits), and an optional U+200D
+    between two emoji that do not form one glyph adds about one more. Also a word of only look-alike
+    letters in a text that really uses that script, and characters that merely resemble each other
+    (l, I and 1; the micro sign and mu; kinds of dash or quote; full-width letters; look-alikes
+    outside the tables above). Everything else hidden is refused.
     """
     import unicodedata
     # What came before: "base", "pict", "symbol", "mark", "selector", "keycap_selector", "zwj",
@@ -366,11 +455,9 @@ def _visible_text(value: str) -> bool:
             return False  # a lone regional indicator
         if previous == "keycap_selector" and point != _KEYCAP:
             return False  # U+FE0F after 0-9, # or * belongs to a keycap only
-        if char == "\n" or char == "\r":
+        if char == "\n":
             if previous == "space":
                 return False  # trailing space or tab before a line break
-            if char == "\r" and (index + 1 >= length or value[index + 1] != "\n"):
-                return False  # a bare carriage return
             previous, marks = "line", 0
             continue
         if char == " " or char == "\t":
@@ -435,13 +522,28 @@ def _visible_text(value: str) -> bool:
     return not open_flag and previous not in {"space", "keycap_selector"}
 
 
+def _text_refusal(value: str) -> str | None:
+    """Why a payload string is refused, as a fixed code that says what to change; ``None`` when it may be sent."""
+    import unicodedata
+    if "\r" in value:
+        return "connector_draft_carriage_return"
+    if not unicodedata.is_normalized("NFC", value):
+        return "connector_draft_not_normalized"
+    if not _visible_text(value):
+        return "connector_draft_invalid"
+    return "connector_draft_look_alike" if _look_alike(value) else None
+
+
 def _checked_payload(capability: Any, payload: Any) -> dict[str, Any]:
     """Only the send's declared payload fields, each a JSON scalar with no hidden characters; bounded."""
     if (not isinstance(payload, Mapping) or not payload
             or any(type(key) is not str or key not in capability.payload_fields for key in payload)
-            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())
-            or any(type(value) is str and not _visible_text(value) for value in payload.values())):
+            or any(value is not None and type(value) not in (str, int, bool) for value in payload.values())):
         raise ConnectorRefused("connector_draft_invalid")
+    for value in payload.values():
+        refusal = _text_refusal(value) if type(value) is str else None
+        if refusal is not None:
+            raise ConnectorRefused(refusal)
     checked = {key: payload[key] for key in sorted(payload)}
     try:
         size = len(_canonical(checked).encode())

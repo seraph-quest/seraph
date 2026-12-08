@@ -1400,7 +1400,7 @@ async def test_dispatch_binding_fence_rejects_connection_swap_before_post(client
         job_id="ghfollow-race", fence=fence)
     changed = await service.put_connection(owner_principal_id=owner["principal_id"], owner_session_id=owner["session_id"],
         repository=row.repository, vault_key="rotated-token", mode="active", expected_revision=row.revision,
-        consent=GitHubConsentRequest(acknowledged=True, duration_seconds=60, actions=["github_issue_write"]))
+        consent=GitHubConsentRequest(acknowledged=True, actions=["github_issue_write"]))
     assert changed["revision"] == row.revision + 1
     with pytest.raises(GitHubFollowthroughError, match="connection_dispatch_binding_stale"):
         await service._assert_dispatch_binding(owner_principal_id=owner["principal_id"], connection_id=row.id,

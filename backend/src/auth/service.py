@@ -905,11 +905,27 @@ async def _touch_session(
 
 
 async def revoke_session(session_id: str) -> None:
+    ended = None
     async with get_session() as db:
         record = await db.get(OperatorSession, session_id)
         if record and record.is_bearer_tombstone is False and record.revoked_at is None:
             record.revoked_at = datetime.now(timezone.utc)
             db.add(record)
+            ended = record.principal_id
+    if ended is not None:  # after the commit, so no new reference can follow a logout that is still pending
+        from src.vault.refs import revoke_owner_secret_refs
+        revoke_owner_secret_refs(ended)
+
+
+async def drop_ended_login_secret_refs() -> None:
+    """Drop the secret references, with their values, of every login that has ended without a logout."""
+    from src.vault.refs import revoke_owner_secret_refs, secret_ref_owners
+    for principal_id in secret_ref_owners():
+        try:
+            await authenticate_principal(principal_id)
+        except AuthFailure:
+            revoke_owner_secret_refs(principal_id)
+
 
 async def authenticate_principal(principal_id: str, *, db=None) -> AuthenticatedOperator:
     """Recheck server-bound device authority without adopting role metadata.

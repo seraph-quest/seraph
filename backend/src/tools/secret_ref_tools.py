@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 from smolagents import Tool, tool
 
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
+from src.auth.service import AuthFailure, authenticate_principal
 from src.security.trust_contract import (
     AuthorityGrant,
     TrustOperation,
@@ -23,7 +24,14 @@ from src.tools.policy import (
 from src.tools.vault_tools import _log_secret_event, _run
 from src.vault.refs import _REF_PREFIX
 from src.security.secure_host import redact_secret_values_from_payload
-from src.vault.refs import issue_secret_ref, resolve_secret_refs_with_values
+from src.vault.refs import (
+    SecretSource,
+    issue_secret_ref,
+    resolve_secret_refs_with_values,
+    revoke_owner_secret_refs,
+    revoke_secret_refs,
+    secret_ref_sources,
+)
 from src.vault.repository import vault_repository
 
 
@@ -124,6 +132,7 @@ class SecretRefResolvingTool(Tool):
                         f"Tool '{self.name}' cannot receive secret references for non-allowlisted destination host(s): "
                         f"{', '.join(blocked_hosts)}."
                     )
+            _require_current_secrets(invocation, session_id, principal.principal_id)
         resolved_invocation: dict[str, object] = {}
         resolved_secret_values: list[str] = []
         for key, value in invocation.items():
@@ -205,6 +214,25 @@ def wrap_tools_for_secret_refs(tools: list[Tool]) -> list[Tool]:
     return [SecretRefResolvingTool(tool) for tool in tools]
 
 
+def _require_current_secrets(invocation: dict, session_id: str, principal_id: str) -> None:
+    """Refuse a reference whose stored secret changed or whose owner's login ended since it was issued (#1400)."""
+    for source in secret_ref_sources(invocation, session_id):
+        if source.owner_principal_id != principal_id:
+            raise PermissionError("Secret reference belongs to another operator or an earlier login. "
+                                  "Request a new reference.")
+        try:
+            _run(authenticate_principal(source.owner_principal_id))
+        except AuthFailure:
+            revoke_owner_secret_refs(source.owner_principal_id)
+            raise PermissionError("Secret reference is revoked: the login that requested it has ended. "
+                                  "Sign in and request a new reference.") from None
+        current = _run(vault_repository.current_binding(source.key, owner_principal_id=source.owner_principal_id))
+        if current != source.binding:
+            revoke_secret_refs(source.key, owner_principal_id=source.owner_principal_id)
+            raise ValueError("Secret reference is revoked: the stored secret was changed or removed. "
+                             "Request a new reference.")
+
+
 def _contains_secret_ref(value) -> bool:
     if isinstance(value, str):
         return _REF_PREFIX in value
@@ -283,6 +311,8 @@ def get_secret_ref(
     principal = get_current_trust_principal()
     if principal is None or not principal.authenticated or principal.revoked:
         return "Secret references require authenticated operator authority."
+    # Read before the value: a change in between leaves a reference that is already stale.
+    binding = _run(vault_repository.current_binding(key, owner_principal_id=principal.principal_id))
     result = _run(vault_repository.get(key, owner_principal_id=principal.principal_id))
     if result is None:
         _log_secret_event(
@@ -319,6 +349,7 @@ def get_secret_ref(
         destination_port=destination.get("port"),
         purpose=purpose or None,
         one_time=one_time,
+        source=SecretSource(principal.principal_id, key, binding or ""),
     )
     _log_secret_event(
         event_type="secret_ref_issue",

@@ -214,6 +214,8 @@ def _closed_block_kind(value: Any) -> str:
     if code.startswith("typed_input_") or code in ROUTE_BLOCK_REASONS:
         # ADR-035 route block: a capability prerequisite (a usable NEAR TEE route).
         return "capability"
+    if code in {"calendar_consent_unavailable", "calendar_remote_model_consent_required"}:
+        return "transient"  # No run waits for an approval here: the meeting has to be selected again.
     if any(token in code for token in ("approval", "input", "consent", "review")):
         return "needs_input"
     if "handoff" in code or "depend" in code:
@@ -2738,6 +2740,18 @@ class WorkBoardRepository:
         if task.task_revision != int(expected_revision):
             raise BoardRevisionConflict(task.task_id, int(expected_revision), task.task_revision)
         if task.scheduled_at is not None and _utc_datetime(task.scheduled_at) > _utc_datetime(observed_at):
+            return None
+        if task.idempotency_scope == "calendar-observation" and await db.scalar(
+                select(WorkBoardEvent.event_id).where(WorkBoardEvent.task_id == task.task_id,
+                    WorkBoardEvent.kind.in_(("task.promote", "task.retry", "task.unblock"))).limit(1)) is None:
+            # An earlier version put scheduled proposals straight in Todo. Nobody accepted this one.
+            owner = WorkBoardOwner(principal_id=task.owner_principal_id, session_id=task.owner_session_id)
+            await self._cas_task_update(db, owner, task, expected_revision=int(expected_revision), values={
+                "status": WorkBoardStatus.triage, "task_revision": int(expected_revision) + 1, "updated_at": observed_at})
+            await self._event(db, task, owner, kind="task.triage", metadata={
+                "from_status": WorkBoardStatus.todo.value, "status": task.status.value,
+                "task_revision": task.task_revision},
+                actor_principal_id=actor_principal_id, actor_session_id=actor_session_id or "work-board-dispatch")
             return None
 
         pending_proposal = await db.scalar(

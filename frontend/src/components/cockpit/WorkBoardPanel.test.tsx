@@ -1709,6 +1709,7 @@ describe("WorkBoardPanel", () => {
       expect(screen.queryByRole("button", { name: "Close this run" })).not.toBeInTheDocument();
       return;
     }
+    expect(within(details).getByText("Server recovery action: Close this run")).toBeInTheDocument();
     fireEvent.click(within(details).getByRole("button", { name: "Close this run" }));
     await waitFor(() => expect(actionBody).toEqual({ action: "cancel", expected_revision: 3 }));
   });

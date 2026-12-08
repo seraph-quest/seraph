@@ -1099,7 +1099,9 @@ and similar) is not retried; the card says so. When a mail draft, a standalone
 meeting preparation or a procedure run has stopped with no retry left, its card
 offers **Close this run** instead: the existing cancel action ends the stopped
 run, so it no longer counts against the Goal's limit of open runs. It is refused
-while anything in the run is active or unresolved, and it contacts nothing.
+while anything in the run is active or unresolved, and it contacts nothing. A
+run still marked running counts as stopped once its worker's lease has ended. A
+mail draft or meeting preparation that finds its Goal full stays retryable.
 `/api/runtime/status` reports `board_worker_runtime`, and the Settings Cordis panel shows where drafts run and the fix when they are blocked.
 A legacy owner runs today's path holding the drain gate; a Cordis owner that is not
 ready never falls back. The domain is introduced into an existing inventory as
@@ -6291,7 +6293,8 @@ Work offers a meeting-preparation form using verified calendars and redacted
 events. Selecting an event creates an immutable typed input and a Todo task;
 the existing task controls govern admission and execution. The dispatcher checks
 the connection, consent, model permission and selected event before it spends an
-attempt, and blocks the card if any of them changed. Preparation rereads
+attempt, and blocks the card if any of them changed or the saved selection
+expired. Preparation rereads
 the selected event, synthesizes one bounded brief through the governed
 strategist route, and rereads the event again. Changed or revoked authority
 blocks publication. Completion requires artifact readback and an explicit
@@ -6299,7 +6302,8 @@ blocks publication. Completion requires artifact readback and an explicit
 
 An optional finite schedule observes the consented calendar without making a
 model call. It creates preparation tasks in Triage for operator review; none runs
-until the operator moves it to Todo. It coalesces missed
+until the operator moves it to Todo, and a proposal an earlier version left in
+Todo returns to Triage. It coalesces missed
 slots, and deduplicates unchanged event revisions. Pause and revoke are explicit
 controls. The current schedule lasts at most 24 hours, with earlier consent,
 goal, or input expiry tightening that limit. The form shows the effective bound;

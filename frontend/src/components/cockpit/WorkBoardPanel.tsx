@@ -158,6 +158,9 @@ const RECOVERY_LABELS: Record<WorkBoardRecoveryAction, string> = {
   resume_routine_publication: "Resume approved publication",
 };
 
+const recoveryLabel = (task: WorkBoardTask, action: WorkBoardRecoveryAction) => (
+  task.status === "blocked" && action === "cancel" ? "Close this run" : RECOVERY_LABELS[action]);
+
 const TASK_LIMIT = 100;
 const EVENT_LIMIT = 100;
 const MAX_SYNC_PAGES = 20;
@@ -2190,7 +2193,7 @@ function WorkBoardPanel({
     requireConfirmation = false,
   ) => {
     if (!selectedTask) return;
-    if (requireConfirmation && !window.confirm(`Confirm ${action} for ${selectedTask.title}?`)) return;
+    if (requireConfirmation && !window.confirm(selectedTask.status === "blocked" && action === "cancel" ? `Close the stopped run of ${selectedTask.title}?` : `Confirm ${action} for ${selectedTask.title}?`)) return;
     const body: WorkBoardActionRequest = {
       action,
       expected_revision: selectedTask.task_revision,
@@ -3537,7 +3540,7 @@ function WorkBoardPanel({
                             </button>
                           )}
                           {task.status === "blocked" && task.recovery_action && (
-                            <div className="mt-2 text-[10px] opacity-80">Recovery: {task.recovery_action === "cancel" ? "Close this run" : RECOVERY_LABELS[task.recovery_action]}</div>
+                            <div className="mt-2 text-[10px] opacity-80">Recovery: {recoveryLabel(task, task.recovery_action)}</div>
                           )}
                         </article>
                       );
@@ -3715,7 +3718,7 @@ function WorkBoardPanel({
               <section className="rounded border border-white/10 p-3">
                 <div className="font-semibold">Actions and recovery</div>
                 <div className="mt-1">{selectedTask.status === "blocked" ? `Blocked: ${blockReasonText(selectedTask.block_reason, selectedTask.block_recovery) || "No safe reason was supplied."}` : `Current state: ${STATUS_LABELS[selectedTask.status]}`}</div>
-                {selectedTask.recovery_action && <div className="mt-1">Server recovery action: {RECOVERY_LABELS[selectedTask.recovery_action]}</div>}
+                {selectedTask.recovery_action && <div className="mt-1">Server recovery action: {recoveryLabel(selectedTask, selectedTask.recovery_action)}</div>}
                 {selectedTask.ownership_access !== "recovered_read_only" && ownerPrincipalId && ownerSessionId && (selectedTask.recovery_action === "approve_existing_run" || (attentionContext?.taskId === selectedTask.task_id && attentionContext.approvalId)) && <TaskApprovalReview
                   task={selectedTask} owner={{ principalId: ownerPrincipalId, sessionId: ownerSessionId }} approvalId={attentionContext?.taskId === selectedTask.task_id ? attentionContext.approvalId : null}
                   metadataConfirmed={Boolean(selectedDetail) && !detailLoading && !stale && !detailError} onRefresh={refreshSelectedTask}
@@ -3922,7 +3925,7 @@ function WorkBoardPanel({
                     {proposal.status === "pending_inference" && <div className="mt-2 text-amber-200" role="status">The governed proposal request is pending. Refresh or retry the same request only after its durable receipt is reconciled.</div>}
                   </section>
                 )}
-                {selectedTask.status === "blocked" && (selectedTask.block_kind === "unknown_effect" || selectedTask.block_kind === "cost_liability" || selectedTask.recovery_action === "reconcile_external_effect") && (
+                {selectedTask.status === "blocked" && selectedTask.recovery_action !== "cancel" && (selectedTask.block_kind === "unknown_effect" || selectedTask.block_kind === "cost_liability" || selectedTask.recovery_action === "reconcile_external_effect") && (
                   <div className="mt-2 rounded border border-amber-500/40 p-2" role="status">External effect or cost is unresolved. Reconcile independent readback before any new attempt; retry is unavailable.</div>
                 )}
                 {isActiveAttempt(selectedTask) && <div className="mt-2 text-[10px] opacity-75">Attempt is active; manual block and retry are disabled until the durable run is reconciled.</div>}

@@ -1491,7 +1491,8 @@ def holds_goal_slot(task: WorkBoardTask, attempt: WorkBoardAttempt | None) -> bo
         (procedure or _text(task.capability_id) in _BOARD_DRAFT_CAPABILITIES)
         and task.idempotency_scope not in {"communication-source", PROCEDURE_LEAF_SCOPE}
         and not (procedure and task.block_reason in BOARD_WORKER_REFUSALS)
-        and task.block_kind in {"capability", "transient"}
+        # A card can say unknown_effect with nothing unresolved; the run's own ledger decides.
+        and task.block_kind in {"capability", "transient", "unknown_effect"}
         and attempt is not None and attempt.workflow_run_id and attempt.ended_at is not None
     )
 
@@ -3882,7 +3883,8 @@ class WorkBoardDispatcher:
                         raise BoardError("general_task_cancel_blocked", "The original cancellation action receipt is unavailable", status_code=409)
             return BoardAttemptProjection(current_task, current_attempt, event)
         latest = detail["attempts"][0] if detail["attempts"] else None
-        if task.status is WorkBoardStatus.blocked and holds_goal_slot(task, latest):
+        if (task.status is WorkBoardStatus.blocked and holds_goal_slot(task, latest)
+                and intent_guard is None and authority_commit is None):
             return await self._close_blocked_run(owner, task, latest, reason=reason)
         if task.status is not WorkBoardStatus.running:
             raise BoardError("illegal_transition", "Only a running task can be cancelled", status_code=409)
@@ -4007,10 +4009,22 @@ class WorkBoardDispatcher:
         )
 
     async def blocked_run_closable(self, task: WorkBoardTask, attempt: WorkBoardAttempt | None) -> bool:
-        """Whether a blocked card's run ended with nothing running or unresolved anywhere in its tree."""
+        """Whether a blocked card's run has stopped with nothing unresolved anywhere in its tree."""
+
+        runs = await self._stopped_run_tree(task, attempt)
+        return runs is not None
+
+    async def _stopped_run_tree(
+        self, task: WorkBoardTask, attempt: WorkBoardAttempt | None,
+    ) -> list[WorkflowRunState] | None:
+        """The card's run and its descendants, or None while any of them is active or unresolved.
+
+        A run still marked running has stopped once its worker's lease ended: no worker
+        can write to it any more, and nothing else recovers it behind an ended attempt.
+        """
 
         if not holds_goal_slot(task, attempt):
-            return False
+            return None
         root_id = _text(attempt.workflow_run_id)
         async with self.session_provider() as db:
             runs = list((await db.execute(select(WorkflowRunState).where(or_(
@@ -4019,18 +4033,20 @@ class WorkBoardDispatcher:
                 WorkflowRunState.parent_run_identity == root_id,
             )).execution_options(populate_existing=True))).scalars())
         root = next((run for run in runs if run.run_identity == root_id), None)
-        if (root is None or root.status not in {"blocked", "failed"} or root.goal_id != task.goal_id
+        if (root is None or root.status not in {"blocked", "failed", "running"} or root.goal_id != task.goal_id
                 or root.owner_principal_id != task.owner_principal_id):
-            return False
+            return None
         for run in runs:
+            lease_ended = run.status == "running" and (
+                run.lease_expires_at is None or _utc_datetime(run.lease_expires_at) <= _utc_datetime(self.now()))
             try:
                 effects = json.loads(run.effect_receipts_json or "[]")
             except ValueError:
-                return False
-            if (run.status not in {"succeeded", "degraded", "cancelled", "blocked", "failed"}
+                return None
+            if (not (lease_ended or run.status in {"succeeded", "degraded", "cancelled", "blocked", "failed"})
                     or _job_has_unsafe_effects(effects)):
-                return False
-        return True
+                return None
+        return runs
 
     async def _close_blocked_run(
         self, owner: WorkBoardOwner, task: WorkBoardTask, attempt: WorkBoardAttempt, *, reason: str,
@@ -4040,8 +4056,19 @@ class WorkBoardDispatcher:
         unresolved = BoardError("attempt_reconcile_required",
                                 "This run is still active or has an unresolved effect, so it cannot be closed",
                                 status_code=409)
-        if not await self.blocked_run_closable(task, attempt):
+        runs = await self._stopped_run_tree(task, attempt)
+        if runs is None:
             raise unresolved
+        abandoned = [run.run_identity for run in runs if run.status == "running"]
+        if abandoned:
+            # The existing stale-run recovery settles each one, and keeps anything unresolved as unresolved.
+            try:
+                for job_id in abandoned:
+                    await self.jobs.recover_stale_job(job_id, now=self.now())
+            except DurableJobError as exc:
+                raise unresolved from exc
+            if await self._stopped_run_tree(task, attempt) is None:
+                raise unresolved
         await self.jobs.cancel_job_tree(_text(attempt.workflow_run_id), reason=reason[:128])
         if _status(await self.jobs.get_job(_text(attempt.workflow_run_id))) != "cancelled":
             raise unresolved
@@ -4879,6 +4906,19 @@ class WorkBoardDispatcher:
             return select(model).where(*conditions, model.owner_principal_id == task.owner_principal_id,
                 model.owner_session_id == task.owner_session_id).execution_options(populate_existing=True)
         async with self.session_provider() as db:
+            try:
+                from src.work_board.input_artifacts import resolve_input_artifact_for_task
+                saved = (await resolve_input_artifact_for_task(
+                    db, WorkBoardOwner(principal_id=task.owner_principal_id, session_id=task.owner_session_id),
+                    artifact_id=_text(task.input_artifact_id), goal_id=task.goal_id,
+                    goal_revision=int(task.goal_revision), capability_id="calendar.meeting-prep.v1",
+                    expected_task_id=task.task_id, now=self.now())).row
+                current_input = (saved.state == "bound" and saved.bound_task_id == task.task_id
+                                 and saved.payload_sha256 == task.typed_input_digest)
+            except BoardError:
+                current_input = False
+            if not current_input:
+                return "calendar_revision_stale", "The saved meeting selection expired or changed; select the meeting again"
             consent = await db.scalar(owned(CalendarReadConsent,
                 CalendarReadConsent.consent_id == _text(inputs.get("consent_id"))))
             event = await db.scalar(owned(CalendarEventBinding,
@@ -6653,6 +6693,12 @@ class WorkBoardDispatcher:
                 # budget exists. The pending claim is discarded as proved absent
                 # and the task is blocked with the seam's stable code (retryable).
                 await self._close_unadmitted_or_block(claim, seam_code, retryable_input=True)
+                result["blocked"] = True
+                return result
+            if (isinstance(exc, DurableJobAdmissionDenied) and exc.reason == "goal_budget_outstanding_limit"
+                    and _text(task.capability_id) in _BOARD_DRAFT_CAPABILITIES):
+                # The Goal is full: the admission insert was refused, so no run exists and a retry is safe.
+                await self._close_unadmitted_or_block(claim, exc.reason, retryable_input=True)
                 result["blocked"] = True
                 return result
             # A service may fail after durable admission but before returning

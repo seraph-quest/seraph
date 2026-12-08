@@ -1028,7 +1028,7 @@ def _recovery_action(
     if block_kind == "reconcile_admission_binding":
         return "reconcile_admission_binding"
     if block_kind in {"unknown_effect", "cost_liability"}:
-        return "reconcile_external_effect"
+        return "cancel" if holds_goal_slot(task, latest_attempt) else "reconcile_external_effect"
     if block_kind == "needs_input":
         return "approve_existing_run"
     if (task.capability_id == "guardian-routine.v2" and latest_attempt is not None and latest_attempt.workflow_run_id
@@ -1053,8 +1053,7 @@ def _recovery_action(
         if latest_attempt is None and attempt_count == 0:
             return "retry"
         if latest_attempt is not None and latest_attempt.ended_at is not None and (
-                not attempt_proves_no_effect(latest_attempt)
-                or (attempt_count >= 2 and holds_goal_slot(task, latest_attempt))):
+                attempt_count >= 2 or _in_procedure(task) or not attempt_proves_no_effect(latest_attempt)):
             # The server would refuse this retry, so it is not offered.
             return "cancel" if holds_goal_slot(task, latest_attempt) else None
         return "restore_prerequisite"
@@ -1302,7 +1301,8 @@ async def _safe_task_payload(
         return payload
     if task.status is WorkBoardStatus.blocked and payload.get("recovery_action") == "cancel":
         if not await dispatcher.blocked_run_closable(task, latest_attempt):
-            payload["recovery_action"] = None
+            payload["recovery_action"] = (
+                "reconcile_external_effect" if task.block_kind == "unknown_effect" else None)
     elif payload.get("recovery_action") == "retry":
         # Recovery controls are an operator projection of current authority,
         # not a cached promise from the last dispatcher pass.  Re-run the

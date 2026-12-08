@@ -361,7 +361,9 @@ async def test_research_and_denial_paths_never_read_the_whole_ledger(
     from src.workflows import research_accounting, research_coordinator
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle loads the whole ledger
     root, engine, _factory = accounting_db
-    _seed_after_first_settlement(root, monkeypatch)
+    # The denial scenario finds its settled request in the 128-record status
+    # read, which lists open requests first, so its fillers are settled.
+    _seed_after_first_settlement(root, monkeypatch, unpriced=scenario != "cancel_policy_denial")
     active, ran = [], set()
 
     def watch_path(name, *owners):
@@ -417,7 +419,7 @@ def _claim_check_with_intent(monkeypatch, root):
     return results
 
 
-def _seed_after_first_settlement(root, monkeypatch):
+def _seed_after_first_settlement(root, monkeypatch, *, unpriced):
     """Grow the vertical's own ledger once its first request has settled."""
     real = DurableJobRepository.settle_inference_cost
     seeded = []
@@ -427,9 +429,10 @@ def _seed_after_first_settlement(root, monkeypatch):
         if not seeded:
             seeded.append(True)
             # Last in the operator order, so the vertical's status reads still list its own requests.
-            # All open (answered, not priced), so reading every open request is caught too.
-            _seed_rows(root, [{**row, "priority": -1, "sequence": 1_000_000 + index, "state": "unknown",
-                    "actual_cost_microusd": None, "recovery_reason": "provider_cost_readback_required"}
+            # Unpriced fillers are open, so reading every open request is caught too.
+            extra = {"state": "unknown", "actual_cost_microusd": None,
+                "recovery_reason": "provider_cost_readback_required"} if unpriced else {}
+            _seed_rows(root, [{**row, "priority": -1, "sequence": 1_000_000 + index, **extra}
                 for index, row in enumerate(_settled_fillers(0, _UNRELATED))])
         return result
     monkeypatch.setattr(DurableJobRepository, "settle_inference_cost", settle_then_seed)

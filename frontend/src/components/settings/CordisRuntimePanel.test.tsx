@@ -20,6 +20,14 @@ it("names the exact operator fix the backend reports for a blocked host", async 
   render(<CordisRuntimePanel />);
   expect(await screen.findByText(`Fix: ${recovery}`)).toBeInTheDocument();
 });
+it("accepts a fix text up to the shared 600-character bound in every runtime row (#1210)", () => {
+  const chat = { loop: "blocked", route: "chat_agent", owner_epoch: null, owner_kind: null, reason: "management_only_node_missing" };
+  for (const [length, accepted] of [[600, true], [601, false]] as const) {
+    const recovery = "x".repeat(length);
+    expect(normalizeCordisRuntime({ ...snapshot, recovery }) !== null).toBe(accepted);
+    expect(normalizeChatRuntime({ ...chat, recovery }) !== null).toBe(accepted);
+  }
+});
 it("preserves last confirmed state through failed metadata refresh", async () => {
   vi.mocked(apiFetch).mockResolvedValueOnce(response({ cordis_runtime: snapshot })).mockResolvedValueOnce(response({}, 503));
   render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");

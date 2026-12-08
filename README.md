@@ -91,18 +91,21 @@ diagnostics** on the same tab.
 **Upgrade note:** chat now runs on the Cordis agent loop by default, so chat
 requires the Cordis runtime (Docker images and `./manage.sh -e dev local up`
 already build it). On the first start after upgrading, Seraph moves chat to the
-Cordis loop once; if the runtime is missing, chat shows as blocked with the exact
-fix instead of falling back. Settings → Diagnostics → Runtime host can roll
+Cordis loop once. If the runtime is missing, Seraph starts management-only
+(sign-in, status, settings and the vault) and shows the exact fix instead of
+falling back. Settings → Diagnostics → Runtime host can roll
 chat back to
-the legacy loop (and cut it over again); a rollback is never undone by a restart.
+the legacy loop (and cut it over again); a rollback is never undone by a restart,
+but the legacy loop does not run in a management-only start either.
 
 Goal discovery (programme research) runs through the reviewed Cordis host. It
 needs Node 22.12+ or 24.x (npm 11.8.0, bundled with Node 24.13.1): put it on PATH
 or set `CORDIS_NODE_PATH` in `.env.dev`. After the `npm ci` above, `local up`
 builds `runtime/cordis` when needed (it never installs dependencies) and the
-backend starts the host. Without it, core startup continues and
-discovery shows as blocked with the exact fix in Settings and the discovery
-panel; `./manage.sh -e dev cordis build` repeats the build.
+backend starts the host. Without it, Seraph starts
+management-only: chat, scheduled work, channels and discovery are off, and the
+launcher and the cockpit show the exact fix;
+`./manage.sh -e dev cordis build` repeats the build.
 
 Agent commands (`run_command`, `start_process`) need this host install with
 [bubblewrap](https://github.com/containers/bubblewrap) on Linux. On macOS and

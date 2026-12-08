@@ -24,7 +24,9 @@ rest of its changes.
     you set. To keep the scheduler off, add
     `{"id": "seraph.scheduler.v1#enabled", "value": false}` to
     `<workspace>/composition.patch.json` (or delete `SCHEDULER_ENABLED` from the
-    environment file to turn it back on), then restart.
+    environment file to turn it back on), then restart. A new patch file needs
+    the whole document:
+    `{"schema": "seraph-composition-patch.v1", "rows": [<the row>]}`.
 - **Four more composition flags are deprecated**:
   `USE_DELEGATION` ([#1338](https://github.com/seraph-quest/seraph/issues/1338)),
   `SCREENSHOT_FOLDER_INGEST_ENABLED` ([#1339](https://github.com/seraph-quest/seraph/issues/1339)),
@@ -40,6 +42,15 @@ rest of its changes.
   `SCREENSHOT_FOLDER_INGEST_ENABLED` or `END_OF_DAY_REPORT_ENABLED`; both
   defaults stay on. They can be removed no earlier than the release after this
   one.
+- **Without the Cordis runtime, Seraph starts management-only**
+  ([#1210](https://github.com/seraph-quest/seraph/issues/1210)). When
+  `./manage.sh -e dev local up` or `./manage.sh -e prod host up|run` finds no
+  supported Node or no built `runtime/cordis` package, only sign-in, status,
+  settings and the vault work. Goals, the board and other pages that used to open
+  without Node now answer 503, and domains rolled back to the legacy owner do not
+  run. The launcher and the cockpit show the fix. Owner rows are not changed,
+  and the retention jobs still delete expired data.
+  See the [guide section](./12-current-app-guide.md#management-only-start-1210).
 - **GitHub and Forgejo consents no longer expire, and must be given once more**
   ([#1400](https://github.com/seraph-quest/seraph/issues/1400)). A consent given
   before this release had a time limit, so it is not extended silently: give it

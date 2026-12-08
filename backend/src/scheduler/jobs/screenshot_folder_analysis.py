@@ -13,7 +13,8 @@ from src.observer.screenshot_folder_source import (
     ScreenshotFolderAnalysisResult,
     analyze_pending_screenshot_folder_observations,
 )
-from src.observer.screenshot_semantic_analysis import screenshot_semantic_analysis_background_slots
+from src.observer.screenshot_semantic_analysis import (screenshot_semantic_analysis_background_slots,
+                                                           screenshot_semantic_analysis_enabled)
 
 logger = logging.getLogger(__name__)
 _ANALYSIS_LOCK = asyncio.Lock()
@@ -137,12 +138,17 @@ async def run_screenshot_folder_analysis() -> None:
                     analyzed=result.analyzed + batch_result.analyzed,
                     failed=result.failed + batch_result.failed,
                     skipped=result.skipped + batch_result.skipped,
+                    source_missing=result.source_missing + batch_result.source_missing,
                 )
                 remaining -= batch_limit
                 if batch_result.scanned == 0:
                     stopped_reason = "backlog_empty"
                     break
     except asyncio.TimeoutError:
+        await adapter_gate.record_run(
+            "screenshot_folder_analysis", "screenshot_analysis_timed_out",
+            "The last screenshot analysis did not finish in time. Check the vision model in Settings; the next "
+            "screenshot that is analysed clears this.")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
             outcome="failed",
@@ -159,6 +165,10 @@ async def run_screenshot_folder_analysis() -> None:
         )
         return
     except Exception as exc:
+        await adapter_gate.record_run(
+            "screenshot_folder_analysis", "screenshot_analysis_error",
+            "The last screenshot analysis stopped on an internal error. See the backend log, and restart Seraph if it "
+            "repeats; the next run that completes clears this.")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
             outcome="failed",
@@ -170,6 +180,17 @@ async def run_screenshot_folder_analysis() -> None:
         logger.exception("screenshot_folder_analysis failed")
         return
 
+    # Model and route errors are counted per image, not raised. With nothing attempted an earlier failure stands.
+    if result.analyzed or not screenshot_semantic_analysis_enabled():
+        await adapter_gate.record_run("screenshot_folder_analysis")
+    elif result.failed > result.source_missing:
+        await adapter_gate.record_run(
+            "screenshot_folder_analysis", "screenshot_analysis_failed",
+            "No screenshot in the last run could be analysed. Check the vision model in Settings, and see the backend "
+            "log for the reason per image; the next screenshot that is analysed clears this.")
+    elif feeder_iterations:
+        # A completed run disproves an internal error, but says nothing about the model.
+        await adapter_gate.record_run("screenshot_folder_analysis", clears="screenshot_analysis_error")
     outcome = "succeeded"
     if result.failed:
         outcome = "degraded"

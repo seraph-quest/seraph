@@ -171,13 +171,43 @@ async def test_a_writer_never_fetches_the_ledger_row_by_row(accounting_db, offlo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("column, value, usable", [
+    ("operation_id", "odd \"id\",\n\u00e9", True), ("operation_id", b"\x17a", False),
+    ("ledger_row_digest", None, False), ("ledger_row_digest", b"\x01", False), ("ledger_row_digest", "A" * 64, False),
+    ("ledger_row_digest", "a" * 63, False)])
+async def test_the_digest_scan_refuses_what_is_not_a_text_id_with_a_hex_digest(accounting_db, offlock, column, value, usable):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    await _passes_done()
+    _sql(root, f"UPDATE inference_cost_reservations SET {column} = ? WHERE operation_id = 'op-a'", value)
+    async with repository._session() as db:
+        index, accepted = await inference_ledger.scan_row_digests(db)
+    assert accepted is usable and (index is not None) is usable
+    if usable:
+        stored = _sql(root, "SELECT operation_id, ledger_row_digest FROM inference_cost_reservations")
+        assert len(index) == len(stored) and all(index[operation_id] == digest for operation_id, digest in stored)
+
+
+@pytest.mark.asyncio
+async def test_the_digest_scan_of_an_empty_ledger_is_usable(accounting_db, offlock):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root, operations=())
+    async with repository._session() as db:
+        index, usable = await inference_ledger.scan_row_digests(db)
+    assert usable and len(index) == 0
+
+
+@pytest.mark.asyncio
 async def test_a_pass_gives_way_to_writers_while_it_computes(accounting_db, offlock, monkeypatch):
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root)
+    await _passes_done()
     _seed_rows(root, _settled_fillers(0, 200))
+    offlock.clear()
     turns = []
     monkeypatch.setattr(inference_ledger, "_give_way", lambda: turns.append(True))
     await _verified(repository, root)
+    assert len(offlock) == 1
     rows = _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0]
     # Each of the three loops over every row: evidence, digests, totals.
     assert len(turns) >= 3 * (rows // inference_ledger._ROWS_PER_TURN)

@@ -10,11 +10,9 @@ duration. Run it on a quiet machine, before and after a change, with the same
 A hold lasts from the return of ``BEGIN IMMEDIATE`` (or the first write) until
 COMMIT or ROLLBACK returned. The paths are the real ones: the broker pipeline
 and the authenticated research vertical of the test suite, with an intercepted
-transport, on a temporary WAL database. No provider is contacted. Each sample
-is appended to ``--out`` as one JSON line:
-
-Coverage tracing, on by default for the suite, is off here: it slows Python
-code several times over.
+transport, on a temporary WAL database. No provider is contacted. Coverage
+tracing, on by default for the suite, is off: it slows the Python code. Each
+sample is appended to ``--out`` as one JSON line:
 
 ``own_hold``      the path opened the transaction
 ``caller_hold``   the path ran inside its caller's transaction (the whole hold)

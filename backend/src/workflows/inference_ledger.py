@@ -266,9 +266,11 @@ async def scan_row_digests(db) -> tuple[DigestIndex | None, bool]:
     # of two JSON arrays. Fetched row by row, the driver gives up and retakes
     # the interpreter lock for each, and beside a running full pass (pure
     # computation on another thread) a writer held its lock until that ended.
-    # A non-text digest becomes null, which is unusable like a missing one.
-    query = ("SELECT json_group_array(operation_id), "
-        "json_group_array(CASE WHEN typeof(digest) = 'text' THEN digest END) FROM (SELECT operation_id, "
+    # A digest or id that is not text gives a null digest: unusable, as a
+    # missing one is (SQLite's JSON functions would decode some blobs).
+    query = ("SELECT json_group_array(CASE WHEN typeof(operation_id) = 'text' THEN operation_id END), "
+        "json_group_array(CASE WHEN typeof(operation_id) = 'text' AND typeof(digest) = 'text' THEN digest END) "
+        "FROM (SELECT operation_id, "
         "ledger_row_digest AS digest FROM inference_cost_reservations ORDER BY operation_id)")
     fetched = None
     connection_factory = getattr(db, "connection", None)

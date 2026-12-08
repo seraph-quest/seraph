@@ -554,6 +554,16 @@ function consentsResponse(value: unknown): { consents: MailConsentMetadata[]; pr
   return { consents: value.consents.map(consent), provider_contact: false };
 }
 
+function disconnectedEnvelope(value: unknown): { connection: MailConnectionMetadata; remaining: number | null } {
+  if (!isRecord(value)) fail("The disconnect response was not an object.");
+  exactKeys(value, ["connection", "stored_results"], "disconnect");
+  if (!isRecord(value.stored_results)) fail("The stored result state is invalid.");
+  exactKeys(value.stored_results, ["remaining"], "stored results");
+  const remaining = value.stored_results.remaining;
+  if (remaining !== null && !(typeof remaining === "number" && Number.isSafeInteger(remaining) && remaining >= 0)) fail("The stored result count is invalid.");
+  return { connection: connection(value.connection), remaining: remaining as number | null };
+}
+
 function connectionEnvelope(value: unknown): MailConnectionMetadata {
   return envelope(value, "connection", connection, "connection");
 }
@@ -888,8 +898,8 @@ export function verifyMailConnection(connectionId: string, request: { expected_r
   return mailRequest(`${MAIL_BASE}/connections/${id(connectionId, "connection ID")}/verify`, json("POST", request, signal), (value) => operationMetadata(value) && value as Record<string, unknown>);
 }
 
-export function revokeMailConnection(connectionId: string, request: { expected_revision: number; idempotency_key: string }, signal?: AbortSignal): Promise<MailConnectionMetadata> {
-  return mailRequest(`${MAIL_BASE}/connections/${id(connectionId, "connection ID")}`, json("DELETE", request, signal), connectionEnvelope);
+export function revokeMailConnection(connectionId: string, request: { expected_revision: number; idempotency_key: string }, signal?: AbortSignal): Promise<{ connection: MailConnectionMetadata; remaining: number | null }> {
+  return mailRequest(`${MAIL_BASE}/connections/${id(connectionId, "connection ID")}`, json("DELETE", request, signal), disconnectedEnvelope);
 }
 
 export function listMailLabels(connectionId: string, signal?: AbortSignal): Promise<{ connection_id: string; connection_revision: number; labels: MailLabelMetadata[]; provider_contact: false }> {

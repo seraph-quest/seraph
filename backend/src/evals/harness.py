@@ -1008,6 +1008,7 @@ from src.tools.process_tools import (
 from src.tools.secret_ref_tools import SecretRefResolvingTool
 from src.tools.shell_tool import shell_execute
 from src.tools.web_search_tool import web_search
+from src.db.connection import open_connection
 from src.db.engine import _ensure_search_indexes, override_session_factory
 from src.utils.background import background_task_scope, drain_tracked_tasks
 from src.workflows.manager import WorkflowManager
@@ -1650,7 +1651,7 @@ async def _patched_async_db(*_legacy_patch_targets: str):
     """
     engine = create_async_engine(
         "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
         poolclass=StaticPool,
     )
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -1701,7 +1702,7 @@ def _make_sync_client_with_db():
     tmpdir = tempfile.mkdtemp(prefix="seraph-eval-")
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{os.path.join(tmpdir, 'seraph-eval.db')}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
         poolclass=StaticPool,
     )
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)

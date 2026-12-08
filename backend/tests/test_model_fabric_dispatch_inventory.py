@@ -313,7 +313,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_client.py",
-        164,
+        162,
         "stream_near_events",
         "client.send",
         "canonical_adapter",

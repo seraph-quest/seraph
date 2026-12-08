@@ -862,7 +862,7 @@ async def deliver_or_queue(
             interruption_mode=ctx.interruption_mode,
             attention_budget_remaining=ctx.attention_budget_remaining,
             is_scheduled=is_scheduled,
-            data_quality=ctx.data_quality,
+            data_quality=ctx.decision_quality,
             guardian_confidence=guardian_confidence,
             observer_confidence=ctx.observer_confidence,
             salience_level=ctx.salience_level,
@@ -935,7 +935,7 @@ async def deliver_or_queue(
             user_state=ctx.user_state,
             active_project=ctx.active_project,
             interruption_mode=ctx.interruption_mode,
-            data_quality=ctx.data_quality,
+            data_quality=ctx.decision_quality,
             policy_decision=policy_decision,
         )
         message.intervention_id = intervention_id

@@ -17,6 +17,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
+from src.db.connection import open_connection
 from src.workspace import canonical_workspace_database_path, canonical_workspace_registry
 
 _db_path = str(canonical_workspace_database_path(settings.workspace_dir))
@@ -119,12 +120,13 @@ def create_database_engine(url: str) -> AsyncEngine:
 
     The canonical engine below is built here. Tests build their per-test file
     databases with the same function, so they get the same pool, pragmas
-    (foreign keys, WAL, busy timeout) and writer-lock diagnostics (#1222).
+    (foreign keys, WAL, busy timeout) and writer-lock diagnostics (#1222), and
+    connections whose close releases their locks (#1361).
     """
     database_engine = create_async_engine(
         url,
         echo=settings.database_echo,
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
         pool_size=20,
         max_overflow=0,
         pool_timeout=3,

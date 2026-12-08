@@ -56,6 +56,7 @@ from src.integrations.gmail_read import (
     message_key,
     thread_key,
 )
+from src.integrations.disconnected_reads import remove_after_disconnect
 from src.integrations.gmail_controls import (
     MailSourceRequest,
     _artifact_path,
@@ -597,10 +598,6 @@ def _json_list(value: str | None) -> list[dict[str, Any]]:
     except (TypeError, ValueError):
         return []
     return [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
-
-
-async def _cleanup_connection_mail_artifacts(owner: WorkBoardOwner, connection_id: str) -> bool:
-    return await _cleanup_mail_artifacts(owner, lambda _run_id, inputs: inputs.get("connection_id") == connection_id)
 
 
 async def _cleanup_mail_artifacts(owner: WorkBoardOwner, select_job, *, require_live_session: bool = True) -> bool:
@@ -1340,6 +1337,9 @@ async def create_connection(request: Request) -> Any:
                     raise HTTPException(status_code=409, detail={"code": "mail_idempotency_conflict", "message": "The setup key is bound to another request", "recovery_action": "use_new_idempotency_key"})
                 if existing.state == "active":
                     return {"connection": _metadata(existing)}
+                if existing.state == "revoked":
+                    # Disconnected is final: a replayed setup must not put the credential back.
+                    raise HTTPException(status_code=409, detail={"code": "mail_connection_unavailable", "message": "This Gmail connection was disconnected", "recovery_action": "use_new_idempotency_key"})
                 if existing.state in {"blocked_cleanup", "blocked"}:
                     raise HTTPException(status_code=503, detail={"code": "mail_connection_reconciliation_required", "message": "The Gmail setup requires reconciliation", "recovery_action": "reconcile_existing_setup"})
                 connection = existing
@@ -1375,7 +1375,7 @@ async def create_connection(request: Request) -> Any:
         except Exception as exc:
             async with get_session() as db:
                 row = await db.get(GoogleServiceConnection, connection_id)
-                if row is not None:
+                if row is not None and row.state == "preparing":
                     row.state = "blocked"
                     row.revision += 1
                     row.updated_at = _now()
@@ -1729,38 +1729,35 @@ async def revoke_connection(request: Request, connection_id: str) -> dict[str, A
             },
         ) from exc
     if phase == "complete":
-        return {"connection": completed}
+        # The same request again is also how an operator retries a failed removal.
+        return {"connection": completed, "stored_results": await remove_after_disconnect(connection_id)}
+    credential_error: Exception | None = None
     try:
         if vault_key:
             await vault_repository.delete(vault_key)
-        cleanup_complete = await _cleanup_connection_mail_artifacts(owner, connection_id)
     except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "mail_connection_cleanup_required",
-                "message": "Gmail credential or private artifact cleanup requires reconciliation",
-                "recovery_action": "retry_cleanup",
-            },
-        ) from exc
-    if not cleanup_complete:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "mail_connection_cleanup_required",
-                "message": "Private Mail artifacts require exact owner/job/hash reconciliation",
-                "recovery_action": "retry_cleanup",
-            },
-        )
+        credential_error = exc
     await _purge_cordis_reads(owner)  # the reservation revoked every consent of this connection
+    # Never blocks the disconnect, and does not wait for the credential: what could not be deleted is reported.
+    stored_results = await remove_after_disconnect(connection_id)
+    if credential_error is not None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "mail_connection_cleanup_required",
+                "message": "Gmail credential cleanup requires reconciliation",
+                "recovery_action": "retry_cleanup",
+            },
+        ) from credential_error
     try:
-        return await _complete_connection_revoke(
+        completion = await _complete_connection_revoke(
             owner,
             connection_id,
             idempotency_key=body.idempotency_key,
             request_digest=request_digest,
             expected_revision=int(reservation_revision or 0),
         )
+        return {**completion, "stored_results": stored_results}
     except Exception as exc:
         raise HTTPException(
             status_code=503,

@@ -42,6 +42,15 @@ rest of its changes.
   `SCREENSHOT_FOLDER_INGEST_ENABLED` or `END_OF_DAY_REPORT_ENABLED`; both
   defaults stay on. They can be removed no earlier than the release after this
   one.
+- **Disconnecting Gmail or Calendar now deletes what its reads stored.** Before,
+  the encrypted results of ordinary Gmail reads and of Gmail and Calendar sync
+  stayed on disk after a disconnect. They are now deleted with it, and the first
+  start after the upgrade deletes those left by earlier disconnects. If a file
+  cannot be deleted, the account is still disconnected and Settings → Permissions
+  shows how many results remain, with a button to try again. Backups taken
+  earlier still contain them. Scripts: the two disconnect answers have a new
+  `stored_results` field. Both disconnect requests and the startup cleanup also
+  work in a management-only start.
 - **Without the Cordis runtime, Seraph starts management-only**
   ([#1210](https://github.com/seraph-quest/seraph/issues/1210)). When
   `./manage.sh -e dev local up` or `./manage.sh -e prod host up|run` finds no
@@ -64,3 +73,9 @@ rest of its changes.
     such end), so revoke or disconnect to remove them;
   - a secret reference used to end after an hour. It now ends when the stored
     secret changes, the conversation is deleted or the login ends.
+- **Ordinary proactive messages are delivered again**
+  ([#1361](https://github.com/seraph-quest/seraph/issues/1361)). Seraph was
+  holding back unscheduled messages of normal urgency, because it treated goals
+  it leaves out on purpose as a fault. They are now delivered under your usual
+  interruption mode, attention budget and quiet states, so you may see more of
+  them. A calendar that cannot be read no longer holds them back either.

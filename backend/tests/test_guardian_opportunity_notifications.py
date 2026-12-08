@@ -58,6 +58,35 @@ async def test_opportunity_outbox_default_opt_in_idempotency_unknown_cap(isolate
         assert projection["delivery_status"] == "unknown"
 
 
+@pytest.mark.parametrize("only_calendar, queued", [(True, 1), (False, 0)], ids=["calendar_only", "another_source"])
+async def test_an_unreadable_calendar_alone_never_holds_an_opportunity_notification_back(
+        isolated_runtime, monkeypatch, only_calendar, queued):
+    from src.guardian.opportunity_runtime import request_optional_notification
+    from src.observer.context import CurrentContext
+    from src.observer.manager import context_manager
+
+    sessions, goal, _, _, row, _ = await publish_source(isolated_runtime)
+    async with sessions() as db:
+        current = await db.get(GuardianOpportunity, row.id)
+        current.status, current.intervention_id = "proposed", "opportunity:" + row.id
+        db.add(current)
+        db.add(GuardianIntervention(id=current.intervention_id, intervention_type="opportunity",
+            owner_principal_id=OWNER, original_root_id=SESSION, goal_id=goal.id,
+            goal_revision=1, opportunity_id=row.id, delivery_status="not_requested"))
+        stored = await db.get(Goal, goal.id)
+        stored.guardian_policy_json = json.dumps(
+            {**json.loads(stored.guardian_policy_json), "max_notification_per_utc_day": 1})
+        db.add(stored)
+    monkeypatch.setattr(context_manager, "get_context", lambda: CurrentContext(
+        data_quality="degraded", only_calendar_unavailable=only_calendar))
+    await request_optional_notification(row.id)
+    async with sessions() as db:
+        count = (await db.execute(select(func.count()).select_from(NativeNotificationOutbox))).scalar()
+        intervention = await db.get(GuardianIntervention, "opportunity:" + row.id)
+    assert count == queued
+    assert intervention.delivery_status == ("queued" if queued else "not_requested")
+
+
 # Unlike the historical admission-only fixture above, these regressions run
 # real auth/Goal/watch/policy/proofs/native assessment; only HTTP is intercepted.
 from tests.test_inference_accounting import accounting_db, setup_configuration

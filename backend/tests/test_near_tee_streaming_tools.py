@@ -9,6 +9,7 @@ catalog network call is made.
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from dataclasses import replace
 import json
 import time
@@ -18,6 +19,9 @@ import httpx
 import pytest
 
 from src.model_fabric.near_tee import NearTeeError
+from src.utils.clock import get_clock
+from tests.support.clock import use_fake_clock
+from tests.support.sync import Signal, settle, started_or_raise, within
 from tests.test_near_tee_text_slot import (  # noqa: F401
     TEXT_MODEL,
     NearFixture,
@@ -37,15 +41,16 @@ REASONING = "PRIVATE-REASONING-MUST-NOT-LEAK"
 
 
 class _SlowStream(httpx.AsyncByteStream):
-    """SSE body; optionally stalls after ``stall_after`` events."""
+    """SSE body; optionally sets ``stalled`` after ``stall_after`` events and sends nothing more."""
 
-    def __init__(self, events, *, stall_after=None, stall_seconds=0.0, done=True):
-        self.events, self.stall_after, self.stall_seconds, self.done = events, stall_after, stall_seconds, done
+    def __init__(self, events, *, stalled, stall_after=None, done=True):
+        self.events, self.stalled, self.stall_after, self.done = events, stalled, stall_after, done
 
     async def __aiter__(self):
         for index, event in enumerate(self.events):
             if self.stall_after is not None and index == self.stall_after:
-                await asyncio.sleep(self.stall_seconds)
+                self.stalled.set()
+                await asyncio.Event().wait()  # only the reader's cut ends it
             yield ("data: " + json.dumps(event, separators=(",", ":")) + "\n\n").encode()
         if self.done:
             yield b"data: [DONE]\n\n"
@@ -59,7 +64,7 @@ class StreamingNear(NearFixture):
         self.stream_parts = [("", REASONING), ("Hello ", None), ("from NEAR", REASONING)]
         self.stream_model_at: dict[int, str] = {}
         self.stall_after: int | None = None
-        self.stall_seconds = 0.0
+        self.stalled = Signal("the NEAR stream stalled")
         self.tool_calls: list[list[dict]] = []
         self.times: list[tuple[str, float]] = []
 
@@ -79,7 +84,7 @@ class StreamingNear(NearFixture):
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.raw_path.decode()
-        self.times.append((path, time.time()))
+        self.times.append((path, get_clock().time()))
         if request.method == "POST" and path == "/v1/chat/completions":
             body = json.loads(request.content)
             if body.get("stream"):
@@ -87,8 +92,8 @@ class StreamingNear(NearFixture):
                 assert request.url.host == "cloud-api.near.ai"
                 assert request.headers["accept"] == "text/event-stream"
                 return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                    stream=_SlowStream(self.stream_events(body["model"]), stall_after=self.stall_after,
-                        stall_seconds=self.stall_seconds))
+                    stream=_SlowStream(self.stream_events(body["model"]), stalled=self.stalled,
+                        stall_after=self.stall_after))
             if body.get("tools"):
                 self.requests.append(request)
                 calls = self.tool_calls.pop(0) if self.tool_calls else [{"id": "call_canary", "type": "function",
@@ -230,8 +235,6 @@ async def test_stream_echo_mismatch_mid_stream_keeps_delivered_deltas_and_settle
         reset_runtime_context(tokens)
 
 
-@pytest.mark.realtime(reason="the NEAR stream cut is an event-loop deadline in near_client/near_tee and the billing "
-                      "readback runs through inference accounting; those are not on the clock seam yet (#1225)")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_stream_is_cut_at_the_request_timeout_and_billing_runs_in_deadline(client, model_fabric_workspace,
@@ -246,31 +249,42 @@ async def test_stream_is_cut_at_the_request_timeout_and_billing_runs_in_deadline
     near, operator = await _ready(client, monkeypatch, prove=("streaming",))
     tokens = _bind(operator)
     original = near_tee.prepare_near_tee_call
-    deadlines = []
+    prepared = []
+    running = ExitStack()
 
     async def short_deadline(**kwargs):
         call = await original(**kwargs)
-        # 19s left: the 3s request timeout cuts the stream; billing uses what is left.
-        context = replace(call.context, deadline_at=time.time() + 19)
-        deadlines.append(context.deadline_at)
+        # 19s left: the 3s request timeout cuts the stream; billing uses what is
+        # left. The lease broker and the accounting rows still compare this
+        # deadline with real time, so the fake clock starts well ahead of it and
+        # a loaded machine cannot use the 19 seconds up.
+        clock = running.enter_context(use_fake_clock(start=time.time() + 600))
+        context = replace(call.context, deadline_at=clock.time() + 19)
+        prepared.append((clock, context.deadline_at))
         return replace(call, context=context, inference_timeout_seconds=min(call.inference_timeout_seconds, 3))
+
+    def billing_times():
+        return [at for path, at in near.times if path == "/v1/billing/costs"]
     try:
         monkeypatch.setattr(near_tee, "prepare_near_tee_call", short_deadline)
         near.stall_after = 2
-        near.stall_seconds = 30.0
         near.body_id = "chatcmpl-deadline"
-        before = len(near.requests)
-        started = time.time()
-        parts, error = await _collect(stream_completion_with_fallback(MESSAGES, 0.3, 64, "chat_agent",
-            _chat_stream_context(operator, MESSAGES)))
-        assert time.time() - started < 10
+        before, billed = len(near.requests), len(billing_times())
+        with running:
+            turn = asyncio.create_task(_collect(stream_completion_with_fallback(MESSAGES, 0.3, 64, "chat_agent",
+                _chat_stream_context(operator, MESSAGES))))
+            await started_or_raise(near.stalled, turn)
+            ((clock, deadline),) = prepared
+            clock.advance(2.5)
+            await settle()
+            assert not turn.done() and len(billing_times()) == billed  # still inside the 3s request timeout
+            clock.advance(0.5)
+            parts, error = await within(turn, what="the stream is cut at the request timeout")
         assert parts == ["Hello "]  # delivered before the stall, never retracted
         assert isinstance(error, NearTeeError) and error.code == "near_tee_stream_deadline"
         assert _paths(near.requests[before:]) == ["/v1/chat/completions", "/v1/billing/costs"]
-        (deadline,) = deadlines
-        billing_at = [at for path, at in near.times if path == "/v1/billing/costs"][-1]
-        assert billing_at <= deadline - 16 + 0.5  # cut by the 3s request timeout, not the deadline
-        assert billing_at < deadline
+        # Cut by the 3s request timeout, not the deadline: billing starts with 16 of the 19 seconds left.
+        assert deadline - billing_times()[-1] == pytest.approx(16, abs=0.001)
         snapshot, rows = await _rows()
         assert [row["state"] for row in rows] == ["settled"] and snapshot["unpriced_requests"] == 0
         assert isolated_broker._active_operation_id is None
@@ -673,11 +687,14 @@ async def test_websocket_style_cancellation_mid_stream_settles_and_releases(clie
                 parts.append(delta)
     try:
         near.stall_after = 2
-        near.stall_seconds = 30.0
         near.body_id = "chatcmpl-ws-cancel"
         before = len(near.requests)
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(turn(), timeout=2.0)
+        with use_fake_clock() as clock:
+            cut = asyncio.create_task(clock.wait_for(turn(), timeout=2.0))
+            await started_or_raise(near.stalled, cut)
+            clock.advance(2.0)
+            with pytest.raises(asyncio.TimeoutError):
+                await within(cut, what="the WebSocket cut ends the turn")
         assert parts == ["Hello "]
         assert _paths(near.requests[before:]) == ["/v1/chat/completions", "/v1/billing/costs"]
         snapshot, rows = await _rows()
@@ -724,8 +741,6 @@ async def test_cordis_max_tokens_above_slot_output_is_named(client, model_fabric
     assert len(near.requests) == before
 
 
-@pytest.mark.realtime(reason="the chat turn cap, NEAR stream window and billing lookup span direct_chat, near_client "
-                      "and inference accounting, which are not on the clock seam yet (#1225)")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_chat_turn_deadline_ends_stream_and_billing_before_the_outer_cut(client, model_fabric_workspace,
@@ -753,14 +768,17 @@ async def test_chat_turn_deadline_ends_stream_and_billing_before_the_outer_cut(c
             parts.append(delta)
     try:
         near.stall_after = 2
-        near.stall_seconds = 60.0
         near.body_id = "chatcmpl-turn-cap"
-        started = time.time()
-        with pytest.raises(NearTeeError) as cut:
-            await asyncio.wait_for(turn(), timeout=direct_chat_turn_timeout())
+        with use_fake_clock() as clock:
+            started = clock.time()
+            outer = asyncio.create_task(clock.wait_for(turn(), timeout=direct_chat_turn_timeout()))
+            await started_or_raise(near.stalled, outer)
+            clock.advance(10)  # the slot timeout
+            with pytest.raises(NearTeeError) as cut:
+                await within(outer, what="the stream is cut at the slot timeout")
         assert cut.value.code == "near_tee_stream_deadline"  # not the outer timeout
         billing_at = [at for path, at in near.times if path == "/v1/billing/costs"][-1]
-        assert billing_at < started + 20 - 2
+        assert billing_at - started == pytest.approx(10, abs=0.001)  # inside the 18s inference deadline
         assert parts == ["Hello "]
         snapshot, rows = await _rows()
         _settled_and_free(rows, isolated_broker)
@@ -858,7 +876,7 @@ async def _sse(chunks, *, status=200, content_type="text/event-stream", cap=1 <<
     async with _REAL_CLIENT(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
         try:
             async for event in stream_near_events(client, "/chat/completions", body=b"{}", key="k",
-                    stream_deadline=asyncio.get_running_loop().time() + 5, cap=cap, error=NearTeeError,
+                    stream_deadline=get_clock().monotonic() + 5, cap=cap, error=NearTeeError,
                     prefix="near_tee", on_open=opened.append):
                 events.append(event)
         except NearTeeError as exc:

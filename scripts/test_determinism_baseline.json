@@ -107,9 +107,6 @@
     "backend/tests/test_hermetic_test_inputs.py": {
       "settings-assign": 5
     },
-    "backend/tests/test_inference_contact_guard.py": {
-      "sleep": 1
-    },
     "backend/tests/test_llm_runtime.py": {
       "sleep": 5
     },
@@ -118,10 +115,6 @@
     },
     "backend/tests/test_moltbook_native.py": {
       "environ-assign": 3
-    },
-    "backend/tests/test_near_tee_streaming_tools.py": {
-      "sleep": 1,
-      "realtime": 2
     },
     "backend/tests/test_near_text_work_journey.py": {
       "sleep": 1

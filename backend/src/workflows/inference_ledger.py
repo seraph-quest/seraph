@@ -53,6 +53,7 @@ import bisect
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 from sqlalchemy import inspect, text
@@ -472,6 +473,27 @@ def read_snapshot(database_path) -> tuple[dict[str, Any], list[dict[str, Any]]] 
         connection.close()
 
 
+# A pass gives way after this many rows (well under a millisecond of work).
+_ROWS_PER_TURN = 8
+
+
+def _give_way() -> None:
+    """Let a waiting thread take the interpreter lock.
+
+    A computing thread otherwise keeps it for 5 ms each time, and a writer
+    needs it about a hundred times while it holds the database lock. Not zero:
+    the waiter has to wake up before this thread asks for the lock again.
+    """
+    time.sleep(0.00005)
+
+
+def _in_turns(rows):
+    for index, row in enumerate(rows, 1):
+        yield row
+        if index % _ROWS_PER_TURN == 0:
+            _give_way()
+
+
 def verify_offline(database_path) -> tuple[str | None, str | None, int | None]:
     """DB-internal full verification on a worker thread (stdlib sqlite3).
 
@@ -492,16 +514,18 @@ def verify_offline(database_path) -> tuple[str | None, str | None, int | None]:
         # until startup recovery migrates it, so no pass may be recorded.
         return deployment_id, V1_LEDGER_SKIPPED, revision
     try:
-        for row in rows:
+        for row in _in_turns(rows):
             namespace = SimpleNamespace(**row)
             entry_for(namespace)
             assert_group_lookup(namespace)
-        if witness_codec.ledger_digest(account, rows) != account["ledger_digest"]:
+        # ``read_snapshot`` returns the rows in ``operation_id`` order.
+        computed = [witness_codec.row_digest(row) for row in _in_turns(rows)]
+        if witness_codec.v2_ledger_digest(account, witness_codec.rows_root(computed)) != account["ledger_digest"]:
             return deployment_id, "ledger_digest_mismatch", revision
-        if witness_codec.stored_row_digest_mismatch(rows) or any(row["ledger_row_digest"] is None for row in rows):
+        if computed != [row["ledger_row_digest"] for row in rows]:
             return deployment_id, "ledger_row_digest_mismatch", revision
         stored = json.loads(account["ledger_totals_json"])
-        if not isinstance(stored, dict) or stored != witness_codec.ledger_totals(rows, stored.get("schema_version")):
+        if not isinstance(stored, dict) or stored != witness_codec.ledger_totals(_in_turns(rows), stored.get("schema_version")):
             return deployment_id, "ledger_totals_mismatch", revision
     except Exception as exc:  # any evidence/decoding failure is a verification failure
         return deployment_id, f"ledger_evidence_invalid:{type(exc).__name__}", revision

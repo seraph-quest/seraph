@@ -13,6 +13,9 @@ and the authenticated research vertical of the test suite, with an intercepted
 transport, on a temporary WAL database. No provider is contacted. Each sample
 is appended to ``--out`` as one JSON line:
 
+Coverage tracing, on by default for the suite, is off here: it slows Python
+code several times over.
+
 ``own_hold``      the path opened the transaction
 ``caller_hold``   the path ran inside its caller's transaction (the whole hold)
 ``in_lock_call``  the path's share of such a hold
@@ -64,7 +67,7 @@ def main() -> int:
         os.chdir(BACKEND)
         sys.path.insert(0, str(BACKEND))
         import pytest
-        code = pytest.main(["-q", "-c", "pyproject.toml", "--rootdir", ".", "-p", "no:cacheprovider", "-p", "tests.conftest",
+        code = pytest.main(["-q", "--no-cov", "-c", "pyproject.toml", "--rootdir", ".", "-p", "no:cacheprovider", "-p", "tests.conftest",
             "--basetemp", str(Path(scratch) / "pytest"), str(Path(__file__).resolve()),
             *(["-k", options.select] if options.select else [])])
         summarize(out)

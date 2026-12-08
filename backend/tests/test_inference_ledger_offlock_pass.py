@@ -170,6 +170,19 @@ async def test_a_writer_never_fetches_the_ledger_row_by_row(accounting_db, offlo
     assert sizes and max(sizes) <= 1
 
 
+@pytest.mark.asyncio
+async def test_a_pass_gives_way_to_writers_while_it_computes(accounting_db, offlock, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    _seed_rows(root, _settled_fillers(0, 200))
+    turns = []
+    monkeypatch.setattr(inference_ledger, "_give_way", lambda: turns.append(True))
+    await _verified(repository, root)
+    rows = _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0]
+    # Each of the three loops over every row: evidence, digests, totals.
+    assert len(turns) >= 3 * (rows // inference_ledger._ROWS_PER_TURN)
+
+
 class _PausedPass:
     """Park each full pass on its worker thread right after it read its snapshot."""
 

@@ -1277,6 +1277,12 @@ async def deliver_queued_bundle() -> int:
 
     # All of them: messages that cannot be sent now must not hide the ones after them.
     items = await insight_queue.peek_all(limit=None)
+    already_sent = [item.id for item in items if item.id in context_manager.broadcast_insight_ids]
+    if already_sent:
+        # An earlier delete failed after the broadcast: finish it, never send again.
+        await insight_queue.delete_many(already_sent)
+        context_manager.broadcast_insight_ids.difference_update(already_sent)
+        items = [item for item in items if item.id not in already_sent]
     if not items or in_focus():
         return 0
     active_channel_adapters = _active_channel_adapters()
@@ -1520,9 +1526,10 @@ async def deliver_queued_bundle() -> int:
                 }
             )
             if broadcast_result.delivered_connections > 0:
-                await insight_queue.delete_many(
-                    [item.id for item in ambient_items if getattr(item, "id", None)]
-                )
+                sent_ids = [item.id for item in ambient_items if getattr(item, "id", None)]
+                context_manager.broadcast_insight_ids.update(sent_ids)
+                await insight_queue.delete_many(sent_ids)
+                context_manager.broadcast_insight_ids.difference_update(sent_ids)
                 for item in ambient_items:
                     await _update_intervention_outcome(
                         item.intervention_id,

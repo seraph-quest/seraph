@@ -390,3 +390,18 @@ async def test_with_cockpit_and_daemon_every_message_goes_out_once(client, async
     for content in ("Private root-1.", "Private root-2.", "Review the launch notes."):
         assert text.count(content) == 1, content
     assert "Private" not in "".join(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_delete_after_the_broadcast_never_sends_again(client, async_db, sent, monkeypatch):
+    await insight_queue.enqueue("Review the launch notes.")
+    delete_many = insight_queue.delete_many
+    failing = AsyncMock(side_effect=RuntimeError("database is locked"))
+    monkeypatch.setattr(insight_queue, "delete_many", failing)
+    await _set_mode(client, "focus")
+    await _set_mode(client, "balanced")
+    await _refresh()
+    assert len(sent) == 1 and failing.await_count == 2 and await insight_queue.count() == 1
+    monkeypatch.setattr(insight_queue, "delete_many", delete_many)
+    await _refresh()
+    assert len(sent) == 1 and await insight_queue.count() == 0

@@ -171,6 +171,7 @@ class ContextManager:
         self._lock = asyncio.Lock()
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
         self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
+        self.broadcast_insight_ids: set[str] = set()  # sent, but not yet deleted from the queue
         self._release_due = False  # messages held by focus, or left from the last run, still have to go out
         self._release_tried: tuple[int, bool] | None = None  # the connections at the last try
         self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read

@@ -75,6 +75,9 @@ def test_the_operator_text_names_the_cause_and_fix_and_fits_the_cockpit_banner(m
         assert "Docker" not in text
         assert ("npm ci --prefix runtime/cordis" in text) is (
             cause in NODE_REASONS | {"build_dependencies_missing", "package_pin_mismatch"})
+        if host_mode != "native":
+            # `cordis build` reads no env file; for the other reasons `local up` builds with the configured Node.
+            assert ("cordis build (npm 11.8.0; add --node" in text) is (cause in BUILD_REASONS), text
         # Settings, Diagnostics shows the plain host text under the same bound.
         assert len(cordis_recovery("blocked", cause)) <= 600
         assert len(text) <= 600, (cause, len(text))  # the cockpit drops a longer recovery text
@@ -283,6 +286,25 @@ def test_a_missing_node_keeps_the_backend_up_when_the_cockpit_dev_server_cannot_
     for receipt, code in (('{"state": "available", "reason": null}', 0), (_receipt("runtime_build_stale"), 1)):
         other = _launch(tmp_path, _STACK + "start_local_frontend() { return 1; }\nlocal_up", receipt=receipt, code=code)
         assert other.returncode == 1 and "stopped Local backend" in other.stdout
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("on_path", [False, True])
+def test_the_cockpit_dev_server_uses_the_configured_node_when_path_has_none(tmp_path, on_path):
+    node = tmp_path / "node-dir" / "node"
+    node.parent.mkdir()
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    log = tmp_path / "run-logs" / "frontend.log"
+    result = _launch(tmp_path, "\n".join((
+        f"LOCAL_FRONTEND_LOG_FILE={shlex.quote(str(log))}",
+        f"LOCAL_FRONTEND_PID_FILE={shlex.quote(str(tmp_path / 'pids' / 'frontend.pid'))}",
+        f"CORDIS_NODE_PATH={shlex.quote(str(node))}",
+        f"command() {{ return {0 if on_path else 1}; }}",
+        "require_free_port() { :; }", "nohup() { echo \"path=$PATH\"; }", "wait_for_pid_and_port() { wait; }",
+        "start_local_frontend")))
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().startswith(f"path={node.parent}:") is not on_path
 
 
 @POSIX_ONLY

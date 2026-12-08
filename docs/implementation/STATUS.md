@@ -713,7 +713,7 @@ See the
 
 **Optional adapter interfaces** from
 [#1209](https://github.com/seraph-quest/seraph/issues/1209) (A3.3 slice 6 of
-[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Shipped**.
 Two owner rows are added, audited, by the same additive optional-domain rule
 (`OPTIONAL_DOMAIN_INTRODUCTIONS`); they are adapters, not capability seams:
 `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
@@ -752,13 +752,12 @@ visible `background_job_status` block that the next admitted run clears), and
 the calendar source contacts Google only while the calendar seam admits it.
 The screen retention job (it only deletes existing data) and the lifespan's
 policy-mode loading (skipping it would widen policy to the defaults) are owned
-but deliberately not gated. Partial because:
-- the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
-  are not adapters of `seraph.channels.v1`; the mail and calendar capability
-  seams admit them instead;
-- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
-  still composes the observer plugin in the child (only its adapters stay
-  inactive).
+but deliberately not gated. The Gmail and Calendar watchers (governed mail
+watches and `calendar_scan`) are by design not adapters of `seraph.channels.v1`:
+the mail and calendar capability seams admit them. The Cordis plugin set is still
+the one fixed `profile.json`, so `headless` still composes the observer plugin in
+the child (only its adapters stay inactive); profile-scoped composition is part of
+#1210.
 
 See the
 [guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).

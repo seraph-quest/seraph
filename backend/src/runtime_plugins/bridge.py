@@ -75,7 +75,12 @@ def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str
                               "run ./manage.sh -e prod host build (npm 11.8.0)"))
             text += ", then start it again."
         else:
-            text = ", ".join((*steps, "run ./manage.sh -e dev cordis build (npm 11.8.0)")) + f", then restart with {restart}."
+            if reason in BUILD_REASONS:
+                # This command reads no env file, so it does not know CORDIS_NODE_PATH.
+                steps.append("run ./manage.sh -e dev cordis build (npm 11.8.0; add --node /absolute/node if Node is "
+                             "not on PATH)")
+            # Otherwise `local up` builds the package itself, with the configured Node.
+            text = ", ".join(steps) + f", then restart with {restart}."
         return text[0].upper() + text[1:]
     if reason == PROVIDER_HANDSHAKE_DEFERRED:
         return ("An in-process maintenance step is running; this runtime starts again through the normal "

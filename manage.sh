@@ -1334,8 +1334,14 @@ function start_local_frontend() {
     fi
 
     require_free_port "$LOCAL_FRONTEND_PORT" "Local frontend"
+    # CORDIS_NODE_PATH alone is enough for the whole stack (#1210): the dev server
+    # looks `node` up on PATH, so give it that Node when PATH has none.
+    local frontend_path="$PATH"
+    if ! command -v node >/dev/null 2>&1 && [ -x "${CORDIS_NODE_PATH:-}" ]; then
+        frontend_path="$(dirname "$CORDIS_NODE_PATH"):$PATH"
+    fi
     echo "Starting local frontend on http://127.0.0.1:$LOCAL_FRONTEND_PORT ..."
-    nohup /bin/bash -c '
+    PATH="$frontend_path" nohup /bin/bash -c '
         cd "$1" || exit 1
         export VITE_API_URL="$2" VITE_WS_URL="$3" VITE_API_PROXY_TARGET="$5" SERAPH_LOCAL_SERVICE=frontend
         if [ -x ./node_modules/.bin/vite ]; then
@@ -1415,7 +1421,7 @@ function prepare_local_cordis() {
         build_dependencies_missing|package_pin_mismatch)
             echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0)$again" >&2 ;;
         *)
-            echo "  Fix: run ./manage.sh -e $ENV cordis build (npm 11.8.0; see $LOCAL_BACKEND_LOG_FILE)$again" >&2 ;;
+            echo "  Fix: run ./manage.sh -e $ENV cordis build (npm 11.8.0; add --node /absolute/node if Node is not on PATH; see $LOCAL_BACKEND_LOG_FILE)$again" >&2 ;;
     esac
     return 0
 }

@@ -2121,9 +2121,9 @@ Deliberately not gated, though owned by the domain:
   Skipping them would silently widen tool and MCP policy to `full` and
   approvals to `high_risk`, so they always run.
 
-**Not yet built:** the Gmail and Calendar watchers (governed mail watches and
-the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
-executors stay with the scheduler. Each governed Gmail watch occurrence is
+**Watchers and run failures.** The Gmail and Calendar watchers (governed mail
+watches and the `calendar_scan` job) are by design not adapters of
+`seraph.channels.v1`; their executors stay with the scheduler. Each governed Gmail watch occurrence is
 admitted by the #1333 mail seam and each governed due-event observation by the
 #1334 calendar seam, inside the transaction that reserves and claims the
 occurrence (#1367, #1385; see the seam sections). A screenshot-folder scan that fails or can open or store no

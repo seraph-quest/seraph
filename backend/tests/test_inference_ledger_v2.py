@@ -260,7 +260,7 @@ async def test_reseal_followed_by_a_denial_in_the_same_writer_never_blocks_the_n
     repository, broker = await _ledger(root)
     _sql(root, "UPDATE inference_cost_reservations SET ledger_row_digest = ? WHERE operation_id = 'op-a'", "0" * 64)
     if full_pass_due:
-        inference_ledger.reset_process_state()  # the reseal comes from full verification
+        inference_ledger.reset_process_state()  # no full pass recorded: changes nothing for the writer (#1095)
     before = _revisions(root)
     assert before[0] == before[1]
     with pytest.raises(InferenceAccountingError, match="accounting_operation_not_found"):
@@ -407,22 +407,6 @@ async def test_listed_row_edits_are_caught_by_the_status_read(accounting_db, mon
     snapshot = await repository.inference_accounting_snapshot()
     rows = _assert_resealed_and_proceeds(root, snapshot, await _admission(broker))
     assert [row["state"] for row in rows if row["operation_id"] == "op-open"] == ["released"]
-
-
-@pytest.mark.asyncio
-async def test_stale_full_verification_runs_inline_at_admission(accounting_db, monkeypatch):
-    """R7: past 2× the interval, admission verifies in full (and reseals) before admitting."""
-    root, _engine, _factory = accounting_db
-    repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),), fillers=128)
-    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
-    _sql(root, "UPDATE inference_cost_reservations SET actual_cost_microusd = 0 WHERE operation_id = 'op-a'")
-    assert await _admission(broker, "op-fresh") == "admitted"  # within the window: fast path
-    clock = inference_ledger.time.monotonic() + inference_ledger._STALE_AFTER_SECONDS + 1
-    monkeypatch.setattr(inference_ledger.time, "monotonic", lambda: clock)
-    assert not _history_gaps(root)
-    assert await _admission(broker, "op-stale") == "admitted"
-    assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_digest_mismatch"]
-    _assert_sealed_from_content(root)
 
 
 @pytest.mark.asyncio

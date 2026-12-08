@@ -107,6 +107,14 @@ def _forget_write_start(_dbapi_connection, connection_record) -> None:
         _warn_if_long_hold(started)
 
 
+def mark_write_transactions(sync_engine) -> None:
+    """Track each transaction's first write, for ``transaction_wrote`` and the long-hold warning."""
+    event.listen(sync_engine, "before_cursor_execute", _note_write_start)
+    event.listen(sync_engine, "commit", _report_write_hold)
+    event.listen(sync_engine, "rollback", _report_write_hold)
+    event.listen(sync_engine, "checkin", _forget_write_start)
+
+
 def create_database_engine(url: str) -> AsyncEngine:
     """Build a Seraph SQLite engine with the production pool and connection setup.
 
@@ -127,10 +135,7 @@ def create_database_engine(url: str) -> AsyncEngine:
     sync_engine = database_engine.sync_engine
     event.listen(sync_engine, "connect", _configure_sqlite_connection)
     event.listen(sync_engine, "checkout", _restore_sqlite_busy_timeout)
-    event.listen(sync_engine, "before_cursor_execute", _note_write_start)
-    event.listen(sync_engine, "commit", _report_write_hold)
-    event.listen(sync_engine, "rollback", _report_write_hold)
-    event.listen(sync_engine, "checkin", _forget_write_start)
+    mark_write_transactions(sync_engine)
     return database_engine
 
 

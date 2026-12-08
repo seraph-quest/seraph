@@ -342,8 +342,8 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "misfire_grace_time": 900,
         },
         {
-            # Bounds how long an edit to an untouched ledger row can go
-            # unnoticed; writers also verify in full when this is stale.
+            # Finds an edit to an untouched ledger row while nothing is
+            # written; ledger writes start the same off-lock pass themselves.
             "func": _async_job_wrapper(run_inference_ledger_verification, loop, job_id="inference_ledger_verification"),
             "trigger": IntervalTrigger(minutes=10),
             "id": "inference_ledger_verification",

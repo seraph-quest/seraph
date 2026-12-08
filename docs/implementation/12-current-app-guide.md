@@ -5166,21 +5166,33 @@ writes may record a started provider contact, so every writer refuses with
 retained checkpoint for one interrupted commit or the latest ledger is
 restored. A content-only edit to a row no operation touches is found by full
 verification. That re-validates every row's evidence, key, content digest and
-the totals, and runs on the first accounting writer of each process, on any
-writer once the last full pass is over 20 minutes old, every 10 minutes from the
-`inference_ledger_verification` scheduler job (a deferred read that, after an
-in-lock re-check, reseals and records a history gap instead of latching
-accounting), and in every workspace CLI tool. Startup recovery runs that same
-lock-free verifier first, so its sweep is bounded too (#1095); only a failed
-pass is re-checked in full under the lock, where it reseals. The rare
+the totals. It reads one database snapshot on a worker thread without the
+writer lock (#1095), so no writer waits for it: first in startup recovery,
+before any writer; then after a commit once 256 ledger writes
+(`FULL_VERIFICATION_WRITES`, about 85 requests) followed the snapshot the last
+pass read, one pass at a time; and every 10 minutes from the
+`inference_ledger_verification` scheduler job, which finds an edit while nothing
+is written. Every workspace CLI tool also verifies in full. Such an edit is
+therefore unnoticed for at most 256 ledger writes plus those committed while
+the next pass runs. The age of the last pass never makes a writer wait or
+fail. A pass that fails, or cannot read its snapshot, is checked again under
+the lock, where it reseals and records a history gap. Invalid group evidence, or
+a row that no longer loads, is never resealed: the pass logs it, any operation that reads that row refuses,
+and the check repeats after another 256 writes. A writer itself reads the
+whole ledger under the lock only when its own bounded check fails (a
+hand-edited or damaged database, or a restored one whose witness does not
+match) and once after an upgrade that changes the ledger format. The rare
 writers and readers (recovery, settings saves, denial quiescence, research
 funding, rebind and cancel, research readback and the research claim check)
 use the same bounded verification as the hot writers: they read rows by id or
 by job. Recovery loads only open requests of running jobs without a live lease,
 and research cancel only its own group's open requests, so unpriced requests do
-not add up; a request whose job row is gone is skipped. Research readback verifies without
-the exclusive accounting lock, as status reads do, and falls back to the full
-check under the lock when that fast proof fails. The programme lineage check
+not add up. A request whose job row is gone is skipped; startup logs a warning
+naming each `reserved` or `contact_started` one (at most 20), because a near-text
+one keeps its owner at `near_owner_outstanding_limit`. Research readback verifies without
+the exclusive accounting lock, as status reads do. When that fast proof fails it
+proves again in a serialized transaction, so a writer that was just committing
+costs it no full check; only a real failure reads the whole ledger. The programme lineage check
 takes each row's programme from its digest-covered admission evidence, so an
 edit to the unsealed run row is refused rather than hiding that row. Consumer
 reads outside the accounting writer path (opportunity runtime, research

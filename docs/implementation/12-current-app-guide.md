@@ -2125,9 +2125,11 @@ owners have no consent of their own, so only the domain decides them
   skips as `calendar_unavailable`, not `no_upcoming_events`, and the daily
   briefing says the calendar is unavailable. An unreadable calendar alone never
   defers messages or lowers observer confidence (`decision_quality`); any other
-  degraded source or a blocked observer still does. That includes the goals
-  source, which is degraded (`goal_scope_required`) in every refresh without an
-  owner or registered service scope. Event times
+  degraded source or a blocked observer still does. Goals belong to a scope, so
+  a refresh that asks for none (startup and the scheduled jobs) leaves them out
+  (`left_out`). That is expected: it changes neither `data_quality` nor
+  confidence. A refused scope (`goal_scope_required`) or a failed goals read
+  (`goal_read_failed`) is degraded. Event times
   without an offset are in `user_timezone`; all-day events never count as
   about to start.
 - The lifespan's initial refresh now runs after the adapter gate and every
@@ -7162,7 +7164,8 @@ preview with redacted fixtures, not in a live managed cockpit.
   - `unscoped_fallback`: this operator scope has not been refreshed yet.
   - `source_error:<type>`: the source raised or has no runner.
   - `source_degraded:<type>`: the source reported itself degraded.
-  - `no_active_sources`: no observer source is enabled.
+  - `no_active_sources`: no observer source is enabled, or only goals are and
+    the refresh had no scope to read them for.
 
   Only `unscoped_fallback` is shown as expected: **Not refreshed yet**,
   **No action needed**, and **Partial context** in Seraph presence. A source

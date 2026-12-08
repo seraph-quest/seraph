@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from src.audit.runtime import log_integration_event
 from src.approval.runtime import get_current_trust_principal
+from src.observer.context import SOURCE_LEFT_OUT
 from src.security.trust_contract import PrincipalType
 
 logger = logging.getLogger(__name__)
@@ -80,13 +81,32 @@ def _resolve_scope(
     return None
 
 
+def _scope_requested(*scope: str | None) -> bool:
+    """Whether this refresh asked for someone's goals, by its arguments or by the principal it runs as.
+
+    A refresh without a scope, at startup or in a scheduled job, leaves goals out by design. A
+    principal that is revoked, unauthenticated or an operator is a claim to a scope, so refusing it is a fault.
+    """
+    if any(_normalized(value) for value in scope):
+        return True
+    principal = get_current_trust_principal()
+    return principal is not None and (
+        not principal.authenticated or principal.revoked
+        or principal.principal_type == PrincipalType.OPERATOR
+    )
+
+
 async def gather_goals(
     *,
     owner_principal_id: str | None = None,
     owner_session_id: str | None = None,
     service_id: str | None = None,
 ) -> dict:
-    """Return active goals only inside an authenticated or registered scope."""
+    """Return active goals only inside an authenticated or registered scope.
+
+    ``observer_source_status`` is ``left_out`` when no scope was asked for
+    (expected, #1361) and ``degraded`` when a scope was refused or the read failed.
+    """
     try:
         from src.goals.repository import goal_repository
 
@@ -95,6 +115,14 @@ async def gather_goals(
             owner_session_id=owner_session_id,
             service_id=service_id,
         )
+        if scope is None and not _scope_requested(owner_principal_id, owner_session_id, service_id):
+            await log_integration_event(
+                integration_type="observer_source",
+                name="goals",
+                outcome="skipped",
+                details={"goal_count": 0, "reason": "no_goal_scope_requested"},
+            )
+            return {"active_goals_summary": "", "observer_source_status": SOURCE_LEFT_OUT}
         if scope is None:
             await log_integration_event(
                 integration_type="observer_source",
@@ -168,4 +196,8 @@ async def gather_goals(
             details={"error": str(exc)},
         )
         logger.exception("Goal source failed")
-        return {"active_goals_summary": ""}
+        return {
+            "active_goals_summary": "",
+            "observer_source_status": "degraded",
+            "observer_source_reason": "goal_read_failed",
+        }

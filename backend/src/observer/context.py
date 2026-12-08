@@ -4,6 +4,10 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Optional
 
+# ``observer_source_status`` of a source this refresh did not read by design (goals without a
+# scope). It is neither a success nor a fault: quality and confidence are those of the other sources.
+SOURCE_LEFT_OUT = "left_out"
+
 
 @dataclass
 class CurrentContext:

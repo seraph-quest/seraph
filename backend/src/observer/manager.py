@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
 from src.audit.runtime import log_background_task_event
-from src.observer.context import CurrentContext
+from src.observer.context import SOURCE_LEFT_OUT, CurrentContext
 from src.observer.salience import derive_observer_assessment
 from src.observer.user_state import UserState, user_state_machine
 from src.utils.background import track_task
@@ -292,6 +292,7 @@ class ContextManager:
                 sources_ok = 0
                 source_degraded = False
                 sources_total = len(active_sources)
+                sources_left_out: list[str] = []
                 quality_reasons: list[str] = []
                 unread_sources: set[str] = set()
 
@@ -311,6 +312,10 @@ class ContextManager:
                             )
                         else:
                             source_results[source_type] = await runner()
+                        if source_results[source_type].get("observer_source_status") == SOURCE_LEFT_OUT:
+                            sources_total -= 1
+                            sources_left_out.append(source_type)
+                            continue
                         sources_ok += 1
                         if source_results[source_type].get("observer_source_status") == "degraded":
                             source_degraded = True
@@ -456,6 +461,7 @@ class ContextManager:
                     details={
                         "sources_ok": sources_ok,
                         "sources_total": sources_total,
+                        "sources_left_out": sources_left_out,
                         "active_source_types": [source_type for source_type, _ in active_sources],
                         "data_quality": data_quality,
                         "data_quality_reason": None if data_quality == "good" else ",".join(quality_reasons) or None,

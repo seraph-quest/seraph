@@ -76,13 +76,13 @@ Adding or moving a capability means designing all three. A provider swap must no
 | Inference policy and accounting: shared lane, ceiling, reservations, billing evidence, liabilities | `seraph.inference.v1` | **New in this ADR** as a pin (see §5). |
 | Execution guard | Part of `seraph.authority.v1` | **New in this ADR** as a named responsibility; adds no new identity (see below). |
 | Operator authentication | Part of `seraph.authority.v1` | **New in this ADR** as a pin (see below). |
-| Credential vault | No domain row today | **New in this ADR** as a pin (see below). |
+| Credential vault | `seraph.vault.v1` | **New in this ADR** as a pin (see below). Implementation note (#1199): the worker hosts it as the mandatory `vault` provider with its own pinned owner row. |
 | Python provider-worker host (§1 bootstrap) | `seraph.python-host.v1` | Implementation note (#1208): its owner row is pinned in `trust.TRUST_SERVICES` so no cutover path can transfer it; it adds no trust service beyond §1. |
 
 **What each new part covers:**
 - **Execution guard:** the pre-execution check of authority, approval and consent that every capability consumer passes. Today `CapabilityExecutionHost` calls into it, together with the authority checks.
 - **Operator authentication:** operator sessions, and the #1161 local no-login mode with its startup validation.
-- **Credential vault:** vault keys and stored secrets. Today the Python provider worker only checks that the vault key resolves; the vault is not one of its providers. In the target, the worker hosts the vault as a trust service. Making it a provider, and giving it a domain row, is a separate slice.
+- **Credential vault:** vault keys and stored secrets. When this ADR was accepted the Python provider worker only checked that the vault key resolves, and the vault had no domain row and was not a provider. Implementation note (#1199): that slice has shipped. The worker hosts the vault as the mandatory `vault` provider, and its `seraph.vault.v1` owner row is pinned in the trust bundle; see the [Current App Guide](../12-current-app-guide.md#pinned-credential-vault-1199).
 
 **What "pinned" means:**
 

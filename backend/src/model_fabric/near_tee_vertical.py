@@ -168,6 +168,36 @@ def repository_repair_route_identity() -> tuple[str, str] | None:
     return route.profile_id, REPOSITORY_REPAIR_NEAR_TEE_UPSTREAM
 
 
+# What the code-egress consent discloses about NEAR TEE (#1195); the cockpit shows this text as sent.
+REPOSITORY_REPAIR_NEAR_TEE_DISCLOSURE = (
+    "Sent to NEAR AI (TEE-hosted per NEAR catalog). The NEAR gateway receives this exact source and these diagnostics "
+    "as plaintext; attestation is not verified by Seraph; no end-to-end encryption.")
+
+
+def repository_repair_egress_disclosure(upstream: str | None) -> str | None:
+    """The plaintext and attestation disclosure for a consent's upstream; None for any other upstream."""
+    return REPOSITORY_REPAIR_NEAR_TEE_DISCLOSURE if upstream == REPOSITORY_REPAIR_NEAR_TEE_UPSTREAM else None
+
+
+def repository_repair_model(*, consented_route_digest: str | None = None) -> str | None:
+    """The model id of the slot repository repair runs on (local, no contact).
+
+    With ``consented_route_digest``, only when the current slot is still the
+    route that consent pinned: a changed slot never names another model as
+    the consented one.
+    """
+    from .near_tee_egress import transport_route_digest
+    route = near_tee_vertical_route(REPOSITORY_REPAIR_RUNTIME_PATH)
+    if route is None:
+        return None
+    if consented_route_digest is not None:
+        target = repository_repair_near_target(profile_id=route.profile_id,
+            profile_contract_hash=route.profile_contract_hash, model_id=route.model_id)
+        if transport_route_digest(target, REPOSITORY_REPAIR_RUNTIME_PATH) != consented_route_digest:
+            return None
+    return route.model_id
+
+
 def repository_repair_output_tokens(maximum: int) -> int:
     """Output tokens a repository repair request reserves: ``maximum`` capped
     by the NEAR TEE slot's output bound (the body never asks for more)."""

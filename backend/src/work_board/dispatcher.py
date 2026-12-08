@@ -1480,6 +1480,11 @@ def _route_provider(context: Any) -> str:
     return "near_tee" if is_near_tee_context(context) else "openrouter"
 
 
+# The one model call of a Mail reply draft and a meeting brief. It is checked against the
+# reviewed worker preset before any contact, and the same values build the call (#1144).
+_BOARD_DRAFT_CALL = {"runtime_path": "strategist_agent", "temperature": 0.2, "max_tokens": 2048}
+
+
 def _strategist_output_tokens(requested: int) -> int:
     """The output bound a Mail/Calendar request declares (#1159).
 
@@ -6598,6 +6603,7 @@ class WorkBoardDispatcher:
                     raise DurableJobError("durable_run_projection_missing_after_execution")
             safe_status = _status(adapter_result.get("status")) or _status(projection)
             raw_reason = _text(adapter_result.get("reason_code")) or _text(projection.get("failure_reason"))
+            from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
             from src.work_board.authored_packages import is_authored
             authored_wait = is_authored(task.capability_id) and raw_reason in {
                 "authored_package_capacity_held", "authored_package_higher_priority_ready"}
@@ -6720,6 +6726,10 @@ class WorkBoardDispatcher:
             recovery = "approve_existing_run" if block_kind == "needs_input" else (
                 "retry_after_prerequisite" if block_kind == "capability" else "operator_retry"
             )
+            blocked_ref = {"job_id": job_id, "workflow_run_id": job_id, "status": "blocked", "reason_code": reason or _stable_reason_code(safe_status), "recovery_action": recovery}
+            if reason in BOARD_WORKER_REFUSALS:
+                # The underlying owner, host or fence code: the card derives the exact fix from it (#1144).
+                blocked_ref["error_code"] = _text(adapter_result.get("detail"))[:128]
             await self._project(
                 task,
                 attempt,
@@ -6728,7 +6738,7 @@ class WorkBoardDispatcher:
                 outcome=reason or _stable_reason_code(safe_status),
                 block_kind=block_kind,
                 block_reason=reason or _stable_reason_code(safe_status),
-                result_refs=[{"job_id": job_id, "workflow_run_id": job_id, "status": "blocked", "reason_code": reason or _stable_reason_code(safe_status), "recovery_action": recovery}],
+                result_refs=[blocked_ref],
             )
             result["blocked"] = True
         except Exception as exc:
@@ -7078,7 +7088,7 @@ class WorkBoardDispatcher:
             parent={"job_id": job_id, "owner": _text(lease.get("owner")),
                     "fence": int(lease.get("fencing_token") or projection.get("fencing_token") or 0),
                     "deadline": deadline},
-            timeout_seconds=float(timeout_seconds))
+            timeout_seconds=float(timeout_seconds), **_BOARD_DRAFT_CALL)
 
     async def _refuse_board_worker(self, job_id: str, exc: BaseException,
                                    projection: Mapping[str, Any]) -> dict[str, Any]:
@@ -8387,9 +8397,9 @@ class WorkBoardDispatcher:
                     allowed_body_fields=json.loads(consent.allowed_body_fields_json or "[]"),
                 )
                 context = build_canonical_inference_context(
-                    "strategist_agent",
+                    _BOARD_DRAFT_CALL["runtime_path"],
                     payload=payload,
-                    output_tokens=_strategist_output_tokens(2048),
+                    output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]),
                     timeout_seconds=MAIL_RUNTIME_SECONDS,
                     principal=principal,
                     session_id=task.owner_session_id,
@@ -8413,7 +8423,7 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(temperature=0.2, max_tokens=2048, runtime_path="strategist_agent")
+                        model_kwargs = build_model_kwargs(**_BOARD_DRAFT_CALL)
                         route_metadata = {
                             "runtime_path": "strategist_agent",
                             "provider": _route_provider(context),
@@ -8440,7 +8450,7 @@ class WorkBoardDispatcher:
                         mark_provider_contact()
                         try:
                             raw = await (_await_communication_model_call if communication_binding is not None else partial(_await_bounded_model_call, name="mail_reply_late_model_call"))(
-                                asyncio.to_thread(model.generate, messages, response_format={"type": "json_object"}, request_context=copy(context), max_tokens=2048),
+                                asyncio.to_thread(model.generate, messages, response_format={"type": "json_object"}, request_context=copy(context), max_tokens=_BOARD_DRAFT_CALL["max_tokens"]),
                                 timeout=timeout,
                             )
                         except asyncio.TimeoutError as exc:
@@ -9134,7 +9144,7 @@ class WorkBoardDispatcher:
                 lease_owner = _text(lease.get("owner")) or self.runner_id
                 principal = TrustPrincipal(principal_id=task.owner_principal_id, principal_type=PrincipalType.OPERATOR, authenticated=True, revoked=False, grants=(AuthorityGrant.MODEL_INFERENCE,), session_id=task.owner_session_id, operator_session_id=task.owner_session_id, job_id=job_id)
                 payload = {"event": event_payload, "capability_id": capability_id, "event_key": event_payload.get("event_key"), "event_revision": event_payload.get("event_revision")}
-                context = build_canonical_inference_context("strategist_agent", payload=payload, output_tokens=_strategist_output_tokens(2048), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
+                context = build_canonical_inference_context(_BOARD_DRAFT_CALL["runtime_path"], payload=payload, output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
                 if communication_binding is not None:
                     context = replace(context, deadline_at=min(context.deadline_at,
                         communication_binding.source_deadline_at.timestamp()))
@@ -9145,7 +9155,7 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(temperature=0.2, max_tokens=2048, runtime_path="strategist_agent")
+                        model_kwargs = build_model_kwargs(**_BOARD_DRAFT_CALL)
                         route_metadata = {
                             "runtime_path": "strategist_agent",
                             "provider": _route_provider(context),
@@ -9208,7 +9218,7 @@ class WorkBoardDispatcher:
                                     messages,
                                     response_format={"type": "json_object"},
                                     request_context=copy(context),
-                                    max_tokens=2048,
+                                    max_tokens=_BOARD_DRAFT_CALL["max_tokens"],
                                 ),
                                     timeout=model_timeout,
                             )

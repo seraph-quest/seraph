@@ -2304,11 +2304,15 @@ class WorkBoardRepository:
                 )
             except (TypeError, ValueError):
                 latest_receipts = []
+            from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+            # A draft runtime refusal made no external effect: it came before any contact, or its
+            # spent inference is already on the attempt's ledger row and its output was not used.
             safe_no_effect = bool(latest_receipts) and all(
                 str(item.get("status") or "") in {"failed", "blocked", "cancelled", "no_external_effect", "not_dispatched"}
                 and not str(item.get("status") or "") in _UNRESOLVED_RECEIPT_STATUSES
                 and str(item.get("reason_code") or item.get("outcome") or "")
-                in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability"}
+                in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability",
+                    *BOARD_WORKER_REFUSALS}
                 for item in latest_receipts
             )
             if not safe_no_effect:

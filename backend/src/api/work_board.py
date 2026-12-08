@@ -28,6 +28,7 @@ from src.db.models import (
     Goal,
 )
 from src.vault import redaction as vault_redaction
+from src.runtime_plugins.board_worker_turns import board_block_recovery
 from src.work_board.contracts import (
     WorkBoardActionRequest,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
@@ -1176,6 +1177,10 @@ def _task_payload(
             else None
         ),
         "block_reason": task.block_reason,
+        "block_recovery": (
+            board_block_recovery(task.block_reason, _safe_receipt_refs(_decode_json_list(task.result_refs_json)))
+            if task.status is WorkBoardStatus.blocked else None
+        ),
         "block_source_status": (
             task.block_source_status
             if isinstance(task.block_source_status, str)

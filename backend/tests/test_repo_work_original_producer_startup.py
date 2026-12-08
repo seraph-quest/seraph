@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import asyncio
+from uuid import NAMESPACE_DNS, uuid5
 
 import pytest
 from sqlalchemy import select
@@ -314,6 +315,22 @@ async def test_registered_lineage_does_not_protect_unrelated_same_goal_job(
             assert protected == {job_id, binding.invocation_id, binding.parent_job_id}
 
 
+def _withhold_second_bill(original_handler, responses):
+    """NEAR's bill is missing for exactly the second scripted response id, however often it is asked for (#1195)."""
+    second, withheld = str(uuid5(NAMESPACE_DNS, "chatcmpl-scripted-2")), []
+
+    def handler(fixture, request):
+        path = request.url.raw_path.decode()
+        if request.method == "POST" and path == "/v1/chat/completions":
+            responses.append(path)
+        elif path == "/v1/billing/costs":
+            asked = json.loads(request.content)["requestIds"]
+            fixture.billing_missing = asked == [second]
+            withheld.extend(asked if fixture.billing_missing else [])
+        return original_handler(fixture, request)
+    return handler, withheld
+
+
 @pytest.mark.asyncio
 async def test_unpriced_second_iteration_runs_a_new_third_iteration_and_startup_changes_nothing(
         accounting_db, monkeypatch, repository_admission_signer):
@@ -332,17 +349,12 @@ async def test_unpriced_second_iteration_runs_a_new_third_iteration_and_startup_
         captured.update(service=service, jobs=jobs, job_id=kwargs["job_id"], owner=kwargs["owner"])
         return await original_grant(service, jobs, **kwargs)
 
-    def missing_second_bill(fixture, request):
-        path = request.url.raw_path.decode()
-        if request.method == "POST" and path == "/v1/chat/completions":
-            responses.append(path)
-            fixture.billing_missing = len(responses) == 2
-        return original_handler(fixture, request)
+    missing_second_bill, withheld = _withhold_second_bill(original_handler, responses)
 
     monkeypatch.setattr(source, "grant_repository_iteration_consent", capture_grant)
     monkeypatch.setattr(NearFixture, "handler", missing_second_bill)
     await _actual_source_callback_journey(accounting_db, monkeypatch, True, "test_python", unpriced_iteration=2)
-    assert len(responses) == 3
+    assert len(responses) == 3 and set(withheld) == {str(uuid5(NAMESPACE_DNS, "chatcmpl-scripted-2"))}
     factory, jobs, job_id = accounting_db[2], captured["jobs"], captured["job_id"]
     async with factory() as db:
         root = await jobs._fetch(db, job_id)
@@ -415,17 +427,13 @@ async def test_charge_recorded_mid_repair_keeps_the_repair_and_startup_unchanged
                 key="operator-records-second-charge"))
         return result
 
-    def missing_second_bill(fixture, request):
-        path = request.url.raw_path.decode()
-        if request.method == "POST" and path == "/v1/chat/completions":
-            responses.append(path)
-            fixture.billing_missing = len(responses) == 2
-        return original_handler(fixture, request)
+    missing_second_bill, withheld = _withhold_second_bill(original_handler, responses)
 
     monkeypatch.setattr(source, "grant_repository_iteration_consent", grant_then_record_charge)
     monkeypatch.setattr(NearFixture, "handler", missing_second_bill)
     await _actual_source_callback_journey(accounting_db, monkeypatch, True, "test_python")
     assert len(responses) == 3 and len(charged) == 1
+    assert set(withheld) == {str(uuid5(NAMESPACE_DNS, "chatcmpl-scripted-2"))}
     factory, jobs, job_id = accounting_db[2], captured["jobs"], captured["job_id"]
     async with factory() as db:
         root = await jobs._fetch(db, job_id)

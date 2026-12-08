@@ -23,7 +23,9 @@ from src.runtime_plugins.board_worker_turns import (BOARD_WORKERS_DOMAIN, PRESET
                                                     SETTLEMENT_REFUSED, STEP_JOB_KIND, TURN_JOB_KIND,
                                                     board_worker_runtime_status)
 from src.work_board.dispatcher import WorkBoardDispatcher
-from src.workflows.job_runtime import DurableJobRepository, durable_job_repository
+from src.work_board.contracts import WorkBoardOwner
+from src.work_board.repository import WorkBoardRepository
+from src.workflows.job_runtime import DurableJobError, DurableJobRepository, durable_job_repository
 from tests.support.brokers import use_inference_broker
 
 pytestmark = [needs_cordis, pytest.mark.asyncio]
@@ -165,7 +167,89 @@ async def test_cordis_unavailable_before_contact_blocks_retry_safe_with_nothing_
         refs = json.loads(task.result_refs_json or "[]")
         assert refs and refs[-1]["recovery_action"] == "retry_after_prerequisite"
         # No legacy fallback ran either.
-        assert (await board_worker_runtime_status(host))["reason"].startswith("cordis_")
+        status = await board_worker_runtime_status(host)
+        assert status["reason"].startswith("cordis_")
+        # The card shows the host's own fix, derived from the stored code (#1144).
+        assert refs[-1]["error_code"] == status["reason"]
+        card = _card(task)
+        assert card["block_recovery"] == f"{status['recovery']} Then retry; nothing was contacted."
+        # The retry it names is really accepted: the refusal proves nothing was contacted.
+        async with async_db() as db:
+            retried = await WorkBoardRepository().retry_task(db, WorkBoardOwner(principal_id=mail.OWNER,
+                                                                                session_id=mail.SESSION), task.task_id,
+                                                             expected_revision=task.task_revision)
+            assert retried.task.status is WorkBoardStatus.todo
+        assert _card(retried.task)["block_recovery"] is None
+
+
+def _card(task) -> dict:
+    from src.api.work_board import _task_payload
+    return _task_payload(task)
+
+
+async def test_a_drifted_board_workers_build_is_refused_at_the_status_and_at_admission(accounting_db, monkeypatch):  # noqa: F811
+    """A running build that is not the one the owner row names drafts nothing (#1144)."""
+    async_db = await _setup(accounting_db, monkeypatch)
+    from src.runtime_plugins import board_worker_turns
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        await cutover(host, PRESETS_DOMAIN)
+        await cutover(host, BOARD_WORKERS_DOMAIN)
+        ready = await board_worker_runtime_status(host)
+        monkeypatch.setitem(host.reviewed.plugin_digests, BOARD_WORKERS_DOMAIN, "0" * 64)
+        status = await board_worker_runtime_status(host)
+        assert (status["loop"], status["reason"]) == ("blocked", "board_workers_composition_drift")
+        assert "Restart Seraph" in status["recovery"]
+        io = Scripted(monkeypatch)
+        _result, task, _root = await _draft(async_db, "reply-drift")
+        assert task.block_reason == RUNTIME_UNAVAILABLE and _card(task)["block_recovery"] == status["recovery"]
+
+        # The build drifts after the status read: admission checks the row it binds itself.
+        async def stale(_host=None):
+            return ready
+        monkeypatch.setattr(board_worker_turns, "board_worker_runtime_status", stale)
+        with pytest.raises(board_worker_turns.BoardWorkerBlocked) as refused:
+            await board_worker_turns.begin_board_worker(
+                "worker.mail_reply_draft", owner_principal_id=mail.OWNER, owner_session_id=mail.SESSION,
+                parent={"job_id": "unused", "owner": "unused", "fence": 1, "deadline": None}, timeout_seconds=30,
+                host=host, runtime_path="strategist_agent", temperature=0.2, max_tokens=2048)
+        assert (refused.value.reason_code, refused.value.detail) == (RUNTIME_UNAVAILABLE, "board_workers_composition_drift")
+    assert (io.reads, io.model_bodies) == (0, [])
+    assert await _turns(async_db) == []
+
+
+@pytest.mark.parametrize("owner", ["legacy", "cordis"])
+@pytest.mark.parametrize("changed", [{"runtime_path": "chat_agent"}, {"temperature": 0.9}, {"max_tokens": 4096}])
+async def test_a_draft_call_that_differs_from_its_preset_contacts_nothing(accounting_db, monkeypatch, owner, changed):  # noqa: F811
+    """The dispatcher's own call values are checked against the reviewed preset before the source read (#1144)."""
+    async_db = await _setup(accounting_db, monkeypatch)
+    from src.work_board import dispatcher as dispatcher_module
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        if owner == "cordis":
+            await cutover(host, PRESETS_DOMAIN)
+            await cutover(host, BOARD_WORKERS_DOMAIN)
+        monkeypatch.setattr(dispatcher_module, "_BOARD_DRAFT_CALL", {**dispatcher_module._BOARD_DRAFT_CALL, **changed})
+        io = Scripted(monkeypatch)
+        result, task, _root = await _draft(async_db, "reply-call")
+    assert result["blocked"] is True and task.block_reason == RUNTIME_UNAVAILABLE
+    assert json.loads(task.result_refs_json)[-1]["error_code"] == "agent_preset_changed"
+    assert "reviewed preset" in _card(task)["block_recovery"]
+    assert (io.reads, io.model_bodies) == (0, [])
+    assert await _turns(async_db) == []
+
+
+async def test_api_status_reports_unreadable_board_worker_routing_instead_of_failing(monkeypatch):
+    """A locked database while reading the owner rows never turns the runtime status into a 500 (#1144)."""
+    from sqlalchemy.exc import OperationalError
+    from src import app as app_module
+
+    async def locked(*_args, **_kwargs):
+        raise OperationalError("SELECT", {}, Exception("database is locked"))
+    monkeypatch.setattr(app_module, "board_worker_runtime_status", locked)
+    status = await app_module._board_worker_runtime_or_unavailable()
+    assert (status["loop"], status["reason"]) == ("blocked", "board_worker_runtime_status_unavailable")
+    assert status["recovery"]
 
 
 
@@ -249,7 +333,7 @@ async def test_a_refusal_never_blocks_a_root_held_at_a_newer_lease():
     assert calls and (calls[0]["owner"], calls[0]["fencing_token"]) == ("runner-b", 4)
 
 
-@pytest.mark.parametrize("fault", ["revoked_root", "stale_epoch"])
+@pytest.mark.parametrize("fault", ["revoked_root", "stale_epoch", "job_error", "unexpected"])
 async def test_a_refused_settlement_after_contact_adopts_nothing_and_is_retry_safe(accounting_db, monkeypatch, fault):  # noqa: F811
     async_db = await _setup(accounting_db, monkeypatch)
     async with research_host(durable_job_repository) as host:
@@ -268,6 +352,13 @@ async def test_a_refused_settlement_after_contact_adopts_nothing_and_is_retry_sa
                 async def changed(*_args, **_kwargs):
                     raise ownership.CompositionBindingError("composition_owner_changed")
                 monkeypatch.setattr(ownership, "validate_invocation", changed)
+            elif fault in {"job_error", "unexpected"}:
+                # The step's own terminal write fails with an untyped error (#1144).
+                error = DurableJobError("job lease lost") if fault == "job_error" else RuntimeError("storage fault")
+
+                async def broken(*_args, **_kwargs):
+                    raise error
+                monkeypatch.setattr(host, "request_service", broken)
             else:
                 from datetime import datetime, timezone
                 from src.db.models import OperatorSession
@@ -283,6 +374,11 @@ async def test_a_refused_settlement_after_contact_adopts_nothing_and_is_retry_sa
     assert (io.reads, len(io.model_bodies)) == (1, 1)
     assert task.status is WorkBoardStatus.blocked and task.block_reason == SETTLEMENT_REFUSED
     assert (root.status, root.failure_reason) == ("blocked", SETTLEMENT_REFUSED)
+    assert _card(task)["block_recovery"] == "Inference was spent, no external effect was made; safe to retry."
+    if fault in {"job_error", "unexpected"}:
+        assert json.loads(task.result_refs_json)[-1]["error_code"] == "board_worker_turn_decision_failed"
+        [step] = await _turns(async_db, STEP_JOB_KIND)
+        assert step.status == "blocked"
     assert not [item for item in json.loads(root.effect_receipts_json or "[]")
                 if isinstance(item, dict) and item.get("effect_type") == "mail_reply_draft"]
     [turn] = await _turns(async_db)

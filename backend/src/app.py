@@ -56,6 +56,7 @@ async def _chat_runtime_or_unavailable() -> dict:
         return {"loop": "blocked", "route": "chat_agent", "owner_epoch": None, "owner_kind": None,
                 "reason": "chat_runtime_status_unavailable", "recovery": "Restart Seraph; the runtime inventory is unreadable."}
 from src.runtime_plugins.guardian_turns import guardian_runtime_status, runtime_domains_status
+from src.runtime_plugins.board_worker_turns import board_worker_runtime_status
 from src.runtime_plugins.management_only import management_only_status
 
 
@@ -66,6 +67,16 @@ async def _guardian_runtime_or_unavailable() -> dict:
     except Exception:
         logging.getLogger(__name__).warning("Guardian runtime status unavailable", exc_info=True)
         return {"loop": "blocked", "owner_epoch": None, "reason": "guardian_runtime_status_unavailable",
+                "recovery": "Restart Seraph; the runtime inventory is unreadable."}
+
+
+async def _board_worker_runtime_or_unavailable() -> dict:
+    """Runtime status never fails because draft routing cannot read its owner rows (#1144)."""
+    try:
+        return _management_only_loop(await board_worker_runtime_status(cordis_host))
+    except Exception:
+        logging.getLogger(__name__).warning("Board worker runtime status unavailable", exc_info=True)
+        return {"loop": "blocked", "owner_epoch": None, "reason": "board_worker_runtime_status_unavailable",
                 "recovery": "Restart Seraph; the runtime inventory is unreadable."}
 
 
@@ -1468,6 +1479,8 @@ def create_app() -> FastAPI:
             "chat_runtime": await _chat_runtime_or_unavailable(),
             # Scheduled guardian work and every runtime domain owner (#1020).
             "guardian_runtime": await _guardian_runtime_or_unavailable(),
+            # Which path the WorkBoard mail and meeting drafts take (#1144).
+            "board_worker_runtime": await _board_worker_runtime_or_unavailable(),
             "runtime_domains": await _runtime_domains_or_unavailable(),
             # Which owner runs scheduled work and WorkBoard dispatch, and why not (#1025).
             "scheduler_runtime": await _lifecycle_runtime_or_unavailable("seraph.scheduler.v1"),

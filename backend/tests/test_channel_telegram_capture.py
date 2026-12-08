@@ -126,6 +126,49 @@ async def test_selected_original_provider_event_creates_one_task_and_replays_ori
     await boundary.http.aclose()
 
 
+async def test_concurrent_captures_under_database_and_vault_contention_keep_their_text(
+        client, async_db, setup_workspace, monkeypatch):
+    """Contention on the database and the vault never turns captured text into the redaction placeholder (#1128)."""
+    from src.vault.repository import vault_repository
+    from src.work_board.dispatcher import _parse_typed_input
+    _adapter, boundary, _chosen, _service = await selected_pair(client, monkeypatch)
+    captures, secret = 8, "capture-contention-secret-value"
+    await vault_repository.store("capture-secret", secret)
+    done = asyncio.Event()
+
+    async def vault_churn(worker):
+        # Real writers and readers of the same key file and rows, for as long as captures run.
+        rounds = 0
+        while not done.is_set():
+            await vault_repository.store(f"contention-{worker}", f"contention-value-{worker}-{rounds}")
+            assert secret in {value for _key, value in await vault_repository.list_secret_values()}
+            rounds += 1
+        return rounds
+
+    churn = [asyncio.create_task(vault_churn(worker)) for worker in range(3)]
+    try:
+        responses = await asyncio.gather(*(client.post("/api/telegram/updates", json={
+            "update_id": 500 + index, "message": {"message_id": 600 + index, "from": {"id": 42}, "chat": {"id": 77},
+                "text": f"/task Contended capture {index} with {secret}"}}) for index in range(captures)))
+    finally:
+        done.set()
+        rounds = await asyncio.gather(*churn)
+    assert all(rounds), rounds
+    assert [(item.status_code, item.json().get("status")) for item in responses] == [(200, "accepted")] * captures, [
+        item.text for item in responses]
+    async with async_db() as db:
+        tasks = list((await db.execute(select(WorkBoardTask))).scalars())
+        updates = list((await db.execute(select(TelegramInboundUpdate))).scalars())
+    stored = [json.dumps(_parse_typed_input(task), default=str) for task in tasks]
+    assert len(tasks) == captures
+    for index in range(captures):
+        assert sum(f"Contended capture {index} with [redacted secret]" in text for text in stored) == 1, stored
+    everything = " ".join([*stored, *(task.title for task in tasks), *(row.receipt_json for row in updates),
+        *(item.text for item in responses)])
+    assert "[redaction unavailable]" not in everything and secret not in everything
+    await boundary.http.aclose()
+
+
 async def test_captured_origin_tampering_and_missing_source_deny_before_private_input(client, async_db, setup_workspace, monkeypatch):
     adapter, boundary, chosen, service = await selected_pair(client, monkeypatch)
     response = await client.post("/api/telegram/updates", json={"update_id": 31, "message": {

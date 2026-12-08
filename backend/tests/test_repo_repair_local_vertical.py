@@ -40,6 +40,7 @@ from src.work_board.repository import WorkBoardRepository
 from src.workflows.job_runtime import durable_job_repository
 from tests.test_inference_accounting import accounting_db
 from tests.support.sync import wait_until
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
 
 
 CAPABILITY = "engineering.repo-repair.v1"
@@ -982,23 +983,37 @@ async def test_local_native_repo_repair_api_vertical(client, async_db, tmp_path:
     preview_payload = preview.json()
     assert preview_payload["provider_contacted"] is False
     assert preview_payload["source_packet"]["selected_files"][0]["path"] == "src/app.py"
+    # The operator sees the model and the plaintext disclosure before consenting (#1195).
+    assert preview_payload["egress"]["effective_model_id"] == NEAR_TEE_TEXT_MODEL
+    disclosure = preview_payload["egress"]["provider_plaintext_disclosure"]
+    assert "plaintext" in disclosure and "attestation is not verified" in disclosure
     safe_status = await client.get(f"/api/workflows/repo-repair/{job_id}")
     assert safe_status.status_code == 200, safe_status.text
     assert "VALUE = 1" not in json.dumps(safe_status.json(), sort_keys=True)
 
-    consent = await client.post(
-        f"/api/workflows/repo-repair/{job_id}/code-egress-consent",
-        json={
-            "expected_job_revision": int(flow["job"]["revision"]),
-            "source_packet_digest": packet.artifact_sha256,
-            "expected_source_manifest_digest": packet.source_manifest_digest,
-            "expected_profile_id": "near_tee.text",
-            "acknowledged_selected_source": True,
-            "idempotency_key": "native-egress-consent",
-        },
-        headers={"Origin": "http://localhost:3001"},
-    )
+    consent_request = {
+        "expected_job_revision": int(flow["job"]["revision"]),
+        "source_packet_digest": packet.artifact_sha256,
+        "expected_source_manifest_digest": packet.source_manifest_digest,
+        "expected_profile_id": "near_tee.text",
+        "expected_model_id": NEAR_TEE_TEXT_MODEL,
+        "acknowledged_selected_source": True,
+        "idempotency_key": "native-egress-consent",
+    }
+
+    async def grant(body):
+        return await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent", json=body,
+                                 headers={"Origin": "http://localhost:3001"})
+
+    # A consent that names no model, or not the model the request would use, grants nothing.
+    unnamed = await grant({key: value for key, value in consent_request.items() if key != "expected_model_id"})
+    assert (unnamed.status_code, unnamed.json()["detail"]["code"]) == (422, "repair_model_confirmation_required")
+    other = await grant({**consent_request, "expected_model_id": "another/model"})
+    assert (other.status_code, other.json()["detail"]["code"]) == (409, "repair_model_changed")
+    consent = await grant(consent_request)
     assert consent.status_code == 200, consent.text
+    granted = (await client.get(f"/api/workflows/repo-repair/{job_id}")).json()["egress"]
+    assert (granted["effective_model_id"], granted["provider_plaintext_disclosure"]) == (NEAR_TEE_TEXT_MODEL, disclosure)
     resumed = await flow["dispatcher"].run_pass()
     assert resumed["claimed"] == 0
     assert len(transport_calls) == 1
@@ -1178,6 +1193,7 @@ async def test_local_native_two_goals_share_one_worker(
                 "source_packet_digest": packet.artifact_sha256,
                 "expected_source_manifest_digest": packet.source_manifest_digest,
                 "expected_profile_id": "near_tee.text",
+                "expected_model_id": NEAR_TEE_TEXT_MODEL,
                 "acknowledged_selected_source": True,
                 "idempotency_key": key,
             },
@@ -1340,6 +1356,7 @@ async def test_local_native_api_cancel_reconciles_same_job(
             "source_packet_digest": packet.artifact_sha256,
             "expected_source_manifest_digest": packet.source_manifest_digest,
             "expected_profile_id": "near_tee.text",
+            "expected_model_id": NEAR_TEE_TEXT_MODEL,
             "acknowledged_selected_source": True,
             "idempotency_key": "native-cancel-egress-consent",
         },

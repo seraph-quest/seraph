@@ -1081,6 +1081,9 @@ class RepoRepairEgressConsentRequest(BaseModel):
     expected_profile_id: str | None = Field(default=None, min_length=1, max_length=128)
     acknowledged_selected_source: bool | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=160)
+    # Single-shot packets only: the model the operator saw in the preview (#1195).
+    # An iteration consent pins the whole request body, model included.
+    expected_model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
     expected_iteration_index: int | None = Field(default=None, ge=1, le=3, strict=True)
     expected_iteration_id: str | None = Field(default=None, min_length=64, max_length=64)
@@ -1133,6 +1136,8 @@ class RepoRepairEgressConsentRequest(BaseModel):
             raise ValueError("repository iteration consent fields cannot be null")
         if not has_legacy:
             raise ValueError("repository consent requires the complete legacy binding")
+        if supplied_iteration_fields and self.expected_model_id is not None:
+            raise ValueError("a repository iteration consent names its model in the pinned request body")
         if has_iteration and self.acknowledged_diagnostics is not True:
             raise ValueError("repository diagnostics acknowledgement is required")
         return self
@@ -8160,6 +8165,23 @@ def _repo_repair_output_tokens() -> int:
         return 4096
 
 
+def _repo_repair_egress_facts(consent: RepoRepairEgressConsentRow | None, upstream: str | None) -> dict[str, Any]:
+    """The model and the plaintext disclosure the operator approves (#1195).
+
+    Before a consent: the current slot's model. After one: the model only
+    while the slot is still the exact route that consent pinned.
+    """
+    from src.model_fabric.near_tee_vertical import repository_repair_egress_disclosure, repository_repair_model
+
+    if consent is None:
+        model = repository_repair_model()
+    else:
+        upstream = consent.effective_upstream
+        model = (repository_repair_model(consented_route_digest=consent.request_route_digest)
+                 if consent.request_route_digest else None)
+    return {"effective_model_id": model, "provider_plaintext_disclosure": repository_repair_egress_disclosure(upstream)}
+
+
 def _repo_repair_route_metadata() -> tuple[str | None, str | None]:
     """Read the effective governed route without contacting a provider."""
 
@@ -8423,6 +8445,7 @@ async def _safe_repo_repair_projection(
                 "runtime_path": consent.runtime_path,
                 "effective_profile_id": consent.effective_profile_id,
                 "effective_upstream": consent.effective_upstream,
+                **_repo_repair_egress_facts(consent, None),
                 "maximum_input_bytes": int(consent.maximum_input_bytes),
                 "maximum_output_tokens": int(consent.maximum_output_tokens),
                 "expires_at": _utc_datetime(consent.expires_at).isoformat(),
@@ -8572,6 +8595,7 @@ async def get_repo_repair_source_preview(job_id: str, request: Request):
             "runtime_path": "strategist_agent",
             "effective_profile_id": consent.effective_profile_id if consent is not None else profile,
             "effective_upstream": consent.effective_upstream if consent is not None else upstream,
+            **_repo_repair_egress_facts(consent, upstream),
             "maximum_input_bytes": 64 * 1024,
             # #1184: the NEAR TEE slot's output bound (the body never asks for more).
             "maximum_output_tokens": _repo_repair_output_tokens(),
@@ -8648,6 +8672,9 @@ async def grant_repo_repair_code_egress_consent(
             raise _repo_repair_error(exc) from exc
     if req.acknowledged_selected_source is not True:
         raise HTTPException(status_code=422, detail={"code": "repair_source_acknowledgement_required"})
+    if req.expected_model_id is None:
+        raise HTTPException(status_code=422, detail={"code": "repair_model_confirmation_required",
+                                                     "recovery_action": "refresh_source_preview", "operator_visible": True})
     for field_name, value in (
         ("source_packet_digest", req.source_packet_digest),
         ("expected_source_manifest_digest", req.expected_source_manifest_digest),
@@ -8718,6 +8745,7 @@ async def grant_repo_repair_code_egress_consent(
             effective_upstream=observed_upstream,
             request_key=req.idempotency_key,
             expires_at=expires_at,
+            expected_model_id=req.expected_model_id,
         )
         current = await durable_job_repository.get_job(safe_job_id)
         if current is None:

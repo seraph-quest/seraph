@@ -70,7 +70,8 @@ from src.vlm_runtime import direct_local_chat_route_error
 from src.runtime_plugins.cutover import legacy_turns
 from src.runtime_plugins.agent_turns import (AGENT_LOOP_DOMAIN, CordisTurn, TurnBlocked, enter_chat_route,
                                              chat_runtime_status_text, chat_runtime_unavailable_message, current_chat_route,
-                                             turn_blocked_message, turn_failure_reason)
+                                             replayed_ingress_is_duplicate, turn_blocked_message,
+                                             turn_failure_reason)
 from src.work_board.repository import BoardError
 from src.llm_runtime import (
     _finish_request,
@@ -899,13 +900,19 @@ async def websocket_chat(websocket: WebSocket):
                 if chat_loop == "cordis" and not await _admit_cordis_turn(ingress.message_id):
                     continue
                 try:
-                    _ingress_message, duplicate = await session_manager.reserve_ingress_message(
-                        session.id,
-                        ws_msg.message,
-                        message_id=ingress.message_id,
-                        metadata_json=chat_ingress_metadata(ingress),
-                        attachment_refs=ws_msg.attachments,
-                    )
+                    if chat_loop == "cordis" and active_cordis_turn is None:
+                        # Another request owns this message's turn; only that one reserves the row (#1137).
+                        duplicate = await replayed_ingress_is_duplicate(
+                            operator=operator, conversation_session_id=session.id, message_id=ingress.message_id,
+                            metadata_json=chat_ingress_metadata(ingress))
+                    else:
+                        _ingress_message, duplicate = await session_manager.reserve_ingress_message(
+                            session.id,
+                            ws_msg.message,
+                            message_id=ingress.message_id,
+                            metadata_json=chat_ingress_metadata(ingress),
+                            attachment_refs=ws_msg.attachments,
+                        )
                 except MessageIngressConflictError as exc:
                     await _cordis_blocked("chat_message_identity_conflict")
                     await log_chat_ingress_event(
@@ -959,19 +966,19 @@ async def websocket_chat(websocket: WebSocket):
                         ).model_dump_json()
                     )
                     continue
-                await log_chat_ingress_event(
-                    session_id=session.id,
-                    envelope=ingress,
-                    status="accepted",
-                )
                 if chat_loop == "cordis" and active_cordis_turn is None:
-                    # The turn exists but its user row did not (an interrupted earlier attempt).
+                    # The turn exists but its user row does not (an interrupted earlier attempt).
                     active_turn_completed = True
                     await websocket.send_text(
                         WSResponse(type="error", content=turn_blocked_message("agent_turn_replayed"),
                                    session_id=session.id, reason="agent_turn_replayed", seq=_next_seq()).model_dump_json()
                     )
                     continue
+                await log_chat_ingress_event(
+                    session_id=session.id,
+                    envelope=ingress,
+                    status="accepted",
+                )
             elif chat_loop == "cordis" and not await _admit_cordis_turn("resume:" + uuid.uuid4().hex):
                 continue
             active_turn_ingress = ingress

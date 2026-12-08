@@ -7,10 +7,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import select
 
+from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.db.models import NativeNotificationOutbox, UserProfile
+from src.models.schemas import WSResponse
+from src.observer.delivery import deliver_or_queue
 from src.observer.insight_queue import insight_queue
 from src.observer.manager import context_manager
 from src.scheduler.connection_manager import BroadcastResult
+from src.security.trust_contract import PrincipalType, TrustPrincipal
 from src.utils.background import drain_tracked_tasks
 from tests.support.clock import use_fake_clock
 
@@ -81,7 +85,7 @@ async def _each_sent_once(night):
         await night.refresh()
         text = await night.sent()
         assert [text.count(note) for note in NOTES] == [1, 1]
-        if night.transport == "cockpit" and not context_manager.is_daemon_connected():
+        if night.transport == "cockpit":
             assert [night.broadcasts[0].count(note) for note in NOTES] == [1, 1]
     assert await insight_queue.count() == 0
 
@@ -313,3 +317,35 @@ async def test_what_the_operator_does_in_the_cockpit_is_activity(client, method,
     response = await client.request(method, path, json=body)
     assert response.status_code in {200, 201, 404}, response.text
     assert context_manager._last_activity() is not None
+
+
+async def _job_says(job, **message):
+    """Deliver as the scheduler job ``job``, with the principal the scheduler binds."""
+    tokens = set_runtime_context(None, "high_risk", trust_principal=TrustPrincipal(
+        principal_id=f"service:scheduler:{job}", principal_type=PrincipalType.SERVICE, job_id=f"scheduler:{job}:test"))
+    try:
+        await deliver_or_queue(WSResponse(**message))
+    finally:
+        reset_runtime_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_what_a_scheduler_job_said_meanwhile_reaches_the_user_on_every_transport(night):
+    """The scheduler is not a user: its messages are for whoever is there, in the cockpit too."""
+    night.clock.advance(14 * 3600)  # 10:00
+    context_manager.use_saved_modes(UserProfile(id="singleton"))
+    await night.refresh()
+    for note in NOTES:
+        await _job_says("calendar_scan", type="proactive", content=note, intervention_type="alert", urgency=4)
+    assert await night.sent() == "" and await insight_queue.count() == 2
+    night.user_returns()
+    await night.refresh()
+    await _each_sent_once(night)
+
+
+@pytest.mark.asyncio
+async def test_a_goal_state_without_text_is_not_held(async_db):
+    """It would be an empty line in the bundle, and the next goal check sends the current state."""
+    context_manager.use_saved_modes(UserProfile(id="singleton"))
+    await _job_says("goal_check", type="ambient", content="", intervention_type="ambient", state="on_track")
+    assert await insight_queue.count() == 0

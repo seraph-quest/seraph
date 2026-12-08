@@ -361,7 +361,7 @@ async def revoke(request, body):
         # The account is disconnected but its credential cleanup is open. The files do not wait for
         # it, and the owner below may refuse a new request key after a page reload.
         from src.integrations.disconnected_reads import remove_after_disconnect
-        await remove_after_disconnect(record)
+        left=(await remove_after_disconnect(record))['remaining']
     try:
         if kind in {'mail_connection','calendar_connection'} and selected['state']=='revoked':
             # Already disconnected: only the removal of what its reads stored is left to retry.
@@ -409,9 +409,16 @@ async def revoke(request, body):
         else:
             raise HTTPException(404,detail={'code':'effective_grant_not_found'})
     except HTTPException as exc:
-        if exc.status_code < 500 and not (files_retried and selected['state']=='blocked_cleanup'):
+        files_only=exc.status_code < 500 and files_retried and selected['state']=='blocked_cleanup'
+        if exc.status_code < 500 and not files_only:
             raise
         readback=await inventory(request)
+        if files_only:
+            # The owner refused this key, so only the files were handled; repeating it would not help the credential.
+            return {'status':'partial_failure','local_state':'blocked_cleanup','local_fence_confirmed':True,
+                'stored_results_remaining':'unknown' if left is None else left,
+                'external_revocation':'not_confirmed','recovery_action':'credential_cleanup_needs_original_request',
+                'grant_id':body.grant_id,'readback':readback,'no_learning':True}
         current=next((g for g in readback['grants'] if g['grant_id']==body.grant_id),None)
         return {'status':'partial_failure','local_state':current['state'] if current else 'unconfirmed',
             'local_fence_confirmed':bool(current and current['state'] in {'revoked','blocked_cleanup','denied','paused','blocked'}),

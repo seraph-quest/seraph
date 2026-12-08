@@ -119,7 +119,8 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       } else if (result.status === "partial_failure" && result.stored_results_remaining !== undefined) {
         // The exact request may be repeated, and after a reload a new one works too.
         const left = result.stored_results_remaining;
-        setStatus(`Disconnected. ${typeof left === "number" ? `${left} stored result${left === 1 ? "" : "s"} could not be deleted` : "Seraph could not check whether stored results remain"}. Press Delete stored results to try again.`);
+        const files = left === 0 ? "Its stored results are deleted." : `${typeof left === "number" ? `${left} stored result${left === 1 ? "" : "s"} could not be deleted` : "Seraph could not check whether stored results remain"}. Press Delete stored results to try again.`;
+        setStatus(`Disconnected. ${files}${result.local_state === "blocked_cleanup" ? " Its saved credential may still be stored: that cleanup failed and only the original disconnect request can finish it." : ""}`);
         setPending(null);
       } else if (result.status === "partial_failure") {
         setStatus(`Local state: ${result.local_state}. External cleanup is unconfirmed. Retry this exact request and read adapter metadata.`);
@@ -158,7 +159,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       {grant.controls.includes("host_local_reset") && <p>Host-local reset required before fresh pairing. Stop services and run scripts/reset-node-pairing.py for this adapter and exact revision {grant.revision}; no browser takeover is available.</p>}
       {grant.state === "blocked_configuration" && !grant.controls.includes("revoke") && <p>No revoke here: this policy's configuration is not ready, so there is nothing active to revoke. Fix it in Settings → Model.</p>}
       {(grant.controls.includes("revoke") || grant.controls.includes("deny")) && <button type="button" disabled={loading || !!error || (grant.state === "revoked" && !hasStoredResults(grant))} onClick={() => void revoke(grant, pending?.grant_id === grant.grant_id ? pending : undefined)}>
-        {grant.state === "revoked" && hasStoredResults(grant) ? "Delete stored results" : pending?.grant_id === grant.grant_id ? "Retry exact revoke" : grant.kind.endsWith("_model") ? "Revoke source consent and transfer" : "Revoke local authority"}
+        {hasStoredResults(grant) && (grant.state === "revoked" || pending?.grant_id !== grant.grant_id) ? "Delete stored results" : pending?.grant_id === grant.grant_id ? "Retry exact revoke" : grant.kind.endsWith("_model") ? "Revoke source consent and transfer" : "Revoke local authority"}
       </button>}
     </article>)}
   </section>;

@@ -244,4 +244,13 @@ describe("Effective grant bindings", () => {
     expect(screen.queryByText("Delete stored results")).toBeNull();
     expect((screen.getByText("Revoke local authority") as HTMLButtonElement).disabled).toBe(true);
   });
+  it("deletes stored results without claiming that the credential was cleaned up", async () => {
+    const left={...grant,grant_id:"mail_connection:a",kind:"mail_connection",state:"blocked_cleanup",limits:{stored_results_remaining:1}};
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({...inventory,grants:[left]}))
+      .mockResolvedValueOnce(response({status:"partial_failure",local_state:"blocked_cleanup",stored_results_remaining:0,readback:{...inventory,grants:[{...left,limits:{}}]}}));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    fireEvent.click(await screen.findByText("Delete stored results"));
+    await screen.findByText(/Its stored results are deleted\. Its saved credential may still be stored/);
+    expect(screen.queryByText(/Local revocation confirmed/)).toBeNull();
+  });
 });

@@ -322,6 +322,8 @@ async def test_a_failed_credential_deletion_does_not_keep_the_stored_reads(sourc
     retried = (await client.post("/api/extensions/effective-grants/revoke", json={
         "grant_id": "mail_connection:connection", "expected_revision": 2, "idempotency_key": "another-key"})).json()
     assert retried["status"] == "partial_failure" and retried["local_state"] == "blocked_cleanup"
+    assert retried["stored_results_remaining"] == 0
+    assert retried["recovery_action"] == "credential_cleanup_needs_original_request"
     assert stored(root) == []
     assert await disconnect(client) == 0
 

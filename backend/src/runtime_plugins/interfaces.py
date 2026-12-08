@@ -47,8 +47,8 @@ composition state; a close before accept would reach the browser as a bare
 HTTP 403). Nothing is unmounted, so clients see a typed block, never a 404.
 
 **Withdrawing consent stays reachable (#1209).** ``is_consent_withdrawal``
-paths (Telegram and paired-device revocation, expiry and clearing, and turning
-screen analysis off) are never gated by any interface domain, ``headless``
+paths (Telegram and paired-device revocation, expiry and clearing, disconnecting
+Gmail, Calendar or a connector, and turning screen analysis off) are never gated by any interface domain, ``headless``
 included: withdrawing consent never depends on a plugin.
 
 **Management stays reachable (D3).** ``/health``, ``/api/auth/*`` (except the
@@ -139,11 +139,15 @@ _CONSENT_REVOKE = re.compile(r"/api/telegram/consent/[^/]+/revoke\Z")
 # #1309 slice 5: Disconnect and a connector read-grant revoke only withdraw.
 _CONNECTOR_WITHDRAWAL = re.compile(r"/api/connectors/(?:connections/[^/]+/disconnect|grants/[^/]+/revoke)\Z")
 
+# Disconnecting Gmail or Calendar: DELETE is the only method these exact paths have.
+_GOOGLE_DISCONNECT = re.compile(r"/api/(?:capabilities/mail|calendar)/connections/[^/]+\Z")
+
 
 def is_consent_withdrawal(path: str) -> bool:
     """Whether ``path`` only withdraws consent (revoke, expire, clear, turn off): never gated."""
     return (path in CONSENT_WITHDRAWAL_PATHS or _CONSENT_REVOKE.fullmatch(path) is not None
-            or _CONNECTOR_WITHDRAWAL.fullmatch(path) is not None)
+            or _CONNECTOR_WITHDRAWAL.fullmatch(path) is not None
+            or _GOOGLE_DISCONNECT.fullmatch(path) is not None)
 
 
 def route_domain(path: str, *, websocket: bool = False) -> str | None:

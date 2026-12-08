@@ -546,8 +546,24 @@ export function verifyCalendarConnection(connectionId: string, request: Calendar
   return calendarRequest(`/api/calendar/connections/${id(connectionId)}/verify`, { method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }, validateCalendarVerifyResponse);
 }
 
-export function revokeCalendarConnection(connectionId: string, request: CalendarConnectionMutationRequest, signal?: AbortSignal): Promise<CalendarConnectionMetadata> {
-  return calendarRequest(`/api/calendar/connections/${id(connectionId)}`, { method: "DELETE", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }, validateCalendarConnectionResponse);
+/** `remaining` is how many stored results could not be deleted; null means Seraph could not check. */
+export interface DisconnectedCalendar {
+  connection: CalendarConnectionMetadata;
+  remaining: number | null;
+}
+
+export function validateCalendarRevokeResponse(payload: unknown): DisconnectedCalendar {
+  if (!isRecord(payload)) fail("The disconnect response was not an object.");
+  exactKeys(payload, ["connection", "stored_results"], "disconnect");
+  if (!isRecord(payload.stored_results)) fail("The stored result state is invalid.");
+  exactKeys(payload.stored_results, ["remaining"], "stored results");
+  const remaining = payload.stored_results.remaining;
+  if (remaining !== null && !(typeof remaining === "number" && Number.isSafeInteger(remaining) && remaining >= 0)) fail("The stored result count is invalid.");
+  return { connection: connection(payload.connection), remaining: remaining as number | null };
+}
+
+export function revokeCalendarConnection(connectionId: string, request: CalendarConnectionMutationRequest, signal?: AbortSignal): Promise<DisconnectedCalendar> {
+  return calendarRequest(`/api/calendar/connections/${id(connectionId)}`, { method: "DELETE", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }, validateCalendarRevokeResponse);
 }
 
 export function listCalendars(connectionId: string, signal?: AbortSignal): Promise<CalendarVerifyResponse> {

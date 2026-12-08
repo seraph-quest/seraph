@@ -639,7 +639,7 @@ async def test_mail_request_body_limit_is_generic_and_does_not_echo_secret(monke
 
 
 @pytest.mark.asyncio
-async def test_cancelled_mail_control_stops_before_second_contact_and_never_publishes(monkeypatch, tmp_path: Path):
+async def test_cancelled_mail_control_stops_before_second_contact_and_never_publishes(async_db, monkeypatch, tmp_path: Path):
     class FakeRepository:
         def __init__(self):
             self.assertions = 0
@@ -1220,7 +1220,10 @@ async def test_connection_delete_redacts_ciphertext_and_exact_terminal_artifact(
         job_kind="mail_messages_scan",
         owner_kind="user",
         owner_principal_id=owner.principal_id,
-        arguments_json=json.dumps({"connection_id": connection.connection_id}),
+        capability_version=gmail_controls.MAIL_SOURCE_VERSION,
+        # As admission stores it: inputs redacted, the connection id in the declared authority.
+        arguments_json=json.dumps({"redacted": True, "keys": ["connection_id"], "shape": "dict"}),
+        declared_authority_json=json.dumps({"connection_id": connection.connection_id}),
         artifact_receipts_json=json.dumps([receipt]),
         effect_receipts_json="[]",
     )
@@ -1261,7 +1264,7 @@ async def test_connection_delete_redacts_ciphertext_and_exact_terminal_artifact(
 
 
 @pytest.mark.asyncio
-async def test_connection_delete_retains_unknown_artifact_and_surfaces_reconciliation(async_db, monkeypatch, tmp_path: Path):
+async def test_connection_delete_is_not_blocked_by_an_unknown_read(async_db, monkeypatch, tmp_path: Path):
     monkeypatch.setattr(config_settings, "deployment_environment", "test")
     monkeypatch.setattr(config_settings, "operator_auth_allow_unauthenticated_tests", True)
     monkeypatch.setattr(config_settings, "workspace_dir", str(tmp_path))
@@ -1287,7 +1290,10 @@ async def test_connection_delete_retains_unknown_artifact_and_surfaces_reconcili
         job_kind="mail_messages_scan",
         owner_kind="user",
         owner_principal_id=owner.principal_id,
-        arguments_json=json.dumps({"connection_id": connection.connection_id}),
+        capability_version=gmail_controls.MAIL_SOURCE_VERSION,
+        # As admission stores it: inputs redacted, the connection id in the declared authority.
+        arguments_json=json.dumps({"redacted": True, "keys": ["connection_id"], "shape": "dict"}),
+        declared_authority_json=json.dumps({"connection_id": connection.connection_id}),
         artifact_receipts_json=json.dumps(
             [{"artifact_id": "unknown-artifact", "artifact_type": "mail_source_result", "file_path": path, "content_sha256": sha, "exists": True}]
         ),
@@ -1296,21 +1302,20 @@ async def test_connection_delete_retains_unknown_artifact_and_surfaces_reconcili
     async with async_db() as db:
         db.add(connection)
         db.add(run)
-    with pytest.raises(HTTPException) as error:
-        await mail_api.revoke_connection(
-            _request_with_body(json.dumps({"expected_revision": 1, "idempotency_key": "unknown-delete-key"}).encode(), _test_operator()),
-            connection.connection_id,
-        )
-    assert error.value.status_code == 503
-    assert error.value.detail["recovery_action"] == "retry_cleanup"
-    assert (tmp_path / path).exists()
+    response = await mail_api.revoke_connection(
+        _request_with_body(json.dumps({"expected_revision": 1, "idempotency_key": "unknown-delete-key"}).encode(), _test_operator()),
+        connection.connection_id,
+    )
+    assert response["connection"]["state"] == "revoked"
+    assert response["stored_results"] == {"remaining": 0}
+    assert not (tmp_path / path).exists()
     async with async_db() as db:
         stored = await db.get(GoogleServiceConnection, connection.connection_id)
-        assert stored is not None and stored.state == "blocked_cleanup"
+        assert stored is not None and stored.state == "revoked"
 
 
 @pytest.mark.asyncio
-async def test_connection_delete_cleanup_exception_is_bounded_and_same_key_retries(async_db, monkeypatch):
+async def test_connection_delete_credential_failure_is_bounded_and_same_key_retries(async_db, monkeypatch):
     monkeypatch.setattr(config_settings, "deployment_environment", "test")
     monkeypatch.setattr(config_settings, "operator_auth_allow_unauthenticated_tests", True)
     owner = mail_api._owner(_test_operator())
@@ -1333,13 +1338,11 @@ async def test_connection_delete_cleanup_exception_is_bounded_and_same_key_retri
             current = await db.get(GoogleServiceConnection, connection.connection_id)
             assert current is not None
             observed_states.append(current.state)
+        if len(observed_states) == 1:
+            raise RuntimeError("injected cleanup failure")
         return True
 
-    async def fail_cleanup(*_args, **_kwargs):
-        raise RuntimeError("injected cleanup failure")
-
     monkeypatch.setattr(mail_api.vault_repository, "delete", delete_vault)
-    monkeypatch.setattr(mail_api, "_cleanup_connection_mail_artifacts", fail_cleanup)
     body = json.dumps({"expected_revision": 1, "idempotency_key": "cleanup-exception-key"}).encode()
     with pytest.raises(HTTPException) as first:
         await mail_api.revoke_connection(_request_with_body(body, _test_operator()), connection.connection_id)
@@ -1353,10 +1356,6 @@ async def test_connection_delete_cleanup_exception_is_bounded_and_same_key_retri
         assert blocked.revoke_idempotency_key == "cleanup-exception-key"
         assert blocked.revoke_request_digest
 
-    async def successful_cleanup(*_args, **_kwargs):
-        return True
-
-    monkeypatch.setattr(mail_api, "_cleanup_connection_mail_artifacts", successful_cleanup)
     retry = await mail_api.revoke_connection(_request_with_body(body, _test_operator()), connection.connection_id)
     assert retry["connection"]["state"] == "revoked"
     async with async_db() as db:

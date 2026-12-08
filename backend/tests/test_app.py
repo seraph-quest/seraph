@@ -434,6 +434,11 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
     host = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(app_module, "cordis_host", host)
     created, stopped, bound = [], [], []
+    recovery = Mock()
+    recovery.attach_mock(AsyncMock(return_value=[]), "recover")
+    recovery.attach_mock(AsyncMock(return_value=0), "remove")
+    monkeypatch.setattr("src.workflows.job_runtime.durable_job_repository.recover_stale_jobs", recovery.recover)
+    monkeypatch.setattr("src.integrations.disconnected_reads.remove_stored_reads", recovery.remove)
     real_type = continuity_module.TaskContinuityService
     real_start, real_stop = real_type.start, real_type.stop
     real_bind = session_manager.bind_task_continuity
@@ -483,6 +488,9 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
     with pytest.raises(StartupFailure, match=failure_point):
         async with app_module.lifespan(client._transport.app):
             pytest.fail("Failed startup must not yield a live application")
+    if failure_point == "goal_start":
+        # Stored reads of disconnected accounts are removed at startup, after job recovery.
+        assert [call[0] for call in recovery.mock_calls] == ["recover", "remove"]
     assert session_manager._task_continuity is None
     assert stopped == created
     assert all(not service._started for service in created)

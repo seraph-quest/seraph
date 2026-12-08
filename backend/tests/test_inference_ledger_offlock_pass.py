@@ -19,7 +19,7 @@ from src.workflows.inference_accounting import InferenceAccountingError, _contin
 from tests.support.sync import Gate, Signal, within
 from tests.test_inference_accounting import accounting_db  # noqa: F401
 from tests.test_inference_ledger_bounded_paths import _counted, _lost_contacts, _settled_fillers
-from tests.test_inference_ledger_v2 import (_assert_sealed_from_content, _history_gaps, _ledger, _revisions,
+from tests.test_inference_ledger_v2 import (_admission, _assert_sealed_from_content, _history_gaps, _ledger, _revisions,
     _scoped, _seed_rows, _sql)
 
 pytestmark = pytest.mark.openrouter_legacy
@@ -137,6 +137,16 @@ async def test_a_write_that_rolls_back_starts_no_pass(accounting_db, offlock):
         await _scoped(repository, root, persist_then_fail)
     await _passes_done()
     assert offlock == []
+
+
+@pytest.mark.asyncio
+async def test_one_request_is_three_ledger_writes(accounting_db, offlock):
+    """Reserve, contact and settle: what the documented window in requests rests on."""
+    root, _engine, _factory = accounting_db
+    _repository, broker = await _ledger(root)
+    before = _revisions(root)[0]
+    assert await _admission(broker) == "admitted"
+    assert _revisions(root)[0] - before == 3
 
 
 class _PausedPass:

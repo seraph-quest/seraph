@@ -18,6 +18,7 @@ from sqlalchemy import event, select
 from config.settings import settings
 from tests.test_inference_accounting import accounting_db, request  # noqa: F401
 from tests.test_inference_ledger_v2 import _history_gaps, _ledger, _seed_rows, _sql
+from tests.test_research_native_vertical import real_auth  # noqa: F401
 from src.db.models import InferenceCostReservation, WorkflowRunState
 from src.workflows import inference_ledger
 from src.workflows.inference_accounting import InferenceAccountingError, _continuity_lock
@@ -279,3 +280,60 @@ async def test_programme_lineage_keeps_a_prior_row_whatever_its_run_row_says(mon
         return
     with pytest.raises(InferenceAccountingError, match="programme_cost_original_lineage_changed"):
         await research_accounting.discovery_generation_budget(None, db, current, [prior_row])
+
+
+# --- the converted research and denial paths, end to end --------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario, expected", [
+    ("completed", {"fund_fixed_group", "_materialized_dossier", "original_group_binds"}),
+    ("restart_funded_queued", {"fund_fixed_group", "precontact_intent_reusable", "original_group_binds"}),
+    ("cancel_funded_queued", {"fund_fixed_group", "finish_cancel", "original_group_binds"}),
+    ("cancel_policy_denial", {"record_provider_denial_quiescence", "finish_cancel"}),
+])
+async def test_research_and_denial_paths_never_load_the_whole_ledger(
+        accounting_db, real_auth, monkeypatch, scenario, expected):
+    from src.work_board import research_control, research_readback
+    from src.workflows import research_accounting, research_coordinator
+    from tests.test_research_native_vertical import (
+        test_authenticated_parent_two_children_real_public_source_and_dossier as vertical)
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle loads the whole ledger
+    active, ran, whole = [], set(), []
+
+    def watch_full_loads(name):
+        real = getattr(DurableJobRepository, name)
+
+        async def watched(self, *args, **kwargs):
+            if active:
+                whole.append((name, tuple(active)))
+            return await real(self, *args, **kwargs)
+        monkeypatch.setattr(DurableJobRepository, name, watched)
+
+    def watch_path(name, *owners):
+        real = getattr(owners[0], name)
+
+        async def watched(*args, **kwargs):
+            ran.add(name)
+            active.append(name)
+            try:
+                return await real(*args, **kwargs)
+            finally:
+                active.remove(name)
+        for owner in owners:
+            monkeypatch.setattr(owner, name, watched)
+
+    # The only two methods that read every request record through the ORM.
+    watch_full_loads("_accounting_rows")
+    watch_full_loads("_reseal_ledger")
+    watch_path("fund_fixed_group", research_accounting, research_coordinator)
+    watch_path("finish_cancel", research_control)
+    watch_path("precontact_intent_reusable", research_control)
+    watch_path("original_group_binds", research_readback)
+    watch_path("_materialized_dossier", research_readback)
+    watch_path("record_provider_denial_quiescence", DurableJobRepository)
+    if scenario == "completed":
+        await vertical(accounting_db, real_auth, monkeypatch)
+    else:
+        await vertical(accounting_db, real_auth, monkeypatch, scenario=scenario)
+    assert expected <= ran
+    assert whole == []

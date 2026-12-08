@@ -944,7 +944,7 @@ function host_check_cordis() {
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($MANAGEMENT_ONLY_REASON); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
         case "$MANAGEMENT_ONLY_REASON" in
-            node_*) echo "  Fix: install Node 24.13.1 (22.12+ or another 24.x needs npm 11.8.0 beside it), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            node_*) echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             build_dependencies_missing|package_pin_mismatch) echo "  Fix: stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts (npm 11.8.0) and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             *) echo "  Fix: stop the backend, run '$PROG_NAME -e prod host build' (npm 11.8.0), then start again." >&2 ;;
         esac
@@ -1411,7 +1411,7 @@ function prepare_local_cordis() {
     local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."
     case "$reason" in
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
-            echo "  Fix: install Node 24.13.1 (22.12+ or another 24.x needs npm 11.8.0 beside it), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
+            echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
         build_dependencies_missing|package_pin_mismatch)
             echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0)$again" >&2 ;;
         *)

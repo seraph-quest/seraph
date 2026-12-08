@@ -38,7 +38,7 @@ DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.s
 
 
 # The build accepts only this npm; a Node that bundles another one cannot build the package.
-_NODE_FIX = "install Node 24.13.1 (22.12+ or another 24.x needs npm 11.8.0 beside it) and set CORDIS_NODE_PATH to it in {env}"
+_NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
 _NPM_CI = "run npm ci --prefix runtime/cordis --ignore-scripts"
 
 

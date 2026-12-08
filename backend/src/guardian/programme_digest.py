@@ -506,7 +506,7 @@ def source_schedule(programme, history, now):
         return SourceSchedule(next_source_state="held", next_source_reason="source_run_in_progress" if ordinary
             else "programme_outstanding_occurrence_requires_recovery")
     from src.runtime_plugins.profiles import scheduler_enabled
-    if not scheduler_enabled(settings.scheduler_enabled):
+    if not scheduler_enabled():
         return unavailable("scheduler_disabled")
     scheduler = get_scheduler()
     if scheduler is None or not scheduler.running:

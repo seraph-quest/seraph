@@ -360,11 +360,12 @@ async def test_update_scheduled_job_backfills_new_session_reference(async_db):
 
 
 @pytest.mark.asyncio
-async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async_db):
+async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async_db, monkeypatch):
     from src.scheduler.engine import init_scheduler, shutdown_scheduler, sync_scheduled_jobs
+    from tests.support.composition import set_scheduler_default
 
+    set_scheduler_default(monkeypatch, True)
     with patch("src.scheduler.engine.settings") as mock_settings:
-        mock_settings.scheduler_enabled = True
         mock_settings.memory_consolidation_interval_min = 30
         mock_settings.goal_check_interval_hours = 4
         mock_settings.calendar_scan_interval_min = 15

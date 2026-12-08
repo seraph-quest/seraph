@@ -886,6 +886,24 @@ async def test_a_scan_keeps_the_card_an_earlier_version_created_for_the_same_eve
         assert (await db.execute(select(WorkBoardTask))).scalar_one().task_id == card.task_id
         occurrences = (await db.execute(select(GovernedScheduleOccurrence))).scalars().all()
         assert [item.state for item in occurrences] == ["succeeded", "succeeded"]
+    # Nobody accepted that Todo card, so the dispatcher returns it to Triage instead of running it.
+    from src.work_board.contracts import WorkBoardActionRequest
+    from src.work_board.repository import WorkBoardRepository
+    repository, owner = WorkBoardRepository(), WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
+
+    async def dispatch():
+        async with async_db() as db:
+            current = (await db.execute(select(WorkBoardTask))).scalar_one()
+            return await repository.promote_task_ready(db, current.task_id, expected_revision=current.task_revision,
+                                                       actor_principal_id="service:work-board")
+    assert await dispatch() is None
+    async with async_db() as db:
+        waiting = (await db.execute(select(WorkBoardTask))).scalar_one()
+        assert waiting.status.value == "triage"
+    async with async_db() as db:
+        await repository.action_task(db, owner, waiting.task_id, WorkBoardActionRequest(
+            action="promote", expected_revision=waiting.task_revision))
+    assert (await dispatch()).task.status.value == "ready"
 
 
 @pytest.mark.asyncio

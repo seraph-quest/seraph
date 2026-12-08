@@ -130,6 +130,19 @@ def test_pre_admission_capability_block_exposes_live_recheck_retry():
     assert _recovery_action(task, attempt_count=1) == "restore_prerequisite"
 
 
+@pytest.mark.parametrize(("scope", "attempts", "offered"), [
+    ("task", 1, "restore_prerequisite"), ("task", 2, None), ("guardian-routine-v2-leaf", 1, None)])
+def test_retry_is_offered_only_where_the_server_accepts_it(scope, attempts, offered):
+    task = WorkBoardTask(task_id="task-1", owner_principal_id="operator:1", owner_session_id="session-1",
+        goal_id="goal-1", goal_revision=1, title="Browser check", capability_id="browser.public-task.v1",
+        idempotency_scope=scope, idempotency_key="key", idempotency_payload_digest="a" * 64,
+        status=WorkBoardStatus.blocked, block_kind="capability", block_reason="capability")
+    attempt = WorkBoardAttempt(task_id="task-1", attempt_id="attempt-1", workflow_run_id="run-1", fencing_token=1,
+        ended_at=datetime.now(timezone.utc),
+        receipt_refs_json=json.dumps([{"job_id": "run-1", "status": "blocked", "reason_code": "capability"}]))
+    assert _recovery_action(task, latest_attempt=attempt, attempt_count=attempts) == offered
+
+
 def test_attempt_limit_is_visible_and_has_no_retry_recovery_action():
     task = WorkBoardTask(
         task_id="exhausted-attempt-task",

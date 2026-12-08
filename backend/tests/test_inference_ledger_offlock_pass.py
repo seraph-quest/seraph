@@ -298,14 +298,15 @@ async def test_a_write_triggered_pass_does_not_inherit_the_writers_commit_guard(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["lookup_key", "evidence"])
+@pytest.mark.parametrize("damage", ["lookup_key", "evidence", "unloadable"])
 async def test_a_failed_pass_is_settled_instead_of_repeated_under_the_lock_by_every_write(
         accounting_db, offlock, monkeypatch, damage):
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root)
     await _passes_done()
     inference_ledger.reset_process_state()
-    column, value = {"lookup_key": ("group_lookup_key", "g:" + "a" * 64), "evidence": ("evidence_json", "{")}[damage]
+    column, value = {"lookup_key": ("group_lookup_key", "g:" + "a" * 64), "evidence": ("evidence_json", "{"),
+        "unloadable": ("updated_at", "garbage")}[damage]
     _sql(root, f"UPDATE inference_cost_reservations SET {column} = ? WHERE operation_id = 'op-a'", value)
     with _counted(repository, monkeypatch) as counted:
         for _ in range(WRITES):
@@ -317,14 +318,35 @@ async def test_a_failed_pass_is_settled_instead_of_repeated_under_the_lock_by_ev
             assert len(_history_gaps(root)) == 1
             _assert_sealed_from_content(root)
             return
-        # Evidence guards call counts, so it is never resealed: the check comes
-        # back after the usual number of writes, and using the row refuses.
+        # Evidence guards call counts, so it is never resealed, and a row that
+        # does not load cannot be: the check comes back after the usual number
+        # of writes, and using the row refuses.
         assert not _history_gaps(root)
         await _write(repository, root)
         await _passes_done()
         assert counted.full == [True, True]
-    with pytest.raises(InferenceAccountingError, match="general_task_group_evidence_invalid"):
+    with pytest.raises(InferenceAccountingError, match="general_task_group_evidence_invalid"
+            if damage == "evidence" else "accounting_continuity_unavailable"):
         await _write(repository, root, "op-a")
+
+
+@pytest.mark.asyncio
+async def test_a_reseal_that_could_not_be_written_is_retried_by_the_next_write(accounting_db, offlock, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    await _verified(repository, root)
+    _edit_untouched_row(root)
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError("No space left on device")
+    with monkeypatch.context() as patched:
+        patched.setattr("src.workflows.inference_accounting.write_accounting_checkpoint", full_disk)
+        with pytest.raises(InferenceAccountingError, match="accounting_continuity_unavailable"):
+            await repository.verify_inference_ledger_in_background()
+    assert not _history_gaps(root)
+    await _write(repository, root)
+    await _passes_done()
+    assert len(_history_gaps(root)) == 1
 
 
 @pytest.mark.asyncio

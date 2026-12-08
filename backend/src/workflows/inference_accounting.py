@@ -1549,9 +1549,10 @@ class InferenceAccountingRepositoryMixin:
             async with self._session() as db:
                 await self._accounting_begin(db)
                 with _continuity_lock(root) as workspace:
-                    account, rows = await self._accounting_rows(db)
+                    account = await db.get(InferenceAccountingOwner, "deployment")
                     if account is not None:  # plain values: a rollback expires the row
                         refused = SimpleNamespace(deployment_id=account.deployment_id, revision=account.revision)
+                    account, rows = await self._accounting_rows(db)
                     try:
                         self._assert_accounting_continuity(workspace, account, rows, db=db)
                     except InferenceAccountingError as exc:
@@ -1560,12 +1561,13 @@ class InferenceAccountingRepositoryMixin:
                                 or any(classify_group_lookup(row) == "invalid" for row in rows)):
                             raise
                         # A drifted lookup key is an unhashed hint: rederive it
-                        # from sealed evidence, as a writer that meets it does.
+                        # from current evidence, as a writer that meets it does.
                         # A missing key still waits for startup's migration.
                         await self._assert_group_keys_present(db)
                         db.info[_LEDGER_CONTEXT_KEY] = (workspace, account)
                         await self._reseal_ledger(db, "ledger_group_key_mismatch")
                     if db.info.get(_RESEAL_PENDING_KEY):
+                        refused = None  # a reseal that cannot be written is retried by the next write
                         await self._persist_accounting_witness(db, workspace, account, rows)
                         return {"status": "resealed", "reason": failure}
                     revision = account.revision
@@ -1573,8 +1575,8 @@ class InferenceAccountingRepositoryMixin:
             if exc.code == "accounting_continuity_busy":
                 return {"status": "deferred", "reason": failure}
             if refused is not None:
-                # Not resealable (invalid group evidence): any decision that
-                # reads the row still refuses. Checking again on every commit
+                # Not resealable (invalid group evidence, a row that does not
+                # load): any decision that reads the row still refuses. Checking again on every commit
                 # would hold the lock each time, so wait for the usual count.
                 inference_ledger.record_full_verification(checked, refused)
             raise

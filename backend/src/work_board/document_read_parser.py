@@ -103,7 +103,7 @@ def extract(raw, request):
     try:
         if fmt == "pdf":
             import pypdf
-            if pypdf.__version__ != "6.19.0":
+            if pypdf.__version__ != "6.21.4":
                 raise DocumentReadError("document_parser_version_blocked")
             from pypdf import PdfReader, apply_configuration
             with apply_configuration(zlib_maximum_output_length=16*MIB,

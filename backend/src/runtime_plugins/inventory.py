@@ -162,6 +162,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.runtime_plugins.worker:ProviderWorker._schedule_handshake_recovery": "background_task",
         f"{_PW}worker.close_state]": "lifespan_step", f"{_PW}worker.release_workspace]": "lifespan_step",
         f"{_PW}worker.detach]": "lifespan_step",
+        # The paths every workspace has, in both start modes (#1138).
+        f"{_PW}_create_workspace_defaults]": "lifespan_step",
         # #1024 in-process maintenance handoff: the backup step runs on one executor thread.
         "src.runtime_plugins.worker:ProviderWorker.maintenance_backup": "thread",
         # #1207 passive worker entry: it hosts the same ProviderWorker over framed stdio. Its
@@ -230,7 +232,7 @@ OWNERS: tuple[Owner, ...] = (
         "src.guardian.goal_snapshot_to_file:GoalSnapshotToFileAdapter._invoke_workflow": "thread",
     }),
     *_owned("seraph.memory.v1", "seraph-domains", {
-        f"{_LS}ensure_soul_exists]": "lifespan_step",
+        f"{_LS}ensure_soul_exists]": "lifespan_step", f"{_MO}ensure_soul_exists]": "lifespan_step",
         f"{_LS}memory_repository.purge_pending_derived_vectors]": "lifespan_step",
         f"{_LS}current_method.start]": "lifespan_step", f"{_LS}current_method.stop]": "lifespan_step",
         f"{_LS}historical_method_service.start]": "lifespan_step",
@@ -875,6 +877,7 @@ _ENV = "src.observer.screen_analysis_settings"
 ENV_READ_KINDS = frozenset({"credential", "path", "platform", "server_process", "test"})
 ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "OPENROUTER_API_KEY": ("credential", "retired provider key, read only to redact and hydrate the vault"),
+    "VAULT_ENCRYPTION_KEY": ("credential", "read only for whether it is set: a backup then needs no .vault-key file"),
     "SERAPH_DAEMON_STATUS_FILE": ("path", "where the native daemon writes its status"),
     "SERAPH_SCREEN_CAPTURE_ARCHIVE_DIR": ("path", "screen capture archive root"),
     "SERAPH_SCREENSHOT_FOLDER": ("path", "the operator's screenshot folder"),

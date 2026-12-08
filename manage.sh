@@ -40,16 +40,19 @@
 #   ./manage.sh -e prod status          - Show the durable lifecycle result.
 #   ./manage.sh -e prod identity        - Print the redacted host bind identity.
 #   ./manage.sh -e prod rollback --restore-id <id> --confirm
+#   ./manage.sh -e prod recover --confirm   # after an interrupted restore or rollback
 #
 # ==============================================================================
 
 # --- Configuration ---
 PROG_NAME=$(basename "$0")
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DAEMON_DIR="$SCRIPT_DIR/daemon"
+# Without symbolic links, so a PID check through another path to this checkout agrees.
+REAL_SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
+DAEMON_DIR="$REAL_SCRIPT_DIR/daemon"
 DAEMON_PID_FILE="$DAEMON_DIR/.seraph-daemon.pid"
 DAEMON_LOG_FILE="$DAEMON_DIR/seraph-daemon.log"
-PROXY_DIR="$SCRIPT_DIR/mcp-servers/stdio-proxy"
+PROXY_DIR="$REAL_SCRIPT_DIR/mcp-servers/stdio-proxy"
 PROXY_PID_FILE="$PROXY_DIR/.seraph-proxy.pid"
 PROXY_LOG_FILE="$PROXY_DIR/seraph-proxy.log"
 PID_DIR="$SCRIPT_DIR/pids"
@@ -112,6 +115,7 @@ function display_help() {
     echo "  $PROG_NAME -e prod status"
     echo "  $PROG_NAME -e prod identity"
     echo "  $PROG_NAME -e prod rollback --restore-id <id> --confirm"
+    echo "  $PROG_NAME -e prod recover --confirm"
 }
 
 function error_exit() {
@@ -126,7 +130,8 @@ function ensure_runtime_dirs() {
 
 function process_command() {
     local pid="$1"
-    ps -p "$pid" -o command= 2>/dev/null || true
+    # -ww: Linux ps otherwise cuts the line at an exported COLUMNS.
+    ps -ww -p "$pid" -o command= 2>/dev/null || true
 }
 
 function process_command_with_env() {
@@ -149,7 +154,7 @@ function command_matches_marker() {
     fi
     local command
     command=$(process_command "$pid")
-    [ -n "$marker" ] && echo "$command" | grep -F "$marker" >/dev/null 2>&1
+    [ -n "$marker" ] && echo "$command" | grep -F -- "$marker" >/dev/null 2>&1
 }
 
 function pid_is_running() {
@@ -450,17 +455,10 @@ function verify_local_stack_ready() {
 }
 
 # --- Daemon Functions ---
+# The PID file can outlive its process, so the process must be this checkout's
+# run.sh or the program it execs; an unrelated one is never signalled.
 function daemon_is_running() {
-    if [ -f "$DAEMON_PID_FILE" ]; then
-        local pid
-        pid=$(cat "$DAEMON_PID_FILE")
-        if kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
-        # Stale PID file
-        rm -f "$DAEMON_PID_FILE"
-    fi
-    return 1
+    pid_is_running "$DAEMON_PID_FILE" "$DAEMON_DIR/"
 }
 
 function start_daemon() {
@@ -558,16 +556,7 @@ function daemon_logs() {
 
 # --- Proxy Functions ---
 function proxy_is_running() {
-    if [ -f "$PROXY_PID_FILE" ]; then
-        local pid
-        pid=$(cat "$PROXY_PID_FILE")
-        if kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
-        # Stale PID file
-        rm -f "$PROXY_PID_FILE"
-    fi
-    return 1
+    pid_is_running "$PROXY_PID_FILE" "$PROXY_DIR/"
 }
 
 function start_proxy() {
@@ -638,7 +627,8 @@ function proxy_logs() {
 # The dependency-free CLI resolves BACKEND_DATA_PATH_PROD on the host, verifies
 # the one canonical owner, and keeps backup/restore sidecars next to that bind.
 # It deliberately does not start Docker or contact a provider. The first
-# argument is the interpreter; production keeps the host python3.
+# argument is the interpreter: the checkout's own backend environment when it
+# exists, because the python3 on PATH may be too old (#1138), else python3.
 function run_workspace_cli() {
     local interpreter="$1"
     shift
@@ -659,7 +649,7 @@ function production_workspace_lifecycle() {
         fi
         return 1
     fi
-    run_workspace_cli python3 "$lifecycle_command" "$@"
+    run_workspace_cli "$(host_python)" "$lifecycle_command" "$@"
 }
 
 function refresh_production_bind_identity() {
@@ -667,19 +657,22 @@ function refresh_production_bind_identity() {
     # therefore changes its inode. Derive the current redacted identity on
     # every managed production start so the container check remains strict
     # without leaving operators to edit a stale env value by hand.
-    local identity_json identity
-    if ! identity_json=$(run_workspace_cli python3 identity); then
+    local identity_json identity interpreter
+    interpreter="$(host_python)"
+    if ! identity_json=$(run_workspace_cli "$interpreter" identity); then
         echo "Error: unable to derive the production bind identity; workspace startup is blocked." >&2
+        printf '%s' "$identity_json" | "$interpreter" -B -c \
+            'import json, sys; print(json.load(sys.stdin).get("detail", ""))' >&2 2>/dev/null || true
         return 1
     fi
-    identity=$(printf '%s' "$identity_json" | python3 -B -c \
+    identity=$(printf '%s' "$identity_json" | "$interpreter" -B -c \
         'import json, sys; print(json.load(sys.stdin).get("bind_identity", ""))')
     if [[ ! "$identity" =~ ^[0-9a-f]{24}$ ]]; then
         echo "Error: production bind identity receipt is invalid; workspace startup is blocked." >&2
         return 1
     fi
     export SERAPH_PRODUCTION_BIND_IDENTITY="$identity"
-    SERAPH_WORKSPACE_LIFECYCLE_PATH=$(printf '%s' "$identity_json" | python3 -B -c \
+    SERAPH_WORKSPACE_LIFECYCLE_PATH=$(printf '%s' "$identity_json" | "$interpreter" -B -c \
         'import json, sys; print(json.load(sys.stdin).get("lifecycle_directory", ""))')
     if [[ ! -d "$SERAPH_WORKSPACE_LIFECYCLE_PATH" ]]; then
         echo "Error: production accounting continuity descriptor is unavailable." >&2
@@ -788,7 +781,7 @@ function host_env_file_keys() {
 # Builds HOST_BACKEND_ENV, the complete environment of the backend (and of its
 # preflight): a small base, the keys .env.prod defines, then fixed overrides
 # that mirror docker-compose.prod.yaml's `environment:` block. Nothing else
-# from the operator's shell reaches the backend (`env -i`). Never printed.
+# from the operator's shell reaches the backend (host_exec). Never printed.
 function host_backend_env() {
     local data_path logs_path port name
     data_path="$(host_absolute_path "${BACKEND_DATA_PATH_PROD:-./docker-data/prod/backend/data}")"
@@ -849,8 +842,35 @@ function host_backend_argv() {
     )
 }
 
+# Replaces this (sub)shell with a command whose environment is exactly
+# HOST_BACKEND_ENV. `env -i NAME=value` would show every secret in the process
+# list, and bash cannot drop exported names that are no shell identifiers, so a
+# small Python step passes on only the listed names: names are arguments, values
+# never are.
+function host_exec() {
+    local entry names=()
+    for entry in "${HOST_BACKEND_ENV[@]}"; do
+        export "$entry"
+        names+=("${entry%%=*}")
+    done
+    exec "$(host_python)" -I -S -B -c '
+import os, signal, sys
+count = int(sys.argv[1])
+names, command = sys.argv[2:2 + count], sys.argv[2 + count:]
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # Python ignores it, and exec would pass that on
+os.execvpe(command[0], command, {name: os.environ[name] for name in names})
+' "${#names[@]}" "${names[@]}" "$@"
+}
+
+# The flags name this launcher's server: the development backend has others,
+# so a reused PID is never taken for it.
 function host_backend_running() {
-    pid_is_running "$HOST_BACKEND_PID_FILE" "src.app:create_app"
+    local directory
+    pid_is_running "$HOST_BACKEND_PID_FILE" "--workers 1 --no-server-header --proxy-headers --forwarded-allow-ips $HOST_LOOPBACK_TRUST" || return 1
+    # Nor is the backend of another checkout (where lsof can tell).
+    directory="$(process_cwd "$(cat "$HOST_BACKEND_PID_FILE")")"
+    # lsof may escape a name it cannot print; then the flags above decide alone.
+    [ ! -d "$directory" ] || [ "$directory" -ef "$SCRIPT_DIR/backend" ]
 }
 
 # Whether the workspace owner lease is held right now (by any backend: this
@@ -858,7 +878,7 @@ function host_backend_running() {
 function host_lease_held() {
     host_backend_env
     local status=0
-    env -i "${HOST_BACKEND_ENV[@]}" "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" lease >/dev/null 2>&1 || status=$?
+    (host_exec "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" lease) >/dev/null 2>&1 || status=$?
     [ "$status" -eq 3 ]
 }
 
@@ -907,11 +927,31 @@ function host_require_venv() {
     fi
 }
 
+# A workspace the Docker backend (root) wrote holds files this user cannot
+# change, which stops the steps below with a less helpful error. This only
+# prints the command; manage.sh never runs sudo or chown.
+function host_require_owned_files() {
+    local data lifecycle logs path found failed=0
+    logs="$(host_absolute_path "${BACKEND_LOGS_PATH_PROD:-./docker-data/prod/backend/logs}")"
+    data="$(host_absolute_path "${BACKEND_DATA_PATH_PROD:-./docker-data/prod/backend/data}")"
+    data="${data%/}"
+    lifecycle="$(host_absolute_path "${SERAPH_WORKSPACE_LIFECYCLE_PATH:-./docker-data/prod/workspace-lifecycle}")"
+    for path in "$data" "$data.backups" "$data.restore-staging" "$data.lifecycle" "$lifecycle" "$logs"; do
+        [ -e "$path" ] || continue
+        found="$(find "$path" ! -user "$(id -u)" -print 2>/dev/null | head -n 1)" || true
+        [ -n "$found" ] || continue
+        echo "Error: $found does not belong to the user running Seraph. Run this yourself, then try again:" >&2
+        printf '  sudo chown -R "$(id -u):$(id -g)" %q\n' "$path" >&2
+        failed=1
+    done
+    return "$failed"
+}
+
 # Runs production_preflight.py with exactly the backend's environment.
 function host_run_preflight() {
     host_require_venv || return 1
     host_backend_env
-    (cd "$SCRIPT_DIR/backend" && env -i "${HOST_BACKEND_ENV[@]}" "$HOST_VENV_PYTHON" -B production_preflight.py "$@")
+    (cd "$SCRIPT_DIR/backend" && host_exec "$HOST_VENV_PYTHON" -B production_preflight.py "$@")
 }
 
 function host_start_checks() {
@@ -923,6 +963,8 @@ function host_start_checks() {
         echo "Error: the Compose backend-prod container is running; stop it with '$PROG_NAME -e prod down' first." >&2
         return 1
     fi
+    host_require_venv || return 1
+    host_require_owned_files || return 1
     refresh_production_bind_identity || return 1
     echo "Running the native production preflight ..."
     if ! host_run_preflight --format text; then
@@ -960,7 +1002,16 @@ function host_print_origins() {
 function host_up() {
     reject_non_prod_host || return 1
     host_refuse_when_unit_active start || return 1
+    local tool
+    for tool in lsof curl; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Error: '$tool' is not installed; 'host up' needs it to see that the backend is ready." >&2
+            return 1
+        fi
+    done
+    host_require_venv || return 1
     ensure_runtime_dirs
+    host_take_start_lock || return 1
     if host_backend_running; then
         echo "Native production backend already running (PID $(cat "$HOST_BACKEND_PID_FILE"))"
         return 0
@@ -971,12 +1022,17 @@ function host_up() {
     host_backend_env
     host_backend_argv
     echo "Starting the native production backend on http://127.0.0.1:$(host_backend_port) ..."
-    (cd "$SCRIPT_DIR/backend" && exec nohup env -i "${HOST_BACKEND_ENV[@]}" "${HOST_BACKEND_ARGV[@]}") \
-        </dev/null >>"$HOST_BACKEND_LOG_FILE" 2>&1 &
+    # HUP is ignored like under nohup; the start lock stays with this shell.
+    (trap '' HUP; cd "$SCRIPT_DIR/backend" && host_exec "${HOST_BACKEND_ARGV[@]}") \
+        </dev/null >>"$HOST_BACKEND_LOG_FILE" 2>&1 9>&- &
     local pid=$!
     echo "$pid" >"$HOST_BACKEND_PID_FILE"
     disown "$pid" 2>/dev/null || true
     host_wait_ready "$pid" || return 1
+    # A status or down during the start may have dropped the file: until the
+    # server's exec its command line was not yet the one they look for.
+    echo "$pid" >"$HOST_BACKEND_PID_FILE"
+    exec 9>&-
     echo "Native production backend started (PID $pid), logging to $HOST_BACKEND_LOG_FILE"
     host_print_origins
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
@@ -991,20 +1047,60 @@ function host_up() {
     fi
 }
 
+# Whether the backend's /health answers. The Host allowlist covers /health too,
+# so the probe names the host of the first allowed origin, as a request from the
+# ingress does (the preflight checked that the allowlist covers it); a proxy from
+# the shell or the env file is never used for loopback.
+function host_health_ok() {
+    local host="${OPERATOR_AUTH_ALLOWED_ORIGINS:-}"
+    host="${host//[[:space:]]/}"
+    while [ "${host#,}" != "$host" ]; do host="${host#,}"; done
+    host="${host%%,*}"
+    host="${host#*://}"
+    host="${host%%/*}"
+    curl --fail --silent --max-redirs 0 --noproxy '*' --output /dev/null \
+        --header "Host: ${host:-127.0.0.1}" "http://127.0.0.1:$(host_backend_port)/health"
+}
+
+# One `host up`, `host run` start or `host build` at a time. The lock belongs to descriptor 9 of this shell, so it
+# is free again as soon as this command ends, however it ends.
+function host_take_start_lock() {
+    local status=0
+    if ! { exec 9>>"$PID_DIR/seraph-host-start.lock"; } 2>/dev/null; then
+        echo "Error: cannot open $PID_DIR/seraph-host-start.lock; check who owns $PID_DIR." >&2
+        return 1
+    fi
+    "$(host_python)" -I -S -B -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)
+' || status=$?
+    if [ "$status" -eq 3 ]; then
+        echo "Error: another '$PROG_NAME -e prod host' start, build or foreground 'host run' is active; wait for it or stop it." >&2
+    elif [ "$status" -ne 0 ]; then
+        echo "Error: cannot lock $PID_DIR/seraph-host-start.lock." >&2
+    fi
+    return "$status"
+}
+
 # Waits for one of two real events: /health answers, or the process exits.
+# Only the recorded process may answer: it must own the listening socket.
 # The pause between probes only paces polling; it never decides the outcome.
 function host_wait_ready() {
     local pid="$1"
-    local url="http://127.0.0.1:$(host_backend_port)/health"
     while kill -0 "$pid" 2>/dev/null; do
-        if curl --fail --silent --max-redirs 0 --output /dev/null "$url"; then
+        if pids_listening_on_port "$(host_backend_port)" | grep -qx "$pid" && host_health_ok; then
             return 0
         fi
         sleep 1
     done
     echo "The native production backend exited during startup. Last log lines:" >&2
     tail -n 60 "$HOST_BACKEND_LOG_FILE" >&2 2>/dev/null || true
-    rm -f "$HOST_BACKEND_PID_FILE"
+    if [ "$(cat "$HOST_BACKEND_PID_FILE" 2>/dev/null)" = "$pid" ]; then
+        rm -f "$HOST_BACKEND_PID_FILE"
+    fi
     return 1
 }
 
@@ -1015,12 +1111,14 @@ function host_run() {
         echo "Error: a managed native production backend is already running (PID $(cat "$HOST_BACKEND_PID_FILE"))." >&2
         return 1
     fi
+    host_take_start_lock || return 1
     host_start_checks || return 1
     host_check_cordis
     host_backend_env
     host_backend_argv
     cd "$SCRIPT_DIR/backend" || return 1
-    exec env -i "${HOST_BACKEND_ENV[@]}" "${HOST_BACKEND_ARGV[@]}"
+    # The server keeps descriptor 9, so no build or second start runs beside it.
+    host_exec "${HOST_BACKEND_ARGV[@]}"
 }
 
 # SIGTERM to the server only, so the backend's own shutdown stops sandboxed
@@ -1060,7 +1158,7 @@ function host_down() {
 function host_report_lease() {
     host_backend_env
     local receipt status=0
-    receipt="$(env -i "${HOST_BACKEND_ENV[@]}" "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" lease 2>/dev/null)" || status=$?
+    receipt="$(host_exec "$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" lease 2>/dev/null)" || status=$?
     if [ "$status" -eq 0 ]; then
         echo "Workspace owner lease: free"
     else
@@ -1084,7 +1182,7 @@ function host_status() {
     if host_backend_running || host_unit_active; then
         print_management_only_status "$HOST_MANAGEMENT_ONLY_FILE"
     fi
-    if curl --fail --silent --max-redirs 0 --output /dev/null "http://127.0.0.1:$port/health"; then
+    if host_health_ok; then
         echo "Health: ok (http://127.0.0.1:$port/health)"
     else
         echo "Health: not answering on 127.0.0.1:$port"
@@ -1093,7 +1191,7 @@ function host_status() {
     echo "Build: $("$(host_python)" -B "$SCRIPT_DIR/backend/native_host.py" stamp-check 2>/dev/null | sed -n 's/.*"status": "\([a-z]*\)".*/\1/p')"
     if [ -x "$HOST_VENV_PYTHON" ]; then
         host_backend_env
-        echo "Agent command sandbox: $( (cd "$SCRIPT_DIR/backend" && env -i "${HOST_BACKEND_ENV[@]}" "$HOST_VENV_PYTHON" -B -c \
+        echo "Agent command sandbox: $( (cd "$SCRIPT_DIR/backend" && host_exec "$HOST_VENV_PYTHON" -B -c \
             'from src.tools.process_tools import process_sandbox_report as r; p = r(); n = p.get("agent_network") or {}; print(p.get("status") + "; internet: " + ("allowed (pasta)" if n.get("egress") == "pasta" else "off (" + str(n.get("egress_code", "unknown")) + ")"))') 2>/dev/null || echo unknown)"
     else
         echo "Agent command sandbox: unknown (no backend environment; run host build)"
@@ -1124,6 +1222,14 @@ function host_unit() {
 # a content stamp that `host up` checks; never runs while the backend runs.
 function host_build() {
     reject_non_prod_host || return 1
+    ensure_runtime_dirs
+    # Nothing can start before the first build has made the environment, whose
+    # Python takes the lock, so that build locks right after making it.
+    local locked=false
+    if [ -x "$HOST_VENV_PYTHON" ]; then
+        host_take_start_lock || return 1
+        locked=true
+    fi
     local active
     if active="$(host_backend_active)"; then
         echo "Error: a production backend is running ($active); stop it first ('$PROG_NAME -e prod host down', 'systemctl --user stop $HOST_UNIT_NAME' or '$PROG_NAME -e prod down') before 'host build'." >&2
@@ -1138,6 +1244,9 @@ function host_build() {
     local base_env=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
     echo "Installing the backend environment (uv sync --locked --no-dev) ..."
     (cd "$SCRIPT_DIR/backend" && env -i "${base_env[@]}" uv sync --locked --no-dev) || return 1
+    if [ "$locked" = false ]; then
+        host_take_start_lock || return 1
+    fi
     echo "Building the cockpit (npm ci && npm run build, VITE_API_URL=/api) ..."
     (cd "$SCRIPT_DIR/frontend" && env -i "${base_env[@]}" npm ci && env -i "${base_env[@]}" VITE_API_URL=/api npm run build) || return 1
     echo "Building the reviewed Cordis runtime ..."
@@ -1147,6 +1256,7 @@ function host_build() {
         echo "Warning: the Cordis build did not complete (after a fresh checkout run npm ci --prefix runtime/cordis --ignore-scripts with npm 11.8.0 first, then repeat 'host build'); Seraph starts management-only (sign-in, status, settings and the vault) until it does (see '$PROG_NAME -e prod cordis status')." >&2
     fi
     "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
+    exec 9>&-
 }
 
 # Mutating lifecycle commands refuse while any production backend holds the
@@ -1173,6 +1283,8 @@ function host_command() {
         build) host_build ;;
         preflight)
             reject_non_prod_host || return 1
+            host_require_venv || return 1
+            host_require_owned_files || return 1
             refresh_production_bind_identity >&2 || return 1
             host_run_preflight "$@"
             ;;
@@ -1731,7 +1843,7 @@ if [ "$ENV" = "prod" ] && [ "$COMMAND" = "up" ]; then
     refresh_production_bind_identity || exit $?
 fi
 
-if [ "$COMMAND" = "backup" ] || [ "$COMMAND" = "restore" ] || [ "$COMMAND" = "status" ] || [ "$COMMAND" = "identity" ] || [ "$COMMAND" = "rollback" ] || [ "$COMMAND" = "accounting-reconcile" ] || [ "$COMMAND" = "accounting-rebind" ]; then
+if [ "$COMMAND" = "backup" ] || [ "$COMMAND" = "restore" ] || [ "$COMMAND" = "status" ] || [ "$COMMAND" = "identity" ] || [ "$COMMAND" = "rollback" ] || [ "$COMMAND" = "recover" ] || [ "$COMMAND" = "accounting-reconcile" ] || [ "$COMMAND" = "accounting-rebind" ]; then
     host_lifecycle_guard "$COMMAND" || exit 1
     production_workspace_lifecycle "$COMMAND" "$@"
     exit $?

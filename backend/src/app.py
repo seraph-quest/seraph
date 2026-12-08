@@ -685,6 +685,40 @@ async def _stop_agent_processes() -> None:
         logging.getLogger(__name__).exception("Agent command shutdown cleanup failed")
 
 
+async def _create_workspace_defaults() -> None:
+    """Create what every workspace has, also in a management-only start (#1138).
+
+    A backup requires these paths, so that an empty or wrong directory is never
+    archived as a workspace.
+    """
+    import shutil
+
+    defaults = os.path.join(os.path.dirname(__file__), "defaults")
+    for name in ("mcp-servers", "stdio-proxies"):
+        target = os.path.join(settings.workspace_dir, f"{name}.json")
+        source = os.path.join(defaults, f"{name}.default.json")
+        if not os.path.exists(target) and os.path.isfile(source):
+            os.makedirs(settings.workspace_dir, exist_ok=True)
+            shutil.copy2(source, target)
+    for name in ("artifacts", "extensions", "skills", "runbooks", "workflows"):
+        os.makedirs(os.path.join(settings.workspace_dir, name), exist_ok=True)
+    if settings.deployment_environment.strip().lower() not in {"prod", "production"}:
+        return
+    try:
+        from sqlalchemy import select
+        from src.db.engine import get_session
+        from src.db.models import Secret
+        from src.vault.crypto import ensure_vault_key
+
+        async with get_session() as db:
+            has_secrets = (await db.execute(select(Secret.id).limit(1))).first() is not None
+        # With stored secrets a missing key is lost, not new: backup and the vault report it.
+        if not has_secrets:
+            ensure_vault_key()
+    except Exception:
+        logging.getLogger(__name__).warning("The vault key could not be created at startup", exc_info=True)
+
+
 @asynccontextmanager
 async def _provider_worker_lifespan(app: FastAPI):
     # Python hosts the mandatory providers (#1024): the worker takes the
@@ -711,6 +745,7 @@ async def _provider_worker_lifespan(app: FastAPI):
         # #1210: without the reviewed Cordis runtime the launcher asks for the management-only boot.
         from src.runtime_plugins.management_only import management_only_cause
         cause = management_only_cause()
+        await _create_workspace_defaults()
         if cause is None:
             services = _lifespan_services(app)
         else:
@@ -820,6 +855,7 @@ async def _management_only_services(cause: str):
     try:
         await _reconcile_operator_auth_mode()
         await record_env_base_layer()
+        ensure_soul_exists()
         try:
             # The settings routes show and change the operator's persisted modes, never the defaults.
             from src.api.profile import get_or_create_profile
@@ -1025,38 +1061,19 @@ async def _lifespan_services(app: FastAPI):
                 context_manager.update_approval_mode(profile.approval_mode)
         except Exception:
             logging.getLogger(__name__).warning("Failed to load persisted settings", exc_info=True)
-        defaults_dir = os.path.join(os.path.dirname(__file__), "defaults")
         mcp_config = os.path.join(settings.workspace_dir, "mcp-servers.json")
-        if not os.path.exists(mcp_config):
-            default_config = os.path.join(defaults_dir, "mcp-servers.default.json")
-            if os.path.isfile(default_config):
-                import shutil
-                os.makedirs(os.path.dirname(mcp_config), exist_ok=True)
-                shutil.copy2(default_config, mcp_config)
-        stdio_proxy_config = os.path.join(settings.workspace_dir, "stdio-proxies.json")
-        if not os.path.exists(stdio_proxy_config):
-            default_proxy_config = os.path.join(defaults_dir, "stdio-proxies.default.json")
-            if os.path.isfile(default_proxy_config):
-                import shutil
-                os.makedirs(os.path.dirname(stdio_proxy_config), exist_ok=True)
-                shutil.copy2(default_proxy_config, stdio_proxy_config)
         # #1331: the MCP external-adapter seam is closed from here until it attaches
         # below, so loading the config defers every connection (no contact, no audit
         # noise); the seam connects them once it serves.
         from src.runtime_plugins.external_adapters import external_adapters_seam
         external_adapters_seam.begin()
         mcp_manager.load_config(mcp_config)
-        extensions_dir = os.path.join(settings.workspace_dir, "extensions")
-        os.makedirs(extensions_dir, exist_ok=True)
         manifest_roots = default_manifest_roots_for_workspace(settings.workspace_dir)
         skills_dir = os.path.join(settings.workspace_dir, "skills")
-        os.makedirs(skills_dir, exist_ok=True)
         skill_manager.init(skills_dir, manifest_roots=manifest_roots)
         runbooks_dir = os.path.join(settings.workspace_dir, "runbooks")
-        os.makedirs(runbooks_dir, exist_ok=True)
         runbook_manager.init(runbooks_dir, manifest_roots=manifest_roots)
         workflows_dir = os.path.join(settings.workspace_dir, "workflows")
-        os.makedirs(workflows_dir, exist_ok=True)
         workflow_manager.init(workflows_dir, manifest_roots=manifest_roots)
         starter_pack_manager.init(
             os.path.join(settings.workspace_dir, "starter-packs.json"),
@@ -1343,7 +1360,11 @@ async def _lifespan_services(app: FastAPI):
 
 def create_app() -> FastAPI:
     validate_auth_configuration()
+    # Production serves no API schema or docs pages: they need no sign-in (#1138).
+    production = settings.deployment_environment.strip().lower() in {"prod", "production"}
+    schema_routes = {"docs_url": None, "redoc_url": None, "openapi_url": None} if production else {}
     app = FastAPI(
+        **schema_routes,
         title="Seraph AI Assistant",
         version="2026.12.1",
         debug=settings.debug,

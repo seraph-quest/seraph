@@ -150,9 +150,14 @@ def test_prod_lifecycle_gate_is_unchanged_and_points_dev_at_the_local_form(tmp_p
     assert "./manage.sh -e dev local accounting-rebind" in result.stderr
     assert not invoked.exists()
 
-    manage = (ROOT / "manage.sh").read_text()
-    assert 'run_workspace_cli python3 "$lifecycle_command" "$@"' in manage
-    assert "identity_json=$(run_workspace_cli python3 identity)" in manage
+    # Production runs the CLI with the checkout's own Python, or python3 before one exists (#1138).
+    own = tmp_path / "venv-python"
+    own.write_text("#!/bin/bash\n")
+    own.chmod(0o755)
+    body = "run_workspace_cli() { printf '%s|' \"$@\"; }\nENV=prod\nHOST_VENV_PYTHON={}\nproduction_workspace_lifecycle backup --x"
+    assert _sourced(body.replace("{}", shlex.quote(str(own)))).stdout == f"{own}|backup|--x|"
+    fallback = _sourced(body.replace("{}", shlex.quote(str(tmp_path / "absent")))).stdout
+    assert Path(fallback.split("|")[0]).name == "python3" and fallback.endswith("|backup|--x|")
 
 
 def test_moved_root_identity_and_boot_check_name_the_rebind_command(tmp_path):

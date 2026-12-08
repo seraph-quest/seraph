@@ -197,7 +197,7 @@ OWNERS: tuple[Owner, ...] = (
         "src.model_fabric.accounting:DurableInferenceBrokerMixin._before_release": "background_task",
         "src.model_fabric.gpu_admission:GpuAdmissionBroker._schedule_deadline_watchdog_locked": "thread",
         "src.llm_runtime:completion_with_fallback": "thread",
-        "src.workflows.inference_accounting:InferenceAccountingRepositoryMixin.verify_inference_ledger_in_background":
+        "src.workflows.inference_accounting:InferenceAccountingRepositoryMixin._full_ledger_pass":
             "thread",
     }, required=True),
     # seraph-agent.

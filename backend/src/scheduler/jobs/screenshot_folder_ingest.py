@@ -64,8 +64,9 @@ async def run_screenshot_folder_ingest() -> None:
             await adapter_gate.record_run(
                 "screenshot_folder_ingest", "screenshot_folder_missing",
                 "The screenshot folder does not exist. Create it or pick another one in Settings, or turn "
-                "ingest off with the row seraph.scheduler.v1#screenshot_folder_ingest (value false) in "
-                "<workspace>/composition.patch.json and restart.", fault=False)
+                "ingest off: add the row {\"id\": \"seraph.scheduler.v1#screenshot_folder_ingest\", \"value\": false} "
+                "to <workspace>/composition.patch.json and restart. A new file needs the whole document: "
+                "{\"schema\": \"seraph-composition-patch.v1\", \"rows\": [<the row>]}.", fault=False)
             await log_scheduler_job_event(
                 job_name="screenshot_folder_ingest",
                 outcome="skipped",

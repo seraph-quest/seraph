@@ -24,7 +24,9 @@ rest of its changes.
     you set. To keep the scheduler off, add
     `{"id": "seraph.scheduler.v1#enabled", "value": false}` to
     `<workspace>/composition.patch.json` (or delete `SCHEDULER_ENABLED` from the
-    environment file to turn it back on), then restart.
+    environment file to turn it back on), then restart. A new patch file needs
+    the whole document:
+    `{"schema": "seraph-composition-patch.v1", "rows": [<the row>]}`.
 - **Four more composition flags are deprecated**:
   `USE_DELEGATION` ([#1338](https://github.com/seraph-quest/seraph/issues/1338)),
   `SCREENSHOT_FOLDER_INGEST_ENABLED` ([#1339](https://github.com/seraph-quest/seraph/issues/1339)),
@@ -46,5 +48,6 @@ rest of its changes.
   supported Node or no built `runtime/cordis` package, only sign-in, status,
   settings and the vault work. Goals, the board and other pages that used to open
   without Node now answer 503, and domains rolled back to the legacy owner do not
-  run. The launcher and the cockpit show the fix; nothing in the workspace changes.
+  run. The launcher and the cockpit show the fix. Owner rows are not changed,
+  and the retention jobs still delete expired data.
   See the [guide section](./12-current-app-guide.md#management-only-start-1210).

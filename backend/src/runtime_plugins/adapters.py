@@ -151,8 +151,9 @@ ADAPTERS: tuple[Adapter, ...] = (
             "inactive until you pair it again."),
     Adapter("screenshot_folder", OBSERVER_DOMAIN, "Screenshot-folder ingest and analysis",
             "Screenshot-folder ingest is turned off (SCREENSHOT_FOLDER_INGEST_ENABLED or the "
-            "seraph.scheduler.v1#screenshot_folder_ingest patch row). Turn it back on in the environment file and "
-            "restart; a patch can only turn it off."),
+            "seraph.scheduler.v1#screenshot_folder_ingest patch row). Remove that row from "
+            "<workspace>/composition.patch.json, or SCREENSHOT_FOLDER_INGEST_ENABLED=false from the environment "
+            "file, whichever turned it off, and restart; a patch can only turn it off."),
     Adapter("telegram", CHANNELS_DOMAIN, "Telegram channel",
             "Pair Telegram and grant the telegram_transit consent from Settings (channels); a revoked pairing or "
             "consent stays inactive until you grant it again."),

@@ -5300,7 +5300,7 @@ async def validate_repository_publication_in_writer(db, witness, *, publication_
             or connection.consent_revoked_at or connection.consent_id!=consent.get("consent_id")
             or connection.consent_payload_digest!=consent.get("consent_payload_digest")
             or connection.consent_owner_session_id!=publication_run.operator_session_id
-            or _as_utc(connection.consent_expires_at)<=_utc_now()):
+            or connection.consent_expires_at is not None):
         raise DurableJobLeaseError("current exact publication connection consent changed")
     if publication_run.status=="awaiting_approval":
         approval=await db.get(ApprovalRequest,authority.get("approval_id"))

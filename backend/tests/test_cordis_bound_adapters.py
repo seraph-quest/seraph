@@ -111,6 +111,26 @@ async def test_gmail_read_is_bounded_labelled_digest_sealed_and_purged_on_revoke
         assert json.loads(run.checkpoint_context_json)["result"]["outcome"]["purged"] is True
 
 
+async def test_disconnecting_gmail_removes_the_stored_read(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """#1400: no timer removes it any more, so Disconnect itself must."""
+    from src.db.models import GoogleServiceConnection
+    from src.integrations.gmail_controls import _artifact_path
+    from src.runtime_plugins.governed_services import execute_native_connection_operation
+    async with mail_env(accounting_db, real_auth, monkeypatch, until="draft") as env:
+        done = await execute_native_connection_operation(operator=env["operator"], operation="gmail.read_message",
+                                                         arguments=_read_arguments(env), idempotency_key="cordis-read-1")
+        artifact = Path(env["root"]) / _artifact_path(done["inner_job_id"])
+        assert artifact.exists()
+        connection_id = env["source"]["connection_id"]
+        async with env["jobs"]._session() as db:
+            revision = (await db.execute(select(GoogleServiceConnection.revision).where(
+                GoogleServiceConnection.connection_id == connection_id))).scalar_one()
+        response = await env["client"].request("DELETE", "/api/capabilities/mail/connections/" + connection_id,
+                                               json={"expected_revision": revision, "idempotency_key": "disconnect-once"})
+        assert response.status_code == 200, response.text
+        assert not artifact.exists()
+
+
 async def test_gmail_read_fails_closed_before_any_contact(accounting_db, real_auth, monkeypatch):  # noqa: F811
     from src.db.models import GoogleServiceConnection, MailReadConsent, OperatorSession, WorkflowRunState
     from src.runtime_plugins.governed_services import execute_native_connection_operation
@@ -196,11 +216,21 @@ async def test_cross_job_read_of_a_mail_private_artifact_is_denied(accounting_db
                 await execute_native_capability(operator=env["operator"], capability_id="native_tool:read_file",
                                                 arguments={"file_path": path}, idempotency_key="x-" + path[-12:])
             assert denied.value.reason_code == "native_capability_path_denied"
-        # Retention: after the TTL the encrypted owner artifact of a Cordis read is gone.
+        # Retention (#1400): neither the age of the read nor its consent's end date purges it;
+        # the end of the login that owns it does.
         from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
         artifact = Path(env["root"]) / _artifact_path(done["inner_job_id"])
-        assert artifact.exists() and await purge_cordis_mail_results() == 0
-        assert await purge_cordis_mail_results(now=datetime.now(timezone.utc) + timedelta(hours=25)) == 1
+        from src.auth.service import revoke_session
+        from src.db.models import MailReadConsent, WorkflowRunState
+        old = datetime.now(timezone.utc) - timedelta(days=400)
+        async with env["jobs"]._session() as db:
+            await db.execute(update(WorkflowRunState).where(
+                WorkflowRunState.run_identity == done["job"]["job_id"]).values(started_at=old))
+            await db.execute(update(MailReadConsent).values(expires_at=old))
+            await db.commit()
+        assert artifact.exists() and await purge_cordis_mail_results() == 0 and artifact.exists()
+        await revoke_session(env["operator"].session_id)
+        assert await purge_cordis_mail_results() == 1
         assert not artifact.exists()
 
 
@@ -348,18 +378,19 @@ async def test_failed_reads_leave_no_plaintext_in_memory_and_are_purged_too(acco
         assert bound_adapters._handoff == {}
         [run] = await _governed(env["jobs"])
         assert run.status != "succeeded"
-        # Its encrypted owner artifact is found by the derived inner job id and purged after the TTL.
-        from datetime import datetime, timedelta, timezone
+        # Its encrypted owner artifact is found by the derived inner job id and purged when its login ends.
+        from src.auth.service import revoke_session
         from src.integrations.gmail_controls import _artifact_path
         source = json.loads(run.checkpoint_context_json)["candidate"]["arguments"]
         inner = bound_adapters.inner_job_id(run.run_identity, run.owner_principal_id, run.operator_session_id,
                                             source["connection_ref"])
         artifact = Path(env["root"]) / _artifact_path(inner)
-        assert artifact.exists()
-        assert await bound_adapters.purge_cordis_mail_results(now=datetime.now(timezone.utc) + timedelta(hours=25)) == 1
+        assert artifact.exists() and await bound_adapters.purge_cordis_mail_results() == 0
+        await revoke_session(run.operator_session_id)
+        assert await bound_adapters.purge_cordis_mail_results() == 1
         assert not artifact.exists()
         # Purged once: the next sweep has nothing to do.
-        assert await bound_adapters.purge_cordis_mail_results(now=datetime.now(timezone.utc) + timedelta(hours=26)) == 0
+        assert await bound_adapters.purge_cordis_mail_results() == 0
 
 
 async def _approval_status(env, job_id):
@@ -485,7 +516,7 @@ async def test_a_failure_after_the_send_once_intent_is_in_doubt(accounting_db, r
             expected[1], "native_governed_host_unavailable"}
 
 
-async def test_the_retention_job_purges_aged_reads_and_expires_handoffs(accounting_db, real_auth, monkeypatch):  # noqa: F811
+async def test_the_retention_job_purges_reads_without_consent_and_expires_handoffs(accounting_db, real_auth, monkeypatch):  # noqa: F811
     import time
     from src.db.models import WorkflowRunState
     from src.integrations.gmail_controls import _artifact_path
@@ -499,11 +530,20 @@ async def test_the_retention_job_purges_aged_reads_and_expires_handoffs(accounti
                  for key in ("retention-old", "retention-new")]
         artifacts = [Path(env["root"]) / _artifact_path(done["inner_job_id"]) for done in reads]
         assert all(path.exists() for path in artifacts)
-        # Only the older read is past its 24 h retention.
+        # Both reads are old, which alone purges nothing (#1400); only the first one's consent is gone.
         async with env["jobs"]._session() as db:
-            await db.execute(update(WorkflowRunState).where(WorkflowRunState.run_identity == reads[0]["job"]["job_id"])
-                             .values(started_at=datetime.now(timezone.utc) - timedelta(hours=25)))
+            await db.execute(update(WorkflowRunState).where(
+                WorkflowRunState.run_identity.in_([done["job"]["job_id"] for done in reads]))
+                .values(started_at=datetime.now(timezone.utc) - timedelta(days=400)))
             await db.commit()
+        read_context = bound_adapters.read_context
+
+        def with_first_consent_gone(run):
+            context = read_context(run)
+            if run.run_identity == reads[0]["job"]["job_id"]:
+                context["candidate"]["arguments"]["mail_consent_id"] = "gone"
+            return context
+        monkeypatch.setattr(bound_adapters, "read_context", with_first_consent_gone)
         bound_adapters._handoff["stale-handoff"] = (time.monotonic() - bound_adapters.HANDOFF_TTL_SECONDS - 1, {"x": 1})
         bound_adapters._handoff["fresh-handoff"] = (time.monotonic(), {"x": 2})
         try:

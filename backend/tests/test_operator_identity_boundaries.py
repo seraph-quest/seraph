@@ -241,7 +241,7 @@ async def test_connection_cannot_adopt_global_or_foreign_vault_key(client,app,mo
     await vault_repository.store('global-provider-secret','PRIVATE')
     await vault_repository.store('current-connection-secret','PRIVATE',owner_principal_id=first['principal_id'])
     service=GitHubFollowthroughService()
-    consent=GitHubConsentRequest(acknowledged=True,duration_seconds=60,actions=['github_issue_write'])
+    consent=GitHubConsentRequest(acknowledged=True,actions=['github_issue_write'])
     with pytest.raises(GitHubFollowthroughError,match='credential_not_configured'):
         await service.put_connection(owner_principal_id=first['principal_id'],owner_session_id=first['session_id'],repository='example/repository',vault_key='global-provider-secret',mode=CONNECTION_MODE_ACTIVE,expected_revision=0,consent=consent)
     async with AsyncClient(transport=ASGITransport(app=app),base_url='http://test') as outsider:

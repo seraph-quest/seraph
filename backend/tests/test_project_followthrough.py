@@ -62,7 +62,7 @@ async def _issue_task(factory, owner, service, literal, monkeypatch, github, sta
     adapter = GitHubFollowthroughService(resolver=resolver, transport=httpx.MockTransport(github.handler))
     connection = await adapter.put_connection(owner_principal_id=owner.principal_id,
         owner_session_id=owner.session_id, repository=REPOSITORY, vault_key="project-fixture", mode="active",
-        expected_revision=0, consent=GitHubConsentRequest(acknowledged=True, duration_seconds=900,
+        expected_revision=0, consent=GitHubConsentRequest(acknowledged=True,
             actions=sorted(PUBLICATION_ACTIONS | {"github_comment_write"})))
     source = ProjectSourceService(adapter=adapter, clock=lambda: datetime(2026, 10, 16, tzinfo=timezone.utc))
     synced = await source.sync(owner_principal_id=owner.principal_id, owner_session_id=owner.session_id,
@@ -164,7 +164,7 @@ async def test_changed_source_repository_branch_or_patch_invalidates_the_publica
         await case["adapter"].put_connection(owner_principal_id=owner.principal_id, owner_session_id=owner.session_id,
             repository="acme/other", vault_key="project-fixture", mode="active",
             expected_revision=connection["revision"], consent=GitHubConsentRequest(acknowledged=True,
-                duration_seconds=900, actions=sorted(PUBLICATION_ACTIONS)))
+                actions=sorted(PUBLICATION_ACTIONS)))
         code = None
     elif change == "branch":
         repository = flow["repository"]

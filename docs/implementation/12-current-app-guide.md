@@ -717,8 +717,9 @@ receipt that never relaxes anything) reaches the Python caller once, in memory.
 Gmail's only plaintext at rest is the owner's existing encrypted control
 artifact under `artifacts/mail/private/`, which no Cordis capability can read;
 for Cordis-originated reads, whatever their outcome (the owner job id is derived
-from the governed run), it is deleted when the consent is revoked or expires, or
-after 24 hours: in the revoke route, at each adapter admission (this owner), at
+from the governed run), it is deleted when the consent is revoked, when Gmail is
+disconnected or when the login that owns it has ended, never because of its age
+(#1400): in the revoke route, at each adapter admission (this owner), at
 startup and every 15 minutes (`cordis_mail_retention`), each purge audited as
 `cordis_adapter_result_purged`. The sweep selects only terminal Cordis Gmail reads
 with no purge audit and pages through all of them, so newer runs never starve an
@@ -5744,7 +5745,7 @@ operator explicitly selects another backend.
 
 The bounded tested-publication profile implements the accepted
 [tested repair publication](./decisions/009-tested-repository-publication.md)
-and [finite GitHub consent](./decisions/011-finite-github-connection-consent.md)
+and [GitHub connection consent](./decisions/011-finite-github-connection-consent.md)
 targets. Its selected `repo-python-pytest-publication-v1` profile reports the
 recorded successful preflight from `ok=true`; a `ready` label alone cannot
 establish that proof. Preparation does not approve local host execution, and
@@ -7838,4 +7839,4 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
-In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant a finite read window, and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation/expiry, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.

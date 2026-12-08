@@ -83,7 +83,7 @@ async def _prepare_actual_github_task(client, async_db, setup_workspace, monkeyp
     # A configured credential and test external grant do not confer connection
     # consent. Explicitly review only the finite issue-write fixture action.
     connection = await client.put("/api/capabilities/github/connection", json={"repository": "example/repo", "vault_key": "attention-github", "mode": "active", "expected_revision": 0,
-        "consent": {"acknowledged": True, "duration_seconds": 900, "actions": ["github_issue_write"]}})
+        "consent": {"acknowledged": True, "actions": ["github_issue_write"]}})
     assert connection.status_code == 200, connection.text
     typed = {"schema_version": 1, "capability_id": "work.github-followthrough.v1", "input": {"dossier_artifact_id": packet.dossier_artifact_id, "dossier_sha256": packet.dossier_sha256, "connection_revision": connection.json()["revision"], "action": "create_issue", "title": "Attention verified follow-through", "body": "A bounded source-backed follow-through."}}
     content = json.dumps(typed, sort_keys=True, separators=(",", ":"))

@@ -302,7 +302,7 @@ async def test_forgejo_prepare_and_execute_are_refused_inside_their_admitting_wr
         assert (await client.put(base + "/connection", json={"vault_key": "forgejo-input",
                                                              "expected_revision": 0})).status_code == 200
         assert (await client.put(base + "/connection/read-consent", json={
-            "expected_revision": 1, "duration_seconds": 900, "read_ack": True})).status_code == 200
+            "expected_revision": 1, "read_ack": True})).status_code == 200
         body = {"operation": "provision", "fields": {}, "request_key": str(uuid.uuid4()), "goal_id": goal["id"],
                 "goal_revision": goal["revision"], "expected_revision": 1}
 

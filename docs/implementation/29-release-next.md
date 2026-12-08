@@ -79,12 +79,12 @@ rest of its changes.
   was answered. The duplicate is now refused and the original runs.
 - **Blocked mail and meeting drafts show the exact fix**
   ([#1144](https://github.com/seraph-quest/seraph/issues/1144)). The Board card
-  names what to do, and Retry works; before, the server refused it. The
-  second attempt also starts now; before, the first attempt's run blocked it. A
-  draft that is one step of a procedure cannot be retried on its own, and its card
-  says to run the procedure again. Settings shows
-  whether drafts run on Cordis or the legacy path. Drafts and scheduled guardian
-  work now refuse to run on a Cordis build that boot did not record.
+  names what to do. Retry works on a blocked mail draft: before, the server
+  refused it, and the first attempt's run would have blocked the second. A draft
+  that is one step of a procedure cannot be retried on its own, and its card says
+  to run the procedure again. Settings shows whether drafts run on Cordis or the
+  legacy path. Drafts and scheduled guardian work now refuse to run on a Cordis
+  build that boot did not record.
 - **An old repair consent that names no exact NEAR request says so**
   ([#1195](https://github.com/seraph-quest/seraph/issues/1195)), and says to
   create a new repair task, instead of reporting a key conflict.

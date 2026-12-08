@@ -3613,7 +3613,7 @@ class WorkBoardDispatcher:
         """Close the root of a refused Board draft so its retry can be admitted (#1144).
 
         A blocked or failed root stays outstanding and holds the Goal's slot, so the
-        next attempt would be denied. A mail or meeting draft makes no external
+        next attempt would be denied. A mail draft makes no external
         change: a refused root, or one whose worker died, is cancelled when its
         ledger has nothing unresolved, keeping its code. A refused draft whose root
         is in any other state is not proven closed, so its retry is refused.
@@ -3623,7 +3623,7 @@ class WorkBoardDispatcher:
             task = await self.repository.get_task(db, owner, task_id)
             refused = task.block_reason in BOARD_WORKER_REFUSALS
             if (task.status is not WorkBoardStatus.blocked
-                    or _text(task.capability_id) not in {"work.mail-reply-draft.v1", "calendar.meeting-prep.v1"}
+                    or _text(task.capability_id) != "work.mail-reply-draft.v1"
                     or task.idempotency_scope in {"communication-source", PROCEDURE_LEAF_SCOPE}
                     or not (refused or task.block_kind == "transient")):
                 return

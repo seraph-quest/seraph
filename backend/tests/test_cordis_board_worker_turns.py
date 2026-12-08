@@ -332,18 +332,12 @@ async def test_a_refused_procedure_step_is_never_retried_outside_its_procedure(a
     assert kept.status == "blocked"
 
 
-async def _retry(async_db, task, refused_root, operator=None):
+async def _retry(async_db, task, refused_root):
     """The operator's real Retry action, then the dispatcher's second attempt."""
     from src.api import work_board as board_api
     from src.work_board.contracts import WorkBoardActionRequest
     from src.work_board.dispatcher import _parse_typed_input
-    if operator is None:
-        request = mail._request({})
-    else:
-        from starlette.requests import Request
-        request = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "query_string": b""})
-        request.state.operator = operator
-    await board_api.action_work_board_task(request, task.task_id, WorkBoardActionRequest(
+    await board_api.action_work_board_task(mail._request({}), task.task_id, WorkBoardActionRequest(
         action="retry", expected_revision=task.task_revision))
     repository = WorkBoardRepository()
     owner = WorkBoardOwner(principal_id=task.owner_principal_id, session_id=task.owner_session_id)
@@ -595,34 +589,3 @@ async def test_meeting_prep_runs_todays_journey_through_one_worker_turn(accounti
     assert root.status == "succeeded"
     assert turn.status == "succeeded" and turn.parent_job_id == root.run_identity
     assert json.loads(turn.declared_authority_json)["preset_id"] == "worker.meeting_prep"
-
-
-async def test_a_meeting_prep_retry_after_a_stopped_host_runs_once(accounting_db, monkeypatch):  # noqa: F811
-    """Calendar drafts take the same Retry as mail drafts (#1144)."""
-    import tests.test_near_tee_vertical_journeys as journeys
-    operators, signed_in = [], journeys.operator_owner
-
-    async def recorded(*args, **kwargs):
-        operator, owner = await signed_in(*args, **kwargs)
-        operators.append(operator)
-        return operator, owner
-    monkeypatch.setattr(journeys, "operator_owner", recorded)
-    sessions, jobs, near, task_id, claim, typed_input, dispatcher, calendar_reads = await journeys._calendar_world(
-        accounting_db, monkeypatch, key="calendar-cordis-retry")
-    async with research_host(durable_job_repository) as host:
-        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
-        await cutover(host, PRESETS_DOMAIN)
-        await cutover(host, BOARD_WORKERS_DOMAIN)
-        await host.stop()
-        await dispatcher._admit_execute_direct(claim, typed_input, runtime_seconds=120)
-        task = await journeys._task(sessions, task_id)
-        assert (task.status, task.block_reason) == (WorkBoardStatus.blocked, RUNTIME_UNAVAILABLE)
-        assert calendar_reads == []
-        async with sessions() as db:
-            root = await db.scalar(select(WorkflowRunState).where(
-                WorkflowRunState.job_kind == "calendar_meeting_prep"))
-        assert await host.start(), host.snapshot()
-        result, task, refused = await _retry(sessions, task, root, operators[0])
-    assert result["completed"] is True, (result, task.block_reason)
-    assert (task.status, refused.status) == (WorkBoardStatus.done, "cancelled")
-    journeys.assert_calendar_on_near(near, calendar_reads, await jobs.inference_accounting_snapshot())

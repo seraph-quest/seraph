@@ -416,19 +416,20 @@ OWNERS = (*OWNERS,
     # after the adapter gate and every capability seam attached.
     *_owned("seraph.observer.v1", "seraph-edge", {
            "src.observer.sources.calendar_source:gather_calendar": "thread",
-           "src.observer.manager:ContextManager.refresh": "background_task",
+           "src.observer.manager:ContextManager._start_bundle_delivery": "background_task",
            f"{_LS}context_manager.refresh]": "lifespan_step"}),
     # Owned, deliberately NOT gated (#1360):
     # * the lifespan's context-manager mode-loading steps restore the operator's
-    #   persisted interruption, capture, tool, MCP and approval policy; skipping
-    #   them on a blocked domain would silently widen tool/MCP policy to "full"
-    #   and approvals to "high_risk" (fail open), so they always run;
+    #   persisted interruption, capture, tool, MCP and approval policy, or the
+    #   strictest one if it cannot be read; skipping them on a blocked domain
+    #   would silently widen tool/MCP policy to "full" (fail open), so they
+    #   always run;
     # * the screen retention job only deletes data that already exists
     #   (observations past retention, capture files past age or size): deleting
     #   data never depends on a plugin. Its receipt names the domain's block.
     *_owned("seraph.observer.v1", "seraph-edge", {
-           **{f"{prefix}context_manager.update_{mode}_mode]": "lifespan_step" for prefix in (_LS, _MO)
-              for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")},
+           **{f"{prefix}context_manager.{step}]": "lifespan_step" for prefix in (_LS, _MO)
+              for step in ("use_saved_modes", "use_strictest_modes")},
            f"{_JOB}screen_cleanup]": "scheduler_job",
            "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
     *_owned("seraph.channels.v1", "seraph-channels", {"src.api.telegram:router": "router"}),

@@ -5,6 +5,8 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+from src.utils.clock import get_clock
+
 logger = logging.getLogger(__name__)
 
 # Apps that indicate focused/deep work when in the foreground
@@ -28,6 +30,20 @@ def _get_deep_work_apps() -> tuple[str, ...]:
     except Exception:
         pass
     return _DEFAULT_DEEP_WORK_APPS
+
+
+def is_deep_work_window(active_window: Optional[str]) -> bool:
+    """Whether the window in front belongs to an app for focused work."""
+    return bool(active_window) and any(app in active_window.lower() for app in _get_deep_work_apps())
+
+
+# The user counts as away once their last activity is older than this.
+_AWAY_AFTER = timedelta(minutes=30)
+
+
+def is_recent_activity(last_activity: Optional[datetime]) -> bool:
+    """Whether the user is known to have been active recently enough to be present."""
+    return last_activity is not None and get_clock().now(timezone.utc) - last_activity <= _AWAY_AFTER
 
 
 # ─── Enums ────────────────────────────────────────────────
@@ -54,7 +70,7 @@ class DeliveryDecision(str, enum.Enum):
 
 
 # States where messages should be blocked (queued or dropped)
-_BLOCKED_STATES = {UserState.deep_work, UserState.in_meeting, UserState.away}
+BLOCKED_STATES = {UserState.deep_work, UserState.in_meeting, UserState.away}
 
 # States considered "unblocked" for transition detection
 _UNBLOCKED_STATES = {UserState.available, UserState.transitioning}
@@ -74,11 +90,15 @@ class UserStateMachine:
     ) -> str:
         """Derive user state from context signals.
 
+        ``last_interaction`` is the last thing the user did: a message to Seraph or input at the desktop.
+        Only that ends ``away``; time passing, a refresh or the end of a calendar event does not.
+
         Priority order:
         1. Calendar focus block (event contains "focus" or "deep work")
         2. In meeting (any current calendar event)
-        3. Transition detection (previous was blocked, now unblocking)
-        4. Away (no interaction for 30+ minutes)
+        2.5 Deep work (an IDE or terminal is in front, and the user has not left it idle)
+        3. Away (no activity for 30+ minutes, or a blocked state ended and none is known)
+        4. Transition detection (previous was blocked, the user is active)
         5. Winding down (evening hours)
         6. Available (default)
         """
@@ -93,20 +113,18 @@ class UserStateMachine:
             return UserState.in_meeting
 
         # 2.5 Active window — IDE/terminal detected → deep work (if no calendar event)
-        if active_window and not current_event:
-            app_lower = active_window.lower()
-            if any(ide in app_lower for ide in _get_deep_work_apps()):
-                return UserState.deep_work
+        idle = last_interaction is not None and not is_recent_activity(last_interaction)
+        if is_deep_work_window(active_window) and not idle:
+            return UserState.deep_work
 
-        # 3. Transition detection — previous state was blocked, now cleared
-        if previous_state in {s.value for s in _BLOCKED_STATES} and not current_event:
+        # 3. Away — before the transition, so that a blocked state never ends without the user
+        was_blocked = previous_state in {s.value for s in BLOCKED_STATES}
+        if idle or (was_blocked and last_interaction is None):
+            return UserState.away
+
+        # 4. Transition detection — previous state was blocked, now cleared
+        if was_blocked:
             return UserState.transitioning
-
-        # 4. Away — no interaction for 30+ minutes
-        if last_interaction:
-            delta = datetime.now(timezone.utc) - last_interaction
-            if delta > timedelta(minutes=30):
-                return UserState.away
 
         # 5. Winding down — evening/night
         if time_of_day in ("evening", "night"):
@@ -137,7 +155,7 @@ class UserStateMachine:
             return DeliveryDecision.deliver
 
         # Blocked states → queue
-        if user_state in {s.value for s in _BLOCKED_STATES}:
+        if user_state in {s.value for s in BLOCKED_STATES}:
             return DeliveryDecision.queue
 
         # Focus mode blocks everything except urgent/scheduled (handled above)

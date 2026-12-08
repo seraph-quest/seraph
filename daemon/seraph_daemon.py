@@ -291,8 +291,8 @@ def get_window_title() -> str | None:
         return None
 
 
-def get_idle_seconds() -> float:
-    """Return seconds since last user input event (mouse/keyboard).
+def get_idle_seconds() -> float | None:
+    """Return seconds since last user input event (mouse/keyboard), or ``None`` if that cannot be read.
 
     Uses Quartz Event Services — no special permission required.
     """
@@ -305,7 +305,12 @@ def get_idle_seconds() -> float:
         )
     except Exception:
         logger.debug("Quartz idle check failed", exc_info=True)
-        return 0.0
+        return None
+
+
+def _presence(idle_secs: float | None) -> dict:
+    """What a context post says about the user: without an idle reading, a window is no sign of them."""
+    return {"user_present": False} if idle_secs is None else {}
 
 
 def format_active_window(app_name: str | None, window_title: str | None) -> str | None:
@@ -945,6 +950,10 @@ class ContextPoster:
 # ─── Main loop ────────────────────────────────────────────
 
 
+# Well below the 30 minutes after which the backend counts the user as away.
+_PRESENCE_REPEAT_SECONDS = 600
+
+
 async def poll_loop(
     url: str,
     interval: float,
@@ -960,7 +969,9 @@ async def poll_loop(
     each context switch. Blocked apps are never screenshotted.
     """
     last_posted: str | None = None
+    last_posted_at = 0.0
     was_idle = False
+    idle_check_failed = False
     shown_notification_ids: set[str] = set()
     daemon_worker_id = worker_id or DAEMON_WORKER_ID
     if context_poster is None:
@@ -1045,7 +1056,10 @@ async def poll_loop(
 
                 # Check idle state
                 idle_secs = get_idle_seconds()
-                is_idle = idle_secs > idle_timeout
+                if idle_secs is None and not idle_check_failed:
+                    logger.warning("Cannot check for keyboard or mouse input: Seraph does not know when you are here")
+                idle_check_failed = idle_secs is None
+                is_idle = idle_secs is not None and idle_secs > idle_timeout
 
                 if is_idle:
                     if not was_idle:
@@ -1092,6 +1106,15 @@ async def poll_loop(
                         window_title=window_title,
                         last_poll_at=poll_at,
                     )
+                    # The backend takes a silent daemon for an absent user, so say that they are still
+                    # (or again) here. A failed idle check shows nothing about them.
+                    repeat_after = min(idle_timeout, _PRESENCE_REPEAT_SECONDS)
+                    if idle_secs is not None and time.time() - last_posted_at >= repeat_after:
+                        try:
+                            await context_poster.post(client, {"active_window": active_window})
+                            last_posted_at = time.time()
+                        except httpx.HTTPError as exc:
+                            logger.debug("HTTP error posting context: %s", exc)
                     await asyncio.sleep(interval)
                     continue
 
@@ -1240,6 +1263,7 @@ async def poll_loop(
                 # Post to backend
                 try:
                     payload: dict = {
+                        **_presence(idle_secs),
                         "active_window": active_window,
                     }
                     context_observation = _context_observation_payload(observation, upload_result)
@@ -1288,7 +1312,7 @@ async def poll_loop(
                     _write_daemon_status(
                         **status_update
                     )
-                    last_posted = active_window
+                    last_posted, last_posted_at = active_window, time.time()
                 except httpx.ConnectError:
                     logger.warning("Backend not reachable at %s — will retry", url)
                 except httpx.HTTPError as exc:
@@ -1347,7 +1371,7 @@ async def periodic_capture_loop(
 
                 # Skip if user is idle
                 idle_secs = get_idle_seconds()
-                if idle_secs > idle_timeout:
+                if idle_secs is not None and idle_secs > idle_timeout:
                     await asyncio.sleep(check_interval)
                     continue
 
@@ -1406,6 +1430,7 @@ async def periodic_capture_loop(
                     await context_poster.post(
                         client,
                         {
+                            **_presence(idle_secs),
                             "active_window": active_window,
                             "observation": observation,
                             "switch_timestamp": now,
@@ -1519,6 +1544,7 @@ async def periodic_capture_loop(
                 # Post to backend
                 try:
                     payload: dict = {
+                        **_presence(idle_secs),
                         "active_window": active_window,
                         "switch_timestamp": now,
                     }

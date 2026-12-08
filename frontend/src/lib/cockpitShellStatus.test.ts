@@ -8,6 +8,7 @@ import {
   deriveConnectionItem,
   deriveContextItem,
   deriveDesktopItem,
+  derivePolicyItem,
   deriveVersionItem,
   summarizeShellStatus,
   type ShellRuntimeStatus,
@@ -216,5 +217,13 @@ describe("expected configuration vs faults", () => {
       expect(item.tone).not.toBe("ok");
       expect(item.reason, item.id).toBeTruthy();
     }
+  });
+});
+
+describe("derivePolicyItem", () => {
+  it("warns with the backend's reason while the strictest modes stand in for the saved ones", () => {
+    const item = derivePolicyItem("safe", "disabled", "high_risk", "Your saved settings could not be read.");
+    expect(item).toMatchObject({ tone: "warning", reason: "Your saved settings could not be read." });
+    expect(derivePolicyItem("safe", "disabled", "high_risk")).toMatchObject({ tone: "ok", reason: null });
   });
 });

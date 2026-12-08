@@ -151,6 +151,38 @@ rest of its changes.
   it leaves out on purpose as a fault. They are now delivered under your usual
   interruption mode, attention budget and quiet states, so you may see more of
   them. A calendar that cannot be read no longer holds them back either.
+- **Changed modes apply from the next chat turn, and the strategist sees your goals.**
+  A change to the approval, interruption, tool, MCP or capture mode could be
+  missed by a login that already had its own observer context, or lost when it
+  was made during a context refresh. Chat could then keep running without
+  approvals after you turned them on. A turn that is already running keeps the
+  modes it started with. The scheduled strategist, which decides on
+  proactive messages, was refused your active goals by mistake; it now reads them.
+- **Unreadable settings no longer loosen your modes.** If Seraph could not read
+  your saved settings when it started, it ran with the defaults: all tools and
+  full MCP access. It now uses the strictest modes instead (safe tools, MCP off,
+  approval for risky actions, focus, no periodic screenshots) and says why in
+  Settings, and in the status bar for tools and approvals. Your saved modes come back by themselves as soon as the
+  settings can be read, unless you changed them meanwhile. A new install keeps the
+  normal defaults.
+- **Focus mode also holds queued messages.** Messages queued during a meeting
+  were sent when it ended even in focus mode. They now wait until focus ends, you
+  are free and a cockpit or the desktop daemon is connected. Messages still
+  waiting at a restart go out the same way. They do not expire while focus holds them: their
+  24 hours start again when focus ends.
+- **Held messages no longer go out while you are away.** After 30 idle minutes
+  Seraph switched back and forth between "away" and "free", so held messages could
+  be sent at night. You now stay away until you write in the cockpit, decide
+  an approval, change a goal or a mode there, or use the computer the desktop daemon
+  runs on. A restart, the end of a calendar event or a Telegram message does not count
+  as coming back. Held messages do not expire while you are away or in a meeting.
+  The daemon now also reports that you are there when you stay in one window or return
+  to it. **Restart the daemon after the update to get this.** Scheduled messages, the
+  strategist's own suggestions, urgent messages and those for which Seraph has learned
+  that you prefer desktop notifications are not held: they can still arrive at any time.
+- **Held calendar alerts now reach the cockpit.** Messages of Seraph's own checks that
+  were held could only go out through the desktop daemon. Held goal states no longer
+  show up as empty lines.
 
 ## Fixes
 

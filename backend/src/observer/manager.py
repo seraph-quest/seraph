@@ -9,7 +9,9 @@ from typing import Awaitable, Callable
 from src.audit.runtime import log_background_task_event
 from src.observer.context import SOURCE_LEFT_OUT, CurrentContext
 from src.observer.salience import derive_observer_assessment
-from src.observer.user_state import UserState, user_state_machine
+from src.observer.user_state import (
+    InterruptionMode, UserState, is_deep_work_window, is_recent_activity, user_state_machine,
+)
 from src.utils.background import track_task
 from src.utils.clock import get_clock
 
@@ -142,12 +144,43 @@ def _observer_inactive(context: CurrentContext, reason: str) -> CurrentContext:
     )
 
 
+# Set by the operator, the daemon or delivery, not observed by a refresh. ``ContextManager._context``
+# is their only source: every other snapshot takes them from there when it is read or stored.
+_SHARED_FIELDS = (
+    "approval_mode", "tool_policy_mode", "mcp_policy_mode", "capture_mode", "interruption_mode",
+    "attention_budget_remaining", "attention_budget_last_reset", "last_interaction",
+    "active_window", "screen_context", "last_daemon_post",
+    "last_native_notification_at", "last_native_notification_title", "last_native_notification_outcome",
+)
+
+
+# In force for every mode whose saved value could not be read at startup. ``on_switch`` is the
+# capture mode without periodic screenshots.
+_STRICTEST_MODES = {
+    "tool_policy_mode": "safe", "mcp_policy_mode": "disabled", "approval_mode": "high_risk",
+    "interruption_mode": "focus", "capture_mode": "on_switch",
+}
+UNREAD_MODE_REASON = (
+    "Your saved settings could not be read when Seraph started, so the strictest value is used for now. "
+    "Your saved choice comes back by itself once the settings can be read."
+)
+
+
 class ContextManager:
     def __init__(self) -> None:
         self._context = CurrentContext()
         self._scoped_contexts: dict[tuple[str, ...], CurrentContext] = {}
         self._lock = asyncio.Lock()
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
+        self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
+        self.broadcast_insight_ids: set[str] = set()  # sent, but not yet deleted from the queue
+        self._last_desktop_input: datetime | None = None  # when the daemon last saw the user at the desktop
+        self._release_due = False  # held messages still have to go out
+        self._release_tried: tuple[int, bool] | None = None  # the connections at the last try
+        self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
+
+    def _with_shared_fields(self, context: CurrentContext) -> CurrentContext:
+        return replace(context, **{name: getattr(self._context, name) for name in _SHARED_FIELDS})
 
     @staticmethod
     def _scope_key(
@@ -164,7 +197,10 @@ class ContextManager:
         if owner is not None or session is not None:
             return ("invalid",)
         if service is not None:
-            return ("service", service)
+            from src.observer.sources.goal_source import is_scheduled_strategist
+
+            # That snapshot holds every owner's goals, so naming the service is not enough to reach it.
+            return ("service", service) if is_scheduled_strategist(service) else ("invalid",)
         return None
 
     def get_context(
@@ -192,7 +228,10 @@ class ContextManager:
         else:
             scoped = self._scoped_contexts.get(key)
             if scoped is not None:
-                context = scoped
+                context = self._with_shared_fields(scoped)
+                if (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
+                    # Still blocked when stored: the shared screen content stays out.
+                    context = _observer_inactive(context, context.data_quality_reason)
             else:
                 # A scoped refresh may not have completed yet. Preserve harmless
                 # operator state, but never carry an unrelated goal summary forward.
@@ -285,7 +324,11 @@ class ContextManager:
                     owner_session_id=owner_session_id,
                     service_id=service_id,
                 )
-                old = self._scoped_contexts.get(scope_key, self._context) if scope_key else self._context
+                # Only a refresh replaces ``_context`` and this one holds the lock, so ``shared`` stays
+                # the object the setters change while this refresh awaits.
+                shared = self._context
+                old = self._scoped_contexts.get(scope_key) if scope_key else None
+                old = shared if old is None else self._with_shared_fields(old)
 
                 active_sources = _active_observer_definitions()
                 source_results: dict[str, dict] = {}
@@ -355,15 +398,23 @@ class ContextManager:
                     previous_state=old.user_state,
                     time_of_day=time_data.get("time_of_day", "unknown"),
                     is_working_hours=time_data.get("is_working_hours", False),
-                    last_interaction=old.last_interaction,
-                    active_window=old.active_window,
+                    last_interaction=self._last_activity(),
+                    active_window=shared.active_window,
                 )
 
+                if scope_key is None and old.user_state in _BLOCKED_STATES and new_user_state not in _BLOCKED_STATES:
+                    # While the state is still blocked, so no reader drops what expired meanwhile.
+                    try:
+                        from src.observer.insight_queue import insight_queue
+
+                        await insight_queue.restart_expiry(only_expired=True)
+                    except Exception:
+                        logger.warning("Held messages could not be renewed; trying again later", exc_info=True)
+                        new_user_state = old.user_state
+
                 # Check for daily budget reset
-                budget = old.attention_budget_remaining
-                last_reset = old.attention_budget_last_reset
-                budget, last_reset = self._maybe_reset_budget(
-                    old.interruption_mode, budget, last_reset,
+                shared.attention_budget_remaining, shared.attention_budget_last_reset = self._maybe_reset_budget(
+                    shared.interruption_mode, shared.attention_budget_remaining, shared.attention_budget_last_reset,
                 )
 
                 assessment = derive_observer_assessment(
@@ -371,12 +422,12 @@ class ContextManager:
                     upcoming_events=calendar_data.get("upcoming_events", []),
                     recent_git_activity=git_data.get("recent_git_activity"),
                     active_goals_summary=goal_data.get("active_goals_summary", ""),
-                    active_window=old.active_window,
-                    screen_context=old.screen_context,
+                    active_window=shared.active_window,
+                    screen_context=shared.screen_context,
                     data_quality="good" if only_calendar_unavailable else data_quality,
                     user_state=new_user_state,
-                    interruption_mode=old.interruption_mode,
-                    attention_budget_remaining=budget,
+                    interruption_mode=shared.interruption_mode,
+                    attention_budget_remaining=shared.attention_budget_remaining,
                 )
                 try:
                     from src.observer.screen_repository import screen_observation_repo
@@ -387,7 +438,7 @@ class ContextManager:
                     logger.debug("Failed to load active project during observer refresh", exc_info=True)
                     active_project = old.active_project
 
-                new_context = CurrentContext(
+                new_context = self._with_shared_fields(CurrentContext(
                     time_of_day=time_data.get("time_of_day", "unknown"),
                     day_of_week=time_data.get("day_of_week", "unknown"),
                     is_working_hours=time_data.get("is_working_hours", False),
@@ -396,24 +447,9 @@ class ContextManager:
                     recent_git_activity=git_data.get("recent_git_activity"),
                     active_goals_summary=goal_data.get("active_goals_summary", ""),
                     active_project=active_project,
-                    # Preserve externally-managed fields from old context
-                    last_interaction=old.last_interaction,
                     user_state=new_user_state,
-                    interruption_mode=old.interruption_mode,
-                    attention_budget_remaining=budget,
-                    active_window=old.active_window,
-                    screen_context=old.screen_context,
-                    last_daemon_post=old.last_daemon_post,
-                    last_native_notification_at=old.last_native_notification_at,
-                    last_native_notification_title=old.last_native_notification_title,
-                    last_native_notification_outcome=old.last_native_notification_outcome,
-                    capture_mode=old.capture_mode,
-                    tool_policy_mode=old.tool_policy_mode,
-                    mcp_policy_mode=old.mcp_policy_mode,
-                    approval_mode=old.approval_mode,
                     # Phase 3.3 tracking
                     previous_user_state=old.user_state,
-                    attention_budget_last_reset=last_reset,
                     data_quality=data_quality,
                     data_quality_reason=None if data_quality == "good" else ",".join(quality_reasons) or None,
                     only_calendar_unavailable=only_calendar_unavailable,
@@ -421,7 +457,7 @@ class ContextManager:
                     salience_level=assessment.salience_level,
                     salience_reason=assessment.salience_reason,
                     interruption_cost=assessment.interruption_cost,
-                )
+                ))
                 observer_transition_count = 0
                 # #1360 review B2: the first admitted refresh after a block compares against the
                 # neutral snapshot, so every difference is the block itself, not an observed change.
@@ -430,30 +466,37 @@ class ContextManager:
                     try:
                         from src.memory.observer_episodes import record_observer_transition_episodes
 
+                        # Every owner can recall these episodes, so a scope's goals stay out of them.
+                        hidden = {"active_goals_summary": ""} if scope_key else {}
                         observer_transition_count = await record_observer_transition_episodes(
-                            old_context=old,
-                            new_context=new_context,
+                            old_context=replace(old, **hidden),
+                            new_context=replace(new_context, **hidden),
                             active_project=active_project,
                         )
                     except Exception:
                         logger.debug("Failed to persist observer transition episodes", exc_info=True)
 
-                triggered_bundle_delivery = False
+                # Again, with no await before the store: a change made since is never overwritten.
+                new_context = self._with_shared_fields(new_context)
+                if scope_key:
+                    self._scoped_contexts[scope_key] = new_context
+                else:
+                    self._context = new_context
 
-                # Detect blocked → unblocked transition and deliver queued bundle
-                if (
+                # Detect blocked → unblocked transition and deliver queued bundle. Decided in the same step
+                # as the store: focus that ends later sees the new state and delivers by itself.
+                triggered_bundle_delivery = (
                     (scope_key is None or scope_key[0] == "service")
                     and old.user_state in _BLOCKED_STATES
                     and new_user_state in _UNBLOCKED_STATES
-                ):
-                    self._transition_epoch += 1
-                    epoch = self._transition_epoch
-                    triggered_bundle_delivery = True
-                    logger.info(
-                        "State transition %s → %s (epoch=%d) — delivering queued bundle",
-                        old.user_state, new_user_state, epoch,
-                    )
-                    track_task(self._deliver_bundle(epoch), name=f"observer:deliver-bundle:{epoch}")
+                    and new_context.interruption_mode != InterruptionMode.focus.value
+                )
+                if triggered_bundle_delivery:
+                    # What cannot be sent now, with no transport connected, stays owed.
+                    self._release_due, self._release_tried = True, self._transports()
+                    self._start_bundle_delivery(f"state transition {old.user_state} → {new_user_state}")
+                elif scope_key is None:
+                    triggered_bundle_delivery = self._release_held_messages()
 
                 await log_background_task_event(
                     task_name="observer_context_refresh",
@@ -477,11 +520,9 @@ class ContextManager:
                     },
                 )
 
-                if scope_key:
-                    self._scoped_contexts[scope_key] = new_context
-                else:
-                    self._context = new_context
-                return new_context
+                await self._read_unread_modes()
+                # A scoped snapshot is a copy: a change made since the store reaches the caller too.
+                return self._with_shared_fields(new_context) if scope_key else new_context
         except Exception as exc:
             await log_background_task_event(
                 task_name="observer_context_refresh",
@@ -490,8 +531,57 @@ class ContextManager:
             )
             raise
 
+    def _last_activity(self) -> datetime | None:
+        """When the user last did something: a message or setting in Seraph, or input at the desktop."""
+        return max(filter(None, (self._context.last_interaction, self._last_desktop_input)), default=None)
+
+    def _transports(self) -> tuple[int, bool] | None:
+        """The connections a message can go out on, or ``None`` without any."""
+        from src.scheduler.connection_manager import ws_manager
+
+        transports = (ws_manager.connects if ws_manager.active_count else 0, self.is_daemon_connected())
+        return transports if any(transports) else None
+
+    def release_held_messages(self) -> None:
+        """Focus is over: send what it held now, or at the first refresh that finds it possible."""
+        self._release_due, self._release_tried = True, None
+        self._release_held_messages()
+
+    def _release_held_messages(self) -> bool:
+        """Start the delivery still owed, if the user is present and free and a transport is connected.
+
+        After a try that left messages behind, only a new or lost connection starts another from here.
+        """
+        if not self._release_due:
+            return False
+        context = self.get_context()
+        transports = self._transports()
+        if transports is None:
+            self._release_tried = None
+        if (
+            context.interruption_mode == InterruptionMode.focus.value
+            or context.user_state not in _UNBLOCKED_STATES
+            # The state is from the last refresh; these are from now.
+            or not is_recent_activity(self._last_activity())
+            or is_deep_work_window(context.active_window)
+            # A blocked observer does not know whether the user is free.
+            or (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
+            or transports is None
+            or transports == self._release_tried
+        ):
+            return False
+        self._release_tried = transports
+        self._start_bundle_delivery("messages were held")
+        return True
+
+    def _start_bundle_delivery(self, cause: str) -> None:
+        self._transition_epoch += 1
+        epoch = self._transition_epoch
+        logger.info("Delivering queued bundle after %s (epoch=%d)", cause, epoch)
+        track_task(self._deliver_bundle(epoch), name=f"observer:deliver-bundle:{epoch}")
+
     async def _deliver_bundle(self, epoch: int) -> None:
-        """Background task to deliver queued bundle after state transition.
+        """Background task to deliver queued bundle after a state transition or the end of focus.
 
         Uses epoch to skip delivery if another transition happened in the meantime.
         """
@@ -508,7 +598,19 @@ class ContextManager:
             return
         try:
             from src.observer.delivery import deliver_queued_bundle
-            delivered_count = await deliver_queued_bundle()
+            from src.observer.insight_queue import insight_queue
+
+            async with self._bundle_lock:
+                # Cleared first: a release asked for while this one runs stays owed.
+                still_due, self._release_due = self._release_due, False
+                try:
+                    delivered_count = await deliver_queued_bundle()
+                    still_due = still_due and await insight_queue.count() > 0
+                except Exception:
+                    self._release_tried = None  # nothing was decided: the next refresh may try again
+                    raise
+                finally:
+                    self._release_due = self._release_due or still_due
             await log_background_task_event(
                 task_name="observer_queued_bundle_delivery",
                 outcome="succeeded",
@@ -566,18 +668,26 @@ class ContextManager:
         """Stamp the current time as last user interaction."""
         self._context.last_interaction = get_clock().now(timezone.utc)
 
-    def update_screen_context(self, active_window: str | None, screen_context: str | None) -> None:
+    def update_screen_context(
+        self, active_window: str | None, screen_context: str | None, *, user_present: bool = True,
+    ) -> None:
         """Update screen context from native daemon POST.
 
         Supports partial updates — only overwrites fields that are non-None,
         so the window loop and OCR loop don't clobber each other's data.
-        Records timestamp for daemon heartbeat tracking.
+        Records timestamp for daemon heartbeat tracking. The daemon sends a window only
+        after recent input, so a window shows that the user is at the desktop, unless the
+        daemon could not check for input and says so (``user_present=False``).
         """
         if active_window is not None:
             self._context.active_window = active_window
+            if user_present:
+                self._last_desktop_input = get_clock().now(timezone.utc)
         if screen_context is not None:
             self._context.screen_context = screen_context
         self._context.last_daemon_post = get_clock().time()
+        if active_window is not None:
+            self._release_held_messages()  # the daemon counts as connected only shortly after a post
 
     def record_native_notification(
         self,
@@ -599,30 +709,86 @@ class ContextManager:
 
     def update_capture_mode(self, mode: str) -> None:
         """Change capture mode setting."""
+        self._unread_modes.discard("capture_mode")
         self._context.capture_mode = mode
         logger.info("Capture mode set to %s", mode)
 
     def update_tool_policy_mode(self, mode: str) -> None:
         """Change the tool policy mode."""
+        self._unread_modes.discard("tool_policy_mode")
         self._context.tool_policy_mode = mode
         logger.info("Tool policy mode set to %s", mode)
 
     def update_mcp_policy_mode(self, mode: str) -> None:
         """Change the MCP tool policy mode."""
+        self._unread_modes.discard("mcp_policy_mode")
         self._context.mcp_policy_mode = mode
         logger.info("MCP policy mode set to %s", mode)
 
     def update_approval_mode(self, mode: str) -> None:
         """Change the high-risk approval mode."""
+        self._unread_modes.discard("approval_mode")
         self._context.approval_mode = mode
         logger.info("Approval mode set to %s", mode)
 
     def update_interruption_mode(self, mode: str) -> None:
-        """Change interruption mode and reset budget to mode default."""
+        """Change interruption mode and reset budget to mode default.
+
+        Focus holds queued messages. When it ends they go out at once if the user is free and
+        reachable, otherwise as soon as that is so.
+        """
+        focus = InterruptionMode.focus.value
+        focus_ended = self._context.interruption_mode == focus and mode != focus
+        self._unread_modes.discard("interruption_mode")
         self._context.interruption_mode = mode
         self._context.attention_budget_remaining = user_state_machine.get_default_budget(mode)
         self._context.attention_budget_last_reset = get_clock().now(timezone.utc)
         logger.info("Interruption mode set to %s (budget=%d)", mode, self._context.attention_budget_remaining)
+        if focus_ended:
+            self.release_held_messages()
+
+    def _wait_for_the_user(self) -> None:
+        """A start is not a return: what the last run left queued goes out at the first activity."""
+        self._context.user_state = UserState.away.value
+        self._release_due = True
+
+    def use_strictest_modes(self) -> None:
+        """Startup could not read the saved modes: never run looser than the operator may have chosen."""
+        self._wait_for_the_user()
+        self._apply_modes(_STRICTEST_MODES)
+        self._unread_modes = set(_STRICTEST_MODES)
+
+    def use_saved_modes(self, profile) -> None:
+        """Apply every mode saved in ``profile`` at startup."""
+        self._wait_for_the_user()
+        self._apply_modes({name: getattr(profile, name) for name in _STRICTEST_MODES})
+
+    async def restore_saved_modes(self, profile) -> None:
+        """Apply the saved modes startup could not read; a mode changed since then keeps the change."""
+        if "interruption_mode" in self._unread_modes and profile.interruption_mode != InterruptionMode.focus.value:
+            from src.observer.insight_queue import insight_queue
+
+            await insight_queue.restart_expiry()
+        self._apply_modes({name: getattr(profile, name) for name in tuple(self._unread_modes)})
+
+    def _apply_modes(self, modes: dict[str, str]) -> None:
+        for name, mode in modes.items():
+            if mode:
+                getattr(self, f"update_{name}")(mode)
+
+    async def _read_unread_modes(self) -> None:
+        if self._unread_modes:
+            try:
+                from src.profile.service import get_or_create_profile
+
+                await get_or_create_profile()  # restores them
+            except Exception:
+                logger.warning("The saved modes still cannot be read", exc_info=True)
+
+    async def unread_mode_notice(self, name: str) -> dict[str, str]:
+        """Read the profile again if needed; ``{"reason": ...}`` while mode ``name`` is still unread."""
+        await self._read_unread_modes()
+        return {"reason": UNREAD_MODE_REASON} if name in self._unread_modes else {}
 
 
 context_manager = ContextManager()

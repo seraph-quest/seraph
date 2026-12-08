@@ -297,7 +297,8 @@ async def test_a_scheduled_proposal_accepted_through_specify_is_not_returned_to_
     from src.work_board import triage as triage_service
     sessions, _jobs, operator, owner, task, _near = await _card_proposal_world(accounting_db, monkeypatch)
     async with sessions() as db:
-        (await db.get(WorkBoardTask, task.task_id)).idempotency_scope = "calendar-observation"
+        (await db.scalar(select(WorkBoardTask).where(
+            WorkBoardTask.task_id == task.task_id))).idempotency_scope = "calendar-observation"
         await db.commit()
     proposal = await triage_service.create_proposal(owner, task.task_id, kind="specify", operator=operator,
         request=WorkBoardProposalRequest(expected_revision=task.task_revision, idempotency_key="near-specify"))

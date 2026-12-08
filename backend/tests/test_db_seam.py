@@ -8,6 +8,7 @@ import sys
 import threading
 import warnings
 
+import aiosqlite
 import pytest
 from sqlalchemy import event, select, text
 
@@ -485,3 +486,26 @@ async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_
     ignored = [entry.split(":")[1] for entry in request.config.getini("filterwarnings")
                if entry.startswith("ignore:") and entry.endswith(":ResourceWarning")]
     assert any(re.match(pattern, message) for pattern in ignored)
+
+
+async def test_aiosqlite_still_has_the_internals_the_owned_close_uses(tmp_path):
+    """``src/db/connection.py`` depends on these private names; a driver upgrade that moves one fails here."""
+    from aiosqlite import core
+
+    connection = aiosqlite.connect(str(tmp_path / "stock.db"))
+    missing = [name for name in ("_running", "_connection", "_thread", "_tx") if name not in vars(connection)]
+    assert not missing, f"aiosqlite.Connection no longer sets {missing}; update src/db/connection.py"
+    assert connection._connection is None and connection._thread.ident is None  # no worker before the connect
+    await connection
+    raw, worker = connection._connection, connection._thread
+    assert isinstance(raw, sqlite3.Connection) and connection._running and worker.is_alive()
+    # Clearing either one refuses new queries, so nothing can queue behind the close.
+    connection._running = False
+    with pytest.raises(ValueError):
+        await within(connection.execute("SELECT 1"), what="a stopped connection refuses a query")
+    connection._running, connection._connection = True, None
+    with pytest.raises(ValueError):
+        await within(connection.execute("SELECT 1"), what="a connection without its database refuses a query")
+    # The worker runs a queued function without a future, and its sentinel result ends the thread.
+    connection._tx.put_nowait((None, lambda: (raw.close(), core._STOP_RUNNING_SENTINEL)[1]))
+    await within(asyncio.to_thread(worker.join), what="the sentinel ends the worker")

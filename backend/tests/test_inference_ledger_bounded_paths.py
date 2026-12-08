@@ -17,7 +17,7 @@ from sqlalchemy import event, select
 
 from config.settings import settings
 from tests.test_inference_accounting import accounting_db, request  # noqa: F401
-from tests.test_inference_ledger_v2 import _history_gaps, _ledger, _seed_rows, _sql
+from tests.test_inference_ledger_v2 import _assert_sealed_from_content, _history_gaps, _ledger, _seed_rows, _sql
 from tests.test_research_native_vertical import real_auth  # noqa: F401
 from src.db.models import InferenceCostReservation, WorkflowRunState
 from src.workflows import inference_ledger
@@ -26,6 +26,13 @@ from src.workflows.job_runtime import DurableJobRepository
 
 # ADR-035: the ledger fixtures drive the retained OpenRouter broker mechanics.
 pytestmark = pytest.mark.openrouter_legacy
+
+
+async def _research_vertical(*args, **kwargs):
+    # Imported here: a module-level name would collect the vertical a second time.
+    from tests.test_research_native_vertical import (
+        test_authenticated_parent_two_children_real_public_source_and_dossier as vertical)
+    await vertical(*args, **kwargs)
 
 
 @contextmanager
@@ -284,6 +291,51 @@ async def test_programme_lineage_keeps_a_prior_row_whatever_its_run_row_says(mon
 
 # --- the converted research and denial paths, end to end --------------------
 
+_UNRELATED = 200
+
+
+@contextmanager
+def _ledger_rows_returned(engine, active):
+    """Rows each SQL statement returns from the ledger table while a path is active.
+
+    Counted by SQLite itself for every statement SQLAlchemy sends, whatever
+    code sent it. The index-only digest scan is the one whole-table read a
+    bounded path may do (#1086); it uses the driver directly.
+    """
+    returned = []
+    counting = []
+
+    def after_execute(conn, _cursor, statement, parameters, _context, executemany):
+        if (counting or not active or executemany or "inference_cost_reservations" not in statement
+                or not statement.lstrip().upper().startswith(("SELECT", "WITH"))):
+            return
+        counting.append(True)
+        try:
+            count = conn.exec_driver_sql(f"SELECT count(*) FROM ({statement})", parameters).scalar()
+        finally:
+            counting.clear()
+        returned.append((count, tuple(active), statement))
+
+    event.listen(engine.sync_engine, "after_cursor_execute", after_execute)
+    try:
+        yield returned
+    finally:
+        event.remove(engine.sync_engine, "after_cursor_execute", after_execute)
+
+
+@pytest.mark.asyncio
+async def test_the_sql_row_count_sees_a_direct_whole_table_query(accounting_db):
+    """The guard below is not blind to a query no repository method makes."""
+    root, engine, factory = accounting_db
+    await _ledger(root, operations=(("op-a", "0.000020"),))
+    _seed_rows(root, _settled_fillers(0, _UNRELATED))
+    with _ledger_rows_returned(engine, ["direct"]) as returned:
+        async with factory.accounting_sessions() as db:
+            await db.execute(select(InferenceCostReservation.operation_id))
+            await db.execute(select(InferenceCostReservation).where(InferenceCostReservation.operation_id == "op-a"))
+    assert [count for count, _active, _statement in returned] == [_UNRELATED + 1, 1]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario, expected", [
     ("completed", {"fund_fixed_group", "_materialized_dossier", "original_group_binds"}),
@@ -291,23 +343,14 @@ async def test_programme_lineage_keeps_a_prior_row_whatever_its_run_row_says(mon
     ("cancel_funded_queued", {"fund_fixed_group", "finish_cancel", "original_group_binds"}),
     ("cancel_policy_denial", {"record_provider_denial_quiescence", "finish_cancel"}),
 ])
-async def test_research_and_denial_paths_never_load_the_whole_ledger(
+async def test_research_and_denial_paths_never_read_the_whole_ledger(
         accounting_db, real_auth, monkeypatch, scenario, expected):
     from src.work_board import research_control, research_readback
     from src.workflows import research_accounting, research_coordinator
-    from tests.test_research_native_vertical import (
-        test_authenticated_parent_two_children_real_public_source_and_dossier as vertical)
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle loads the whole ledger
-    active, ran, whole = [], set(), []
-
-    def watch_full_loads(name):
-        real = getattr(DurableJobRepository, name)
-
-        async def watched(self, *args, **kwargs):
-            if active:
-                whole.append((name, tuple(active)))
-            return await real(self, *args, **kwargs)
-        monkeypatch.setattr(DurableJobRepository, name, watched)
+    root, engine, _factory = accounting_db
+    _seed_after_first_settlement(root, monkeypatch)
+    active, ran = [], set()
 
     def watch_path(name, *owners):
         real = getattr(owners[0], name)
@@ -322,18 +365,59 @@ async def test_research_and_denial_paths_never_load_the_whole_ledger(
         for owner in owners:
             monkeypatch.setattr(owner, name, watched)
 
-    # The only two methods that read every request record through the ORM.
-    watch_full_loads("_accounting_rows")
-    watch_full_loads("_reseal_ledger")
     watch_path("fund_fixed_group", research_accounting, research_coordinator)
     watch_path("finish_cancel", research_control)
     watch_path("precontact_intent_reusable", research_control)
     watch_path("original_group_binds", research_readback)
     watch_path("_materialized_dossier", research_readback)
     watch_path("record_provider_denial_quiescence", DurableJobRepository)
-    if scenario == "completed":
-        await vertical(accounting_db, real_auth, monkeypatch)
-    else:
-        await vertical(accounting_db, real_auth, monkeypatch, scenario=scenario)
+    with _ledger_rows_returned(engine, active) as returned:
+        await _research_vertical(accounting_db, real_auth, monkeypatch, scenario=scenario)
     assert expected <= ran
-    assert whole == []
+    assert _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0] > _UNRELATED
+    assert returned and [item for item in returned if item[0] >= _UNRELATED] == []
+
+
+def _seed_after_first_settlement(root, monkeypatch):
+    """Grow the vertical's own ledger once its first request has settled."""
+    real = DurableJobRepository.settle_inference_cost
+    seeded = []
+
+    async def settle_then_seed(self, *args, **kwargs):
+        result = await real(self, *args, **kwargs)
+        if not seeded:
+            seeded.append(True)
+            # Last in the operator order, so the vertical's status reads still list its own requests.
+            _seed_rows(root, [{**row, "priority": -1, "sequence": 1_000_000 + index}
+                for index, row in enumerate(_settled_fillers(0, _UNRELATED))])
+        return result
+    monkeypatch.setattr(DurableJobRepository, "settle_inference_cost", settle_then_seed)
+
+
+@pytest.mark.asyncio
+async def test_research_cancel_that_changes_no_request_still_seals_its_reseal(accounting_db, real_auth, monkeypatch):
+    """Both funded requests are hidden by a state edit: cancel releases none and saves only the reseal."""
+    from src.work_board import research_control
+    monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle assumes no tampering
+    root, _engine, _factory = accounting_db
+    real = research_control.finish_cancel
+    after = []
+
+    async def hide_then_cancel(*args, **kwargs):
+        if not after:
+            hidden = _sql(root, "UPDATE inference_cost_reservations SET state = 'released' "
+                "WHERE operation_id LIKE 'remote:research:%' AND state = 'reserved' RETURNING operation_id")
+            assert len(hidden) == 2 and not _history_gaps(root)
+        before = _sql(root, "SELECT revision FROM inference_accounting_owners")[0][0]
+        result = await real(*args, **kwargs)
+        after.append(_sql(root, "SELECT revision FROM inference_accounting_owners")[0][0] - before)
+        if len(after) == 1:
+            assert [gap["reason"] for gap in _history_gaps(root)] == ["ledger_open_count_mismatch"]
+            rows = _assert_sealed_from_content(root)
+            research = [row for row in rows if row["operation_id"].startswith("remote:research:")]
+            # Nothing was released by the cancel itself: only the reseal was saved.
+            assert len(research) == 2 and all(row["state"] == "released" and row["recovery_reason"] is None for row in research)
+        return result
+    monkeypatch.setattr(research_control, "finish_cancel", hide_then_cancel)
+    await _research_vertical(accounting_db, real_auth, monkeypatch, scenario="cancel_funded_queued")
+    assert after == [1, 0]  # one persist for the cancel, none for its replay

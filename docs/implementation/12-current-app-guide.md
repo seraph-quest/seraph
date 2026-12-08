@@ -4992,7 +4992,9 @@ pass is re-checked in full under the lock, where it reseals. The rare
 writers and readers (recovery, settings saves, denial quiescence, research
 funding, rebind and cancel, research readback and the research claim check)
 use the same bounded verification as the hot writers: they read rows by id or
-by job, or read exactly the open requests. Research readback verifies without
+by job. Recovery loads only open requests of running jobs without a live lease,
+and research cancel only its own group's open requests, so unpriced requests do
+not add up; a request whose job row is gone is skipped. Research readback verifies without
 the exclusive accounting lock, as status reads do, and falls back to the full
 check under the lock when that fast proof fails. The programme lineage check
 takes each row's programme from its digest-covered admission evidence, so an
@@ -5001,8 +5003,10 @@ reads outside the accounting writer path (opportunity runtime, research
 snapshot and close-out, repository source recovery) only classify job or
 display state; they are not digest-checked and never admit a provider call. The scoped reads cannot be emptied either: a general-task group read
 must return exactly the sealed member count for that group, a discovery
-programme read the sealed count of discovery-service rows, the open-request
-read of recovery and research cancel the sealed count per open state, and the near-text
+programme read the sealed count of discovery-service rows, recovery and
+research cancel compare the number of open requests per state with the sealed
+count (an edit that keeps those numbers equal on a request they do not load is
+recorded by the next full verification), and the near-text
 outstanding check reads a sealed per-owner count of `reserved` and
 `contact_started` rows (an unpriced row no longer counts), so hiding a row by editing its
 lookup key, owner, job, state or runtime path is still counted or recorded as

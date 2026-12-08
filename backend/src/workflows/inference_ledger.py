@@ -19,11 +19,14 @@ incremental without weakening what admission trusts:
 
 Scoped reads select rows by unhashed or content columns (the private
 ``group_lookup_key``, owner, job). Each must return exactly the count sealed in
-the totals for its scope (per group key, discovery-service rows), the open set
-read by recovery and research cancel must match the sealed per-state open
-counts, and the near-text outstanding check reads its sealed per-owner count
+the totals for its scope (per group key, discovery-service rows), recovery and
+research cancel load only the open rows they could act on and check the count
+of open rows per state against the sealed counts, and the near-text outstanding check reads its sealed per-owner count
 instead of a query, so a row hidden by editing an untouched row's columns is
-found again (the ledger reseals from content, #1284) rather than skipped. The
+found again (the ledger reseals from content, #1284) rather than skipped. An
+edit that keeps those open counts equal on a row recovery or cancel does not
+load (its job, or offsetting states) is recorded by the next full verification;
+decisions follow stored content either way. The
 programme lineage check also takes each row's programme from its
 digest-covered evidence, not only the unsealed run row. A content edit to a
 row no operation reads is caught at the next full verification and cannot

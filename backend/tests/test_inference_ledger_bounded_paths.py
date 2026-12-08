@@ -81,7 +81,7 @@ async def _lost_contacts(root, broker, factory, operations):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scoped", [False, True])
-async def test_recovery_loads_only_the_open_rows_whatever_the_ledger_size(accounting_db, monkeypatch, scoped):
+async def test_recovery_loads_only_stale_open_rows_whatever_the_ledger_size(accounting_db, monkeypatch, scoped):
     root, _engine, factory = accounting_db
     repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle loads the whole ledger
@@ -97,7 +97,7 @@ async def test_recovery_loads_only_the_open_rows_whatever_the_ledger_size(accoun
         assert [item["operation_id"] for item in recovered] == [operation_id]
         # Startup ran its owed full pass on a worker thread first (stdlib
         # sqlite3: no ORM rows, no writer lock); per-job recovery found it
-        # already done. Either sweep then loaded only the open rows.
+        # already done. Either sweep then loaded only stale open rows.
         assert counted.full == []
         loads.append(sorted(set(counted.loaded)))
     assert _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0] > 440
@@ -105,6 +105,17 @@ async def test_recovery_loads_only_the_open_rows_whatever_the_ledger_size(accoun
     # the second sweep does not load it: unpriced requests never add up.
     assert loads == [["lost-small"], ["lost-large"]]
     assert not _history_gaps(root)
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_is_not_aborted_by_a_record_whose_job_is_gone(accounting_db):
+    root, _engine, factory = accounting_db
+    repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
+    _seed_rows(root, [{"operation_id": "orphan", "job_id": "no-such-job", "state": "contact_started", "actual_cost_microusd": None}])
+    await _lost_contacts(root, broker, factory, ["lost-one"])
+    recovered = await repository.recover_inference_accounting()
+    assert [item["operation_id"] for item in recovered] == ["lost-one"]
+    assert _sql(root, "SELECT state FROM inference_cost_reservations WHERE operation_id = 'orphan'") == [("contact_started",)]
 
 
 @pytest.mark.asyncio
@@ -389,7 +400,9 @@ def _seed_after_first_settlement(root, monkeypatch):
         if not seeded:
             seeded.append(True)
             # Last in the operator order, so the vertical's status reads still list its own requests.
-            _seed_rows(root, [{**row, "priority": -1, "sequence": 1_000_000 + index}
+            # All open (answered, not priced), so reading every open request is caught too.
+            _seed_rows(root, [{**row, "priority": -1, "sequence": 1_000_000 + index, "state": "unknown",
+                    "actual_cost_microusd": None, "recovery_reason": "provider_cost_readback_required"}
                 for index, row in enumerate(_settled_fillers(0, _UNRELATED))])
         return result
     monkeypatch.setattr(DurableJobRepository, "settle_inference_cost", settle_then_seed)

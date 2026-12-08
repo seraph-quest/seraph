@@ -365,7 +365,8 @@ class InferenceAccountingRepositoryMixin:
                 changed = False
                 # Only an open reservation of a running job without a live
                 # lease can be stale, so only those are loaded (#1095); the
-                # loop rechecks each. Held in a local until the persist: the
+                # loop rechecks each. A record whose job row is gone has
+                # nothing to recover and no longer aborts the sweep. Held in a local until the persist: the
                 # session's identity map is weak, and a row autoflushed by a
                 # later iteration (#1301) is found there by the persist only
                 # while it is still alive.
@@ -379,7 +380,8 @@ class InferenceAccountingRepositoryMixin:
                 async def stale_ids(candidates):
                     found = []
                     for row in candidates:
-                        run = await self._fetch(db, row.job_id) if row.state in _OPEN_STATES and job_id in {None, row.job_id} else None
+                        run = (await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == row.job_id))
+                            if row.state in _OPEN_STATES and job_id in {None, row.job_id} else None)
                         if run is not None and run.status == "running" and (
                                 run.lease_expires_at is None or _utc(run.lease_expires_at) <= observed):
                             found.append(row.operation_id)
@@ -720,9 +722,10 @@ class InferenceAccountingRepositoryMixin:
         count per open state (from the ``state`` index) must also equal the
         sealed ``open_rows_by_state``. Any mismatch reseals the whole ledger
         from content and reads again (#1284), so the rows returned are always
-        the ones full verification would give. Offsetting edits to rows that
-        are not loaded keep the counts equal; they change no decision here and
-        the next full verification records them. ``oracle`` is the test-only
+        the ones full verification would give. An edit that keeps the counts
+        equal on a row not loaded here (its ``job_id``, or offsetting states)
+        changes no decision, because decisions follow stored content either
+        way; the next full verification records it. ``oracle`` is the test-only
         shadow: given every reservation, the ids the caller could act on.
 
         Call it straight after ``_open_ledger``, before the session changes any

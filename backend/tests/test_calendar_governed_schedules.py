@@ -773,7 +773,7 @@ async def _seed_real_schedule(async_db) -> str:
 
 
 @pytest.mark.asyncio
-async def test_execute_governed_schedule_publishes_todo_and_dedupes_changed_events(
+async def test_execute_governed_schedule_proposes_in_triage_and_dedupes_changed_events(
     async_db,
     monkeypatch,
 ):
@@ -802,7 +802,9 @@ async def test_execute_governed_schedule_publishes_todo_and_dedupes_changed_even
         ).scalars().all()
         occurrences = (await db.execute(select(GovernedScheduleOccurrence))).scalars().all()
         assert len(tasks) == 1
-        assert tasks[0].status.value == "todo"
+        # A scan only proposes: the card waits in Triage until the operator moves it on.
+        assert tasks[0].status.value == "triage"
+        assert tasks[0].input_artifact_id and tasks[0].typed_input_digest
         assert tasks[0].priority == 40
         assert len(occurrences) == 1
         assert occurrences[0].state == "succeeded"
@@ -845,6 +847,45 @@ async def test_execute_governed_schedule_publishes_todo_and_dedupes_changed_even
             "Prepare for Operator planning review",
             "Prepare for Changed operator planning review",
         }
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_meeting_prep_runs_only_after_the_operator_accepts_it(async_db, monkeypatch):
+    from src.work_board.contracts import WorkBoardActionRequest
+    from src.work_board.repository import WorkBoardRepository
+
+    monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", _SchedulerProvider())
+    job_id = await _seed_real_schedule(async_db)
+    slot = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    await execute_scheduled_job(job_id, scheduled_slot_utc=slot)
+    repository, owner = WorkBoardRepository(), WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
+    async with async_db() as db:
+        card = (await db.execute(select(WorkBoardTask))).scalar_one()
+        assert await repository.list_dispatch_candidates(db) == []
+    async with async_db() as db:
+        accepted = await repository.action_task(db, owner, card.task_id, WorkBoardActionRequest(
+            action="promote", expected_revision=card.task_revision))
+        assert accepted.task.status.value == "todo"
+        assert accepted.task.executor_id
+    async with async_db() as db:
+        assert [item.task_id for item in await repository.list_dispatch_candidates(db)] == [card.task_id]
+
+
+@pytest.mark.asyncio
+async def test_a_scan_keeps_the_card_an_earlier_version_created_for_the_same_event(async_db, monkeypatch):
+    """Cards made before proposals started in Triage have another request digest; the next scan must not fail on them."""
+    monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", _SchedulerProvider())
+    job_id = await _seed_real_schedule(async_db)
+    slot = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    await execute_scheduled_job(job_id, scheduled_slot_utc=slot)
+    async with async_db() as db:
+        card = (await db.execute(select(WorkBoardTask))).scalar_one()
+        card.status, card.idempotency_payload_digest = "todo", "0" * 64
+    await execute_scheduled_job(job_id, scheduled_slot_utc=slot + timedelta(hours=1))
+    async with async_db() as db:
+        assert (await db.execute(select(WorkBoardTask))).scalar_one().task_id == card.task_id
+        occurrences = (await db.execute(select(GovernedScheduleOccurrence))).scalars().all()
+        assert [item.state for item in occurrences] == ["succeeded", "succeeded"]
 
 
 @pytest.mark.asyncio

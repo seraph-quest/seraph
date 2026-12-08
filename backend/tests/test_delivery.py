@@ -2084,3 +2084,114 @@ async def test_a_calendar_failure_never_hides_an_inactive_observer_or_an_unrefre
         decision, mock_ws = await _deliver_unscheduled(ctx)
         assert (decision.action, decision.reason) == (InterventionAction.defer, reason)
         mock_ws.broadcast.assert_not_called()
+
+
+async def _default_sources_manager(monkeypatch, *, calendar=None, **scope):
+    """A real refresh of the default sources: the real goals source, and the real unconfigured calendar unless given."""
+    from src.observer import manager as manager_module
+    from src.observer.sources import calendar_source, time_source
+
+    monkeypatch.setattr(time_source, "gather_time", lambda: {
+        "time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True})
+    if calendar is not None:
+        monkeypatch.setattr(calendar_source, "gather_calendar", AsyncMock(return_value=calendar))
+    assert {kind for kind, _ in manager_module._active_observer_definitions()} == {"time", "calendar", "git", "goals"}
+    manager = manager_module.ContextManager()
+    return manager, await manager.refresh(**scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("principal_id", [None, "service:scheduler:goal_check"], ids=["startup", "scheduler_job"])
+@pytest.mark.parametrize("calendar,quality", [
+    (None, "good"),
+    ({"upcoming_events": [], "current_event": None}, "good"),
+    (CALENDAR_FAILED, "degraded"),
+], ids=["calendar_unconfigured", "calendar_working", "calendar_failed"])
+async def test_goals_left_out_of_an_unscoped_refresh_never_hold_a_message_back(
+    async_db, monkeypatch, principal_id, calendar, quality,
+):
+    """#1361: goals are private to a scope, so leaving them out is expected, not a fault."""
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.goals.repository import goal_repository
+
+    list_goals = AsyncMock(side_effect=AssertionError("an unscoped refresh must not read goals"))
+    monkeypatch.setattr(goal_repository, "list_goals", list_goals)
+    principal = principal_id and TrustPrincipal(principal_id=principal_id, principal_type=PrincipalType.SERVICE)
+    tokens = set_runtime_context(None, "high_risk", trust_principal=principal)
+    try:
+        manager, _ = await _default_sources_manager(monkeypatch, calendar=calendar)
+    finally:
+        reset_runtime_context(tokens)
+    ctx = manager.get_context()
+    decision, mock_ws = await _deliver_unscheduled(ctx)
+    assert (decision.action, decision.reason) == (InterventionAction.act, "available_capacity")
+    mock_ws.broadcast.assert_called_once()
+    assert (ctx.data_quality, ctx.decision_quality, ctx.observer_confidence) == (quality, "good", "grounded")
+    assert ctx.data_quality_reason == (None if quality == "good" else "source_degraded:calendar")
+    assert ctx.active_goals_summary == ""
+    list_goals.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope,principal", [
+    ({"service_id": "service:strategist"}, None),
+    ({"owner_principal_id": "operator"}, None),
+    ({"service_id": "service:unregistered"}, None),
+    ({}, TrustPrincipal(principal_id="operator", principal_type=PrincipalType.OPERATOR,
+                        operator_session_id="root", revoked=True)),
+], ids=["goals_read_raises", "half_an_owner_scope", "unregistered_service", "revoked_principal"])
+async def test_a_failed_goals_read_or_an_invalid_scope_still_defers(async_db, monkeypatch, scope, principal):
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.goals.repository import goal_repository
+
+    monkeypatch.setattr(goal_repository, "list_goals", AsyncMock(side_effect=RuntimeError("goals")))
+    tokens = set_runtime_context(None, "high_risk", trust_principal=principal)
+    try:
+        _, ctx = await _default_sources_manager(monkeypatch, **scope)
+    finally:
+        reset_runtime_context(tokens)
+    assert (ctx.data_quality, ctx.data_quality_reason, ctx.observer_confidence) == (
+        "degraded", "source_degraded:goals", "partial")
+    decision, mock_ws = await _deliver_unscheduled(ctx)
+    assert (decision.action, decision.reason) == (InterventionAction.defer, "degraded_observer_state")
+    mock_ws.broadcast.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("results,quality,reason", [
+    ({"git": RuntimeError("git")}, "degraded", "source_error:git"),
+    ({"git": RuntimeError("git"), "calendar": CALENDAR_FAILED}, "degraded",
+     "source_error:git,source_degraded:calendar"),
+    ({"calendar": {**CALENDAR_FAILED, "observer_inactive": True}}, "degraded", "source_degraded:calendar"),
+    # Nothing was read, so the goals left out are no evidence that anything works.
+    ({"time": RuntimeError("time"), "git": RuntimeError("git")}, "stale", "source_error:time,source_error:git"),
+], ids=["git_error", "git_and_calendar", "observer_blocked_mid_refresh", "every_read_source_failed"])
+async def test_goals_left_out_by_design_never_hide_a_real_failure(async_db, monkeypatch, results, quality, reason):
+    from src.observer.sources.goal_source import gather_goals
+
+    ctx = (await _refreshed_context(monkeypatch, **results, goals=await gather_goals())).get_context()
+    assert (ctx.data_quality, ctx.decision_quality, ctx.data_quality_reason) == (quality, quality, reason)
+    decision, mock_ws = await _deliver_unscheduled(ctx)
+    assert (decision.action, decision.reason) == (
+        InterventionAction.defer,
+        "low_observer_confidence" if quality == "stale" else "degraded_observer_state",
+    )
+    mock_ws.broadcast.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_goals_stay_inside_the_scope_that_read_them(async_db, monkeypatch):
+    from src.goals.repository import goal_repository
+
+    monkeypatch.setattr(goal_repository, "list_goals", AsyncMock(
+        return_value=[SimpleNamespace(domain="work", title="Private launch")]))
+    owner = {"owner_principal_id": "operator", "owner_session_id": "root"}
+    manager, scoped = await _default_sources_manager(monkeypatch, **owner)
+    await manager.refresh()
+    assert "Private launch" in scoped.active_goals_summary
+    assert "Private launch" in manager.get_context(**owner).active_goals_summary
+    assert manager.get_context().active_goals_summary == ""
+    other = manager.get_context(owner_principal_id="other", owner_session_id="other-root")
+    assert (other.active_goals_summary, other.data_quality_reason) == ("", "unscoped_fallback")
+    # The fallback is only a label: confidence, which chat reads, comes from the sources that were read.
+    assert other.observer_confidence == "grounded"

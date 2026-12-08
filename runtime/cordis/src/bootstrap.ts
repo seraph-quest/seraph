@@ -1,5 +1,5 @@
 /** Trusted finite two-way bootstrap; native state and execution remain Python-owned. */
-import { Composition, packageIdentity } from './composition.js';
+import { Composition, packageIdentity, PACKAGE_ROOT, parseDropped } from './composition.js';
 import { MAX_PENDING, ProtocolError, readFrames, writeFrame, validateFacadeRequest, validateIncomingDeadline, validateProviderReport, type FacadeActivate, type Frame, type Json, type Method } from './protocol.js';
 import { isServiceMethod, validateInput, validateResult, type Input, type ServiceMethod } from './contracts/methods.js';
 import type { ScopedRequestClient } from './contracts/client.js';
@@ -11,7 +11,7 @@ interface Pending { frame: Frame; resolve(value: unknown): void; reject(error: E
 async function main(): Promise<void> {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (!((major === 22 && (minor ?? 0) >= 12) || major === 24)) throw new ProtocolError("unsupported Node");
-  const identity = packageIdentity();
+  const identity = packageIdentity(PACKAGE_ROOT, parseDropped(process.argv.slice(2)));
   const composition = new Composition(identity.profile, identity.plugin_digests);
   const pipes = new Resources();
   pipes.track("owned-input", () => { process.stdin.destroy(); });

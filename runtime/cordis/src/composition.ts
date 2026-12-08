@@ -23,6 +23,8 @@ export const BUILD_FILES = [
   'scripts/toolchain.mjs',
   'scripts/build-manifest.mjs',
   'src/bootstrap.ts',
+  'src/managed.ts',
+  'src/worker_host.ts',
   'src/composition.ts',
   'src/protocol.ts',
   'src/resources.ts',
@@ -107,6 +109,8 @@ export const BUILD_FILES = [
   'src/contracts/connectors.ts',
   'src/plugins/connectors/index.ts',
   'dist/src/bootstrap.js',
+  'dist/src/managed.js',
+  'dist/src/worker_host.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
   'dist/src/resources.js',
@@ -275,6 +279,25 @@ export function validateProfile(value: Json): Profile {
   if (MANDATORY_PLUGINS.some(id => !required.has(id))) throw new ProtocolError('required provider missing');
   return profile as unknown as Profile;
 }
+/** App bundles a seraph.yaml profile may drop, and the interface plugins each one holds (#1210): the mirror of the
+ * Python DROPPABLE_BUNDLES. Everything else is trust or core and is always composed. */
+export const DROPPABLE_BUNDLES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'seraph-cockpit': ['seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1'],
+  'seraph-channels': ['seraph.channels.v1'],
+  'seraph-edge': ['seraph.observer.v1'],
+});
+/** The child's one optional argument: `--drop=<bundle>[,<bundle>]`, in table order and without repeats. */
+export function parseDropped(args: readonly string[]): string[] {
+  if (args.length === 0) return [];
+  const dropped = args.length === 1 && args[0]!.startsWith('--drop=') ? args[0]!.slice('--drop='.length).split(',') : [];
+  if (!dropped.length || dropped.join() !== Object.keys(DROPPABLE_BUNDLES).filter(bundle => dropped.includes(bundle)).join()) throw new ProtocolError('invalid composition scope');
+  return dropped;
+}
+/** The reviewed profile without the plugins of the dropped bundles. Dropping nothing changes nothing. */
+export function scopeProfile(profile: Profile, dropped: readonly string[]): Profile {
+  const removed = new Set(dropped.flatMap(bundle => DROPPABLE_BUNDLES[bundle]!));
+  return validateProfile({ ...profile, plugins: profile.plugins.filter(spec => !removed.has(spec.id)) } as unknown as Json);
+}
 /** Files whose reviewed hashes identify one provider implementation. */
 // Provider implementations beyond each domain's own index/contract files.
 const EXTRA_PLUGIN_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -309,8 +332,8 @@ export function canonical(value: Json): string {
   if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key]!)).join(',') + '}';
   return JSON.stringify(value);
 }
-export function packageIdentity(root = PACKAGE_ROOT): { profile: Profile; composition_digest: string; package_digest: string; plugin_digests: Record<string, string> } {
-  const profile = validateProfile(decodeJson(readFileSync(join(root, 'profile.json'))));
+export function packageIdentity(root = PACKAGE_ROOT, dropped: readonly string[] = []): { profile: Profile; composition_digest: string; package_digest: string; plugin_digests: Record<string, string> } {
+  const profile = scopeProfile(validateProfile(decodeJson(readFileSync(join(root, 'profile.json')))), dropped);
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { packageManager?: string; dependencies?: Record<string, string> };
   const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8')) as { lockfileVersion?: number; packages?: Record<string, { version?: string; integrity?: string }> };
   const installed = JSON.parse(readFileSync(join(root, 'node_modules/cordis/package.json'), 'utf8')) as { version?: string };

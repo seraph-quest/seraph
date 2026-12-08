@@ -10,7 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from src.utils.clock import get_clock
@@ -29,6 +29,8 @@ BUILD_FILES = (
     'scripts/toolchain.mjs',
     'scripts/build-manifest.mjs',
     'src/bootstrap.ts',
+    'src/managed.ts',
+    'src/worker_host.ts',
     'src/composition.ts',
     'src/protocol.ts',
     'src/resources.ts',
@@ -113,6 +115,8 @@ BUILD_FILES = (
     'src/contracts/connectors.ts',
     'src/plugins/connectors/index.ts',
     'dist/src/bootstrap.js',
+    'dist/src/managed.js',
+    'dist/src/worker_host.js',
     'dist/src/composition.js',
     'dist/src/protocol.js',
     'dist/src/resources.js',
@@ -246,6 +250,15 @@ EXTRA_PLUGIN_FILES = {
 }
 
 
+# App bundles a ``seraph.yaml`` profile may drop, and the interface plugins each one holds (#1210): mirror of
+# runtime/cordis/src/composition.ts. Every other plugin is trust or core and is always composed.
+DROPPABLE_BUNDLES: dict[str, tuple[str, ...]] = {
+    "seraph-cockpit": ("seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"),
+    "seraph-channels": ("seraph.channels.v1",),
+    "seraph-edge": ("seraph.observer.v1",),
+}
+
+
 class CompositionBlocked(ValueError):
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -263,10 +276,23 @@ class ReviewedComposition:
     # Per-plugin implementation/config identity derived from the verified
     # build manifest; the child must report exactly these digests.
     plugin_digests: dict[str, str] | None = None
+    # The app bundles the booted profile drops; the child composes none of their plugins (#1210).
+    dropped: tuple[str, ...] = ()
 
     @property
     def entrypoint(self) -> Path:
         return self.root / "dist/src/bootstrap.js"
+
+    @property
+    def managed_entrypoint(self) -> Path:
+        """The supervisor ``backend/managed_entry.py`` execs (#1210)."""
+        return self.root / "dist/src/managed.js"
+
+    @property
+    def child_argv(self) -> tuple[str, ...]:
+        """The child's closed argv: the reviewed entrypoint and, when something is dropped, its scope."""
+        scope = ("--drop=" + ",".join(self.dropped),) if self.dropped else ()
+        return (str(self.node), str(self.entrypoint), *scope)
 
 
 def validate_connector_providers(providers: Any, *, root: Path) -> dict[str, str]:
@@ -496,6 +522,29 @@ def reviewed_composition(*, node_path: Path | None = None, root: Path = PACKAGE_
     return _reviewed_package(node, version, root)
 
 
+def scoped_composition(reviewed: ReviewedComposition, bundles: tuple[str, ...] | None) -> ReviewedComposition:
+    """The reviewed package composed for a profile's selected ``bundles``; ``None`` is the whole profile.
+
+    The child gets the dropped bundles in its argv and derives the same scoped
+    profile and digest from the same reviewed files, so it neither composes nor
+    answers for an interface the profile leaves out. Selecting every bundle is
+    exactly the unscoped composition.
+    """
+    dropped = () if bundles is None else tuple(name for name in DROPPABLE_BUNDLES if name not in bundles)
+    if not dropped:
+        return reviewed
+    removed = {identifier for name in dropped for identifier in DROPPABLE_BUNDLES[name]}
+    profile = {**reviewed.profile,
+               "plugins": [spec for spec in reviewed.profile["plugins"] if spec["id"] not in removed]}
+    return replace(reviewed, profile=profile, composition_digest=_composition_digest(profile), dropped=dropped,
+                   plugin_digests={name: value for name, value in (reviewed.plugin_digests or {}).items()
+                                   if name not in removed})
+
+
+def _composition_digest(profile: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(profile, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
 def _reviewed_package(node: Path, version: str, root: Path) -> ReviewedComposition:
     try:
         if root != root.resolve(strict=True) or not root.is_dir() or root.stat().st_mode & stat.S_IWOTH:
@@ -532,7 +581,7 @@ def _reviewed_package(node: Path, version: str, root: Path) -> ReviewedCompositi
             if name in files and files[name] != hashlib.sha256(contents).hexdigest():
                 raise CompositionBlocked("runtime_build_stale")
             digest.update(name.encode("ascii") + b"\0" + contents + b"\0")
-        composition_digest = hashlib.sha256(json.dumps(profile, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+        composition_digest = _composition_digest(profile)
         digests = {spec["id"]: plugin_digest(spec, files) for spec in profile["plugins"]}
         return ReviewedComposition(root, node, version, profile, composition_digest, digest.hexdigest(), digests)
     except CompositionBlocked:

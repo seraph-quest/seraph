@@ -186,6 +186,11 @@ def local_bind_error(argv: list[str] | None = None, environ=None) -> str | None:
     import os
     import sys
 
+    from src.runtime_plugins.managed_serving import managed_listener
+
+    # The managed worker (#1210) is the exception: it binds its one listener before
+    # the application loads, so the real address is known and no argv is guessed at.
+    listener = managed_listener() if argv is None else None
     argv = list(sys.argv if argv is None else argv)
     environ = os.environ if environ is None else environ
     prefix = "OPERATOR_AUTH_LOCAL_NO_LOGIN"
@@ -197,6 +202,13 @@ def local_bind_error(argv: list[str] | None = None, environ=None) -> str | None:
         )
     if not is_loopback_host(configured):
         return f"{prefix} requires a loopback bind, not {configured!r}"
+    if listener is not None:
+        if not is_loopback_host(listener[0]):
+            return f"{prefix} requires a loopback bind, not {listener[0]!r}"
+        trusted = environ.get("FORWARDED_ALLOW_IPS")
+        if trusted is not None and not _loopback_only_list(str(trusted)):
+            return f"{prefix} requires loopback-only FORWARDED_ALLOW_IPS/--forwarded-allow-ips"
+        return None
     if _is_gunicorn(argv, environ):
         return f"{prefix} cannot verify a gunicorn bind; use ./manage.sh -e dev local"
     if not _is_uvicorn_cli(argv):

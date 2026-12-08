@@ -289,6 +289,29 @@ async def test_work_board_card_proposal_reaches_near_and_settles_from_near_billi
     assert len(near_inference_requests(near)) == 2
 
 
+@pytest.mark.asyncio
+async def test_a_scheduled_proposal_accepted_through_specify_is_not_returned_to_triage(accounting_db, monkeypatch):
+    from src.db.models import WorkBoardStatus, WorkBoardTask
+    from src.work_board.contracts import WorkBoardProposalAccept, WorkBoardProposalRequest
+    from src.work_board.repository import WorkBoardRepository
+    from src.work_board import triage as triage_service
+    sessions, _jobs, operator, owner, task, _near = await _card_proposal_world(accounting_db, monkeypatch)
+    async with sessions() as db:
+        (await db.get(WorkBoardTask, task.task_id)).idempotency_scope = "calendar-observation"
+        await db.commit()
+    proposal = await triage_service.create_proposal(owner, task.task_id, kind="specify", operator=operator,
+        request=WorkBoardProposalRequest(expected_revision=task.task_revision, idempotency_key="near-specify"))
+    await triage_service.accept_proposal(owner, proposal["proposal_id"], WorkBoardProposalAccept(
+        expected_parent_revision=task.task_revision,
+        expected_proposal_revision=proposal["proposal_revision"]), operator=operator)
+    accepted = await _task(sessions, task.task_id)
+    assert accepted.status is WorkBoardStatus.todo
+    async with sessions() as db:
+        promoted = await WorkBoardRepository().promote_task_ready(db, task.task_id,
+            expected_revision=accepted.task_revision, actor_principal_id="service:work-board")
+        assert promoted is not None and promoted.task.status is WorkBoardStatus.ready
+
+
 def retirement_near_contract():
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
     return near_tee_vertical_route("strategist_agent").profile_contract_hash
@@ -1083,7 +1106,9 @@ async def test_a_mail_draft_stopped_by_changed_consent_can_be_closed(accounting_
 
 
 @pytest.mark.asyncio
-async def test_a_meeting_prep_stopped_after_contact_can_be_closed_once_its_lease_ended(accounting_db, monkeypatch):
+@pytest.mark.parametrize("goal_change", [None, {"title": "A renamed Goal"}, {"status": "paused"}])
+async def test_a_meeting_prep_stopped_after_contact_can_be_closed_once_its_lease_ended(
+        accounting_db, monkeypatch, goal_change):
     from datetime import datetime, timedelta, timezone
     from fastapi import HTTPException
     from src.db.models import CalendarReadConsent, WorkBoardAttempt, WorkBoardStatus, WorkflowRunState
@@ -1116,6 +1141,9 @@ async def test_a_meeting_prep_stopped_after_contact_can_be_closed_once_its_lease
         for run in (await db.scalars(select(WorkflowRunState).where(WorkflowRunState.status == "running"))).all():
             run.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         await db.commit()
+    if goal_change:
+        from src.goals.repository import goal_repository
+        assert (await goal_repository.update(task.goal_id, **goal_change)).revision == task.goal_revision + 1
     assert (await board_card(task))["recovery_action"] == "cancel"
     assert (await board_action(task, "cancel"))["task"]["recovery_action"] is None
     assert (await jobs.get_job(root_id))["status"] == "cancelled"

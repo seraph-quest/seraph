@@ -233,6 +233,105 @@ async def test_a_dependency_changing_owner_names_the_transition_to_finish():
     assert "Finish that owner transition" in board_block_recovery(RUNTIME_UNAVAILABLE, refs)
 
 
+class WorkerCrash(BaseException):
+    pass
+
+
+async def test_a_refusal_whose_card_was_never_written_still_shows_the_exact_fix(accounting_db, monkeypatch):  # noqa: F811
+    """The worker dies after the root is refused: the recovery pass writes the same card, and Retry runs (#1144)."""
+    async_db = await _setup(accounting_db, monkeypatch)
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        await cutover(host, PRESETS_DOMAIN)
+        await cutover(host, BOARD_WORKERS_DOMAIN)
+        await host.stop()
+        io = Scripted(monkeypatch)
+
+        async def crashed(*_args, **_kwargs):
+            raise WorkerCrash()
+        with monkeypatch.context() as dying:
+            dying.setattr(WorkBoardDispatcher, "_project", crashed)
+            with pytest.raises(WorkerCrash):
+                await _draft(async_db, "reply-crash")
+        async with async_db() as db:
+            root = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.job_kind == "mail_reply_draft"))
+        assert (root.status, root.failure_reason) == ("blocked", RUNTIME_UNAVAILABLE)
+        dispatcher = WorkBoardDispatcher(repository=WorkBoardRepository(), jobs=DurableJobRepository(),
+                                         session_provider=async_db, runner_id="service:work-board")
+        assert root.run_identity in await dispatcher.reconcile_linked_attempts()
+        async with async_db() as db:
+            from src.db.models import WorkBoardTask
+            task = await db.scalar(select(WorkBoardTask))
+        status = await board_worker_runtime_status(host)
+        assert (task.block_kind, task.block_reason) == ("capability", RUNTIME_UNAVAILABLE)
+        assert _card(task)["block_recovery"] == f"{status['recovery']} Then retry; nothing was contacted."
+        assert await host.start(), host.snapshot()
+        result, task, refused = await _retry(async_db, task, root)
+    assert result["completed"] is True, (result, task.block_reason)
+    assert (io.reads, len(io.model_bodies), refused.status) == (2, 1, "cancelled")
+
+
+async def test_a_refusal_the_root_could_not_record_is_retryable_once_recovery_closed_it(accounting_db, monkeypatch):  # noqa: F811
+    """While the root is still running a retry is refused; after stale recovery it runs (#1144)."""
+    from datetime import datetime, timedelta, timezone
+    from fastapi import HTTPException
+    async_db = await _setup(accounting_db, monkeypatch)
+    transition = DurableJobRepository.transition_job
+
+    async def locked(self, job_id, to_status, **kwargs):
+        if job_id.startswith("mail-reply-draft:") and to_status == "blocked":
+            raise RuntimeError("database is locked")
+        return await transition(self, job_id, to_status, **kwargs)
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        await cutover(host, PRESETS_DOMAIN)
+        await cutover(host, BOARD_WORKERS_DOMAIN)
+        await host.stop()
+        io = Scripted(monkeypatch)
+        with monkeypatch.context() as faulted:
+            faulted.setattr(DurableJobRepository, "transition_job", locked)
+            _result, task, root = await _draft(async_db, "reply-locked")
+        assert (task.block_reason, root.status) == (RUNTIME_UNAVAILABLE, "running")
+        assert await host.start(), host.snapshot()
+        with pytest.raises(HTTPException) as refused_retry:
+            await _retry(async_db, task, root)
+        assert (refused_retry.value.status_code, refused_retry.value.detail["code"]) == (
+            409, "attempt_reconcile_required")
+        async with async_db() as db:
+            row = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == root.run_identity))
+            row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await DurableJobRepository().recover_stale_jobs()
+        result, task, refused = await _retry(async_db, task, root)
+    assert result["completed"] is True, (result, task.block_reason)
+    assert (io.reads, len(io.model_bodies), refused.status) == (2, 1, "cancelled")
+
+
+async def test_a_refused_procedure_step_is_never_retried_outside_its_procedure(accounting_db, monkeypatch):  # noqa: F811
+    from fastapi import HTTPException
+    from src.db.models import WorkBoardTask
+    from src.work_board.contracts import PROCEDURE_LEAF_SCOPE
+    async_db = await _setup(accounting_db, monkeypatch)
+    async with research_host(durable_job_repository) as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        await cutover(host, PRESETS_DOMAIN)
+        await cutover(host, BOARD_WORKERS_DOMAIN)
+        await host.stop()
+        _result, task, root = await _draft(async_db, "reply-step")
+        async with async_db() as db:
+            row = await db.get(WorkBoardTask, task.task_id)
+            row.idempotency_scope = PROCEDURE_LEAF_SCOPE
+        async with async_db() as db:
+            task = await db.get(WorkBoardTask, task.task_id)
+        assert "run the procedure again" in _card(task)["block_recovery"]
+        assert await host.start(), host.snapshot()
+        with pytest.raises(HTTPException) as refused:
+            await _retry(async_db, task, root)
+    assert refused.value.detail["code"] == "procedure_leaf_retry_unavailable"
+    async with async_db() as db:
+        kept = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == root.run_identity))
+    assert kept.status == "blocked"
+
+
 async def _retry(async_db, task, refused_root, operator=None):
     """The operator's real Retry action, then the dispatcher's second attempt."""
     from src.api import work_board as board_api
@@ -331,13 +430,16 @@ async def test_api_status_reports_unreadable_board_worker_routing_instead_of_fai
 
 
 
-async def test_a_root_that_moves_before_the_first_write_is_a_pre_contact_refusal(accounting_db, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("fault", ["moved", "storage"])
+async def test_a_root_that_moves_before_the_first_write_is_a_pre_contact_refusal(accounting_db, monkeypatch, fault):  # noqa: F811
     """A moved root between the claim and the first context write never reads as "inference spent" (#1020 PR3 review)."""
     async_db = await _setup(accounting_db, monkeypatch)
     from src.runtime_plugins.board_worker_turns import BoardWorkerBlocked, WorkerTurn
     write = WorkerTurn._write_context
 
     async def moved(self, *, initial=False, **kwargs):
+        if initial and fault == "storage":
+            raise RuntimeError("storage fault")
         if initial:
             raise BoardWorkerBlocked(SETTLEMENT_REFUSED, "board_worker_parent_moved")
         return await write(self, initial=initial, **kwargs)
@@ -452,7 +554,11 @@ async def test_a_refused_settlement_after_contact_adopts_nothing_and_is_retry_sa
     assert (io.reads, len(io.model_bodies)) == (1, 1)
     assert task.status is WorkBoardStatus.blocked and task.block_reason == SETTLEMENT_REFUSED
     assert (root.status, root.failure_reason) == ("blocked", SETTLEMENT_REFUSED)
-    assert _card(task)["block_recovery"] == "Inference was spent, no external effect was made; safe to retry."
+    if fault == "revoked_root":
+        # A retry needs the sign-in that just ended, so the card never calls it safe to retry.
+        assert "sign in and create the task again" in _card(task)["block_recovery"]
+    else:
+        assert _card(task)["block_recovery"] == "Inference was spent, no external effect was made; safe to retry."
     if fault in {"job_error", "unexpected"}:
         assert json.loads(task.result_refs_json)[-1]["error_code"] == "board_worker_turn_decision_failed"
         [step] = await _turns(async_db, STEP_JOB_KIND)

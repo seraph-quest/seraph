@@ -30,6 +30,7 @@ from src.db.models import (
 from src.vault import redaction as vault_redaction
 from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS, board_block_recovery
 from src.work_board.contracts import (
+    PROCEDURE_LEAF_SCOPE,
     WorkBoardActionRequest,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
     WorkBoardCommentCreate,
@@ -1031,8 +1032,9 @@ def _recovery_action(
             and attempt_count < 2
         ):
             return "retry"
-        if task.block_reason in BOARD_WORKER_REFUSALS and attempt_count >= 2:
-            return None  # Both attempts are used; the card says to create a new task.
+        if task.block_reason in BOARD_WORKER_REFUSALS and (
+                attempt_count >= 2 or task.idempotency_scope == PROCEDURE_LEAF_SCOPE):
+            return None  # No retry is left here; the card says what to run instead.
         # A pre-admission capability gate has no effect to reconcile. Once
         # its prerequisite is restored, Retry re-runs the live gate before
         # returning the card to Todo; no attempt or effect is replayed here.
@@ -1181,7 +1183,8 @@ def _task_payload(
         "block_reason": task.block_reason,
         "block_recovery": (
             board_block_recovery(task.block_reason, _safe_receipt_refs(_decode_json_list(task.result_refs_json)),
-                                 attempts_used=attempt_count >= 2)
+                                 attempts_used=attempt_count >= 2,
+                                 procedure_step=task.idempotency_scope == PROCEDURE_LEAF_SCOPE)
             if task.status is WorkBoardStatus.blocked else None
         ),
         "block_source_status": (

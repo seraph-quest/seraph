@@ -241,7 +241,7 @@ class GuardianTurn:
         from src.agent.presets import PresetError, preset_digest, require_unattended
         from src.approval.runtime import get_current_trust_principal
         from src.db.engine import get_session
-        from src.workflows.job_runtime import DurableJobError, DurableJobIdentity, DurableJobSpec
+        from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
         from .agent_turns import composition_drifted
         from .bridge import cordis_host
         from .ownership import CompositionBindingError, bind_invocation
@@ -315,17 +315,18 @@ class GuardianTurn:
                    job_owner={**job_owner, "authority": owner_authority})
         try:
             await turn._write_context(initial=True)
-        except GuardianBlocked as exc:
-            # The parent or epoch moved between the claim and the first write; the model was not
+        except BaseException as exc:
+            # The parent or epoch moved between the claim and the first write, or that write failed; the model was not
             # called. As for board workers, the turn is closed at its own still-valid lease:
             # "cancelled" is not gated on the parent and epoch fences that just failed.
+            reason = exc.reason_code if isinstance(exc, GuardianBlocked) else "guardian_turn_first_write_failed"
             try:
                 await asyncio.shield(jobs.transition_job(
-                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=exc.reason_code,
-                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": exc.reason_code},
+                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=reason,
+                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": reason},
                     result_summary="Cordis guardian turn refused before any model call"))
                 turn.settled = True
-            except DurableJobError:
+            except Exception:
                 logger.warning("Guardian turn %s could not be closed after a refused first write", job_id,
                                exc_info=True)
             raise

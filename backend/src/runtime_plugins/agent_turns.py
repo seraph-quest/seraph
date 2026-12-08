@@ -566,7 +566,7 @@ class CordisTurn:
             operator_session_id=operator.session_id, declared_authority=authority, deadline_at=deadline,
             max_attempts=1, composition_binding=binding,
             run_fingerprint=_digest({"candidate": candidate, "root": operator.session_id, "kind": TURN_JOB_KIND}))
-        from src.workflows.job_runtime import DurableJobError, DurableJobIdempotencyConflict
+        from src.workflows.job_runtime import DurableJobIdempotencyConflict
         if await jobs.get_job(job_id) is not None:
             # A duplicate ingress resolves to its original turn, which never re-runs.
             return None, True
@@ -590,14 +590,15 @@ class CordisTurn:
                        memory_revision=memory_revision, preset_id=preset_id)
             try:
                 await turn._write_context(lambda context: None, initial=True)
-            except TurnBlocked as exc:
+            except BaseException as exc:
                 # As for guardian: the claimed turn is closed at its own lease, so a resend is never "still running".
+                reason = exc.reason_code if isinstance(exc, TurnBlocked) else "agent_turn_first_write_failed"
                 try:
                     await asyncio.shield(jobs.transition_job(
-                        job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=exc.reason_code,
-                        result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": exc.reason_code},
+                        job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=reason,
+                        result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": reason},
                         result_summary="Cordis chat turn refused before any model call"))
-                except DurableJobError:
+                except Exception:
                     logger.warning("Chat turn %s could not be closed after a refused first write", job_id, exc_info=True)
                 raise
             return turn, False

@@ -1073,6 +1073,28 @@ async def test_a_guardian_turn_whose_parent_really_moved_is_closed_at_once(accou
 
 @needs_cordis
 @pytest.mark.asyncio
+async def test_a_storage_fault_in_the_first_guardian_write_closes_the_turn(accounting_db, monkeypatch):  # noqa: F811
+    deny_sockets(monkeypatch)
+    from src.runtime_plugins.guardian_turns import GuardianTurn
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return _response("must not run")
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("storage fault")
+    async with guardian_host() as host:
+        monkeypatch.setattr(GuardianTurn, "_write_context", broken)
+        async with service_principal():
+            with pytest.raises(RuntimeError, match="storage fault"):
+                await _evening_review(call, host)
+    (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
+    assert (calls, turn["status"]) == ([], "cancelled")
+
+
+@needs_cordis
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["job_error", "unexpected"])
 async def test_an_untyped_error_after_the_spend_is_a_typed_settlement_refusal(accounting_db, monkeypatch, fault):  # noqa: F811
     deny_sockets(monkeypatch)

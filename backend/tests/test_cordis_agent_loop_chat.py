@@ -338,6 +338,22 @@ def test_a_turn_that_was_never_claimed_is_an_interrupted_attempt(tmp_path, monke
         assert len(env.model.calls) == 1
 
 
+def test_a_storage_fault_in_the_first_turn_write_closes_the_turn(tmp_path, monkeypatch, real_auth):  # noqa: F811
+    """A resend after that fault never reads as "already accepted": nothing is answering it (#1137)."""
+    from src.runtime_plugins.agent_turns import CordisTurn
+    with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:
+        session_id = ws_turn(env, "open a session please", message_id="open-1")[-1]["session_id"]
+        payload = {"message": "summarize my week please", "message_id": "unwritten-1", "session_id": session_id}
+        with monkeypatch.context() as broken:
+            broken.setattr(CordisTurn, "_write_context", AsyncMock(side_effect=RuntimeError("storage fault")))
+            with pytest.raises(RuntimeError, match="storage fault"):
+                env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert env.turns()[-1][0] == "cancelled"
+        retried = env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert (retried.status_code, retried.json()["detail"]["code"]) == (409, "agent_turn_replayed")
+        assert len(env.model.calls) == 1
+
+
 def test_a_retry_of_an_interrupted_attempt_is_replayed_and_writes_no_user_row(tmp_path, monkeypatch, real_auth):  # noqa: F811
     from src.agent.session import session_manager
     with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:

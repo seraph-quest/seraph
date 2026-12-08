@@ -78,6 +78,9 @@ class BoardWorkerBlocked(Exception):
 
 def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
     if reason_code == SETTLEMENT_REFUSED:
+        if detail == "native_original_root_inactive":
+            return ("Inference was spent, no external effect was made. The sign-in this task belongs to has ended: "
+                    "sign in and create the task again.")
         return SETTLEMENT_REFUSED_RECOVERY
     detail = detail or ""
     if detail.startswith("cordis_") or detail == "board_worker_host_unavailable":
@@ -108,13 +111,16 @@ def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
     return "Nothing was contacted; retry once the runtime is ready."
 
 
-def board_block_recovery(block_reason: str | None, refs: list, *, attempts_used: bool = False) -> str | None:
+def board_block_recovery(block_reason: str | None, refs: list, *, attempts_used: bool = False,
+                         procedure_step: bool = False) -> str | None:
     """The fix a blocked Board card shows for a draft runtime refusal, from its stored codes; None for any other block."""
     if block_reason not in BOARD_WORKER_REFUSALS:
         return None
     detail = next((item.get("error_code") for item in reversed(refs)
                    if isinstance(item, dict) and item.get("reason_code") == block_reason), None)
     fix = board_worker_recovery(block_reason, detail if isinstance(detail, str) else None)
+    if procedure_step:
+        return f"{fix} This is one step of a procedure and cannot be retried on its own: run the procedure again."
     return f"{fix} This task has no attempts left: create a new task instead of retrying." if attempts_used else fix
 
 
@@ -308,22 +314,25 @@ class WorkerTurn:
                    job_owner={**job_owner, "authority": owner_authority})
         try:
             await turn._write_context(initial=True)
-        except BoardWorkerBlocked as exc:
-            # The root or epoch moved between the claim and the first write: still nothing was
+        except BaseException as exc:
+            # The root or epoch moved between the claim and the first write, or that write failed: nothing was
             # contacted, so this is a pre-contact refusal, never "inference spent". settle() cannot
             # run here (no context was written and the parent moved), so the turn is closed directly
             # at its own still-valid lease. "cancelled" is terminal and, unlike "blocked", is not
             # gated on the parent and epoch fences that just failed; the turn's own lease still is.
+            detail = exc.detail if isinstance(exc, BoardWorkerBlocked) else "board_worker_first_write_failed"
             try:
                 await asyncio.shield(jobs.transition_job(
-                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=exc.detail,
-                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": exc.detail},
+                    job_id, "cancelled", owner=owner, fencing_token=turn.fence, reason=detail,
+                    result={"no_learning": True, "outcome": "cancelled", "refused_before_contact": detail},
                     result_summary="Cordis board worker turn refused before any contact"))
                 turn.settled = True
-            except DurableJobError:
+            except Exception:
                 logger.warning("Board worker turn %s could not be closed after a refused first write", job_id,
                                exc_info=True)
-            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.detail) from exc
+            if not isinstance(exc, Exception):
+                raise
+            raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, detail) from exc
         return turn
 
     # -------------------------------------------------------- fenced state

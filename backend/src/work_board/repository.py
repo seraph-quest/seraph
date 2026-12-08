@@ -39,6 +39,7 @@ from src.vault import redaction as vault_redaction
 from src.goals.repository import deserialize_admission_budget
 from src.work_board.authored_packages import stage_package_request, is_authored, is_tool_package
 from src.work_board.contracts import (
+    PROCEDURE_LEAF_SCOPE,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
     WorkBoardActionRequest,
     WorkBoardCommentCreate,
@@ -2204,6 +2205,10 @@ class WorkBoardRepository:
         if task.idempotency_scope == "communication-source":
             raise BoardError("communication_original_source_publication_required",
                 "Inspect the original preparation; generic source replay is unavailable", status_code=409)
+        if task.idempotency_scope == PROCEDURE_LEAF_SCOPE:
+            # A new attempt here would run outside the procedure's authority and limits.
+            raise BoardError("procedure_leaf_retry_unavailable",
+                "This step belongs to a procedure and cannot be retried on its own", status_code=409)
         expected = int(expected_revision)
         if task.task_revision != expected:
             raise BoardRevisionConflict(task.task_id, expected, task.task_revision)

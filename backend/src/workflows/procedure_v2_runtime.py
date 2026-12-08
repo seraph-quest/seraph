@@ -832,7 +832,7 @@ class ProcedureV2Runtime:
             raise ProcedureV2RuntimeError("procedure_leaf_board_binding_unavailable")
         from sqlalchemy import select
         from src.db.models import WorkBoardAttempt, WorkBoardStatus
-        from src.work_board.contracts import WorkBoardInputArtifactCreate, WorkBoardTaskCreate
+        from src.work_board.contracts import PROCEDURE_LEAF_SCOPE, WorkBoardInputArtifactCreate, WorkBoardTaskCreate
         from src.work_board.input_artifacts import prepare_input_artifact
         from src.work_board.repository import WorkBoardOwner
 
@@ -948,7 +948,7 @@ class ProcedureV2Runtime:
                             input_artifact_id=artifact.artifact_id,
                             executor_id=f"seraph-work-board:{capability_id}",
                             priority=int(parent.get("priority") or 50),
-                            idempotency_scope="guardian-routine-v2-leaf",
+                            idempotency_scope=PROCEDURE_LEAF_SCOPE,
                             idempotency_key=f"{parent_id}:{step_id}:{child_id}",
                             origin_thread_id=session_id,
                         ),

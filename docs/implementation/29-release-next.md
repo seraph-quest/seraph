@@ -171,5 +171,9 @@ rest of its changes.
   runs on. A restart, the end of a calendar event or a Telegram message does not count
   as coming back. Held messages do not expire while you are away or in a meeting.
   The daemon now also reports that you are there when you stay in one window or return
-  to it. **Restart the daemon after the update to get this.** Scheduled messages and the
-  strategist's own suggestions are not held: they can still arrive at any time.
+  to it. **Restart the daemon after the update to get this.** Scheduled messages, the
+  strategist's own suggestions, urgent messages and those for which Seraph has learned
+  that you prefer desktop notifications are not held: they can still arrive at any time.
+- **Held calendar alerts now reach the cockpit.** Messages of Seraph's own checks that
+  were held could only go out through the desktop daemon. Held goal states no longer
+  show up as empty lines.

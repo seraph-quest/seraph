@@ -2194,7 +2194,10 @@ focus, or when focus ends while the user is free and a cockpit or the daemon is
 connected. Otherwise the release stays owed: a later refresh starts it once that
 is so, also after a restart, and tries again only after a connection is made or
 lost, or a try failed with an error. One delivery runs at a time.
-The queue's 24-hour expiry pauses in focus and starts again when focus ends.
+A message that a scheduler job queues without a session, goal or user has no owner, so
+it can go to the cockpit; an owner-bound one needs the daemon. An ambient state without
+text is not queued. The queue's 24-hour expiry pauses in focus and starts again when
+focus ends.
 
 **Away and back.** `derive_state` returns `away` once the last activity is more
 than 30 minutes old, and when a blocked state ends with no known activity. Only

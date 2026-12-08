@@ -1194,20 +1194,35 @@ async def deliver_or_queue(
                 "intervention_id": intervention_id,
                 "session_id": session_id,
             }
-            if session_id is not None or owner_principal_id is not None or operator_session_id is not None:
+            # A scheduler job is nobody's login: stored as the owner, it would keep the message out of the cockpit.
+            for_everyone = (
+                trusted_type == "service"
+                and trusted_principal.principal_id.startswith("service:scheduler:")
+                and owner_principal_id == trusted_principal.principal_id
+                and session_id is None
+                and operator_session_id is None
+                and not notification_budget
+            )
+            if not for_everyone and (
+                session_id is not None or owner_principal_id is not None or operator_session_id is not None
+            ):
                 insight_kwargs["owner_principal_id"] = owner_principal_id
                 insight_kwargs["operator_session_id"] = operator_session_id
             if notification_budget:
                 insight_kwargs.update(notification_budget)
-            await insight_queue.enqueue(
-                **insight_kwargs,
-            )
+            # An ambient state without text has nothing to show later; the next one replaces it.
+            held = bool(message.content.strip())
+            if held:
+                await insight_queue.enqueue(
+                    **insight_kwargs,
+                )
             if decided_in_focus and context_manager.get_context().interruption_mode != InterruptionMode.focus.value:
                 # Focus ended after the decision, and the delivery that followed may have missed this message.
                 context_manager.release_held_messages()
-            logger.info("Queued proactive message (state=%s, mode=%s)", ctx.user_state, ctx.interruption_mode)
+            if held:
+                logger.info("Queued proactive message (state=%s, mode=%s)", ctx.user_state, ctx.interruption_mode)
             await log_observer_delivery_event(
-                decision="queued",
+                decision="queued" if held else "silenced",
                 message_type=message.type,
                 intervention_type=intervention_type,
                 urgency=urgency,

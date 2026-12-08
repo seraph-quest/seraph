@@ -37,6 +37,7 @@ MAIL_ROWS = {
         "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot", "run_owned")),
     "src.integrations.gmail_controls:_run_mail_source_control",
     "src.integrations.gmail_controls:finish_in_thread",
+    "src.integrations.gmail_controls:finish",
 }
 
 

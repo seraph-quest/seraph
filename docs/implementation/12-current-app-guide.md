@@ -5078,14 +5078,30 @@ retained checkpoint for one interrupted commit or the latest ledger is
 restored. A content-only edit to a row no operation touches is found by full
 verification. That re-validates every row's evidence, key, content digest and
 the totals, and runs on the first accounting writer of each process, on any
-writer once the last full pass is over 20 minutes old, on the rare writers
-(recovery, settings saves, denial quiescence, research funding/rebind/cancel,
-research readback), at startup recovery, every 10 minutes from the
+writer once the last full pass is over 20 minutes old, every 10 minutes from the
 `inference_ledger_verification` scheduler job (a deferred read that, after an
 in-lock re-check, reseals and records a history gap instead of latching
-accounting), and in every workspace CLI tool. The scoped reads cannot be emptied either: a general-task group read
+accounting), and in every workspace CLI tool. Startup recovery runs that same
+lock-free verifier first, so its sweep is bounded too (#1095); only a failed
+pass is re-checked in full under the lock, where it reseals. The rare
+writers and readers (recovery, settings saves, denial quiescence, research
+funding, rebind and cancel, research readback and the research claim check)
+use the same bounded verification as the hot writers: they read rows by id or
+by job. Recovery loads only open requests of running jobs without a live lease,
+and research cancel only its own group's open requests, so unpriced requests do
+not add up; a request whose job row is gone is skipped. Research readback verifies without
+the exclusive accounting lock, as status reads do, and falls back to the full
+check under the lock when that fast proof fails. The programme lineage check
+takes each row's programme from its digest-covered admission evidence, so an
+edit to the unsealed run row is refused rather than hiding that row. Consumer
+reads outside the accounting writer path (opportunity runtime, research
+snapshot and close-out, repository source recovery) only classify job or
+display state; they are not digest-checked and never admit a provider call. The scoped reads cannot be emptied either: a general-task group read
 must return exactly the sealed member count for that group, a discovery
-programme read the sealed count of discovery-service rows, and the near-text
+programme read the sealed count of discovery-service rows, recovery and
+research cancel compare the number of open requests per state with the sealed
+count (an edit that keeps those numbers equal on a request they do not load is
+recorded by the next full verification), and the near-text
 outstanding check reads a sealed per-owner count of `reserved` and
 `contact_started` rows (an unpriced row no longer counts), so hiding a row by editing its
 lookup key, owner, job, state or runtime path is still counted or recorded as

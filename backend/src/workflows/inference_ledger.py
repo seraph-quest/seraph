@@ -5,7 +5,7 @@ under ``BEGIN IMMEDIATE``, so each writer-lock hold grew with ledger size.
 Ledger digest v2 (``src.workspace.accounting_witness``) makes the check
 incremental without weakening what admission trusts:
 
-* **Fast verification** (hot writers and status reads). The external witness
+* **Fast verification** (every accounting writer and reader, #1095). The external witness
   must equal the account witness. The ordered root of the stored row digests
   plus the account record (including its running totals) must reproduce the
   account digest. Every row the operation reads to decide, or modifies, must
@@ -13,17 +13,30 @@ incremental without weakening what admission trusts:
   editing an untouched row cannot change one.
 * **Full verification** (first writer per process and deployment, any writer
   once the last full pass is older than ``2 * FULL_VERIFICATION_INTERVAL``,
-  the rare writers, startup recovery, the background verifier, and the
-  maintenance tools). It re-validates every row's evidence and group key,
+  the background verifier, which startup recovery runs first off the writer
+  lock, and the maintenance tools). It re-validates every row's evidence and group key,
   recomputes every row digest from content and the totals from every row.
 
 Scoped reads select rows by unhashed or content columns (the private
 ``group_lookup_key``, owner, job). Each must return exactly the count sealed in
-the totals for its scope (per group key, discovery-service rows), and the
-near-text outstanding check reads its sealed per-owner count instead of a
-query, so a row hidden by editing an untouched row's columns is refused rather
-than under-counted. A content edit to a row no operation reads is caught at
-the next full verification and cannot change any admission decision.
+the totals for its scope (per group key, discovery-service rows), recovery and
+research cancel load only the open rows they could act on and check the count
+of open rows per state against the sealed counts, and the near-text outstanding check reads its sealed per-owner count
+instead of a query, so a row hidden by editing an untouched row's columns is
+found again (the ledger reseals from content, #1284) rather than skipped. An
+edit that keeps those open counts equal on a row recovery or cancel does not
+load (its job, or offsetting states) is recorded by the next full verification;
+decisions follow stored content either way. The
+programme lineage check also takes each row's programme from its
+digest-covered evidence, not only the unsealed run row. A content edit to a
+row no operation reads is caught at the next full verification and cannot
+change any admission decision.
+
+Accepted residual (#1095): consumer reads outside the accounting writer path
+(guardian opportunity runtime, research snapshot and coordinator close-out,
+repository source recovery) read request records without digest checks. They
+classify job or display state only and never admit a provider call; a row
+hidden from them is caught by the next full verification.
 """
 
 from __future__ import annotations

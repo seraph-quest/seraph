@@ -23,7 +23,7 @@ def _resolve_scope(
     owner_session_id: str | None,
     service_id: str | None,
 ) -> tuple[str, str | None, str | None, str | None] | None:
-    """Resolve a trusted owner scope or an explicitly registered service scope."""
+    """Resolve the requested owner scope or registered service scope; ``None`` if it is refused."""
     owner = _normalized(owner_principal_id)
     session = _normalized(owner_session_id)
     service = _normalized(service_id)
@@ -50,24 +50,6 @@ def _resolve_scope(
             return None
         return "owner", owner, session, None
 
-    if service is None and principal is not None:
-        if (
-            principal.authenticated
-            and not principal.revoked
-            and principal_type is PrincipalType.OPERATOR
-        ):
-            principal_owner = _normalized(principal.principal_id)
-            principal_session = _normalized(principal.operator_session_id)
-            if principal_owner and principal_session:
-                return "owner", principal_owner, principal_session, None
-        if (
-            principal.authenticated
-            and not principal.revoked
-            and principal_type is PrincipalType.SERVICE
-            and _normalized(principal.principal_id) in _REGISTERED_SERVICE_IDENTITIES
-        ):
-            service = _normalized(principal.principal_id)
-
     if service in _REGISTERED_SERVICE_IDENTITIES and principal is not None:
         if (
             not principal.authenticated
@@ -79,21 +61,6 @@ def _resolve_scope(
     if service in _REGISTERED_SERVICE_IDENTITIES:
         return "service", None, None, service
     return None
-
-
-def _scope_requested(*scope: str | None) -> bool:
-    """Whether this refresh asked for someone's goals, by its arguments or by the principal it runs as.
-
-    A refresh without a scope, at startup or in a scheduled job, leaves goals out by design. A
-    principal that is revoked, unauthenticated or an operator is a claim to a scope, so refusing it is a fault.
-    """
-    if any(_normalized(value) for value in scope):
-        return True
-    principal = get_current_trust_principal()
-    return principal is not None and (
-        not principal.authenticated or principal.revoked
-        or principal.principal_type == PrincipalType.OPERATOR
-    )
 
 
 async def gather_goals(
@@ -115,7 +82,8 @@ async def gather_goals(
             owner_session_id=owner_session_id,
             service_id=service_id,
         )
-        if scope is None and not _scope_requested(owner_principal_id, owner_session_id, service_id):
+        if not any(map(_normalized, (owner_principal_id, owner_session_id, service_id))):
+            # The result goes into the shared snapshot, so it never holds goals, whoever is signed in.
             await log_integration_event(
                 integration_type="observer_source",
                 name="goals",

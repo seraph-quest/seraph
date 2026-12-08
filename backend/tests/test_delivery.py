@@ -2137,8 +2137,9 @@ async def test_goals_left_out_of_an_unscoped_refresh_never_hold_a_message_back(
     ({"service_id": "service:strategist"}, None),
     ({"owner_principal_id": "operator"}, None),
     ({"service_id": "service:unregistered"}, None),
-    ({}, TrustPrincipal(principal_id="operator", principal_type=PrincipalType.OPERATOR,
-                        operator_session_id="root", revoked=True)),
+    ({"owner_principal_id": "operator", "owner_session_id": "root"},
+     TrustPrincipal(principal_id="operator", principal_type=PrincipalType.OPERATOR,
+                    operator_session_id="root", revoked=True)),
 ], ids=["goals_read_raises", "half_an_owner_scope", "unregistered_service", "revoked_principal"])
 async def test_a_failed_goals_read_or_an_invalid_scope_still_defers(async_db, monkeypatch, scope, principal):
     from src.approval.runtime import reset_runtime_context, set_runtime_context

@@ -94,11 +94,21 @@ class TestGoalSource:
         )
 
     @pytest.mark.asyncio
-    async def test_without_scope_leaves_goals_out_without_global_read(self):
+    @pytest.mark.parametrize("principal", [
+        None,
+        TrustPrincipal("service:scheduler:goal_check", PrincipalType.SERVICE),
+        TrustPrincipal("service:strategist", PrincipalType.SERVICE),
+        TrustPrincipal("operator:test", PrincipalType.OPERATOR, operator_session_id="operator-session:test"),
+    ], ids=["none", "scheduler", "strategist", "operator"])
+    async def test_without_scope_leaves_goals_out_without_global_read(self, principal):
+        """The result is shared, so not even the signed-in principal's own goals are read."""
         mock_repo = AsyncMock()
-
-        with patch("src.goals.repository.goal_repository", mock_repo):
-            result = await gather_goals()
+        tokens = set_runtime_context(None, "high_risk", trust_principal=principal)
+        try:
+            with patch("src.goals.repository.goal_repository", mock_repo):
+                result = await gather_goals()
+        finally:
+            reset_runtime_context(tokens)
 
         assert result == {"active_goals_summary": "", "observer_source_status": "left_out"}
         mock_repo.list_goals.assert_not_awaited()
@@ -110,9 +120,11 @@ class TestGoalSource:
         ({"service_id": "service:other"}, None),
         (_OWNER_SCOPE, TrustPrincipal("operator:other", PrincipalType.OPERATOR, operator_session_id="other")),
         ({"service_id": "service:strategist"}, TrustPrincipal("service:other", PrincipalType.SERVICE)),
-        ({}, TrustPrincipal("service:strategist", PrincipalType.SERVICE, revoked=True)),
-        ({}, TrustPrincipal("anonymous", PrincipalType.ANONYMOUS, authenticated=False)),
-        ({}, TrustPrincipal("operator:test", "operator")),
+        (_OWNER_SCOPE, TrustPrincipal("operator:test", PrincipalType.OPERATOR, revoked=True,
+                                      operator_session_id="operator-session:test")),
+        (_OWNER_SCOPE, TrustPrincipal("operator:test", PrincipalType.OPERATOR, authenticated=False,
+                                      operator_session_id="operator-session:test")),
+        (_OWNER_SCOPE, TrustPrincipal("operator:test", PrincipalType.OPERATOR)),
     ], ids=["no_session", "no_owner", "unregistered_service", "other_operator", "other_service",
             "revoked", "unauthenticated", "operator_without_session"])
     async def test_a_refused_scope_is_degraded_and_reads_nothing(self, scope, principal):

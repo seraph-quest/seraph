@@ -2128,7 +2128,11 @@ owners have no consent of their own, so only the domain decides them
   degraded source or a blocked observer still does. Goals belong to a scope, so
   a refresh that asks for none (startup and the scheduled jobs) leaves them out
   (`left_out`). That is expected: it changes neither `data_quality` nor
-  confidence. A refused scope (`goal_scope_required`) or a failed goals read
+  confidence. Only the scheduled `strategist_tick` job may read all goals; its
+  service id without the scheduler's principal is refused, and scoped goals are
+  never written to memory episodes. Modes, the attention budget, screen content
+  and daemon state have one source, the shared context, for every scope.
+  A refused scope (`goal_scope_required`) or a failed goals read
   (`goal_read_failed`) is degraded. Event times
   without an offset are in `user_timezone`; all-day events never count as
   about to start.

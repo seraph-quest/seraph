@@ -10,11 +10,29 @@ from src.security.trust_contract import PrincipalType
 
 logger = logging.getLogger(__name__)
 
-_REGISTERED_SERVICE_IDENTITIES = frozenset({"service:strategist"})
+_STRATEGIST_SERVICE_ID = "service:strategist"
+# The principal ``scheduler.engine._async_job_wrapper`` binds for the ``strategist_tick`` job only.
+_STRATEGIST_PRINCIPAL_ID = "service:scheduler:strategist_tick"
 
 
 def _normalized(value: object) -> str | None:
     return str(value or "").strip() or None
+
+
+def is_scheduled_strategist(service_id: str) -> bool:
+    """Whether the strategist's service scope is asked for by the strategist job itself.
+
+    ``service_id`` only names the scope; the bound principal proves the caller.
+    """
+    principal = get_current_trust_principal()
+    return (
+        service_id == _STRATEGIST_SERVICE_ID
+        and principal is not None
+        and principal.authenticated
+        and not principal.revoked
+        and principal.principal_type == PrincipalType.SERVICE
+        and principal.principal_id == _STRATEGIST_PRINCIPAL_ID
+    )
 
 
 def _resolve_scope(
@@ -50,15 +68,7 @@ def _resolve_scope(
             return None
         return "owner", owner, session, None
 
-    if service in _REGISTERED_SERVICE_IDENTITIES and principal is not None:
-        if (
-            not principal.authenticated
-            or principal.revoked
-            or principal_type is not PrincipalType.SERVICE
-            or _normalized(principal.principal_id) != service
-        ):
-            return None
-    if service in _REGISTERED_SERVICE_IDENTITIES:
+    if service is not None and is_scheduled_strategist(service):
         return "service", None, None, service
     return None
 
@@ -116,8 +126,8 @@ async def gather_goals(
             )
         else:
             # This is deliberately the only global read path. It is available
-            # only to the fixed service identity above, never to an anonymous
-            # or arbitrary service context.
+            # only to the scheduled strategist, never to an anonymous or
+            # arbitrary service context.
             goals = await goal_repository.list_goals(status="active")
 
         if not goals:

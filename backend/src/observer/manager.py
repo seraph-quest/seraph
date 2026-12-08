@@ -142,12 +142,25 @@ def _observer_inactive(context: CurrentContext, reason: str) -> CurrentContext:
     )
 
 
+# Set by the operator, the daemon or delivery, not observed by a refresh. ``ContextManager._context``
+# is their only source: every other snapshot takes them from there when it is read or stored.
+_SHARED_FIELDS = (
+    "approval_mode", "tool_policy_mode", "mcp_policy_mode", "capture_mode", "interruption_mode",
+    "attention_budget_remaining", "attention_budget_last_reset", "last_interaction",
+    "active_window", "screen_context", "last_daemon_post",
+    "last_native_notification_at", "last_native_notification_title", "last_native_notification_outcome",
+)
+
+
 class ContextManager:
     def __init__(self) -> None:
         self._context = CurrentContext()
         self._scoped_contexts: dict[tuple[str, ...], CurrentContext] = {}
         self._lock = asyncio.Lock()
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
+
+    def _with_shared_fields(self, context: CurrentContext) -> CurrentContext:
+        return replace(context, **{name: getattr(self._context, name) for name in _SHARED_FIELDS})
 
     @staticmethod
     def _scope_key(
@@ -164,7 +177,10 @@ class ContextManager:
         if owner is not None or session is not None:
             return ("invalid",)
         if service is not None:
-            return ("service", service)
+            from src.observer.sources.goal_source import is_scheduled_strategist
+
+            # That snapshot holds every owner's goals, so naming the service is not enough to reach it.
+            return ("service", service) if is_scheduled_strategist(service) else ("invalid",)
         return None
 
     def get_context(
@@ -192,7 +208,10 @@ class ContextManager:
         else:
             scoped = self._scoped_contexts.get(key)
             if scoped is not None:
-                context = scoped
+                context = self._with_shared_fields(scoped)
+                if (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
+                    # Still blocked when stored: the shared screen content stays out.
+                    context = _observer_inactive(context, context.data_quality_reason)
             else:
                 # A scoped refresh may not have completed yet. Preserve harmless
                 # operator state, but never carry an unrelated goal summary forward.
@@ -285,7 +304,11 @@ class ContextManager:
                     owner_session_id=owner_session_id,
                     service_id=service_id,
                 )
-                old = self._scoped_contexts.get(scope_key, self._context) if scope_key else self._context
+                # Only a refresh replaces ``_context`` and this one holds the lock, so ``shared`` stays
+                # the object the setters change while this refresh awaits.
+                shared = self._context
+                old = self._scoped_contexts.get(scope_key) if scope_key else None
+                old = shared if old is None else self._with_shared_fields(old)
 
                 active_sources = _active_observer_definitions()
                 source_results: dict[str, dict] = {}
@@ -355,15 +378,13 @@ class ContextManager:
                     previous_state=old.user_state,
                     time_of_day=time_data.get("time_of_day", "unknown"),
                     is_working_hours=time_data.get("is_working_hours", False),
-                    last_interaction=old.last_interaction,
-                    active_window=old.active_window,
+                    last_interaction=shared.last_interaction,
+                    active_window=shared.active_window,
                 )
 
                 # Check for daily budget reset
-                budget = old.attention_budget_remaining
-                last_reset = old.attention_budget_last_reset
-                budget, last_reset = self._maybe_reset_budget(
-                    old.interruption_mode, budget, last_reset,
+                shared.attention_budget_remaining, shared.attention_budget_last_reset = self._maybe_reset_budget(
+                    shared.interruption_mode, shared.attention_budget_remaining, shared.attention_budget_last_reset,
                 )
 
                 assessment = derive_observer_assessment(
@@ -371,12 +392,12 @@ class ContextManager:
                     upcoming_events=calendar_data.get("upcoming_events", []),
                     recent_git_activity=git_data.get("recent_git_activity"),
                     active_goals_summary=goal_data.get("active_goals_summary", ""),
-                    active_window=old.active_window,
-                    screen_context=old.screen_context,
+                    active_window=shared.active_window,
+                    screen_context=shared.screen_context,
                     data_quality="good" if only_calendar_unavailable else data_quality,
                     user_state=new_user_state,
-                    interruption_mode=old.interruption_mode,
-                    attention_budget_remaining=budget,
+                    interruption_mode=shared.interruption_mode,
+                    attention_budget_remaining=shared.attention_budget_remaining,
                 )
                 try:
                     from src.observer.screen_repository import screen_observation_repo
@@ -387,7 +408,7 @@ class ContextManager:
                     logger.debug("Failed to load active project during observer refresh", exc_info=True)
                     active_project = old.active_project
 
-                new_context = CurrentContext(
+                new_context = self._with_shared_fields(CurrentContext(
                     time_of_day=time_data.get("time_of_day", "unknown"),
                     day_of_week=time_data.get("day_of_week", "unknown"),
                     is_working_hours=time_data.get("is_working_hours", False),
@@ -396,24 +417,9 @@ class ContextManager:
                     recent_git_activity=git_data.get("recent_git_activity"),
                     active_goals_summary=goal_data.get("active_goals_summary", ""),
                     active_project=active_project,
-                    # Preserve externally-managed fields from old context
-                    last_interaction=old.last_interaction,
                     user_state=new_user_state,
-                    interruption_mode=old.interruption_mode,
-                    attention_budget_remaining=budget,
-                    active_window=old.active_window,
-                    screen_context=old.screen_context,
-                    last_daemon_post=old.last_daemon_post,
-                    last_native_notification_at=old.last_native_notification_at,
-                    last_native_notification_title=old.last_native_notification_title,
-                    last_native_notification_outcome=old.last_native_notification_outcome,
-                    capture_mode=old.capture_mode,
-                    tool_policy_mode=old.tool_policy_mode,
-                    mcp_policy_mode=old.mcp_policy_mode,
-                    approval_mode=old.approval_mode,
                     # Phase 3.3 tracking
                     previous_user_state=old.user_state,
-                    attention_budget_last_reset=last_reset,
                     data_quality=data_quality,
                     data_quality_reason=None if data_quality == "good" else ",".join(quality_reasons) or None,
                     only_calendar_unavailable=only_calendar_unavailable,
@@ -421,7 +427,7 @@ class ContextManager:
                     salience_level=assessment.salience_level,
                     salience_reason=assessment.salience_reason,
                     interruption_cost=assessment.interruption_cost,
-                )
+                ))
                 observer_transition_count = 0
                 # #1360 review B2: the first admitted refresh after a block compares against the
                 # neutral snapshot, so every difference is the block itself, not an observed change.
@@ -430,9 +436,11 @@ class ContextManager:
                     try:
                         from src.memory.observer_episodes import record_observer_transition_episodes
 
+                        # Every owner can recall these episodes, so a scope's goals stay out of them.
+                        hidden = {"active_goals_summary": ""} if scope_key else {}
                         observer_transition_count = await record_observer_transition_episodes(
-                            old_context=old,
-                            new_context=new_context,
+                            old_context=replace(old, **hidden),
+                            new_context=replace(new_context, **hidden),
                             active_project=active_project,
                         )
                     except Exception:
@@ -477,6 +485,8 @@ class ContextManager:
                     },
                 )
 
+                # Again, with no await before the store: a change made since is never overwritten.
+                new_context = self._with_shared_fields(new_context)
                 if scope_key:
                     self._scoped_contexts[scope_key] = new_context
                 else:

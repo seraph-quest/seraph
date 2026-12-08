@@ -396,7 +396,7 @@ class TestPollLoopOfflineBackend:
         # Here all the time, reading one window: said once per idle timeout.
         ([1.0, 1.0, 1.0, 1.0], 2),
         # The idle check fails, so nothing is known about the user.
-        ([0.0, 0.0, 0.0, 0.0], 1),
+        ([None, None, None, None], 1),
         ([1.0, 600.0, 600.0, 600.0], 1),
     ])
     async def test_an_unchanged_window_is_posted_again_only_for_a_present_user(self, idle_readings, expected_posts):
@@ -431,4 +431,5 @@ class TestPollLoopOfflineBackend:
             with pytest.raises(asyncio.CancelledError):
                 await poll_loop("http://localhost:9999", interval=1, idle_timeout=300, verbose=False)
 
-        assert posts == [{"active_window": "Safari \u2014 Docs"}] * expected_posts
+        unknown = {"user_present": False} if idle_readings[0] is None else {}
+        assert posts == [{"active_window": "Safari \u2014 Docs", **unknown}] * expected_posts

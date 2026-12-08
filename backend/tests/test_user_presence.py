@@ -219,3 +219,73 @@ async def test_reading_saved_modes_or_a_screen_text_is_not_activity(async_db):
     context_manager.update_screen_context(None, "Some text")
     assert context_manager._last_activity() is None
     assert (await context_manager.refresh()).user_state == "away"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", ["Safari", "iTerm2"])
+async def test_messages_outlast_a_weekend_away(night, window):
+    """Their 24 hours do not run out while the user is away, with an IDE left in front or an event meanwhile."""
+    context_manager.update_screen_context(window, None)
+    await _hold_notes()
+    await night.pass_hours(30)
+    night.event = "Maintenance window"
+    await night.pass_hours(1)
+    night.event = None
+    await night.pass_hours(30)
+    assert await night.sent() == "" and await insight_queue.count() == 2
+    _input()
+    await night.refresh()
+    await _each_sent_once(night)
+
+
+@pytest.mark.asyncio
+async def test_coming_back_renews_only_what_expired_meanwhile(async_db):
+    with use_fake_clock(start=EVENING.timestamp()) as clock:
+        old = await insight_queue.enqueue("Old note")
+        clock.advance(20 * 3600)
+        new = await insight_queue.enqueue("New note")
+        clock.advance(5 * 3600)
+        await insight_queue.restart_expiry(only_expired=True)
+        assert {row.id for row in await insight_queue.peek_all()} == {old.id, new.id}
+        clock.advance(20 * 3600)
+        assert [row.id for row in await insight_queue.peek_all()] == [old.id]
+        clock.advance(5 * 3600)
+        assert await insight_queue.peek_all() == []
+
+
+@pytest.mark.asyncio
+async def test_messages_that_cannot_be_renewed_keep_the_user_away_until_they_can(async_db):
+    context_manager.use_saved_modes(UserProfile(id="singleton"))
+    _chat()
+    with patch.object(insight_queue, "restart_expiry", AsyncMock(side_effect=RuntimeError("locked"))):
+        assert (await context_manager.refresh()).user_state == "away"
+    assert (await context_manager.refresh()).user_state == "transitioning"
+
+
+@pytest.mark.asyncio
+async def test_a_window_without_seen_input_is_not_activity(client):
+    body = {"active_window": "Safari", "user_present": False}
+    assert (await client.post("/api/observer/context", json=body)).status_code == 200
+    assert context_manager.get_context().active_window == "Safari"
+    assert context_manager._last_activity() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, path, body", [
+    ("put", "/api/settings/tool-policy-mode", {"mode": "safe"}),
+    ("put", "/api/settings/mcp-policy-mode", {"mode": "disabled"}),
+    ("put", "/api/settings/approval-mode", {"mode": "high_risk"}),
+    ("post", "/api/goals", {"title": "Ship the release"}),
+    ("patch", "/api/goals/missing", {"title": "Ship the release"}),
+    ("delete", "/api/goals/missing", None),
+    ("post", "/api/approvals/missing/approve", None),
+    ("post", "/api/approvals/missing/deny", None),
+    ("post", "/api/approvals/missing/revoke", {"expected_revision": 1}),
+])
+async def test_what_the_operator_does_in_the_cockpit_is_activity(client, method, path, body):
+    for read in ("/api/goals", "/api/approvals/pending", "/api/settings/tool-policy-mode"):
+        await client.get(read)
+    assert context_manager._last_activity() is None
+    response = await client.request(method, path, json=body)
+    assert response.status_code in {200, 201, 404}, response.text
+    assert context_manager._last_activity() is not None

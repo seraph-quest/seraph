@@ -64,6 +64,7 @@ async def redact_secrets_in_text_readonly(
     try:
         secrets = list((await db.execute(select(Secret))).scalars())
     except Exception:
+        logger.warning("Read-only vault redaction could not read the secret rows", exc_info=True)
         if fail_closed:
             return "[redaction unavailable]"
         return text
@@ -106,6 +107,7 @@ async def redact_secrets_in_text_readonly(
                 except OSError:
                     pass
     if fernet is None:
+        logger.warning("Read-only vault redaction found no usable vault key")
         return "[redaction unavailable]" if fail_closed else text
 
     values: list[str] = []
@@ -115,6 +117,7 @@ async def redact_secrets_in_text_readonly(
             if len(value) >= minimum_secret_length:
                 values.append(value)
     except (InvalidToken, OSError, RuntimeError, TypeError, ValueError):
+        logger.warning("Read-only vault redaction could not decrypt a stored secret with the current vault key")
         return "[redaction unavailable]" if fail_closed else text
 
     redacted = text

@@ -293,7 +293,9 @@ Verified with offline backend route tests and frontend component tests.
   Mail reply draft and meeting brief run as worker turns admitted before the
   first source read; a runtime refusal is retry-safe and a refused settlement
   adopts nothing (`board_worker_runtime_unavailable`,
-  `board_worker_settlement_refused`).
+  `board_worker_settlement_refused`). Both, like guardian work, refuse a
+  running build their owner row does not name, and Settings shows where drafts
+  run (#1144).
 - **Memory flushes:** a flush inside an operator's turn is admitted under that
   operator's Root.
 - **Default cutover:** the boot cutover moves the presets owner first, then
@@ -1731,7 +1733,8 @@ diagnostics as plaintext. While the call runs, a model-fabric egress binding
 lets the NEAR TEE adapter send only that exact request: any other body or
 target is refused in `prepare_near_tee_call`, before any reservation, and
 again at the precontact guard. The single-shot repair consent pins the same
-exact body and route digests. A repository-sized slot at real NEAR prices
+exact body and route digests, and its preview shows the model and the plaintext
+disclosure before the operator allows it (#1195). A repository-sized slot at real NEAR prices
 costs about 2.7k micro-USD per request; that is spend history only, since
 ADR-037 (#1284) removed the slot bound and the Task/Goal cost limits. Every other per-request gate
 (model echo, `x-no-aliasing`, billing readback) is unchanged; `near_tee_route_unsupported` is no longer produced and stays only

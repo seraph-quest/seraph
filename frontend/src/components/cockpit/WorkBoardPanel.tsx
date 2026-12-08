@@ -122,7 +122,9 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   near_tee_empty_output: "near_tee_empty_output · The NEAR TEE answer was empty; its cost was settled and nothing was adopted.",
   near_tee_answer_invalid: "near_tee_answer_invalid · The NEAR TEE answer was malformed; its cost was settled and nothing was adopted.",
 };
-const blockReasonText = (reason: string | null | undefined) => (reason ? BLOCK_REASON_TEXT[reason] ?? reason : reason);
+const blockReasonText = (reason: string | null | undefined, recovery?: string | null) => (reason
+  ? recovery ? `${reason} · ${recovery}` : BLOCK_REASON_TEXT[reason] ?? reason
+  : reason);
 
 const READBACK_LABELS: Record<WorkBoardReadbackStatus, string> = {
   not_started: "Not started",
@@ -3525,7 +3527,7 @@ function WorkBoardPanel({
                               {status === "ready" && task.dispatch_rank !== null && <div>Server dispatch rank: #{task.dispatch_rank}</div>}
                               {task.dispatch_wait_reason && <div className="text-amber-200">Dispatch waiting: {task.dispatch_wait_reason === "browser_cleanup_required" ? "browser cleanup recovery is required" : task.dispatch_wait_reason}</div>}
                               {status === "running" && <div>Lease: {active ? safeDateTime(latest?.lease_expires_at) : "not active"} · started {formatAge(latest?.started_at)}</div>}
-                              {status === "blocked" && <div className="text-amber-200">Blocked: {blockReasonText(task.block_reason) || "The server did not provide a safe reason."}</div>}
+                              {status === "blocked" && <div className="text-amber-200">Blocked: {blockReasonText(task.block_reason, task.block_recovery) || "The server did not provide a safe reason."}</div>}
                               {status === "review" && <div>Reviewer: {task.reviewer_id ?? "Not named"} · Readback: {READBACK_LABELS[task.readback_status]} · Verification: {VERIFICATION_LABELS[task.verification_status]}</div>}
                             </div>
                           </button>
@@ -3712,7 +3714,7 @@ function WorkBoardPanel({
 
               <section className="rounded border border-white/10 p-3">
                 <div className="font-semibold">Actions and recovery</div>
-                <div className="mt-1">{selectedTask.status === "blocked" ? `Blocked: ${blockReasonText(selectedTask.block_reason) || "No safe reason was supplied."}` : `Current state: ${STATUS_LABELS[selectedTask.status]}`}</div>
+                <div className="mt-1">{selectedTask.status === "blocked" ? `Blocked: ${blockReasonText(selectedTask.block_reason, selectedTask.block_recovery) || "No safe reason was supplied."}` : `Current state: ${STATUS_LABELS[selectedTask.status]}`}</div>
                 {selectedTask.recovery_action && <div className="mt-1">Server recovery action: {RECOVERY_LABELS[selectedTask.recovery_action]}</div>}
                 {selectedTask.ownership_access !== "recovered_read_only" && ownerPrincipalId && ownerSessionId && (selectedTask.recovery_action === "approve_existing_run" || (attentionContext?.taskId === selectedTask.task_id && attentionContext.approvalId)) && <TaskApprovalReview
                   task={selectedTask} owner={{ principalId: ownerPrincipalId, sessionId: ownerSessionId }} approvalId={attentionContext?.taskId === selectedTask.task_id ? attentionContext.approvalId : null}

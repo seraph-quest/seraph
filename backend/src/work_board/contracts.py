@@ -396,6 +396,8 @@ TaskIdentity = Annotated[str, Field(min_length=1, max_length=128)]
 TaskDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 NativeInvocationIdentity = Annotated[str, Field(min_length=1, max_length=256)]
 TaskManifestPhase = Literal["native_ready", "native_wait", "assembly", "operator_paused", "approval_wait", "cancelled", "unknown_recovery", "complete"]
+# A Board task that is one step of a running guardian-routine.v2 procedure.
+PROCEDURE_LEAF_SCOPE = "guardian-routine-v2-leaf"
 GENERAL_TASK_NATIVE_CHILD_KIND = "general_task_native_tool_v1"
 GENERAL_TASK_NATIVE_CHILD_CAPABILITY = "agent.native-tool-step.v1"
 GENERAL_TASK_MANIFEST_KEY = "general-task:current-manifest:v1"

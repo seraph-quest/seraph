@@ -1100,7 +1100,8 @@ meeting preparation or a procedure run has stopped with no retry left, its card
 offers **Close this run** instead: the existing cancel action ends the stopped
 run, so it no longer counts against the Goal's limit of open runs. It is refused
 while anything in the run is active or unresolved, and it contacts nothing. A
-run still marked running counts as stopped once its worker's lease has ended. A
+run still marked running counts as stopped once its worker's lease has ended.
+Editing or pausing the Goal afterwards does not prevent the close. A
 mail draft or meeting preparation that finds its Goal full stays retryable.
 `/api/runtime/status` reports `board_worker_runtime`, and the Settings Cordis panel shows where drafts run and the fix when they are blocked.
 A legacy owner runs today's path holding the drain gate; a Cordis owner that is not

@@ -2743,7 +2743,8 @@ class WorkBoardRepository:
             return None
         if task.idempotency_scope == "calendar-observation" and await db.scalar(
                 select(WorkBoardEvent.event_id).where(WorkBoardEvent.task_id == task.task_id,
-                    WorkBoardEvent.kind.in_(("task.promote", "task.retry", "task.unblock"))).limit(1)) is None:
+                    WorkBoardEvent.kind.in_(("task.promote", "task.specified", "task.retry",
+                                               "task.unblock", "task.unblocked"))).limit(1)) is None:
             # An earlier version put scheduled proposals straight in Todo. Nobody accepted this one.
             owner = WorkBoardOwner(principal_id=task.owner_principal_id, session_id=task.owner_session_id)
             await self._cas_task_update(db, owner, task, expected_revision=int(expected_revision), values={

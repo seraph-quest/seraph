@@ -74,6 +74,7 @@ from src.work_board.repository import (
 )
 from src.work_board.tools import WorkBoardWorkerRequest
 from src.tools.work_board_tools import WorkBoardWorkerHost
+from src.workflows.inference_accounting import InferenceAccountingError
 from src.workflows.job_runtime import (
     DurableJobAdmissionDenied,
     DurableJobError,
@@ -4064,8 +4065,8 @@ class WorkBoardDispatcher:
             # The existing stale-run recovery settles each one, and keeps anything unresolved as unresolved.
             try:
                 for job_id in abandoned:
-                    await self.jobs.recover_stale_job(job_id, now=self.now())
-            except DurableJobError as exc:
+                    await self.jobs.recover_stale_job(job_id, now=self.now(), goal_may_have_changed=True)
+            except (DurableJobError, InferenceAccountingError) as exc:
                 raise unresolved from exc
             if await self._stopped_run_tree(task, attempt) is None:
                 raise unresolved

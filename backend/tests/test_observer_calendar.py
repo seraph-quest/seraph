@@ -211,3 +211,14 @@ async def test_an_all_day_event_is_never_about_to_start(async_db, google, monkey
         context, alerts, _reasons = await _scan(monkeypatch)
     assert [event["summary"] for event in context.upcoming_events] == ["Offsite"]
     assert alerts == [] and context.salience_reason != "upcoming_event"
+
+
+@pytest.mark.asyncio
+async def test_all_day_and_started_events_do_not_hide_the_next_meeting(async_db, google, monkeypatch):
+    """Google lists them first; the meeting in progress and the next one still count."""
+    days = [{**ALL_DAY, "id": f"day-{n}", "summary": f"Offsite {n}"} for n in range(3)]
+    google.items = [*days, STARTED, SOON]
+    context, alerts, _reasons = await _scan(monkeypatch)
+    assert context.current_event == "Review"
+    assert [event["summary"] for event in context.upcoming_events] == ["Offsite 0", "Review", "Standup"]
+    assert len(alerts) == 1 and "Standup" in alerts[0]

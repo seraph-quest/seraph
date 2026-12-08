@@ -46,16 +46,14 @@ async def run_calendar_scan() -> None:
             return
 
         if not ctx.upcoming_events:
-            # A source that could not be read is not an empty calendar.
-            calendar_failed = bool({"source_degraded:calendar", "source_error:calendar"}
-                                   & set((ctx.data_quality_reason or "").split(",")))
-            logger.debug("calendar_scan: %s", "calendar unavailable" if calendar_failed else "no upcoming events")
+            reason = "calendar_unavailable" if ctx.calendar_unavailable else "no_upcoming_events"
+            logger.debug("calendar_scan: %s", reason)
             await log_scheduler_job_event(
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
                     "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
-                    "reason": "calendar_unavailable" if calendar_failed else "no_upcoming_events",
+                    "reason": reason,
                 },
             )
             return

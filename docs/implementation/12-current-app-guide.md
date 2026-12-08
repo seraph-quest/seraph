@@ -2085,7 +2085,9 @@ owners have no consent of their own, so only the domain decides them
   admits Calendar contact, checked through `calendar_seam.evaluate()` right
   before the fetch; a refused contact or a failed fetch makes the refreshed
   context `degraded` (`source_degraded:calendar`), and `calendar_scan` then
-  skips as `calendar_unavailable`, not `no_upcoming_events`. Event times
+  skips as `calendar_unavailable`, not `no_upcoming_events`, and the daily
+  briefing says the calendar is unavailable. As with any degraded source,
+  unscheduled messages with urgency below 4 are deferred meanwhile. Event times
   without an offset are in `user_timezone`; all-day events never count as
   about to start.
 - The lifespan's initial refresh now runs after the adapter gate and every

@@ -295,3 +295,30 @@ async def test_daily_briefing_does_not_use_raw_vector_rows_after_canonical_delet
 
     assert memories == "No relevant memories yet."
     assert degraded is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason, unavailable", [("source_degraded:calendar", True), ("source_degraded:goals", False)])
+async def test_daily_briefing_never_presents_an_unreadable_calendar_as_a_free_day(reason, unavailable):
+    ctx = _make_context(upcoming_events=[], data_quality="degraded", data_quality_reason=reason)
+    mock_cm = MagicMock()
+    mock_cm.refresh = AsyncMock(return_value=ctx)
+    prompts = []
+
+    def completion(**kwargs):
+        prompts.append(kwargs["messages"][0]["content"])
+        return _mock_litellm_response("Briefing")
+
+    log = AsyncMock()
+    with (
+        patch("src.observer.manager.context_manager", mock_cm),
+        patch("src.memory.soul.read_soul", return_value="# Soul"),
+        patch("src.scheduler.jobs.daily_briefing.retrieve_hybrid_memory", new=AsyncMock(return_value=_hybrid_memories())),
+        patch("src.scheduler.jobs.daily_briefing.log_scheduler_job_event", log),
+        patch("litellm.completion", side_effect=completion),
+        patch("src.observer.delivery.deliver_or_queue", AsyncMock()),
+    ):
+        await run_daily_briefing()
+    assert ("Calendar unavailable" in prompts[0], "No events scheduled." in prompts[0]) == (unavailable, not unavailable)
+    details = log.await_args.kwargs["details"]
+    assert ("calendar" in details["degraded_inputs"]) == unavailable

@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # Default credential paths (match Docker mount layout)
 _CREDENTIALS_PATH = Path("/app/config/google_credentials.json")
 _CALENDAR_TOKEN_PATH = Path("/app/data/google_calendar_token.json")
+_KEPT_EVENTS = 3
 
 
 def _aware(value: datetime, zone: ZoneInfo) -> datetime:
@@ -45,10 +46,24 @@ def _fetch_events() -> dict:
     # refuses the request otherwise.
     events = list(calendar.get_events(now, end, order_by="startTime", single_events=True))
 
-    upcoming = []
     current_event = None
+    ranks = []
+    for event in events:
+        # All-day events have plain dates: never current, never about to start.
+        if not (isinstance(event.start, datetime) and isinstance(event.end, datetime)):
+            ranks.append(2)
+        elif _aware(event.start, zone) > now:
+            ranks.append(0)
+        else:
+            ranks.append(1)
+            if now < _aware(event.end, zone):
+                current_event = event.summary or "Untitled"
+    # Google lists all-day and started events first; the next meetings must not
+    # fall off the end of the three that are kept. Kept events stay in order.
+    kept = sorted(sorted(range(len(events)), key=lambda index: ranks[index])[:_KEPT_EVENTS])
 
-    for event in events[:3]:
+    upcoming = []
+    for event in (events[index] for index in kept):
         event_dict = {
             "summary": event.summary or "Untitled",
             "start": str(event.start),
@@ -57,11 +72,6 @@ def _fetch_events() -> dict:
         if event.description:
             event_dict["description"] = event.description[:100]
         upcoming.append(event_dict)
-
-        # Check if a timed event is happening now; an all-day event has plain dates.
-        if isinstance(event.start, datetime) and isinstance(event.end, datetime):
-            if _aware(event.start, zone) <= now <= _aware(event.end, zone):
-                current_event = event_dict["summary"]
 
     return {"upcoming_events": upcoming, "current_event": current_event}
 

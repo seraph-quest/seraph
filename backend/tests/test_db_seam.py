@@ -27,7 +27,7 @@ from tests.support.db import (
     remove_test_database,
     take_canonical_engine_violations,
 )
-from tests.support.sync import settle, within
+from tests.support.sync import LIVENESS_SECONDS, settle, within
 
 _LISTENERS = (
     ("connect", db_engine._configure_sqlite_connection),
@@ -472,6 +472,7 @@ async def test_closing_a_connection_that_never_connected_returns(tmp_path):
 
 async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_error(
         tmp_path, monkeypatch, request):
+    gc.collect()  # connections earlier tests left are not this test's
     raised = []
     monkeypatch.setattr(sys, "unraisablehook", lambda unraisable: raised.append(str(unraisable.exc_value)))
     connection = await open_connection(str(tmp_path / "dropped.db"))
@@ -480,7 +481,8 @@ async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_
         warnings.simplefilter("error", ResourceWarning)
         del connection
         gc.collect()
-    await within(asyncio.to_thread(worker.join), what="the worker thread ends")
+    await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
+    assert not worker.is_alive()
     (message,) = [text for text in raised if "was deleted before being closed" in text]
     # The suite's one ignore for a connection that outlives its loop names this class.
     ignored = [entry.split(":")[1] for entry in request.config.getini("filterwarnings")
@@ -508,4 +510,5 @@ async def test_aiosqlite_still_has_the_internals_the_owned_close_uses(tmp_path):
         await within(connection.execute("SELECT 1"), what="a connection without its database refuses a query")
     # The worker runs a queued function without a future, and its sentinel result ends the thread.
     connection._tx.put_nowait((None, lambda: (raw.close(), core._STOP_RUNNING_SENTINEL)[1]))
-    await within(asyncio.to_thread(worker.join), what="the sentinel ends the worker")
+    await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
+    assert not worker.is_alive(), "the sentinel no longer ends the worker"

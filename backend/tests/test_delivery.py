@@ -1997,3 +1997,90 @@ async def test_deliver_queued_bundle_with_no_active_channel_adapters_retains_que
         and event["details"]["active_channel_adapters"] == []
         for event in events
     )
+
+
+CALENDAR_FAILED = {"upcoming_events": [], "current_event": None, "observer_source_status": "degraded",
+                   "observer_source_reason": "calendar_fetch_failed"}
+GOALS_DEGRADED = {"active_goals_summary": "", "observer_source_status": "degraded"}
+
+
+async def _refreshed_context(monkeypatch, **results):
+    """A context from the real refresh; each source returns its result or raises it."""
+    from src.observer import manager as manager_module
+
+    def runner(result):
+        async def run(**_kwargs):
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return run
+    sources = {"time": {"time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True}, **results}
+    monkeypatch.setattr(manager_module, "_active_observer_definitions", lambda: [(name, name) for name in sources])
+    monkeypatch.setattr(manager_module, "_OBSERVER_SOURCE_RUNNERS", {
+        name: runner(result) for name, result in sources.items()})
+    manager = manager_module.ContextManager()
+    await manager.refresh()
+    return manager
+
+
+async def _deliver_unscheduled(ctx):
+    patches, _cm, mock_ws, _iq = _patch_deps(ctx)
+    for p in patches:
+        p.start()
+    try:
+        decision = await deliver_or_queue(WSResponse(
+            type="proactive", content="Review the launch notes.", intervention_type="advisory", urgency=2))
+        return decision, mock_ws
+    finally:
+        for p in patches:
+            p.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calendar", [CALENDAR_FAILED, RuntimeError("calendar")], ids=["degraded", "error"])
+async def test_an_unreadable_calendar_alone_never_holds_a_message_back(async_db, monkeypatch, calendar):
+    ctx = (await _refreshed_context(monkeypatch, calendar=calendar)).get_context()
+    # Still visible as degraded ...
+    assert ctx.data_quality == "degraded" and ctx.calendar_unavailable
+    assert ctx.to_dict()["only_calendar_unavailable"] is True
+    # ... but it lowers no confidence and mutes nothing.
+    assert (ctx.decision_quality, ctx.observer_confidence) == ("good", "grounded")
+    decision, mock_ws = await _deliver_unscheduled(ctx)
+    assert decision.action == InterventionAction.act
+    mock_ws.broadcast.assert_called_once()
+    events = await audit_repository.list_events(limit=10)
+    delivered = [event for event in events if event["event_type"] == "observer_delivery_delivered"]
+    assert delivered and delivered[0]["details"]["data_quality"] == "degraded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("results", [
+    {"calendar": CALENDAR_FAILED, "goals": GOALS_DEGRADED},
+    {"calendar": CALENDAR_FAILED, "git": RuntimeError("git")},
+    {"calendar": {"upcoming_events": [], "current_event": None}, "goals": GOALS_DEGRADED},
+    {"calendar": {**CALENDAR_FAILED, "observer_inactive": True}},
+], ids=["calendar_and_goals", "calendar_and_git_error", "goals_only", "observer_blocked_mid_refresh"])
+async def test_any_other_degraded_source_still_defers(async_db, monkeypatch, results):
+    ctx = (await _refreshed_context(monkeypatch, **results)).get_context()
+    assert (ctx.data_quality, ctx.decision_quality, ctx.observer_confidence) == ("degraded", "degraded", "partial")
+    decision, mock_ws = await _deliver_unscheduled(ctx)
+    assert (decision.action, decision.reason) == (InterventionAction.defer, "degraded_observer_state")
+    mock_ws.broadcast.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_calendar_failure_never_hides_an_inactive_observer_or_an_unrefreshed_scope(async_db, monkeypatch):
+    """Both are derived from a calendar-only snapshot and must not inherit its exemption."""
+    from src.observer.manager import _observer_inactive
+
+    manager = await _refreshed_context(monkeypatch, calendar=CALENDAR_FAILED)
+    unscoped = manager.get_context()
+    assert unscoped.only_calendar_unavailable
+    inactive = _observer_inactive(unscoped, "observer_inactive:cordis_boot_proof_missing")
+    fallback = manager.get_context(owner_principal_id="operator", owner_session_id="root")
+    for ctx, quality, reason in ((inactive, "stale", "low_observer_confidence"),
+                                 (fallback, "degraded", "degraded_observer_state")):
+        assert (ctx.decision_quality, ctx.only_calendar_unavailable) == (quality, False)
+        decision, mock_ws = await _deliver_unscheduled(ctx)
+        assert (decision.action, decision.reason) == (InterventionAction.defer, reason)
+        mock_ws.broadcast.assert_not_called()

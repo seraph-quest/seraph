@@ -136,7 +136,7 @@ async def gather_calendar() -> dict:
 
     refusal = await refuse_observer_owner(CALENDAR_CONTEXT_STATUS_KEY)
     if refusal is not None:
-        return _empty(f"observer_inactive:{refusal.reason}")
+        return {**_empty(f"observer_inactive:{refusal.reason}"), "observer_inactive": True}
     if not _CREDENTIALS_PATH.exists():
         await log_integration_event(
             integration_type="observer_source",

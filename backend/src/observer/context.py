@@ -60,6 +60,8 @@ class CurrentContext:
     # (the source raised or has no runner) or "source_degraded:<type>" (it
     # reported degraded).
     data_quality_reason: Optional[str] = None
+    # The calendar is the only source this refresh could not read; every other source is good.
+    only_calendar_unavailable: bool = False
     observer_confidence: str = "grounded"
     salience_level: str = "low"
     salience_reason: str = "background"
@@ -75,6 +77,17 @@ class CurrentContext:
         if data["last_native_notification_at"]:
             data["last_native_notification_at"] = data["last_native_notification_at"].isoformat()
         return data
+
+    @property
+    def decision_quality(self) -> str:
+        """``data_quality`` for deciding whether to act or speak (#1361).
+
+        The calendar is optional: failing to read it alone (an expired Google
+        login, say) is shown as degraded but never holds messages back.
+        """
+        if self.data_quality == "degraded" and self.only_calendar_unavailable:
+            return "good"
+        return self.data_quality
 
     @property
     def calendar_unavailable(self) -> bool:

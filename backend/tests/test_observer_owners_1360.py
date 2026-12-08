@@ -393,7 +393,8 @@ async def test_a_blocked_observer_keeps_the_calendar_source_from_contacting_goog
     result = await calendar_source.gather_calendar()
     assert fetched == []
     assert result == {"upcoming_events": [], "current_event": None, "observer_source_status": "degraded",
-                      "observer_source_reason": "observer_inactive:cordis_boot_proof_missing"}
+                      "observer_source_reason": "observer_inactive:cordis_boot_proof_missing",
+                      "observer_inactive": True}
     row = await job_status.status_row(CALENDAR_CONTEXT_STATUS_KEY)
     assert (row["state"], row["reason"], row["source"]) == ("blocked", "cordis_boot_proof_missing", "adapter")
     assert [item["job_name"] for item in events] == [CALENDAR_CONTEXT_STATUS_KEY]

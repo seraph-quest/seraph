@@ -640,7 +640,7 @@ async def request_optional_notification(opportunity_id):
     decision = decide_intervention(message_type="proactive", intervention_type="opportunity",
         content="A cited Guardian opportunity is ready for your review.", urgency=2,
         user_state=ctx.user_state, interruption_mode=ctx.interruption_mode,
-        attention_budget_remaining=ctx.attention_budget_remaining, data_quality=ctx.data_quality,
+        attention_budget_remaining=ctx.attention_budget_remaining, data_quality=ctx.decision_quality,
         observer_confidence=ctx.observer_confidence, guardian_confidence="medium",
         salience_level=ctx.salience_level, salience_reason=ctx.salience_reason,
         interruption_cost=ctx.interruption_cost)

@@ -119,6 +119,7 @@ def _observer_inactive(context: CurrentContext, reason: str) -> CurrentContext:
         screen_context=None,
         data_quality="stale",
         data_quality_reason=reason,
+        only_calendar_unavailable=False,
     )
     assessment = derive_observer_assessment(
         current_event=None,
@@ -200,6 +201,7 @@ class ContextManager:
                     active_goals_summary="",
                     data_quality="degraded",
                     data_quality_reason="unscoped_fallback",
+                    only_calendar_unavailable=False,
                 )
         if (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX):
             return context
@@ -291,12 +293,14 @@ class ContextManager:
                 source_degraded = False
                 sources_total = len(active_sources)
                 quality_reasons: list[str] = []
+                unread_sources: set[str] = set()
 
                 for source_type, source_name in active_sources:
                     runner = _OBSERVER_SOURCE_RUNNERS.get(source_type)
                     if runner is None:
                         logger.warning("Observer source '%s' has no runtime runner", source_type)
                         quality_reasons.append(f"source_error:{source_type}")
+                        unread_sources.add(source_type)
                         continue
                     try:
                         if source_type == "goals":
@@ -311,10 +315,12 @@ class ContextManager:
                         if source_results[source_type].get("observer_source_status") == "degraded":
                             source_degraded = True
                             quality_reasons.append(f"source_degraded:{source_type}")
+                            unread_sources.add(source_type)
                     except Exception:
                         logger.exception("Observer source '%s' (%s) failed during refresh", source_type, source_name)
                         source_results[source_type] = {}
                         quality_reasons.append(f"source_error:{source_type}")
+                        unread_sources.add(source_type)
 
                 time_data = source_results.get("time", {})
                 calendar_data = source_results.get("calendar", {})
@@ -331,6 +337,12 @@ class ContextManager:
                     data_quality = "stale"
                 else:
                     data_quality = "degraded"
+
+                # Optional, so it never mutes Seraph on its own; a blocked observer is not just the calendar.
+                only_calendar_unavailable = (
+                    data_quality == "degraded" and unread_sources == {"calendar"}
+                    and not calendar_data.get("observer_inactive", False)
+                )
 
                 # Derive user state from gathered sources
                 new_user_state = user_state_machine.derive_state(
@@ -356,7 +368,7 @@ class ContextManager:
                     active_goals_summary=goal_data.get("active_goals_summary", ""),
                     active_window=old.active_window,
                     screen_context=old.screen_context,
-                    data_quality=data_quality,
+                    data_quality="good" if only_calendar_unavailable else data_quality,
                     user_state=new_user_state,
                     interruption_mode=old.interruption_mode,
                     attention_budget_remaining=budget,
@@ -399,6 +411,7 @@ class ContextManager:
                     attention_budget_last_reset=last_reset,
                     data_quality=data_quality,
                     data_quality_reason=None if data_quality == "good" else ",".join(quality_reasons) or None,
+                    only_calendar_unavailable=only_calendar_unavailable,
                     observer_confidence=assessment.observer_confidence,
                     salience_level=assessment.salience_level,
                     salience_reason=assessment.salience_reason,

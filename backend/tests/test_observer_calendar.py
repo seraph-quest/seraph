@@ -222,3 +222,13 @@ async def test_all_day_and_started_events_do_not_hide_the_next_meeting(async_db,
     assert context.current_event == "Review"
     assert [event["summary"] for event in context.upcoming_events] == ["Offsite 0", "Review", "Standup"]
     assert len(alerts) == 1 and "Standup" in alerts[0]
+
+
+@pytest.mark.asyncio
+async def test_no_google_calendar_set_up_is_good_not_degraded(async_db, google, monkeypatch, tmp_path):
+    monkeypatch.setattr("src.observer.sources.calendar_source._CREDENTIALS_PATH", tmp_path / "absent.json")
+    context, alerts, reasons = await _scan(monkeypatch)
+    assert (context.data_quality, context.data_quality_reason, context.observer_confidence) == ("good", None, "grounded")
+    assert not context.calendar_unavailable and not context.only_calendar_unavailable
+    assert alerts == [] and reasons == ["no_upcoming_events"]
+    google.events.assert_not_called()

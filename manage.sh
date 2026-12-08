@@ -737,8 +737,8 @@ function cordis_status_reason() {
 
 # Sets MANAGEMENT_ONLY_REASON for a runtime that is known to be missing or not
 # the reviewed one. An unknown reason (the check itself could not run) and a
-# Node that only answered slowly are not that: the backend starts in full and
-# its own checks decide.
+# Node that only answered slowly are not that: the managed entry checks again and
+# waits for Node's answer.
 function set_management_only_reason() {
     case "$1" in
         ""|node_probe_unresponsive) MANAGEMENT_ONLY_REASON="" ;;
@@ -813,6 +813,8 @@ function host_backend_env() {
     port="$(host_backend_port)"
     HOST_BACKEND_ENV=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
     [ -n "${TZ:-}" ] && HOST_BACKEND_ENV+=("TZ=$TZ")
+    # The Node this launcher checked, also when only the shell names it.
+    [ -n "${CORDIS_NODE_PATH:-}" ] && HOST_BACKEND_ENV+=("CORDIS_NODE_PATH=$CORDIS_NODE_PATH")
     while IFS= read -r name; do
         case "$name" in
             # Loader and interpreter injection, and the base set above, never come from the env file.
@@ -1174,16 +1176,21 @@ function host_down() {
     [ "${1:-}" = "--force" ] && force=true
     host_refuse_when_unit_active stop || return 1
     if host_backend_running; then
-        local pid child pids
+        local pid child children pids
         pid="$(cat "$HOST_BACKEND_PID_FILE")"
         pids="$pid"
         if [ "$force" = true ]; then
+            children="$(pgrep -P "$pid" 2>/dev/null || true)"
+            # Everything waited for below is killed first: once the worker is dead, what it
+            # started in other sessions is no longer in the tree.
             pids="$(collect_process_tree "$pid")"
-            # The managed worker leads its own process group: take what left the tree too.
-            for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+            # shellcheck disable=SC2086
+            kill -KILL $pids 2>/dev/null || true
+            # The managed worker leads its own process group: take what had left the tree too.
+            for child in $children; do
                 kill -KILL -- "-$child" 2>/dev/null || true
             done
-            kill_process_tree "$pid" "Native production backend" KILL
+            echo "Native production backend process tree force-killed: $(echo "$pids" | tr '\n' ' ')"
         else
             echo "Stopping the native production backend (PID $pid); waiting for its shutdown to finish ..."
             kill -TERM "$pid" 2>/dev/null || true
@@ -1409,8 +1416,8 @@ function local_workspace_lifecycle() {
     fi
     if [ "$lifecycle_command" != "status" ]; then
         # identity prepares the lifecycle descriptor and accounting-rebind
-        # rewrites it. The local backend does not hold the maintenance lease,
-        # so refuse while any part of it is still up.
+        # rewrites it. A running backend holds the workspace lease, which would
+        # refuse them too; this names the command that stops it.
         local backend_state
         backend_state="$(service_readiness "$LOCAL_BACKEND_PID_FILE" "$LOCAL_BACKEND_PORT" backend)"
         if [ "$backend_state" != "stopped" ]; then
@@ -1443,7 +1450,8 @@ function check_local_accounting_binding() {
 function local_backend_env() {
     local name venv="$SCRIPT_DIR/backend/.venv"
     HOST_BACKEND_ENV=("PATH=$venv/bin:$PATH" "VIRTUAL_ENV=$venv" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
-    for name in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR; do
+    # The last three were already read by this launcher's own checks and by `composition dump`.
+    for name in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR CORDIS_NODE_PATH COMPOSITION_PROFILE DEPLOYMENT_ENVIRONMENT; do
         [ -n "${!name:-}" ] && HOST_BACKEND_ENV+=("$name=${!name}")
     done
     while IFS= read -r name; do
@@ -1631,7 +1639,7 @@ function prepare_local_cordis() {
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($reason); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
     else
-        echo "Cordis runtime check did not finish (${reason:-unknown}); the backend starts and checks it again, and the cockpit shows the result." >&2
+        echo "Cordis runtime check did not finish (${reason:-unknown}); the start checks it again and waits for Node's answer." >&2
     fi
     # `local up` leaves a running backend as it is, so it is stopped first.
     local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."

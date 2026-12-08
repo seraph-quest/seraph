@@ -1891,7 +1891,8 @@ secret is in Node's environment, arguments or memory, and on Linux other process
 of the same user cannot read the worker's environment either. Loader and interpreter variables
 (`LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, ...) are never passed on.
 `local up` passes the keys `.env.dev` defines, a small base (`PATH`, `HOME`, `USER`,
-`LANG`, `TZ`, `TMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and its own values. Other
+`LANG`, `TZ`, `TMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), the `CORDIS_NODE_PATH`,
+`COMPOSITION_PROFILE` and `DEPLOYMENT_ENVIRONMENT` it used itself, and its own values. Other
 variables of your shell do not reach the backend.
 
 **Ready.** The worker binds its port before it loads the application, so a busy port
@@ -1917,13 +1918,15 @@ A second SIGINT, or `host down --force`, kills the worker's process group.
 
 **Composition.** The Cordis child composes only the bundles of the booted profile.
 `headless` drops `seraph-cockpit` and `seraph-edge`, so the child has no settings,
-HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing.
+HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a domain
+to Cordis is refused with `composition_bundle_not_selected` while the profile drops
+it; moving it back to legacy still works.
 
 **Limits.** The Cordis child is still started by the worker, and the application's
 lifespan still starts its services; #1211 changes both. Evidence is for Linux native
 hosts only. The Compose start has not been run in a container. Docker itself keeps a container's environment, and
 its init process has it too. The development container no longer reloads on code
-changes: run `docker compose -f docker-compose.dev.yaml restart backend-dev`.
+changes: run `./manage.sh -e dev restart backend-dev`.
 
 ### Management-only start (#1210)
 
@@ -1935,8 +1938,8 @@ the launcher prints it with the fix and sets `SERAPH_MANAGEMENT_ONLY=<reason>`. 
 always sets that variable itself, so an env file cannot. Compose pins it empty:
 the image carries its own runtime. A check that could not run, or a Node that
 only answered slowly (`node_probe_unresponsive`), is checked once more by the
-[managed entry](#managed-entry-1210). If the runtime is still not available, that
-step starts the backend management-only and records the reason. A container whose
+[managed entry](#managed-entry-1210), which waits for Node's answer with no time
+limit. If the runtime is not available, that step starts the backend management-only and records the reason. A container whose
 runtime is broken refuses to start and asks for a rebuilt image.
 
 | In a management-only boot | Behaviour |
@@ -1963,7 +1966,7 @@ the backend then keeps running and the launcher says so. The native host serves 
 built cockpit itself, so it needs no Node for that.
 
 This mode runs without the managed entry: the launcher starts the server directly,
-because there is no Node to supervise it. A Cordis child lost
+because there is no Node to supervise it. It holds the workspace owner lease like a full start. A Cordis child lost
 after a full start keeps its per-domain blocks; it does not become management-only.
 
 ### Browser capability seam (#1327)

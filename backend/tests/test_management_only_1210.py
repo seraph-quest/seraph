@@ -156,6 +156,7 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     from src.runtime_plugins.adapters import adapter_gate
     from src.runtime_plugins.lifecycle import runtime_lifecycle
     from src.runtime_plugins.mail_seam import mail_seam
+    from src.workspace.production import runtime_workspace_owner_held
 
     _enable_local_mode(monkeypatch)
     monkeypatch.setattr(settings, "seraph_management_only", CAUSE)
@@ -172,6 +173,7 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     monkeypatch.setattr("src.integrations.disconnected_reads.remove_stored_reads", removed)
     client, stack, _factory = _make_local_sync_client(monkeypatch)
     try:
+        assert runtime_workspace_owner_held()  # in development too: a second start on the workspace is refused
         app_module.init_scheduler.assert_called_once_with(retention_only=True)
         removed.assert_awaited_once_with()  # what disconnected accounts left goes without Node too
         assert client.get("/api/auth/session").status_code == 200
@@ -191,6 +193,7 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     finally:
         stack.close()
     started.assert_not_called()
+    assert not runtime_workspace_owner_held()
     assert (cordis_host.state, cordis_host.reason) == ("stopped", "not_started")
     assert interface_gate.management_only is None and interface_gate.attached is False
     assert management_only_status()["active"] is False
@@ -237,7 +240,7 @@ def _receipt(reason: str) -> str:
 CHECKS = [(_receipt("node_missing"), 1, "node_missing"), (_receipt("node_unsupported"), 1, "node_unsupported"),
           (_receipt("runtime_package_missing"), 1, "runtime_package_missing"),
           (_receipt("build_dependencies_missing"), 1, "build_dependencies_missing"),
-          # Present but slow, or a check that could not run: the backend starts in full and decides itself.
+          # Present but slow, or a check that could not run: the managed entry checks again and waits.
           (_receipt("node_probe_unresponsive"), 1, ""), ("", 1, ""),
           ('{"state": "available", "reason": null}', 0, "")]
 

@@ -132,11 +132,12 @@ rest of its changes.
   - The Node process sees only `LANG` and `TZ`; on Linux the backend's own
     environment can no longer be read by your other processes.
   - **Development: your shell's variables no longer reach the backend.** Put every
-    setting Seraph should see, such as a proxy address, in `.env.dev`.
+    setting Seraph should see, such as a proxy address, in `.env.dev`. The guide
+    lists the few names that still pass.
   - Development now holds the workspace lock that production already held. A second
     backend on the same workspace is refused.
   - The development container no longer reloads on code changes. Run
-    `docker compose -f docker-compose.dev.yaml restart backend-dev`.
+    `./manage.sh -e dev restart backend-dev`.
   - Rebuild the Docker images. If you run the image without our Compose files,
     start it with an init (`docker run --init`).
   - The `headless` profile no longer loads the cockpit and screen-observer plugins

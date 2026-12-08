@@ -156,6 +156,7 @@ def _listener_failure(exc: OSError, record: LaunchRecord):
 def _startup_failure(exc: BaseException):
     """The typed exit for an application that refused to start; its own message goes to the log."""
     from src.workspace.production import DuplicateWorkspaceOwnerError, ProductionWorkspaceError
+    from src.workspace.state_registry import WorkspaceStateError
     from .profiles import CompositionProfileInvalid
     from .worker import ProviderActivationError
     from .worker_entry import WorkerExit
@@ -164,7 +165,7 @@ def _startup_failure(exc: BaseException):
         return WorkerExit("composition_refused", "composition_profile_invalid", detail=exc.reason)
     if isinstance(exc, DuplicateWorkspaceOwnerError):
         return WorkerExit("workspace_owner_busy", exc.reason_code)
-    if isinstance(exc, ProductionWorkspaceError):
+    if isinstance(exc, (ProductionWorkspaceError, WorkspaceStateError)):  # the latter: e.g. a symlinked root
         return WorkerExit("workspace_lock_unavailable", getattr(exc, "reason_code", "workspace_lock_unavailable"))
     if isinstance(exc, ProviderActivationError):
         return WorkerExit("mandatory_provider_failed", exc.reason_code, provider=exc.provider)
@@ -219,8 +220,15 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
             await asyncio.gather(listening, return_exceptions=True)
             await session.drain()
         finally:
-            await lifespan.__aexit__(None, None, None)
-        report["workspace_lock"] = "released"
+            try:
+                await lifespan.__aexit__(None, None, None)
+            except Exception as exc:
+                # The application releases the lease even when a later step of its shutdown failed.
+                logging.getLogger(__name__).error("Seraph did not shut down cleanly", exc_info=exc)
+                failure = failure or WorkerExit("internal_error", "worker_application_stop_failed",
+                                                exception=type(exc).__name__)
+            from src.workspace.production import runtime_workspace_owner_held
+            report["workspace_lock"] = "held" if runtime_workspace_owner_held() else "released"
         if failure is not None:
             raise failure
         if outcome.ack is not None:

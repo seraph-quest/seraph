@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -102,3 +104,52 @@ def start(spawned, base: Path, *, name: str = "backend", port: int | None = None
              "--ready-file", str(ready)],
             cwd=str(BACKEND), env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
     return Managed(process, ready, log, port)
+
+
+class LocalInstall:
+    """A copy of this checkout with its own ``.env.dev``, ports and workspace, driven through its ``manage.sh``.
+
+    ``uv`` installs nothing and the cockpit's dev server is a plain HTTP server. Node comes from the shell only.
+    """
+
+    def __init__(self, base: Path) -> None:
+        self.root, self.workspace = base / "seraph", base / "data" / "workspace"
+        self.port, self.frontend_port = free_port(), free_port()
+        self.pid_file = self.root / "pids" / "seraph-local-backend.pid"
+        repository = BACKEND.parent
+        self.root.mkdir()
+        shutil.copy2(repository / "manage.sh", self.root / "manage.sh")
+        skipped = shutil.ignore_patterns(".venv", "tests", "__pycache__", "test-results", ".pytest_cache", ".env*")
+        shutil.copytree(BACKEND, self.root / "backend", ignore=skipped, symlinks=True)
+        shutil.copytree(repository / "runtime", self.root / "runtime", symlinks=True)
+        shutil.copytree(repository / "scripts", self.root / "scripts", ignore=skipped)
+        (self.root / "backend" / ".venv").symlink_to(sys.prefix)
+        (self.root / ".env.dev").write_text("".join(f"{name}={shlex.quote(value)}\n" for name, value in {
+            "LOCAL_BACKEND_PORT": str(self.port), "LOCAL_FRONTEND_PORT": str(self.frontend_port),
+            "LOCAL_WORKSPACE_DIR": str(self.workspace), "LOCAL_LLM_LOG_DIR": str(base / "data" / "logs"),
+            "LOCAL_UV_CACHE_DIR": str(base / "uv"), "OPERATOR_AUTH_LOCAL_NO_LOGIN": "true",
+            "OPERATOR_AUTH_ALLOWED_HOSTS": "127.0.0.1", "CAPABILITY_JOURNAL_SECRET": SECRET,
+            "OPERATOR_AUTH_ALLOWED_ORIGINS": f"http://127.0.0.1:{self.frontend_port}"}.items()), encoding="utf-8")
+        self.bin = base / "bin"
+        python = shlex.quote(sys.executable)
+        for path, text in {
+            self.bin / "uv": '[ "$*" = "sync --inexact" ]',
+            self.bin / "python3": f'exec {python} "$@"',
+            self.root / "frontend/node_modules/.bin/vite": f'exec {python} -m http.server --bind "$2" "$4"',
+        }.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/bash\n{text}\n", encoding="utf-8")
+            path.chmod(0o755)
+
+    def run(self, command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(self.root / "manage.sh"), "-e", "dev", "local", command], cwd=self.root,
+                              text=True, capture_output=True, check=False,
+                              env={"PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                                   "HOME": str(self.root.parent), "LANG": "C.UTF-8", "CORDIS_NODE_PATH": NODE})
+
+    def log(self) -> str:
+        path = self.root / "logs" / "seraph-local-backend.log"
+        return path.read_text(errors="replace")[-4000:] if path.exists() else ""
+
+    def health(self) -> int:
+        return httpx.get(f"http://127.0.0.1:{self.port}/health", trust_env=False, timeout=60).status_code

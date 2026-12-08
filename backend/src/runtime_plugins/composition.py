@@ -419,7 +419,9 @@ def _trusted_file(path: Path, *, executable: bool = False) -> None:
 # probe as an asyncio child (``reviewed_composition_async``), so the event loop
 # keeps serving while it runs and a cancellation (shutdown, a fence) kills and
 # reaps it at once. The synchronous ``reviewed_node`` is only for the offline
-# CLI and composition dump, which run with no event loop to block.
+# CLI, the composition dump and the managed entry (#1210), which run with no
+# event loop to block. The managed entry waits without this bound: nothing
+# else runs yet, and its answer decides how Seraph starts.
 NODE_PROBE_LIVENESS_SECONDS = 120.0
 _NODE_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 
@@ -449,12 +451,13 @@ def _supported_version(stdout: bytes) -> str:
     return version
 
 
-def reviewed_node(node_path: Path | None = None) -> tuple[Path, str]:
+def reviewed_node(node_path: Path | None = None, *,
+                  liveness_seconds: float | None = NODE_PROBE_LIVENESS_SECONDS) -> tuple[Path, str]:
     """Synchronous probe for callers with no event loop (CLI, offline dump)."""
     node = _node_candidate(node_path)
     try:
         result = subprocess.run([str(node), "--version"], env=CHILD_ENV, close_fds=True,
-                                capture_output=True, timeout=NODE_PROBE_LIVENESS_SECONDS, check=True)
+                                capture_output=True, timeout=liveness_seconds, check=True)
     except subprocess.TimeoutExpired as exc:
         raise CompositionBlocked("node_probe_unresponsive") from exc
     except (OSError, subprocess.SubprocessError) as exc:
@@ -517,8 +520,9 @@ async def reviewed_composition_async(*, node_path: Path | None = None,
     return _reviewed_package(node, version, root)
 
 
-def reviewed_composition(*, node_path: Path | None = None, root: Path = PACKAGE_ROOT) -> ReviewedComposition:
-    node, version = reviewed_node(node_path)
+def reviewed_composition(*, node_path: Path | None = None, root: Path = PACKAGE_ROOT,
+                         liveness_seconds: float | None = NODE_PROBE_LIVENESS_SECONDS) -> ReviewedComposition:
+    node, version = reviewed_node(node_path, liveness_seconds=liveness_seconds)
     return _reviewed_package(node, version, root)
 
 

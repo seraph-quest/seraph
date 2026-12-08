@@ -42,9 +42,10 @@ export class WorkerHost {
   private buffered = Buffer.alloc(0);
   private stopping = false;
   private forced = false;
-  private violated = false;
+  private abandoned: WorkerExit | undefined;
 
-  /** `onReady` gets the worker's pid once it holds the workspace, is active and is listening. */
+  /** `onReady` gets the worker's pid once it holds the workspace and listens. A provider that failed meanwhile does
+   * not change that: the application serves its status and repair routes with typed blocks. */
   constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void) {}
 
   /** Start the worker and resolve when it is gone and its process group is empty of survivors. Call once. */
@@ -94,7 +95,7 @@ export class WorkerHost {
   }
 
   private outcome(code: number | null, signal: NodeJS.Signals | null): WorkerExit {
-    if (this.violated) return { code: EXIT.protocol, reason: 'worker_frame_invalid' };
+    if (this.abandoned) return this.abandoned;
     if (signal !== null) return { code: 128 + constants.signals[signal], reason: this.forced ? 'worker_force_killed' : 'worker_killed' };
     if (code !== 0) return { code: code ?? EXIT.workerLost, reason: 'worker_failed' };
     // Exit 0 is a clean stop only when this process asked for it.
@@ -112,7 +113,7 @@ export class WorkerHost {
   }
 
   private read(chunk: Buffer): void {
-    if (this.violated) return;
+    if (this.abandoned) return;
     this.buffered = Buffer.concat([this.buffered, chunk]);
     try {
       while (this.buffered.length >= 4) {
@@ -123,11 +124,13 @@ export class WorkerHost {
         this.buffered = this.buffered.subarray(4 + length);
         this.accept(decodeJson(body));
       }
-    } catch {
-      // Closing its stdin is parent loss to the worker: it stops in order and releases the workspace.
-      this.violated = true;
-      this.child!.stdin!.destroy();
-    }
+    } catch { this.abandon('worker_frame_invalid', EXIT.protocol); }
+  }
+
+  /** Closing its stdin is parent loss to the worker: it stops in order and releases the workspace. */
+  private abandon(reason: string, code: number): void {
+    this.abandoned ??= { code, reason };
+    this.child!.stdin!.destroy();
   }
 
   private accept(value: Json): void {
@@ -142,7 +145,8 @@ export class WorkerHost {
       return;
     }
     const pid = integer(payload?.pid, 2);
-    if (payload.state !== 'ready' || payload.workspace_lock !== 'held' || payload.mandatory_ready !== true || pid !== this.child!.pid) throw new ProtocolError('worker is not ready');
-    this.onReady(pid);
+    if (payload.state !== 'ready' || payload.workspace_lock !== 'held' || typeof payload.mandatory_ready !== 'boolean' || pid !== this.child!.pid) throw new ProtocolError('worker is not ready');
+    // Not a frame error: the worker is fine, but nobody could learn that it is ready.
+    try { this.onReady(pid); } catch { this.abandon('ready_not_recorded', EXIT.spawnFailed); }
   }
 }

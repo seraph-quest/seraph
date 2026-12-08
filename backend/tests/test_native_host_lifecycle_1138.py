@@ -247,7 +247,8 @@ def _check_chat_socket(install: Install, cookie: str) -> None:
 
 
 def _check_sandboxed_command(install: Install) -> None:
-    """One agent command, in the backend's exact environment, code and workspace, and hardened like it (Linux)."""
+    """One agent command, with the environment the launcher builds for the backend, its code and workspace, and
+    hardened like it (Linux). The running worker's own environment is private, so it is not read here."""
     environment = install.backend_environment()
     assert environment["SERAPH_HOST_MODE"] == "native" and environment["SERAPH_SETTINGS_ENV_FILE"] == ""
     (install.workspace / "notes").mkdir(exist_ok=True)

@@ -17,8 +17,9 @@ is refused while a dependent domain is Cordis-owned. In production the backend
 lifespan holds the exclusive workspace owner lease for its whole life
 (``runtime_workspace_owner``), so no backup or restore can observe a
 transition; a production process without that lease refuses every transition.
-Dev and test processes take no lease, so a backup taken there while a
-transition runs has no such protection.
+A development backend started by a managed launcher holds it too (#1210). A
+server or test process started directly takes no lease, so a backup taken there
+while a transition runs has no such protection.
 
 In-flight legacy turns are not bound to the owner row, so a process-local gate
 tracks them: a transition refuses while one is active, and no new legacy turn
@@ -174,6 +175,14 @@ def _require_owner_lease() -> None:
         raise CompositionBindingError("composition_owner_lease_missing")
 
 
+def _selected_by_profile(domain: str) -> bool:
+    from .composition import DROPPABLE_BUNDLES
+    from .profiles import booted_profile
+    booted = booted_profile()
+    return booted is None or not any(domain in plugins and bundle not in booted.profile.bundles
+                                     for bundle, plugins in DROPPABLE_BUNDLES.items())
+
+
 def _check_dependencies(rows, domain: str, target: str) -> None:
     """Cordis needs Cordis-owned prerequisites; legacy needs no Cordis-owned dependent."""
     entry = next(item for item in _MANIFEST if item.domain == domain)
@@ -293,6 +302,10 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
         raise CompositionBindingError(PIN_REFUSED_REASON)
     if domain not in {entry.domain for entry in _MANIFEST} or target not in TARGETS:
         raise CompositionBindingError("composition_cutover_domain_invalid")
+    if target == "cordis" and not _selected_by_profile(domain):
+        # #1210: this boot's child does not compose the plugin, so no boot proof can arrive. The row would
+        # stay blocked, also after going back to a profile that selects it.
+        raise CompositionBindingError("composition_bundle_not_selected")
     _require_owner_lease()
     with legacy_turns.quiesced(domain), lifecycle_fence_marker():
         async with get_session() as db:

@@ -490,8 +490,8 @@ def _native_cordis_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
     if status == "ready":
         return Check("cordis_runtime", "ready", detail)
     if detail == "node_probe_unresponsive":
-        # The launcher starts in full here (#1210): Node is there, it only answered slowly.
-        return Check("cordis_runtime", "degraded", f"{detail}: Seraph starts in full and the backend checks Node again")
+        # Not management-only (#1210): Node is there, it only answered slowly.
+        return Check("cordis_runtime", "degraded", f"{detail}: the start checks Node again and waits for its answer")
     return Check("cordis_runtime", "degraded",
                  f"{detail}: Seraph starts management-only (sign-in, status, settings and the vault); "
                  "fix: npm ci --prefix runtime/cordis --ignore-scripts, then ./manage.sh -e prod host build "

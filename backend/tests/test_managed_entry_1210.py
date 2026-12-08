@@ -215,6 +215,38 @@ def test_the_supervisors_exit_tells_what_happened_to_its_worker(tmp_path, progra
     assert (tmp_path / "stopped").exists()
 
 
+_READY_WORKER = """import json, os, struct, sys
+def read():
+    size = struct.unpack(">I", sys.stdin.buffer.read(4))[0]
+    return json.loads(sys.stdin.buffer.read(size))
+frame = read()
+answer = {**frame, "kind": "response", "payload": {"state": "ready", "pid": os.getpid(), "workspace_lock": "held",
+                                                   "mandatory_ready": False}}
+data = json.dumps(answer).encode()
+os.write(1, struct.pack(">I", len(data)) + data)
+"""
+
+
+@needs_runtime
+def test_a_failed_provider_does_not_take_the_backend_down(tmp_path):
+    """The application serves and says which provider failed; only the lease and the listener make it ready."""
+    ready = tmp_path / "backend.ready"
+    program = _READY_WORKER + ("import time\nwhile not os.path.exists(os.path.join(sys.argv[-1], 'backend.ready')): "
+                               "time.sleep(0.01)\nsys.exit(78)")
+    result = _supervise(tmp_path, program, arguments=[str(tmp_path / "worker"), str(tmp_path), str(ready), "stop"])
+    assert (result.returncode, _exit_report(result)["reason"]) == (78, "worker_failed"), result
+    assert '"seraph_managed_ready"' in result.stderr and not ready.exists()
+
+
+@needs_runtime
+def test_a_ready_file_that_cannot_be_written_is_named_and_stops_the_worker(tmp_path):
+    program = _READY_WORKER + "sys.stdin.buffer.read()\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')"
+    arguments = [str(tmp_path / "worker"), str(tmp_path), str(tmp_path / "missing" / "backend.ready"), "stop"]
+    result = _supervise(tmp_path, program, arguments=arguments)
+    assert (result.returncode, _exit_report(result)["reason"]) == (70, "ready_not_recorded"), result
+    assert (tmp_path / "stopped").exists()
+
+
 @needs_runtime
 def test_what_a_worker_leaves_in_its_group_is_killed(tmp_path):
     program = ("import os, signal, sys\n"
@@ -253,6 +285,20 @@ def test_a_missing_node_starts_the_direct_server_management_only(tmp_path):
     environment.pop("LC_CTYPE", None)
     assert environment == {"PATH": "/nonexistent", "LANG": "C.UTF-8", "CORDIS_NODE_PATH": str(tmp_path / "no-node"),
                            "OPERATOR_AUTH_SECRET": support.SECRET, "SERAPH_MANAGEMENT_ONLY": "node_missing"}
+
+
+def test_a_slow_node_never_decides_how_seraph_starts(monkeypatch, capsys):
+    from src.runtime_plugins import composition
+    limits = []
+
+    def probe(_command, *, timeout, **_options):
+        limits.append(timeout)
+        raise OSError("not startable")
+
+    monkeypatch.setattr(composition.subprocess, "run", probe)
+    monkeypatch.setenv("CORDIS_NODE_PATH", sys.executable)
+    assert managed_entry.main(["--host", "127.0.0.1", "--port", "8003"]) == 69
+    assert limits == [None] and "node_unavailable" in capsys.readouterr().err
 
 
 def test_without_a_direct_server_a_missing_runtime_is_refused(tmp_path):
@@ -371,6 +417,42 @@ def test_the_child_refuses_any_other_scope(scope):
     assert result.returncode == 1 and "fenced" in result.stderr and result.stdout == ""
 
 
+# ------------------------------------------------------------------ how a failed start or stop is named
+
+def test_a_workspace_that_cannot_be_owned_is_named_as_such():
+    from src.workspace.production import ProductionWorkspaceError
+    from src.workspace.state_registry import UnsupportedWorkspaceEntryError
+    for error in (ProductionWorkspaceError("x"), UnsupportedWorkspaceEntryError("a symlinked root")):
+        assert managed_serving._startup_failure(error).name == "workspace_lock_unavailable"
+
+
+async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(tmp_path, monkeypatch, caplog):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from src.runtime_plugins.worker_entry import WorkerExit
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.provider_worker = None
+        yield
+        raise RuntimeError("the last step failed")
+
+    async def nothing(*_args):
+        return SimpleNamespace(ack=None)
+
+    monkeypatch.setattr("src.app.create_app", lambda: FastAPI(lifespan=lifespan))
+    session = SimpleNamespace(serve=nothing, drain=nothing)
+    report: dict = {}
+    with pytest.raises(WorkerExit) as failed:
+        await managed_serving.serve_application(
+            LaunchRecord({}, "127.0.0.1", support.free_port()), open_session=lambda _worker: session, stop=asyncio.Event(),
+            stop_reason=[], request_stop=lambda *_reason: None, outbox=SimpleNamespace(flush=nothing), report=report)
+    assert failed.value.reason_code == "worker_application_stop_failed" and report["workspace_lock"] == "released"
+    assert "the last step failed" in caplog.text and managed_serving.managed_listener() is None
+
+
 # ------------------------------------------------------------------ manage.sh
 
 def _manage(tmp_path: Path, body: str, **ambient: str) -> subprocess.CompletedProcess:
@@ -391,14 +473,41 @@ def test_the_local_backend_gets_the_env_file_and_nothing_else_of_the_shell(tmp_p
     body = (f"ENV_FILE={shlex.quote(str(env_file))}\nset -a; source \"$ENV_FILE\"; unset LD_PRELOAD PYTHONPATH; set +a\n"
             "local_backend_env\n"
             f"host_exec {shlex.quote(sys.executable)} -c 'import json, os; print(json.dumps(dict(os.environ)))'")
-    result = _manage(tmp_path, body, UNRELATED_TOKEN="leak", AWS_SECRET_ACCESS_KEY="leak", TMPDIR=str(tmp_path))
+    # What the launcher itself checked or reads stays the same for the backend, also from the shell.
+    used = {"CORDIS_NODE_PATH": "/opt/node", "COMPOSITION_PROFILE": "headless", "DEPLOYMENT_ENVIRONMENT": "development"}
+    result = _manage(tmp_path, body, UNRELATED_TOKEN="leak", AWS_SECRET_ACCESS_KEY="leak", TMPDIR=str(tmp_path), **used)
     assert result.returncode == 0, result.stderr
     environment = json.loads(result.stdout)
     assert "leak" not in environment.values() and not {"LD_PRELOAD", "PYTHONPATH"} & environment.keys()
-    assert environment["OPERATOR_AUTH_SECRET"] == support.SECRET
+    assert environment["OPERATOR_AUTH_SECRET"] == support.SECRET and used.items() <= environment.items()
     assert environment["WORKSPACE_DIR"] == str(tmp_path / "ws") and environment["SERAPH_LAUNCHER_ENV_FILE"] == ".env.dev"
     assert environment["BACKEND_BIND_HOST"] == "127.0.0.1" and environment["SERAPH_MANAGEMENT_ONLY"] == ""
     assert environment["PATH"].startswith(str(BACKEND / ".venv/bin:")) and environment["TMPDIR"] == str(tmp_path)
+
+
+@needs_runtime
+def test_local_up_and_down_run_the_managed_backend(tmp_path):
+    """The real ``./manage.sh -e dev local up|status|down`` in a copy of the checkout, with a stand-in dev server."""
+    local = support.LocalInstall(tmp_path.resolve())
+    try:
+        up = local.run("up")
+        assert up.returncode == 0 and "Local stack is running" in up.stdout, (up, local.log())
+        supervisor = int(local.pid_file.read_text())
+        ready = json.loads(local.pid_file.with_suffix(".ready").read_text())
+        assert ready["supervisor"] == supervisor
+        worker, table = ready["worker"], support.processes()
+        assert "dist/src/managed.js" in table[supervisor][2] and table[worker][:2] == (supervisor, worker)
+        assert local.health() == 200
+        assert f"running (PID {supervisor})" in local.run("status").stdout
+        assert "already running" in local.run("up").stdout and int(local.pid_file.read_text()) == supervisor
+    finally:
+        down = local.run("down")
+    assert down.returncode == 0 and "SIGKILL" not in down.stdout, (down, local.log())
+    assert _gone(supervisor) and support.group_members(worker) == []
+    assert not local.pid_file.exists() and not local.pid_file.with_suffix(".ready").exists()
+    with runtime_workspace_owner(local.workspace):
+        pass
+    assert support.SECRET not in up.stdout + up.stderr + local.log()
 
 
 @pytest.mark.parametrize("function", ["local_backend_argv", "host_backend_argv"])

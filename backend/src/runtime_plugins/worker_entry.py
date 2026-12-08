@@ -274,7 +274,7 @@ def _validate_response(method: str, payload: Any) -> None:
                          "env_names", "hardening"})
         integer(payload["pid"], 2)
         order, names = payload["activation_order"], payload["env_names"]
-        if (payload["state"] != "ready" or payload["workspace_lock"] != "held" or payload["mandatory_ready"] is not True
+        if (payload["state"] != "ready" or payload["workspace_lock"] != "held" or type(payload["mandatory_ready"]) is not bool
                 or type(order) is not list or not all(type(item) is str and TOKEN.fullmatch(item) for item in order)
                 or type(names) is not list or not all(type(item) is str and TOKEN.fullmatch(item) for item in names)):
             raise ProtocolError("invalid hello")

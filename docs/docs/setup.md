@@ -325,7 +325,7 @@ from other machines on your network. The frontend container listens on all of
 its own interfaces through `SERAPH_DEV_SERVER_HOST=0.0.0.0`; outside Docker the
 Vite dev server binds `127.0.0.1` unless you set that variable.
 
-- **backend-dev** (`localhost:8004`) — FastAPI; run `docker compose -f docker-compose.dev.yaml restart backend-dev` after a code change
+- **backend-dev** (`localhost:8004`) — FastAPI; run `./manage.sh -e dev restart backend-dev` after a code change
 - **sandbox-dev** — snekbox (sandboxed shell execution)
 - **http-mcp** — FastMCP HTTP request tool server (internal network only)
 - **frontend-dev** (`localhost:3000`) — Vite dev server

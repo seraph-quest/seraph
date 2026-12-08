@@ -231,7 +231,18 @@ def test_every_compose_forced_key_has_a_native_override_or_is_named_container_on
 _FAKE_SERVER = r'''
 import os, signal, subprocess, sys
 marker = sys.argv[1]
-child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+# "sessions": the managed shape (#1210), a worker in its own session with a tool in yet another one.
+PAUSE = "import signal; signal.pause()"
+WORKER = ("import subprocess, sys; tool = subprocess.Popen([sys.executable, '-c', sys.argv[1]], start_new_session=True); "
+          "print(tool.pid, flush=True); tool.wait()")
+tool = None
+if sys.argv[3] == "sessions":
+    child = subprocess.Popen([sys.executable, "-c", WORKER, PAUSE], start_new_session=True, stdout=subprocess.PIPE)
+    tool = int(child.stdout.readline())
+    with open(os.path.join(marker, "tool.pid"), "w") as out:
+        out.write(str(tool))
+else:
+    child = subprocess.Popen([sys.executable, "-c", PAUSE])
 def on_term(_signum, _frame):
     # The launcher must signal only the server: its child is still running now.
     with open(os.path.join(marker, "term"), "w") as out:
@@ -296,6 +307,15 @@ def test_host_down_force_kills_the_whole_tree(tmp_path):
     # The child was KILLed with its parent; init reaps it once it is reparented.
     wait_until_blocking(lambda: _gone(child), what="the killed server's child to be gone")
     assert not (tmp_path / "pids" / "host.pid").exists()
+
+
+@POSIX_ONLY
+def test_host_down_force_reaches_what_the_worker_started_in_another_session(tmp_path):
+    result = _manage(tmp_path, _fake_server_script(tmp_path, "sessions") + "\nhost_command down --force")
+    assert result.returncode == 0, result.stderr
+    for name in ("child.pid", "tool.pid"):
+        pid = int((tmp_path / name).read_text())
+        wait_until_blocking(lambda: _gone(pid), what=f"{name} to be gone")
 
 
 @POSIX_ONLY

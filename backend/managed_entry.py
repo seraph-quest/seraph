@@ -102,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         args.ready_file.unlink(missing_ok=True)
     node = environment.get("CORDIS_NODE_PATH")
     try:
-        reviewed = reviewed_composition(node_path=Path(node) if node else None)
+        # No deadline: a slow answer never decides between a full and a management-only start.
+        reviewed = reviewed_composition(node_path=Path(node) if node else None, liveness_seconds=None)
     except CompositionBlocked as exc:
         if not args.otherwise:
             return _fail(f"the reviewed Cordis runtime is not available ({exc.reason}); rebuild the image with "

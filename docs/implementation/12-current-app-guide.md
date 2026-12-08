@@ -2220,7 +2220,7 @@ focus ends.
 
 **Away and back.** `derive_state` returns `away` once the last activity is more
 than 30 minutes old, and when a blocked state ends with no known activity. Only
-activity ends `away`: a REST or WebSocket chat message, an approval decision, a
+activity ends `away`: an admitted REST or WebSocket chat message, an approval decision, a
 created, changed or deleted goal, a change of the interruption, tool, MCP or approval
 mode, or a daemon post with an `active_window`. The daemon sends one only after recent
 input; if it cannot check for input it adds `user_present: false`, and the post does

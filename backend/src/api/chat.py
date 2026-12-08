@@ -644,9 +644,6 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             status_code=422,
             detail={"code": exc.code, "message": exc.message},
         ) from exc
-    from src.observer.manager import context_manager
-
-    context_manager.update_last_interaction()
     # The agent-loop owner row decides the loop; a blocked Cordis owner never falls back.
     # Readiness, the direct-route preflight and turn admission precede the user-row
     # reservation, so a refused message is never a duplicate on retry.
@@ -749,6 +746,8 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             envelope=ingress,
             status="accepted",
         )
+        from src.observer.manager import context_manager
+        context_manager.update_last_interaction()
 
         async def settle_cordis(content: str, message_id: str, metadata_json: str | None, *, outcome="succeeded",
                                 reason=None, direct=False) -> None:

@@ -194,7 +194,7 @@ def test_the_supervisor_refuses_to_be_pid_1(tmp_path):
     namespace = ("bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid")
     if subprocess.run([*namespace, "true"], capture_output=True, check=False).returncode != 0:
         pytest.skip("this host allows no PID namespace")
-    result = _supervise(tmp_path, "", prefix=(*namespace, "--as-pid-1"))
+    result = _supervise(tmp_path, "", prefix=(*namespace, "--as-pid-1", "env", "-u", "PWD"))  # bwrap sets PWD
     assert result.returncode == 64 and _exit_report(result)["reason"] == "managed_init_required", result
 
 

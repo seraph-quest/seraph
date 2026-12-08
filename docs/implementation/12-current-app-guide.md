@@ -1595,8 +1595,7 @@ The gaps, by planned owner:
   the daemon-pairing consent read are `OWNERS` rows of `seraph.observer.v1`
   (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
   both `required: false`;
-- the Python-spawns-Node `CordisHost` and its lifespan steps (#1211, after the
-  #1210 Node entry);
+- the Python-spawns-Node `CordisHost` and its lifespan steps (#1211);
 - no `seraph-capabilities` seam remains a gap. Since
   #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
   seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
@@ -1622,16 +1621,17 @@ them, and the test checks that.
 A new capability (for example a #1308 child) adds its rows here. Its domain row
 must exist before it can be an owner; until then it is a gap.
 
-**Not yet built:** the inventory records ownership only. Interface domains
-and the Node entry are later slices (#1208 to #1211). The passive worker entry
-(#1207, below) has its rows under `seraph.state.v1`.
+**Not yet built:** the inventory records ownership only. Removing the
+self-starting lifespan paths is #1211. The worker entry (#1207, below) has its
+rows under `seraph.state.v1`.
 
 ### Passive provider-worker entry (#1207)
 
 This is A3.3 slice 4 (#1026 §7 phase 1, design review items 2, 3, 4 and 7; the
-binding resolutions are the v2 addendum on #1026). No managed launcher uses it
-yet. `./manage.sh`, compose and `uvicorn src.app:create_app --factory` with its
-lifespan are unchanged.
+binding resolutions are the v2 addendum on #1026). The managed launchers use it
+in serving mode, where it runs the whole application: see
+[Managed entry](#managed-entry-1210). The passive mode below hosts only the
+providers and is what its own tests spawn.
 
 **Launch.** A parent spawns `worker_launch(...)`, which gives:
 - **argv:** `[<pinned venv python>, -I, -B, -c, WORKER_BOOTSTRAP, <backend root>]`.
@@ -1640,7 +1640,8 @@ lifespan are unchanged.
   exactly as `-m` would.
 - **env:** exactly `SERAPH_WORKER_PARENT_PID`, `SERAPH_SETTINGS_ENV_FILE` (the env
   file Python reads itself; empty loads none), optional `WORKSPACE_DIR`, a fixed
-  `PATH`, and locale/TZ. The worker refuses any other name, a credential, a
+  `PATH`, and locale/TZ. `SERAPH_WORKER_LAUNCH_FD=3` selects the serving mode.
+  The worker refuses any other name, a credential, a
   composition flag or an interpreter flag change with exit 64 before it loads a
   setting.
 
@@ -1669,9 +1670,7 @@ sequence numbers. The first request is `worker.hello`.
 SIGTERM/SIGINT exit 0. Any other SIGHUP exits 75 (`hangup`), and the parent treats
 every exit it did not ask for as worker loss. Stdin EOF, a
 broken stdout, PDEATHSIG (a SIGHUP after the parent is gone) or kqueue parent exit
-give 71. A dev uvicorn backend takes the lock only in prod, so it does not exclude a
-passive worker on the same workspace. No launcher pairs them in this phase, and
-phase 2 (#1210) removes the pairing. A
+give 71. A
 busy lock gives 73, a mandatory activation failure 78 and a protocol violation 65.
 The full table is `worker_entry.EXIT_CODES`. Every exit writes one
 `seraph_worker_exit` JSON line to stderr, with no values.
@@ -1866,11 +1865,65 @@ interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
-**Not yet built:** automatic interface cutover; Node does not spawn the worker (#1210); uvicorn still builds
-`create_app` and runs the lifespan, which still starts the home projection and
-loads profile settings whatever the profile (#1211); a lost Cordis child closes
+**Not yet built:** automatic interface cutover; the worker still runs
+`create_app` and its lifespan, which starts the home projection and
+loads profile settings whatever the profile (#1211); and a lost Cordis child closes
 an idle open WebSocket only at its next client message (no timer, no child-exit
-signal yet); and the Cordis child still composes every plugin under `headless`.
+signal yet).
+
+### Managed entry (#1210)
+
+`./manage.sh -e dev local up`, `./manage.sh -e prod host up|run` and both Compose
+files start the backend the same way (#1026 §7 phase 2):
+
+```text
+launcher step (backend/managed_entry.py)  checks Node and the package, then becomes
+  Node supervisor (runtime/cordis/dist/src/managed.js)   the PID in the PID file
+    Python worker (src.runtime_plugins.worker)   the application, the owner lease, the port
+      Cordis child, agent-command sandboxes
+```
+
+**Environment.** The supervisor's environment is `LANG` and `TZ`, and it refuses to
+start with any other name. The launcher step writes the backend's environment and
+address into a pipe (the launch record). Node passes the pipe on without reading it;
+the worker reads it after it has hardened itself, and closes it. So no setting or
+secret is in Node's environment, arguments or memory, and on Linux other processes
+of the same user cannot read the worker's environment either. Loader and interpreter variables
+(`LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, ...) are never passed on.
+`local up` passes the keys `.env.dev` defines, a small base (`PATH`, `HOME`, `USER`,
+`LANG`, `TZ`, `TMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and its own values. Other
+variables of your shell do not reach the backend.
+
+**Ready.** The worker binds its port before it loads the application, so a busy port
+stops the start before the workspace is touched. It holds the workspace owner lease
+in every environment, development included. When it serves, the supervisor writes
+`pids/<name>.ready` with both PIDs. The launcher trusts that file only for the PID it
+started. It needs it because `lsof` cannot see the ports of a hardened Linux process.
+
+**Stop.** SIGTERM or SIGINT to the supervisor asks the worker for its orderly stop
+and waits, with no deadline. A stop during startup waits for the startup to finish.
+A second SIGINT, or `host down --force`, kills the worker's process group.
+`host up` and `local up` ignore SIGHUP; in the foreground it stops Seraph like SIGTERM.
+
+| What happens | Result |
+| --- | --- |
+| The worker exits or is killed | the rest of its process group is killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
+| The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
+| The supervisor is killed | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
+| A second start on the same workspace | exit 73, the first one keeps running |
+| The port is busy | exit 72 |
+| The launch record is unusable | exit 67 |
+| The supervisor is PID 1 | exit 64: containers need an init, which both Compose files set (`init: true`) |
+
+**Composition.** The Cordis child composes only the bundles of the booted profile.
+`headless` drops `seraph-cockpit` and `seraph-edge`, so the child has no settings,
+HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing.
+
+**Limits.** The Cordis child is still started by the worker, and the application's
+lifespan still starts its services; #1211 changes both. Evidence is for Linux native
+hosts only. The Compose start has not been run in a container. Docker itself keeps a container's environment, and
+its init process has it too. The development container no longer reloads on code
+changes: run `docker compose -f docker-compose.dev.yaml restart backend-dev`.
 
 ### Management-only start (#1210)
 
@@ -1881,7 +1934,10 @@ built `runtime/cordis` package. `./manage.sh -e dev local up` and
 the launcher prints it with the fix and sets `SERAPH_MANAGEMENT_ONLY=<reason>`. It
 always sets that variable itself, so an env file cannot. Compose pins it empty:
 the image carries its own runtime. A check that could not run, or a Node that
-only answered slowly (`node_probe_unresponsive`), starts Seraph in full.
+only answered slowly (`node_probe_unresponsive`), is checked once more by the
+[managed entry](#managed-entry-1210). If the runtime is still not available, that
+step starts the backend management-only and records the reason. A container whose
+runtime is broken refuses to start and asks for a rebuilt image.
 
 | In a management-only boot | Behaviour |
 | --- | --- |
@@ -1906,9 +1962,8 @@ mode. When `local up` finds no Node, the cockpit's dev server cannot start eithe
 the backend then keeps running and the launcher says so. The native host serves the
 built cockpit itself, so it needs no Node for that.
 
-**Not yet built (#1210):** the Node bootstrap entry that spawns the Python worker,
-its `process.env` allowlist, its PID 1 and signal handling, the Docker entry, the
-profile-scoped child composition and the Linux host receipts. A Cordis child lost
+This mode runs without the managed entry: the launcher starts the server directly,
+because there is no Node to supervise it. A Cordis child lost
 after a full start keeps its per-domain blocks; it does not become management-only.
 
 ### Browser capability seam (#1327)
@@ -4631,17 +4686,18 @@ native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
   (`uv venv --python-preference only-system --python 3.12 backend/.venv`);
   `host build` then keeps it. Some Python builds that uv downloads lack
   functions the agent-command sandbox needs (`python_build_unsupported`).
-- **One process.** uvicorn with `src.app:create_app` on `127.0.0.1` and
-  `PROD_HOST_BACKEND_PORT` (default 8003): one worker, no reload,
-  `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not
-  configurable; the backend starts its Cordis child and agent-command
+- **One backend.** The [managed entry](#managed-entry-1210) runs one worker that
+  serves `src.app:create_app` on `127.0.0.1` and
+  `PROD_HOST_BACKEND_PORT` (default 8003), with no reload and forwarded headers
+  trusted from loopback only. The address is not
+  configurable; the worker starts its Cordis child and agent-command
   sandboxes itself. Its environment holds only `PATH`, `HOME`,
   `USER`, `LANG`, `TZ`, the keys `.env.prod` defines (never `LD_*`, `DYLD_*`,
   `PYTHON*`, `NODE_OPTIONS` or `GCONV_PATH`), then the same overrides Compose forces plus
   `SERAPH_SETTINGS_ENV_FILE=` (so `.env.dev` never loads), `SERAPH_HOST_MODE=native`,
   `SERAPH_FRONTEND_DIST`, loopback `BACKEND_BIND_HOST`,
   `OPERATOR_AUTH_TRUSTED_PROXY_IPS` and `FORWARDED_ALLOW_IPS`. Logs go to
-  `logs/seraph-host-backend.log`, the PID to `pids/seraph-host-backend.pid`.
+  `logs/seraph-host-backend.log`, the supervisor's PID to `pids/seraph-host-backend.pid`.
 - **Cockpit.** The backend serves `frontend/dist`: `index.html` at `/`
   (`no-cache`), hashed files under `/assets/` (immutable), other top-level
   build files, and `index.html` for any other `GET` outside `/api`, `/ws`,
@@ -4687,10 +4743,10 @@ native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
   Compose `backend-prod` container runs, or when another process holds the
   owner lease (the lease is the real guard). `host up` and `host down` refuse
   while the systemd unit is active and print the `systemctl --user` command.
-- **Stop.** `host down` sends SIGTERM to the server only, so its own shutdown
+- **Stop.** `host down` sends SIGTERM to the supervisor only, so the backend's own shutdown
   stops sandboxed commands and releases the owner lease in order, then waits
   for it to exit with no deadline and reports whether the lease is free.
-  `--force` SIGKILLs the whole process tree.
+  `--force` SIGKILLs the whole process tree and waits until it is gone.
 - **Backup, restore, rollback.** The `-e prod backup|restore|rollback|
   accounting-*` commands are unchanged and work on the same
   `BACKEND_DATA_PATH_PROD`. While any production backend holds the workspace
@@ -4730,7 +4786,8 @@ refuses the mode with a named error unless all of these hold:
 `BACKEND_BIND_HOST` names a loopback address (the managed
 `./manage.sh -e dev local` launcher exports `127.0.0.1` beside its
 `--host 127.0.0.1`); and the Host and Origin allow-lists each contain a
-loopback entry. Uvicorn binds its socket only after application startup, so
+loopback entry. The managed worker binds its socket first, so there the check reads the
+real address and `FORWARDED_ALLOW_IPS`. Otherwise uvicorn binds only after application startup, so
 the bind check fails closed on the process command line: it accepts only a
 `uvicorn` (or `python -m uvicorn`) invocation with an explicit loopback
 `--host`, at most one worker (`--workers`, `UVICORN_WORKERS`,

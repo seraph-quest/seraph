@@ -172,6 +172,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.runtime_plugins.worker_entry:_run": "background_task process_hook",
         "src.runtime_plugins.worker_entry:_Session.serve": "background_task",
         "src.runtime_plugins.worker_entry:_Session._dispatch": "background_task",
+        # #1210: the managed worker's server and readiness tasks end before the application's shutdown.
+        "src.runtime_plugins.managed_serving:serve_application": "background_task",
     }, required=True),
     *_owned("seraph.authority.v1", _T, {
         f"{_LS}_reconcile_operator_auth_mode]": "lifespan_step",
@@ -659,11 +661,10 @@ OWNERS = (*OWNERS,
 )
 
 GAPS: tuple[Gap, ...] = (
-    # #1208: create_app is still constructed by uvicorn and its lifespan; the
-    # http-interface plugin constructs it only with the Node entry (#1210) and
-    # the pure-factory retirement (#1211). Its routes are owned below.
+    # #1208: create_app is still constructed by the managed worker (#1210) or uvicorn, with its
+    # lifespan; the pure-factory retirement is #1211. Its routes are owned below.
     *_gap(None, None, "#1211",
-          "uvicorn still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
+          "the worker still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
           {"src.app:create_app": "app_factory"}),
     # Lifespan steps that run before interface activation and regardless of the
     # profile's bundles; the lifespan retirement moves them under their plugins.
@@ -673,7 +674,7 @@ GAPS: tuple[Gap, ...] = (
            "src.operator.home_projection:HomeProjection": "lifecycle_method",
            f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
     *_gap(None, None, "#1211",
-          "Python spawns the Cordis child from the lifespan; #1210 inverts the parent and #1211 removes this host",
+          "Python spawns the Cordis child from the lifespan; the #1210 supervisor starts the worker and #1211 removes this host",
           {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",
            # The spawn runs in the shared start body (start and the #1344 deferred restart).
            "src.runtime_plugins.bridge:CordisHost._start_locked": "subprocess",

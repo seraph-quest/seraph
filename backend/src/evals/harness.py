@@ -7581,7 +7581,11 @@ async def _eval_memory_provider_quality_gate_contract_behavior() -> dict[str, An
     import tempfile
 
     from src.api.memory import list_memory_providers
-    from src.memory.providers import clear_memory_provider_adapters, register_memory_provider_adapter
+    from src.memory.providers import (
+        MemoryProviderRetrievalResult,
+        clear_memory_provider_adapters,
+        register_memory_provider_adapter,
+    )
 
     class EvalMemoryProviderAdapter:
         name = "graph-memory"

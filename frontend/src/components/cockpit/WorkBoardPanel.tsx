@@ -117,10 +117,10 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   near_tee_credential_required: "near_tee_credential_required · The NEAR TEE API key is missing; nothing was contacted. Add it in Settings.",
   near_tee_embedding_evidence_required: "near_tee_embedding_evidence_required · The NEAR TEE embedding slot awaits its ADR-035 evidence; nothing was contacted.",
   // NEAR TEE answers not adopted (#1159): contacted, cost settled from NEAR billing, no effect.
-  near_tee_output_truncated: "near_tee_output_truncated · The NEAR TEE answer hit the slot's output bound; its cost was settled and nothing was adopted. Raise the slot's output bound, then retry.",
-  near_tee_model_mismatch: "near_tee_model_mismatch · NEAR answered with a different model; its cost was settled and nothing was adopted.",
-  near_tee_empty_output: "near_tee_empty_output · The NEAR TEE answer was empty; its cost was settled and nothing was adopted.",
-  near_tee_answer_invalid: "near_tee_answer_invalid · The NEAR TEE answer was malformed; its cost was settled and nothing was adopted.",
+  near_tee_output_truncated: "near_tee_output_truncated · The NEAR TEE answer hit the slot's output bound; its cost was settled and nothing was adopted. This attempt cannot be retried: raise the slot's output bound, then start the work again as a new task or procedure run.",
+  near_tee_model_mismatch: "near_tee_model_mismatch · NEAR answered with a different model; its cost was settled and nothing was adopted. This attempt cannot be retried: start the work again as a new task or procedure run.",
+  near_tee_empty_output: "near_tee_empty_output · The NEAR TEE answer was empty; its cost was settled and nothing was adopted. This attempt cannot be retried: start the work again as a new task or procedure run.",
+  near_tee_answer_invalid: "near_tee_answer_invalid · The NEAR TEE answer was malformed; its cost was settled and nothing was adopted. This attempt cannot be retried: start the work again as a new task or procedure run.",
 };
 const blockReasonText = (reason: string | null | undefined, recovery?: string | null) => (reason
   ? recovery ? `${reason} · ${recovery}` : BLOCK_REASON_TEXT[reason] ?? reason
@@ -3537,7 +3537,7 @@ function WorkBoardPanel({
                             </button>
                           )}
                           {task.status === "blocked" && task.recovery_action && (
-                            <div className="mt-2 text-[10px] opacity-80">Recovery: {RECOVERY_LABELS[task.recovery_action]}</div>
+                            <div className="mt-2 text-[10px] opacity-80">Recovery: {task.recovery_action === "cancel" ? "Close this run" : RECOVERY_LABELS[task.recovery_action]}</div>
                           )}
                         </article>
                       );
@@ -3801,11 +3801,17 @@ function WorkBoardPanel({
                       Retry stays disabled until the current goal revision limit is loaded and acknowledged. {detailLimitError ?? "Check the current runtime limit above."}
                     </div>
                   )}
-                  {selectedTask.status === "blocked" && selectedTask.recovery_action !== "retry" && selectedTask.recovery_action !== "restore_prerequisite" && selectedTask.recovery_action !== "unblock" && selectedTask.recovery_action && (
+                  {selectedTask.status === "blocked" && selectedTask.recovery_action !== "retry" && selectedTask.recovery_action !== "restore_prerequisite" && selectedTask.recovery_action !== "unblock" && selectedTask.recovery_action !== "cancel" && selectedTask.recovery_action && (
                     <div className="w-full rounded bg-amber-950/20 p-2" role="status">
                       {selectedTask.recovery_action === "approve_existing_run" ? (
                         <><span>Continue in the existing authenticated approval surface.</span>{onOpenApprovals && <button type="button" className="ml-2 underline" onClick={onOpenApprovals}>Open approvals</button>}</>
                       ) : <span>{RECOVERY_LABELS[selectedTask.recovery_action]}. Resolve and recheck the server-side prerequisite; this board will not guess a recovery route.</span>}
+                    </div>
+                  )}
+                  {selectedTask.status === "blocked" && selectedTask.recovery_action === "cancel" && (
+                    <div className="w-full rounded bg-amber-950/20 p-2">
+                      <div>This run has stopped and cannot be retried, but it still counts against its Goal's limit of open runs. Close it to make room for a new one. Nothing is contacted.</div>
+                      <button type="button" className="cockpit-feedback-button mt-2" disabled={busyAction} onClick={() => void performAction("cancel", {}, true)}>Close this run</button>
                     </div>
                   )}
                   {selectedTask.status === "running" && selectedTask.recovery_action === "cancel" && (

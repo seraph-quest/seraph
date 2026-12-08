@@ -1473,6 +1473,27 @@ _CAPABILITY_MODEL_ROUTES = {
 }
 
 
+# Drafts that read a source and write a local result; they change nothing outside Seraph.
+_BOARD_DRAFT_CAPABILITIES = frozenset({"work.mail-reply-draft.v1", "calendar.meeting-prep.v1"})
+
+
+def holds_goal_slot(task: WorkBoardTask, attempt: WorkBoardAttempt | None) -> bool:
+    """A blocked card whose ended run still counts against its Goal's outstanding limit.
+
+    A draft runtime refusal already closed its procedure run (#1144), and a step or a
+    communication source is bounded by its parent instead of holding a slot.
+    """
+    from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+    procedure = _text(task.capability_id) == "guardian-routine.v2"
+    return bool(
+        (procedure or _text(task.capability_id) in _BOARD_DRAFT_CAPABILITIES)
+        and task.idempotency_scope not in {"communication-source", PROCEDURE_LEAF_SCOPE}
+        and not (procedure and task.block_reason in BOARD_WORKER_REFUSALS)
+        and task.block_kind in {"capability", "transient"}
+        and attempt is not None and attempt.workflow_run_id and attempt.ended_at is not None
+    )
+
+
 def _near_known_cost_failure(exc: BaseException) -> str | None:
     """The NEAR TEE code of a completed provider failure in ``exc``'s chain."""
     from src.model_fabric.near_tee import NearTeeError
@@ -3613,7 +3634,7 @@ class WorkBoardDispatcher:
         """Close the root of a refused Board draft so its retry can be admitted (#1144).
 
         A blocked or failed root stays outstanding and holds the Goal's slot, so the
-        next attempt would be denied. A mail draft makes no external
+        next attempt would be denied. A mail draft or meeting brief makes no external
         change: a refused root, or one whose worker died, is cancelled when its
         ledger has nothing unresolved. A refused draft whose root
         is in any other state is not proven closed, so its retry is refused.
@@ -3623,7 +3644,7 @@ class WorkBoardDispatcher:
             task = await self.repository.get_task(db, owner, task_id)
             refused = task.block_reason in BOARD_WORKER_REFUSALS
             if (task.status is not WorkBoardStatus.blocked
-                    or _text(task.capability_id) != "work.mail-reply-draft.v1"
+                    or _text(task.capability_id) not in _BOARD_DRAFT_CAPABILITIES
                     or task.idempotency_scope in {"communication-source", PROCEDURE_LEAF_SCOPE}
                     or not (refused or task.block_kind == "transient")):
                 return
@@ -3843,6 +3864,9 @@ class WorkBoardDispatcher:
                     if event is None:
                         raise BoardError("general_task_cancel_blocked", "The original cancellation action receipt is unavailable", status_code=409)
             return BoardAttemptProjection(current_task, current_attempt, event)
+        latest = detail["attempts"][0] if detail["attempts"] else None
+        if task.status is WorkBoardStatus.blocked and holds_goal_slot(task, latest):
+            return await self._close_blocked_run(owner, task, latest, reason=reason)
         if task.status is not WorkBoardStatus.running:
             raise BoardError("illegal_transition", "Only a running task can be cancelled", status_code=409)
         active = next((attempt for attempt in detail["attempts"] if attempt.ended_at is None), None)
@@ -3964,6 +3988,50 @@ class WorkBoardDispatcher:
             [*cleanup_receipts, *receipts],
             cleanup_proven=cleanup_proven and checkpoint_proven,
         )
+
+    async def blocked_run_closable(self, task: WorkBoardTask, attempt: WorkBoardAttempt | None) -> bool:
+        """Whether a blocked card's run ended with nothing running or unresolved anywhere in its tree."""
+
+        if not holds_goal_slot(task, attempt):
+            return False
+        root_id = _text(attempt.workflow_run_id)
+        async with self.session_provider() as db:
+            runs = list((await db.execute(select(WorkflowRunState).where(or_(
+                WorkflowRunState.run_identity == root_id,
+                WorkflowRunState.root_run_identity == root_id,
+                WorkflowRunState.parent_run_identity == root_id,
+            )).execution_options(populate_existing=True))).scalars())
+        root = next((run for run in runs if run.run_identity == root_id), None)
+        if (root is None or root.status not in {"blocked", "failed"} or root.goal_id != task.goal_id
+                or root.owner_principal_id != task.owner_principal_id):
+            return False
+        for run in runs:
+            try:
+                effects = json.loads(run.effect_receipts_json or "[]")
+            except ValueError:
+                return False
+            if (run.status not in {"succeeded", "degraded", "cancelled", "blocked", "failed"}
+                    or _job_has_unsafe_effects(effects)):
+                return False
+        return True
+
+    async def _close_blocked_run(
+        self, owner: WorkBoardOwner, task: WorkBoardTask, attempt: WorkBoardAttempt, *, reason: str,
+    ) -> BoardAttemptProjection:
+        """The operator's cancel for a run that already stopped: close its tree and free the Goal's slot."""
+
+        unresolved = BoardError("attempt_reconcile_required",
+                                "This run is still active or has an unresolved effect, so it cannot be closed",
+                                status_code=409)
+        if not await self.blocked_run_closable(task, attempt):
+            raise unresolved
+        await self.jobs.cancel_job_tree(_text(attempt.workflow_run_id), reason=reason[:128])
+        if _status(await self.jobs.get_job(_text(attempt.workflow_run_id))) != "cancelled":
+            raise unresolved
+        async with self.session_provider() as db:
+            closed = await self.repository.close_blocked_run(db, owner, task.task_id,
+                expected_revision=task.task_revision, attempt_id=attempt.attempt_id)
+        return BoardAttemptProjection(closed.task, attempt, closed.event)
 
     def _expected_identity_for_task(
         self,
@@ -4780,6 +4848,57 @@ class WorkBoardDispatcher:
             return "scheduled_not_due", "The task schedule has not reached its execution eligibility time"
         return None, None
 
+    async def _calendar_preflight(
+        self, task: WorkBoardTask, inputs: Mapping[str, Any],
+    ) -> tuple[str | None, str | None]:
+        """The calendar adapter's own authority checks, made before an attempt is spent."""
+
+        from src.db.models import CalendarEventBinding, CalendarReadConsent, GoogleServiceConnection
+
+        if task.idempotency_scope == PROCEDURE_LEAF_SCOPE:
+            return "procedure_step_only", "This step runs only inside its procedure"
+
+        def owned(model, *conditions):
+            return select(model).where(*conditions, model.owner_principal_id == task.owner_principal_id,
+                model.owner_session_id == task.owner_session_id).execution_options(populate_existing=True)
+        async with self.session_provider() as db:
+            consent = await db.scalar(owned(CalendarReadConsent,
+                CalendarReadConsent.consent_id == _text(inputs.get("consent_id"))))
+            event = await db.scalar(owned(CalendarEventBinding,
+                CalendarEventBinding.event_binding_id == _text(inputs.get("event_binding_id"))))
+            connection = await db.scalar(owned(GoogleServiceConnection,
+                GoogleServiceConnection.connection_id == event.connection_id)) if event is not None else None
+        if consent is None or event is None or connection is None:
+            return "calendar_binding_unavailable", "The selected meeting or its Calendar consent is unavailable"
+        if (consent.state != "active" or _utc_datetime(consent.expires_at) <= _utc_datetime(self.now())
+                or consent.goal_id != task.goal_id or int(consent.goal_revision or 0) != int(task.goal_revision or 0)):
+            return "calendar_consent_unavailable", "The Calendar consent is no longer active for this Goal"
+        if consent.allow_remote_model is not True:
+            return "calendar_remote_model_consent_required", "The Calendar consent does not allow a model to prepare the meeting"
+        if connection.state != "active":
+            return "calendar_connection_unavailable", "The Calendar connection is not active"
+        try:
+            same_calendar = decrypt(consent.calendar_id) == decrypt(event.calendar_id_private)
+            decrypt(event.provider_event_id_private)
+        except Exception:
+            return "calendar_binding_unavailable", "The selected meeting cannot be read"
+        if (
+            not same_calendar
+            or event.state != "selected"
+            or event.consent_id != consent.consent_id
+            or consent.connection_id != connection.connection_id
+            or int(event.connection_revision or 0) != int(connection.revision or 0)
+            or int(consent.connection_revision or 0) != int(connection.revision or 0)
+            or int(event.consent_revision or 0) != int(consent.revision or 0)
+            or int(event.revision or 0) != int(inputs.get("expected_event_binding_revision") or 0)
+            or event.event_revision != _text(inputs.get("event_revision"))
+            or event.calendar_list_revision != _text(inputs.get("calendar_list_revision"))
+            or int(consent.revision or 0) != int(inputs.get("expected_consent_revision") or 0)
+            or int(connection.revision or 0) != int(inputs.get("expected_connection_revision") or 0)
+        ):
+            return "calendar_revision_stale", "The meeting, its consent or the Calendar connection changed; select the meeting again"
+        return None, None
+
     async def _capability_preflight(
         self,
         task: WorkBoardTask,
@@ -4912,6 +5031,8 @@ class WorkBoardDispatcher:
                         return "governed_workflow_tool_unavailable", "The registered GoalSnapshot workflow tool is not currently available"
                     return None, None
 
+                if capability == "calendar.meeting-prep.v1":
+                    return await self._calendar_preflight(task, inputs)
                 if capability == "work.mail-reply-draft.v1":
                     from src.db.models import GoogleServiceConnection, MailMessageBinding, MailReadConsent
 
@@ -12719,7 +12840,7 @@ class WorkBoardDispatcher:
                     kind = "needs_input" if status == "awaiting_approval" else (
                         "unknown_effect" if status in {"unknown_external_effect", "cost_liability"} else "transient"
                     )
-                    if (status == "blocked" and _text(task.capability_id) == "work.mail-reply-draft.v1"
+                    if (status == "blocked" and _text(task.capability_id) in _BOARD_DRAFT_CAPABILITIES
                             and _text(projection.get("failure_reason")) == "stale_lease_requires_reconciliation"
                             and not _job_has_unsafe_effects(projection.get("effects"))):
                         # The draft's worker died with nothing unresolved: as retryable as an expired deadline.

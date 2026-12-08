@@ -453,6 +453,27 @@ def _safe_receipt_path(value: Any) -> str | None:
     return bounded
 
 
+def attempt_proves_no_effect(attempt: WorkBoardAttempt | None) -> bool:
+    """Whether the server accepts a retry after this attempt; the Board offers Retry by the same rule."""
+    from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+    try:
+        receipts = _safe_receipt_refs(
+            json.loads(attempt.receipt_refs_json or "[]") if attempt is not None else [],
+            preserve_effect_ids=True,
+        )
+    except (TypeError, ValueError):
+        receipts = []
+    # A draft runtime refusal made no external effect: it came before any contact, or its
+    # spent inference is already on the attempt's ledger row and its output was not used.
+    return bool(receipts) and all(
+        str(item.get("status") or "") in {"failed", "blocked", "cancelled", "no_external_effect", "not_dispatched"}
+        and str(item.get("reason_code") or item.get("outcome") or "")
+        in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability",
+            *BOARD_WORKER_REFUSALS}
+        for item in receipts
+    )
+
+
 def _safe_receipt_refs(
     value: Any,
     *,
@@ -2182,6 +2203,29 @@ class WorkBoardRepository:
         )
         return BoardMutation(task, event)
 
+    async def close_blocked_run(
+        self,
+        db: AsyncSession,
+        owner: WorkBoardOwner,
+        task_id: str,
+        *,
+        expected_revision: int,
+        attempt_id: str,
+    ) -> BoardMutation:
+        """Record that the operator closed a blocked card's ended run; its reason stays on the card."""
+
+        await _begin_sqlite_immediate(db)
+        task = await self._owned_task(db, owner, task_id)
+        expected = int(expected_revision)
+        if task.task_revision != expected:
+            raise BoardRevisionConflict(task.task_id, expected, task.task_revision)
+        await self._cas_task_update(db, owner, task, expected_revision=expected, values={
+            "block_kind": "cancelled", "task_revision": expected + 1, "updated_at": _now()})
+        event = await self._event(db, task, owner, kind="task.cancel", metadata={
+            "status": task.status.value, "task_revision": task.task_revision, "block_kind": task.block_kind,
+            "attempt_id": attempt_id})
+        return BoardMutation(task, event)
+
     async def retry_task(
         self,
         db: AsyncSession,
@@ -2305,27 +2349,7 @@ class WorkBoardRepository:
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            try:
-                latest_receipts = _safe_receipt_refs(
-                    json.loads(latest_attempt.receipt_refs_json or "[]")
-                    if latest_attempt is not None
-                    else [],
-                    preserve_effect_ids=True,
-                )
-            except (TypeError, ValueError):
-                latest_receipts = []
-            from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
-            # A draft runtime refusal made no external effect: it came before any contact, or its
-            # spent inference is already on the attempt's ledger row and its output was not used.
-            safe_no_effect = bool(latest_receipts) and all(
-                str(item.get("status") or "") in {"failed", "blocked", "cancelled", "no_external_effect", "not_dispatched"}
-                and not str(item.get("status") or "") in _UNRESOLVED_RECEIPT_STATUSES
-                and str(item.get("reason_code") or item.get("outcome") or "")
-                in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability",
-                    *BOARD_WORKER_REFUSALS}
-                for item in latest_receipts
-            )
-            if not safe_no_effect:
+            if not attempt_proves_no_effect(latest_attempt):
                 raise BoardError(
                     "retry_requires_no_effect_proof",
                     "Retry requires a durable receipt proving no external effect or confirmed cancellation",

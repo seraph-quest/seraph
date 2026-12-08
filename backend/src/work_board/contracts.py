@@ -1225,7 +1225,8 @@ class WorkBoardTaskCreate(WorkBoardBaseModel):
                     raise ValueError("input_artifact_id cannot be combined with a typed input reference or digest")
             elif not self.typed_input_ref or not self.typed_input_digest:
                 raise ValueError("todo tasks require a typed input reference and digest")
-        elif self.input_artifact_id and self.capability_id != "agent.task.v1":
+        elif self.input_artifact_id and self.capability_id not in {"agent.task.v1", "calendar.meeting-prep.v1"}:
+            # A scheduled calendar scan proposes a complete card that waits for the operator in Triage.
             raise ValueError("input_artifact_id is accepted only for executable todo tasks")
         if self.input_artifact_id and (self.typed_input_ref or self.typed_input_digest):
             raise ValueError("input_artifact_id cannot be combined with a typed input reference or digest")

@@ -1089,10 +1089,17 @@ How a worker turn runs:
 Both refusals block the attempt root with the code (it is never left
 running), and the Board card shows the code with the exact fix for the
 underlying reason (`block_recovery`, derived from the stored codes). Retry on a
-mail draft closes the refused root as `cancelled`, so it no longer holds the
+mail draft or a standalone meeting preparation closes the refused root as `cancelled`, so it no longer holds the
 Goal's slot, and starts the second attempt. After two attempts the card says to
 create a new task. A procedure run whose draft is refused ends as `cancelled`,
 and its card says to start a new run; neither the run nor its step can be retried.
+The Board offers Retry after an ended attempt only when the server's own receipt
+rule accepts it. A NEAR answer that was paid for but not used (`near_tee_output_truncated`
+and similar) is not retried; the card says so. When a mail draft, a standalone
+meeting preparation or a procedure run has stopped with no retry left, its card
+offers **Close this run** instead: the existing cancel action ends the stopped
+run, so it no longer counts against the Goal's limit of open runs. It is refused
+while anything in the run is active or unresolved, and it contacts nothing.
 `/api/runtime/status` reports `board_worker_runtime`, and the Settings Cordis panel shows where drafts run and the fix when they are blocked.
 A legacy owner runs today's path holding the drain gate; a Cordis owner that is not
 ready never falls back. The domain is introduced into an existing inventory as
@@ -6282,14 +6289,17 @@ Remote preparation requires an explicit model-egress choice.
 
 Work offers a meeting-preparation form using verified calendars and redacted
 events. Selecting an event creates an immutable typed input and a Todo task;
-the existing task controls govern admission and execution. Preparation rereads
+the existing task controls govern admission and execution. The dispatcher checks
+the connection, consent, model permission and selected event before it spends an
+attempt, and blocks the card if any of them changed. Preparation rereads
 the selected event, synthesizes one bounded brief through the governed
 strategist route, and rereads the event again. Changed or revoked authority
 blocks publication. Completion requires artifact readback and an explicit
 `no_learning` receipt. Work shows the actual route and outcome.
 
 An optional finite schedule observes the consented calendar without making a
-model call. It creates preparation tasks for operator review, coalesces missed
+model call. It creates preparation tasks in Triage for operator review; none runs
+until the operator moves it to Todo. It coalesces missed
 slots, and deduplicates unchanged event revisions. Pause and revoke are explicit
 controls. The current schedule lasts at most 24 hours, with earlier consent,
 goal, or input expiry tightening that limit. The form shows the effective bound;

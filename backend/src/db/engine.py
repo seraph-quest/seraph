@@ -77,25 +77,33 @@ def _write_call_site() -> str:
     return " <- ".join(frames[:4]) or "unknown"
 
 
-def _report_write_hold(conn) -> None:
-    # #1404: a connection invalidated mid-statement (a query cancelled by a
-    # ``wait_for`` bound) has no live DBAPI connection. Reading ``conn.info``
-    # would try to revalidate it and raise ``PendingRollbackError`` inside this
-    # rollback event, aborting the rollback of the cancelled unit of work. Its
-    # write-start mark lives on the pool record and is cleared at checkin
-    # (``_forget_write_start``), so there is nothing to report here.
-    if conn.invalidated:
-        return
-    started = conn.info.pop(_WRITE_STARTED_AT, None)
-    if started is None:
-        return
+def _warn_if_long_hold(started: float) -> None:
     held = time.monotonic() - started
     if held >= _WRITE_HOLD_WARN_SECONDS:
         logger.warning("SQLite writer lock held %.2fs by %s", held, _write_call_site())
 
 
+def _report_write_hold(conn) -> None:
+    # #1404: a connection invalidated mid-statement (a query cancelled by a
+    # ``wait_for`` bound) has no live DBAPI connection. Reading ``conn.info``
+    # would try to revalidate it and raise ``PendingRollbackError`` inside this
+    # rollback event, aborting the rollback of the cancelled unit of work. Its
+    # write-start mark stays on the pool record and is reported at checkin
+    # (``_forget_write_start``, #1408).
+    if conn.invalidated:
+        return
+    started = conn.info.pop(_WRITE_STARTED_AT, None)
+    if started is not None:
+        _warn_if_long_hold(started)
+
+
 def _forget_write_start(_dbapi_connection, connection_record) -> None:
-    connection_record.info.pop(_WRITE_STARTED_AT, None)
+    # #1408: a mark still present here belongs to a write transaction that
+    # ended without a commit/rollback report (its connection was invalidated
+    # by a cancellation). Report a long hold before dropping the mark.
+    started = connection_record.info.pop(_WRITE_STARTED_AT, None)
+    if started is not None:
+        _warn_if_long_hold(started)
 
 
 def create_database_engine(url: str) -> AsyncEngine:

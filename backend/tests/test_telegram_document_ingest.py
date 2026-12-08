@@ -622,8 +622,15 @@ def test_channel_signing_key_needs_no_new_setting_and_never_uses_a_password_hash
     assert key == hkdf(vault_key) and key == _output_signing_key()
     assert key != hkdf(password_hash.encode())
     assert len(_origin_mac({"task_id": "t"})) == 64
-    # An absent key file is generated once, exactly as the vault itself does.
+    # #1422: a key file deleted after this process read it is never replaced by a new key.
     (workspace / ".vault-key").unlink()
+    with pytest.raises(BoardError) as missing:
+        _output_signing_key()
+    assert missing.value.code == "channel_output_signer_unavailable"
+    assert not (workspace / ".vault-key").exists()
+    # In a fresh process an absent key file is generated once, exactly as the vault itself does.
+    from src.vault import crypto as vault_crypto
+    monkeypatch.setattr(vault_crypto, "_fernet", None)
     generated = _output_signing_key()
     assert (workspace / ".vault-key").stat().st_mode & 0o777 == 0o600
     assert generated == hkdf((workspace / ".vault-key").read_bytes().strip()) == _output_signing_key()

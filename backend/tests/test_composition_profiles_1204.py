@@ -36,9 +36,10 @@ def _no_booted_profile():
     release_profile()
 
 
-def _compose(requested=None, *, environment="development", no_login=False, patch=None, catalogue=None):
+def _compose(requested=None, *, environment="development", no_login=False, patch=None, catalogue=None,
+             launcher_env_file=None):
     return compose_profile(requested, deployment_environment=environment, local_no_login=no_login,
-                           operator_patch=patch, profiles=catalogue)
+                           operator_patch=patch, profiles=catalogue, launcher_env_file=launcher_env_file)
 
 
 def _refused(reason, **kwargs):
@@ -406,3 +407,52 @@ async def test_the_lifecycle_and_programme_digest_gates_see_the_booted_patch(db,
     import inspect
     from src import app as app_module
     assert "scheduler_enabled=profile_scheduler_enabled(settings.scheduler_enabled)" in inspect.getsource(app_module)
+
+
+def test_a_profile_refuses_a_launcher_that_read_another_env_file(tmp_path, monkeypatch):
+    """#1417: ``Profile.env_file`` is checked against the env file the launcher names."""
+    assert _compose(launcher_env_file=".env.dev").profile.profile_id == "local"
+    assert _compose("prod", environment="production", launcher_env_file=".env.prod").profile.profile_id == "prod"
+    # No managed launcher (tests, offline tools): nothing to compare.
+    assert _compose(launcher_env_file=None).profile.profile_id == "local"
+    # headless names no env file, so either launcher may start it.
+    for env_file in (".env.dev", ".env.prod"):
+        assert _compose("headless", launcher_env_file=env_file).profile.profile_id == "headless"
+    refused = _refused("profile_env_file_mismatch", launcher_env_file=".env.prod")
+    assert "profile_env_file_mismatch" in profiles.recovery_text(refused)
+    _refused("profile_env_file_mismatch", requested="prod", environment="production", launcher_env_file=".env.dev")
+    # boot_profile reads the launcher's marker from its own environment.
+    from config.settings import settings
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "deployment_environment", "development")
+    monkeypatch.setattr(settings, "composition_profile", "")
+    monkeypatch.setenv(profiles.LAUNCHER_ENV_FILE_ENV, ".env.prod")
+    with pytest.raises(CompositionProfileInvalid) as booted:
+        boot_profile()
+    assert booted.value.reason == "profile_env_file_mismatch" and profiles.booted_profile() is None
+    monkeypatch.setenv(profiles.LAUNCHER_ENV_FILE_ENV, ".env.dev")
+    assert boot_profile().profile.profile_id == "local"
+
+
+def test_every_managed_launcher_names_the_env_file_it_read():
+    manage = (REPO / "manage.sh").read_text()
+    assert 'SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup' in manage  # local run
+    assert '"SERAPH_LAUNCHER_ENV_FILE=.env.prod"' in manage  # native production host
+    for compose, env_file in (("docker-compose.dev.yaml", ".env.dev"), ("docker-compose.prod.yaml", ".env.prod")):
+        text = (REPO / compose).read_text()
+        assert f"      - {env_file}\n" in text and f"SERAPH_LAUNCHER_ENV_FILE: {env_file}\n" in text, compose
+
+
+def test_an_unbooted_process_ignores_the_operator_patch_and_a_boot_applies_it(tmp_path, monkeypatch):
+    """#1417: the ``_booted is None`` fallback of ``effective_row`` reads only the environment base."""
+    from config.settings import settings
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "deployment_environment", "development")
+    monkeypatch.setattr(settings, "composition_profile", "")
+    monkeypatch.setattr(settings, "scheduler_enabled", True)
+    _write_patch(tmp_path, [{"id": SCHEDULER_ROW, "value": False}])
+    assert profiles.booted_profile() is None
+    # Not booted: the patch on disk is not consulted, by either reader.
+    assert profiles.effective_row(SCHEDULER_ROW) is True and scheduler_enabled(True) is True
+    boot_profile()
+    assert profiles.effective_row(SCHEDULER_ROW) is False and scheduler_enabled(True) is False

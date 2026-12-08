@@ -21,7 +21,9 @@ logger = logging.getLogger(__name__)
 # (sha256 of the key bytes, cipher). The cipher is reused only while the key
 # material it was built from is unchanged (#1133): a rotated, restored or
 # swapped key gives a new cipher on the next call, with no restart and no
-# time-based expiry.
+# time-based expiry. It is also this process's "key loaded" mark: every key
+# read sets it, cipher users and ``vault_key_material`` callers alike (#1422),
+# so a key file that disappears afterwards is never replaced by a new key.
 _fernet: tuple[bytes, Fernet] | None = None
 
 
@@ -36,8 +38,12 @@ def _get_fernet() -> Fernet:
     digest of its bytes. A malformed key raises ``ValueError`` from
     ``Fernet``; ciphertext from a previous key raises ``InvalidToken``.
     """
+    return _cipher_for(_vault_key())
+
+
+def _cipher_for(key: bytes) -> Fernet:
+    """The cipher for ``key``, recorded as the key this process loaded."""
     global _fernet
-    key = _vault_key()
     fingerprint = hashlib.sha256(key).digest()
     cached = _fernet
     if cached is not None and hmac.compare_digest(cached[0], fingerprint):
@@ -56,11 +62,20 @@ def vault_key_material() -> bytes:
     unreadable or malformed so callers fail closed; never log the value.
     """
     key = _vault_key()
-    Fernet(key)
+    # Validates the key (a malformed key raises) and marks it loaded (#1422).
+    _cipher_for(key)
     return key
 
 
 _MAX_KEY_BYTES = 4096
+
+
+class VaultKeyLockUnavailableError(RuntimeError):
+    """The workspace directory cannot be locked to create the first vault key.
+
+    Some network and FUSE filesystems (NFS, some CIFS mounts) refuse ``flock``
+    on a directory. Creation fails closed; the operator supplies the key.
+    """
 
 
 class VaultKeyMissingError(RuntimeError):
@@ -116,7 +131,13 @@ def _create_key_file(key_path, *, may_create: bool) -> bytes:
     os.makedirs(directory, exist_ok=True)
     directory_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise VaultKeyLockUnavailableError(
+                f"cannot lock the workspace directory to create the vault key ({exc.strerror or exc}); "
+                "set VAULT_ENCRYPTION_KEY or create .vault-key in the workspace"
+            ) from exc
         existing = _read_key_file(key_path)
         if existing:
             return existing

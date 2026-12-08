@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.db.models import NativeNotificationOutbox, UserProfile
+from src.db.models import NativeNotificationOutbox, Session, UserProfile
 from src.models.schemas import WSResponse
 from src.observer.delivery import deliver_or_queue
 from src.observer.insight_queue import insight_queue
@@ -319,12 +319,12 @@ async def test_what_the_operator_does_in_the_cockpit_is_activity(client, method,
     assert context_manager._last_activity() is not None
 
 
-async def _job_says(job, **message):
+async def _job_says(job, *, session_id=None, **message):
     """Deliver as the scheduler job ``job``, with the principal the scheduler binds."""
     tokens = set_runtime_context(None, "high_risk", trust_principal=TrustPrincipal(
         principal_id=f"service:scheduler:{job}", principal_type=PrincipalType.SERVICE, job_id=f"scheduler:{job}:test"))
     try:
-        await deliver_or_queue(WSResponse(**message))
+        await deliver_or_queue(WSResponse(**message), session_id=session_id)
     finally:
         reset_runtime_context(tokens)
 
@@ -349,3 +349,20 @@ async def test_a_goal_state_without_text_is_not_held(async_db):
     context_manager.use_saved_modes(UserProfile(id="singleton"))
     await _job_says("goal_check", type="ambient", content="", intervention_type="ambient", state="on_track")
     assert await insight_queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_held_message_for_one_conversation_is_never_broadcast(async_db, monkeypatch):
+    with use_fake_clock(start=EVENING.timestamp()) as clock:
+        night = _Night(clock, async_db, "cockpit", monkeypatch)
+        clock.advance(14 * 3600)  # 10:00
+        context_manager.use_saved_modes(UserProfile(id="singleton"))
+        await night.refresh()
+        async with async_db() as db:
+            db.add(Session(id="private", title="Private", owner_principal_id="operator"))
+        await _job_says("calendar_scan", session_id="private", type="proactive", content=NOTES[0],
+                        intervention_type="alert", urgency=4)
+        assert [row.owner_principal_id for row in await insight_queue.peek_all()] == ["operator"]
+        _chat()
+        assert await night.refresh() == "transitioning"
+        assert night.broadcasts == [] and await insight_queue.count() == 1

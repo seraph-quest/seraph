@@ -1216,6 +1216,8 @@ async def deliver_or_queue(
                 await insight_queue.enqueue(
                     **insight_kwargs,
                 )
+            else:
+                await _update_intervention_outcome(intervention_id, latest_outcome="silenced")
             if decided_in_focus and context_manager.get_context().interruption_mode != InterruptionMode.focus.value:
                 # Focus ended after the decision, and the delivery that followed may have missed this message.
                 context_manager.release_held_messages()

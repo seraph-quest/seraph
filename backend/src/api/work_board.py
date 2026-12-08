@@ -977,6 +977,11 @@ def _browser_task_policy(
     }
 
 
+def _in_procedure(task: WorkBoardTask) -> bool:
+    """A procedure run or one of its steps: never retried, only run again."""
+    return task.capability_id == "guardian-routine.v2" or task.idempotency_scope == PROCEDURE_LEAF_SCOPE
+
+
 def _recovery_action(
     task: WorkBoardTask,
     *,
@@ -1033,7 +1038,7 @@ def _recovery_action(
         ):
             return "retry"
         if task.block_reason in BOARD_WORKER_REFUSALS and (
-                attempt_count >= 2 or task.idempotency_scope == PROCEDURE_LEAF_SCOPE):
+                attempt_count >= 2 or _in_procedure(task)):
             return None  # No retry is left here; the card says what to run instead.
         # A pre-admission capability gate has no effect to reconcile. Once
         # its prerequisite is restored, Retry re-runs the live gate before
@@ -1184,7 +1189,7 @@ def _task_payload(
         "block_recovery": (
             board_block_recovery(task.block_reason, _safe_receipt_refs(_decode_json_list(task.result_refs_json)),
                                  attempts_used=attempt_count >= 2,
-                                 procedure_step=task.idempotency_scope == PROCEDURE_LEAF_SCOPE)
+                                 in_procedure=_in_procedure(task))
             if task.status is WorkBoardStatus.blocked else None
         ),
         "block_source_status": (

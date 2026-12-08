@@ -1072,7 +1072,8 @@ running), and the Board card shows the code with the exact fix for the
 underlying reason (`block_recovery`, derived from the stored codes). Retry on a
 mail draft closes the refused root as `cancelled`, so it no longer holds the
 Goal's slot, and starts the second attempt. After two attempts the card says to
-create a new task; a procedure step is never retried on its own.
+create a new task. A procedure run whose draft is refused ends as `cancelled`,
+and its card says to start a new run; neither the run nor its step can be retried.
 `/api/runtime/status` reports `board_worker_runtime`, and the Settings Cordis panel shows where drafts run and the fix when they are blocked.
 A legacy owner runs today's path holding the drain gate; a Cordis owner that is not
 ready never falls back. The domain is introduced into an existing inventory as

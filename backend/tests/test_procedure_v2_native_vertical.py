@@ -2329,3 +2329,50 @@ async def test_native_browser_schedule_package_revocation_stops_before_occurrenc
             assert json.loads(run.metadata_json or "{}")["recovery_action"] == "review_procedure"
         finally:
             await browser.close()
+
+
+async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(async_db, monkeypatch, tmp_path):
+    """#1144: the procedure card shows the exact fix, Retry is refused, and the Goal's slot is free for a new run."""
+    from src.api.work_board import _recovery_action, _task_payload
+    from src.runtime_plugins.board_worker_turns import RUNTIME_UNAVAILABLE, BoardWorkerBlocked
+    from src.work_board.repository import BoardError
+    provider_requests: list[tuple[str, str]] = []
+    model_calls: list[dict[str, Any]] = []
+    source = await _seed_calendar_source(async_db=async_db, monkeypatch=monkeypatch, tmp_path=tmp_path,
+                                         provider_requests=provider_requests, model_calls=model_calls)
+    provider_requests.clear()
+    model_calls.clear()
+    routines, prepared, active_revision = await _activate_v2_routine(source, async_db=async_db)
+    owner = source["owner"]
+
+    async def refused(*_args, **_kwargs):
+        raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "board_workers_composition_drift")
+    monkeypatch.setattr("src.runtime_plugins.board_worker_turns.begin_board_worker", refused)
+    dispatcher = WorkBoardDispatcher(repository=source["repository"], jobs=DurableJobRepository(),
+                                     session_provider=async_db)
+    # The second run is admitted only if the first one no longer holds the Goal's slot.
+    for _run in range(2):
+        invocation_uuid = str(uuid.uuid4())
+        accepted, status_code = await routines.invoke_v2(
+            prepared["routine_id"],
+            ProcedureV2InvokeRequest(version=1, expected_routine_revision=active_revision, goal_id=source["goal_id"],
+                                     expected_goal_revision=source["goal_revision"], parameters=source["typed_input"],
+                                     invocation_uuid=invocation_uuid),
+            owner_principal_id=owner.principal_id, owner_session_id=owner.session_id)
+        assert status_code == 201
+        await dispatcher.run_pass()
+        async with async_db() as db:
+            task = await source["repository"].get_task(db, owner, accepted["task_id"])
+            attempt = await db.scalar(select(WorkBoardAttempt).where(WorkBoardAttempt.task_id == task.task_id))
+        assert (task.status, task.block_kind, task.block_reason) == (
+            WorkBoardStatus.blocked, "capability", RUNTIME_UNAVAILABLE)
+        parent = await dispatcher.jobs.get_job(f"procedure-v2:{prepared['routine_id']}:1:{invocation_uuid}")
+        assert parent["status"] == "cancelled"
+        recovery = _task_payload(task)["block_recovery"]
+        assert "Restart Seraph" in recovery and recovery.endswith("start a new run of the procedure.")
+        assert _recovery_action(task, latest_attempt=attempt, attempt_count=1) is None
+        with pytest.raises(BoardError) as retried:
+            async with async_db() as db:
+                await source["repository"].retry_task(db, owner, task.task_id, expected_revision=task.task_revision)
+        assert retried.value.code == "procedure_new_run_required"
+    assert (provider_requests, model_calls) == ([], [])

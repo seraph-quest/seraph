@@ -2209,6 +2209,11 @@ class WorkBoardRepository:
             # A new attempt here would run outside the procedure's authority and limits.
             raise BoardError("procedure_leaf_retry_unavailable",
                 "This step belongs to a procedure and cannot be retried on its own", status_code=409)
+        if task.capability_id == "guardian-routine.v2" and await db.scalar(select(WorkBoardAttempt.attempt_id).where(
+                WorkBoardAttempt.task_id == task.task_id, WorkBoardAttempt.workflow_run_id.is_not(None)).limit(1)):
+            # The run's id is its invocation's, so a second attempt could never be admitted.
+            raise BoardError("procedure_new_run_required",
+                "This procedure run has ended; start a new run instead of retrying it", status_code=409)
         expected = int(expected_revision)
         if task.task_revision != expected:
             raise BoardRevisionConflict(task.task_id, expected, task.task_revision)

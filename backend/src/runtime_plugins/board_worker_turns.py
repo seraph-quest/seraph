@@ -112,15 +112,18 @@ def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
 
 
 def board_block_recovery(block_reason: str | None, refs: list, *, attempts_used: bool = False,
-                         procedure_step: bool = False) -> str | None:
+                         in_procedure: bool = False) -> str | None:
     """The fix a blocked Board card shows for a draft runtime refusal, from its stored codes; None for any other block."""
     if block_reason not in BOARD_WORKER_REFUSALS:
         return None
     detail = next((item.get("error_code") for item in reversed(refs)
                    if isinstance(item, dict) and item.get("reason_code") == block_reason), None)
     fix = board_worker_recovery(block_reason, detail if isinstance(detail, str) else None)
-    if procedure_step:
-        return f"{fix} This is one step of a procedure and cannot be retried on its own: run the procedure again."
+    if in_procedure:
+        for retry, without in ((" Then retry; nothing", " Nothing"), (", then retry", ""), ("; safe to retry", ""),
+                               ("; retry in a moment", ""), ("; retry once the runtime is ready", "")):
+            fix = fix.replace(retry, without)
+        return f"{fix} A procedure run cannot be retried: start a new run of the procedure."
     return f"{fix} This task has no attempts left: create a new task instead of retrying." if attempts_used else fix
 
 

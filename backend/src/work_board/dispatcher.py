@@ -3615,7 +3615,7 @@ class WorkBoardDispatcher:
         A blocked or failed root stays outstanding and holds the Goal's slot, so the
         next attempt would be denied. A mail draft makes no external
         change: a refused root, or one whose worker died, is cancelled when its
-        ledger has nothing unresolved, keeping its code. A refused draft whose root
+        ledger has nothing unresolved. A refused draft whose root
         is in any other state is not proven closed, so its retry is refused.
         """
         from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
@@ -6778,7 +6778,7 @@ class WorkBoardDispatcher:
                 result["completed"] = True
                 return result
             block_kind = "needs_input" if safe_status in {"awaiting_approval", "needs_input"} else (
-                "capability" if safe_status in {"blocked", "deferred"} else "transient"
+                "capability" if safe_status in {"blocked", "deferred"} or reason in BOARD_WORKER_REFUSALS else "transient"
             )
             recovery = "approve_existing_run" if block_kind == "needs_input" else (
                 "retry_after_prerequisite" if block_kind == "capability" else "operator_retry"
@@ -12719,6 +12719,11 @@ class WorkBoardDispatcher:
                     kind = "needs_input" if status == "awaiting_approval" else (
                         "unknown_effect" if status in {"unknown_external_effect", "cost_liability"} else "transient"
                     )
+                    if (status == "blocked" and _text(task.capability_id) == "work.mail-reply-draft.v1"
+                            and _text(projection.get("failure_reason")) == "stale_lease_requires_reconciliation"
+                            and not _job_has_unsafe_effects(projection.get("effects"))):
+                        # The draft's worker died with nothing unresolved: as retryable as an expired deadline.
+                        reason = "transient"
                     blocked_ref = {"job_id": job_id, "status": "blocked", "reason_code": reason}
                     if reason in BOARD_WORKER_REFUSALS:
                         # The same card as a refusal on the first dispatch (#1144).

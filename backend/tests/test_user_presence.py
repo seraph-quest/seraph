@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.db.models import NativeNotificationOutbox, Session, UserProfile
+from src.db.models import GuardianIntervention, NativeNotificationOutbox, Session, UserProfile
 from src.models.schemas import WSResponse
 from src.observer.delivery import deliver_or_queue
 from src.observer.insight_queue import insight_queue
@@ -348,6 +348,8 @@ async def test_a_goal_state_without_text_is_not_held(async_db):
     context_manager.use_saved_modes(UserProfile(id="singleton"))
     await _job_says("goal_check", type="ambient", content="", intervention_type="ambient", state="on_track")
     assert await insight_queue.count() == 0
+    async with async_db() as db:
+        assert [row.latest_outcome for row in (await db.execute(select(GuardianIntervention))).scalars()] == ["silenced"]
 
 
 @pytest.mark.asyncio

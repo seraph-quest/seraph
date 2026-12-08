@@ -40,3 +40,11 @@ rest of its changes.
   `SCREENSHOT_FOLDER_INGEST_ENABLED` or `END_OF_DAY_REPORT_ENABLED`; both
   defaults stay on. They can be removed no earlier than the release after this
   one.
+- **Without the Cordis runtime, Seraph starts management-only**
+  ([#1210](https://github.com/seraph-quest/seraph/issues/1210)). When
+  `./manage.sh -e dev local up` or `./manage.sh -e prod host up|run` finds no
+  supported Node or no built `runtime/cordis` package, only sign-in, status,
+  settings and the vault work. Goals, the board and other pages that used to open
+  without Node now answer 503, and domains rolled back to the legacy owner do not
+  run. The launcher and the cockpit show the fix; nothing in the workspace changes.
+  See the [guide section](./12-current-app-guide.md#management-only-start-1210).

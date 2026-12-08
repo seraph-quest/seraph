@@ -63,8 +63,9 @@ async def run_screenshot_folder_ingest() -> None:
             # Ingest is on by default, so a folder nobody set up is inactive, not a fault.
             await adapter_gate.record_run(
                 "screenshot_folder_ingest", "screenshot_folder_missing",
-                "The screenshot folder does not exist. Create it or pick another one in Settings, or set "
-                "SCREENSHOT_FOLDER_INGEST_ENABLED=false and restart.", fault=False)
+                "The screenshot folder does not exist. Create it or pick another one in Settings, or turn "
+                "ingest off with the row seraph.scheduler.v1#screenshot_folder_ingest (value false) in "
+                "<workspace>/composition.patch.json and restart.", fault=False)
             await log_scheduler_job_event(
                 job_name="screenshot_folder_ingest",
                 outcome="skipped",

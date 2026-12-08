@@ -197,7 +197,8 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
 async def test_the_retention_only_scheduler_registers_exactly_the_retention_jobs(monkeypatch):
     from src.runtime_plugins.lifecycle import RETENTION_JOBS
     from src.scheduler.engine import init_scheduler, shutdown_scheduler
-    monkeypatch.setattr(settings, "scheduler_enabled", True)
+    from tests.support.composition import set_scheduler_default
+    set_scheduler_default(monkeypatch, True)
     scheduler = init_scheduler(retention_only=True)
     try:
         assert {job.id for job in scheduler.get_jobs()} == RETENTION_JOBS

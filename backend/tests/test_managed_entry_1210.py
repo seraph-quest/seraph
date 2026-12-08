@@ -431,7 +431,8 @@ def test_a_workspace_that_cannot_be_owned_is_named_as_such():
         assert managed_serving._startup_failure(error).name == "workspace_lock_unavailable"
 
 
-async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize(("held", "lease"), [(False, "released"), (True, "held")])
+async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(monkeypatch, caplog, held, lease):
     import asyncio
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -448,13 +449,14 @@ async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(tmp_pat
         return SimpleNamespace(ack=None)
 
     monkeypatch.setattr("src.app.create_app", lambda: FastAPI(lifespan=lifespan))
+    monkeypatch.setattr("src.workspace.production.runtime_workspace_owner_held", lambda: held)
     session = SimpleNamespace(serve=nothing, drain=nothing)
     report: dict = {}
     with pytest.raises(WorkerExit) as failed:
         await managed_serving.serve_application(
             LaunchRecord({}, "127.0.0.1", support.free_port()), open_session=lambda _worker: session, stop=asyncio.Event(),
             stop_reason=[], request_stop=lambda *_reason: None, outbox=SimpleNamespace(flush=nothing), report=report)
-    assert failed.value.reason_code == "worker_application_stop_failed" and report["workspace_lock"] == "released"
+    assert failed.value.reason_code == "worker_application_stop_failed" and report["workspace_lock"] == lease
     assert "the last step failed" in caplog.text and managed_serving.managed_listener() is None
 
 

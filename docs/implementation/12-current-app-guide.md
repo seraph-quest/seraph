@@ -2469,10 +2469,11 @@ The approval binds the sandbox posture digest, so a posture change requires a
 new approval (`process_isolation_posture_changed`).
 `process_tools.process_sandbox_report()` returns the posture as data
 (`status` is `ready` or the typed code, with its remedy) and never refuses;
-the native host production mode planned in #1138 reads it.
+the [native production](#native-host-production-1138) preflight and `host status` read it.
 
 **Agent commands and Docker.** Agent command tools need the native host
-install (`./manage.sh -e dev local up`). In the Docker Compose deployments
+install (`./manage.sh -e dev local up`, or `./manage.sh -e prod host up` in
+production). In the Docker Compose deployments
 the backend and every other capability run normally, and these two tools
 return `process_isolation_unavailable:container_unsupported` with that
 remedy. Running the sandbox inside the container needs custom seccomp and
@@ -4385,11 +4386,26 @@ the same bind-local owner lock for its lifetime so backup and restore fail
 closed while writers or the scheduler are active; lifecycle code hard-links
 that lock inode into the staged generation before promotion, so the fence
 survives the directory rename. Backup and restore reject a source manifest
-that omits any declared required canonical path, and archives enforce both
+that omits any declared required canonical path (what every start creates:
+the database, `soul.md`, `artifacts` and so on; state written only on first
+use, such as `notes` or the model settings, may be absent). An archive made
+before model settings existed cannot be restored once an inference provider
+has been set up, because the restore must record that consent as revoked; it
+is refused and the workspace stays as it is. `rollback` to a generation from
+before that has the same limit. So take a new backup after
+setting up inference. Once it is set up, a backup without the model settings is
+refused, and every backup receipt lists the optional state it does not hold
+(`absent_optional_paths`). Before copying the database, `backup` folds SQLite's
+write-ahead log into it, so the last writes of a killed backend are in the
+archive; if another program has the database in use so that this cannot finish,
+the backup is refused. Archives enforce both
 per-member and cumulative uncompressed payload bounds. Public lifecycle
-helpers require the production maintenance-fence context. Restore resets only empty
-declared derived directories; a stored derived index that has no bounded
-rebuild hook blocks promotion. Staged operator sessions and durable workflow
+helpers require the production maintenance-fence context. No archive holds the
+memory vector index, the copies kept for rolling back an extension update, or
+the local runtime profile receipts; a restore leaves those directories empty.
+Memories themselves are in the database: recall is lexical until you start a
+re-index (Diagnostics, NEAR slots). Any other stored derived file blocks promotion. A
+rollback brings the previous generation back with its index. Staged operator sessions and durable workflow
 authority rows are revoked or blocked before promotion. The current slice
 proves deterministic local inventory, archive validation, staged promotion,
 rollback journaling, durable status receipts, and provider-independent
@@ -4402,9 +4418,42 @@ recoverable journal. Rollback carries tombstones, revocations, configuration
 history, unresolved cost liabilities, and existing target safety rows without
 overwriting newer values, alongside session invalidation and workflow
 authority blocking into the retained generation. The checked-in drill is an
-isolated temporary workspace; it does not prove a live production-data restore,
-retention/disk-pressure capacity, or an interrupted CLI recovery when the
-active root is absent.
+isolated temporary workspace; it does not prove a live production-data restore
+or retention/disk-pressure capacity.
+
+If a restore or rollback is interrupted while it moves the workspace directory
+(a power cut, for example), every start, backup, restore and rollback is refused
+until `./manage.sh -e prod recover --confirm` finishes it. Do not create the
+directory again by hand; if you did, move it away first. Tests end the process
+right after each directory move, also with earlier restores on record, and then
+recover, and end `recover` itself the same way. A restore or rollback that is
+interrupted or fails before that leaves your data and settings in place, and
+Seraph still starts; but consent for an inference provider is then revoked, so
+give it again in Settings. The next restore, rollback or `recover` removes the
+leftovers. The last three generations that can still be rolled back to are kept.
+A restore never deletes a backup archive, so remove old archives yourself.
+
+`backup` refuses a workspace with a file at its top level that is not part of
+Seraph's state, with a symbolic link, with a name that contains `:` or `\` or that
+differs from another one only in capital letters, or with more than 4096 files and
+folders, 512 MiB in all, 128 MiB in one file or 32 levels of folders (the memory
+index, `cache` and `tmp` do not count and are not archived). It says why, and names a file it refuses for its name or
+place. Files that agents create at the top level are refused for their place: move
+them into `artifacts` or `notes`.
+
+`restore` and `rollback` go back to an earlier state of the same install. They keep
+the current record of inference spending, so they need this install's own readable
+`seraph.db`, and they are refused when it is missing or damaged. An archive with
+such a record is also refused on a new install. Archives contain no vault key. For a
+lost disk or a new machine, keep your own copy of the whole workspace, the lifecycle
+directory (`docker-data/prod/workspace-lifecycle` in the checkout unless you set
+`SERAPH_WORKSPACE_LIFECYCLE_PATH`) and `.env.prod`, made while Seraph is stopped.
+Put them back at the same absolute paths: the spending record is bound to the path
+of the workspace, and at another path it is blocked.
+
+If you copy a workspace to another disk after a restore, the `restore-*` folders in
+`<workspace>.backups` no longer match it, and the next restore is refused. Move those
+folders away; they can no longer be rolled back to.
 
 ## Historical develop topology
 
@@ -4546,9 +4595,9 @@ remains outside the current single-operator boundary.
 
 ### Native host production (#1138)
 
-**Partial** (slice 1 of #1138; the Linux and macOS end-to-end receipts are
-still to come). `./manage.sh -e prod host ...` runs the production backend on
-the host instead of in Docker:
+`./manage.sh -e prod host ...` runs the production backend on the host instead
+of in Docker. [Development Status](./STATUS.md) lists what is tested and what
+has not been tried on a real install:
 
 ```bash
 cp env.prod.example .env.prod   # once; then set the paths, auth hash and origins
@@ -4556,6 +4605,17 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
 ./manage.sh -e prod host preflight
 ./manage.sh -e prod host up     # status | logs | down [--force] | run | unit
 ```
+
+Create the `BACKEND_DATA_PATH_PROD` directory yourself, owned by the user who
+runs Seraph and with mode `0700`. Paste the password hash between the single
+quotes of `OPERATOR_AUTH_SECRET_HASH=''`: it contains `$`, which the shell would
+otherwise expand, and the preflight then refuses to start. `host up` needs `lsof`
+and `curl`: it reports success only when the process it started owns the port
+and answers `/health`. A second start or a `host build` during a start is
+refused, and the other way round. Write each allowed origin exactly as browsers
+send it: lower case, and no `:443`. Production,
+native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
+`/openapi.json`).
 
 - **Build.** `host build` runs `uv sync --locked --no-dev` in `backend/`,
   `npm ci && npm run build` in `frontend/` with only `VITE_API_URL=/api`, and
@@ -4575,7 +4635,7 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   `PROD_HOST_BACKEND_PORT` (default 8003): one worker, no reload,
   `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not
   configurable; the backend starts its Cordis child and agent-command
-  sandboxes itself. Its environment is built with `env -i`: `PATH`, `HOME`,
+  sandboxes itself. Its environment holds only `PATH`, `HOME`,
   `USER`, `LANG`, `TZ`, the keys `.env.prod` defines (never `LD_*`, `DYLD_*`,
   `PYTHON*`, `NODE_OPTIONS` or `GCONV_PATH`), then the same overrides Compose forces plus
   `SERAPH_SETTINGS_ENV_FILE=` (so `.env.dev` never loads), `SERAPH_HOST_MODE=native`,
@@ -4639,20 +4699,25 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   same three signals; for a backup while it runs, use the
   running backend's in-process backup (`POST /api/runtime/maintenance/backup`).
   After a restore or rollback the next `host up` re-derives the bind identity.
+  These commands use the checkout's own Python once `host build` has made it,
+  so an old `python3` on `PATH` does not matter.
   Upgrade: `host down`, `backup`, check out the release, `host build`,
   `host up`.
 - **Docker to native.** `-e prod down`, `host build`, `host up` on the same
-  `BACKEND_DATA_PATH_PROD`. The Docker backend runs as root, so the preflight
-  may report a foreign-owned workspace; it prints the exact `chown` for the
-  operator to run. `manage.sh` never runs `sudo` or `chown`.
+  `BACKEND_DATA_PATH_PROD`. The Docker backend runs as root, so the
+  checks of `host preflight`, `host up` and `host run` may find files that
+  belong to another user; they print the exact `chown` for the operator to
+  run. `manage.sh` never runs `sudo` or `chown`.
 - **systemd (Linux).** `host unit` prints a user unit (`ExecStart="<repo>/manage.sh"
-  -e prod host run`, quoted so a path with spaces works, `KillMode=control-group`,
+  -e prod host run`, quoted so a path with spaces works, `KillMode=mixed`,
   `Restart=on-failure`, no environment lines; it writes and enables nothing).
   systemd's user `PATH` often lacks the Node the Cordis runtime needs (asdf,
   nvm, Homebrew), so set an absolute `CORDIS_NODE_PATH` in `.env.prod`; the
   unit header names the Node found when it was printed. Start on boot needs
   `loginctl enable-linger`, which Seraph never runs. Seraph adds no restart or
-  stop timing; systemd's defaults apply. There is no launchd file yet.
+  stop timing; systemd's defaults apply. `KillMode=mixed` means a stop signals
+  only the server first, as `host down` does, and systemd then ends anything
+  left over. There is no launchd file yet.
 
 ### Local single-operator mode without login (#1161, branch-local)
 

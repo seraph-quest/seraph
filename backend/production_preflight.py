@@ -103,7 +103,8 @@ def _auth_check(env: Mapping[str, str], *, production: bool) -> Check:
     encoded_hash = _value(env, "OPERATOR_AUTH_SECRET_HASH")
     hash_present = _secret_configured(encoded_hash)
     if hash_present and not _pbkdf2_hash_shape_valid(encoded_hash):
-        return Check("operator_auth", "invalid", "operator PBKDF2 hash has invalid shape")
+        return Check("operator_auth", "invalid", "operator PBKDF2 hash has invalid shape; "
+                     "in .env.prod put it in single quotes, because it contains $")
     hashed_secret = _pbkdf2_hash_shape_valid(encoded_hash)
     configured = int(raw_secret) + int(hashed_secret)
     if not production:
@@ -384,10 +385,28 @@ def _native_settings_env_check(env: Mapping[str, str]) -> Check:
 
 
 def _host_of(authority: str) -> str | None:
+    """The host of one allowlist entry, or None where ``auth.middleware._hostname`` would not accept it."""
+    raw = authority.rstrip("/")
     try:
-        return urlsplit("//" + authority).hostname
+        parsed = urlsplit("//" + raw)
+        parsed.port  # validates the port
     except ValueError:
         return None
+    if parsed.netloc != raw or "@" in raw or raw.endswith(":") or any(character.isspace() for character in raw):
+        return None
+    if not raw.startswith("[") and raw.count(":") > 1:
+        return None
+    return parsed.hostname
+
+
+def _browser_origin(origin: str) -> str | None:
+    """The exact text a browser sends as Origin for this https origin; the backend compares it as text."""
+    scheme, separator, authority = origin.partition("://")
+    host = _host_of(authority)
+    if scheme.lower() != "https" or not separator or not host or not host.isascii():
+        return None
+    port = urlsplit("//" + authority).port
+    return f"https://{f'[{host}]' if ':' in host else host}{'' if port in (None, 443) else f':{port}'}"
 
 
 def _native_ingress_check(env: Mapping[str, str]) -> Check:
@@ -402,15 +421,13 @@ def _native_ingress_check(env: Mapping[str, str]) -> Check:
     if not origins:
         problems.append("OPERATOR_AUTH_ALLOWED_ORIGINS is empty")
     for origin in origins:
-        try:
-            parsed = urlsplit(origin)
-        except ValueError:
-            problems.append("an allowed origin is not a URL")
-            continue
-        if parsed.scheme != "https" or not parsed.hostname or parsed.path not in {"", "/"} or parsed.query:
-            problems.append(f"allowed origin {origin} is not an https:// origin")
-        elif parsed.hostname not in hosts:
-            problems.append(f"OPERATOR_AUTH_ALLOWED_HOSTS does not cover {parsed.hostname}")
+        expected = _browser_origin(origin.rstrip("/"))
+        if expected is None:
+            problems.append("an allowed origin is not an https:// origin (write an international name in its xn-- form)")
+        elif origin.rstrip("/") != expected:
+            problems.append(f"write the allowed origin as {expected}, as browsers send it")
+        elif urlsplit(expected).hostname not in hosts:
+            problems.append(f"OPERATOR_AUTH_ALLOWED_HOSTS does not cover {urlsplit(expected).hostname}")
     for variable in ("BACKEND_BIND_HOST", "OPERATOR_AUTH_TRUSTED_PROXY_IPS", "FORWARDED_ALLOW_IPS"):
         values = _csv(_value(env, variable))
         if not values or any(item not in LOOPBACK_ADDRESSES for item in values):

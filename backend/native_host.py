@@ -145,7 +145,9 @@ def unit_text(repo_root: Path = REPO_ROOT, *, node_path: str | None = None) -> s
 
     ``manage.sh`` reads ``.env.prod`` itself. Seraph adds no restart or stop
     timing of its own; systemd's defaults (stop timeout, start rate limit)
-    stay in force. The repository path is quoted, so a path with spaces or
+    stay in force. ``KillMode=mixed`` sends SIGTERM to the server only, like
+    ``host down``, so it can stop agent commands and release the workspace in
+    order; systemd then kills anything left in the unit. The repository path is quoted, so a path with spaces or
     ``%`` works. systemd's user ``PATH`` is short, so the header names the
     Node the Cordis runtime would use and how to pin it.
     """
@@ -168,7 +170,7 @@ def unit_text(repo_root: Path = REPO_ROOT, *, node_path: str | None = None) -> s
         "Type=exec",
         f"WorkingDirectory={root.replace('%', '%%')}",
         f"ExecStart={_systemd_quote(root + '/manage.sh')} -e prod host run",
-        "KillMode=control-group",
+        "KillMode=mixed",
         "KillSignal=SIGTERM",
         "Restart=on-failure",
         "",

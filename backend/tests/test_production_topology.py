@@ -72,7 +72,8 @@ def test_production_core_requires_exactly_one_server_side_auth_credential(tmp_pa
     report = build_preflight_report(malformed)
     assert report["core"]["status"] == "invalid"
     auth_check = next(check for check in report["core"]["checks"] if check["name"] == "operator_auth")
-    assert auth_check["detail"] == "operator PBKDF2 hash has invalid shape"
+    assert auth_check["detail"] == (
+        "operator PBKDF2 hash has invalid shape; in .env.prod put it in single quotes, because it contains $")
 
 
 def test_stock_hash_only_production_env_resolves_the_channel_signing_key(tmp_path):

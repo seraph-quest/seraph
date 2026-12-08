@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 
@@ -30,6 +31,7 @@ from production_preflight import NativeProbes, build_preflight_report, native_ho
 from src.native_host import (ASSET_CACHE, FORWARDED_FOR_REQUIRED, HTTPS_INGRESS_REQUIRED, INDEX_CACHE, CockpitStaticMiddleware,  # noqa: E402
                              HttpsIngressMiddleware, install_native_host)
 from src.workspace.production import ProductionWorkspace, runtime_workspace_owner  # noqa: E402
+from tests.support.sync import wait_until_blocking  # noqa: E402
 
 SENTINEL = "sentinel-secret-1138-value"
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="manage.sh is a POSIX shell script")
@@ -71,7 +73,7 @@ def _env_file(tmp_path: Path, workspace: Path, **extra: str) -> Path:
 
 
 def _manage(tmp_path: Path, body: str, *, env_file: Path | None = None, env: str = "prod",
-            extra_path: Path | None = None) -> subprocess.CompletedProcess:
+            extra_path: Path | None = None, ambient: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     lines = [
         "set -u",
         "export SERAPH_MANAGE_SOURCE_ONLY=true",
@@ -95,7 +97,7 @@ def _manage(tmp_path: Path, body: str, *, env_file: Path | None = None, env: str
     if extra_path is not None:
         path_value = f"{extra_path}:{path_value}"
     return subprocess.run(["bash", "-c", "\n".join(lines)], text=True, capture_output=True, check=False,
-                          env={"PATH": path_value, "HOME": str(tmp_path), "LANG": "C.UTF-8"})
+                          env={"PATH": path_value, "HOME": str(tmp_path), "LANG": "C.UTF-8", **(ambient or {})})
 
 
 @POSIX_ONLY
@@ -153,13 +155,14 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
         "export AMBIENT_SHELL_ONLY=leak",
         "SERAPH_WORKSPACE_LIFECYCLE_PATH=/life SERAPH_PRODUCTION_BIND_IDENTITY=abc123",
         "host_backend_env",
-        # Resolve exactly as env -i would (later entries win) and print names
-        # plus the non-secret values only.
-        f"env -i \"${{HOST_BACKEND_ENV[@]}}\" {shlex.quote(sys.executable)} -c "
+        "leaked_function() { :; }; export -f leaked_function",
+        # The real launch path; prints names plus the non-secret values only.
+        f"host_exec {shlex.quote(sys.executable)} -c "
         "'import json, os; v = dict(os.environ); v.pop(\"__CF_USER_TEXT_ENCODING\", None); "
         "print(json.dumps({k: (\"<set>\" if k == \"OPERATOR_AUTH_SECRET\" else x) for k, x in v.items()}))'",
     ))
-    result = _manage(tmp_path, body, env_file=env_file)
+    # Names that are no shell identifiers cannot be un-exported by bash.
+    result = _manage(tmp_path, body, env_file=env_file, ambient={"npm_config_//registry/:_authToken": "leak", "a.b": "leak"})
     assert result.returncode == 0, result.stderr
     assert SENTINEL not in result.stdout + result.stderr
     environment = json.loads(result.stdout)
@@ -243,8 +246,9 @@ def _fake_server_script(tmp_path: Path, mode: str) -> str:
     return "\n".join((
         f"mkdir -p {shlex.quote(str(tmp_path / 'pids'))}",
         f"mkfifo {shlex.quote(str(fifo))}",
-        f"( {shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(tmp_path))} "
-        f"src.app:create_app {mode} > {shlex.quote(str(fifo))} 2>/dev/null & echo $! > {shlex.quote(str(pid_file))} )",
+        f"( cd {shlex.quote(str(ROOT / 'backend'))}; {shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(tmp_path))} "
+        f"src.app:create_app {mode} --workers 1 --no-server-header --proxy-headers --forwarded-allow-ips 127.0.0.1,::1 "
+        f"> {shlex.quote(str(fifo))} 2>/dev/null & echo $! > {shlex.quote(str(pid_file))} )",
         f"read -r ready < {shlex.quote(str(fifo))}",
         "[ \"$ready\" = ready ] || exit 9",
         "host_report_lease() { echo 'Workspace owner lease: (stubbed)'; }",
@@ -261,7 +265,8 @@ def _gone(pid: int) -> bool:
 
 @POSIX_ONLY
 def test_host_down_sends_term_to_the_server_only_and_waits_for_it(tmp_path):
-    result = _manage(tmp_path, _fake_server_script(tmp_path, "graceful") + "\nhost_command down")
+    # A narrow exported COLUMNS must not hide the end of the server's command line.
+    result = _manage(tmp_path, _fake_server_script(tmp_path, "graceful") + "\nhost_command down", ambient={"COLUMNS": "80"})
     assert result.returncode == 0, result.stderr
     assert "waiting for its shutdown to finish" in result.stdout
     assert "Native production backend stopped" in result.stdout
@@ -277,12 +282,131 @@ def test_host_down_force_kills_the_whole_tree(tmp_path):
     assert "force-killed" in result.stdout
     assert not (tmp_path / "term").exists()
     child = int((tmp_path / "child.pid").read_text())
-    # The child was KILLed with its parent; once reparented it is reaped by init.
-    try:
-        os.waitpid(child, os.WNOHANG)
-    except ChildProcessError:
-        pass
+    # The child was KILLed with its parent; init reaps it once it is reparented.
+    wait_until_blocking(lambda: _gone(child), what="the killed server's child to be gone")
     assert not (tmp_path / "pids" / "host.pid").exists()
+
+
+@POSIX_ONLY
+def test_a_development_backend_is_never_taken_for_the_native_one(tmp_path):
+    """A stale PID file whose number the dev backend now has stops nothing."""
+    pid_file = tmp_path / "pids" / "host.pid"
+    body = "\n".join((
+        "process_command() { echo 'python -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port 8004'; }",
+        f"mkdir -p {shlex.quote(str(pid_file.parent))}; echo $$ > {shlex.quote(str(pid_file))}",
+        "kill() { [ \"$1\" = -0 ] || echo \"signalled $*\"; }", "host_report_lease() { :; }", "host_command down"))
+    result = _manage(tmp_path, body)
+    assert result.returncode == 0 and "is not running" in result.stdout, result
+    assert "signalled" not in result.stdout
+
+
+@POSIX_ONLY
+def test_the_backend_of_another_checkout_is_never_taken_for_this_one(tmp_path):
+    body = _fake_server_script(tmp_path, "graceful") + "\nprocess_cwd() { echo /; }\nhost_command down"
+    result = _manage(tmp_path, body)
+    child = int((tmp_path / "child.pid").read_text())
+    server = int((tmp_path / "pids" / "host.pid").read_text())
+    try:
+        assert "is not running" in result.stdout and not (tmp_path / "term").exists()
+        assert not _gone(server) and not _gone(child)
+    finally:
+        os.kill(server, signal.SIGTERM)
+        wait_until_blocking(lambda: _gone(server), what="the fake server to exit")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("name", ["DAEMON", "PROXY"])
+@pytest.mark.parametrize("own", [True, False])
+def test_host_down_stops_only_this_checkouts_daemon_and_proxy(tmp_path, name, own):
+    """A stale PID file may name any process of this user by now."""
+    command = f"/bin/bash ${name}_DIR/run.sh" if own else "/usr/bin/unrelated"
+    body = "\n".join((
+        f"DAEMON_PID_FILE={shlex.quote(str(tmp_path / 'daemon.pid'))}; PROXY_PID_FILE={shlex.quote(str(tmp_path / 'proxy.pid'))}",
+        f"echo 4242 > \"${name}_PID_FILE\"", f"process_command() {{ echo \"{command}\"; }}",
+        # 4242 exists until it is signalled; no real process is touched.
+        "alive=true; kill() { if [ \"$1\" = -0 ]; then $alive; else echo \"signalled $*\"; alive=false; fi; }",
+        "host_report_lease() { :; }", "host_command down"))
+    result = _manage(tmp_path, body)
+    assert result.returncode == 0, result.stderr
+    assert ("signalled 4242" in result.stdout) is own, result.stdout
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(("listener", "ready"), [("$$", True), ("1", False), ("", False)])
+def test_only_the_started_process_can_answer_the_readiness_probe(tmp_path, listener, ready):
+    """Something else on the port may answer /health; it never makes the start succeed."""
+    body = "\n".join((
+        f"pids_listening_on_port() {{ [ -z \"{listener}\" ] || echo \"{listener}\"; }}",
+        "curl() { return 0; }",
+        # The started process is alive for one round, then exits (as when it cannot bind).
+        "rounds=0; kill() { rounds=$((rounds + 1)); [ $rounds -le 1 ]; }", "sleep() { :; }",
+        "mkdir -p \"$PID_DIR\"; echo 4242 > \"$HOST_BACKEND_PID_FILE\"",
+        "host_wait_ready $$; echo \"result=$?\"; echo \"file=$(cat \"$HOST_BACKEND_PID_FILE\")\""))
+    result = _manage(tmp_path, body)
+    assert f"result={0 if ready else 1}" in result.stdout, result
+    assert "file=4242" in result.stdout  # another start's PID file is left alone
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("origins", ["https://seraph.test", " , https://seraph.test/,https://other.test"])
+def test_the_readiness_probe_names_the_first_allowed_origin(tmp_path, origins):
+    body = f"OPERATOR_AUTH_ALLOWED_ORIGINS={shlex.quote(origins)}\ncurl() {{ printf '%s\n' \"$@\"; }}\nhost_health_ok"
+    assert "Host: seraph.test" in _manage(tmp_path, body).stdout.splitlines()
+
+
+@POSIX_ONLY
+def test_a_second_host_up_is_refused_while_one_is_starting(tmp_path):
+    body = "\n".join(("mkdir -p \"$PID_DIR\"", "host_start_checks() { echo checked; return 1; }",
+                      "exec 8>>\"$PID_DIR/seraph-host-start.lock\"",
+                      f"{shlex.quote(sys.executable)} -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)'",
+                      "for action in up run build; do (host_command $action); done", "exec 8>&-", "(host_command up)"))
+    result = _manage(tmp_path, body)
+    assert result.stderr.count("another './manage.sh -e prod host' start, build or foreground 'host run' is active") == 3, result
+    assert result.stdout.count("checked") == 1  # free again as soon as the first one ended
+
+
+@POSIX_ONLY
+def test_a_foreground_run_keeps_the_start_lock(tmp_path):
+    """Until its server owns the workspace nothing else shows that it is starting."""
+    program = ("import fcntl, os\nother = os.open(os.environ['LOCK'], os.O_RDWR)\n"
+               "try:\n    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB); print('free')\n"
+               "except BlockingIOError:\n    print('held by the server')")
+    body = "\n".join(("host_start_checks() { :; }", "host_check_cordis() { :; }",
+                      "host_backend_env() { HOST_BACKEND_ENV=(\"PATH=$PATH\" \"LOCK=$PID_DIR/seraph-host-start.lock\"); }",
+                      f"host_backend_argv() {{ HOST_BACKEND_ARGV=({shlex.quote(sys.executable)} -c {shlex.quote(program)}); }}",
+                      "host_command run"))
+    assert _manage(tmp_path, body).stdout.strip() == "held by the server"
+
+
+@POSIX_ONLY
+def test_an_unusable_start_lock_is_not_reported_as_another_start(tmp_path):
+    (tmp_path / "pids" / "seraph-host-start.lock").mkdir(parents=True)
+    result = _manage(tmp_path, "host_start_checks() { echo checked; return 1; }\nhost_command up")
+    assert result.returncode == 1 and "cannot open" in result.stderr and "another" not in result.stderr, result
+    assert "checked" not in result.stdout
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("missing", ["lsof", "curl"])
+def test_host_up_names_a_missing_tool_instead_of_waiting(tmp_path, missing):
+    body = f"command() {{ [ \"$2\" != {missing} ] && builtin command \"$@\"; }}\nhost_command up"
+    result = _manage(tmp_path, body)
+    assert result.returncode == 1 and f"'{missing}' is not installed" in result.stderr
+
+
+@POSIX_ONLY
+def test_no_value_of_the_environment_becomes_a_process_argument(tmp_path):
+    """Other local users can read process arguments: `env NAME=value` would show every secret."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir(mode=0o700)
+    shim = _python_shim(tmp_path)
+    (shim / "env").write_text("#!/bin/bash\nprintf '%s\\n' \"$@\" >> \"$HOME/env-arguments\"\nexec /usr/bin/env \"$@\"\n")
+    (shim / "env").chmod(0o755)
+    body = "host_command preflight >/dev/null\nhost_report_lease\nhost_lease_held\ncurl() { return 7; }\nhost_command status"
+    result = _manage(tmp_path, body, env_file=_env_file(tmp_path, workspace), extra_path=shim)
+    assert "Workspace owner lease: free" in result.stdout, result
+    recorded = tmp_path / "env-arguments"
+    assert SENTINEL not in (recorded.read_text() if recorded.exists() else "")
 
 
 @POSIX_ONLY
@@ -399,6 +523,43 @@ def test_env_file_cannot_redirect_the_fixed_host_paths(tmp_path):
 
 
 @POSIX_ONLY
+def test_daemon_and_proxy_are_known_by_one_path_also_through_a_symbolic_link(tmp_path):
+    link = tmp_path / "linked"
+    link.symlink_to(ROOT, target_is_directory=True)
+    script = f"export SERAPH_MANAGE_SOURCE_ONLY=true; source {shlex.quote(str(link / 'manage.sh'))}; echo $DAEMON_DIR; echo $PROXY_DIR"
+    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, check=True)
+    real = ROOT.resolve()
+    assert result.stdout.splitlines()[-2:] == [str(real / "daemon"), str(real / "mcp-servers/stdio-proxy")]
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("command", ["preflight", "up", "run"])
+@pytest.mark.parametrize("foreign", ["data dir", "data dir/seraph.db", "data dir.backups", "life", "logs"])
+def test_files_the_docker_backend_owns_are_named_with_the_command_to_run(tmp_path, command, foreign):
+    """`id` names another user, and the stubbed `find` limits that to one path, like files written as root."""
+    (tmp_path / "data dir").mkdir()
+    (tmp_path / "data dir" / "seraph.db").touch()
+    for name in ("data dir.backups", "life", "logs"):
+        (tmp_path / name).mkdir()
+    env_file = _env_file(tmp_path, Path("/unused"))
+    body = "\n".join((
+        f"BACKEND_DATA_PATH_PROD={shlex.quote(str(tmp_path / 'data dir'))}",
+        f"SERAPH_WORKSPACE_LIFECYCLE_PATH={shlex.quote(str(tmp_path / 'life'))}",
+        f"id() {{ echo {os.getuid() + 1}; }}",
+        f'find() {{ command find "$@" | grep -Fx -- {shlex.quote(str(tmp_path / foreign))}; }}',
+        "sudo() { echo RAN-SUDO; }", "chown() { echo RAN-CHOWN; }",
+        "refresh_production_bind_identity() { echo REACHED-IDENTITY; return 1; }",
+        "curl() { :; }", "lsof() { :; }", f"host_command {command}"))
+    result = _manage(tmp_path, body, env_file=env_file)
+    assert result.returncode == 1
+    assert f"{tmp_path / foreign} does not belong to the user running Seraph" in result.stderr
+    target = str(tmp_path / foreign.split("/")[0]).replace(" ", "\\ ")
+    assert f'sudo chown -R "$(id -u):$(id -g)" {target}\n' in result.stderr
+    assert result.stderr.count("sudo chown") == 1
+    assert "RAN-" not in result.stdout + result.stderr and "REACHED-IDENTITY" not in result.stdout + result.stderr
+
+
+@POSIX_ONLY
 def test_host_preflight_runs_with_the_backend_environment_and_prints_no_secret(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir(mode=0o700)
@@ -488,6 +649,14 @@ def test_native_preflight_ready_host(tmp_path):
     ({"OPERATOR_AUTH_ALLOWED_ORIGINS": "http://seraph.test"}, "https_ingress_config", "invalid"),
     ({"OPERATOR_AUTH_COOKIE_SECURE": "false"}, "https_ingress_config", "invalid"),
     ({"OPERATOR_AUTH_ALLOWED_HOSTS": "localhost"}, "https_ingress_config", "invalid"),
+    # The backend compares origins as text with what a browser sends.
+    *[({"OPERATOR_AUTH_ALLOWED_ORIGINS": origin}, "https_ingress_config", "invalid") for origin in (
+        "https://seraph.test:", "https://u@seraph.test", "https://seraph.test#x", "https://seraph.test:99999",
+        "https://Seraph.Test", "https://seraph.test:443", "https://s\u00e9raph.test", "https://seraph.test/path")],
+    # Entries the backend itself would ignore do not cover the origin.
+    ({"OPERATOR_AUTH_ALLOWED_HOSTS": "user@seraph.test"}, "https_ingress_config", "invalid"),
+    ({"OPERATOR_AUTH_ALLOWED_HOSTS": "seraph.test:"}, "https_ingress_config", "invalid"),
+    ({"OPERATOR_AUTH_ALLOWED_HOSTS": "seraph.test/path"}, "https_ingress_config", "invalid"),
     ({"FORWARDED_ALLOW_IPS": "127.0.0.1,10.0.0.2"}, "https_ingress_config", "invalid"),
     ({"OPERATOR_AUTH_TRUSTED_PROXY_IPS": "*"}, "https_ingress_config", "invalid"),
     ({"BACKEND_BIND_HOST": "0.0.0.0"}, "https_ingress_config", "invalid"),
@@ -700,7 +869,8 @@ def test_systemd_unit_runs_host_run_with_no_secrets_or_environment_lines():
     unit = native_host.unit_text(Path("/srv/seraph"))
     assert 'ExecStart="/srv/seraph/manage.sh" -e prod host run' in unit
     assert "WorkingDirectory=/srv/seraph" in unit
-    assert "KillMode=control-group" in unit and "KillSignal=SIGTERM" in unit
+    # SIGTERM reaches the server only, as with `host down`; systemd kills what is left.
+    assert "KillMode=mixed" in unit and "KillSignal=SIGTERM" in unit
     assert "Restart=on-failure" in unit and "WantedBy=default.target" in unit
     assert "Environment" not in unit
     # No Seraph-added restart or stop timing: systemd's defaults stay.

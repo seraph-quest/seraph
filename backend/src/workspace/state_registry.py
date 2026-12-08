@@ -55,6 +55,14 @@ _INVENTORY_LIMIT_REASON_CODES: dict[str, str] = {
 }
 
 
+class UnarchivableNameError(WorkspaceStateError):
+    """A workspace entry whose name no archive can hold."""
+
+    def __init__(self, logical_path: str, message: str) -> None:
+        super().__init__(message)
+        self.logical_path = logical_path
+
+
 class WorkspaceInventoryLimitError(WorkspaceStateError):
     """Raised when inventory work reaches a configured resource bound."""
 
@@ -85,6 +93,20 @@ DEFAULT_MAX_INVENTORY_ENTRIES = 4096
 DEFAULT_MAX_INVENTORY_DEPTH = 32
 DEFAULT_MAX_INVENTORY_TOTAL_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_INVENTORY_FILE_BYTES = 128 * 1024 * 1024
+
+
+# Derived directories the runtime rebuilds or runs without. No archive holds their
+# files, so the production inventory does not list them or count them (#1138).
+REBUILT_DIRECTORIES = ("lance", ".seraph-extension-snapshots", "local-runtime-profile-receipts")
+# Scratch and cached files are not archived either, so what is in there cannot stop a backup.
+_UNARCHIVED_DIRECTORIES = ("cache", "tmp", ".model-fabric")
+VAULT_KEY_PATH = ".vault-key"
+
+
+def secret_file_required(spec: "WorkspacePathSpec") -> bool:
+    """Whether a workspace needs this secret file: no key file exists when the operator configures the key."""
+    return spec.required and not (
+        spec.logical_path == VAULT_KEY_PATH and os.environ.get("VAULT_ENCRYPTION_KEY", "").strip())
 
 
 def _positive_inventory_limit(value: object, *, field_name: str) -> int:
@@ -988,7 +1010,9 @@ class WorkspaceStateRegistry:
                     if spec.state_class in {
                         WorkspaceStateClass.SECRET,
                         WorkspaceStateClass.SECRET_RECOVERY,
-                    } and spec.required:
+                    }:
+                        if not secret_file_required(spec):
+                            continue
                         raise WorkspaceStateError(
                             f"required secret workspace path is missing: {spec.logical_path}"
                         ) from exc
@@ -1023,7 +1047,7 @@ class WorkspaceStateRegistry:
         relative = current.relative_to(root)
         logical_path = "" if relative == Path(".") else relative.as_posix()
         if "\\" in logical_path:
-            raise WorkspaceStateError("workspace paths containing backslashes are ambiguous")
+            raise UnarchivableNameError(logical_path, "workspace paths containing backslashes are ambiguous")
         if logical_path:
             self._check_depth(logical_path)
 
@@ -1042,6 +1066,8 @@ class WorkspaceStateRegistry:
                         total_bytes=total_bytes,
                     )
                 )
+            if logical_path in (*REBUILT_DIRECTORIES, *_UNARCHIVED_DIRECTORIES) and self.config.identity.root_kind is WorkspaceRootKind.PRODUCTION:
+                return
             children = self._bounded_children(current, logical_path, entries)
             for child in children:
                 try:
@@ -1540,6 +1566,7 @@ __all__ = [
     "AmbiguousWorkspaceRootsError",
     "ExternalReferencePolicy",
     "ExternalReferenceSpec",
+    "UnarchivableNameError",
     "UnknownWorkspacePathError",
     "UnsupportedWorkspaceEntryError",
     "WorkspaceConfig",
@@ -1612,6 +1639,13 @@ _RUNTIME_PATH_SPECS = (
     # The operator allow-list for agent commands' private network (#1130
     # slice 3): Settings-owned, so agents may read it but never widen it.
     ("agent-network-settings.json", WorkspaceStateClass.CANONICAL),
+    # The operator's composition patch layer (ADR-036, #1204), written by hand.
+    ("composition.patch.json", WorkspaceStateClass.CANONICAL),
+    # Which skills and workflows the operator turned off, and the project views
+    # that source watches read (project_source.write_watch_view), #1138.
+    ("skills-config.json", WorkspaceStateClass.CANONICAL),
+    ("workflows-config.json", WorkspaceStateClass.CANONICAL),
+    ("project-watch", WorkspaceStateClass.CANONICAL),
     ("evolution", WorkspaceStateClass.CANONICAL),
     # Written by the screen daemon (#1141). CACHE, not DERIVED: restore
     # refuses stored derived files, and the daemon rewrites it on its next
@@ -1632,6 +1666,12 @@ _RUNTIME_PATH_SPECS = (
     # A restored workspace holds no receipt and the slot fails closed until
     # the operator re-checks the catalog.
     ("near-tee-catalog-receipts.json", WorkspaceStateClass.CACHE),
+    # Which NEAR TEE embedding namespaces are completely indexed, with its lock
+    # and active marker. Cache state like the index it describes: a restored
+    # workspace has neither, so recall is lexical until the next re-index.
+    ("near-tee-embedding-index.json", WorkspaceStateClass.CACHE),
+    (".near-tee-embedding-index.json.lock", WorkspaceStateClass.CACHE),
+    (".near-tee-embedding-index.json.active", WorkspaceStateClass.CACHE),
     # Background NEAR TEE catalog reads (#1178): informational, never
     # consulted by dispatch, rewritten by the next read.
     ("near-tee-catalog-observations.json", WorkspaceStateClass.CACHE),
@@ -1651,6 +1691,12 @@ _RUNTIME_PATH_SPECS = (
     (".seraph-extension-snapshots", WorkspaceStateClass.DERIVED),
     (".seraph-workspace-maintenance.lock", WorkspaceStateClass.DERIVED),
     (".seraph-extension-lifecycle.lock", WorkspaceStateClass.DISPOSABLE),
+    # Lock files that the first extension change, browser task and repository
+    # repair leave behind (#1138). What they record is bound to this directory's
+    # inode, so they are never archived; agents must not change them.
+    ("extensions-state.json.lock", WorkspaceStateClass.CACHE),
+    (".browser-task-lane.lock", WorkspaceStateClass.CACHE),
+    (".repo-repair-execution.lock", WorkspaceStateClass.CACHE),
     ("seraph.db-wal", WorkspaceStateClass.DERIVED),
     ("seraph.db-shm", WorkspaceStateClass.DERIVED),
     ("seraph.db-journal", WorkspaceStateClass.DERIVED),
@@ -1667,9 +1713,22 @@ _OPTIONAL_RUNTIME_SECRET_PATHS = frozenset({"google_calendar_token.json"})
 # The extension lifecycle lock is an fcntl lock file: never archived.
 # The NEAR TEE credential binding appears on the first NEAR TEE key save.
 _OPTIONAL_RUNTIME_CANONICAL_PATHS = frozenset({"background-inference-settings.json", "evolution",
-                                               "near-tee-credential-binding.json", "agent-network-settings.json"})
+                                               "near-tee-credential-binding.json", "agent-network-settings.json",
+                                               "composition.patch.json", "skills-config.json",
+                                               "workflows-config.json", "project-watch"})
+# Also written only on first use: a new install starts, runs and stops without
+# them, so requiring them would refuse its first backup (#1138). What every start
+# creates (seraph.db, soul.md, artifacts, extensions, ...) stays required, so an
+# empty or wrong directory is still never archived as a workspace.
+_FIRST_USE_RUNTIME_CANONICAL_PATHS = frozenset({
+    "plans", "reports", "notes", "extensions-state.json", "starter-packs.json",
+    "model-fabric-settings.json", "screen-analysis-settings.json",
+})
 _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     ".seraph-extension-lifecycle.lock",
+    "extensions-state.json.lock",
+    ".browser-task-lane.lock",
+    ".repo-repair-execution.lock",
     # Written on the first scheduler tick; the .tmp exists only mid-write.
     "background-inference-status.json",
     "background-inference-status.tmp",
@@ -1680,6 +1739,10 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     # Written by the first NEAR TEE catalog check / background catalog read.
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
+    # Written by the first NEAR TEE embedding re-index.
+    "near-tee-embedding-index.json",
+    ".near-tee-embedding-index.json.lock",
+    ".near-tee-embedding-index.json.active",
 })
 # Runtime writers that stage through ``.<name>.<pid>.tmp`` (#1186): the NEAR
 # TEE catalog stores (near_tee_catalog.write_catalog_receipts /
@@ -1689,6 +1752,7 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
 _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
+    "near-tee-embedding-index.json",
     "near-tee-credential-binding.json",
     # agent_network_allowlist.write (#1130 slice 3).
     "agent-network-settings.json",
@@ -1697,6 +1761,10 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "background-inference-settings.json",
     "model-fabric-settings.json",
     "screen-analysis-settings.json",
+    # extensions.state.open_state_staging_file and the owner lock handed to
+    # the next generation (lifecycle._ensure_owner_lock_handoff), #1138.
+    "extensions-state.json",
+    ".seraph-workspace-maintenance.lock",
 )
 # Canonical runtime state agent file tools may neither read nor write: MCP
 # server and stdio proxy settings (inline credentials are possible, and an
@@ -1714,6 +1782,9 @@ _AGENT_READ_ONLY_RUNTIME_PATHS = frozenset(
         "extensions",
         "extensions-state.json",
         "starter-packs.json",
+        "skills-config.json",
+        "workflows-config.json",
+        "project-watch",
         "model-fabric-settings.json",
         "near-tee-credential-binding.json",
         "screen-analysis-settings.json",
@@ -1788,6 +1859,7 @@ def canonical_workspace_config(root: str | os.PathLike[str]) -> WorkspaceConfig:
                 path,
                 state_class,
                 required=path not in (_OPTIONAL_RUNTIME_SECRET_PATHS | _OPTIONAL_RUNTIME_CANONICAL_PATHS
+                    | _FIRST_USE_RUNTIME_CANONICAL_PATHS
                     | _OPTIONAL_RUNTIME_TRANSIENT_PATHS),
             )
             for path, state_class in _RUNTIME_PATH_SPECS

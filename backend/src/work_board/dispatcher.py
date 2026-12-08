@@ -1416,6 +1416,8 @@ _STABLE_REASON_CODES = frozenset(
         "dependency_unfinished",
         "dispatcher_failure",
         "execution_blocked",
+        # A NEAR answer that was paid for and not used; the Board has text for each.
+        "near_tee_output_truncated", "near_tee_model_mismatch", "near_tee_empty_output", "near_tee_answer_invalid",
         "near_answer_unavailable",
         "near_owner_outstanding_limit",
         "executor_missing",

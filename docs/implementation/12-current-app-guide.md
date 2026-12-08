@@ -2196,6 +2196,16 @@ is so, also after a restart, and tries again only after a connection is made or
 lost, or a try failed with an error. One delivery runs at a time.
 The queue's 24-hour expiry pauses in focus and starts again when focus ends.
 
+**Away and back.** `derive_state` returns `away` once the last activity is more
+than 30 minutes old, and when a blocked state ends with no known activity. Only
+activity ends `away`: a REST or WebSocket chat message, a change of the
+interruption mode, or a daemon post with an `active_window`, which the daemon sends
+only after recent input. A refresh, a connection, a post with only screen text or
+the end of a calendar event is not activity. A start sets `away`, so messages left
+from the last run wait for the first activity. The daemon repeats an unchanged
+window once per `--idle-timeout` while there is input, and not when its idle check
+fails. Scheduled messages and urgent ones (urgency 5) skip this gate.
+
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail
 watches and the `calendar_scan` job) are by design not adapters of
 `seraph.channels.v1`; their executors stay with the scheduler. Each governed Gmail watch occurrence is

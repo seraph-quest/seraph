@@ -164,3 +164,9 @@ rest of its changes.
   are free and a cockpit or the desktop daemon is connected. Messages still
   waiting at a restart go out the same way. They do not expire while focus holds them: their
   24 hours start again when focus ends.
+- **Held messages no longer go out while you are away.** After 30 idle minutes
+  Seraph switched back and forth between "away" and "free", so held messages could
+  be sent at night. You now stay away until you write to Seraph, change the
+  interruption mode or use the computer the desktop daemon runs on. A restart or the
+  end of a calendar event does not count as coming back. The daemon now also reports
+  that you are there when you stay in one window or return to it; restart it to get this.

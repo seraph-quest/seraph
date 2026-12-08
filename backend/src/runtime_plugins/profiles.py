@@ -177,7 +177,7 @@ SECURITY_SETTINGS = frozenset({
     "email_reports_preview_required", "smtp_use_tls", "llm_log_enabled", "llm_log_content",
     "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider", "seraph_vlm_mode",
     "daemon_enabled", "proxy_enabled", "seraph_screen_analysis_provider", "seraph_screen_analysis_enabled",
-    "seraph_preserve_screen_captures", "seraph_host_mode",
+    "seraph_preserve_screen_captures", "seraph_host_mode", "seraph_management_only",
 })
 _ROW_ID = re.compile(r"(seraph\.[a-z0-9-]+\.v[0-9]+)#([a-z][a-z0-9_]{0,63})\Z")
 # #1309 (ADR-036 §6 "a row that names a reviewed provider for an existing seam"):

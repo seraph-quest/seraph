@@ -1706,8 +1706,8 @@ the new rows, so the step is forward-only.
 composition API can move them, but `run_boot_cutover` skips them
 (`cutover.OPERATOR_ONLY_DOMAINS`): a boot never cuts them over, completes or
 refreshes them. An automatic cutover would let a later boot with a crashed or
-stale Cordis child close the cockpit; that waits for the #1210 management-only
-fallback.
+stale Cordis child close the cockpit. The #1210 management-only start
+covers a runtime that is missing at start, not a child lost later, so the rule stays.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
 `node`) records where a domain's implementation runs. `init_db` adds it to an
@@ -1822,12 +1822,49 @@ interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
-**Not yet built:** automatic interface cutover (after the #1210
-management-only fallback); Node does not spawn the worker (#1210); uvicorn still builds
+**Not yet built:** automatic interface cutover; Node does not spawn the worker (#1210); uvicorn still builds
 `create_app` and runs the lifespan, which still starts the home projection and
 loads profile settings whatever the profile (#1211); a lost Cordis child closes
 an idle open WebSocket only at its next client message (no timer, no child-exit
 signal yet); and the Cordis child still composes every plugin under `headless`.
+
+### Management-only start (#1210)
+
+Seraph's agent work needs the reviewed Cordis runtime: a supported Node and the
+built `runtime/cordis` package. `./manage.sh -e dev local up` and
+`./manage.sh -e prod host up|run` check both before they start the backend
+(`cordis status`; only `local up` also tries a build). If the check names a reason,
+the launcher prints it with the fix and sets `SERAPH_MANAGEMENT_ONLY=<reason>`. It
+always sets that variable itself, so an env file cannot. Compose pins it empty:
+the image carries its own runtime. A check that could not run, or a Node that
+only answered slowly (`node_probe_unresponsive`), starts Seraph in full.
+
+| In a management-only boot | Behaviour |
+| --- | --- |
+| Sign-in, `/health`, `/api/runtime/status`, composition and maintenance, consent withdrawal | work |
+| `/api/settings/*`, `/api/user/*`, `/api/vault/*` | work, with no provider key |
+| The settings routes that run work (`management_only.SETTINGS_WORK_ROUTES`: canary, embedding reindex, manual report, test email, onboarding starter) | typed 503 |
+| Every other HTTP route | typed 503 `management_only_<reason>`, `recovery_action: restore_cordis_runtime` |
+| WebSockets | accepted, then closed with 1013 `interface_blocked` |
+| Scheduled work, dispatch, capability seams, observer and channel adapters, the Cordis child | never started |
+| Retention jobs (`RETENTION_JOBS`) | run |
+| Screen daemon and stdio proxy | not started by the launcher |
+
+It is not the legacy composition (#1026 D3). Owner rows are not changed, and a
+domain rolled back to the legacy owner does not run until the next full start. No
+refresh or owner transition opens a blocked domain in this boot. The mode is
+decided once at start and ends with a restart once the runtime is there.
+
+The cockpit shows one banner with the reason and the fix. It cannot be dismissed;
+Reload checks again after a restart. `local status` and `host status` print the
+mode. When `local up` finds no Node, the cockpit's dev server cannot start either:
+the backend then keeps running and the launcher says so. The native host serves the
+built cockpit itself, so it needs no Node for that.
+
+**Not yet built (#1210):** the Node bootstrap entry that spawns the Python worker,
+its `process.env` allowlist, its PID 1 and signal handling, the Docker entry, the
+profile-scoped child composition and the Linux host receipts. A Cordis child lost
+after a full start keeps its per-domain blocks; it does not become management-only.
 
 ### Browser capability seam (#1327)
 

@@ -705,8 +705,44 @@ function host_constants() {
     HOST_FRONTEND_DIST="$SCRIPT_DIR/frontend/dist"
     HOST_UNIT_NAME="seraph-host.service"
     HOST_LOOPBACK_TRUST="127.0.0.1,::1"
+    # Why this start is management-only (#1210); decided by the launcher's own check, never by an env file.
+    MANAGEMENT_ONLY_REASON=""
+    HOST_MANAGEMENT_ONLY_FILE="$SCRIPT_DIR/pids/seraph-host-management-only"
+    LOCAL_MANAGEMENT_ONLY_FILE="$SCRIPT_DIR/pids/seraph-local-management-only"
 }
 host_constants
+
+# --- Management-only start (#1210) ---
+# The typed reason in a failed `cordis status` receipt; empty when it names none.
+function cordis_status_reason() {
+    printf '%s' "$1" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p'
+}
+
+# Sets MANAGEMENT_ONLY_REASON for a runtime that is known to be missing or not
+# the reviewed one. An unknown reason (the check itself could not run) and a
+# Node that only answered slowly are not that: the backend starts in full and
+# its own checks decide.
+function set_management_only_reason() {
+    case "$1" in
+        ""|node_probe_unresponsive) MANAGEMENT_ONLY_REASON="" ;;
+        *) MANAGEMENT_ONLY_REASON="$1" ;;
+    esac
+}
+
+# Keeps what this start decided for `status`; a full start removes it.
+function record_management_only() {
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        printf '%s\n' "$MANAGEMENT_ONLY_REASON" >"$1"
+    else
+        rm -f "$1"
+    fi
+}
+
+function print_management_only_status() {
+    if [ -s "$1" ]; then
+        echo "Mode: management-only ($(cat "$1")): sign-in, status, settings and the vault only; chat, scheduled work, channels and agent work are off"
+    fi
+}
 
 # The backend's own interpreter once `host build` made it, else python3.
 function host_python() {
@@ -796,6 +832,8 @@ function host_backend_env() {
         "SERAPH_FRONTEND_DIST=$HOST_FRONTEND_DIST"
         "PROD_HOST_BACKEND_PORT=$port"
         "SERAPH_HOST_SERVICE=backend"
+        # Empty for a full start; only this launcher's own runtime check sets it (#1210).
+        "SERAPH_MANAGEMENT_ONLY=$MANAGEMENT_ONLY_REASON"
     )
 }
 
@@ -893,6 +931,27 @@ function host_start_checks() {
     fi
 }
 
+# Whether the reviewed Cordis runtime is there (#1210). It never builds:
+# `host build` is the only step that does. Missing means management-only.
+function host_check_cordis() {
+    local status node_args=()
+    MANAGEMENT_ONLY_REASON=""
+    [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
+    if ! status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
+        set_management_only_reason "$(cordis_status_reason "$status")"
+    fi
+    record_management_only "$HOST_MANAGEMENT_ONLY_FILE"
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        echo "Cordis runtime unavailable ($MANAGEMENT_ONLY_REASON); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
+        case "$MANAGEMENT_ONLY_REASON" in
+            node_*) echo "  Fix: install Node 22.12+ or 24.x, set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            build_dependencies_missing) echo "  Fix: stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            *) echo "  Fix: stop the backend, run '$PROG_NAME -e prod host build', then start again." >&2 ;;
+        esac
+    fi
+    return 0
+}
+
 function host_print_origins() {
     echo "Loopback upstream for your HTTPS ingress: http://127.0.0.1:$(host_backend_port)"
     echo "Configured HTTPS origin(s): ${OPERATOR_AUTH_ALLOWED_ORIGINS:-none}"
@@ -908,6 +967,7 @@ function host_up() {
     fi
     host_start_checks || return 1
     require_free_port "$(host_backend_port)" "Native production backend"
+    host_check_cordis
     host_backend_env
     host_backend_argv
     echo "Starting the native production backend on http://127.0.0.1:$(host_backend_port) ..."
@@ -919,6 +979,10 @@ function host_up() {
     host_wait_ready "$pid" || return 1
     echo "Native production backend started (PID $pid), logging to $HOST_BACKEND_LOG_FILE"
     host_print_origins
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        echo "Screen daemon and stdio proxy not started: Seraph is management-only"
+        return 0
+    fi
     if [ "${DAEMON_ENABLED:-false}" = "true" ]; then
         start_daemon || echo "Warning: screen daemon did not start; Settings will show daemon offline." >&2
     fi
@@ -952,6 +1016,7 @@ function host_run() {
         return 1
     fi
     host_start_checks || return 1
+    host_check_cordis
     host_backend_env
     host_backend_argv
     cd "$SCRIPT_DIR/backend" || return 1
@@ -978,7 +1043,7 @@ function host_down() {
         while kill -0 "$pid" 2>/dev/null; do
             sleep 1
         done
-        rm -f "$HOST_BACKEND_PID_FILE"
+        rm -f "$HOST_BACKEND_PID_FILE" "$HOST_MANAGEMENT_ONLY_FILE"
         echo "Native production backend stopped"
     else
         echo "Native production backend is not running"
@@ -1014,6 +1079,10 @@ function host_status() {
         echo "Backend: running ($active) -> http://127.0.0.1:$port"
     else
         echo "Backend: stopped"
+    fi
+    # Compose can hold the lease too; the marker speaks only for a native start.
+    if host_backend_running || host_unit_active; then
+        print_management_only_status "$HOST_MANAGEMENT_ONLY_FILE"
     fi
     if curl --fail --silent --max-redirs 0 --output /dev/null "http://127.0.0.1:$port/health"; then
         echo "Health: ok (http://127.0.0.1:$port/health)"
@@ -1075,7 +1144,7 @@ function host_build() {
     local node_args=()
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
     if ! cordis_cli build "${node_args[@]}"; then
-        echo "Warning: the Cordis build did not complete; chat and goal discovery stay blocked with the operator message until it does (see '$PROG_NAME -e prod cordis status')." >&2
+        echo "Warning: the Cordis build did not complete; Seraph starts management-only (sign-in, status, settings and the vault) until it does (see '$PROG_NAME -e prod cordis status')." >&2
     fi
     "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
 }
@@ -1211,10 +1280,17 @@ function start_local_backend() {
         local pid
         pid=$(cat "$LOCAL_BACKEND_PID_FILE")
         echo "Local backend already running (PID $pid)"
+        # A running backend keeps the mode it started in, whatever the check above found now.
+        local now="$MANAGEMENT_ONLY_REASON"
+        MANAGEMENT_ONLY_REASON="$(cat "$LOCAL_MANAGEMENT_ONLY_FILE" 2>/dev/null || true)"
+        if [ "$now" != "$MANAGEMENT_ONLY_REASON" ]; then
+            echo "It keeps the mode it started in ($([ -n "$MANAGEMENT_ONLY_REASON" ] && echo management-only || echo full)); run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up' to change it." >&2
+        fi
         return 0
     fi
 
     require_free_port "$LOCAL_BACKEND_PORT" "Local backend"
+    record_management_only "$LOCAL_MANAGEMENT_ONLY_FILE"
     # A newly-created local workspace is a private operator store.  ``-m``
     # applies only to directories created by this command; it deliberately
     # does not chmod an existing workspace or any shared ancestor.  The
@@ -1227,7 +1303,8 @@ function start_local_backend() {
     check_local_accounting_binding
     echo "Starting local backend on http://127.0.0.1:$LOCAL_BACKEND_PORT ..."
     # The env file sourced above; the backend refuses a profile that names another (#1417).
-    SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup /bin/bash -c '
+    # SERAPH_MANAGEMENT_ONLY is empty for a full start; only prepare_local_cordis decides it (#1210).
+    SERAPH_MANAGEMENT_ONLY="$MANAGEMENT_ONLY_REASON" SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup /bin/bash -c '
         cd "$1" || exit 1
         # BACKEND_BIND_HOST states the listener below; local no-login mode
         # (OPERATOR_AUTH_LOCAL_NO_LOGIN) refuses to start unless it is loopback.
@@ -1298,10 +1375,11 @@ function cordis_cli() {
 # Node is CORDIS_NODE_PATH from the env file when set, else `node` on PATH; the
 # backend starts the host with the same Node. This preflight runs the reviewed
 # build when the package is missing or stale; like the frontend, it never
-# installs dependencies. Core startup continues either way: an unavailable
-# runtime stays an operator-visible block with its fix, never a Python fallback.
+# installs dependencies. A missing runtime starts the backend management-only
+# (#1210), with its fix shown here and in the cockpit, never a Python fallback.
 function prepare_local_cordis() {
     local status reason node_args=()
+    MANAGEMENT_ONLY_REASON=""
     if [ -n "${CORDIS_NODE_PATH:-}" ]; then
         node_args=(--node "$CORDIS_NODE_PATH")
     fi
@@ -1309,7 +1387,7 @@ function prepare_local_cordis() {
         echo "Cordis research runtime: package available (live readiness: Settings > Diagnostics > Runtime host)"
         return 0
     fi
-    reason="$(printf '%s' "$status" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p')"
+    reason="$(cordis_status_reason "$status")"
     case "$reason" in
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive|build_dependencies_missing) ;;
         *)
@@ -1320,10 +1398,15 @@ function prepare_local_cordis() {
                 return 0
             fi
             status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"
-            reason="$(printf '%s' "$status" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p')"
+            reason="$(cordis_status_reason "$status")"
             ;;
     esac
-    echo "Cordis runtime unavailable (${reason:-unknown}); chat and goal discovery are blocked with no legacy fallback (unless chat was rolled back to the legacy loop in Settings), and the cockpit shows this." >&2
+    set_management_only_reason "$reason"
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        echo "Cordis runtime unavailable ($reason); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
+    else
+        echo "Cordis runtime check did not finish (${reason:-unknown}); the backend starts and checks it again, and the cockpit shows the result." >&2
+    fi
     case "$reason" in
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
             echo "  Fix: install Node 22.12+ or 24.x and set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH), then rerun." >&2 ;;
@@ -1346,6 +1429,11 @@ function local_up() {
         return 1
     fi
     if ! start_local_frontend; then
+        if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+            # The cockpit's dev server needs Node too, so a missing Node must not take the backend down.
+            echo "The cockpit did not start (its dev server needs Node as well). The management-only backend keeps running on http://127.0.0.1:$LOCAL_BACKEND_PORT; apply the fix above, then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up'." >&2
+            return 0
+        fi
         echo "Local stack failed: frontend did not start cleanly; stopping backend." >&2
         stop_pid "$LOCAL_BACKEND_PID_FILE" "Local backend"
         stop_port_listeners "$LOCAL_BACKEND_PORT" "Local backend" backend || true
@@ -1355,7 +1443,9 @@ function local_up() {
         return 1
     fi
     echo "Local stack is running: frontend http://127.0.0.1:$LOCAL_FRONTEND_PORT, backend http://127.0.0.1:$LOCAL_BACKEND_PORT"
-    if [ "${DAEMON_ENABLED:-false}" = "true" ]; then
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        echo "Screen daemon not started: Seraph is management-only"
+    elif [ "${DAEMON_ENABLED:-false}" = "true" ]; then
         if ! start_daemon; then
             echo "Local stack warning: screen daemon did not start; Settings will show daemon offline." >&2
         fi
@@ -1370,6 +1460,7 @@ function local_down() {
     stop_pid "$LOCAL_BACKEND_PID_FILE" "Local backend"
     stop_port_listeners "$LOCAL_FRONTEND_PORT" "Local frontend" frontend
     stop_port_listeners "$LOCAL_BACKEND_PORT" "Local backend" backend
+    rm -f "$LOCAL_MANAGEMENT_ONLY_FILE"
 }
 
 function local_status() {
@@ -1382,6 +1473,9 @@ function local_status() {
     echo "Workspace dir: $LOCAL_WORKSPACE_DIR"
     echo "LLM log dir: $LOCAL_LLM_LOG_DIR"
     print_local_service_status "Local backend" "$LOCAL_BACKEND_PID_FILE" "$LOCAL_BACKEND_PORT" backend
+    if local_backend_is_running; then
+        print_management_only_status "$LOCAL_MANAGEMENT_ONLY_FILE"
+    fi
     print_local_service_status "Local frontend" "$LOCAL_FRONTEND_PID_FILE" "$LOCAL_FRONTEND_PORT" frontend
     if daemon_is_running; then
         echo "Screen daemon: running (PID $(cat "$DAEMON_PID_FILE"))"

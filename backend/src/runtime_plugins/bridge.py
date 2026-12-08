@@ -37,11 +37,26 @@ BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "bu
 DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.sh -e prod up -d --build."
 
 
-def cordis_recovery(state: str, reason: str | None) -> str | None:
-    """The exact operator fix for a host that is not ready; never a fallback."""
+def cordis_recovery(state: str, reason: str | None, *, native_host: bool = False) -> str | None:
+    """The exact operator fix for a host that is not ready; never a fallback.
+
+    ``native_host`` names the native production commands (#1138) instead of the dev and Docker ones.
+    """
     if state == "ready":
         return None
+    if native_host:
+        return _native_recovery(reason)
     return f"{_local_recovery(state, reason)} {DOCKER_RECOVERY}"
+
+
+def _native_recovery(reason: str | None) -> str:
+    steps = []
+    if reason in NODE_REASONS:
+        steps.append("install Node 22.12+ or 24.x and set CORDIS_NODE_PATH to it in .env.prod")
+    if reason in NODE_REASONS or reason == "build_dependencies_missing":
+        steps.append("run npm ci --prefix runtime/cordis --ignore-scripts")
+    return (f"{', '.join(['Stop the backend', *steps])}, run ./manage.sh -e prod host build, then start it again "
+            "(./manage.sh -e prod host up, or your systemd unit).")
 
 
 def _local_recovery(state: str, reason: str | None) -> str:
@@ -182,6 +197,12 @@ class CordisHost:
                 # Typed per-call storage contention; these never fence the boot.
                 "transient_failures": getattr(self.service_dispatch, "transient_failures", 0),
                 "last_transient_reason": getattr(self.service_dispatch, "last_transient_reason", None)}
+
+    def decline(self, reason: str | None) -> None:
+        """Report why a management-only boot (#1210) never starts the child; ``None`` ends that boot."""
+        if self.process is not None and not self._reaped:
+            raise HostBlocked("resource ownership conflict")
+        self.state, self.reason = ("stopped", "not_started") if reason is None else ("blocked", reason)
 
     def _task(self, name: str, coroutine: Any) -> asyncio.Task[Any]:
         if name in self._tasks:

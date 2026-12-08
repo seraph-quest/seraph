@@ -151,9 +151,11 @@ def _startup_next_run(enabled: bool, *, delay_seconds: int = 0) -> datetime | No
     return datetime.now(timezone.utc) + timedelta(seconds=max(delay_seconds, 0)) if enabled else None
 
 
-def init_scheduler() -> AsyncIOScheduler | None:
+def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
     """Create and start the background scheduler with all configured jobs.
 
+    ``retention_only`` (a management-only boot, #1210) registers only the
+    retention jobs, which delete data past its retention whatever runs.
     Returns None if scheduler is disabled via settings.
     """
     global _scheduler, _scheduler_loop
@@ -351,8 +353,10 @@ def init_scheduler() -> AsyncIOScheduler | None:
         },
     ]
 
-    from src.runtime_plugins.lifecycle import job_domain
+    from src.runtime_plugins.lifecycle import RETENTION_JOBS, job_domain
 
+    if retention_only:
+        jobs = [job for job in jobs if job["id"] in RETENTION_JOBS]
     for job in jobs:
         try:
             job_domain(job["id"])  # an unclassified system job is refused, never ungated

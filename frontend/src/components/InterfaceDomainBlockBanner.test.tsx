@@ -38,6 +38,26 @@ it("renders a blocked live chat connection from its WebSocket close (#1208)", as
     "Live chat connection unavailable: blocked · interface_blocked · fix: Open Settings, Diagnostics, Cordis runtime host");
 });
 
+it("shows one management-only strip that cannot be dismissed, with the server's fix (#1210)", async () => {
+  const { announceWebSocketClose } = await import("../lib/interfaceDomainBlock");
+  render(<InterfaceDomainBlockBanner />);
+  const recovery = "Seraph is running management-only because its Cordis runtime is not available (node_missing). Fix: install Node.";
+  act(() => {
+    announceWebSocketClose(1013, "interface_blocked");
+    window.dispatchEvent(new CustomEvent(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block("seraph.http.v1", "management_only_node_missing", "blocked", recovery) }));
+    window.dispatchEvent(new CustomEvent(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block("seraph.settings.v1", "management_only_node_missing", "blocked", recovery) }));
+  });
+  const banner = screen.getByRole("alert", { name: "Seraph is management-only" });
+  expect(banner).toHaveTextContent(recovery);
+  // One strip: neither the generic live-chat text nor a second copy of the same fix.
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(banner).not.toHaveTextContent("Live chat connection");
+  expect(screen.getAllByText(recovery)).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+});
+
 it("offers one Reconnect for a blocked live chat connection, never an automatic retry (#1352)", async () => {
   const { announceWebSocketClose, INTERFACE_DOMAIN_RETRY_EVENT } = await import("../lib/interfaceDomainBlock");
   const retries: string[] = [];

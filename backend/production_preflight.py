@@ -466,7 +466,7 @@ def _native_cordis_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
     if status == "ready":
         return Check("cordis_runtime", "ready", detail)
     return Check("cordis_runtime", "degraded",
-                 f"{detail}: chat and goal discovery stay blocked with the operator message; "
+                 f"{detail}: Seraph starts management-only (sign-in, status, settings and the vault); "
                  "fix: ./manage.sh -e prod host build (needs Node 22.12+ or 24.x, CORDIS_NODE_PATH)")
 
 

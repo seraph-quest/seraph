@@ -82,6 +82,13 @@ turn deadline), the operator's transition request going away, or shutdown
 (``interface_drain_aborted``/``interface_drain_shutdown``): the row is
 unchanged and admission reopens. There is no drain timer.
 
+**A management-only boot (#1210) keeps only management and settings.** When
+the launcher found no reviewed Cordis runtime, the HTTP and WebSocket domains
+are blocked with ``management_only_<cause>`` whatever their owner rows say
+(an owner transition or ``refresh`` never reopens them), and so are the
+settings routes that run work (``management_only.SETTINGS_WORK_ROUTES``). The
+management, consent-withdrawal and settings routes above answer as always.
+
 The gate is process-local and attached by the lifespan after the boot cutover
 (``attach``), refreshed after an operator transition of an interface domain
 (``refresh``) and detached at shutdown. A process that never attaches it
@@ -162,6 +169,9 @@ def route_domain(path: str, *, websocket: bool = False) -> str | None:
 
 def interface_recovery(reason: str) -> tuple[str, str]:
     """(recovery_action, operator text) for one block reason; names settings and routes, never values."""
+    if reason.startswith("management_only_"):
+        from .management_only import RECOVERY_ACTION, management_only_recovery
+        return RECOVERY_ACTION, management_only_recovery(reason)
     if reason == "interface_bundle_not_selected":
         return ("select_cockpit_profile",
                 "This process booted a profile without the seraph-cockpit bundle (headless). Restart with the "
@@ -325,6 +335,8 @@ class InterfaceGate:
         self.attached = False
         self.host: Any = None
         self.cockpit_selected = True
+        # #1210: why this boot is management-only (the launcher's typed cause), or None.
+        self.management_only: str | None = None
         self.activations: dict[str, InterfaceActivation] = {}
         self.blocks: dict[str, InterfaceBlock] = {}
         self.python_host: dict[str, Any] | None = None
@@ -335,14 +347,18 @@ class InterfaceGate:
         self._drain_abort: dict[str, str] = {}
         self.last_drain: dict[str, dict[str, Any]] = {}
 
-    async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True) -> list[dict[str, Any]]:
+    async def attach(self, host: Any, *, bundles: tuple[str, ...] | None, audit: bool = True,
+                     management_only: str | None = None) -> list[dict[str, Any]]:
         """Record which interface domains this boot activates; ``bundles`` is the booted profile's (None: all).
+
+        ``management_only`` is the launcher's cause when the Cordis runtime is missing (#1210).
 
         ``audit=False`` only for a test client that attaches the gate per test
         without booting (its audit trail is the test's own subject).
         """
         self.host = host
         self.cockpit_selected = bundles is None or COCKPIT_BUNDLE in bundles
+        self.management_only = management_only
         await self.refresh()
         self.attached = True
         if audit:
@@ -389,6 +405,11 @@ class InterfaceGate:
             activations = {}
             blocks = {domain: InterfaceBlock(domain, "blocked", "composition_inventory_unavailable")
                       for domain in INTERFACE_DOMAINS}
+        if self.management_only is not None:
+            # #1210: this boot runs no agent surface, whatever the owner rows say.
+            for domain in (HTTP_DOMAIN, WEBSOCKET_DOMAIN):
+                activations.pop(domain, None)
+                blocks[domain] = self._management_block(domain)
         if not self.cockpit_selected:
             # The profile's bundle choice wins over every owner-row reason, so the settings
             # floor never serves a cockpit surface under headless, whatever the inventory says.
@@ -398,6 +419,19 @@ class InterfaceGate:
         self.activations, self.blocks = activations, blocks
         self._close_unserved_sockets()
         return self.status()
+
+    def _management_block(self, domain: str) -> InterfaceBlock:
+        from .management_only import management_only_reason
+        return InterfaceBlock(domain, "blocked", management_only_reason(str(self.management_only)))
+
+    def check_request(self, domain: str, method: str, path: str) -> InterfaceBlock | None:
+        """``check``, plus the settings routes that run work in a management-only boot (#1210)."""
+        block = self.check(domain)
+        if block is None and self.management_only is not None and domain == SETTINGS_DOMAIN:
+            from .management_only import is_settings_work
+            if is_settings_work(method, path):
+                return self._management_block(domain)
+        return block
 
     def _close_unserved_sockets(self) -> None:
         """#1352: every open socket of a domain that is no longer served closes at its next receive."""
@@ -418,6 +452,7 @@ class InterfaceGate:
         self.activations, self.blocks = {}, {}
         self.python_host = None
         self.cockpit_selected = True
+        self.management_only = None
         self.admitted = {}
 
     def admit(self, domain: str) -> _Admitted | None:
@@ -577,7 +612,7 @@ class InterfaceGate:
             await audit_repository.log_event(
                 event_type=ACTIVATED_EVENT, actor="system", tool_name="runtime_interfaces", risk_level="low",
                 summary="Interface domains activated for this boot",
-                details={"cockpit_selected": self.cockpit_selected,
+                details={"cockpit_selected": self.cockpit_selected, "management_only": self.management_only,
                          "domains": [{key: item[key] for key in ("domain", "state", "reason", "owner_kind", "epoch")}
                                      for item in self.status()]})
         except Exception:  # noqa: BLE001 - activation never depends on its audit row
@@ -621,7 +656,7 @@ class InterfaceDomainMiddleware:
             return await self.app(scope, receive, send)
         gate = self.gate or interface_gate
         domain = route_domain(scope.get("path", ""), websocket=kind == "websocket")
-        block = None if domain is None else gate.check(domain)
+        block = None if domain is None else gate.check_request(domain, scope.get("method", ""), scope.get("path", ""))
         if block is None:
             admitted = None if domain is None else gate.admit(domain)
             if admitted is None:

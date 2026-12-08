@@ -30,6 +30,8 @@ services:
       CORDIS_NODE_PATH: /usr/local/bin/node
       # The env file this service reads; the backend refuses a profile that names another (#1417).
       SERAPH_LAUNCHER_ENV_FILE: .env.dev
+      # Only the native launchers decide a management-only boot (#1210); the image carries its own runtime.
+      SERAPH_MANAGEMENT_ONLY: ""
     networks:
       - seraph-network-dev
     ports:

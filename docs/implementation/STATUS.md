@@ -569,6 +569,25 @@ receipts yet.
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
 
+**Management-only start without the Cordis runtime** from
+[#1210](https://github.com/seraph-quest/seraph/issues/1210) (A3.3 slice 7 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**: the
+first slice of that issue. When the launcher's own check finds no reviewed Node
+or no built `runtime/cordis` package, `./manage.sh -e dev local up` and
+`./manage.sh -e prod host up|run` start the backend management-only. Sign-in,
+status, composition repair, consent withdrawal, settings and the vault work with
+no provider key. Every other route answers the typed 503
+`management_only_<reason>`, WebSockets close with 1013, and no agent service,
+scheduled job (except retention), dispatch, adapter or Cordis child starts. This
+includes domains rolled back to the legacy owner: they run again at the next full
+start. The launcher, `local status`/`host status`, `/api/runtime/status`
+(`management_only`) and a cockpit banner that cannot be dismissed name the reason
+and the fix. Partial because the Node bootstrap entry that spawns the Python
+worker, its scrubbed `process.env` allowlist, its PID 1 and signal handling, the
+Docker entry, the profile-scoped child composition and the Linux host receipts
+are not built. See the
+[guide section](./12-current-app-guide.md#management-only-start-1210).
+
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
 [#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
@@ -615,7 +634,8 @@ an abort leaves the row unchanged
 - uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
   the passive worker from Node, and the `python-host` plugin only reports
   readiness (the Node entry is #1210, the pure factory #1211);
-- automatic interface cutover waits for the #1210 management-only fallback;
+- automatic interface cutover is not built; its #1210 management-only fallback
+  now covers a runtime that is missing at start, not a child lost later;
 - the lifespan still starts the home projection and loads the profile settings
   whatever bundles the profile selects;
 - a lost Cordis child (with no gate refresh) closes an idle open WebSocket

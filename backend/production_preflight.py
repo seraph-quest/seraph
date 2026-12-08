@@ -471,7 +471,7 @@ def _native_cordis_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
     return Check("cordis_runtime", "degraded",
                  f"{detail}: Seraph starts management-only (sign-in, status, settings and the vault); "
                  "fix: npm ci --prefix runtime/cordis --ignore-scripts, then ./manage.sh -e prod host build "
-                 "(needs Node 24.13.1 with its npm 11.8.0, CORDIS_NODE_PATH)")
+                 "(needs Node 24.13.1 with its npm 11.8.0, first on PATH and in CORDIS_NODE_PATH)")
 
 
 def native_host_checks(env: Mapping[str, str], probes: NativeProbes) -> list[Check]:

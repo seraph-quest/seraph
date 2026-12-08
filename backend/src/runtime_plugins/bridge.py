@@ -39,7 +39,9 @@ DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.s
 
 # The build accepts only this npm; a Node that bundles another one cannot build the package.
 _NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
-_NPM_CI = "run npm ci --prefix runtime/cordis --ignore-scripts"
+_NPM_CI = "npm ci --prefix runtime/cordis --ignore-scripts"
+# npm looks `node` up on PATH, so CORDIS_NODE_PATH alone does not reach it.
+_ON_PATH = "with your Node's directory first on PATH"
 
 
 def cordis_recovery(state: str, reason: str | None, *, management_only: bool = False) -> str | None:
@@ -64,21 +66,23 @@ def cordis_recovery(state: str, reason: str | None, *, management_only: bool = F
 def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str, restart: str) -> str:
     if reason in NODE_REASONS or reason in BUILD_REASONS or reason == "build_dependencies_missing":
         steps = []
+        # A changed pin needs the locked dependencies again: no build installs them.
+        install = reason not in BUILD_REASONS or reason == "package_pin_mismatch"
         if reason in NODE_REASONS:
             steps.append(_NODE_FIX.format(env=".env.prod" if native else ".env.dev (or put it first on PATH)"))
-        if reason not in BUILD_REASONS or reason == "package_pin_mismatch":
-            # A changed pin needs the locked dependencies again: no build installs them.
-            steps.append(_NPM_CI)
+        if install and not native:
+            steps.append(f"{_ON_PATH} run {_NPM_CI}")
         if native:
             # `host build` refuses while the backend runs.
             text = ", ".join(("stop the backend (./manage.sh -e prod host down, or your systemd unit)", *steps,
-                              "run ./manage.sh -e prod host build (npm 11.8.0)"))
+                              f"{_ON_PATH} (npm 11.8.0) run {_NPM_CI + ' and ' if install else ''}"
+                              "./manage.sh -e prod host build"))
             text += ", then start it again."
         else:
             if reason in BUILD_REASONS:
                 # This command reads no env file, so it does not know CORDIS_NODE_PATH.
-                steps.append("run ./manage.sh -e dev cordis build (npm 11.8.0; add --node /absolute/node if Node is "
-                             "not on PATH)")
+                steps.append("run ./manage.sh -e dev cordis build (npm 11.8.0; add --node with your CORDIS_NODE_PATH "
+                             "if you set one)")
             # Otherwise `local up` builds the package itself, with the configured Node.
             text = ", ".join(steps) + f", then restart with {restart}."
         return text[0].upper() + text[1:]

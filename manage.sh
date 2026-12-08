@@ -944,9 +944,9 @@ function host_check_cordis() {
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($MANAGEMENT_ONLY_REASON); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
         case "$MANAGEMENT_ONLY_REASON" in
-            node_*) echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
-            build_dependencies_missing|package_pin_mismatch) echo "  Fix: stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts (npm 11.8.0) and '$PROG_NAME -e prod host build', then start again." >&2 ;;
-            *) echo "  Fix: stop the backend, run '$PROG_NAME -e prod host build' (npm 11.8.0), then start again." >&2 ;;
+            node_*) echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, with your Node's directory first on PATH run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            build_dependencies_missing|package_pin_mismatch) echo "  Fix: stop the backend, with your Node's directory first on PATH (npm 11.8.0) run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            *) echo "  Fix: stop the backend, with your Node's directory first on PATH (npm 11.8.0) run '$PROG_NAME -e prod host build', then start again." >&2 ;;
         esac
     fi
     return 0
@@ -1334,8 +1334,8 @@ function start_local_frontend() {
     fi
 
     require_free_port "$LOCAL_FRONTEND_PORT" "Local frontend"
-    # CORDIS_NODE_PATH alone is enough for the whole stack (#1210): the dev server
-    # looks `node` up on PATH, so give it that Node when PATH has none.
+    # The dev server looks `node` up on PATH (#1210): when PATH has none, give it the
+    # directory of CORDIS_NODE_PATH. That works only for a file named `node`.
     local frontend_path="$PATH"
     if ! command -v node >/dev/null 2>&1 && [ -x "${CORDIS_NODE_PATH:-}" ]; then
         frontend_path="$(dirname "$CORDIS_NODE_PATH"):$PATH"
@@ -1417,11 +1417,11 @@ function prepare_local_cordis() {
     local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."
     case "$reason" in
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
-            echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
+            echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and with your Node's directory first on PATH run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
         build_dependencies_missing|package_pin_mismatch)
-            echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0)$again" >&2 ;;
+            echo "  Fix: with your Node's directory first on PATH (Node 24.13.1, npm 11.8.0) run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
         *)
-            echo "  Fix: run ./manage.sh -e $ENV cordis build (npm 11.8.0; add --node /absolute/node if Node is not on PATH; see $LOCAL_BACKEND_LOG_FILE)$again" >&2 ;;
+            echo "  Fix: run ./manage.sh -e $ENV cordis build (npm 11.8.0; add --node with your CORDIS_NODE_PATH if you set one; see $LOCAL_BACKEND_LOG_FILE)$again" >&2 ;;
     esac
     return 0
 }

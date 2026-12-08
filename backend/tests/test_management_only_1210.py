@@ -301,9 +301,10 @@ def test_the_cockpit_dev_server_uses_the_configured_node_when_path_has_none(tmp_
         f"LOCAL_FRONTEND_PID_FILE={shlex.quote(str(tmp_path / 'pids' / 'frontend.pid'))}",
         f"CORDIS_NODE_PATH={shlex.quote(str(node))}",
         f"command() {{ return {0 if on_path else 1}; }}",
-        "require_free_port() { :; }", "nohup() { echo \"path=$PATH\"; }", "wait_for_pid_and_port() { wait; }",
+        "require_free_port() { :; }", "disown() { :; }", "nohup() { echo \"path=$PATH\"; }", "wait_for_pid_and_port() { wait; }",
         "start_local_frontend")))
     assert result.returncode == 0, result.stderr
+    assert log.read_text().startswith("path=")
     assert log.read_text().startswith(f"path={node.parent}:") is not on_path
 
 

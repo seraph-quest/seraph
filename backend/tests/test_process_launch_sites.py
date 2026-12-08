@@ -149,7 +149,8 @@ _REVIEWED_SANDBOX_SPAWNS = {
     "src.execution.process_isolation:AgentNetwork._create_anchor": "the agent network anchor (#1130): bwrap with "
                                                                    "a fixed pause program, no workspace, no agent input",
     "src.execution.process_isolation:AgentNetwork.attach_pasta": "pasta attached to the anchor (#1130 slice 2): "
-                                                                 "fixed flags, no port mapping, no agent input",
+                                                                 "fixed flags, no agent input; only the operator "
+                                                                 "allow-list's loopback ports (slice 3)",
     "src.execution.process_isolation:AgentNetwork._setup": "the network setup helper (#1130 slice 2): ip -batch "
                                                            "with Seraph's blocked routes, only CAP_NET_ADMIN",
     # Reviewed tool packages: their own bwrap rootfs (checked below).

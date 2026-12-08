@@ -2134,7 +2134,8 @@ async def test_goals_left_out_of_an_unscoped_refresh_never_hold_a_message_back(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope,principal", [
-    ({"service_id": "service:strategist"}, None),
+    ({"service_id": "service:strategist"}, TrustPrincipal(
+        principal_id="service:scheduler:strategist_tick", principal_type=PrincipalType.SERVICE)),
     ({"owner_principal_id": "operator"}, None),
     ({"service_id": "service:unregistered"}, None),
     ({"owner_principal_id": "operator", "owner_session_id": "root"},

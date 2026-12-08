@@ -35,6 +35,24 @@ class TestChatAPI:
         )
 
     @patch("src.memory.vector_store.search_formatted", return_value="")
+    @patch("src.api.chat.create_onboarding_agent")
+    async def test_an_approval_mode_change_reaches_the_next_turn_of_an_owner_with_a_context(
+        self, mock_onboarding, mock_search, client,
+    ):
+        """The owner's context was stored while approvals were off; chat then asks for approval again."""
+        from src.approval.runtime import get_current_approval_mode
+
+        seen = []
+        mock_onboarding.return_value.run.side_effect = lambda _message: seen.append(get_current_approval_mode()) or "ok"
+        assert (await client.put("/api/settings/approval-mode", json={"mode": "off"})).status_code == 200
+        assert (await client.post("/api/observer/refresh")).json()["approval_mode"] == "off"
+        assert (await client.post("/api/chat", json={"message": "Hello"})).status_code == 200
+        assert (await client.put("/api/settings/approval-mode", json={"mode": "high_risk"})).status_code == 200
+        assert (await client.post("/api/chat", json={"message": "Hello"})).status_code == 200
+        assert (await client.post("/api/observer/refresh")).json()["approval_mode"] == "high_risk"
+        assert seen == ["off", "high_risk"]
+
+    @patch("src.memory.vector_store.search_formatted", return_value="")
     @patch("src.api.chat.build_agent")
     @patch("src.api.chat.create_onboarding_agent")
     async def test_chat_success(self, mock_onboarding, mock_create_agent, mock_search, client):

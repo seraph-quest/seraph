@@ -170,6 +170,17 @@ rest of its changes.
   ([#1144](https://github.com/seraph-quest/seraph/issues/1144)). Their stored
   parameters held two empty fields that the dispatcher then rejected, so no such
   run could start.
+- **Meeting preparation cards run from the Board.** A card made with the
+  meeting-preparation form was always blocked, and Retry was refused. The Board
+  now runs it after checking the calendar connection, consent and selected event.
+  Cards proposed by a calendar schedule now wait in Triage until you move them to
+  Todo.
+- **A stopped run no longer holds its Goal.** The Board shows Retry only where
+  the server accepts it. Where no retry is left on a mail draft, a meeting
+  preparation or a procedure run, the card offers **Close this run**, which makes
+  room for a new one.
+- **A routine publication based on an old card says so.** It reported a server
+  error instead of asking you to refresh.
 - **An old repair consent that names no exact NEAR request says so**
   ([#1195](https://github.com/seraph-quest/seraph/issues/1195)), and says to
   create a new repair task, instead of reporting a key conflict.

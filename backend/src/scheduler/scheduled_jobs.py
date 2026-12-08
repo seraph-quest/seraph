@@ -1342,6 +1342,15 @@ async def _run_governed_calendar_observation(
                         "action_digest": current_binding.action_digest,
                     }
                 )
+                proposed = await db.scalar(sa_select(WorkBoardTask.task_id).where(
+                    WorkBoardTask.owner_principal_id == owner_principal_id,
+                    WorkBoardTask.owner_session_id == owner_session_id,
+                    WorkBoardTask.idempotency_scope == "calendar-observation",
+                    WorkBoardTask.idempotency_key == observation_key))
+                if proposed is not None:
+                    # This event revision already has its card, possibly one an earlier version put in Todo.
+                    task_ids.append(proposed)
+                    continue
                 typed_input = {
                     "schema_version": 1,
                     "consent_id": current_consent.consent_id,
@@ -1380,7 +1389,8 @@ async def _run_governed_calendar_observation(
                             body="Calendar observation selected a bounded event for operator review.",
                             goal_id=current_binding.goal_id,
                             goal_revision=int(current_binding.goal_revision),
-                            status="todo",
+                            # The dispatcher runs Todo cards, so a proposal waits for the operator in Triage.
+                            status="triage",
                             capability_id="calendar.meeting-prep.v1",
                             input_artifact_id=metadata.artifact_id,
                             priority=40,

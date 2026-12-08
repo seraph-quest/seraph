@@ -289,6 +289,30 @@ async def test_work_board_card_proposal_reaches_near_and_settles_from_near_billi
     assert len(near_inference_requests(near)) == 2
 
 
+@pytest.mark.asyncio
+async def test_a_scheduled_proposal_accepted_through_specify_is_not_returned_to_triage(accounting_db, monkeypatch):
+    from src.db.models import WorkBoardStatus, WorkBoardTask
+    from src.work_board.contracts import WorkBoardProposalAccept, WorkBoardProposalRequest
+    from src.work_board.repository import WorkBoardRepository
+    from src.work_board import triage as triage_service
+    sessions, _jobs, operator, owner, task, _near = await _card_proposal_world(accounting_db, monkeypatch)
+    async with sessions() as db:
+        (await db.scalar(select(WorkBoardTask).where(
+            WorkBoardTask.task_id == task.task_id))).idempotency_scope = "calendar-observation"
+        await db.commit()
+    proposal = await triage_service.create_proposal(owner, task.task_id, kind="specify", operator=operator,
+        request=WorkBoardProposalRequest(expected_revision=task.task_revision, idempotency_key="near-specify"))
+    await triage_service.accept_proposal(owner, proposal["proposal_id"], WorkBoardProposalAccept(
+        expected_parent_revision=task.task_revision,
+        expected_proposal_revision=proposal["proposal_revision"]), operator=operator)
+    accepted = await _task(sessions, task.task_id)
+    assert accepted.status is WorkBoardStatus.todo
+    async with sessions() as db:
+        promoted = await WorkBoardRepository().promote_task_ready(db, task.task_id,
+            expected_revision=accepted.task_revision, actor_principal_id="service:work-board")
+        assert promoted is not None and promoted.task.status is WorkBoardStatus.ready
+
+
 def retirement_near_contract():
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
     return near_tee_vertical_route("strategist_agent").profile_contract_hash
@@ -835,7 +859,7 @@ class CalendarNearFixture:
         return _Fixture()
 
 
-async def _calendar_world(accounting_db, monkeypatch, key="calendar-near"):
+async def _calendar_world(accounting_db, monkeypatch, key="calendar-near", claimed=True):
     from types import SimpleNamespace
     from src.work_board.dispatcher import WorkBoardDispatcher
     from src.work_board.repository import WorkBoardRepository
@@ -870,8 +894,10 @@ async def _calendar_world(accounting_db, monkeypatch, key="calendar-near"):
     monkeypatch.setattr("src.integrations.google_calendar.vault_repository.get", vault_get)
     monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", calendar_request)
     repository = WorkBoardRepository()
-    # The Calendar capability executes through the direct durable adapter
-    # once its card is claimed (as the managed Calendar schedule does).
+    if not claimed:
+        # The card stays in Todo for the ordinary dispatcher pass.
+        return sessions, jobs, near, task_id, None, typed_input, WorkBoardDispatcher(repository=repository,
+            jobs=jobs, session_provider=sessions, runner_id="service:work-board"), calendar_reads
     async with sessions() as db:
         current = await repository.get_task(db, owner, task_id)
         promoted = await repository.promote_task_ready(db, task_id, expected_revision=current.task_revision,
@@ -908,6 +934,241 @@ async def test_calendar_meeting_prep_reaches_near_and_settles_from_near_billing(
     row = assert_calendar_on_near(near, calendar_reads, await jobs.inference_accounting_snapshot())
     job = await jobs.get_job(row["job_id"])
     assert job["job_kind"] == "calendar_meeting_prep" and job["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_the_ordinary_dispatcher_runs_a_standalone_meeting_prep_card(accounting_db, monkeypatch):
+    from src.db.models import WorkBoardStatus
+    sessions, jobs, near, task_id, _claim, _input, dispatcher, calendar_reads = await _calendar_world(
+        accounting_db, monkeypatch, key="calendar-ordinary-pass", claimed=False)
+    receipt = await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert receipt["completed"] == 1 and task.status is WorkBoardStatus.done, (receipt, task.block_reason)
+    row = assert_calendar_on_near(near, calendar_reads, await jobs.inference_accounting_snapshot())
+    assert (await jobs.get_job(row["job_id"]))["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["consent_revoked", "consent_expired", "no_model_consent", "consent_revision",
+    "connection_inactive", "connection_revision", "event_changed", "event_unselected", "other_calendar",
+    "input_expired", "procedure_step"])
+async def test_meeting_prep_without_current_authority_is_blocked_before_any_attempt(accounting_db, monkeypatch,
+        changed):
+    from datetime import datetime, timedelta, timezone
+    from src.db.models import (CalendarEventBinding, CalendarReadConsent, GoogleServiceConnection,
+        WorkBoardAttempt, WorkBoardInputArtifact, WorkBoardStatus, WorkBoardTask)
+    from src.vault import encrypt
+    from src.work_board.contracts import PROCEDURE_LEAF_SCOPE
+    sessions, _jobs, near, task_id, _claim, _input, dispatcher, calendar_reads = await _calendar_world(
+        accounting_db, monkeypatch, key=f"calendar-{changed}", claimed=False)
+    async with sessions() as db:
+        consent = await db.scalar(select(CalendarReadConsent))
+        connection = await db.scalar(select(GoogleServiceConnection))
+        event = await db.scalar(select(CalendarEventBinding))
+        card = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == task_id))
+        saved_input = await db.scalar(select(WorkBoardInputArtifact).where(
+            WorkBoardInputArtifact.artifact_id == card.input_artifact_id))
+        row, name, value = {
+            "input_expired": (saved_input, "expires_at", datetime.now(timezone.utc) - timedelta(minutes=1)),
+            "consent_revoked": (consent, "state", "revoked"),
+            "consent_expired": (consent, "expires_at", datetime.now(timezone.utc) - timedelta(minutes=1)),
+            "no_model_consent": (consent, "allow_remote_model", False),
+            "consent_revision": (consent, "revision", 2),
+            "connection_inactive": (connection, "state", "revoked"),
+            "connection_revision": (connection, "revision", 2),
+            "event_changed": (event, "event_revision", "sha256:" + "c" * 64),
+            "event_unselected": (event, "state", "stale"),
+            "other_calendar": (consent, "calendar_id", encrypt("another")),
+            # A step left behind by its procedure must not run outside it.
+            "procedure_step": (card, "idempotency_scope", PROCEDURE_LEAF_SCOPE),
+        }[changed]
+        setattr(row, name, value)
+        await db.commit()
+    before = len(near_inference_requests(near))
+    receipt = await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert task.status is WorkBoardStatus.blocked and receipt["claimed"] == 0, receipt
+    async with sessions() as db:
+        assert (await db.scalars(select(WorkBoardAttempt).where(WorkBoardAttempt.task_id == task_id))).all() == []
+    assert calendar_reads == [] and len(near_inference_requests(near)) == before
+    assert task.block_reason and "names no supported executable capability" not in task.block_reason
+    # None of these is an approval to open or a retry that could work: the reason says what to do.
+    assert (await board_card(task))["recovery_action"] is None
+
+
+async def _board_request(task):
+    """The card owner's own signed-in request."""
+    from types import SimpleNamespace
+    from src.auth.service import authenticate_session
+    operator = await authenticate_session(task.owner_session_id, touch=False)
+    return SimpleNamespace(state=SimpleNamespace(operator=operator))
+
+
+async def board_card(task):
+    """The card as the Board's detail route shows it."""
+    from src.api import work_board as board_api
+    return (await board_api.get_work_board_task(await _board_request(task), task.task_id))["task"]
+
+
+async def board_action(task, action):
+    from src.api import work_board as board_api
+    from src.work_board.contracts import WorkBoardActionRequest
+    return await board_api.action_work_board_task(await _board_request(task), task.task_id,
+        WorkBoardActionRequest(action=action, expected_revision=task.task_revision))
+
+
+@pytest.mark.asyncio
+async def test_a_refused_standalone_meeting_prep_is_retried_by_the_ordinary_dispatcher(accounting_db, monkeypatch):
+    from src.db.models import WorkBoardStatus
+    from src.runtime_plugins.board_worker_turns import RUNTIME_UNAVAILABLE, BoardWorkerBlocked
+    sessions, jobs, near, task_id, _claim, _input, dispatcher, calendar_reads = await _calendar_world(
+        accounting_db, monkeypatch, key="calendar-refused", claimed=False)
+
+    async def refused(*_args, **_kwargs):
+        raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "board_workers_composition_drift")
+    with monkeypatch.context() as stopped:
+        stopped.setattr("src.runtime_plugins.board_worker_turns.begin_board_worker", refused)
+        await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert (task.status, task.block_reason) == (WorkBoardStatus.blocked, RUNTIME_UNAVAILABLE)
+    assert (await board_card(task))["recovery_action"] == "restore_prerequisite" and calendar_reads == []
+    assert (await board_action(task, "retry"))["task"]["status"] == "todo"
+    receipt = await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert receipt["completed"] == 1 and task.status is WorkBoardStatus.done, (receipt, task.block_reason)
+    assert_calendar_on_near(near, calendar_reads, await jobs.inference_accounting_snapshot())
+
+
+@pytest.mark.asyncio
+async def test_a_draft_the_server_will_not_retry_offers_close_and_frees_its_goal(accounting_db, monkeypatch):
+    """A cut-off NEAR answer was paid for: no Retry is offered, and closing the run lets the Goal run the next card."""
+    from fastapi import HTTPException
+    from src.db.models import WorkBoardAttempt, WorkBoardStatus
+    from tests import test_mail_reply_vertical as mail
+    sessions, jobs, near, task_id, dispatcher, _source = await _mail_world(accounting_db, monkeypatch, "reply-cut-off")
+    answer, near.finish_reason = near.answer, "length"
+    near.answer = {"role": "assistant", "content": '{"subject": "Re: Archi'}
+    await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert task.block_reason == "near_tee_output_truncated"
+    async with sessions() as db:
+        root_id = await db.scalar(select(WorkBoardAttempt.workflow_run_id).where(WorkBoardAttempt.task_id == task_id))
+    assert (await jobs.get_job(root_id))["status"] == "blocked"
+    with pytest.raises(HTTPException) as refused:
+        await board_action(task, "retry")
+    assert refused.value.detail["code"] == "retry_requires_no_effect_proof"
+    assert (await board_card(task))["recovery_action"] == "cancel"
+    # A card that meets the full Goal was never admitted, so it stays retryable.
+    created = await mail.mail_api.create_reply_task(mail._request(mail._reply_body("reply-waiting")))
+    waiting_id = json.loads(created.body)["task_id"]
+    await dispatcher.run_pass()
+    waiting = await _task(sessions, waiting_id)
+    assert (waiting.status, waiting.block_reason) == (WorkBoardStatus.blocked, "goal_budget_outstanding_limit")
+    closed = (await board_action(task, "cancel"))["task"]
+    assert (closed["status"], closed["block_reason"], closed["recovery_action"]) == (
+        "blocked", "near_tee_output_truncated", None)
+    assert (await jobs.get_job(root_id))["status"] == "cancelled"
+    # A second click on the closed run is the ordinary refusal, not a second close.
+    with pytest.raises(HTTPException) as again:
+        await board_action(await _task(sessions, task_id), "cancel")
+    assert again.value.status_code == 409
+    near.answer, near.finish_reason = answer, "stop"
+    assert (await board_action(waiting, "retry"))["task"]["status"] == "todo"
+    receipt = await dispatcher.run_pass()
+    second = await _task(sessions, waiting_id)
+    assert second.status is WorkBoardStatus.done, (receipt, second.block_reason)
+
+
+@pytest.mark.asyncio
+async def test_a_mail_draft_stopped_by_changed_consent_can_be_closed(accounting_db, monkeypatch):
+    from src.db.models import MailReadConsent, WorkBoardAttempt, WorkBoardStatus
+    from tests import test_mail_reply_vertical as mail
+    sessions, jobs, near, task_id, dispatcher, SourceAdapter = await _mail_world(accounting_db, monkeypatch,
+        "reply-consent-changed")
+    read = SourceAdapter.get_message_full
+
+    async def read_then_revoke(self, message_id):
+        async with sessions() as db:
+            consent = await db.get(MailReadConsent, mail.CONSENT)
+            consent.model_egress_allowed = False
+            consent.revision += 1
+            await db.commit()
+        return await read(self, message_id)
+    monkeypatch.setattr(SourceAdapter, "get_message_full", read_then_revoke)
+    await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert task.status is WorkBoardStatus.blocked and near_inference_requests(near) == []
+    async with sessions() as db:
+        root_id = await db.scalar(select(WorkBoardAttempt.workflow_run_id).where(WorkBoardAttempt.task_id == task_id))
+    assert (await jobs.get_job(root_id))["status"] == "blocked"
+    assert (await board_card(task))["recovery_action"] == "cancel"
+    assert (await board_action(task, "cancel"))["task"]["recovery_action"] is None
+    assert (await jobs.get_job(root_id))["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal_change", [None, {"title": "A renamed Goal"}, {"status": "paused"}])
+async def test_a_meeting_prep_stopped_after_contact_can_be_closed_once_its_lease_ended(
+        accounting_db, monkeypatch, goal_change):
+    from datetime import datetime, timedelta, timezone
+    from fastapi import HTTPException
+    from src.db.models import CalendarReadConsent, WorkBoardAttempt, WorkBoardStatus, WorkflowRunState
+    from src.integrations import google_calendar
+    sessions, jobs, near, task_id, _claim, _input, dispatcher, _reads = await _calendar_world(
+        accounting_db, monkeypatch, key="calendar-after-contact", claimed=False)
+    request = google_calendar.request_pinned_https
+
+    async def read_then_change(url, **kwargs):
+        response = await request(url, **kwargs)
+        if kwargs.get("method", "GET") == "GET":
+            async with sessions() as db:
+                (await db.scalar(select(CalendarReadConsent))).allow_remote_model = False
+                await db.commit()
+        return response
+    monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", read_then_change)
+    await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert (task.status, task.block_reason) == (WorkBoardStatus.blocked, "calendar_reconciliation_required")
+    assert near_inference_requests(near) == []
+    async with sessions() as db:
+        root_id = await db.scalar(select(WorkBoardAttempt.workflow_run_id).where(WorkBoardAttempt.task_id == task_id))
+    # While a worker may still hold the run, the card offers nothing it would refuse.
+    assert (await jobs.get_job(root_id))["status"] == "running"
+    assert (await board_card(task))["recovery_action"] == "reconcile_external_effect"
+    with pytest.raises(HTTPException) as held:
+        await board_action(task, "cancel")
+    assert held.value.detail["code"] == "attempt_reconcile_required"
+    async with sessions() as db:
+        for run in (await db.scalars(select(WorkflowRunState).where(WorkflowRunState.status == "running"))).all():
+            run.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await db.commit()
+    if goal_change:
+        from src.goals.repository import goal_repository
+        assert (await goal_repository.update(task.goal_id, **goal_change)).revision == task.goal_revision + 1
+    assert (await board_card(task))["recovery_action"] == "cancel"
+    assert (await board_action(task, "cancel"))["task"]["recovery_action"] is None
+    assert (await jobs.get_job(root_id))["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_run_with_an_unresolved_effect_is_never_closed(accounting_db, monkeypatch):
+    from fastapi import HTTPException
+    from src.db.models import WorkBoardAttempt, WorkflowRunState
+    sessions, jobs, near, task_id, dispatcher, _source = await _mail_world(accounting_db, monkeypatch, "reply-unknown")
+    near.finish_reason, near.answer = "length", {"role": "assistant", "content": '{"subject": "Re: Archi'}
+    await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    async with sessions() as db:
+        root_id = await db.scalar(select(WorkBoardAttempt.workflow_run_id).where(WorkBoardAttempt.task_id == task_id))
+        root = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity == root_id))
+        root.effect_receipts_json = json.dumps([*json.loads(root.effect_receipts_json or "[]"),
+            {"effect_id": "unresolved", "effect_type": "test_effect", "status": "unknown"}])
+        await db.commit()
+    assert (await board_card(task))["recovery_action"] is None  # an unresolved effect: never Close
+    with pytest.raises(HTTPException) as refused:
+        await board_action(task, "cancel")
+    assert (refused.value.status_code, refused.value.detail["code"]) == (409, "attempt_reconcile_required")
+    assert (await jobs.get_job(root_id))["status"] == "blocked"
 
 
 @pytest.mark.asyncio

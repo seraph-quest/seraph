@@ -79,7 +79,9 @@ rest of its changes.
   was answered. The duplicate is now refused and the original runs.
 - **Blocked mail and meeting drafts show the exact fix**
   ([#1144](https://github.com/seraph-quest/seraph/issues/1144)). The Board card
-  names what to do, and Retry works; before, the server refused it. Settings shows
+  names what to do, and Retry works; before, the server refused it. Any other
+  retried task whose first attempt had started a run could not start its second
+  attempt; that is fixed too. Settings shows
   whether drafts run on Cordis or the legacy path. Drafts and scheduled guardian
   work now refuse to run on a Cordis build that boot did not record.
 - **An old repair consent that names no exact NEAR request says so**

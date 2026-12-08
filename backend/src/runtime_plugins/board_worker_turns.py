@@ -100,6 +100,9 @@ def board_worker_recovery(reason_code: str, detail: str | None = None) -> str:
                 "Update Seraph, then retry.")
     if detail == "composition_dependency_missing":
         return "Restart Seraph to seed the runtime inventory, then retry; nothing was contacted."
+    if detail == "composition_dependency_unavailable":
+        return ("A runtime part this draft needs is changing owner; nothing was contacted. Finish that owner "
+                "transition (cutover or rollback), then retry.")
     if detail.startswith("board_workers_owner_") or detail.startswith("agent_presets_owner_"):
         return "Finish the board-workers owner transition (cutover or rollback), then retry; nothing was contacted."
     return "Nothing was contacted; retry once the runtime is ready."

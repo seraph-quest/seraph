@@ -931,6 +931,32 @@ describe('RepoRepairInspector current Source metadata boundary',()=>{
     expect(screen.queryByText('Inspect exact source and diagnostics')).not.toBeInTheDocument();
     expect(fetch).toHaveBeenCalledOnce();
   });
+  it.each([['shown',DISCLOSURE],['missing',null]])('iteration preview with the NEAR disclosure %s',async(_label,disclosure)=>{
+    const status=repositorySourceStatus();
+    const files=[{path:'src/a.py',sha256:'c'.repeat(64),size_bytes:5,text:'x = 1'}];
+    const diagnostics={redaction_version:'v1',stdout:'one failed',stderr:''};
+    const packet={packet_id:'packet-1',source_manifest_sha256:'d'.repeat(64)};
+    const envelope={iteration_id:status.repository_review.iteration_id,diagnostics,source_packet:{...packet,files,
+      owner_principal_id:inspectorProps.ownerPrincipalId,owner_session_id:inspectorProps.ownerSessionId,workflow_run_id:status.job_id}};
+    const preview={job_id:status.job_id,status:'running',revision:status.revision,recovery_action:'review_code_egress',
+      repository_review:status.repository_review,provider_contacted:false,operator_visible:true,
+      source_packet:{...packet,state:'verified',repository_ref:'repo',artifact_sha256:'e'.repeat(64),selected_files:files,omissions:[]},
+      egress:{runtime_path:'strategist_agent',effective_profile_id:'near_tee.text',effective_upstream:'near_tee',provider_plaintext_disclosure:disclosure,
+        maximum_input_bytes:65536,maximum_output_tokens:1024,
+        request_body:{model:'Qwen/Qwen3.8-27B',max_tokens:1024,messages:[{role:'user',content:JSON.stringify(envelope)}]},
+        request_body_digest:'1'.repeat(64),request_route_digest:'2'.repeat(64),egress_envelope_digest:'3'.repeat(64),diagnostics_digest:'4'.repeat(64),
+        diagnostics,redaction_version:'v1',combined_input_bytes:100,original_deadline_at:'2099-01-01T00:00:00Z',remaining_inference_calls:3,remaining_cost_microusd:0}};
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(response(status)).mockResolvedValueOnce(response(preview)));
+    render(<RepoRepairInspector {...inspectorProps} jobId='repository:source-test'/>);
+    fireEvent.click(await screen.findByText('Inspect exact source and diagnostics'));
+    if(disclosure){
+      expect(await screen.findByRole('note')).toHaveTextContent(disclosure);
+      expect(screen.getByText("Allow this iteration's source and diagnostics")).toBeInTheDocument();
+    }else{
+      expect(await screen.findByRole('alert')).toHaveTextContent('preview is unavailable or stale');
+      expect(screen.queryByText("Allow this iteration's source and diagnostics")).not.toBeInTheDocument();
+    }
+  });
   it('clears current Source metadata during operator rotation before late replies',async()=>{
     const fetch=vi.fn().mockResolvedValueOnce(response(repositorySourceStatus())).mockImplementationOnce(()=>new Promise(()=>undefined));vi.stubGlobal('fetch',fetch);
     const view=render(<RepoRepairInspector {...inspectorProps} jobId='repository:source-test'/>);

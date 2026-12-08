@@ -181,6 +181,34 @@ async def test_concurrent_captures_under_database_and_vault_contention_keep_thei
     await boundary.http.aclose()
 
 
+@pytest.mark.parametrize("cause,logged", [
+    ("rows", "could not read the secret rows"),
+    ("key", "found no usable vault key"),
+    ("cipher", "could not decrypt a stored secret"),
+])
+async def test_unavailable_redaction_withholds_the_text_and_logs_its_cause(
+        async_db, setup_workspace, monkeypatch, caplog, cause, logged):
+    """Each cause of the placeholder is told apart in the log, which never holds the text or a secret (#1128)."""
+    from cryptography.fernet import Fernet
+    from config.settings import settings
+    from src.vault.redaction import redact_secrets_in_text_readonly
+    from src.vault.repository import vault_repository
+    await vault_repository.store("cause-secret", "cause-secret-value")
+    caplog.clear()
+    async with async_db() as db:
+        if cause == "rows":
+            async def unreadable(*_args, **_kwargs):
+                raise RuntimeError("storage fault")
+            monkeypatch.setattr(db, "execute", unreadable)
+        else:
+            monkeypatch.setattr(settings, "vault_encryption_key",
+                                "not-a-key" if cause == "key" else Fernet.generate_key().decode())
+        assert await redact_secrets_in_text_readonly(db, "private captured text") == "[redaction unavailable]"
+    [record] = [item for item in caplog.records if item.name == "src.vault.redaction"]
+    assert logged in record.getMessage()
+    assert "private captured text" not in caplog.text and "cause-secret-value" not in caplog.text
+
+
 async def test_captured_origin_tampering_and_missing_source_deny_before_private_input(client, async_db, setup_workspace, monkeypatch):
     adapter, boundary, chosen, service = await selected_pair(client, monkeypatch)
     response = await client.post("/api/telegram/updates", json={"update_id": 31, "message": {

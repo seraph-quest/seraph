@@ -417,7 +417,7 @@ async def revoke(request, body):
             # The owner refused this key, so only the files were handled; repeating it would not help the credential.
             return {'status':'partial_failure','local_state':'blocked_cleanup','local_fence_confirmed':True,
                 'stored_results_remaining':'unknown' if left is None else left,
-                'external_revocation':'not_confirmed','recovery_action':'credential_cleanup_needs_original_request',
+                'external_revocation':'not_confirmed','recovery_action':'remove_access_at_provider',
                 'grant_id':body.grant_id,'readback':readback,'no_learning':True}
         current=next((g for g in readback['grants'] if g['grant_id']==body.grant_id),None)
         return {'status':'partial_failure','local_state':current['state'] if current else 'unconfirmed',

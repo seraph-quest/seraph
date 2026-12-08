@@ -120,7 +120,7 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
         // The exact request may be repeated, and after a reload a new one works too.
         const left = result.stored_results_remaining;
         const files = left === 0 ? "Its stored results are deleted." : `${typeof left === "number" ? `${left} stored result${left === 1 ? "" : "s"} could not be deleted` : "Seraph could not check whether stored results remain"}. Press Delete stored results to try again.`;
-        setStatus(`Disconnected. ${files}${result.local_state === "blocked_cleanup" ? " Its saved credential may still be stored: that cleanup failed and only the original disconnect request can finish it." : ""}`);
+        setStatus(`Disconnected. ${files}${result.local_state === "blocked_cleanup" ? " Its saved credential may still be stored, because that cleanup failed. Remove Seraph's access in your Google account to make it useless." : ""}`);
         setPending(null);
       } else if (result.status === "partial_failure") {
         setStatus(`Local state: ${result.local_state}. External cleanup is unconfirmed. Retry this exact request and read adapter metadata.`);

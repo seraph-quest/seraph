@@ -85,6 +85,10 @@ rest of its changes.
   to start a new run. Settings shows whether drafts run on Cordis or the
   legacy path. Drafts and scheduled guardian work now refuse to run on a Cordis
   build that boot did not record.
+- **Selected-meeting procedures start again**
+  ([#1144](https://github.com/seraph-quest/seraph/issues/1144)). Their stored
+  parameters held two empty fields that the dispatcher then rejected, so no such
+  run could start.
 - **An old repair consent that names no exact NEAR request says so**
   ([#1195](https://github.com/seraph-quest/seraph/issues/1195)), and says to
   create a new repair task, instead of reporting a key conflict.

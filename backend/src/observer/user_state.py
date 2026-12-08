@@ -5,6 +5,8 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+from src.utils.clock import get_clock
+
 logger = logging.getLogger(__name__)
 
 # Apps that indicate focused/deep work when in the foreground
@@ -104,7 +106,7 @@ class UserStateMachine:
 
         # 4. Away — no interaction for 30+ minutes
         if last_interaction:
-            delta = datetime.now(timezone.utc) - last_interaction
+            delta = get_clock().now(timezone.utc) - last_interaction
             if delta > timedelta(minutes=30):
                 return UserState.away
 

@@ -170,6 +170,7 @@ CLOCK_SEAM_MODULES = (
     "observer/salience.py",
     "observer/sources/calendar_source.py",
     "observer/sources/time_source.py",
+    "observer/user_state.py",
     "runtime_plugins/bridge.py",
     "runtime_plugins/composition.py",
     "runtime_plugins/lifecycle.py",

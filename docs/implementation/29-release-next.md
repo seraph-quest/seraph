@@ -166,7 +166,8 @@ rest of its changes.
   24 hours start again when focus ends.
 - **Held messages no longer go out while you are away.** After 30 idle minutes
   Seraph switched back and forth between "away" and "free", so held messages could
-  be sent at night. You now stay away until you write to Seraph, change the
-  interruption mode or use the computer the desktop daemon runs on. A restart or the
-  end of a calendar event does not count as coming back. The daemon now also reports
+  be sent at night. You now stay away until you write in the cockpit, decide
+  an approval, change a goal or a mode there, or use the computer the desktop daemon
+  runs on. A restart, the end of a calendar event or a Telegram message does not count
+  as coming back. Held messages do not expire while you are away. The daemon now also reports
   that you are there when you stay in one window or return to it; restart it to get this.

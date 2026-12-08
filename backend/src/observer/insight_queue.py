@@ -9,12 +9,12 @@ from sqlmodel import select
 from src.db.engine import commit_or_defer, get_session
 from src.conversation.identity import ConversationIdentityError
 from src.db.models import Goal, QueuedInsight
-from src.observer.user_state import InterruptionMode
+from src.observer.user_state import InterruptionMode, UserState
 from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
-# Insights older than this are expired and cleaned up, except while focus mode holds them
+# Insights older than this are expired and cleaned up, except in focus mode or while the user is away
 EXPIRY_HOURS = 24
 PEEK_ALL_LIMIT = 100
 _EXPIRY_FROM = func.coalesce(QueuedInsight.expiry_from, QueuedInsight.created_at)
@@ -23,8 +23,13 @@ _EXPIRY_FROM = func.coalesce(QueuedInsight.expiry_from, QueuedInsight.created_at
 def _cutoff_time() -> datetime:
     from src.observer.manager import context_manager
 
-    if context_manager.get_context().interruption_mode == InterruptionMode.focus.value:
+    context = context_manager.get_context()
+    if context.interruption_mode == InterruptionMode.focus.value or context.user_state == UserState.away.value:
         return datetime.min.replace(tzinfo=timezone.utc)
+    return _expired_before()
+
+
+def _expired_before() -> datetime:
     return get_clock().now(timezone.utc) - timedelta(hours=EXPIRY_HOURS)
 
 
@@ -233,10 +238,17 @@ class InsightQueue:
         logger.info("Deleted %d queued insight(s)", len(rows))
         return len(rows)
 
-    async def restart_expiry(self) -> None:
-        """Count the expiry of every queued item from now: focus held them, and it is about to end."""
+    async def restart_expiry(self, *, only_expired: bool = False) -> None:
+        """Count the expiry of the queued items from now: what held them is about to end.
+
+        The end of focus restarts all of them. The end of an absence, which can come several times a
+        day, restarts only those that expired during it, so the others still expire in time.
+        """
+        statement = update(QueuedInsight).values(expiry_from=get_clock().now(timezone.utc))
+        if only_expired:
+            statement = statement.where(_EXPIRY_FROM <= _expired_before())
         async with get_session() as db:
-            await db.execute(update(QueuedInsight).values(expiry_from=get_clock().now(timezone.utc)))
+            await db.execute(statement.execution_options(synchronize_session=False))
 
     async def count(self) -> int:
         """Count non-expired items."""

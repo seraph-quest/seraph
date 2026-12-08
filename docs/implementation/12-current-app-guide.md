@@ -2198,13 +2198,18 @@ The queue's 24-hour expiry pauses in focus and starts again when focus ends.
 
 **Away and back.** `derive_state` returns `away` once the last activity is more
 than 30 minutes old, and when a blocked state ends with no known activity. Only
-activity ends `away`: a REST or WebSocket chat message, a change of the
-interruption mode, or a daemon post with an `active_window`, which the daemon sends
-only after recent input. A refresh, a connection, a post with only screen text or
+activity ends `away`: a REST or WebSocket chat message, an approval decision, a
+created, changed or deleted goal, a change of the interruption, tool, MCP or approval
+mode, or a daemon post with an `active_window`. The daemon sends one only after recent
+input; if it cannot check for input it adds `user_present: false`, and the post does
+not count. A refresh, a connection, a post with only screen text or
 the end of a calendar event is not activity. A start sets `away`, so messages left
 from the last run wait for the first activity. The daemon repeats an unchanged
-window once per `--idle-timeout` while there is input, and not when its idle check
-fails. Scheduled messages and urgent ones (urgency 5) skip this gate.
+window once per `--idle-timeout`, and at least every 10 minutes, while there is
+input. An IDE in front means `deep_work` only until the user is idle for 30 minutes.
+The queue's expiry also pauses while `away`; when that ends, the messages that expired
+meanwhile get another 24 hours. Scheduled messages, urgent ones (urgency 5) and those
+for which learned feedback prefers native delivery skip this gate.
 
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail
 watches and the `calendar_scan` job) are by design not adapters of

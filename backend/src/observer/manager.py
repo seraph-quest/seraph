@@ -402,6 +402,16 @@ class ContextManager:
                     active_window=shared.active_window,
                 )
 
+                if scope_key is None and old.user_state == UserState.away.value != new_user_state:
+                    # While the state is still away, so no reader drops what expired during the absence.
+                    try:
+                        from src.observer.insight_queue import insight_queue
+
+                        await insight_queue.restart_expiry(only_expired=True)
+                    except Exception:
+                        logger.warning("Held messages could not be renewed; trying again later", exc_info=True)
+                        new_user_state = UserState.away
+
                 # Check for daily budget reset
                 shared.attention_budget_remaining, shared.attention_budget_last_reset = self._maybe_reset_budget(
                     shared.interruption_mode, shared.attention_budget_remaining, shared.attention_budget_last_reset,
@@ -658,17 +668,21 @@ class ContextManager:
         """Stamp the current time as last user interaction."""
         self._context.last_interaction = get_clock().now(timezone.utc)
 
-    def update_screen_context(self, active_window: str | None, screen_context: str | None) -> None:
+    def update_screen_context(
+        self, active_window: str | None, screen_context: str | None, *, user_present: bool = True,
+    ) -> None:
         """Update screen context from native daemon POST.
 
         Supports partial updates — only overwrites fields that are non-None,
         so the window loop and OCR loop don't clobber each other's data.
         Records timestamp for daemon heartbeat tracking. The daemon sends a window only
-        after recent input, so a window shows that the user is at the desktop.
+        after recent input, so a window shows that the user is at the desktop, unless the
+        daemon could not check for input and says so (``user_present=False``).
         """
         if active_window is not None:
             self._context.active_window = active_window
-            self._last_desktop_input = get_clock().now(timezone.utc)
+            if user_present:
+                self._last_desktop_input = get_clock().now(timezone.utc)
         if screen_context is not None:
             self._context.screen_context = screen_context
         self._context.last_daemon_post = get_clock().time()

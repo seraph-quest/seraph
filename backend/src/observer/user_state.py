@@ -96,7 +96,7 @@ class UserStateMachine:
         Priority order:
         1. Calendar focus block (event contains "focus" or "deep work")
         2. In meeting (any current calendar event)
-        2.5 Deep work (an IDE or terminal is in front)
+        2.5 Deep work (an IDE or terminal is in front, and the user has not left it idle)
         3. Away (no activity for 30+ minutes, or a blocked state ended and none is known)
         4. Transition detection (previous was blocked, the user is active)
         5. Winding down (evening hours)
@@ -113,12 +113,13 @@ class UserStateMachine:
             return UserState.in_meeting
 
         # 2.5 Active window — IDE/terminal detected → deep work (if no calendar event)
-        if is_deep_work_window(active_window):
+        idle = last_interaction is not None and not is_recent_activity(last_interaction)
+        if is_deep_work_window(active_window) and not idle:
             return UserState.deep_work
 
         # 3. Away — before the transition, so that a blocked state never ends without the user
         was_blocked = previous_state in {s.value for s in _BLOCKED_STATES}
-        if not is_recent_activity(last_interaction) and (was_blocked or last_interaction is not None):
+        if idle or (was_blocked and last_interaction is None):
             return UserState.away
 
         # 4. Transition detection — previous state was blocked, now cleared

@@ -1752,6 +1752,7 @@ async def set_tool_policy_mode(body: ToolPolicyModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_tool_policy_mode(body.mode)
 
     async with get_db() as db:
@@ -1795,6 +1796,7 @@ async def set_mcp_policy_mode(body: McpPolicyModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_mcp_policy_mode(body.mode)
 
     async with get_db() as db:
@@ -1822,6 +1824,7 @@ async def set_approval_mode(body: ApprovalModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_approval_mode(body.mode)
 
     async with get_db() as db:

@@ -33,6 +33,7 @@ from src.memory.control import (
     record_strategy_delta_proposal,
     update_strategy_delta,
 )
+from src.observer.manager import context_manager
 from src.goals.repository import (
     GoalOwnershipConflict,
     GoalRevisionConflict,
@@ -633,6 +634,7 @@ async def get_goal_dashboard(request: Request):
 async def create_goal(body: GoalCreate, request: Request):
     """Create a new goal."""
     operator = _require_authenticated_operator(request)
+    context_manager.update_last_interaction()
     if body.parent_id:
         parent = await goal_repository.get(body.parent_id)
         if parent is None:
@@ -695,6 +697,7 @@ async def create_goal(body: GoalCreate, request: Request):
 async def update_goal(goal_id: str, body: GoalUpdate, request: Request):
     """Update a goal."""
     operator = _require_authenticated_operator(request)
+    context_manager.update_last_interaction()
     current = await goal_repository.get(goal_id)
     if current is None:
         raise HTTPException(status_code=404, detail="Goal not found")
@@ -1246,6 +1249,7 @@ async def delete_goal(
 ):
     """Delete a goal and its descendants."""
     operator = _require_authenticated_operator(request)
+    context_manager.update_last_interaction()
     goal = await goal_repository.get(goal_id)
     if goal is None:
         raise HTTPException(status_code=404, detail="Goal not found")

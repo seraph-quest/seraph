@@ -8,12 +8,14 @@ NEAR gateway is scripted, so nothing leaves the process.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import patch
 
 from config.settings import settings
 from tests.cordis_agent_loop import call, final, tools
 from tests.cordis_research import needs_cordis
+from tests.support.db import park_query_until_cancelled
 from tests.test_cordis_agent_loop_chat import ORIGIN, chat_env, shape, ws_turn
 from tests.test_research_native_vertical import real_auth  # noqa: F401
 
@@ -106,6 +108,28 @@ def test_ws_child_approval_pauses_the_parent_and_the_resume_runs_the_write_once(
     assert cordis[6] == [("blocked", "approval_required"), ("succeeded", None)]
     assert sorted(cordis[7]) == [("file_worker", "no_effect"), ("file_worker", "succeeded")]
     assert cordis[8] == [("blocked", [("write_file", "no_effect")]), ("succeeded", [("write_file", "succeeded")])]
+
+
+def test_ws_close_during_the_session_recheck_leaves_the_database_writable(tmp_path, monkeypatch, real_auth):  # noqa: F811
+    """#1361: the socket's periodic session recheck was cancelled mid-query by the close, and
+    its connection kept a lock that failed the approval and the resumed turn."""
+    import src.db.engine as db_engine
+
+    def recheck(statement):
+        task = asyncio.current_task()
+        return ("operator_sessions" in statement and statement.startswith("SELECT")
+                and getattr(task.get_coro(), "__name__", "") == "watch_operator_session")
+    task = {"task": "Write ship it into plan.txt."}
+    write = {"file_path": "plan.txt", "content": "ship it"}
+    script = [tools(call("file_worker", task)), tools(call("write_file", write))]
+    with chat_env(tmp_path, monkeypatch, script, loop="cordis") as env:
+        _delegating(env, monkeypatch, "cordis")
+        with patch("src.tools.approval.get_tool_approval_behavior", return_value="always"), \
+             park_query_until_cancelled(db_engine.engine, recheck) as query:
+            pause = ws_turn(env, "write ship it into plan.txt", before_close=query.parked.wait_blocking)[-1]
+            assert pause["type"] == "approval_required" and query.cancelled.is_set()
+            approved = env.client.post(f"/api/approvals/{pause['approval_id']}/approve", headers=ORIGIN)
+            assert approved.status_code == 200, approved.text
 
 
 def test_delegation_without_a_cordis_delegation_owner_fails_closed_visibly(tmp_path, monkeypatch, real_auth):  # noqa: F811

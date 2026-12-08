@@ -54,6 +54,8 @@ function projection(overrides: Record<string, unknown> = {}) {
   };
 }
 
+const DISCLOSURE = "Sent to NEAR AI (TEE-hosted per NEAR catalog). The NEAR gateway receives this exact source and these diagnostics as plaintext; attestation is not verified by Seraph; no end-to-end encryption.";
+
 const inspectorProps = {
   ownerPrincipalId: "operator:single",
   ownerSessionId: "session-1",
@@ -67,7 +69,7 @@ function sourcePreviewPayload(text = "VALUE = 1", overrides: Record<string, unkn
     status: "paused",
     recovery_action: "review_code_egress",
     source_packet: { ...packet, selected_files: [{ path: "src/app.py", size_bytes: text.length, sha256: "1".repeat(64), text }], omissions: [] },
-    egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
+    egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
     provider_contacted: false,
     operator_visible: true,
     ...overrides,
@@ -284,12 +286,12 @@ describe("RepoRepairInspector", () => {
         status: "paused",
         recovery_action: "review_code_egress",
         source_packet: { ...packet, selected_files: [{ path: "src/app.py", size_bytes: "VALUE = 1".length, sha256: "1".repeat(64), text: "VALUE = 1" }], omissions: [] },
-        egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
+        egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
         provider_contacted: false,
         operator_visible: true,
       }))
       .mockResolvedValueOnce(response({ job_id: "job-1", status: "running", consent_id: "consent-1", consent_revision: 1, expires_at: "2030-01-01T00:00:00Z", recovery_action: "dispatcher_will_resume_same_root", operator_visible: true }))
-      .mockResolvedValueOnce(response({ ...projection(), status: "running", egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" } }));
+      .mockResolvedValueOnce(response({ ...projection(), status: "running", egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" } }));
 
     render(<RepoRepairInspector {...inspectorProps} jobId="job-1" />);
     expect(await screen.findByText(/Private source stays local/)).toBeInTheDocument();
@@ -297,12 +299,34 @@ describe("RepoRepairInspector", () => {
     fireEvent.click(screen.getByRole("button", { name: "Inspect selected source" }));
     expect(await screen.findByText("VALUE = 1")).toBeInTheDocument();
     expect(screen.getByText(/provider contact not recorded\./i)).toBeInTheDocument();
+    // #1195: the model and the server's plaintext disclosure are visible before the consent.
+    expect(screen.getByText(/Model: Qwen\/Qwen3\.8-27B · near_tee\.text via near_tee/)).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent(DISCLOSURE);
     fireEvent.click(screen.getByRole("button", { name: "Allow exact source packet" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/workflows/repo-repair/job-1/code-egress-consent"),
       expect.objectContaining({ method: "POST", body: expect.stringContaining('"acknowledged_selected_source":true') }),
     ));
+    const consent = fetchMock.mock.calls.find(([url]) => String(url).includes("code-egress-consent"));
+    expect(JSON.parse(String(consent?.[1]?.body))).toMatchObject({ expected_model_id: "Qwen/Qwen3.8-27B" });
     expect(await screen.findByText(/same durable root/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["no disclosure", { provider_plaintext_disclosure: null }, /source preview did not match/, false],
+    ["no model", { effective_model_id: null }, /NEAR TEE text model is not available/, true],
+  ])("never consents to a NEAR preview with %s (#1195)", async (_name, change, message, previewed) => {
+    const preview = sourcePreviewPayload();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(projection()))
+      .mockResolvedValueOnce(response({ ...preview, egress: { ...preview.egress, ...change } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<RepoRepairInspector {...inspectorProps} jobId="job-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect selected source" }));
+    if (previewed) fireEvent.click(await screen.findByRole("button", { name: "Allow exact source packet" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    if (!previewed) expect(screen.queryByRole("button", { name: "Allow exact source packet" })).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("shows exact approval navigation and readback recovery without exposing content", async () => {
@@ -310,7 +334,7 @@ describe("RepoRepairInspector", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response(projection({
       status: "awaiting_approval",
       source_packet: null,
-      egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" },
+      egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" },
       proposal: { proposal_id: "proposal-1", status: "awaiting_approval", revision: 2, base_snapshot_digest: "a".repeat(64), source_digest: "b".repeat(64), model_profile_id: "near_tee.text", patch_sha256: "c".repeat(64), approval_id: "approval-1", expires_at: "2030-01-01T00:00:00Z", safe_metadata: {} },
       approval: { approval_id: "approval-1", status: "pending", tool_name: "engineering.repo-repair.v1", action: "repo_repair.resolve", expires_at: "2030-01-01T00:00:00Z" },
       recovery_action: "review_repo_repair_proposal",
@@ -348,7 +372,7 @@ describe("RepoRepairInspector", () => {
       local_host_execution_required: true,
       preparation_ready: true,
       execution_ready: false,
-      egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" },
+      egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" },
       proposal: { proposal_id: "proposal-1", status: "awaiting_approval", revision: 2, base_snapshot_digest: "a".repeat(64), source_digest: "b".repeat(64), model_profile_id: "near_tee.text", patch_sha256: "c".repeat(64), approval_id: "approval-1", expires_at: "2030-01-01T00:00:00Z", safe_metadata: {} },
       approval: { approval_id: "approval-1", status: "pending", tool_name: "engineering.repo-repair.v1", action: "repo_repair.resolve", expires_at: "2030-01-01T00:00:00Z" },
       recovery_action: "review_repo_repair_proposal",
@@ -491,7 +515,7 @@ describe("RepoRepairInspector", () => {
       status: "paused",
       recovery_action: "review_code_egress",
       source_packet: { ...packet, selected_files: [{ path: "src/app.py", size_bytes: 12, sha256: "1".repeat(64), text: "STALE PRIVATE SOURCE" }], omissions: [] },
-      egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
+      egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
       provider_contacted: false,
       operator_visible: true,
     }));
@@ -664,7 +688,7 @@ describe("RepoRepairInspector", () => {
       .mockResolvedValueOnce(response(projection()))
       .mockResolvedValueOnce(response(sourcePreviewPayload()))
       .mockResolvedValueOnce(response(consentReceipt()))
-      .mockResolvedValueOnce(response(projection({ status: "running", egress: { consent_id: "other-consent", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" } })));
+      .mockResolvedValueOnce(response(projection({ status: "running", egress: { consent_id: "other-consent", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" } })));
     render(<RepoRepairInspector {...inspectorProps} jobId="job-1" />);
     await screen.findByText(/Private source stays local/);
     fireEvent.click(screen.getByRole("button", { name: "Inspect selected source" }));
@@ -697,7 +721,7 @@ describe("RepoRepairInspector", () => {
       status: "paused",
       recovery_action: "review_code_egress",
       source_packet: { ...packet, selected_files: [{ path: "src/app.py", size_bytes: "VALUE = 1".length, sha256: "1".repeat(64), text: "VALUE = 1" }], omissions: [] },
-      egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
+      egress: { runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: null },
       provider_contacted: false,
       operator_visible: true,
     };
@@ -717,7 +741,7 @@ describe("RepoRepairInspector", () => {
       .mockResolvedValueOnce(response(projection()))
       .mockResolvedValueOnce(response(source))
       .mockResolvedValueOnce(response({ job_id: "job-1", status: "running", consent_id: "consent-1", consent_revision: 1, expires_at: "2030-01-01T00:00:00Z", recovery_action: "dispatcher_will_resume_same_root", operator_visible: true }))
-      .mockResolvedValueOnce(response(projection({ status: "running", egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" } })));
+      .mockResolvedValueOnce(response(projection({ status: "running", egress: { consent_id: "consent-1", revision: 1, runtime_path: "strategist_agent", effective_profile_id: "near_tee.text", effective_upstream: "near_tee", effective_model_id: "Qwen/Qwen3.8-27B", provider_plaintext_disclosure: DISCLOSURE, maximum_input_bytes: 65536, maximum_output_tokens: 4096, expires_at: "2030-01-01T00:00:00Z", state: "active" } })));
     render(<RepoRepairInspector {...inspectorProps} jobId="job-1" />);
     await screen.findByText(/Private source stays local/);
     fireEvent.click(screen.getByRole("button", { name: "Inspect selected source" }));

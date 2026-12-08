@@ -165,6 +165,7 @@ CLOCK_SEAM_MODULES = (
     "model_fabric/near_client.py",
     "model_fabric/near_tee.py",
     "model_fabric/near_tee_catalog.py",
+    "observer/insight_queue.py",
     "observer/manager.py",
     "observer/native_notification_queue.py",
     "observer/salience.py",

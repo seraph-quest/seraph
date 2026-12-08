@@ -10,6 +10,7 @@ from src.db.engine import commit_or_defer, get_session
 from src.conversation.identity import ConversationIdentityError
 from src.db.models import Goal, QueuedInsight
 from src.observer.user_state import InterruptionMode
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,7 @@ def _cutoff_time() -> datetime:
 
     if context_manager.get_context().interruption_mode == InterruptionMode.focus.value:
         return datetime.min.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) - timedelta(hours=EXPIRY_HOURS)
+    return get_clock().now(timezone.utc) - timedelta(hours=EXPIRY_HOURS)
 
 
 def _is_fresh(row: QueuedInsight, cutoff: datetime) -> bool:
@@ -141,6 +142,7 @@ class InsightQueue:
             intervention_type=intervention_type,
             urgency=urgency,
             reasoning=reasoning,
+            created_at=get_clock().now(timezone.utc),
         )
         async with get_session() as db:
             if goal_bound:
@@ -234,7 +236,7 @@ class InsightQueue:
     async def restart_expiry(self) -> None:
         """Count the expiry of every queued item from now: focus held them, and it is about to end."""
         async with get_session() as db:
-            await db.execute(update(QueuedInsight).values(expiry_from=datetime.now(timezone.utc)))
+            await db.execute(update(QueuedInsight).values(expiry_from=get_clock().now(timezone.utc)))
 
     async def count(self) -> int:
         """Count non-expired items."""

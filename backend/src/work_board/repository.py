@@ -2339,6 +2339,8 @@ class WorkBoardRepository:
                 "review_request_evidence_json": "[]",
                 "review_requested_at": None,
                 "review_expires_at": None,
+                # The binding names the ended attempt's run, which keeps it. The next attempt records its own.
+                "idempotency_binding": None,
                 "task_revision": expected + 1,
                 "updated_at": _now(),
             },

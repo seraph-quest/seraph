@@ -199,6 +199,39 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     assert management_only_status()["active"] is False
 
 
+def test_a_ledger_check_still_running_at_the_stop_ends_before_the_lease_is_released(monkeypatch):
+    """The application's shutdown, which the managed worker runs too, waits for the off-lock ledger pass (#1095)."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from src.runtime_plugins.worker import ProviderWorker
+    from src.workflows.inference_ledger import start_due_full_pass
+    from src.workspace.production import runtime_workspace_owner_held
+
+    _enable_local_mode(monkeypatch)
+    monkeypatch.setattr(settings, "seraph_management_only", CAUSE)
+    stopping, held_at_end = threading.Event(), []
+    begin_shutdown = ProviderWorker.begin_shutdown
+
+    def observed(worker):
+        begin_shutdown(worker)
+        stopping.set()
+
+    monkeypatch.setattr(ProviderWorker, "begin_shutdown", observed)
+
+    async def ledger_pass():
+        await asyncio.to_thread(stopping.wait)
+        held_at_end.append(runtime_workspace_owner_held())
+
+    _client, stack, _factory = _make_local_sync_client(monkeypatch)
+    try:
+        start_due_full_pass(SimpleNamespace(host_root="fixture-1210"),
+                            SimpleNamespace(deployment_id="fixture-1210", revision=1), ledger_pass)
+    finally:
+        stack.close()
+    assert held_at_end == [True] and not runtime_workspace_owner_held()
+
+
 @pytest.mark.asyncio
 async def test_the_retention_only_scheduler_registers_exactly_the_retention_jobs(monkeypatch):
     from src.runtime_plugins.lifecycle import RETENTION_JOBS

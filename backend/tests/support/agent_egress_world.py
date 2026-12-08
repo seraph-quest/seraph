@@ -175,6 +175,7 @@ def tcp6(address, port, interface):
         client.close()
 for label, (address, port, interface) in targets["tcp6"].items():
     out[label] = tcp6(address, port, interface)
+out["ipv6_state"] = ipv6_state("seraph0")
 print(json.dumps(out))
 """
 
@@ -217,12 +218,13 @@ def main() -> None:
     service_port, loopback_port = every_address.getsockname()[1], loopback.getsockname()[1]
 
     # The workspace comes in as WORKSPACE_DIR (set by the test for this process only).
+    from src.execution.process_isolation import IPV6_STATE_SOURCE
     from src.tools.process_tools import process_runtime_manager, process_sandbox_report
 
     report = process_sandbox_report()
     script = Path(spec["workspace"]) / "work" / "egress_probe.py"
     script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text(AGENT_SCRIPT)
+    script.write_text(IPV6_STATE_SOURCE + AGENT_SCRIPT)
     targets = {"resolver": HOST_RESOLVER, "host": HOST_ADDRESS, "tcp": {
         "public": [PUBLIC_ADDRESS, public_port],
         "host_address": [HOST_ADDRESS, service_port],

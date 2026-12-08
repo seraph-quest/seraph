@@ -485,7 +485,7 @@ async def test_reviewed_routine_second_goal_runs_through_board_dispatch_and_read
             )
         for field, value in issuance(
             connection, canonical_operator,
-            GitHubConsentRequest(acknowledged=True, duration_seconds=3600, actions=["github_issue_write"]),
+            GitHubConsentRequest(acknowledged=True, actions=["github_issue_write"]),
             snapshot.binding_digest, 1,
         ).items():
             setattr(connection, field, value)

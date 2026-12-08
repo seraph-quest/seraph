@@ -5,7 +5,7 @@ import { apiFetch } from "../../lib/api";
 type Profile = "forgejo.issue-create.v1" | "forgejo.issue-comment.v1";
 export type ForgejoFormConnection = { configured: boolean; revision: number; form_profiles_revision: number;
   reviewed_form_profile_ids: Profile[]; state: string; available: boolean; provider_login: string;
-  provider_user_id: number | null; read_consent_expires_at: string | null };
+  provider_user_id: number | null; read_consent_active: boolean };
 type Target = { profile: Profile; owner: string; repository: string; repository_id: number;
   provider_user_id: number; issue_id: number | null; issue_index: number | null; title: string; content: string;
   encoded_body_digest: string; page_digest: string };
@@ -89,7 +89,7 @@ export function ForgejoFormsPanel({ connection, goalId, goalRevision, ownerPrinc
   }, [connection?.revision, connection?.form_profiles_revision]);
   useEffect(() => { setExactAck(false); setRecoveryAck(false); }, [goalId, goalRevision, profile, owner, repository, issue, title, content]);
   const active = connection?.reviewed_form_profile_ids ?? [];
-  const readLive = !!connection?.read_consent_expires_at && Date.parse(connection.read_consent_expires_at) > Date.now();
+  const readLive = connection?.read_consent_active === true;
   const ready = !!scope && connection?.available === true && connection.state === "active" && readLive && !!goalId && !!goalRevision && !busy;
   const fields = { profile, owner, repository, content, ...(profile === "forgejo.issue-create.v1" ? { title } : { issue_index: Number(issue) }) };
   const formJob = job?.declared_authority.operation === "form-submit";

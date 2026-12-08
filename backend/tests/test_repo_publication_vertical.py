@@ -79,7 +79,7 @@ async def selected_connection(client, flow, monkeypatch):
     request = {"repository": "acme/example", "vault_key": "publication-fixture-token", "mode": "active", "expected_revision": 0}
     missing = await client.put("/api/capabilities/github/connection", json=request, headers=ORIGIN)
     assert missing.status_code == 422, missing.text
-    request["consent"] = {"acknowledged": True, "duration_seconds": 900, "actions": ["github_git_objects_write", "github_new_branch_write", "github_ready_pr_write"]}
+    request["consent"] = {"acknowledged": True, "actions": ["github_git_objects_write", "github_new_branch_write", "github_ready_pr_write"]}
     response = await client.put("/api/capabilities/github/connection", json=request, headers=ORIGIN)
     assert response.status_code == 200, response.text
     assert response.json()["consent"]["state"] == "active", response.text

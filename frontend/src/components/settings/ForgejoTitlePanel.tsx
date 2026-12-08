@@ -8,7 +8,7 @@ type Target = { owner: string; repository: string; repository_id: number; issue_
   issue_index: number; old_title: string; new_title: string; updated_at: string; timeline_digest: string };
 type Connection = ForgejoFormConnection & { configured: boolean; connection_id: string | null; revision: number; state: string;
   provider_user_id: number | null; provider_login: string; read_consent_revision: number;
-  read_consent_expires_at: string | null; available: boolean; no_learning: true };
+  read_consent_active: boolean; available: boolean; no_learning: true };
 type Job = { job_id: string; revision: number; status: string; deadline_at: string; goal_id: string;
   attempt_count: number;
   owner: { kind: string; principal_id: string }; operator_session_id: string; lease: { fencing_token: number };
@@ -40,8 +40,8 @@ function pendingValue(raw: string | null): Pending | null {
   if (value.path === "/connection" && value.method === "PUT") {
     allowed = ["vault_key", "expected_revision"]; valid = text("vault_key", 256) && integer("expected_revision", 0);
   } else if (value.path === "/connection/read-consent" && value.method === "PUT") {
-    allowed = ["expected_revision", "duration_seconds", "read_ack"];
-    valid = integer("expected_revision") && body.duration_seconds === 900 && body.read_ack === true;
+    allowed = ["expected_revision", "read_ack"];
+    valid = integer("expected_revision") && body.read_ack === true;
   } else if (value.path === "/connection/revoke" && value.method === "POST") {
     allowed = ["expected_revision"]; valid = integer("expected_revision");
   } else if (value.method === "POST" && value.path === "/jobs") {
@@ -78,6 +78,17 @@ async function request(path: string, init: RequestInit = {}, signal?: AbortSigna
   const value = await response.json();
   if (!response.ok) throw Error(value?.detail?.code ?? `Forgejo outcome unconfirmed (${response.status})`);
   return value;
+}
+
+/** A limited-time read consent saved by an older version: no longer sendable, so drop it and let the panel ask again. */
+function dropOldReadConsent(storageKey: string) {
+  const raw = sessionStorage.getItem(storageKey);
+  if (raw === null || raw.length > 8192) return;
+  let value: Partial<Pending> | null = null;
+  try { value = JSON.parse(raw) as Partial<Pending> | null; } catch { return; }
+  if (value?.path === "/connection/read-consent" && value.body && "duration_seconds" in value.body) {
+    sessionStorage.removeItem(storageKey);
+  }
 }
 
 export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
@@ -134,7 +145,7 @@ export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
     setLoadedScope(null); setConnection(null); setJob(null); setOutput(null); setPending(null); setError(null); setBusy(false);
     setGoals([]); setKeys([]); setGoalId(""); setVaultKey(""); setReadAck(false); setExactAck(false); setRecoveryAck(false);
     if (!scope) return () => abort.abort();
-    try { setPending(pendingValue(sessionStorage.getItem(scope + ".cancel-pending"))
+    try { dropOldReadConsent(scope + ".pending"); setPending(pendingValue(sessionStorage.getItem(scope + ".cancel-pending"))
       ?? pendingValue(sessionStorage.getItem(scope + ".pending"))); }
     catch (failure) { setError(String(failure)); return () => abort.abort(); }
     const timer = window.setTimeout(() => abort.abort(), 15000);
@@ -216,7 +227,7 @@ export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
     finally { if (current === generation.current) setBusy(false); }
   }
 
-  const readLive = !!connection?.read_consent_expires_at && Date.parse(connection.read_consent_expires_at) > Date.now();
+  const readLive = connection?.read_consent_active === true;
   const ready = !!scope && loadedScope === scope && connection?.available === true && readLive && !!selectedGoal && !busy && !pending;
   const prepare = (operation: string, fields: Record<string, unknown> = {}, extras = {}) => void act({ method: "POST", path: "/jobs",
     body: { operation, fields, request_key: crypto.randomUUID(), goal_id: goalId,
@@ -238,10 +249,10 @@ export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
     <label>Credential Vault key <select aria-label="Forgejo credential Vault key" value={vaultKey} onChange={event => setVaultKey(event.target.value)}><option value="">Select owned key</option>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
     <button disabled={!scope || !vaultKey || busy || !!pending} onClick={() => void act({ method: "PUT", path: "/connection", body: { vault_key: vaultKey, expected_revision: connection?.revision ?? 0 } })}>Configure fixed site</button>
     <label>Finite Goal <select aria-label="Forgejo finite Goal" value={goalId} onChange={event => setGoalId(event.target.value)}><option value="">Select active Goal</option>{goals.map(goal => <option key={goal.id} value={goal.id}>{goal.title}</option>)}</select></label>
-    <label><input aria-label="Acknowledge Forgejo finite private reads" type="checkbox" checked={readAck} onChange={event => setReadAck(event.target.checked)} />Allow backend login and fixed private reads for at most 15 minutes, capped by this Root. This grants no title mutation.</label>
-    <button disabled={!readAck || !connection?.configured || busy || !!pending} onClick={() => void act({ method: "PUT", path: "/connection/read-consent", body: { expected_revision: connection?.revision, duration_seconds: 900, read_ack: true } })}>Grant finite read consent</button>
-    <p>Read window: {connection?.read_consent_expires_at ?? "none"}</p>
-    <button disabled={!ready || !connection?.read_consent_expires_at} onClick={() => prepare("provision")}>Prepare backend session job</button>
+    <label><input aria-label="Acknowledge Forgejo private reads" type="checkbox" checked={readAck} onChange={event => setReadAck(event.target.checked)} />Allow backend login and fixed private reads for this login until you revoke them or change the connection. This grants no title mutation.</label>
+    <button disabled={!readAck || !connection?.configured || busy || !!pending} onClick={() => void act({ method: "PUT", path: "/connection/read-consent", body: { expected_revision: connection?.revision, read_ack: true } })}>Grant read consent</button>
+    <p>Read consent: {readLive ? "granted" : "none"}</p>
+    <button disabled={!ready} onClick={() => prepare("provision")}>Prepare backend session job</button>
     <label>Repository owner <input aria-label="Forgejo repository owner" value={repositoryOwner} onChange={event => setRepositoryOwner(event.target.value)} /></label>
     <label>Repository <input aria-label="Forgejo repository" value={repository} onChange={event => setRepository(event.target.value)} /></label>
     <label>Issue number <input aria-label="Forgejo issue number" value={issueIndex} onChange={event => setIssueIndex(event.target.value)} /></label>

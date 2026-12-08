@@ -40,3 +40,16 @@ rest of its changes.
   `SCREENSHOT_FOLDER_INGEST_ENABLED` or `END_OF_DAY_REPORT_ENABLED`; both
   defaults stay on. They can be removed no earlier than the release after this
   one.
+- **GitHub and Forgejo consents no longer expire, and must be given once more**
+  ([#1400](https://github.com/seraph-quest/seraph/issues/1400)). A consent given
+  before this release had a time limit, so it is not extended silently: give it
+  again in Settings. A new one lasts until you revoke it, the connection changes
+  or your login ends.
+  Scripts must stop sending `duration_seconds` with a consent request; it is
+  refused. Two other timers are gone with it:
+  - the stored, encrypted results of Gmail reads made through the plugin runtime
+    used to be deleted after 24 hours. They now stay until you revoke the read
+    consent, disconnect Gmail or the login ends (a local no-login setup has no
+    such end), so revoke or disconnect to remove them;
+  - a secret reference used to end after an hour. It now ends when the stored
+    secret changes, the conversation is deleted or the login ends.

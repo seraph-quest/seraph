@@ -92,7 +92,7 @@ async def test_actual_signed_provider_auth_vault_native_chrome_title(accounting_
         configured=await client.put("/api/capabilities/forgejo/connection",json={"vault_key":"forgejo-native-input","expected_revision":0})
         assert configured.status_code==200,configured.text
         consent=await client.put("/api/capabilities/forgejo/connection/read-consent",
-            json={"expected_revision":1,"duration_seconds":900,"read_ack":True})
+            json={"expected_revision":1,"read_ack":True})
         assert consent.status_code==200,consent.text
         common={"goal_id":goal["id"],"goal_revision":goal["revision"],"expected_revision":1}
         async def prepare(operation,**kwargs):

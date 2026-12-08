@@ -1152,6 +1152,37 @@ def test_probe_reports_missing_bwrap_and_unsupported_platforms(monkeypatch):
     assert process_isolation.probe(runtime, use_cache=False).reason == "platform_unsupported"
 
 
+@pytest.mark.parametrize("missing", [
+    ("os.pidfd_open", "signal.pidfd_send_signal"), ("os.pidfd_open",), ("signal.pidfd_send_signal",), ("os.setns",),
+])
+def test_a_python_build_without_the_needed_functions_is_a_typed_block(any_host_workspace, monkeypatch, missing):
+    """uv's managed Linux Python 3.12.8 has no memfd_create, pidfd_open or pidfd_send_signal: commands
+    stay blocked, nothing is launched, and the reason and remedy reach the report, the tool and the preflight."""
+    for module, name in ((os, "pidfd_open"), (signal, "pidfd_send_signal"), (os, "setns")):
+        monkeypatch.setattr(module, name, lambda *_args: pytest.fail("launched"), raising=False)
+    for name in missing:
+        monkeypatch.delattr(os if name.startswith("os.") else signal, name.split(".")[1])
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    monkeypatch.setattr(process_isolation, "in_container", lambda: False)
+    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(process_isolation.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    monkeypatch.setattr(process_isolation, "bwrap_flags",
+                        lambda _path: frozenset(process_isolation.REQUIRED_BWRAP_FLAGS))
+    monkeypatch.setattr(process_isolation, "openat2_available", lambda: True)
+    monkeypatch.setattr(process_isolation, "_run_probe", lambda *_a, **_k: pytest.fail("probed"))
+    posture = process_isolation.probe(process_isolation.process_runtime({}, interpreter=sys.executable),
+                                      use_cache=False)
+    assert posture.isolated is False
+    assert posture.reason == "python_build_unsupported:" + ",".join(missing)
+    monkeypatch.setattr(process_tools_module, "_sandbox_posture", lambda: posture)
+    report = process_tools_module.process_sandbox_report()
+    assert report["available"] is False and report["code"] == f"process_isolation_unavailable:{posture.reason}"
+    assert "system or python.org Python 3.12" in report["remedy"]
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:python_build_unsupported.*python.org"):
+        process_runtime_manager.run_command(command="git", args_json='["--version"]')
+    assert "system or python.org Python 3.12" in run_command.get_approval_preflight_error({})
+
+
 def test_probe_refuses_runtime_roots_that_expose_the_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(process_isolation, "in_container", lambda: False)
     monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform="linux"))

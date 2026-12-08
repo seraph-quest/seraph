@@ -74,7 +74,7 @@ async def connected(owner, fixture, monkeypatch, *, mode="active"):
     connection = await adapter.put_connection(owner_principal_id=owner.principal_id,
         owner_session_id=owner.session_id, repository=REPOSITORY, vault_key="project-source-fixture",
         mode="active", expected_revision=0,
-        consent=GitHubConsentRequest(acknowledged=True, duration_seconds=900, actions=["github_comment_write"]))
+        consent=GitHubConsentRequest(acknowledged=True, actions=["github_comment_write"]))
     if mode != "active":
         connection = await adapter.put_connection(owner_principal_id=owner.principal_id,
             owner_session_id=owner.session_id, repository=REPOSITORY, vault_key="project-source-fixture",

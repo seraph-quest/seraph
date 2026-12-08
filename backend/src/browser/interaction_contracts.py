@@ -49,7 +49,6 @@ class BrowserConnection(Strict):
     site_origin: Literal["https://codeberg.org"]
     profile_ref: Literal["forgejo.issue-create.v1", "forgejo.issue-comment.v1"]
     credential_ref: str = Field(pattern=r"^credential-binding:[a-f0-9]{64}$")
-    expiry: datetime
     read_scope: Literal["forgejo_private_read"]
     revision: int = Field(ge=1)
 

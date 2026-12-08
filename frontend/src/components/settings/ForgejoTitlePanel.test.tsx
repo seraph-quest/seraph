@@ -6,7 +6,7 @@ const id = "forgejo:" + "a".repeat(40);
 const scope = "seraph.forgejo.owner.root";
 const connection = { configured: true, connection_id: "fixed", revision: 1, state: "active",
   provider_user_id: 1, provider_login: "fixture", read_consent_revision: 1,
-  read_consent_expires_at: new Date(Date.now() + 600000).toISOString(), available: true, no_learning: true };
+  read_consent_active: true, available: true, no_learning: true };
 const job = { job_id: id, revision: 12, status: "unknown_external_effect", deadline_at: "2026-10-04T01:00:00Z",
   attempt_count: 1,
   goal_id: "goal", owner: { kind: "user", principal_id: "owner" }, operator_session_id: "root", lease: { fencing_token: 1 },
@@ -41,16 +41,16 @@ describe("fixed Forgejo title controls", () => {
       expect(screen.getByText(/Connection: active/)).toBeTruthy();
       expect(screen.getByRole("option", { name: "Finite title" })).toBeTruthy();
       expect(screen.getByRole("option", { name: "owned-input" })).toBeTruthy();
-      expect((screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(false);
     });
-    expect(screen.getByRole("button", { name: "Grant finite read consent" }).hasAttribute("disabled")).toBe(true);
-    fireEvent.click(screen.getByLabelText("Acknowledge Forgejo finite private reads"));
+    expect(screen.getByRole("button", { name: "Grant read consent" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByLabelText("Acknowledge Forgejo private reads"));
     await waitFor(() => {
-      expect((screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement).checked).toBe(true);
-      expect(screen.getByRole("button", { name: "Grant finite read consent" }).hasAttribute("disabled")).toBe(false);
+      expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(true);
+      expect(screen.getByRole("button", { name: "Grant read consent" }).hasAttribute("disabled")).toBe(false);
     });
     view.rerender(<ForgejoTitlePanel ownerPrincipalId="owner" ownerSessionId="other" />);
-    await waitFor(() => expect((screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement).checked).toBe(false));
+    await waitFor(() => expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(false));
     expect(fetch.mock.calls.every(([, init]) => !(init as RequestInit | undefined)?.method)).toBe(true);
   });
   it("keeps a read acknowledgment given right after metadata renders, before passive effects run", async () => {
@@ -59,7 +59,7 @@ describe("fixed Forgejo title controls", () => {
     // keyed on the new connection revision used to run later and erase it.
     let clicked = false;
     const observer = new MutationObserver(() => {
-      const ack = screen.queryByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement | null;
+      const ack = screen.queryByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement | null;
       if (!clicked && ack && screen.queryByText(/Connection: active/)) { clicked = true; fireEvent.click(ack); }
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -67,13 +67,13 @@ describe("fixed Forgejo title controls", () => {
     await waitFor(() => expect(clicked).toBe(true));
     observer.disconnect();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect((screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement).checked).toBe(true);
-    expect(screen.getByRole("button", { name: "Grant finite read consent" }).hasAttribute("disabled")).toBe(false);
+    expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole("button", { name: "Grant read consent" }).hasAttribute("disabled")).toBe(false);
   });
   it("does not restore an acknowledgment when the authority returns to an earlier value", async () => {
     const fetch = vi.fn((url: unknown, _init?: RequestInit) => response(metadata(url))); vi.stubGlobal("fetch", fetch);
     render(<ForgejoTitlePanel ownerPrincipalId="owner" ownerSessionId="root" />);
-    const ack = () => screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement;
+    const ack = () => screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement;
     await waitFor(() => {
       expect(screen.getByText(/Connection: active/)).toBeTruthy();
       expect(screen.getByRole("option", { name: "Finite title" })).toBeTruthy();
@@ -87,7 +87,7 @@ describe("fixed Forgejo title controls", () => {
     fireEvent.change(screen.getByLabelText("Forgejo finite Goal"), { target: { value: "" } });
     await waitFor(() => expect((screen.getByLabelText("Forgejo finite Goal") as HTMLSelectElement).value).toBe(""));
     expect(ack().checked).toBe(false);
-    expect(screen.getByRole("button", { name: "Grant finite read consent" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Grant read consent" }).hasAttribute("disabled")).toBe(true);
   });
   it("rejects a genuine canonical-shaped job whose owner differs from the current Root", async () => {
     sessionStorage.setItem(scope + ".job", id);
@@ -131,16 +131,16 @@ describe("fixed Forgejo title controls", () => {
       expect(screen.getByText(/Connection: active/)).toBeTruthy();
       expect(screen.getByRole("option", { name: "Finite title" })).toBeTruthy();
       expect(screen.getByRole("option", { name: "owned-input" })).toBeTruthy();
-      expect((screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(false);
     });
-    fireEvent.click(screen.getByLabelText("Acknowledge Forgejo finite private reads"));
+    fireEvent.click(screen.getByLabelText("Acknowledge Forgejo private reads"));
     await waitFor(() => {
-      expect((screen.getByLabelText("Acknowledge Forgejo finite private reads") as HTMLInputElement).checked).toBe(true);
-      expect(screen.getByRole("button", { name: "Grant finite read consent" }).hasAttribute("disabled")).toBe(false);
+      expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(true);
+      expect(screen.getByRole("button", { name: "Grant read consent" }).hasAttribute("disabled")).toBe(false);
     });
-    fireEvent.click(screen.getByRole("button", { name: "Grant finite read consent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Grant read consent" }));
     await screen.findByRole("button", { name: "Retry exact retained request" });
-    expect(JSON.parse(bodies[0])).toEqual({ expected_revision: 1, duration_seconds: 900, read_ack: true });
+    expect(JSON.parse(bodies[0])).toEqual({ expected_revision: 1, read_ack: true });
     view.unmount(); render(<ForgejoTitlePanel ownerPrincipalId="owner" ownerSessionId="root" />);
     await screen.findByText(/Connection: active/);
     expect(bodies).toHaveLength(1);
@@ -149,7 +149,7 @@ describe("fixed Forgejo title controls", () => {
     expect(bodies[1]).toBe(bodies[0]);
     await waitFor(() => expect(sessionStorage.getItem(scope + ".pending")).toBeNull());
   });
-  it.each([JSON.stringify({ method: "PUT", path: "/connection/read-consent", body: { expected_revision: 1, duration_seconds: 900, read_ack: 1 } }), "x".repeat(8193)])(
+  it.each([JSON.stringify({ method: "PUT", path: "/connection/read-consent", body: { expected_revision: 1, read_ack: 1 } }), "x".repeat(8193)])(
     "rejects corrupted or unbounded retained requests before parsing or contacting", async raw => {
       sessionStorage.setItem(scope + ".pending", raw);
       const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
@@ -157,6 +157,18 @@ describe("fixed Forgejo title controls", () => {
       await screen.findByRole("alert"); expect(fetch).not.toHaveBeenCalled();
       expect(screen.queryByRole("button", { name: "Retry exact retained request" })).toBeNull();
     });
+  it("drops a limited-time consent saved by an older version and asks again", async () => {
+    sessionStorage.setItem(scope + ".pending", JSON.stringify({ method: "PUT", path: "/connection/read-consent",
+      body: { expected_revision: 1, read_ack: true, duration_seconds: 3600 } }));
+    const fetch = vi.fn((url: unknown, _init?: RequestInit) => response(metadata(url))); vi.stubGlobal("fetch", fetch);
+    render(<ForgejoTitlePanel ownerPrincipalId="owner" ownerSessionId="root" />);
+    await screen.findByText(/Connection: active/);
+    expect(sessionStorage.getItem(scope + ".pending")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry exact retained request" })).toBeNull();
+    expect((screen.getByLabelText("Acknowledge Forgejo private reads") as HTMLInputElement).checked).toBe(false);
+    expect(fetch.mock.calls.every(([, init]) => init?.method === undefined)).toBe(true);
+  });
   it("shows exact immutable numeric preview and title before creating its separately approved job", async () => {
     sessionStorage.setItem(scope + ".job", id);
     const target = { owner: "fixture", repository: "owned", repository_id: 9, issue_id: 21, issue_index: 3,
@@ -217,7 +229,7 @@ describe("fixed Forgejo title controls", () => {
   it("clears the fetched private output when the connection is revoked", async () => {
     sessionStorage.setItem(scope + ".job", id);
     const fetch = vi.fn((url: unknown, init?: RequestInit) => response(String(url).endsWith("/revoke") && init?.method === "POST"
-      ? { ...connection, revision: 2, state: "revoked", read_consent_revision: 2, read_consent_expires_at: null }
+      ? { ...connection, revision: 2, state: "revoked", read_consent_revision: 2, read_consent_active: false }
       : String(url).endsWith("/output") ? { observation_only: true, observed_current_title: "Private observed title", no_learning: true }
       : String(url).includes("/jobs/") ? { ...job, status: "succeeded", declared_authority: { operation: "observe" } } : metadata(url)));
     vi.stubGlobal("fetch", fetch);

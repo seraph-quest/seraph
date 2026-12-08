@@ -2380,7 +2380,10 @@ container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
 Ubuntu's AppArmor user-namespace restriction; the remedy names the
 `bwrap-userns-restrict` profile), `openat2_unavailable`, `probe_failed`,
-`probe_mismatch` and `runtime_root_unsafe`. The backend logs the macOS,
+`probe_mismatch`, `runtime_root_unsafe` and `python_build_unsupported` (the
+Python build lacks functions the sandbox needs, as some uv-managed Linux
+builds do; rebuild `backend/.venv` with a system or python.org Python 3.12).
+The backend logs the macOS,
 Windows and container cases once at startup. A launch is also blocked with
 `workspace_view_unsafe:<reason>` when:
 - a top-level symlink points outside the workspace;
@@ -4472,7 +4475,11 @@ cp env.prod.example .env.prod   # once; then set the paths, auth hash and origin
   owner lease), and while `frontend/.env*` files other than `*.example` exist,
   since Vite would build their values into the cockpit. It installs into this checkout's `backend/.venv` without dev
   dependencies, so use a separate checkout for production rather than a
-  development one.
+  development one. On Linux, create that environment with a system or
+  python.org Python 3.12 first
+  (`uv venv --python-preference only-system --python 3.12 backend/.venv`);
+  `host build` then keeps it. Some Python builds that uv downloads lack
+  functions the agent-command sandbox needs (`python_build_unsupported`).
 - **One process.** uvicorn with `src.app:create_app` on `127.0.0.1` and
   `PROD_HOST_BACKEND_PORT` (default 8003): one worker, no reload,
   `--proxy-headers --forwarded-allow-ips 127.0.0.1,::1`. The address is not

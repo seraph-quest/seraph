@@ -26,6 +26,8 @@ AI assistant backend powered by FastAPI, smolagents, and LiteLLM-compatible prov
 2. Install dependencies:
    ```bash
    cd backend
+   # On Linux first: a system or python.org Python 3.12 (see the root README)
+   # uv venv --python-preference only-system --python 3.12
    uv sync
    ```
 

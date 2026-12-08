@@ -200,20 +200,16 @@ async def test_a_drifted_board_workers_build_is_refused_at_the_status_and_at_adm
         status = await board_worker_runtime_status(host)
         assert (status["loop"], status["reason"]) == ("blocked", "board_workers_composition_drift")
         assert "Restart Seraph" in status["recovery"]
-        io = Scripted(monkeypatch)
-        _result, task, _root = await _draft(async_db, "reply-drift")
-        assert task.block_reason == RUNTIME_UNAVAILABLE and _card(task)["block_recovery"] == status["recovery"]
 
-        # The build drifts after the status read: admission checks the row it binds itself.
+        # The build drifts after the dispatcher's status read: admission checks the row it binds itself.
         async def stale(_host=None):
             return ready
         monkeypatch.setattr(board_worker_turns, "board_worker_runtime_status", stale)
-        with pytest.raises(board_worker_turns.BoardWorkerBlocked) as refused:
-            await board_worker_turns.begin_board_worker(
-                "worker.mail_reply_draft", owner_principal_id=mail.OWNER, owner_session_id=mail.SESSION,
-                parent={"job_id": "unused", "owner": "unused", "fence": 1, "deadline": None}, timeout_seconds=30,
-                host=host, runtime_path="strategist_agent", temperature=0.2, max_tokens=2048)
-        assert (refused.value.reason_code, refused.value.detail) == (RUNTIME_UNAVAILABLE, "board_workers_composition_drift")
+        io = Scripted(monkeypatch)
+        result, task, _root = await _draft(async_db, "reply-drift")
+    assert result["blocked"] is True and task.block_reason == RUNTIME_UNAVAILABLE
+    assert json.loads(task.result_refs_json)[-1]["error_code"] == "board_workers_composition_drift"
+    assert _card(task)["block_recovery"] == status["recovery"]
     assert (io.reads, io.model_bodies) == (0, [])
     assert await _turns(async_db) == []
 

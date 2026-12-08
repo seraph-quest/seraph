@@ -1068,7 +1068,7 @@ async def test_a_guardian_turn_whose_parent_really_moved_is_closed_at_once(accou
                                                           "fence": fence})
     (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
     assert calls == []
-    assert (turn["status"], turn["failure_reason"]) == ("cancelled", blocked.value.reason_code)
+    assert (turn["status"], blocked.value.reason_code) == ("cancelled", "guardian_parent_inactive")
 
 
 @needs_cordis

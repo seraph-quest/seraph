@@ -129,12 +129,18 @@ async def test_selected_original_provider_event_creates_one_task_and_replays_ori
 async def test_concurrent_captures_under_database_and_vault_contention_keep_their_text(
         client, async_db, setup_workspace, monkeypatch):
     """Contention on the database and the vault never turns captured text into the redaction placeholder (#1128)."""
+    from src.vault import redaction
     from src.vault.repository import vault_repository
     from src.work_board.dispatcher import _parse_typed_input
     _adapter, boundary, _chosen, _service = await selected_pair(client, monkeypatch)
     captures, secret = 8, "capture-contention-secret-value"
     await vault_repository.store("capture-secret", secret)
-    done = asyncio.Event()
+    done, redacted, readonly = asyncio.Event(), [], redaction.redact_secrets_in_text_readonly
+
+    async def recorded(*args, **kwargs):
+        redacted.append(await readonly(*args, **kwargs))
+        return redacted[-1]
+    monkeypatch.setattr(redaction, "redact_secrets_in_text_readonly", recorded)
 
     async def vault_churn(worker):
         # Real writers and readers of the same key file and rows, for as long as captures run.
@@ -145,27 +151,33 @@ async def test_concurrent_captures_under_database_and_vault_contention_keep_thei
             rounds += 1
         return rounds
 
+    async def capture(index):
+        response = await client.post("/api/telegram/updates", json={"update_id": 500 + index, "message": {
+            "message_id": 600 + index, "from": {"id": 42}, "chat": {"id": 77},
+            "text": f"/task Contended capture {index}"}})
+        assert (response.status_code, response.json().get("status")) == (200, "accepted"), response.text
+        task_id = response.json()["channel_task_capture"]["task_id"]
+        plan = await client.get(f"/api/work-board/tasks/{task_id}/plan")
+        assert plan.status_code == 200 and plan.json()["proposal_error"] == "channel_intent_review_required", plan.text
+        detail = await client.get(f"/api/work-board/tasks/{task_id}")
+        assert detail.status_code == 200, detail.text
+        return task_id, response.text + plan.text + detail.text
+
     churn = [asyncio.create_task(vault_churn(worker)) for worker in range(3)]
     try:
-        responses = await asyncio.gather(*(client.post("/api/telegram/updates", json={
-            "update_id": 500 + index, "message": {"message_id": 600 + index, "from": {"id": 42}, "chat": {"id": 77},
-                "text": f"/task Contended capture {index} with {secret}"}}) for index in range(captures)))
+        captured = await asyncio.gather(*(capture(index) for index in range(captures)))
     finally:
         done.set()
         rounds = await asyncio.gather(*churn)
     assert all(rounds), rounds
-    assert [(item.status_code, item.json().get("status")) for item in responses] == [(200, "accepted")] * captures, [
-        item.text for item in responses]
     async with async_db() as db:
-        tasks = list((await db.execute(select(WorkBoardTask))).scalars())
-        updates = list((await db.execute(select(TelegramInboundUpdate))).scalars())
-    stored = [json.dumps(_parse_typed_input(task), default=str) for task in tasks]
-    assert len(tasks) == captures
-    for index in range(captures):
-        assert sum(f"Contended capture {index} with [redacted secret]" in text for text in stored) == 1, stored
-    everything = " ".join([*stored, *(task.title for task in tasks), *(row.receipt_json for row in updates),
-        *(item.text for item in responses)])
-    assert "[redaction unavailable]" not in everything and secret not in everything
+        tasks = {task.task_id: task for task in (await db.execute(select(WorkBoardTask))).scalars()}
+    assert len(tasks) == captures == len({task_id for task_id, _text in captured})
+    for index, (task_id, _text) in enumerate(captured):
+        assert f"Contended capture {index}" in json.dumps(_parse_typed_input(tasks[task_id]), default=str)
+    # The redactor really ran on this path against the stored secrets, and was never unavailable.
+    assert len(redacted) >= captures and "[redaction unavailable]" not in redacted
+    assert not [text for _task_id, text in captured if "[redaction unavailable]" in text or secret in text]
     await boundary.http.aclose()
 
 

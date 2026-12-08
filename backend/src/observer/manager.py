@@ -402,15 +402,15 @@ class ContextManager:
                     active_window=shared.active_window,
                 )
 
-                if scope_key is None and old.user_state == UserState.away.value != new_user_state:
-                    # While the state is still away, so no reader drops what expired during the absence.
+                if scope_key is None and old.user_state in _BLOCKED_STATES and new_user_state not in _BLOCKED_STATES:
+                    # While the state is still blocked, so no reader drops what expired meanwhile.
                     try:
                         from src.observer.insight_queue import insight_queue
 
                         await insight_queue.restart_expiry(only_expired=True)
                     except Exception:
                         logger.warning("Held messages could not be renewed; trying again later", exc_info=True)
-                        new_user_state = UserState.away
+                        new_user_state = old.user_state
 
                 # Check for daily budget reset
                 shared.attention_budget_remaining, shared.attention_budget_last_reset = self._maybe_reset_budget(

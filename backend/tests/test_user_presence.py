@@ -27,11 +27,14 @@ class _Night:
         self.broadcasts: list[str] = []
         self.event = None
 
-        async def broadcast(message):
-            self.broadcasts.append(message.content)
-            return BroadcastResult(attempted_connections=1, delivered_connections=1, failed_connections=0)
-
         cockpit = int(transport == "cockpit")
+
+        async def broadcast(message):
+            if cockpit:
+                self.broadcasts.append(message.content)
+            return BroadcastResult(
+                attempted_connections=cockpit, delivered_connections=cockpit, failed_connections=0)
+
         monkeypatch.setattr("src.scheduler.connection_manager.ws_manager", SimpleNamespace(
             broadcast=broadcast, active_count=cockpit, connects=cockpit))
         monkeypatch.setattr("src.observer.delivery._active_channel_adapters", lambda: {"websocket", "native_notification"})
@@ -51,6 +54,10 @@ class _Night:
             self.clock.advance(QUARTER)
             states.append(await self.refresh())
         return states
+
+    def user_returns(self) -> None:
+        """In the cockpit the user writes; without it the daemon sees them."""
+        _chat() if self.transport == "cockpit" else _input()
 
     async def sent(self) -> str:
         async with self.async_db() as db:
@@ -74,6 +81,8 @@ async def _each_sent_once(night):
         await night.refresh()
         text = await night.sent()
         assert [text.count(note) for note in NOTES] == [1, 1]
+        if night.transport == "cockpit" and not context_manager.is_daemon_connected():
+            assert [night.broadcasts[0].count(note) for note in NOTES] == [1, 1]
     assert await insight_queue.count() == 0
 
 
@@ -107,7 +116,7 @@ async def test_focus_that_ended_in_the_evening_sends_at_the_return(night):
     context_manager.update_interruption_mode("balanced")
     await night.pass_hours(13)
     assert await night.sent() == ""
-    _input()
+    night.user_returns()
     await night.refresh()
     await _each_sent_once(night)
 
@@ -118,7 +127,7 @@ async def test_a_restart_is_not_a_return(night):
     context_manager.use_saved_modes(UserProfile(id="singleton"))
     assert set(await night.pass_hours(13)) == {"away"}
     assert await night.sent() == "" and await insight_queue.count() == 2
-    _input()
+    night.user_returns()
     await night.refresh()
     await _each_sent_once(night)
 
@@ -148,7 +157,7 @@ async def test_after_a_meeting_the_messages_go_out_once_the_user_is_active(night
     await night.pass_hours(1)
     night.event = None
     assert await night.refresh() == "away" and await night.sent() == ""
-    _input()
+    night.user_returns()
     assert await night.refresh() == "transitioning"
     await _each_sent_once(night)
 
@@ -159,7 +168,7 @@ async def test_a_meeting_the_user_worked_through_ends_in_a_delivery(night):
     await _hold_notes()
     night.event = "Design review"
     await night.pass_hours(1)
-    _input()
+    night.user_returns()
     night.event = None
     assert await night.refresh() == "transitioning"
     await _each_sent_once(night)
@@ -234,6 +243,21 @@ async def test_messages_outlast_a_weekend_away(night, window):
     await night.pass_hours(30)
     assert await night.sent() == "" and await insight_queue.count() == 2
     _input()
+    await night.refresh()
+    await _each_sent_once(night)
+
+
+@pytest.mark.asyncio
+async def test_messages_outlast_an_event_that_spans_their_expiry(night):
+    night.clock.advance(14 * 3600)  # 10:00
+    _input()
+    await _hold_notes()
+    await night.pass_hours(23.5)
+    night.event = "Design review"
+    await night.pass_hours(1)
+    assert await insight_queue.count() == 2 and len(await insight_queue.peek_all()) == 2
+    night.event = None
+    night.user_returns()
     await night.refresh()
     await _each_sent_once(night)
 

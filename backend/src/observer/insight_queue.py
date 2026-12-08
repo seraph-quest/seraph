@@ -9,12 +9,12 @@ from sqlmodel import select
 from src.db.engine import commit_or_defer, get_session
 from src.conversation.identity import ConversationIdentityError
 from src.db.models import Goal, QueuedInsight
-from src.observer.user_state import InterruptionMode, UserState
+from src.observer.user_state import BLOCKED_STATES, InterruptionMode
 from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
-# Insights older than this are expired and cleaned up, except in focus mode or while the user is away
+# Insights older than this are expired and cleaned up, except in focus mode and while the user state is blocked
 EXPIRY_HOURS = 24
 PEEK_ALL_LIMIT = 100
 _EXPIRY_FROM = func.coalesce(QueuedInsight.expiry_from, QueuedInsight.created_at)
@@ -24,7 +24,7 @@ def _cutoff_time() -> datetime:
     from src.observer.manager import context_manager
 
     context = context_manager.get_context()
-    if context.interruption_mode == InterruptionMode.focus.value or context.user_state == UserState.away.value:
+    if context.interruption_mode == InterruptionMode.focus.value or context.user_state in BLOCKED_STATES:
         return datetime.min.replace(tzinfo=timezone.utc)
     return _expired_before()
 
@@ -241,8 +241,8 @@ class InsightQueue:
     async def restart_expiry(self, *, only_expired: bool = False) -> None:
         """Count the expiry of the queued items from now: what held them is about to end.
 
-        The end of focus restarts all of them. The end of an absence, which can come several times a
-        day, restarts only those that expired during it, so the others still expire in time.
+        The end of focus restarts all of them. The end of a blocked state, which can come several times
+        a day, restarts only those that expired during it, so the others still expire in time.
         """
         statement = update(QueuedInsight).values(expiry_from=get_clock().now(timezone.utc))
         if only_expired:

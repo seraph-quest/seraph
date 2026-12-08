@@ -70,7 +70,7 @@ class DeliveryDecision(str, enum.Enum):
 
 
 # States where messages should be blocked (queued or dropped)
-_BLOCKED_STATES = {UserState.deep_work, UserState.in_meeting, UserState.away}
+BLOCKED_STATES = {UserState.deep_work, UserState.in_meeting, UserState.away}
 
 # States considered "unblocked" for transition detection
 _UNBLOCKED_STATES = {UserState.available, UserState.transitioning}
@@ -118,7 +118,7 @@ class UserStateMachine:
             return UserState.deep_work
 
         # 3. Away — before the transition, so that a blocked state never ends without the user
-        was_blocked = previous_state in {s.value for s in _BLOCKED_STATES}
+        was_blocked = previous_state in {s.value for s in BLOCKED_STATES}
         if idle or (was_blocked and last_interaction is None):
             return UserState.away
 
@@ -155,7 +155,7 @@ class UserStateMachine:
             return DeliveryDecision.deliver
 
         # Blocked states → queue
-        if user_state in {s.value for s in _BLOCKED_STATES}:
+        if user_state in {s.value for s in BLOCKED_STATES}:
             return DeliveryDecision.queue
 
         # Focus mode blocks everything except urgent/scheduled (handled above)

@@ -971,6 +971,7 @@ async def poll_loop(
     last_posted: str | None = None
     last_posted_at = 0.0
     was_idle = False
+    idle_check_failed = False
     shown_notification_ids: set[str] = set()
     daemon_worker_id = worker_id or DAEMON_WORKER_ID
     if context_poster is None:
@@ -1055,6 +1056,9 @@ async def poll_loop(
 
                 # Check idle state
                 idle_secs = get_idle_seconds()
+                if idle_secs is None and not idle_check_failed:
+                    logger.warning("Cannot check for keyboard or mouse input: Seraph does not know when you are here")
+                idle_check_failed = idle_secs is None
                 is_idle = idle_secs is not None and idle_secs > idle_timeout
 
                 if is_idle:

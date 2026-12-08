@@ -169,5 +169,7 @@ rest of its changes.
   be sent at night. You now stay away until you write in the cockpit, decide
   an approval, change a goal or a mode there, or use the computer the desktop daemon
   runs on. A restart, the end of a calendar event or a Telegram message does not count
-  as coming back. Held messages do not expire while you are away. The daemon now also reports
-  that you are there when you stay in one window or return to it; restart it to get this.
+  as coming back. Held messages do not expire while you are away or in a meeting.
+  The daemon now also reports that you are there when you stay in one window or return
+  to it. **Restart the daemon after the update to get this.** Scheduled messages and the
+  strategist's own suggestions are not held: they can still arrive at any time.

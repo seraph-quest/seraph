@@ -2207,9 +2207,11 @@ the end of a calendar event is not activity. A start sets `away`, so messages le
 from the last run wait for the first activity. The daemon repeats an unchanged
 window once per `--idle-timeout`, and at least every 10 minutes, while there is
 input. An IDE in front means `deep_work` only until the user is idle for 30 minutes.
-The queue's expiry also pauses while `away`; when that ends, the messages that expired
-meanwhile get another 24 hours. Scheduled messages, urgent ones (urgency 5) and those
-for which learned feedback prefers native delivery skip this gate.
+The queue's expiry also pauses while `away`, `in_meeting` or `deep_work`; when the user
+is free again, the messages that expired meanwhile get another 24 hours. Scheduled
+messages (the strategist's count as such), urgent ones (urgency 5) and those for which
+learned feedback prefers native delivery skip this gate. That feedback includes the
+daemon's receipt that it displayed a notification.
 
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail
 watches and the `calendar_scan` job) are by design not adapters of

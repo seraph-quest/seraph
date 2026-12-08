@@ -23,6 +23,9 @@ def is_scheduled_strategist(service_id: str) -> bool:
     """Whether the strategist's service scope is asked for by the strategist job itself.
 
     ``service_id`` only names the scope; the bound principal proves the caller.
+
+    This scope reads the goals of every login, and strategist messages may mention any of them.
+    That is intended because Seraph has one operator. Revisit this check if that ever changes.
     """
     principal = get_current_trust_principal()
     return (

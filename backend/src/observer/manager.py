@@ -9,7 +9,7 @@ from typing import Awaitable, Callable
 from src.audit.runtime import log_background_task_event
 from src.observer.context import SOURCE_LEFT_OUT, CurrentContext
 from src.observer.salience import derive_observer_assessment
-from src.observer.user_state import UserState, user_state_machine
+from src.observer.user_state import InterruptionMode, UserState, user_state_machine
 from src.utils.background import track_task
 from src.utils.clock import get_clock
 
@@ -152,12 +152,26 @@ _SHARED_FIELDS = (
 )
 
 
+# In force for every mode whose saved value could not be read at startup. ``on_switch`` is the
+# capture mode without periodic screenshots.
+_STRICTEST_MODES = {
+    "tool_policy_mode": "safe", "mcp_policy_mode": "disabled", "approval_mode": "high_risk",
+    "interruption_mode": "focus", "capture_mode": "on_switch",
+}
+UNREAD_MODE_REASON = (
+    "Your saved settings could not be read when Seraph started, so the strictest value is used for now. "
+    "Your saved choice comes back by itself once the settings can be read."
+)
+
+
 class ContextManager:
     def __init__(self) -> None:
         self._context = CurrentContext()
         self._scoped_contexts: dict[tuple[str, ...], CurrentContext] = {}
         self._lock = asyncio.Lock()
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
+        self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
+        self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
 
     def _with_shared_fields(self, context: CurrentContext) -> CurrentContext:
         return replace(context, **{name: getattr(self._context, name) for name in _SHARED_FIELDS})
@@ -446,22 +460,23 @@ class ContextManager:
                     except Exception:
                         logger.debug("Failed to persist observer transition episodes", exc_info=True)
 
-                triggered_bundle_delivery = False
+                # Again, with no await before the store: a change made since is never overwritten.
+                new_context = self._with_shared_fields(new_context)
+                if scope_key:
+                    self._scoped_contexts[scope_key] = new_context
+                else:
+                    self._context = new_context
 
-                # Detect blocked → unblocked transition and deliver queued bundle
-                if (
+                # Detect blocked → unblocked transition and deliver queued bundle. Decided in the same step
+                # as the store: focus that ends later sees the new state and delivers by itself.
+                triggered_bundle_delivery = (
                     (scope_key is None or scope_key[0] == "service")
                     and old.user_state in _BLOCKED_STATES
                     and new_user_state in _UNBLOCKED_STATES
-                ):
-                    self._transition_epoch += 1
-                    epoch = self._transition_epoch
-                    triggered_bundle_delivery = True
-                    logger.info(
-                        "State transition %s → %s (epoch=%d) — delivering queued bundle",
-                        old.user_state, new_user_state, epoch,
-                    )
-                    track_task(self._deliver_bundle(epoch), name=f"observer:deliver-bundle:{epoch}")
+                    and new_context.interruption_mode != InterruptionMode.focus.value
+                )
+                if triggered_bundle_delivery:
+                    self._start_bundle_delivery(f"state transition {old.user_state} → {new_user_state}")
 
                 await log_background_task_event(
                     task_name="observer_context_refresh",
@@ -485,12 +500,7 @@ class ContextManager:
                     },
                 )
 
-                # Again, with no await before the store: a change made since is never overwritten.
-                new_context = self._with_shared_fields(new_context)
-                if scope_key:
-                    self._scoped_contexts[scope_key] = new_context
-                else:
-                    self._context = new_context
+                await self._read_unread_modes()
                 return new_context
         except Exception as exc:
             await log_background_task_event(
@@ -500,8 +510,14 @@ class ContextManager:
             )
             raise
 
+    def _start_bundle_delivery(self, cause: str) -> None:
+        self._transition_epoch += 1
+        epoch = self._transition_epoch
+        logger.info("Delivering queued bundle after %s (epoch=%d)", cause, epoch)
+        track_task(self._deliver_bundle(epoch), name=f"observer:deliver-bundle:{epoch}")
+
     async def _deliver_bundle(self, epoch: int) -> None:
-        """Background task to deliver queued bundle after state transition.
+        """Background task to deliver queued bundle after a state transition or the end of focus.
 
         Uses epoch to skip delivery if another transition happened in the meantime.
         """
@@ -518,7 +534,13 @@ class ContextManager:
             return
         try:
             from src.observer.delivery import deliver_queued_bundle
-            delivered_count = await deliver_queued_bundle()
+            from src.observer.insight_queue import PEEK_ALL_LIMIT
+
+            async with self._bundle_lock:
+                delivered_count = batch = await deliver_queued_bundle()
+                while batch == PEEK_ALL_LIMIT:  # a full read: there may be more
+                    batch = await deliver_queued_bundle()
+                    delivered_count += batch
             await log_background_task_event(
                 task_name="observer_queued_bundle_delivery",
                 outcome="succeeded",
@@ -609,30 +631,85 @@ class ContextManager:
 
     def update_capture_mode(self, mode: str) -> None:
         """Change capture mode setting."""
+        self._unread_modes.discard("capture_mode")
         self._context.capture_mode = mode
         logger.info("Capture mode set to %s", mode)
 
     def update_tool_policy_mode(self, mode: str) -> None:
         """Change the tool policy mode."""
+        self._unread_modes.discard("tool_policy_mode")
         self._context.tool_policy_mode = mode
         logger.info("Tool policy mode set to %s", mode)
 
     def update_mcp_policy_mode(self, mode: str) -> None:
         """Change the MCP tool policy mode."""
+        self._unread_modes.discard("mcp_policy_mode")
         self._context.mcp_policy_mode = mode
         logger.info("MCP policy mode set to %s", mode)
 
     def update_approval_mode(self, mode: str) -> None:
         """Change the high-risk approval mode."""
+        self._unread_modes.discard("approval_mode")
         self._context.approval_mode = mode
         logger.info("Approval mode set to %s", mode)
 
     def update_interruption_mode(self, mode: str) -> None:
-        """Change interruption mode and reset budget to mode default."""
+        """Change interruption mode and reset budget to mode default.
+
+        Focus holds queued messages. When it ends they go out at once if the user is free,
+        otherwise when the meeting or other blocked state ends.
+        """
+        focus = InterruptionMode.focus.value
+        focus_ended = self._context.interruption_mode == focus and mode != focus
+        self._unread_modes.discard("interruption_mode")
         self._context.interruption_mode = mode
         self._context.attention_budget_remaining = user_state_machine.get_default_budget(mode)
         self._context.attention_budget_last_reset = get_clock().now(timezone.utc)
         logger.info("Interruption mode set to %s (budget=%d)", mode, self._context.attention_budget_remaining)
+        current = self.get_context()
+        if (
+            focus_ended
+            and current.user_state in _UNBLOCKED_STATES
+            # A blocked observer (a management-only start, say) does not know whether the user is free.
+            and not (current.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
+        ):
+            self._start_bundle_delivery("the end of focus mode")
+
+    def use_strictest_modes(self) -> None:
+        """Startup could not read the saved modes: never run looser than the operator may have chosen."""
+        self._apply_modes(_STRICTEST_MODES)
+        self._unread_modes = set(_STRICTEST_MODES)
+
+    def use_saved_modes(self, profile) -> None:
+        """Apply every mode saved in ``profile``."""
+        self._apply_modes({name: getattr(profile, name) for name in _STRICTEST_MODES})
+
+    async def restore_saved_modes(self, profile) -> None:
+        """Apply the saved modes startup could not read; a mode changed since then keeps the change."""
+        if "interruption_mode" in self._unread_modes and profile.interruption_mode != InterruptionMode.focus.value:
+            from src.observer.insight_queue import insight_queue
+
+            await insight_queue.restart_expiry()
+        self._apply_modes({name: getattr(profile, name) for name in tuple(self._unread_modes)})
+
+    def _apply_modes(self, modes: dict[str, str]) -> None:
+        for name, mode in modes.items():
+            if mode:
+                getattr(self, f"update_{name}")(mode)
+
+    async def _read_unread_modes(self) -> None:
+        if self._unread_modes:
+            try:
+                from src.profile.service import get_or_create_profile
+
+                await self.restore_saved_modes(await get_or_create_profile())
+            except Exception:
+                logger.warning("The saved modes still cannot be read", exc_info=True)
+
+    async def unread_mode_notice(self, name: str) -> dict[str, str]:
+        """Read the profile again if needed; ``{"reason": ...}`` while mode ``name`` is still unread."""
+        await self._read_unread_modes()
+        return {"reason": UNREAD_MODE_REASON} if name in self._unread_modes else {}
 
 
 context_manager = ContextManager()

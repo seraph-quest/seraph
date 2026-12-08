@@ -379,8 +379,10 @@ def test_the_lifespan_refreshes_the_context_only_after_every_gate_attached_and_a
         assert source.index(attach) < refresh, attach
     assert refresh < source.index("yield")
     # The persisted policy modes are restored unconditionally, before anything can use them.
-    approval = source.index("context_manager.update_approval_mode(")
+    approval = source.index("context_manager.use_saved_modes(")
     assert approval < source.index("init_scheduler()")
+    # ... or, if they cannot be read, the strictest ones.
+    assert approval < source.index("context_manager.use_strictest_modes(") < source.index("init_scheduler()")
     window = source[source.rindex("try:", 0, approval):approval]
     assert "adapter" not in window and "refuse" not in window
 

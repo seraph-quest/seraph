@@ -820,23 +820,17 @@ async def _management_only_services(cause: str):
     try:
         await _reconcile_operator_auth_mode()
         await record_env_base_layer()
+        from src.observer.manager import context_manager
         try:
             # The settings routes show and change the operator's persisted modes, never the defaults.
             from src.api.profile import get_or_create_profile
-            from src.observer.manager import context_manager
             profile = await get_or_create_profile()
-            if profile.interruption_mode:
-                context_manager.update_interruption_mode(profile.interruption_mode)
-            if profile.capture_mode:
-                context_manager.update_capture_mode(profile.capture_mode)
-            if profile.tool_policy_mode:
-                context_manager.update_tool_policy_mode(profile.tool_policy_mode)
-            if profile.mcp_policy_mode:
-                context_manager.update_mcp_policy_mode(profile.mcp_policy_mode)
-            if profile.approval_mode:
-                context_manager.update_approval_mode(profile.approval_mode)
+            context_manager.use_saved_modes(profile)
         except Exception:
-            logging.getLogger(__name__).warning("Failed to load persisted settings", exc_info=True)
+            # Nothing saved is not a failure: that read creates a row with the defaults.
+            context_manager.use_strictest_modes()
+            logging.getLogger(__name__).warning(
+                "Failed to load persisted settings; using the strictest modes until they can be read", exc_info=True)
         try:
             # The startup retention pass (#1092) runs here as in a full boot.
             from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
@@ -990,22 +984,16 @@ async def _lifespan_services(app: FastAPI):
             logging.getLogger(__name__).exception("Pending memory vector purge failed at startup")
         init_llm_logging()
         # Load persisted settings before scheduler starts
+        from src.observer.manager import context_manager
         try:
             from src.api.profile import get_or_create_profile
-            from src.observer.manager import context_manager
             profile = await get_or_create_profile()
-            if profile.interruption_mode:
-                context_manager.update_interruption_mode(profile.interruption_mode)
-            if profile.capture_mode:
-                context_manager.update_capture_mode(profile.capture_mode)
-            if profile.tool_policy_mode:
-                context_manager.update_tool_policy_mode(profile.tool_policy_mode)
-            if profile.mcp_policy_mode:
-                context_manager.update_mcp_policy_mode(profile.mcp_policy_mode)
-            if profile.approval_mode:
-                context_manager.update_approval_mode(profile.approval_mode)
+            context_manager.use_saved_modes(profile)
         except Exception:
-            logging.getLogger(__name__).warning("Failed to load persisted settings", exc_info=True)
+            # Nothing saved is not a failure: that read creates a row with the defaults.
+            context_manager.use_strictest_modes()
+            logging.getLogger(__name__).warning(
+                "Failed to load persisted settings; using the strictest modes until they can be read", exc_info=True)
         defaults_dir = os.path.join(os.path.dirname(__file__), "defaults")
         mcp_config = os.path.join(settings.workspace_dir, "mcp-servers.json")
         if not os.path.exists(mcp_config):

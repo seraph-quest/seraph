@@ -413,7 +413,7 @@ OWNERS = (*OWNERS,
     # after the adapter gate and every capability seam attached.
     *_owned("seraph.observer.v1", "seraph-edge", {
            "src.observer.sources.calendar_source:gather_calendar": "thread",
-           "src.observer.manager:ContextManager.refresh": "background_task",
+           "src.observer.manager:ContextManager._start_bundle_delivery": "background_task",
            f"{_LS}context_manager.refresh]": "lifespan_step"}),
     # Owned, deliberately NOT gated (#1360):
     # * the lifespan's context-manager mode-loading steps restore the operator's

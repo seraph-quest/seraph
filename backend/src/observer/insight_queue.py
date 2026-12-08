@@ -3,20 +3,26 @@
 import logging
 from datetime import datetime, timezone, timedelta
 
+from sqlalchemy import update
 from sqlmodel import select
 
 from src.db.engine import commit_or_defer, get_session
 from src.conversation.identity import ConversationIdentityError
 from src.db.models import Goal, QueuedInsight
+from src.observer.user_state import InterruptionMode
 
 logger = logging.getLogger(__name__)
 
-# Insights older than this are expired and cleaned up
+# Insights older than this are expired and cleaned up, except while focus mode holds them
 EXPIRY_HOURS = 24
 PEEK_ALL_LIMIT = 100
 
 
 def _cutoff_time() -> datetime:
+    from src.observer.manager import context_manager
+
+    if context_manager.get_context().interruption_mode == InterruptionMode.focus.value:
+        return datetime.min.replace(tzinfo=timezone.utc)
     return datetime.now(timezone.utc) - timedelta(hours=EXPIRY_HOURS)
 
 
@@ -223,6 +229,11 @@ class InsightQueue:
                 await db.delete(row)
         logger.info("Deleted %d queued insight(s)", len(rows))
         return len(rows)
+
+    async def restart_expiry(self) -> None:
+        """Count the expiry of every queued item from now: focus held them, and it is about to end."""
+        async with get_session() as db:
+            await db.execute(update(QueuedInsight).values(created_at=datetime.now(timezone.utc)))
 
     async def count(self) -> int:
         """Count non-expired items."""

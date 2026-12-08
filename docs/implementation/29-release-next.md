@@ -77,3 +77,14 @@ rest of its changes.
   approvals after you turned them on. A turn that is already running keeps the
   modes it started with. The scheduled strategist, which decides on
   proactive messages, was refused your active goals by mistake; it now reads them.
+- **Unreadable settings no longer loosen your modes.** If Seraph could not read
+  your saved settings when it started, it ran with the defaults: all tools and
+  full MCP access. It now uses the strictest modes instead (safe tools, MCP off,
+  approval for risky actions, focus, no periodic screenshots) and says why in the
+  status bar and Settings. Your saved modes come back by themselves as soon as the
+  settings can be read, unless you changed them meanwhile. A new install keeps the
+  normal defaults.
+- **Focus mode also holds queued messages.** Messages queued during a meeting
+  were sent when it ended even in focus mode. They now wait until focus ends, and
+  until you are free. They do not expire while focus holds them: their
+  24 hours start again when focus ends.

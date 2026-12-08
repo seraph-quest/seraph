@@ -17,6 +17,7 @@ from src.observer.native_notification_queue import (
     NativeNotificationBudgetDenied,
     native_notification_queue,
 )
+from src.observer.user_state import InterruptionMode
 
 logger = logging.getLogger(__name__)
 
@@ -1248,15 +1249,18 @@ async def deliver_or_queue(
 async def deliver_queued_bundle() -> int:
     """Drain the insight queue and deliver as a bundle message.
 
-    Called on state transitions from blocked → unblocked.
-    Returns the number of items delivered.
+    Called on state transitions from blocked → unblocked and when focus mode ends.
+    Sends nothing in focus mode: the items stay queued. Returns the number of items delivered.
     """
     from src.observer.insight_queue import insight_queue
     from src.observer.manager import context_manager
     from src.scheduler.connection_manager import ws_manager
 
+    def in_focus() -> bool:
+        return context_manager.get_context().interruption_mode == InterruptionMode.focus.value
+
     items = await insight_queue.peek_all()
-    if not items:
+    if not items or in_focus():
         return 0
     active_channel_adapters = _active_channel_adapters()
     route_binding, transport_order = _route_transport_order(
@@ -1335,6 +1339,8 @@ async def deliver_queued_bundle() -> int:
                         }
                     )
                     continue
+                if in_focus():  # it started meanwhile: this group and the rest stay queued
+                    break
                 group_goal_id = _queued_item_text(first_item, "goal_id") if first_item is not None else ""
                 group_budget_period_key = (
                     _queued_item_text(first_item, "budget_period_key") if first_item is not None else ""
@@ -1449,10 +1455,12 @@ async def deliver_queued_bundle() -> int:
                         "transport": "native_notification",
                         "notification_id": notifications[0][0].id,
                         "notification_ids": [notification.id for notification, _ in notifications],
-                        "queue_retained": bool(denied_groups or owner_binding_failures),
+                        "queue_retained": queued_item_count < len(items),
                     },
                 )
                 return queued_item_count
+            if in_focus():
+                return 0
 
             await log_observer_delivery_event(
                 decision="failed",

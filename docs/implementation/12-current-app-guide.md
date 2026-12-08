@@ -2155,10 +2155,21 @@ Deliberately not gated, though owned by the domain:
   size), and deleting data never depends on a plugin. It runs whatever the
   domain's state; its audit receipt carries `observer_domain_block` when it ran
   while the domain was not active.
-- the lifespan's `context_manager.update_*_mode` steps. They restore the
+- the lifespan's `context_manager.use_saved_modes` step. It restores the
   operator's persisted interruption, capture, tool, MCP and approval modes.
-  Skipping them would silently widen tool and MCP policy to `full` and
-  approvals to `high_risk`, so they always run.
+  Skipping it would silently widen tool and MCP policy to `full`, so it always
+  runs. If the profile cannot be read, `use_strictest_modes` sets tools `safe`,
+  MCP `disabled`, approvals `high_risk`, interruption `focus` and capture
+  `on_switch`. The mode settings routes then return a `reason`, which the status
+  bar and Settings show. Every later successful profile read (a chat turn, a
+  mode settings read, a context refresh) restores the modes that were not
+  changed meanwhile. A missing profile row is not a failure: it is created with
+  the defaults.
+
+**Queued messages and focus.** `deliver_queued_bundle` sends nothing in `focus`
+mode. Queued messages go out when a meeting or other blocked state ends outside
+focus, or when focus ends while the user is free; one delivery runs at a time.
+The queue's 24-hour expiry pauses in focus and starts again when focus ends.
 
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail
 watches and the `calendar_scan` job) are by design not adapters of

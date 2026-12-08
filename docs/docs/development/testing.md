@@ -255,7 +255,7 @@ Tests run automatically on pushes to `develop` and `main`, plus pull requests ta
 
 Jobs:
 - **test-determinism**: the per-file hazard ratchet (`scripts/check_test_determinism.py`) and the quarantine list.
-- **backend-tests**: 10 shards, one pytest process per file, quarantined tests skipped, a JUnit report uploaded per shard; failed nodes are rerun alone only to classify them (the job stays red). The toolchain comes from `.github/actions/backend-test-env`.
+- **backend-tests**: 16 shards, one pytest process per file, quarantined tests skipped, a JUnit report uploaded per shard; failed nodes are rerun alone only to classify them (the job stays red). The toolchain comes from `.github/actions/backend-test-env`.
 - **stress-changed-tests** (pull requests): the backend test files the change adds or modifies, 20 runs under CPU contention in printed random orders.
 - **quarantine-lane**: quarantined tests only, non-blocking.
 - **frontend-tests** and **docs-contract**.

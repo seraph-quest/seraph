@@ -9,7 +9,6 @@ the response through ``route.fulfill``.  No ambient Chromium resolver or
 
 from __future__ import annotations
 
-import contextlib
 import asyncio
 from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
 from functools import partial
@@ -28,6 +27,7 @@ from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 import httpx
 
 from src.security.site_policy import SiteAccessDecision, evaluate_site_access
+from src.utils.http_body import closing_body
 
 
 BROWSER_MAX_RESPONSE_BYTES = 256 * 1024
@@ -645,7 +645,7 @@ class PinnedBrowserTransport:
                             _reject_encoded_response(response_obj.headers)
                             body = bytearray()
                             # Closed on every exit (a bound raises mid-stream), not by the collector.
-                            async with contextlib.aclosing(response_obj.aiter_bytes()) as chunks:
+                            async with closing_body(response_obj.aiter_bytes()) as chunks:
                                 async for chunk in chunks:
                                     body.extend(chunk)
                                     if len(body) > self.max_response_bytes:

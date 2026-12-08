@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import re
 from pathlib import Path
+from statistics import median
 
 
 @dataclass(frozen=True)
@@ -56,20 +57,27 @@ def load_measured_durations(path: Path = DURATIONS_FILE) -> dict[str, float]:
 
 
 def durations_from_shard_logs(texts: list[str]) -> dict[str, float]:
-    """Sum per-file seconds from passing ``run_backend_test_shard`` lines.
+    """Per-file seconds from passing ``run_backend_test_shard`` lines.
 
-    A file with any failing or timed-out invocation is left out: a red file
-    usually stops early and would understate its passing runtime.
+    Each text is one shard job's log; a file's split invocations are summed
+    within it. Hosted runners differ in speed by up to about 1.9x, so give the
+    logs of several runs: a file's duration is its median over them. A file is
+    left out of a log where any of its invocations failed or timed out: a red
+    file usually stops early and would understate its passing runtime.
     """
-    totals: dict[str, float] = {}
-    failed: set[str] = set()
+    observed: dict[str, list[float]] = {}
     for text in texts:
+        totals: dict[str, float] = {}
+        failed: set[str] = set()
         for match in _SHARD_RESULT.finditer(text):
             path, code, seconds = match.group(1), int(match.group(2)), float(match.group(3))
             if code != 0:
                 failed.add(path)
             totals[path] = totals.get(path, 0.0) + seconds
-    return {path: round(seconds, 2) for path, seconds in sorted(totals.items()) if path not in failed}
+        for path, seconds in totals.items():
+            if path not in failed:
+                observed.setdefault(path, []).append(seconds)
+    return {path: round(median(values), 2) for path, values in sorted(observed.items())}
 
 
 def hinted_test_weight(relative_path: str, base_weight: int, measured: dict[str, float] | None = None) -> int:
@@ -123,7 +131,8 @@ def main() -> int:
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--update-durations-from", nargs="+", metavar="SHARD_LOG",
-                        help="refresh the measured durations from hosted shard job logs and exit")
+                        help="refresh the measured durations from hosted shard job logs (one file per job, "
+                             "ideally from several runs) and exit")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]

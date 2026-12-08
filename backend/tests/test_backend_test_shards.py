@@ -1,4 +1,8 @@
 from pathlib import Path
+import re
+
+import pytest
+import yaml
 
 from scripts.backend_test_shards import (
     TestFile,
@@ -98,6 +102,25 @@ def test_durations_from_shard_logs_sums_split_invocations_and_drops_red_files():
         "2026-11-14T18:00:05Z [backend-shard] RETIRED/NOT RUN tests/test_eval_harness.py: cancelled module",
     ])
     assert durations_from_shard_logs([log]) == {"tests/test_alpha.py": 12.5, "tests/test_split.py": 15.25}
+
+
+def test_durations_from_several_runs_are_medians_not_sums():
+    def log(seconds: float, code: int = 0) -> str:
+        return f"[backend-shard] tests/test_alpha.py -> {code} ({seconds:.2f}s) timeout=900s"
+
+    # One slow runner does not set the duration, and a red run does not count.
+    assert durations_from_shard_logs([log(10), log(19), log(11), log(1, code=1)]) == {"tests/test_alpha.py": 11.0}
+
+
+@pytest.mark.parametrize("workflow", ["test.yml", "test-determinism-scheduled.yml"])
+def test_workflow_matrix_covers_every_shard_exactly_once(workflow: str):
+    # A matrix shorter than --shard-count would silently skip test files.
+    text = (Path(__file__).resolve().parents[2] / ".github/workflows" / workflow).read_text(encoding="utf-8")
+    matrices = [job["strategy"]["matrix"]["shard"] for job in yaml.safe_load(text)["jobs"].values()
+                if "shard" in job.get("strategy", {}).get("matrix", {})]
+    counts = {int(count) for count in re.findall(r"--shard-count (\d+)", text)}
+    assert len(matrices) == 1 and len(counts) == 1
+    assert matrices[0] == list(range(1, counts.pop() + 1))
 
 
 def test_measured_durations_balance_shards_that_size_alone_cannot(tmp_path: Path):

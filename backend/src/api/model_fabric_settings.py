@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import asyncio
 
 import base64
@@ -26,6 +25,7 @@ from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 # #1179 retired voice input; only the stored metadata-access readback remains.
 from src.model_fabric.audio_documentation import MetadataSelection, access_readback
+from src.utils.http_body import closing_body
 
 from src.approval.runtime import get_current_trust_principal
 from src.llm_runtime import provider_profiles
@@ -2278,7 +2278,7 @@ async def _execute_canary_transport(
                 async with client.stream("POST", endpoint, headers=headers, json=payload) as response:
                     response.raise_for_status()
                     observed = False
-                    async with contextlib.aclosing(response.aiter_lines()) as lines:
+                    async with closing_body(response.aiter_lines()) as lines:
                         async for line in lines:
                             if line.strip().startswith("data:"):
                                 try:

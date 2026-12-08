@@ -234,9 +234,10 @@ def _unclosed_body_iterators(tree: ast.AST) -> list[int]:
 
     A bounded read raises mid-iteration; an iterator nobody closed is left to
     the collector, whose finalizer task outlives the request (and the test).
-    Each ``aiter_*()`` (and Starlette's ``request.stream()``) must be the
-    argument of ``contextlib.aclosing`` or be bound to a name whose
-    ``aclose()`` the same function calls. Delegation between the inference
+    Each httpx ``aiter_*()`` nests further generators, so it must be the
+    argument of ``closing_body`` or be bound to a name the same function passes
+    to ``close_body`` (#1244). Starlette's ``request.stream()`` is one flat
+    generator: ``contextlib.aclosing`` or ``aclose()`` is enough. Delegation between the inference
     broker's own streams is tracked separately (#1245).
     """
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
@@ -249,7 +250,12 @@ def _unclosed_body_iterators(tree: ast.AST) -> list[int]:
         owner = node.func.value
         return node.func.attr == "stream" and isinstance(owner, ast.Name) and owner.id == "request"
 
-    def closed_by_name(node: ast.AST) -> bool:
+    def called_name(call: ast.AST) -> str | None:
+        if not isinstance(call, ast.Call):
+            return None
+        return call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", None)
+
+    def closed_by_name(node: ast.AST, nested: bool) -> bool:
         parent = parents.get(node)
         if not (isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name)):
             return False
@@ -257,21 +263,24 @@ def _unclosed_body_iterators(tree: ast.AST) -> list[int]:
         scope = parent
         while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
             scope = parents.get(scope)
-        return any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "aclose"
-                   and isinstance(call.func.value, ast.Name) and call.func.value.id == name
-                   for call in ast.walk(scope))
+
+        def closes(call: ast.AST) -> bool:
+            if nested:
+                return called_name(call) == "close_body" and any(
+                    isinstance(argument, ast.Name) and argument.id == name for argument in call.args)
+            return (called_name(call) == "aclose" and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == name)
+
+        return any(closes(call) for call in ast.walk(scope))
 
     lines = []
     for node in ast.walk(tree):
         if not is_body_iterator(node):
             continue
+        nested = node.func.attr in AITER_METHODS
         parent = parents.get(node)
-        wrapped = (isinstance(parent, ast.Call) and node in parent.args
-                   and ((isinstance(parent.func, ast.Attribute) and parent.func.attr == "aclosing")
-                        or (isinstance(parent.func, ast.Name) and parent.func.id == "aclosing")))
-        # ``yield response.aiter_bytes()`` hands the iterator to the caller,
-        # who owns closing it.
-        if wrapped or closed_by_name(node) or isinstance(parent, ast.Yield):
+        wrapped = (called_name(parent) == ("closing_body" if nested else "aclosing") and node in parent.args)
+        if wrapped or closed_by_name(node, nested):
             continue
         lines.append(node.lineno)
     return lines
@@ -282,7 +291,8 @@ def test_src_closes_http_body_iterators_explicitly():
     for path in sorted(SRC_ROOT.rglob("*.py")):
         for line in _unclosed_body_iterators(ast.parse(path.read_text(encoding="utf-8"))):
             offenders.append(f"{path.relative_to(SRC_ROOT.parent)}:{line}")
-    assert not offenders, f"close the body iterator with contextlib.aclosing (or aclose()): {offenders}"
+    assert not offenders, (f"close the body iterator with src.utils.http_body.closing_body "
+                           f"(request.stream(): contextlib.aclosing): {offenders}")
 
 
 def test_body_iterator_guard_detects_unclosed_iterators():
@@ -291,12 +301,19 @@ def test_body_iterator_guard_detects_unclosed_iterators():
         async def f(response, request):
             async for chunk in response.aiter_raw():
                 pass
+            async with closing_body(response.aiter_bytes()) as chunks:
+                pass
             async with contextlib.aclosing(response.aiter_bytes()) as chunks:
                 pass
             held = response.aiter_lines()
+            outer_only = response.aiter_text()
+            await outer_only.aclose()
             kept = response.aiter_text()
-            await kept.aclose()
+            await close_body(kept)
             async for chunk in request.stream():
                 pass
+            async with contextlib.aclosing(request.stream()) as chunks:
+                pass
+            yield response.aiter_bytes()
     """))
-    assert sorted(_unclosed_body_iterators(tree)) == [4, 8, 11]
+    assert sorted(_unclosed_body_iterators(tree)) == [4, 8, 10, 11, 15, 19]

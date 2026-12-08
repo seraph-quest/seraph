@@ -30,6 +30,8 @@ import zipfile
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
+from src.utils.http_body import closing_body
+
 CAPABILITY = "browser.download.v1"
 PRODUCER = "browser.download.v1"
 ARTIFACT_TYPE = "quarantined_download"
@@ -648,7 +650,7 @@ class OwnedDownloadTransport:
                         raise DownloadError("download_oversized")
                     body = bytearray()
                     # Closed on every exit (a bound raises mid-stream), not by the collector.
-                    async with contextlib.aclosing(response.aiter_raw()) as chunks:
+                    async with closing_body(response.aiter_raw()) as chunks:
                         async for chunk in chunks:
                             body.extend(chunk)
                             if len(body) > MAX_FILE_BYTES:

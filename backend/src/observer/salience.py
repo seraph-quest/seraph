@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from config.settings import settings
+from src.utils.clock import get_clock
 
 
 @dataclass(frozen=True)
@@ -14,23 +18,40 @@ class ObserverAssessment:
     interruption_cost: str
 
 
-def _parse_timestamp(value: object) -> datetime | None:
+def operator_timezone() -> ZoneInfo:
+    """The operator's configured zone (``settings.user_timezone``); UTC if it is not a valid name."""
+    try:
+        return ZoneInfo(settings.user_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def event_start_utc(value: object) -> datetime | None:
+    """When a calendar event's ``start`` text happens, in UTC; the one meaning every reader uses (#1361).
+
+    A time without an offset is in the operator's zone. ``None`` for anything
+    that names no moment: an all-day event's plain date, or unreadable text.
+    """
     if not isinstance(value, str) or not value:
         return None
     try:
-        normalized = value.replace("Z", "+00:00")
-        parsed = datetime.fromisoformat(normalized)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+        date.fromisoformat(value)
+        return None
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=operator_timezone())
+    return parsed.astimezone(timezone.utc)
 
 
 def _has_upcoming_event_soon(upcoming_events: list[dict]) -> bool:
-    now = datetime.now(timezone.utc)
+    now = get_clock().now(timezone.utc)
     for event in upcoming_events[:3]:
-        parsed = _parse_timestamp(event.get("start"))
+        parsed = event_start_utc(event.get("start"))
         if parsed is None:
             continue
         delta_seconds = (parsed - now).total_seconds()

@@ -854,6 +854,14 @@ async def _management_only_services(cause: str):
             await purge_cordis_mail_results()
         except Exception:
             logging.getLogger(__name__).warning("Cordis mail result purge deferred at startup", exc_info=True)
+        try:
+            # Stored reads of disconnected accounts go here as in a full boot: that never depends on Node.
+            from src.integrations.disconnected_reads import remove_stored_reads
+            remaining_reads = await remove_stored_reads()
+            if remaining_reads:
+                logging.getLogger(__name__).warning("%d stored read(s) of disconnected accounts could not be deleted", remaining_reads)
+        except Exception:
+            logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
         init_scheduler(retention_only=True)
         booted = booted_profile()
         await interface_gate.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
@@ -946,6 +954,17 @@ async def _lifespan_services(app: FastAPI):
             logging.getLogger(__name__).exception(
                 "Durable job restart recovery failed; stale work remains operator-visible"
             )
+        try:
+            # Reads of a disconnected Google account: left by a crash, by a failed
+            # deletion, or by a Disconnect from before it removed them. After job recovery, so the
+            # receipts of reads it settled are marked as well.
+            from src.integrations.disconnected_reads import remove_stored_reads
+
+            remaining_reads = await remove_stored_reads()
+            if remaining_reads:
+                logging.getLogger(__name__).warning("%d stored read(s) of disconnected accounts could not be deleted", remaining_reads)
+        except Exception:
+            logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
         # Routine installs stage workflow/package bytes outside discoverable roots
         # until their canonical selector transaction commits. Reconcile committed
         # staging, and remove only proven uncommitted staging, before scheduler

@@ -159,7 +159,6 @@ async def test_connection_cleanup_failure_locally_fences_and_exact_retry_recover
     assert result.json()['local_state'] not in {'active','unconfirmed'}
     assert 'private provider secret' not in result.text
     monkeypatch.setattr(mail.vault_repository,'delete',success)
-    monkeypatch.setattr(mail,'_cleanup_connection_mail_artifacts',success)
     repeated=await client.post('/api/extensions/effective-grants/revoke',headers=HEADERS,json=body)
     assert repeated.status_code==200,repeated.text
     assert repeated.json()['status']=='local_revocation_confirmed'

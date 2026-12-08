@@ -15,13 +15,13 @@ callers keep those inside their admitted broker lease.
 from __future__ import annotations
 
 import contextlib
-import asyncio
 from collections.abc import Callable
 import json
-import time
 from typing import Any
 
 import httpx
+
+from src.utils.clock import get_clock
 
 
 NEAR_API_BASE = "https://cloud-api.near.ai/v1"
@@ -95,7 +95,7 @@ async def read_near_response(
         raise error(prefix + "_deadline_expired")
     headers = near_request_headers(key=key, no_aliasing=no_aliasing, json_body=body is not None)
     try:
-        async with asyncio.timeout(timeout):
+        async with get_clock().timeout(timeout):
             async with client.stream(method, NEAR_API_BASE + path, content=body,
                     headers=headers, timeout=timeout) as response:
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -133,7 +133,7 @@ async def stream_near_events(
 
     Yields each ``data:`` payload parsed as strict JSON (duplicate keys and
     non-finite constants rejected) and returns normally only at ``[DONE]``.
-    ``stream_deadline`` is an event-loop time. Only this generator's own
+    ``stream_deadline`` is a ``get_clock().monotonic()`` time. Only this generator's own
     awaits (sending the request, each network read) are interrupted by it:
     time the caller spends while the generator is suspended at a yield
     still counts against the deadline but is never cut mid-work, so a
@@ -147,10 +147,8 @@ async def stream_near_events(
     type is checked: any response means the request reached NEAR (contact),
     so the caller treats a later failure as contacted, never as no-contact.
     """
-    loop = asyncio.get_running_loop()
-
     def remaining() -> float:
-        value = stream_deadline - loop.time()
+        value = stream_deadline - get_clock().monotonic()
         if value <= 0:
             raise error(prefix + "_stream_deadline")
         return value
@@ -160,7 +158,7 @@ async def stream_near_events(
     request = client.build_request("POST", NEAR_API_BASE + path, content=body, headers=headers,
         timeout=remaining())
     try:
-        async with asyncio.timeout(remaining()):
+        async with get_clock().timeout(remaining()):
             response = await client.send(request, stream=True, follow_redirects=False)
     except (httpx.HTTPError, TimeoutError):
         raise error(prefix + "_transport_uncertain") from None
@@ -179,7 +177,7 @@ async def stream_near_events(
         data_lines: list[bytes] = []
         while True:
             try:
-                async with asyncio.timeout(remaining()):
+                async with get_clock().timeout(remaining()):
                     chunk = await iterator.__anext__()
             except StopAsyncIteration:
                 break
@@ -246,19 +244,19 @@ async def read_near_billing(
     """
     from .near_text_billing import NearTextBillingError, parse_near_billing_evidence
 
-    billing_deadline = min(deadline_at, time.time() + BILLING_WINDOW_SECONDS)
-    if billing_deadline - time.time() <= 0:
+    billing_deadline = min(deadline_at, get_clock().time() + BILLING_WINDOW_SECONDS)
+    if billing_deadline - get_clock().time() <= 0:
         return None
     body = json.dumps({"requestIds": [identity.provider_request_id]}, separators=(",", ":")).encode()
     error_type = type(error("probe"))
     for index in range(BILLING_ATTEMPTS):
         if index:
-            if billing_deadline - time.time() <= 1:
+            if billing_deadline - get_clock().time() <= 1:
                 return None
-            await asyncio.sleep(1)
+            await get_clock().sleep(1)
         try:
             raw, _ = await read_near_response(client, BILLING_PATH, body=body, key=key,
-                timeout=billing_deadline - time.time(), cap=BILLING_RESPONSE_CAP,
+                timeout=billing_deadline - get_clock().time(), cap=BILLING_RESPONSE_CAP,
                 no_aliasing=no_aliasing, error=error, prefix=prefix)
             evidence = parse_near_billing_evidence(response_body=raw,
                 original_operation_id=operation_id, inference_identity=identity)

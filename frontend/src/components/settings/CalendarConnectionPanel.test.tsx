@@ -47,6 +47,22 @@ describe("CalendarConnectionPanel", () => {
     expect(screen.getByRole("button", { name: "Release physical sync slot" })).toBeDisabled();
   });
 
+  it("says which stored results remain after a disconnect and retries with the same request", async () => {
+    const revoked = { ...connection, state: "revoked", revision: 3 };
+    fetchMock
+      .mockResolvedValueOnce(response({ connections: [connection] }))
+      .mockResolvedValueOnce(response({ connection: revoked, stored_results: { remaining: 1 } }))
+      .mockResolvedValueOnce(response({ connection: revoked, stored_results: { remaining: 0 } }));
+    render(<CalendarConnectionPanel />);
+    await screen.findByText("Work calendar");
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disconnected. 1 stored result could not be deleted.");
+    fireEvent.click(screen.getByRole("button", { name: "Delete stored results" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Revoke" })).toBeDisabled();
+    expect((fetchMock.mock.calls[2][1] as RequestInit).body).toBe((fetchMock.mock.calls[1][1] as RequestInit).body);
+  });
+
   it("keeps credentials write-only and verifies only after an explicit action", async () => {
     fetchMock
       .mockResolvedValueOnce(response({ connections: [] }))

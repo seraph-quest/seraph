@@ -21,6 +21,7 @@ import type {
 } from "../../types";
 
 const SERVICE = "calendar_readonly" as const;
+const storedResultsMessage = (remaining: number | null) => `Disconnected. ${remaining === null ? "Seraph could not check whether stored results remain" : `${remaining} stored result${remaining === 1 ? "" : "s"} could not be deleted`}. Try again here or under Permissions.`;
 const REQUEST_TIMEOUT_MS = 15_000;
 const STALE_RECONCILIATION_CODES = new Set([
   "calendar_connection_revision_stale",
@@ -456,12 +457,17 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
     try {
       const request = controlPending[pendingKey]?.request ?? { expected_revision: connection.revision, idempotency_key: idempotencyKey("calendar-revoke") };
       updateControlPending((state) => ({ ...state, [pendingKey]: { action: "revoke", request } }));
-      const revoked = await boundedCalendarRequest((signal) => revokeCalendarConnection(connection.connection_id, request, signal), operation.controller.signal);
+      const { connection: revoked, remaining } = await boundedCalendarRequest((signal) => revokeCalendarConnection(connection.connection_id, request, signal), operation.controller.signal);
       if (!isCurrentConnectionOperation(connection.connection_id, operation) || revoked.connection_id !== connection.connection_id) return;
       setConnections((items) => items.map((item) => item.connection_id === revoked.connection_id ? revoked : item));
       setVerification((state) => ({ ...state, [connection.connection_id]: null }));
-      clearControl(pendingKey);
       setReconciledControls((state) => ({ ...state, [pendingKey]: false }));
+      if (remaining !== 0) {
+        // Keep the exact request: sending it again retries only the deletion.
+        setRevokeError((state) => ({ ...state, [connection.connection_id]: storedResultsMessage(remaining) }));
+        return;
+      }
+      clearControl(pendingKey);
     } catch (error) {
       if (isCurrentConnectionOperation(connection.connection_id, operation)) {
         if (isDefinitiveClientError(error)) clearControl(pendingKey);
@@ -611,7 +617,7 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
                 <div className="mt-2 flex flex-wrap gap-2">
                   <button type="button" className="cockpit-feedback-button" onClick={() => void verify(connection)} disabled={connectionBusy || connection.state !== "active"}>{verifyBusy === connection.connection_id ? "Checking…" : controlPending[verifyPendingKey] ? "Retry exact verify" : "Verify and list calendars"}</button>
                   {result && <button type="button" className="cockpit-feedback-button" onClick={() => void refreshCalendars(connection)} disabled={connectionBusy}>Refresh list</button>}
-                  <button type="button" className="cockpit-feedback-button" onClick={() => void revoke(connection)} disabled={connectionBusy || connection.state === "revoked"}>{revokeBusy === connection.connection_id ? "Revoking…" : controlPending[revokePendingKey] ? "Retry exact revoke" : "Revoke"}</button>
+                  <button type="button" className="cockpit-feedback-button" onClick={() => void revoke(connection)} disabled={connectionBusy || (connection.state === "revoked" && !controlPending[revokePendingKey])}>{revokeBusy === connection.connection_id ? "Revoking…" : controlPending[revokePendingKey] ? (connection.state === "revoked" ? "Delete stored results" : "Retry exact revoke") : "Revoke"}</button>
                 </div>
                 <button type="button" className="cockpit-feedback-button mt-2" onClick={() => setSyncConnectionId(syncConnectionId === connection.connection_id ? null : connection.connection_id)}>Inspect saved calendar sync</button>
                 {syncConnectionId === connection.connection_id && <ConnectionSyncPanel inspectionOnly provider="calendar" ownerPrincipalId={ownerPrincipalId} ownerSessionId={ownerSessionId} connectionId={connection.connection_id} connectionRevision={connection.revision} connectionState={connection.state} consent={{ id: "inspection", revision: 1, goalId: "unavailable", goalRevision: 1, state: "unavailable", expiresAt: "unavailable", metadataLimit: 0, privateLimit: 0 }} />}

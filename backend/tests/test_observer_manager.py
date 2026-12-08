@@ -707,6 +707,15 @@ class TestDataQualityReason:
         assert ctx.data_quality == "stale"
         assert ctx.data_quality_reason == "no_active_sources"
 
+    @pytest.mark.asyncio
+    async def test_only_a_left_out_source_means_no_active_source(self):
+        """Goals left out by design count as if they were not enabled, so nothing was observed."""
+        mgr = ContextManager()
+        with patch("src.observer.manager._active_observer_definitions", return_value=[("goals", "goals")]):
+            ctx = await mgr.refresh()
+        assert (ctx.data_quality, ctx.data_quality_reason, ctx.observer_confidence) == (
+            "stale", "no_active_sources", "degraded")
+
     def test_unscoped_fallback_is_named(self):
         mgr = ContextManager()
         ctx = mgr.get_context(owner_principal_id="operator", owner_session_id="root")

@@ -1380,10 +1380,15 @@ async def revoke_connection(request: Request, connection_id: str):
             details={"provider_contact": False, "vault_cleanup": "verified"},
         )
 
+    # The same request again replays the revoke and retries a failed removal.
+    from src.integrations.disconnected_reads import remove_after_disconnect
     try:
-        return await run_control(control, execute)
+        result = await run_control(control, execute)
     except CalendarControlError as exc:
+        # A failed credential cleanup has disconnected the account all the same.
+        await remove_after_disconnect(connection_id)
         raise _control_http_error(exc) from exc
+    return {**result, "stored_results": await remove_after_disconnect(connection_id)}
 
 
 @router.get("/calendar/connections/{connection_id}/calendars")

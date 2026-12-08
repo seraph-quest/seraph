@@ -9,7 +9,8 @@ denied, and the child has no network configuration.
 """
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 import json
 import socket
@@ -19,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 
 from tests.cordis_research import needs_cordis, package_variant, research_host
+from tests.support.db import park_query_until_cancelled
 from tests.near_tee_support import prepare_near_tee_vertical
 from tests.test_inference_accounting import accounting_db  # noqa: F401
 from tests.test_research_native_vertical import ResponseBytes, real_auth  # noqa: F401
@@ -400,11 +402,19 @@ async def test_output_under_another_provider_configuration_is_stale(accounting_d
 
 # ---------------------------------------------------------------- 4: revocation and restart
 
-@pytest.mark.parametrize("phase", ["planning", "execution", "adoption", "restart_planning", "restart_execution"])
+@pytest.mark.parametrize("phase", ["planning", "execution", "adoption", "restart_planning",
+                                   "restart_planning_mid_callback", "restart_execution"])
 async def test_revocation_or_restart_never_duplicates_work_or_restores_authority(accounting_db, real_auth, monkeypatch, phase):  # noqa: F811
     from src.guardian.goal_discovery import ResearchRuntimeBlocked
     fixture = Fixture(FORMATS["html"])
     state = {"env": None, "fired": False}
+    # #1361: the child dies while its callback holds the writer lock inside a query; the host's
+    # cleanup cancels that callback there, and its lock must not outlive it and deny the block.
+    mid_callback, phase = phase.endswith("_mid_callback"), phase.removesuffix("_mid_callback")
+
+    async def kill_when_parked(query):
+        await query.parked.wait()
+        state["env"]["host"].process.kill()
 
     async def hook(frame):
         fixture.observe(frame)
@@ -416,13 +426,18 @@ async def test_revocation_or_restart_never_duplicates_work_or_restores_authority
                    "restart_execution": not planning and method == "tasks.inspect"}.get(phase, False)
         if trigger and not state["fired"]:
             state["fired"] = True
-            if phase.startswith("restart"):
+            if mid_callback:
+                callback = asyncio.current_task()
+                query = state["queries"].enter_context(park_query_until_cancelled(accounting_db[1], lambda statement: (
+                    asyncio.current_task() is callback and statement.startswith("SELECT workflow_run_states"))))
+                state.update(query=query, kill=asyncio.create_task(kill_when_parked(query)))
+            elif phase.startswith("restart"):
                 env["host"].process.kill()  # the owned child dies mid-invocation
             else:
                 await env["revoke"]()
 
-    async with discovery(accounting_db, monkeypatch, fixture, hooks=hook) as env:
-        state["env"] = env
+    async with discovery(accounting_db, monkeypatch, fixture, hooks=hook) as env, AsyncExitStack() as queries:
+        state.update(env=env, queries=queries)
         if phase == "adoption":
             from src.guardian import goal_discovery
             original = goal_discovery.write_discovery_output
@@ -452,6 +467,9 @@ async def test_revocation_or_restart_never_duplicates_work_or_restores_authority
             after = await env["jobs"].get_job(job["job_id"])
             assert after["status"] in {"blocked", "running"}
             assert not any(a["kind"] == "snapshot" for a in (await _artifacts(env, job["job_id"])).artifacts.values())
+        if mid_callback:
+            await state["kill"]
+            assert state["query"].cancelled.is_set()  # the cleanup cancelled the callback inside its query
         counts = (len(fixture.frames), len(fixture.gets), len(fixture.calls))
         held = await env["jobs"].get_job(plan_job_id or job["job_id"])
         # Revoked authority cannot even record a block: the attempt stays held for recovery.

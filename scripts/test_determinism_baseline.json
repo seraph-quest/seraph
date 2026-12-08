@@ -119,10 +119,6 @@
     "backend/tests/test_moltbook_native.py": {
       "environ-assign": 3
     },
-    "backend/tests/test_near_tee_streaming_tools.py": {
-      "sleep": 1,
-      "realtime": 2
-    },
     "backend/tests/test_near_text_work_journey.py": {
       "sleep": 1
     },

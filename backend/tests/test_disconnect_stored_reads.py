@@ -159,16 +159,26 @@ async def test_a_cancelled_read_waits_for_its_file_before_dropping_it(source, cl
         release.wait()
         publish(*args)
     monkeypatch.setattr(gmail_controls, "_publish_artifact", held)
+    settle, settled = gmail_controls._settle_unknown_after_intent, []
+
+    async def observed(*args, **kwargs):
+        settled.append(release.is_set())
+        return await settle(*args, **kwargs)
+    monkeypatch.setattr(gmail_controls, "_settle_unknown_after_intent", observed)
     read = asyncio.create_task(run_mail_source_control(read_request(), answer))
     try:
         await started.wait()
         assert await disconnect(client) == 0
-        read.cancel()
+        for _ in range(2):  # a second cancellation does not cut the wait short either
+            read.cancel()
+            for _ in range(20):
+                await asyncio.sleep(0)  # only lets the cancellation reach the read
+            assert settled == [] and not read.done()
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await read
-    assert stored(root) == []
+    assert settled == [True] and stored(root) == []
 
 
 @pytest.mark.asyncio
@@ -283,3 +293,52 @@ async def test_disconnecting_calendar_removes_its_sync_pages(source, client, mon
     assert len(stored(root)) == 1
     assert await disconnect(client, service="calendar") == 0
     assert stored(root) == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_credential_deletion_does_not_keep_the_stored_reads(source, client, monkeypatch):  # noqa: F811
+    _runtime, _timestamp, db_factory, root = source
+    from src.api import mail
+
+    async def signed_in(_session_id):
+        from src.auth import middleware
+        return middleware.test_bypass_operator()
+    monkeypatch.setattr("src.extensions.effective_grants.authenticate_session", signed_in)
+
+    async def refuse(*_args, **_kwargs):
+        raise RuntimeError("injected")
+
+    def refuse_file(*_args, **_kwargs):
+        raise PermissionError("injected")
+    await run_mail_source_control(read_request("first"), answer)
+    body = {"expected_revision": 1, "idempotency_key": "disconnect-once"}
+    with monkeypatch.context() as patched:
+        patched.setattr(mail.vault_repository, "delete", refuse)
+        patched.setattr(disconnected_reads.os, "unlink", refuse_file)
+        assert (await client.request("DELETE", "/api/capabilities/mail/connections/connection", json=body)).status_code == 503
+    assert len(stored(root)) == 1
+    # After a page reload the request key is gone: Permissions still removes the file and
+    # does not claim that the credential was cleaned up.
+    retried = (await client.post("/api/extensions/effective-grants/revoke", json={
+        "grant_id": "mail_connection:connection", "expected_revision": 2, "idempotency_key": "another-key"})).json()
+    assert retried["status"] == "partial_failure" and retried["local_state"] == "blocked_cleanup"
+    assert stored(root) == []
+    assert await disconnect(client) == 0
+
+
+@pytest.mark.asyncio
+async def test_replaying_the_setup_of_a_disconnected_account_changes_nothing(source, client):  # noqa: F811
+    from src.integrations.gmail_read import GMAIL_READONLY_SCOPE
+    from src.vault.repository import vault_repository
+    *_, db_factory, _root = source
+    setup = {"label": "Mail", "client_id": "fixture-client", "refresh_token": "fixture-refresh",
+             "declared_scopes": [GMAIL_READONLY_SCOPE], "idempotency_key": "setup-once"}
+    created = (await client.post("/api/capabilities/mail/connections", json=setup)).json()["connection"]
+    path = "/api/capabilities/mail/connections/" + created["connection_id"]
+    gone = await client.request("DELETE", path, json={"expected_revision": created["revision"], "idempotency_key": "off"})
+    assert gone.status_code == 200, gone.text
+    assert (await client.post("/api/capabilities/mail/connections", json=setup)).status_code == 409
+    async with db_factory() as db:
+        row = await db.get(GoogleServiceConnection, created["connection_id"])
+        assert row.state == "revoked"
+        assert await vault_repository.get(row.vault_secret_key) is None

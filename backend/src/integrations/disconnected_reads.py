@@ -45,6 +45,8 @@ class _Read:
     run_id: str
     connection_id: str
     paths: tuple[str, ...]
+    status: str
+    receipts: str | None
 
 
 async def _reads(*, connection_id: str | None = None, run_id: str | None = None) -> list[_Read]:
@@ -52,7 +54,8 @@ async def _reads(*, connection_id: str | None = None, run_id: str | None = None)
     authority = func.iif(func.json_valid(WorkflowRunState.declared_authority_json),
                          WorkflowRunState.declared_authority_json, "{}")
     query = (
-        select(WorkflowRunState.run_identity, WorkflowRunState.job_kind, GoogleServiceConnection.connection_id)
+        select(WorkflowRunState.run_identity, WorkflowRunState.job_kind, GoogleServiceConnection.connection_id,
+               WorkflowRunState.status, WorkflowRunState.artifact_receipts_json)
         .join(GoogleServiceConnection, GoogleServiceConnection.connection_id == func.json_extract(authority, "$.connection_id"))
         .where(
             (WorkflowRunState.capability_version == MAIL_SOURCE_VERSION) | (WorkflowRunState.job_kind == SYNC_KIND),
@@ -71,8 +74,9 @@ async def _reads(*, connection_id: str | None = None, run_id: str | None = None)
     return [
         _Read(run, connection, tuple(
             _artifact_path(identity) for identity in
-            ([page_identity(run, page) for page in range(1, MAX_PAGES + 1)] if kind == SYNC_KIND else [run])))
-        for run, kind, connection in rows
+            ([page_identity(run, page) for page in range(1, MAX_PAGES + 1)] if kind == SYNC_KIND else [run])),
+            status, receipts)
+        for run, kind, connection, status, receipts in rows
     ]
 
 
@@ -149,30 +153,40 @@ async def remove_stored_reads(*, connection_id: str | None = None, run_id: str |
     return len(left)
 
 
+def _marked(raw: str | None, gone: set[str]) -> str | None:
+    """The receipts with each removed file marked, or ``None`` when there is nothing to change."""
+    try:
+        receipts = json.loads(raw or "[]")
+    except ValueError:
+        return None
+    changed = False
+    for receipt in receipts if isinstance(receipts, list) else []:
+        if (isinstance(receipt, dict) and receipt.get("artifact_type") in _RESULT_TYPES
+                and receipt.get("file_path") in gone and receipt.get("exists") is not False):
+            receipt.update(state="redacted", exists=False, redacted_at=get_clock().now(timezone.utc).isoformat())
+            changed = True
+    return json.dumps(receipts, separators=(",", ":")) if changed else None
+
+
 async def _mark_removed(reads: list[_Read], left: set[str]) -> None:
     """Say in each ended job's receipt that its file is gone; a running job still owns its receipts."""
     from src.scheduler.governed_schedules import _begin_serialized
-    paths = {read.run_id: {path for path in read.paths if PurePosixPath(path).name not in left} for read in reads}
+    due = {}
+    for read in reads:
+        gone = {path for path in read.paths if PurePosixPath(path).name not in left}
+        if read.status not in _WRITING and _marked(read.receipts, gone) is not None:
+            due[read.run_id] = gone
+    if not due:
+        return
     async with get_session() as db:
         await _begin_serialized(db)
-        for run_id, gone in paths.items():
+        for run_id, gone in due.items():
             row = (await db.execute(select(WorkflowRunState).where(
                 WorkflowRunState.run_identity == run_id, WorkflowRunState.status.not_in(_WRITING))
                 .execution_options(populate_existing=True))).scalar_one_or_none()
-            if row is None:
-                continue
-            try:
-                receipts = json.loads(row.artifact_receipts_json or "[]")
-            except ValueError:
-                continue
-            changed = False
-            for receipt in receipts if isinstance(receipts, list) else []:
-                if (isinstance(receipt, dict) and receipt.get("artifact_type") in _RESULT_TYPES
-                        and receipt.get("file_path") in gone and receipt.get("exists") is not False):
-                    receipt.update(state="redacted", exists=False, redacted_at=get_clock().now(timezone.utc).isoformat())
-                    changed = True
-            if changed:
-                row.artifact_receipts_json = json.dumps(receipts, separators=(",", ":"))
+            marked = _marked(row.artifact_receipts_json, gone) if row is not None else None
+            if marked is not None:
+                row.artifact_receipts_json = marked
 
 
 async def remove_after_disconnect(connection_id: str) -> dict[str, Any]:
@@ -202,6 +216,6 @@ async def drop_if_disconnected(connection_id: str, run_id: str) -> bool:
     try:
         if await remove_stored_reads(connection_id=connection_id, run_id=run_id):
             logger.warning("A late read of a disconnected account is still stored; it is shown under Permissions")
-    except OSError:
+    except Exception:
         logger.warning("A late read of a disconnected account could not be removed", exc_info=True)
     return True

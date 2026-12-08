@@ -356,6 +356,12 @@ async def revoke(request, body):
     controls={'expected_revision':body.expected_revision,'idempotency_key':body.idempotency_key}
     from src.api import calendar, mail, goals, approvals, nodes
     target=_with_body(request,controls)
+    files_retried=kind in {'mail_connection','calendar_connection'} and 'stored_results_remaining' in selected['limits']
+    if files_retried and selected['state']=='blocked_cleanup':
+        # The account is disconnected but its credential cleanup is open. The files do not wait for
+        # it, and the owner below may refuse a new request key after a page reload.
+        from src.integrations.disconnected_reads import remove_after_disconnect
+        await remove_after_disconnect(record)
     try:
         if kind in {'mail_connection','calendar_connection'} and selected['state']=='revoked':
             # Already disconnected: only the removal of what its reads stored is left to retry.
@@ -403,7 +409,7 @@ async def revoke(request, body):
         else:
             raise HTTPException(404,detail={'code':'effective_grant_not_found'})
     except HTTPException as exc:
-        if exc.status_code < 500:
+        if exc.status_code < 500 and not (files_retried and selected['state']=='blocked_cleanup'):
             raise
         readback=await inventory(request)
         current=next((g for g in readback['grants'] if g['grant_id']==body.grant_id),None)

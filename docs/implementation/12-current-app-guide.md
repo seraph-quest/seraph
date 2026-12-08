@@ -742,6 +742,8 @@ with the others and its job stays on record as unknown. If a file cannot be
 deleted, the account is still disconnected: the answer's
 `stored_results.remaining` is the number of files left (`null` when the folder
 could not be checked), and Permissions shows it with **Delete stored results**.
+Permissions lists only the current login's accounts; files left by an earlier
+login's account are removed at the next startup.
 Reply drafts, calendar lists and meeting preparation results are separate stores
 and are not removed by this.
 

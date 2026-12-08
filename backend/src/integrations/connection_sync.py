@@ -283,11 +283,15 @@ class ConnectionSyncService:
                     result = await self._synchronize(owner, request, authenticated_token_hash=authenticated_token_hash)
             except BaseException:
                 try:
-                    await drop_if_disconnected(connection_id, job_id)
+                    await gmail_controls.finish(drop_if_disconnected(connection_id, job_id))
                 except Exception:
                     logger.warning("A failed source synchronization could not be checked against its connection", exc_info=True)
                 raise
-            if await drop_if_disconnected(connection_id, job_id):
+            try:
+                dropped = await gmail_controls.finish(drop_if_disconnected(connection_id, job_id))
+            except Exception as exc:
+                raise SyncError("connection_sync_reconciliation_required", "The source connection could not be checked after synchronization", recovery_action="reconcile_existing_sync") from exc
+            if dropped:
                 raise SyncError("connection_sync_authority_changed", "The source connection was disconnected during synchronization", recovery_action="reload_connection")
             return result
         task = asyncio.create_task(callback())

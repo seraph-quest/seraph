@@ -289,24 +289,29 @@ def _publish_artifact(path: str, encrypted: bytes) -> None:
         os.close(parent)
 
 
+async def finish(work: Awaitable[Any]) -> Any:
+    """Await ``work`` to its end even when the caller is cancelled, then report the cancellation."""
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled():
+            task.exception()  # retrieved: the cancellation is what the caller reports
+        raise
+
+
 async def finish_in_thread(function: Callable[..., Any], *args: Any) -> Any:
     """``asyncio.to_thread`` that a cancelled caller still waits for.
 
     A cancelled plain ``to_thread`` leaves its thread running, so a file could
     appear after the caller has already dropped the read's stored result.
     """
-    work = asyncio.ensure_future(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        while not work.done():
-            try:
-                await asyncio.wait({work})
-            except asyncio.CancelledError:
-                continue
-        if not work.cancelled():
-            work.exception()  # retrieved: the cancellation is what the caller reports
-        raise
+    return await finish(asyncio.to_thread(function, *args))
 
 
 def _write_artifact(job_id: str, payload: Mapping[str, Any]) -> tuple[str, bytes, str]:
@@ -636,11 +641,15 @@ async def run_mail_source_control(request: MailSourceRequest, execute: MailSourc
         payload = await _run_mail_source_control(request, execute, seam_admitted=seam_admitted)
     except BaseException:
         try:
-            await drop_if_disconnected(request.connection_id, request.job_id)
+            await finish(drop_if_disconnected(request.connection_id, request.job_id))
         except Exception:
             logger.warning("A failed Mail read could not be checked against its connection", exc_info=True)
         raise
-    if await drop_if_disconnected(request.connection_id, request.job_id):
+    try:
+        dropped = await finish(drop_if_disconnected(request.connection_id, request.job_id))
+    except Exception as exc:
+        raise GmailControlError("mail_read_reconciliation_required", "The Mail connection could not be checked after the read", status_code=409, recovery_action="reconcile_existing_read") from exc
+    if dropped:
         raise _disconnected()
     return payload
 

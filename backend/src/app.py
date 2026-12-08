@@ -834,16 +834,6 @@ async def _lifespan_services(app: FastAPI):
         except Exception:
             logging.getLogger(__name__).warning("Cordis mail result purge deferred at startup", exc_info=True)
         try:
-            # Reads of a disconnected Google account: left by a crash, by a failed
-            # deletion, or by a Disconnect from before it removed them.
-            from src.integrations.disconnected_reads import remove_stored_reads
-
-            remaining_reads = await remove_stored_reads()
-            if remaining_reads:
-                logging.getLogger(__name__).warning("%d stored read(s) of disconnected accounts could not be deleted", remaining_reads)
-        except Exception:
-            logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
-        try:
             from src.workflows.job_runtime import durable_job_repository
 
             recovered_jobs = await durable_job_repository.recover_stale_jobs()
@@ -856,6 +846,17 @@ async def _lifespan_services(app: FastAPI):
             logging.getLogger(__name__).exception(
                 "Durable job restart recovery failed; stale work remains operator-visible"
             )
+        try:
+            # Reads of a disconnected Google account: left by a crash, by a failed
+            # deletion, or by a Disconnect from before it removed them. After job recovery, so the
+            # receipts of reads it settled are marked as well.
+            from src.integrations.disconnected_reads import remove_stored_reads
+
+            remaining_reads = await remove_stored_reads()
+            if remaining_reads:
+                logging.getLogger(__name__).warning("%d stored read(s) of disconnected accounts could not be deleted", remaining_reads)
+        except Exception:
+            logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
         # Routine installs stage workflow/package bytes outside discoverable roots
         # until their canonical selector transaction commits. Reconcile committed
         # staging, and remove only proven uncommitted staging, before scheduler

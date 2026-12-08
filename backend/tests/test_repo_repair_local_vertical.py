@@ -1500,7 +1500,10 @@ async def test_local_native_cancel_and_fresh_instance_reconcile(tmp_path: Path, 
 
     workspace = tmp_path / "workspace"
     workspace.mkdir(mode=0o700)
-    repository, source_before, _ = _init_repository(workspace)
+    # The repository's test outlives the 30 s job deadline, so the job cannot
+    # finish before the cancel: with the 0.8 s default a loaded runner let the
+    # job finish first and the cancel found no process (#1425).
+    repository, source_before, _ = _init_repository(workspace, test_sleep_seconds=300.0)
     sandbox_settings = RepoSandboxSettings(enabled=True, executor_kind="local", docker_socket="", worker_image_digest="")
     monkeypatch.setattr(settings, "workspace_dir", str(workspace))
     monkeypatch.setattr(settings, "repo_sandbox", sandbox_settings)

@@ -335,6 +335,7 @@ async def test_many_long_messages_of_one_session_fit_the_native_queue(client, as
 
     async with async_db() as db:
         db.add(Session(id="session-1", owner_principal_id="operator"))
+        await db.flush()
         db.add_all([QueuedInsight(content=f"Note {index:03d} " + "x" * 150, session_id="session-1",
                                   owner_principal_id="operator", operator_session_id="root")
                     for index in range(120)])

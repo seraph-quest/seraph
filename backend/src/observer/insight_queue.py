@@ -3,7 +3,7 @@
 import logging
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlmodel import select
 
 from src.db.engine import commit_or_defer, get_session
@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 # Insights older than this are expired and cleaned up, except while focus mode holds them
 EXPIRY_HOURS = 24
 PEEK_ALL_LIMIT = 100
+_EXPIRY_FROM = func.coalesce(QueuedInsight.expiry_from, QueuedInsight.created_at)
 
 
 def _cutoff_time() -> datetime:
@@ -27,7 +28,7 @@ def _cutoff_time() -> datetime:
 
 
 def _is_fresh(row: QueuedInsight, cutoff: datetime) -> bool:
-    ts = row.created_at
+    ts = row.expiry_from or row.created_at
     # SQLite may strip timezone info; make comparison safe
     if ts.tzinfo is None:
         return ts > cutoff.replace(tzinfo=None)
@@ -188,7 +189,7 @@ class InsightQueue:
         logger.info("Drained %d insight(s) from queue (%d expired)", len(items), len(all_rows) - len(items))
         return items
 
-    async def peek_all(self) -> list[QueuedInsight]:
+    async def peek_all(self, limit: int | None = PEEK_ALL_LIMIT) -> list[QueuedInsight]:
         """Return all non-expired items ordered by urgency desc without removing them.
 
         Expired and orphaned rows are already filtered from the result; their
@@ -202,12 +203,12 @@ class InsightQueue:
             with db.no_autoflush:
                 result = await db.execute(
                     select(QueuedInsight)
-                    .where(QueuedInsight.created_at > cutoff)
-                    .order_by(QueuedInsight.urgency.desc())
-                    .limit(PEEK_ALL_LIMIT)
+                    .where(_EXPIRY_FROM > cutoff)
+                    .order_by(QueuedInsight.urgency.desc(), QueuedInsight.created_at)
+                    .limit(limit)
                 )
                 items = await _remove_invalid_goal_rows(db, list(result.scalars().all()))
-                expired_result = await db.execute(select(QueuedInsight).where(QueuedInsight.created_at <= cutoff))
+                expired_result = await db.execute(select(QueuedInsight).where(_EXPIRY_FROM <= cutoff))
                 expired_rows = list(expired_result.scalars().all())
                 for row in expired_rows:
                     await db.delete(row)
@@ -233,14 +234,14 @@ class InsightQueue:
     async def restart_expiry(self) -> None:
         """Count the expiry of every queued item from now: focus held them, and it is about to end."""
         async with get_session() as db:
-            await db.execute(update(QueuedInsight).values(created_at=datetime.now(timezone.utc)))
+            await db.execute(update(QueuedInsight).values(expiry_from=datetime.now(timezone.utc)))
 
     async def count(self) -> int:
         """Count non-expired items."""
         cutoff = _cutoff_time()
         async with get_session() as db:
             result = await db.execute(
-                select(QueuedInsight).where(QueuedInsight.created_at > cutoff)
+                select(QueuedInsight).where(_EXPIRY_FROM > cutoff)
             )
             rows = await _remove_invalid_goal_rows(db, list(result.scalars().all()))
             return len(rows)
@@ -251,8 +252,8 @@ class InsightQueue:
         async with get_session() as db:
             result = await db.execute(
                 select(QueuedInsight)
-                .where(QueuedInsight.created_at > cutoff)
-                .order_by(QueuedInsight.urgency.desc())
+                .where(_EXPIRY_FROM > cutoff)
+                .order_by(QueuedInsight.urgency.desc(), QueuedInsight.created_at)
                 .limit(limit)
             )
             return await _remove_invalid_goal_rows(db, list(result.scalars().all()))

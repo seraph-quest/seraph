@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import select, update
 
 from src.db.models import QueuedInsight
 from src.observer.insight_queue import insight_queue
@@ -43,6 +44,14 @@ async def _meeting_ends():
 async def _set_mode(client, mode):
     assert (await client.put("/api/settings/interruption-mode", json={"mode": mode})).status_code == 200
     await drain_tracked_tasks()
+
+
+def _native(monkeypatch):
+    """Native notifications only, with the daemon connected."""
+    from src.observer import delivery
+
+    monkeypatch.setattr(delivery, "_active_channel_adapters", lambda: {"native_notification"})
+    context_manager.update_screen_context("Safari", None)
 
 
 async def _age_queue(async_db, hours):
@@ -106,8 +115,8 @@ async def test_focus_that_starts_while_a_bundle_is_prepared_holds_it(async_db, s
     await insight_queue.enqueue("Review the launch notes.")
     read = insight_queue.peek_all
 
-    async def read_then_focus():
-        rows = await read()
+    async def read_then_focus(**kwargs):
+        rows = await read(**kwargs)
         context_manager.update_interruption_mode("focus")
         return rows
 
@@ -121,7 +130,7 @@ async def test_two_deliveries_at_once_send_a_message_once(async_db, sent, monkey
     rows = {"one": SimpleNamespace(id="one", content="Review the launch notes.", intervention_id=None)}
     reading, go = asyncio.Event(), asyncio.Event()
 
-    async def peek_all():
+    async def peek_all(**_kwargs):
         found = list(rows.values())
         reading.set()
         await go.wait()
@@ -155,12 +164,12 @@ async def test_a_message_does_not_expire_while_focus_holds_it(client, async_db, 
 
 
 @pytest.mark.asyncio
-async def test_more_messages_than_one_bundle_holds_all_go_out(client, async_db, sent):
+async def test_more_messages_than_one_read_shows_all_go_out(client, async_db, sent):
     await _set_mode(client, "focus")
     async with async_db() as db:
         db.add_all([QueuedInsight(content=f"Note {index}.") for index in range(130)])
     await _set_mode(client, "balanced")
-    assert len(sent) == 2 and await insight_queue.count() == 0
+    assert sum(text.count("- Note") for text in sent) == 130 and await insight_queue.count() == 0
 
 
 @pytest.mark.asyncio
@@ -298,11 +307,53 @@ async def test_restarting_the_expiry_keeps_the_order_and_messages_still_expire(c
                     for index in range(5)])
     before = [item.content for item in await insight_queue.peek_all()]
     context_manager._context.user_state = "in_meeting"
+    queued_at = [item.created_at for item in await insight_queue.peek_all()]
     for mode in ("balanced", "focus", "balanced"):
         await _set_mode(client, mode)
-        assert [item.content for item in await insight_queue.peek_all()] == before
+        rows = await insight_queue.peek_all()
+        assert [item.content for item in rows] == before == [f"Note {index}." for index in range(5)]
+        assert [item.created_at for item in rows] == queued_at  # what the operator sees stays true
     # Focus is off: a day later they expire as usual.
     async with async_db() as db:
-        from sqlalchemy import update
-        await db.execute(update(QueuedInsight).values(created_at=now - timedelta(hours=25)))
+        await db.execute(update(QueuedInsight).values(expiry_from=now - timedelta(hours=25)))
     assert await insight_queue.peek_all() == [] and sent == []
+
+
+@pytest.mark.asyncio
+async def test_focus_does_not_revive_what_had_already_expired(client, async_db, sent):
+    await _age_queue(async_db, 25)
+    await _set_mode(client, "focus")
+    await _set_mode(client, "balanced")
+    assert sent == []
+    async with async_db() as db:
+        assert (await db.execute(select(QueuedInsight))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_many_long_messages_of_one_session_fit_the_native_queue(client, async_db, sent, monkeypatch):
+    from src.db.models import NativeNotificationOutbox, Session
+
+    async with async_db() as db:
+        db.add(Session(id="session-1", owner_principal_id="operator"))
+        db.add_all([QueuedInsight(content=f"Note {index:03d} " + "x" * 150, session_id="session-1",
+                                  owner_principal_id="operator", operator_session_id="root")
+                    for index in range(120)])
+    _native(monkeypatch)
+    await _set_mode(client, "focus")
+    await _set_mode(client, "balanced")
+    assert await insight_queue.count() == 0
+    async with async_db() as db:
+        bodies = [row.body for row in (await db.execute(select(NativeNotificationOutbox))).scalars()]
+    text = "".join(bodies)
+    assert len(bodies) > 1 and all(text.count(f"Note {index:03d} ") == 1 for index in range(120))
+
+
+@pytest.mark.asyncio
+async def test_a_message_the_browser_may_not_get_does_not_hold_back_the_others(client, async_db, sent):
+    async with async_db() as db:
+        db.add(QueuedInsight(content="Private note.", owner_principal_id="operator", operator_session_id="root", urgency=4))
+    await insight_queue.enqueue("Review the launch notes.")
+    await _set_mode(client, "focus")
+    await _set_mode(client, "balanced")
+    assert len(sent) == 1 and "Review the launch notes." in sent[0] and "Private" not in sent[0]
+    assert [item.content for item in await insight_queue.peek_all()] == ["Private note."]

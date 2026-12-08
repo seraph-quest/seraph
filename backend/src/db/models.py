@@ -2934,6 +2934,8 @@ class QueuedInsight(SQLModel, table=True):
     urgency: int = Field(default=3)
     reasoning: str = Field(default="")
     created_at: datetime = Field(default_factory=_now)
+    # The expiry counts from here once focus mode has held the message; otherwise from created_at.
+    expiry_from: Optional[datetime] = Field(default=None)
 
 
 # ─── GuardianIntervention ──────────────────────────────

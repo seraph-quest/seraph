@@ -573,13 +573,8 @@ class ContextManager:
                 # Cleared first: a release asked for while this one runs stays owed.
                 still_due, self._release_due = self._release_due, False
                 try:
-                    delivered_count = batch = await deliver_queued_bundle()
-                    left = await insight_queue.count()
-                    while batch and left:  # one bundle holds a limited number of messages
-                        batch = await deliver_queued_bundle()
-                        delivered_count += batch
-                        left = await insight_queue.count()
-                    still_due = still_due and left > 0
+                    delivered_count = await deliver_queued_bundle()
+                    still_due = still_due and await insight_queue.count() > 0
                 finally:
                     self._release_due = self._release_due or still_due
             await log_background_task_event(

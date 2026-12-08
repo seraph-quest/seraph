@@ -1133,6 +1133,10 @@ async def set_interruption_mode(body: InterruptionModeRequest):
         # Before the mode changes, so no reader expires what focus held back.
         await insight_queue.restart_expiry()
 
+    elif body.mode == focus:
+        with contextlib.suppress(Exception):  # never a reason to refuse quiet
+            await insight_queue.peek_all()  # drops what has already expired, so focus does not keep it
+
     # Update in-memory context
     context_manager.update_interruption_mode(body.mode)
 

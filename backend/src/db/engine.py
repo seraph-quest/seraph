@@ -636,6 +636,10 @@ async def _ensure_legacy_columns(conn) -> None:
         await conn.exec_driver_sql(
             "ALTER TABLE queued_insights ADD COLUMN goal_revision INTEGER"
         )
+    if queued_insight_columns and "expiry_from" not in queued_insight_columns:
+        await conn.exec_driver_sql(
+            "ALTER TABLE queued_insights ADD COLUMN expiry_from DATETIME"
+        )
 
     guardian_intervention_columns = await _table_columns("guardian_interventions")
     if guardian_intervention_columns and "active_project" not in guardian_intervention_columns:

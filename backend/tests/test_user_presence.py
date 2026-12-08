@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -182,3 +182,40 @@ async def test_a_return_the_daemon_was_silent_at_is_made_up_for_at_its_next_post
         context_manager.update_screen_context("Mail", None)
         await drain_tracked_tasks()
         await _each_sent_once(night)
+
+
+@pytest.mark.asyncio
+async def test_a_night_away_is_one_observed_change(night):
+    from src.db.models import MemoryEpisode
+
+    async def episodes():
+        async with night.async_db() as db:
+            return len((await db.execute(select(MemoryEpisode))).scalars().all())
+
+    _chat()
+    await night.pass_hours(1)
+    before = await episodes()
+    states = await night.pass_hours(2)
+    assert set(states) == {"away"} and await episodes() == before
+
+
+@pytest.mark.asyncio
+async def test_a_mode_change_and_a_rest_message_are_activity(client):
+    context_manager._context.user_state = "away"
+    assert context_manager.get_context().last_interaction is None
+    assert (await client.put("/api/settings/interruption-mode", json={"mode": "active"})).status_code == 200
+    assert context_manager.get_context().last_interaction is not None
+    context_manager._context.last_interaction = None
+    with patch("src.api.chat.enter_chat_route", AsyncMock(return_value=({"reason": "blocked"}, "blocked", False))):
+        await client.post("/api/chat", json={"message": "Hello"})
+    assert context_manager.get_context().last_interaction is not None
+
+
+@pytest.mark.asyncio
+async def test_reading_saved_modes_or_a_screen_text_is_not_activity(async_db):
+    context_manager.use_strictest_modes()
+    assert context_manager.get_context().user_state == "away"
+    await context_manager.restore_saved_modes(UserProfile(id="singleton", interruption_mode="balanced"))
+    context_manager.update_screen_context(None, "Some text")
+    assert context_manager._last_activity() is None
+    assert (await context_manager.refresh()).user_state == "away"

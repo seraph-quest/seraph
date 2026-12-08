@@ -960,6 +960,7 @@ async def poll_loop(
     each context switch. Blocked apps are never screenshotted.
     """
     last_posted: str | None = None
+    last_posted_at = 0.0
     was_idle = False
     shown_notification_ids: set[str] = set()
     daemon_worker_id = worker_id or DAEMON_WORKER_ID
@@ -1092,6 +1093,14 @@ async def poll_loop(
                         window_title=window_title,
                         last_poll_at=poll_at,
                     )
+                    # The backend takes a silent daemon for an absent user, so say that they are still
+                    # (or again) here. A failed idle check reads 0.0 and shows nothing about them.
+                    if idle_secs > 0 and time.time() - last_posted_at >= idle_timeout:
+                        try:
+                            await context_poster.post(client, {"active_window": active_window})
+                            last_posted_at = time.time()
+                        except httpx.HTTPError as exc:
+                            logger.warning("HTTP error posting context: %s", exc)
                     await asyncio.sleep(interval)
                     continue
 
@@ -1288,7 +1297,7 @@ async def poll_loop(
                     _write_daemon_status(
                         **status_update
                     )
-                    last_posted = active_window
+                    last_posted, last_posted_at = active_window, time.time()
                 except httpx.ConnectError:
                     logger.warning("Backend not reachable at %s — will retry", url)
                 except httpx.HTTPError as exc:

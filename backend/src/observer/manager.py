@@ -9,7 +9,9 @@ from typing import Awaitable, Callable
 from src.audit.runtime import log_background_task_event
 from src.observer.context import SOURCE_LEFT_OUT, CurrentContext
 from src.observer.salience import derive_observer_assessment
-from src.observer.user_state import InterruptionMode, UserState, user_state_machine
+from src.observer.user_state import (
+    InterruptionMode, UserState, is_deep_work_window, is_recent_activity, user_state_machine,
+)
 from src.utils.background import track_task
 from src.utils.clock import get_clock
 
@@ -172,7 +174,8 @@ class ContextManager:
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
         self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
         self.broadcast_insight_ids: set[str] = set()  # sent, but not yet deleted from the queue
-        self._release_due = False  # messages held by focus, or left from the last run, still have to go out
+        self._last_desktop_input: datetime | None = None  # when the daemon last saw the user at the desktop
+        self._release_due = False  # held messages still have to go out
         self._release_tried: tuple[int, bool] | None = None  # the connections at the last try
         self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
 
@@ -395,7 +398,7 @@ class ContextManager:
                     previous_state=old.user_state,
                     time_of_day=time_data.get("time_of_day", "unknown"),
                     is_working_hours=time_data.get("is_working_hours", False),
-                    last_interaction=shared.last_interaction,
+                    last_interaction=self._last_activity(),
                     active_window=shared.active_window,
                 )
 
@@ -479,6 +482,8 @@ class ContextManager:
                     and new_context.interruption_mode != InterruptionMode.focus.value
                 )
                 if triggered_bundle_delivery:
+                    # What cannot be sent now, with no transport connected, stays owed.
+                    self._release_due, self._release_tried = True, self._transports()
                     self._start_bundle_delivery(f"state transition {old.user_state} → {new_user_state}")
                 elif scope_key is None:
                     triggered_bundle_delivery = self._release_held_messages()
@@ -516,34 +521,47 @@ class ContextManager:
             )
             raise
 
+    def _last_activity(self) -> datetime | None:
+        """When the user last did something: a message or setting in Seraph, or input at the desktop."""
+        return max(filter(None, (self._context.last_interaction, self._last_desktop_input)), default=None)
+
+    def _transports(self) -> tuple[int, bool] | None:
+        """The connections a message can go out on, or ``None`` without any."""
+        from src.scheduler.connection_manager import ws_manager
+
+        transports = (ws_manager.connects if ws_manager.active_count else 0, self.is_daemon_connected())
+        return transports if any(transports) else None
+
     def release_held_messages(self) -> None:
         """Focus is over: send what it held now, or at the first refresh that finds it possible."""
         self._release_due, self._release_tried = True, None
         self._release_held_messages()
 
     def _release_held_messages(self) -> bool:
-        """Start the delivery still owed, if the user is free and a transport is connected.
+        """Start the delivery still owed, if the user is present and free and a transport is connected.
 
         After a try that left messages behind, only a new or lost connection starts another from here.
         """
-        from src.scheduler.connection_manager import ws_manager
-
+        if not self._release_due:
+            return False
         context = self.get_context()
-        transports = (ws_manager.connects if ws_manager.active_count else 0, self.is_daemon_connected())
-        if not any(transports):
+        transports = self._transports()
+        if transports is None:
             self._release_tried = None
         if (
-            not self._release_due
-            or context.interruption_mode == InterruptionMode.focus.value
+            context.interruption_mode == InterruptionMode.focus.value
             or context.user_state not in _UNBLOCKED_STATES
+            # The state is from the last refresh; these are from now.
+            or not is_recent_activity(self._last_activity())
+            or is_deep_work_window(context.active_window)
             # A blocked observer does not know whether the user is free.
             or (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
-            or not any(transports)
+            or transports is None
             or transports == self._release_tried
         ):
             return False
         self._release_tried = transports
-        self._start_bundle_delivery("focus mode or a restart held messages")
+        self._start_bundle_delivery("messages were held")
         return True
 
     def _start_bundle_delivery(self, cause: str) -> None:
@@ -645,13 +663,17 @@ class ContextManager:
 
         Supports partial updates — only overwrites fields that are non-None,
         so the window loop and OCR loop don't clobber each other's data.
-        Records timestamp for daemon heartbeat tracking.
+        Records timestamp for daemon heartbeat tracking. The daemon sends a window only
+        after recent input, so a window shows that the user is at the desktop.
         """
         if active_window is not None:
             self._context.active_window = active_window
+            self._last_desktop_input = get_clock().now(timezone.utc)
         if screen_context is not None:
             self._context.screen_context = screen_context
         self._context.last_daemon_post = get_clock().time()
+        if active_window is not None:
+            self._release_held_messages()  # the daemon counts as connected only shortly after a post
 
     def record_native_notification(
         self,
@@ -711,14 +733,20 @@ class ContextManager:
         if focus_ended:
             self.release_held_messages()
 
+    def _wait_for_the_user(self) -> None:
+        """A start is not a return: what the last run left queued goes out at the first activity."""
+        self._context.user_state = UserState.away.value
+        self._release_due = True
+
     def use_strictest_modes(self) -> None:
         """Startup could not read the saved modes: never run looser than the operator may have chosen."""
+        self._wait_for_the_user()
         self._apply_modes(_STRICTEST_MODES)
         self._unread_modes = set(_STRICTEST_MODES)
 
     def use_saved_modes(self, profile) -> None:
         """Apply every mode saved in ``profile`` at startup."""
-        self._release_due = True  # the last run may have ended before it could send what focus held
+        self._wait_for_the_user()
         self._apply_modes({name: getattr(profile, name) for name in _STRICTEST_MODES})
 
     async def restore_saved_modes(self, profile) -> None:

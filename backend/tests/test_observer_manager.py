@@ -488,6 +488,7 @@ class TestContextManagerRefresh:
     @pytest.mark.asyncio
     async def test_refresh_transition_logs_bundle_trigger(self, async_db):
         mgr = ContextManager()
+        mgr.update_last_interaction()
         mgr._context.user_state = "deep_work"
 
         with patch("src.observer.sources.time_source.gather_time", return_value={

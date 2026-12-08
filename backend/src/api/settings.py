@@ -1137,7 +1137,8 @@ async def set_interruption_mode(body: InterruptionModeRequest):
         with contextlib.suppress(Exception):  # never a reason to refuse quiet
             await insight_queue.peek_all()  # drops what has already expired, so focus does not keep it
 
-    # Update in-memory context
+    # Update in-memory context. The user is here: they have just changed it.
+    context_manager.update_last_interaction()
     context_manager.update_interruption_mode(body.mode)
 
     # Persist to DB

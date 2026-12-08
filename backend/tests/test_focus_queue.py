@@ -31,6 +31,7 @@ def sent(monkeypatch):
         "time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True})
     monkeypatch.setattr("src.observer.sources.calendar_source.gather_calendar", AsyncMock(return_value={
         "upcoming_events": [], "current_event": None}))
+    context_manager.update_last_interaction()  # the user is present throughout
     return texts
 
 

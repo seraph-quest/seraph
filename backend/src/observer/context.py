@@ -79,8 +79,9 @@ class CurrentContext:
     @property
     def calendar_unavailable(self) -> bool:
         """The calendar could not be read: no events here does not mean an empty calendar."""
-        return bool({"source_degraded:calendar", "source_error:calendar"}
-                    & set((self.data_quality_reason or "").split(",")))
+        reason = self.data_quality_reason or ""
+        return reason.startswith("observer_inactive:") or bool(
+            {"source_degraded:calendar", "source_error:calendar"} & set(reason.split(",")))
 
     def to_prompt_block(self) -> str:
         """Format as a text block for agent context injection."""

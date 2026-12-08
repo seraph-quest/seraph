@@ -252,7 +252,8 @@ async def test_briefing_and_guardian_inputs_carry_no_stale_observations_while_bl
     monkeypatch.setattr("src.memory.soul.read_soul", lambda: "# Soul")
     await daily_briefing.run_daily_briefing()
     assert len(prompts) == 1
-    assert "Standup" not in prompts[0] and "No events scheduled." in prompts[0]
+    assert "Standup" not in prompts[0] and "No events scheduled." not in prompts[0]
+    assert "Calendar unavailable" in prompts[0]
     assert "Observer: inactive (cordis_boot_proof_missing)" in prompts[0]
     assert "Time: unknown (unknown)" in prompts[0]
 

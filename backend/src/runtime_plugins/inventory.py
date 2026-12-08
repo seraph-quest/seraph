@@ -144,6 +144,8 @@ def _excluded(kind: str, rows: dict[str, tuple[str, str]]) -> tuple[Exclusion, .
 
 _LS = "src.app:_lifespan_services[step="
 _PW = "src.app:_provider_worker_lifespan[step="
+# The management-only boot (#1210): the same owners' steps, for the few that run without the Cordis runtime.
+_MO = "src.app:_management_only_services[step="
 _JOB = "src.scheduler.engine:init_scheduler[job="
 _T = "seraph-trust"
 
@@ -171,6 +173,7 @@ OWNERS: tuple[Owner, ...] = (
     }, required=True),
     *_owned("seraph.authority.v1", _T, {
         f"{_LS}_reconcile_operator_auth_mode]": "lifespan_step",
+        f"{_MO}_reconcile_operator_auth_mode]": "lifespan_step",
         "src.auth.service:verify_secret": "thread",
     }, required=True),
     *_owned("seraph.audit.v1", _T, {
@@ -263,6 +266,7 @@ OWNERS: tuple[Owner, ...] = (
         f"{_LS}connection_sync_runtime.start]": "lifespan_step",
         f"{_LS}connection_sync_runtime.stop]": "lifespan_step",
         f"{_LS}purge_cordis_mail_results]": "lifespan_step",
+        f"{_MO}purge_cordis_mail_results]": "lifespan_step",
         "src.integrations.connection_sync:ConnectionSyncService": "lifecycle_method",
         "src.integrations.connection_sync:ConnectionSyncService.synchronize": "background_task",
         "src.integrations.connection_sync:ConnectionSyncService._synchronize": "thread",
@@ -274,6 +278,9 @@ OWNERS: tuple[Owner, ...] = (
     *_owned("seraph.scheduler.v1", "seraph-lifecycle", {
         f"{_LS}init_scheduler]": "lifespan_step", f"{_LS}sync_scheduled_jobs]": "lifespan_step",
         f"{_LS}shutdown_scheduler]": "lifespan_step",
+        # #1210: retention jobs only; the lifecycle is declined with the typed reason, never started.
+        f"{_MO}init_scheduler]": "lifespan_step", f"{_MO}shutdown_scheduler]": "lifespan_step",
+        f"{_MO}runtime_lifecycle.decline]": "lifespan_step",
         f"{_LS}runtime_lifecycle.start]": "lifespan_step", f"{_LS}runtime_lifecycle.stop]": "lifespan_step",
         "src.runtime_plugins.lifecycle:RuntimeLifecycle": "lifecycle_method",
         "src.scheduler.engine:init_scheduler": "scheduler_job",
@@ -365,7 +372,9 @@ OWNERS = (*OWNERS,
         "src.guardian.post_dp_guardian_memory_gap_closure:guardian_memory_false_claim_scan_v2_receipts":
             "subprocess"}),
     # The gate itself: attached after the boot cutover, detached first at shutdown (#1208).
-    *_owned("seraph.http.v1", _COCKPIT, {f"{_LS}interface_gate.attach]": "lifespan_step",
+    *_owned("seraph.http.v1", _COCKPIT, {f"{_MO}interface_gate.attach]": "lifespan_step",
+                                         f"{_MO}interface_gate.detach]": "lifespan_step",
+                                         f"{_LS}interface_gate.attach]": "lifespan_step",
                                          f"{_LS}interface_gate.detach]": "lifespan_step"}),
     *_owned("seraph.websocket.v1", _COCKPIT, {
         "src.api.ws:router": "router", "src.api.ws:websocket_chat": "websocket background_task thread",
@@ -415,7 +424,7 @@ OWNERS = (*OWNERS,
     #   (observations past retention, capture files past age or size): deleting
     #   data never depends on a plugin. Its receipt names the domain's block.
     *_owned("seraph.observer.v1", "seraph-edge", {
-           **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
+           **{f"{prefix}context_manager.update_{mode}_mode]": "lifespan_step" for prefix in (_LS, _MO)
               for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")},
            f"{_JOB}screen_cleanup]": "scheduler_job",
            "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
@@ -424,7 +433,10 @@ OWNERS = (*OWNERS,
     # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
     *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",
                                                 f"{_LS}adapter_gate.attach]": "lifespan_step",
-                                                f"{_LS}adapter_gate.detach]": "lifespan_step"}),
+                                                f"{_LS}adapter_gate.detach]": "lifespan_step",
+                                                # #1210: begun and never attached, so every adapter stays refused.
+                                                f"{_MO}adapter_gate.begin]": "lifespan_step",
+                                                f"{_MO}adapter_gate.detach]": "lifespan_step"}),
 )
 _CAP = "seraph-capabilities"
 
@@ -652,7 +664,7 @@ GAPS: tuple[Gap, ...] = (
     # profile's bundles; the lifespan retirement moves them under their plugins.
     *_gap(None, None, "#1211",
           "the lifespan starts these before interface activation, whatever bundles the profile selects",
-          {f"{_LS}get_or_create_profile]": "lifespan_step",
+          {f"{_LS}get_or_create_profile]": "lifespan_step", f"{_MO}get_or_create_profile]": "lifespan_step",
            "src.operator.home_projection:HomeProjection": "lifecycle_method",
            f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
     *_gap(None, None, "#1211",
@@ -661,7 +673,8 @@ GAPS: tuple[Gap, ...] = (
            # The spawn runs in the shared start body (start and the #1344 deferred restart).
            "src.runtime_plugins.bridge:CordisHost._start_locked": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
-           f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
+           f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step",
+           f"{_MO}cordis_host.decline]": "lifespan_step"}),
 )
 
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
@@ -677,6 +690,13 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.app:lifespan[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
         "src.app:lifespan[step=_provider_worker_lifespan]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
         f"{_PW}_lifespan_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
+        f"{_PW}management_only_cause]": ("lifespan_step", _BOOTSTRAP + "reads the launcher's management-only reason (#1210)"),
+        f"{_PW}_management_only_services]": ("lifespan_step", _BOOTSTRAP + "the same wiring for a management-only boot (#1210)"),
+        f"{_MO}management_only_reason]": ("lifespan_step", _BOOTSTRAP + "names the typed management-only reason"),
+        f"{_MO}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
+        f"{_MO}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
+        f"{_MO}seam.begin]": ("lifespan_step", _BOOTSTRAP + "closes every capability seam; none attaches in this boot"),
+        f"{_MO}seam.detach]": ("lifespan_step", _BOOTSTRAP + "ends that closed state at shutdown"),
         f"{_PW}drain_tracked_tasks]": ("lifespan_step", _BOOTSTRAP + "shutdown drain of tracked tasks"),
         f"{_PW}asyncio.to_thread]": ("lifespan_step", _BOOTSTRAP + "shutdown join of tracked threads"),
         "src.app:_provider_worker_lifespan": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
@@ -822,6 +842,9 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
     _flag("SERAPH_HOST_MODE", "security_switch",
           "operator authentication boundary: native host mode (#1138) refuses /api and /ws requests that "
           "bypassed the loopback HTTPS ingress (https_ingress_required)"),
+    _flag("SERAPH_MANAGEMENT_ONLY", "security_switch",
+          "execution authority: the launcher's typed reason for a management-only boot (#1210); it only restricts, "
+          "so no patch row may lift it"),
     # Launcher-only flags (manage.sh starts a native process before the backend boots).
     _flag("DAEMON_ENABLED", "security_switch",
           _CONSENT + "starts the native screen-capture daemon under the OS capture permission", launcher=True),
@@ -841,7 +864,8 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
 )
 # String settings fields that select composition. Hand-kept and review-only:
 # no scan finds these, so review adds each new selector here.
-STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE", "SERAPH_HOST_MODE"})
+STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE", "SERAPH_HOST_MODE",
+                              "SERAPH_MANAGEMENT_ONLY"})
 _LAUNCHER_FLAG = re.compile(r"\$\{?([A-Z][A-Z0-9_]*_ENABLED)\b")
 _ENV = "src.observer.screen_analysis_settings"
 
@@ -1128,7 +1152,8 @@ def accounted() -> set[tuple[str, str]]:
 # or attribute (``spawn = subprocess.Popen; spawn(...)``). Review catches those.
 
 LIFESPAN_MODULE = "src.app"
-LIFESPAN_FUNCTIONS = frozenset({"lifespan", "_provider_worker_lifespan", "_lifespan_services"})
+LIFESPAN_FUNCTIONS = frozenset({"lifespan", "_provider_worker_lifespan", "_lifespan_services",
+                                "_management_only_services"})
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "api_route"})
 # Canonical subprocess forms. ``os.fork``/``forkpty``/``spawn*``/``exec*``/``posix_spawn*`` match by prefix.
 SUBPROCESS_CALLS = frozenset({

@@ -578,6 +578,25 @@ receipts yet.
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
 
+**Management-only start without the Cordis runtime** from
+[#1210](https://github.com/seraph-quest/seraph/issues/1210) (A3.3 slice 7 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**: the
+first slice of that issue. When the launcher's own check finds no reviewed Node
+or no built `runtime/cordis` package, `./manage.sh -e dev local up` and
+`./manage.sh -e prod host up|run` start the backend management-only. Sign-in,
+status, composition repair, consent withdrawal, settings and the vault work with
+no provider key. Every other route answers the typed 503
+`management_only_<reason>`, WebSockets close with 1013, and no agent service,
+scheduled job (except retention), dispatch, adapter or Cordis child starts. This
+includes domains rolled back to the legacy owner: they run again at the next full
+start. The launcher, `local status`/`host status`, `/api/runtime/status`
+(`management_only`) and a cockpit banner that cannot be dismissed name the reason
+and the fix. Partial because the Node bootstrap entry that spawns the Python
+worker, its scrubbed `process.env` allowlist, its PID 1 and signal handling, the
+Docker entry, the profile-scoped child composition and the Linux host receipts
+are not built. See the
+[guide section](./12-current-app-guide.md#management-only-start-1210).
+
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
 [#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
@@ -624,7 +643,8 @@ an abort leaves the row unchanged
 - uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
   the passive worker from Node, and the `python-host` plugin only reports
   readiness (the Node entry is #1210, the pure factory #1211);
-- automatic interface cutover waits for the #1210 management-only fallback;
+- automatic interface cutover is not built; its #1210 management-only fallback
+  now covers a runtime that is missing at start, not a child lost later;
 - the lifespan still starts the home projection and loads the profile settings
   whatever bundles the profile selects;
 - a lost Cordis child (with no gate refresh) closes an idle open WebSocket
@@ -702,7 +722,7 @@ See the
 
 **Optional adapter interfaces** from
 [#1209](https://github.com/seraph-quest/seraph/issues/1209) (A3.3 slice 6 of
-[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Shipped**.
 Two owner rows are added, audited, by the same additive optional-domain rule
 (`OPTIONAL_DOMAIN_INTRODUCTIONS`); they are adapters, not capability seams:
 `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
@@ -729,7 +749,10 @@ an unreadable consent store degrades only that domain or adapter: its routes
 answer the shared typed 503 and its jobs skip, while chat, settings, the
 scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
 reports `adapter_runtime`, and Settings lists each adapter that is not running
-with its fix. The #1205 inventory rows for these adapters are owned. Since
+with its fix. A screenshot-folder scan that fails or can open or store no image, and an analysis
+run in which no image could be analysed, report that adapter `degraded` with its fix
+until a later scan works or a screenshot is analysed, and a screenshot folder that does
+not exist reports it `inactive`. The #1205 inventory rows for these adapters are owned. Since
 #1360 the observer's context refresh and calendar context source run only
 while `seraph.observer.v1` is active (otherwise the refresh fails closed,
 neutralising every stored snapshot's time, calendar, git and screen data, and
@@ -738,14 +761,12 @@ visible `background_job_status` block that the next admitted run clears), and
 the calendar source contacts Google only while the calendar seam admits it.
 The screen retention job (it only deletes existing data) and the lifespan's
 policy-mode loading (skipping it would widen policy to the defaults) are owned
-but deliberately not gated. Partial because:
-- the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
-  are not yet adapters of `seraph.channels.v1`;
-- a failure inside a running adapter is recorded by its job, not yet reported
-  in `adapter_runtime`;
-- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
-  still composes the observer plugin in the child (only its adapters stay
-  inactive).
+but deliberately not gated. The Gmail and Calendar watchers (governed mail
+watches and `calendar_scan`) are by design not adapters of `seraph.channels.v1`:
+the mail and calendar capability seams admit them. The Cordis plugin set is still
+the one fixed `profile.json`, so `headless` still composes the observer plugin in
+the child (only its adapters stay inactive); profile-scoped composition is part of
+#1210.
 
 See the
 [guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).

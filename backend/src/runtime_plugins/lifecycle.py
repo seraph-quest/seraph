@@ -100,6 +100,9 @@ class LifecycleFenced(LifecycleBlocked):
 
 
 def lifecycle_recovery(reason: str) -> str:
+    if reason.startswith("management_only_"):
+        from .management_only import management_only_recovery
+        return management_only_recovery(reason)
     if reason.startswith("cordis_") or reason == "composition_boot_proof_missing":
         return ("Start the Cordis runtime (npm ci --prefix runtime/cordis --ignore-scripts, then "
                 "./manage.sh local up); scheduled work resumes on the next tick once it reports ready. "
@@ -683,6 +686,14 @@ class RuntimeLifecycle:
             from src.work_board.dispatcher import _dispatcher
             self.attempt_cleanup = _dispatcher.drain_attempt_past_bound
         return [await self.activate(domain) for domain in LIFECYCLE_DOMAINS]
+
+    def decline(self, reason: str | None) -> None:
+        """Report why a management-only boot (#1210) never starts this lifecycle; ``None`` ends that boot."""
+        for domain in LIFECYCLE_DOMAINS:
+            if reason is None:
+                self._set_status(domain, "inactive", "lifecycle_not_started")
+            else:
+                self._set_status(domain, "blocked", reason)
 
     async def stop(self) -> None:
         """Shutdown, bounded: close admission first, abort a live transition, keep today's teardown.

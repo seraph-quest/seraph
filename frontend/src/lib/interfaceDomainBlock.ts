@@ -67,6 +67,14 @@ export async function announceInterfaceDomainBlock(response: Response): Promise<
   return block;
 }
 
+/**
+ * Whether this block means the whole backend booted management-only (#1210):
+ * its Cordis runtime is missing, so only a restart with it ends the block.
+ */
+export function isManagementOnlyBlock(block: InterfaceDomainBlock): boolean {
+  return block.reason.startsWith("management_only_");
+}
+
 /** Operator-facing label for one block. */
 export function interfaceDomainBlockLabel(block: InterfaceDomainBlock): string {
   const name = block.domain === "seraph.settings.v1" ? "Settings" : block.domain === "seraph.http.v1" ? "Cockpit API" : "Live chat connection";

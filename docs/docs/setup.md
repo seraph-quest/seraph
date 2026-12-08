@@ -87,8 +87,12 @@ conversation) and **Reanalyze** on a single screenshot, which is an explicit
 action and runs even while screenshot folder analysis is off. If the
 stored switches become unreadable, every scheduled model call pauses and the
 panel asks you to set every job and confirm before replacing them.
-`SCHEDULER_ENABLED=false` still stops all scheduled work, including Work
-dispatch.
+To stop all scheduled work, including Work dispatch, put this in
+`<workspace>/composition.patch.json` and restart (add only the row if the file
+already exists):
+`{"schema": "seraph-composition-patch.v1", "rows": [{"id": "seraph.scheduler.v1#enabled", "value": false}]}`.
+The old `SCHEDULER_ENABLED` variable is removed; `SCHEDULER_ENABLED=false`
+without that row stops Seraph from starting.
 
 ### Optional model settings
 
@@ -162,7 +166,6 @@ These control when proactive features run (briefings, reviews, working hours):
 | `ACTIVITY_DIGEST_HOUR` | `20` | Hour for the daily screen activity digest |
 | `WEEKLY_REVIEW_HOUR` | `18` | Hour for the Sunday weekly activity review |
 | `SCREEN_OBSERVATION_RETENTION_DAYS` | `90` | Days to keep screen observations before cleanup |
-| `SCHEDULER_ENABLED` | `true` | Enable/disable background scheduler (per-job model toggles are in Settings → Automation) |
 
 ### Optional observer settings
 

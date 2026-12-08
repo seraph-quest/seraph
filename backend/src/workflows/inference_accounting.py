@@ -832,18 +832,26 @@ class InferenceAccountingRepositoryMixin:
                     if row.operation_id in operation_ids or row.job_id in job_ids)
             await self._shadow_helper(db, selected, found)
             return found
-        from src.db.engine import transaction_wrote
+        from sqlalchemy.exc import OperationalError
+        from src.db.engine import StateProviderUnavailable, is_database_locked, transaction_wrote
         if not await db.run_sync(transaction_wrote):
-            async with self._session() as own:
-                await self._accounting_begin(own)
-                account = await own.get(InferenceAccountingOwner, "deployment")
-                with _continuity_lock(root) as workspace:
-                    ledger = await self._open_ledger(own, workspace, account)
-                    rows = await self._ledger_rows(own, ledger, or_(
-                        InferenceCostReservation.operation_id.in_(operation_ids),
-                        InferenceCostReservation.job_id.in_(job_ids)))
-                    await self._seal_pending_reseal(own, workspace, account)
-                    return rows
+            try:
+                async with self._session() as own:
+                    await self._accounting_begin(own)
+                    account = await own.get(InferenceAccountingOwner, "deployment")
+                    with _continuity_lock(root) as workspace:
+                        ledger = await self._open_ledger(own, workspace, account)
+                        rows = await self._ledger_rows(own, ledger, or_(
+                            InferenceCostReservation.operation_id.in_(operation_ids),
+                            InferenceCostReservation.job_id.in_(job_ids)))
+                        await self._seal_pending_reseal(own, workspace, account)
+                        return rows
+            except StateProviderUnavailable as exc:
+                raise InferenceAccountingError("accounting_continuity_unavailable") from exc
+            except OperationalError as exc:
+                if not is_database_locked(exc):
+                    raise
+                raise InferenceAccountingError("accounting_continuity_busy") from exc
         try:
             account, rows = await self._accounting_rows(db)
             with _continuity_lock(root) as workspace:
@@ -979,7 +987,7 @@ class InferenceAccountingRepositoryMixin:
         from src.db.engine import commit_guard
         # The writer's own commit fence must not govern this pass's reseal.
         with commit_guard(None):
-            await self.verify_inference_ledger_in_background()
+            await self._full_ledger_pass()
 
     async def ensure_inference_ledger(self, *, continuity_workspace=None) -> dict[str, object]:
         """Create the deployment's spend ledger once; it holds no amount (#1284).
@@ -1494,8 +1502,20 @@ class InferenceAccountingRepositoryMixin:
         count towards the next one. A failure, or a snapshot that cannot be
         read, is checked with the full in-process verification under the
         writer lock, which reseals the ledger and records a ``history_gap``
-        instead of blocking (#1284).
+        instead of blocking (#1284). Invalid group evidence cannot be resealed
+        and raises.
         """
+        from src.workflows import inference_ledger
+        workspace = SimpleNamespace(host_root=Path(settings.workspace_dir).resolve())
+        if not inference_ledger.claim_full_pass(workspace):
+            return {"status": "already_running"}
+        try:
+            return await self._full_ledger_pass()
+        finally:
+            inference_ledger.release_full_pass(workspace)
+
+    async def _full_ledger_pass(self) -> dict[str, object]:
+        """The pass itself; the caller holds the workspace's ``claim_full_pass``."""
         import logging
         import sqlite3
         from src.utils.background import run_in_tracked_thread
@@ -1505,6 +1525,7 @@ class InferenceAccountingRepositoryMixin:
         database = canonical_workspace_database_path(settings.workspace_dir)
         if not Path(database).is_file():
             return {"status": "not_initialized"}
+        checked = SimpleNamespace(host_root=root)
         try:
             # The session opens no connection: it only makes a maintenance step
             # wait for this reader, as it does for every other database user.
@@ -1516,19 +1537,34 @@ class InferenceAccountingRepositoryMixin:
             deployment_id, failure, revision = "", "ledger_snapshot_unavailable", None
         if deployment_id is None:
             return {"status": "not_initialized"}
-        verified = (SimpleNamespace(host_root=root), SimpleNamespace(deployment_id=deployment_id, revision=revision))
         if failure == inference_ledger.V1_LEDGER_SKIPPED:
             return {"status": "skipped_v1_ledger", "revision": revision}
         if failure is None:
-            inference_ledger.record_full_verification(*verified)
+            inference_ledger.record_full_verification(checked,
+                SimpleNamespace(deployment_id=deployment_id, revision=revision))
             return {"status": "verified", "revision": revision}
-        inference_ledger.forget_full_verification(*verified)
+        inference_ledger.forget_full_verification(checked)
+        refused = None
         try:
             async with self._session() as db:
                 await self._accounting_begin(db)
-                account, rows = await self._accounting_rows(db)
                 with _continuity_lock(root) as workspace:
-                    self._assert_accounting_continuity(workspace, account, rows, db=db)
+                    account, rows = await self._accounting_rows(db)
+                    if account is not None:  # plain values: a rollback expires the row
+                        refused = SimpleNamespace(deployment_id=account.deployment_id, revision=account.revision)
+                    try:
+                        self._assert_accounting_continuity(workspace, account, rows, db=db)
+                    except InferenceAccountingError as exc:
+                        from src.workflows.inference_group_lookup import classify_group_lookup
+                        if (exc.code != "general_task_group_lookup_invalid"
+                                or any(classify_group_lookup(row) == "invalid" for row in rows)):
+                            raise
+                        # A drifted lookup key is an unhashed hint: rederive it
+                        # from sealed evidence, as a writer that meets it does.
+                        # A missing key still waits for startup's migration.
+                        await self._assert_group_keys_present(db)
+                        db.info[_LEDGER_CONTEXT_KEY] = (workspace, account)
+                        await self._reseal_ledger(db, "ledger_group_key_mismatch")
                     if db.info.get(_RESEAL_PENDING_KEY):
                         await self._persist_accounting_witness(db, workspace, account, rows)
                         return {"status": "resealed", "reason": failure}
@@ -1536,6 +1572,11 @@ class InferenceAccountingRepositoryMixin:
         except InferenceAccountingError as exc:
             if exc.code == "accounting_continuity_busy":
                 return {"status": "deferred", "reason": failure}
+            if refused is not None:
+                # Not resealable (invalid group evidence): any decision that
+                # reads the row still refuses. Checking again on every commit
+                # would hold the lock each time, so wait for the usual count.
+                inference_ledger.record_full_verification(checked, refused)
             raise
         return {"status": "verified_under_lock", "revision": revision}
 

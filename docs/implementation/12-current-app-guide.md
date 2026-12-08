@@ -5013,7 +5013,9 @@ is written. Every workspace CLI tool also verifies in full. Such an edit is
 therefore unnoticed for at most 256 ledger writes plus those committed while
 the next pass runs. The age of the last pass never makes a writer wait or
 fail. A pass that fails, or cannot read its snapshot, is checked again under
-the lock, where it reseals and records a history gap. A writer itself reads the
+the lock, where it reseals and records a history gap. Invalid group evidence is
+never resealed: the pass logs it, any operation that reads that row refuses,
+and the check repeats after another 256 writes. A writer itself reads the
 whole ledger under the lock only when its own bounded check fails (a
 hand-edited or damaged database, or a restored one whose witness does not
 match) and once after an upgrade that changes the ledger format. The rare

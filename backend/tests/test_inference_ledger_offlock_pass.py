@@ -15,7 +15,7 @@ import pytest
 from config.settings import settings
 from src.utils.background import join_tracked_threads
 from src.workflows import inference_ledger
-from src.workflows.inference_accounting import _continuity_lock
+from src.workflows.inference_accounting import InferenceAccountingError, _continuity_lock
 from tests.support.sync import Gate, Signal, within
 from tests.test_inference_accounting import accounting_db  # noqa: F401
 from tests.test_inference_ledger_bounded_paths import _counted, _lost_contacts, _settled_fillers
@@ -70,7 +70,7 @@ async def _verified(repository, root):
 
 
 def _recorded():
-    (revision,) = inference_ledger._verified_revision.values()
+    (revision,) = inference_ledger._checked_revision.values()
     return revision
 
 
@@ -263,7 +263,7 @@ async def test_a_found_edit_that_could_not_be_resealed_is_retried_by_the_next_wr
 
 
 @pytest.mark.asyncio
-async def test_a_write_triggered_pass_does_not_inherit_the_writers_commit_guard(accounting_db, offlock):
+async def test_a_write_triggered_pass_does_not_inherit_the_writers_commit_guard(accounting_db, offlock, monkeypatch):
     from src.db.engine import commit_guard
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root)
@@ -271,15 +271,109 @@ async def test_a_write_triggered_pass_does_not_inherit_the_writers_commit_guard(
     inference_ledger.reset_process_state()
     _edit_untouched_row(root)
     allowed = [True]
+    paused = _PausedPass(monkeypatch)
 
     def guard(_session):
         if not allowed[0]:
             raise RuntimeError("the writer's dispatch epoch ended")
-    with commit_guard(guard):
-        await _write(repository, root)
-    allowed[0] = False
+    try:
+        with commit_guard(guard):
+            await _write(repository, root)
+        await paused.gate.wait_reached()
+        allowed[0] = False  # before the parked pass can reseal
+    finally:
+        paused.gate.release()
     await _passes_done()
     assert len(_history_gaps(root)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["lookup_key", "evidence"])
+async def test_a_failed_pass_is_settled_instead_of_repeated_under_the_lock_by_every_write(
+        accounting_db, offlock, monkeypatch, damage):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    await _passes_done()
+    inference_ledger.reset_process_state()
+    column, value = {"lookup_key": ("group_lookup_key", "g:" + "a" * 64), "evidence": ("evidence_json", "{")}[damage]
+    _sql(root, f"UPDATE inference_cost_reservations SET {column} = ? WHERE operation_id = 'op-a'", value)
+    with _counted(repository, monkeypatch) as counted:
+        for _ in range(WRITES):
+            await _write(repository, root)
+            await _passes_done()
+        assert counted.full == [True]
+        if damage == "lookup_key":
+            # Derived from sealed evidence again, and recorded as any reseal.
+            assert len(_history_gaps(root)) == 1
+            _assert_sealed_from_content(root)
+            return
+        # Evidence guards call counts, so it is never resealed: the check comes
+        # back after the usual number of writes, and using the row refuses.
+        assert not _history_gaps(root)
+        await _write(repository, root)
+        await _passes_done()
+        assert counted.full == [True, True]
+    with pytest.raises(InferenceAccountingError, match="general_task_group_evidence_invalid"):
+        await _write(repository, root, "op-a")
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_cannot_start_never_fails_the_committed_write(accounting_db, offlock, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    await _passes_done()
+    inference_ledger.reset_process_state()
+    offlock.clear()
+    before = _revisions(root)[0]
+
+    def refused(*_args, **_kwargs):
+        raise RuntimeError("can't start new thread")
+    with monkeypatch.context() as patched:
+        patched.setattr("src.utils.background.start_tracked_thread", refused)
+        await _write(repository, root)
+    assert _revisions(root) == (before + 1, before + 1) and offlock == []
+    await _write(repository, root)
+    await _passes_done()
+    assert offlock == [before + 2]
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_pass_is_not_doubled_by_a_write(accounting_db, offlock, monkeypatch):
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    await _passes_done()
+    inference_ledger.reset_process_state()
+    paused = _PausedPass(monkeypatch)
+    scheduled = asyncio.create_task(repository.verify_inference_ledger_in_background())
+    try:
+        await paused.gate.wait_reached(task=scheduled)
+        await _write(repository, root)
+        assert await repository.verify_inference_ledger_in_background() == {"status": "already_running"}
+    finally:
+        paused.gate.release()
+    assert (await within(scheduled, what="the scheduled pass"))["status"] == "verified"
+    await _passes_done()
+    assert len(paused.snapshots) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["locked", "maintenance"])
+async def test_a_reader_that_cannot_prove_again_gets_a_typed_refusal(accounting_db, offlock, monkeypatch, reason):
+    """Research callers turn only accounting errors into their own refusal."""
+    from sqlalchemy.exc import OperationalError
+    from src.db.engine import StateProviderUnavailable
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    _sql(root, "UPDATE inference_cost_reservations SET ledger_row_digest = ? WHERE operation_id = 'op-a'", "0" * 64)
+
+    async def begin(_db, **_kwargs):
+        raise (OperationalError("BEGIN IMMEDIATE", {}, sqlite3.OperationalError("database is locked"))
+            if reason == "locked" else StateProviderUnavailable())
+    monkeypatch.setattr(repository, "_accounting_begin", begin)
+    async with repository._session() as db:
+        with pytest.raises(InferenceAccountingError,
+                match="accounting_continuity_busy" if reason == "locked" else "accounting_continuity_unavailable"):
+            await repository._verified_reader_rows(db, operation_ids=["op-a"])
 
 
 @pytest.mark.asyncio

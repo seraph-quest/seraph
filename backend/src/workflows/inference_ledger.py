@@ -69,9 +69,9 @@ _DERIVED_COLUMNS = frozenset({"group_lookup_key", witness_codec.ROW_DIGEST_COLUM
 _SESSION_KEY = "inference_ledger_state"
 
 # Process-local, per (workspace root, deployment id): the account revision the
-# last full pass verified, and the running write-triggered pass (one at a time).
-_verified_revision: dict[tuple[str, str], int] = {}
-_running_pass: dict[tuple[str, str], threading.Thread] = {}
+# last full pass checked; and the workspace roots with a pass running.
+_checked_revision: dict[tuple[str, str], int] = {}
+_running_pass: set[str] = set()
 _pass_lock = threading.Lock()
 # Test-only: also compute every hot-path decision from the full ledger with
 # the pre-#1086 code and fail on any difference.
@@ -164,22 +164,37 @@ def _key(workspace, account) -> tuple[str, str]:
 
 
 def record_full_verification(workspace, account) -> None:
-    _verified_revision[_key(workspace, account)] = account.revision
+    _checked_revision[_key(workspace, account)] = account.revision
 
 
-def forget_full_verification(workspace, account) -> None:
-    """A pass found a failure: the next write asks again until one succeeds."""
-    _verified_revision.pop(_key(workspace, account), None)
+def forget_full_verification(workspace) -> None:
+    """A pass found a failure: the next write asks again until one is settled."""
+    for key in [key for key in _checked_revision if key[0] == str(workspace.host_root)]:
+        _checked_revision.pop(key, None)
 
 
 def full_verification_due(workspace, account) -> bool:
     """Whether a commit should start an off-lock pass; never a reason to wait.
 
-    A revision below the verified one (a restored database, or a reseal that
+    A revision below the checked one (a restored database, or a reseal that
     rolled back) is unknown content, so it is due too.
     """
-    last = _verified_revision.get(_key(workspace, account))
+    last = _checked_revision.get(_key(workspace, account))
     return last is None or not 0 <= account.revision - last < FULL_VERIFICATION_WRITES
+
+
+def claim_full_pass(workspace) -> bool:
+    """One pass at a time per workspace, whoever starts it; pair with ``release_full_pass``."""
+    with _pass_lock:
+        if str(workspace.host_root) in _running_pass:
+            return False
+        _running_pass.add(str(workspace.host_root))
+        return True
+
+
+def release_full_pass(workspace) -> None:
+    with _pass_lock:
+        _running_pass.discard(str(workspace.host_root))
 
 
 def start_due_full_pass(workspace, account, run_pass) -> None:
@@ -187,25 +202,28 @@ def start_due_full_pass(workspace, account, run_pass) -> None:
 
     Its own thread and event loop, not a task: a synchronous caller's write
     runs on a loop that closes right after it, which would cancel a task.
+    Never raises: the write that asks for the pass is already committed.
     """
     from src.utils.background import start_tracked_thread
-    key = _key(workspace, account)
-    with _pass_lock:
-        running = _running_pass.get(key)
-        if (running is not None and running.is_alive()) or not full_verification_due(workspace, account):
-            return
+    if not full_verification_due(workspace, account) or not claim_full_pass(workspace):
+        return
 
-        def run() -> None:
-            try:
-                asyncio.run(run_pass())
-            except Exception:
-                # Nothing was recorded, so the next write asks again.
-                logger.warning("Inference ledger full pass could not run", exc_info=True)
-        _running_pass[key] = start_tracked_thread(run, name="inference-ledger-full-pass")
+    def run() -> None:
+        try:
+            asyncio.run(run_pass())
+        except Exception:
+            logger.warning("Inference ledger full pass failed", exc_info=True)
+        finally:
+            release_full_pass(workspace)
+    try:
+        start_tracked_thread(run, name="inference-ledger-full-pass")
+    except Exception:
+        release_full_pass(workspace)
+        logger.warning("Inference ledger full pass could not start; the next write asks again", exc_info=True)
 
 
 def reset_process_state() -> None:
-    _verified_revision.clear()
+    _checked_revision.clear()
     _running_pass.clear()
 
 

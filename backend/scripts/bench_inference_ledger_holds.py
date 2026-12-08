@@ -285,7 +285,7 @@ async def test_direct(accounting_db, monkeypatch, unpriced):  # noqa: F811
         inference_ledger.reset_process_state()
         with holds.measured("first_write_of_process" + tag):
             await write_one(repository, root)
-        while any(thread.is_alive() for thread in getattr(inference_ledger, "_running_pass", {}).values()):
+        while getattr(inference_ledger, "_running_pass", None):
             with holds.measured("write_during_full_pass" + tag):
                 await write_one(repository, root)
         await asyncio.to_thread(join_tracked_threads)

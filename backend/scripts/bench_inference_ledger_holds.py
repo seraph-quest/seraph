@@ -92,6 +92,13 @@ OWNERS = int(os.environ.get("BENCH_OWNERS", "20"))
 REPS = int(os.environ.get("BENCH_REPS", "1"))
 
 
+@pytest.fixture
+def monkeypatch(isolated_process_state):
+    """Undone before the suite's leaked-state check, as it is inside ``tests/``."""
+    with pytest.MonkeyPatch.context() as patched:
+        yield patched
+
+
 def emit(path, kind, started) -> None:
     with open(os.environ["BENCH_OUT"], "a") as stream:
         stream.write(json.dumps({"path": path, "kind": kind, "ms": (time.perf_counter() - started) * 1000}) + "\n")

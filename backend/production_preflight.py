@@ -140,7 +140,8 @@ def _channel_signing_check(env: Mapping[str, str]) -> Check:
 
     An explicit raw server secret overrides; otherwise the backend derives the
     key from the vault key, which it generates on first use when absent. Only
-    an unreadable or non-regular key file can leave the key unresolvable.
+    an unreadable, non-regular or non-private key file can leave the key
+    unresolvable.
     """
     if any(_secret_configured(_value(env, name)) for name in ("CAPABILITY_JOURNAL_SECRET", "OPERATOR_AUTH_SECRET")):
         return Check("channel_signing_key", "ready", "explicit server secret signs channel origins and links")
@@ -153,6 +154,12 @@ def _channel_signing_check(env: Mapping[str, str]) -> Check:
         if key.exists():
             if not os.access(key, os.R_OK):
                 return Check("channel_signing_key", "unavailable", "workspace vault key is not readable")
+            # The rule of src.vault.crypto.key_file_is_private, which startup applies.
+            info, user = key.stat(), os.geteuid()
+            owned = info.st_uid == user or (user == 0 and info.st_uid == key.parent.stat().st_uid)
+            if info.st_mode & 0o077 or not owned:
+                return Check("channel_signing_key", "invalid",
+                             "workspace vault key must be mode 0600 and owned by the backend user")
             return Check("channel_signing_key", "ready", "derived from the workspace vault key")
     except OSError as exc:
         return Check("channel_signing_key", "unavailable", f"workspace vault key check failed: {type(exc).__name__}")

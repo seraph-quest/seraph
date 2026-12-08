@@ -163,6 +163,7 @@ def _vault_key_resolves(prefix: str = "authority_vault") -> str | None:
         if configured:
             Fernet(configured.encode() if isinstance(configured, str) else configured)
             return None
+        from src.vault.crypto import key_file_is_private
         from src.workspace import canonical_workspace_root
         path = canonical_workspace_root(settings.workspace_dir) / ".vault-key"
         if not os.path.lexists(path):
@@ -179,7 +180,7 @@ def _vault_key_resolves(prefix: str = "authority_vault") -> str | None:
             raise
         try:
             info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            if not stat.S_ISREG(info.st_mode) or not key_file_is_private(info, path):
                 return f"{prefix}_key_unsafe"
             raw = os.read(descriptor, _VAULT_KEY_MAX_BYTES + 1)
         finally:

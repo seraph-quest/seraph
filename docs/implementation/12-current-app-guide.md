@@ -1658,9 +1658,13 @@ worker hosts it as the mandatory `vault` provider, activated after `tasks`
 on first use), that the encrypted `secrets` table is present and readable
 (`SELECT id ... LIMIT 1`) and that its `seraph.vault.v1` owner row exists and
 is `ready` in a partial inventory. An empty inventory has not been composed
-yet (`init_db` seeds it whole, the vault row included) and is accepted. The key file is opened without following a link, and the opened
-handle must be a regular file owned by the backend user with no group or
-other permission bits. It reads no key name or ciphertext and decrypts
+yet (`init_db` seeds it whole, the vault row included) and is accepted. The
+key file is opened without following a link, and the opened handle must be a
+regular file owned by the backend user with no group or other permission bits.
+A root backend (Compose) also accepts a key owned by the workspace directory's
+owner, so a workspace created in native host mode keeps starting. Production
+preflight applies the same rule when channel signing uses the key file. The predicate
+reads no key name or ciphertext and decrypts
 nothing. Failures are typed: `vault_key_unavailable`, `vault_key_unsafe`,
 `vault_tables_missing`, `vault_storage_unavailable`, `vault_owner_missing`,
 `vault_owner_not_ready`, and `composition_inventory_invalid` for a malformed

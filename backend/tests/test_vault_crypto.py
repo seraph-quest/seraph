@@ -258,6 +258,51 @@ class TestKeyFileSafety:
         with pytest.raises(OSError, match="not private"):
             mod.encrypt("never sealed under a foreign key file")
 
+    @pytest.mark.parametrize(("user", "key_owner", "mode", "private"), [
+        (1000, 1000, 0o600, True),
+        (1000, 1001, 0o600, False),
+        (0, 0, 0o600, True),
+        (0, 1000, 0o600, True),  # Compose root reading the key native host mode created
+        (0, 1001, 0o600, False),  # neither root's nor the workspace owner's
+        (0, 1000, 0o640, False),
+    ])
+    def test_key_ownership_rule_matches_startup_and_preflight(
+            self, workspace, monkeypatch, user, key_owner, mode, private):
+        """The workspace directory belongs to uid 1000 in every case (#1203)."""
+        from cryptography.fernet import Fernet
+        from types import SimpleNamespace
+
+        import production_preflight
+        import src.vault.crypto as mod
+        from config.settings import settings
+        from src.runtime_plugins import worker
+
+        key = workspace / ".vault-key"
+        key.write_bytes(Fernet.generate_key())
+        key.chmod(mode)
+        real_stat, real_fstat = os.stat, os.fstat
+        inodes = {real_stat(key).st_ino: key_owner, real_stat(workspace).st_ino: 1000}
+
+        def owned(info):
+            if info.st_ino not in inodes:
+                return info
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_ino=info.st_ino,
+                                   st_dev=info.st_dev, st_nlink=info.st_nlink, st_uid=inodes[info.st_ino])
+
+        monkeypatch.setattr(settings, "vault_encryption_key", "")
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "geteuid", lambda: user)
+            scoped.setattr(os, "stat", lambda *args, **kwargs: owned(real_stat(*args, **kwargs)))
+            scoped.setattr(os, "fstat", lambda fd: owned(real_fstat(fd)))
+            startup = worker._vault_key_resolves("vault")
+            preflight = production_preflight._channel_signing_check({"WORKSPACE_DIR": str(workspace)})
+            try:
+                read = mod._read_key_file(str(key)) is not None
+            except OSError:
+                read = False
+        assert (startup, preflight.status, read) == (
+            (None, "ready", True) if private else ("vault_key_unsafe", "invalid", False))
+
     def test_oversized_key_file_is_refused(self, workspace):
         import src.vault.crypto as mod
 

@@ -379,6 +379,7 @@ async def test_research_and_denial_paths_never_read_the_whole_ledger(
 
     watch_path("fund_fixed_group", research_accounting, research_coordinator)
     watch_path("finish_cancel", research_control)
+    reusable = _claim_check_with_intent(monkeypatch, root)
     watch_path("precontact_intent_reusable", research_control)
     watch_path("_original_group_costs", research_readback)
     watch_path("_materialized_dossier", research_readback)
@@ -386,8 +387,34 @@ async def test_research_and_denial_paths_never_read_the_whole_ledger(
     with _ledger_rows_returned(engine, active) as returned:
         await _research_vertical(accounting_db, real_auth, monkeypatch, scenario=scenario)
     assert expected <= ran
+    if scenario == "restart_funded_queued":
+        assert reusable and all(reusable)  # the claim check read its records and accepted them
     assert _sql(root, "SELECT count(*) FROM inference_cost_reservations")[0][0] > _UNRELATED
     assert returned and [item for item in returned if item[0] >= _UNRELATED] == []
+
+
+def _claim_check_with_intent(monkeypatch, root):
+    """Give each funded child's claim check the intent a crash before contact leaves.
+
+    Without one the check returns before it reads the ledger.
+    """
+    from src.work_board import research_control
+    from src.workflows.job_runtime import _serialize
+    from src.workflows.research_native import checkpoint
+    real = research_control.precontact_intent_reusable
+    results = []
+
+    async def with_intent(jobs, db, run, effects):
+        operation = "remote:" + run.run_identity
+        if _sql(root, "SELECT 1 FROM inference_cost_reservations WHERE operation_id = ? AND state = 'reserved'", operation):
+            ready = checkpoint(_serialize(run), "research:prompt-ready")
+            results.append(await real(jobs, db, run, [{"effect_id": "remote_inference:" + operation,
+                "effect_type": "remote_inference_admission", "status": "intent", "details": {
+                    "job_id": run.run_identity, "owner_id": run.owner_principal_id,
+                    "parent_job_id": run.parent_job_id, "deadline_at": ready["contact_deadline_at"]}}]))
+        return await real(jobs, db, run, effects)
+    monkeypatch.setattr(research_control, "precontact_intent_reusable", with_intent)
+    return results
 
 
 def _seed_after_first_settlement(root, monkeypatch):

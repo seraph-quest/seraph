@@ -1074,8 +1074,8 @@ before anything else. Each activation runs a readiness predicate: `state` runs
 `init_db`, decodes the composition inventory and answers a read; `authority`
 validates the operator auth configuration (and the PBKDF2 hash shape in
 production), the session tables and a resolvable Vault key (configured, or a
-regular 0600 `.vault-key` owned by the backend user and opened without
-following a link; an absent file is still generated on first use);
+regular 0600 `.vault-key` that passes the ownership rule
+[below](#pinned-credential-vault-1199), opened without following a link; an absent file is still generated on first use);
 `audit` writes a probe `runtime_audit_ready` row inside a savepoint that is
 always rolled back; `tasks` checks the job and board tables and opens the
 durable job repository; `vault` (#1199) is described
@@ -1668,9 +1668,9 @@ reads no key name or ciphertext and decrypts
 nothing. Failures are typed: `vault_key_unavailable`, `vault_key_unsafe`,
 `vault_tables_missing`, `vault_storage_unavailable`, `vault_owner_missing`,
 `vault_owner_not_ready`, and `composition_inventory_invalid` for a malformed
-inventory. A restored `.vault-key` must be owned by the user the backend runs
-as (for example `chown` it after copying a backup into the workspace);
-otherwise startup refuses it as unsafe.
+inventory. A restored `.vault-key` must meet the same ownership rule (for
+example `chown` it to the user the backend runs as after copying a backup into
+the workspace); otherwise startup refuses it as unsafe.
 At startup a failure aborts boot. `authority` runs the same key check first,
 because operator local keys derive from the vault key, so a bad key at startup
 aborts with `authority_vault_key_unavailable` or `authority_vault_key_unsafe`;

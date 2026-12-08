@@ -97,7 +97,7 @@ def key_file_is_private(metadata: os.stat_result, key_path) -> bool:
     A root backend (Compose) also accepts the owner of the workspace directory:
     native host mode creates the key as the operator in the same workspace, and
     that user can replace the file anyway. ``production_preflight`` repeats
-    this rule because it cannot import the application.
+    this rule because it runs without the settings and crypto dependencies.
     """
     if metadata.st_mode & 0o077:
         return False

@@ -1,8 +1,9 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta, timezone
 
 from src.audit.runtime import log_scheduler_job_event
 from src.models.schemas import WSResponse
+from src.observer.salience import event_start_utc
 from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
@@ -45,28 +46,29 @@ async def run_calendar_scan() -> None:
             return
 
         if not ctx.upcoming_events:
-            logger.debug("calendar_scan: no upcoming events")
+            # A source that could not be read is not an empty calendar.
+            calendar_failed = bool({"source_degraded:calendar", "source_error:calendar"}
+                                   & set((ctx.data_quality_reason or "").split(",")))
+            logger.debug("calendar_scan: %s", "calendar unavailable" if calendar_failed else "no upcoming events")
             await log_scheduler_job_event(
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
                     "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
-                    "reason": "no_upcoming_events",
+                    "reason": "calendar_unavailable" if calendar_failed else "no_upcoming_events",
                 },
             )
             return
 
+        now = get_clock().now(timezone.utc)
         alerts = []
 
         for event in ctx.upcoming_events:
-            start_str = event.get("start", "")
-            try:
-                start = datetime.fromisoformat(start_str)
-            except (ValueError, TypeError):
+            start = event_start_utc(event.get("start"))
+            if start is None:  # all-day or unreadable: no moment to warn about
                 continue
 
-            # Provider timestamps carry an offset; a naive one is local time.
-            delta = start - get_clock().now(start.tzinfo)
+            delta = start - now
             if timedelta(0) < delta <= timedelta(minutes=15):
                 alerts.append(event.get("summary", "Upcoming event"))
 

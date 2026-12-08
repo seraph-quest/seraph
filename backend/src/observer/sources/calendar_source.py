@@ -7,16 +7,23 @@ not present, it silently returns empty data.
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from src.audit.runtime import log_integration_event
+from src.observer.salience import operator_timezone
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
 # Default credential paths (match Docker mount layout)
 _CREDENTIALS_PATH = Path("/app/config/google_credentials.json")
 _CALENDAR_TOKEN_PATH = Path("/app/data/google_calendar_token.json")
+
+
+def _aware(value: datetime, zone: ZoneInfo) -> datetime:
+    return value.replace(tzinfo=zone) if value.tzinfo is None else value
 
 
 def _fetch_events() -> dict:
@@ -31,9 +38,12 @@ def _fetch_events() -> dict:
         token_path=str(_CALENDAR_TOKEN_PATH),
     )
 
-    now = datetime.now()
+    zone = operator_timezone()
+    now = get_clock().now(timezone.utc)
     end = now + timedelta(hours=24)
-    events = list(calendar.get_events(now, end, order_by="startTime"))
+    # Google orders by start time only when recurring events are expanded; gcsa
+    # refuses the request otherwise.
+    events = list(calendar.get_events(now, end, order_by="startTime", single_events=True))
 
     upcoming = []
     current_event = None
@@ -48,10 +58,10 @@ def _fetch_events() -> dict:
             event_dict["description"] = event.description[:100]
         upcoming.append(event_dict)
 
-        # Check if event is happening now
-        if hasattr(event.start, "hour"):
-            if event.start <= now <= event.end:
-                current_event = event.summary
+        # Check if a timed event is happening now; an all-day event has plain dates.
+        if isinstance(event.start, datetime) and isinstance(event.end, datetime):
+            if _aware(event.start, zone) <= now <= _aware(event.end, zone):
+                current_event = event_dict["summary"]
 
     return {"upcoming_events": upcoming, "current_event": current_event}
 
@@ -106,7 +116,7 @@ async def _calendar_seam_refusal() -> str | None:
 
 
 async def gather_calendar() -> dict:
-    """Async wrapper — returns empty dict if credentials missing or error.
+    """Async wrapper — no events if credentials are missing; a failed fetch is also marked degraded.
 
     Runs only while ``seraph.observer.v1`` is active, and contacts Google only
     while the ``seraph.calendar.v1`` seam admits it (#1360); otherwise it
@@ -163,4 +173,4 @@ async def gather_calendar() -> dict:
             details={"error": str(exc)},
         )
         logger.exception("Calendar source failed")
-        return {"upcoming_events": [], "current_event": None}
+        return _empty("calendar_fetch_failed")

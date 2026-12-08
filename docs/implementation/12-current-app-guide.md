@@ -2083,8 +2083,11 @@ owners have no consent of their own, so only the domain decides them
 - The calendar context source `gather_calendar` returns no events, marked
   degraded. It also contacts Google only while the `seraph.calendar.v1` seam
   admits Calendar contact, checked through `calendar_seam.evaluate()` right
-  before the fetch; a refused contact makes the refreshed context `degraded`
-  (`source_degraded:calendar`).
+  before the fetch; a refused contact or a failed fetch makes the refreshed
+  context `degraded` (`source_degraded:calendar`), and `calendar_scan` then
+  skips as `calendar_unavailable`, not `no_upcoming_events`. Event times
+  without an offset are in `user_timezone`; all-day events never count as
+  about to start.
 - The lifespan's initial refresh now runs after the adapter gate and every
   capability seam have attached, just before the app serves, so it is decided
   rather than refused by a boot window.

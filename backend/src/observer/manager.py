@@ -172,7 +172,7 @@ class ContextManager:
         self._transition_epoch = 0  # guards against duplicate bundle deliveries
         self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
         self._release_due = False  # messages held by focus, or left from the last run, still have to go out
-        self._release_tried: tuple[bool, bool] | None = None  # the transports at the last try
+        self._release_tried: tuple[int, bool] | None = None  # the connections at the last try
         self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
 
     def _with_shared_fields(self, context: CurrentContext) -> CurrentContext:
@@ -523,12 +523,14 @@ class ContextManager:
     def _release_held_messages(self) -> bool:
         """Start the delivery still owed, if the user is free and a transport is connected.
 
-        After a try that left messages behind, only a change of transport starts another from here.
+        After a try that left messages behind, only a new or lost connection starts another from here.
         """
         from src.scheduler.connection_manager import ws_manager
 
         context = self.get_context()
-        transports = (ws_manager.active_count > 0, self.is_daemon_connected())
+        transports = (ws_manager.connects if ws_manager.active_count else 0, self.is_daemon_connected())
+        if not any(transports):
+            self._release_tried = None
         if (
             not self._release_due
             or context.interruption_mode == InterruptionMode.focus.value
@@ -575,6 +577,9 @@ class ContextManager:
                 try:
                     delivered_count = await deliver_queued_bundle()
                     still_due = still_due and await insight_queue.count() > 0
+                except Exception:
+                    self._release_tried = None  # nothing was decided: the next refresh may try again
+                    raise
                 finally:
                     self._release_due = self._release_due or still_due
             await log_background_task_event(

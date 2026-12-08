@@ -31,6 +31,7 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self._connections: set[WebSocket] = set()
+        self.connects = 0  # connections made so far, so a reconnect is recognisable
         self._bindings: dict[WebSocket, _ConnectionBinding] = {}
         self._work_board_connections: set[WebSocket] = set()
         self._work_board_bindings: dict[WebSocket, _ConnectionBinding] = {}
@@ -49,6 +50,7 @@ class ConnectionManager:
         conversation_id: str | None = None,
     ) -> None:
         self._connections.add(ws)
+        self.connects += 1
         self._bindings[ws] = _ConnectionBinding(
             owner_principal_id=str(owner_principal_id or "").strip() or None,
             operator_session_id=str(operator_session_id or "").strip() or None,

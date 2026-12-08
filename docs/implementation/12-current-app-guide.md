@@ -2170,8 +2170,8 @@ Deliberately not gated, though owned by the domain:
 mode. Queued messages go out when a meeting or other blocked state ends outside
 focus, or when focus ends while the user is free and a cockpit or the daemon is
 connected. Otherwise the release stays owed: a later refresh starts it once that
-is so, also after a restart, and tries again only when a transport connects or
-disconnects. One delivery runs at a time.
+is so, also after a restart, and tries again only after a connection is made or
+lost, or a try failed with an error. One delivery runs at a time.
 The queue's 24-hour expiry pauses in focus and starts again when focus ends.
 
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail

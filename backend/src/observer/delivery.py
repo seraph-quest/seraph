@@ -14,6 +14,7 @@ from src.conversation.identity import (
 from src.models.schemas import WSResponse
 from src.observer.intervention_policy import InterventionDecision, decide_intervention
 from src.observer.native_notification_queue import (
+    MAX_BODY_CHARS,
     MAX_RESUME_MESSAGE_CHARS,
     NativeNotificationBudgetDenied,
     native_notification_queue,
@@ -301,13 +302,10 @@ def _bundle_content(items: list[object]) -> str:
 
 
 def _split_native_bundle(items: list[object]) -> list[list[object]]:
-    """Parts the native queue accepts: its resume message repeats the text and is the tighter limit."""
+    """Parts the native queue accepts: at most 100 messages and one notification body each."""
     parts: list[list[object]] = [[]]
     for item in items:
-        # 100 leaves room for the fixed words around the text.
-        if parts[-1] and (
-            len(parts[-1]) == 100 or len(_bundle_content([*parts[-1], item])) > MAX_RESUME_MESSAGE_CHARS - 100
-        ):
+        if parts[-1] and (len(parts[-1]) == 100 or len(_bundle_content([*parts[-1], item])) > MAX_BODY_CHARS):
             parts.append([])
         parts[-1].append(item)
     return parts
@@ -340,7 +338,7 @@ def _group_native_bundle_items(items: list[object]) -> list[list[object]]:
         if session_id:
             session_groups.setdefault(group_key, []).append(item)
             continue
-        if budget_goal_id:
+        if budget_goal_id or owner_principal_id or operator_session_id:
             session_groups.setdefault(group_key, []).append(item)
         else:
             ambient_items.append(item)
@@ -1328,7 +1326,7 @@ async def deliver_queued_bundle() -> int:
         if isinstance(route_binding.get("failure_reason"), str) and route_binding.get("failure_reason")
         else _route_disabled_error(primary_transport=route_binding["primary_transport"])
     )
-    for transport in transport_order:
+    for index, transport in enumerate(transport_order):
         if transport == "native_notification":
             if not context_manager.is_daemon_connected():
                 last_error = _prefer_delivery_error(last_error, "daemon_unavailable")
@@ -1498,10 +1496,16 @@ async def deliver_queued_bundle() -> int:
             return 0
 
         if transport == "websocket":
-            if not ambient_items:
+            if not ambient_items or (
+                len(ambient_items) < len(items)
+                and "native_notification" in transport_order[index + 1:]
+                and context_manager.is_daemon_connected()
+            ):
                 # ConnectionManager broadcasts globally and has no per-session
                 # recipient fence. A bound bundle must stay on the owner-aware
-                # native outbox until a scoped WebSocket transport exists.
+                # native outbox until a scoped WebSocket transport exists. The
+                # daemon takes a mixed bundle whole; without it the ambient
+                # messages go out here and the bound ones stay queued.
                 last_error = _prefer_delivery_error(
                     last_error,
                     "bound_bundle_requires_owner_scoped_transport",

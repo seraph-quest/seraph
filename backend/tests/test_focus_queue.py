@@ -25,7 +25,7 @@ def sent(monkeypatch):
         return BroadcastResult(attempted_connections=1, delivered_connections=1, failed_connections=0)
 
     monkeypatch.setattr("src.scheduler.connection_manager.ws_manager", SimpleNamespace(
-        broadcast=broadcast, active_count=1))
+        broadcast=broadcast, active_count=1, connects=1))
     monkeypatch.setattr("src.observer.delivery._active_channel_adapters", lambda: {"websocket"})
     monkeypatch.setattr("src.observer.sources.time_source.gather_time", lambda: {
         "time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True})
@@ -178,7 +178,6 @@ async def test_focus_that_starts_between_two_notifications_holds_the_rest(async_
 
     await insight_queue.enqueue("First owner.", owner_principal_id="a", operator_session_id="root-a", urgency=4)
     monkeypatch.setattr(delivery, "_active_channel_adapters", lambda: {"native_notification"})
-    monkeypatch.setattr(delivery, "_group_native_bundle_items", lambda items: [[item] for item in items])
     await insight_queue.enqueue("Second owner.", owner_principal_id="b", operator_session_id="root-b", urgency=2)
     context_manager.update_screen_context("Terminal", None)  # the daemon is connected
     enqueue = delivery.native_notification_queue.enqueue
@@ -200,6 +199,7 @@ def _connect(connected):
     from src.scheduler import connection_manager
 
     connection_manager.ws_manager.active_count = int(connected)
+    connection_manager.ws_manager.connects += int(connected)
 
 
 async def _refresh():
@@ -273,6 +273,17 @@ async def test_a_release_that_fails_is_tried_again_only_when_a_transport_changes
     await _refresh()
     await _refresh()
     assert tries.await_count == 2
+    _connect(True)  # the cockpit reconnected between two refreshes
+    await _refresh()
+    await _refresh()
+    assert tries.await_count == 3
+    tries.side_effect = RuntimeError("database is locked")
+    _connect(True)
+    await _refresh()
+    tries.side_effect = None
+    await _refresh()
+    await _refresh()
+    assert tries.await_count == 5  # the failed one, and one more after it
 
 
 @pytest.mark.asyncio
@@ -358,3 +369,24 @@ async def test_a_message_the_browser_may_not_get_does_not_hold_back_the_others(c
     await _set_mode(client, "balanced")
     assert len(sent) == 1 and "Review the launch notes." in sent[0] and "Private" not in sent[0]
     assert [item.content for item in await insight_queue.peek_all()] == ["Private note."]
+
+
+@pytest.mark.asyncio
+async def test_with_cockpit_and_daemon_every_message_goes_out_once(client, async_db, sent, monkeypatch):
+    from src.db.models import NativeNotificationOutbox
+    from src.observer import delivery
+
+    monkeypatch.setattr(delivery, "_active_channel_adapters", lambda: {"websocket", "native_notification"})
+    context_manager.update_screen_context("Safari", None)
+    async with async_db() as db:
+        for login in ("root-1", "root-2"):
+            db.add(QueuedInsight(content=f"Private {login}.", owner_principal_id="operator", operator_session_id=login))
+    await insight_queue.enqueue("Review the launch notes.")
+    await _set_mode(client, "focus")
+    await _set_mode(client, "balanced")
+    assert await insight_queue.count() == 0
+    async with async_db() as db:
+        text = "".join(sent + [row.body for row in (await db.execute(select(NativeNotificationOutbox))).scalars()])
+    for content in ("Private root-1.", "Private root-2.", "Review the launch notes."):
+        assert text.count(content) == 1, content
+    assert "Private" not in "".join(sent)

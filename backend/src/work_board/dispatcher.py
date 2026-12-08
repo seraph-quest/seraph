@@ -1482,6 +1482,7 @@ def _route_provider(context: Any) -> str:
 
 # The one model call of a Mail reply draft and a meeting brief. It is checked against the
 # reviewed worker preset before any contact, and the same values build the call (#1144).
+# The call sites spell the route out: the inference inventory test pins it there.
 _BOARD_DRAFT_CALL = {"runtime_path": "strategist_agent", "temperature": 0.2, "max_tokens": 2048}
 
 
@@ -8427,7 +8428,7 @@ class WorkBoardDispatcher:
                     allowed_body_fields=json.loads(consent.allowed_body_fields_json or "[]"),
                 )
                 context = build_canonical_inference_context(
-                    _BOARD_DRAFT_CALL["runtime_path"],
+                    "strategist_agent",
                     payload=payload,
                     output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]),
                     timeout_seconds=MAIL_RUNTIME_SECONDS,
@@ -8453,7 +8454,7 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(**_BOARD_DRAFT_CALL)
+                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="strategist_agent")
                         route_metadata = {
                             "runtime_path": "strategist_agent",
                             "provider": _route_provider(context),
@@ -9174,7 +9175,7 @@ class WorkBoardDispatcher:
                 lease_owner = _text(lease.get("owner")) or self.runner_id
                 principal = TrustPrincipal(principal_id=task.owner_principal_id, principal_type=PrincipalType.OPERATOR, authenticated=True, revoked=False, grants=(AuthorityGrant.MODEL_INFERENCE,), session_id=task.owner_session_id, operator_session_id=task.owner_session_id, job_id=job_id)
                 payload = {"event": event_payload, "capability_id": capability_id, "event_key": event_payload.get("event_key"), "event_revision": event_payload.get("event_revision")}
-                context = build_canonical_inference_context(_BOARD_DRAFT_CALL["runtime_path"], payload=payload, output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
+                context = build_canonical_inference_context("strategist_agent", payload=payload, output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
                 if communication_binding is not None:
                     context = replace(context, deadline_at=min(context.deadline_at,
                         communication_binding.source_deadline_at.timestamp()))
@@ -9185,7 +9186,7 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(**_BOARD_DRAFT_CALL)
+                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="strategist_agent")
                         route_metadata = {
                             "runtime_path": "strategist_agent",
                             "provider": _route_provider(context),

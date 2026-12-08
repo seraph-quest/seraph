@@ -91,11 +91,11 @@ async def test_recovery_loads_only_stale_open_rows_whatever_the_ledger_size(acco
         await _lost_contacts(root, broker, factory, [operation_id])
         job_id = _sql(root, "SELECT job_id FROM inference_cost_reservations WHERE operation_id = ?", operation_id)[0][0]
         if not scoped:
-            inference_ledger.reset_process_state()  # a fresh process owes a full pass (R7)
+            inference_ledger.reset_process_state()  # a fresh process: no full pass yet
         with _counted(repository, monkeypatch) as counted:
             recovered = await repository.recover_inference_accounting(job_id=job_id if scoped else None)
         assert [item["operation_id"] for item in recovered] == [operation_id]
-        # Startup ran its owed full pass on a worker thread first (stdlib
+        # Startup ran its full pass on a worker thread first (stdlib
         # sqlite3: no ORM rows, no writer lock); per-job recovery found it
         # already done. Either sweep then loaded only stale open rows.
         assert counted.full == []
@@ -124,7 +124,6 @@ async def test_settings_save_on_a_verified_ledger_loads_no_request_record(accoun
     repository, _broker = await _ledger(root, operations=(("op-a", "0.000020"),))
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
     _seed_rows(root, _settled_fillers(0, 200))
-    await repository.ensure_inference_ledger()  # this process's owed full pass
     with _counted(repository, monkeypatch) as counted:
         witness = await repository.ensure_inference_ledger()
     assert counted.full == [] and counted.loaded == []
@@ -138,8 +137,6 @@ async def test_open_set_read_finds_a_row_hidden_by_a_state_edit_and_reseals(acco
     repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)  # the oracle assumes no tampering
     await _lost_contacts(root, broker, factory, ["lost-hidden", "lost-kept"])
-    # This process's owed full pass ran with the first writers above, so the
-    # sweep takes the fast path.
     _sql(root, "UPDATE inference_cost_reservations SET state = 'released' WHERE operation_id = 'lost-hidden'")
     monkeypatch.setattr(repository, "verify_inference_ledger_in_background", _no_background)
     recovered = await repository.recover_inference_accounting()
@@ -170,8 +167,10 @@ async def _no_background():
     return {"status": "skipped_in_test"}
 
 
-async def _reader(repository, **ids):
+async def _reader(repository, *, caller_holds_lock=False, **ids):
     async with repository._session() as db:
+        if caller_holds_lock:
+            await repository._accounting_begin(db)
         marker = object()
         db.info[inference_ledger._SESSION_KEY] = marker
         rows = await repository._verified_reader_rows(db, **ids)
@@ -198,8 +197,10 @@ async def test_research_reader_loads_only_its_rows_whatever_the_ledger_size(acco
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller_holds_lock", [False, True])
 @pytest.mark.parametrize("tamper", ["ledger_row_digest", "job_id"])
-async def test_research_reader_falls_back_to_the_full_proof_on_a_tampered_row(accounting_db, monkeypatch, tamper):
+async def test_research_reader_falls_back_to_the_full_proof_on_a_tampered_row(
+        accounting_db, monkeypatch, tamper, caller_holds_lock):
     root, _engine, _factory = accounting_db
     repository, _broker = await _ledger(root, operations=(("op-a", "0.000020"),))
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
@@ -207,9 +208,14 @@ async def test_research_reader_falls_back_to_the_full_proof_on_a_tampered_row(ac
     value = "0" * 64 if tamper == "ledger_row_digest" else "job-elsewhere"
     _sql(root, f"UPDATE inference_cost_reservations SET {tamper} = ? WHERE operation_id = 'remote:child-a'", value)
     with _counted(repository, monkeypatch) as counted:
-        found = await _reader(repository, job_ids=["child-a"], operation_ids=["remote:child-a"])
-    # The fast proof failed, so the reader gave exactly the full-ledger answer.
-    assert counted.full == [True]
+        found = await _reader(repository, caller_holds_lock=caller_holds_lock,
+            job_ids=["child-a"], operation_ids=["remote:child-a"])
+    # The fast proof failed, so the reader gave exactly the full-ledger answer:
+    # in the caller's transaction if that holds the writer lock, otherwise in
+    # its own, which also reseals and records the gap as a writer does (#1095).
+    assert set(counted.loaded) == {"op-a", "remote:child-a"}
+    assert counted.full == ([True] if caller_holds_lock else [])
+    assert len(_history_gaps(root)) == (0 if caller_holds_lock else 1)
     assert found == [("remote:child-a", "child-a" if tamper == "ledger_row_digest" else "job-elsewhere")]
 
 

@@ -174,8 +174,10 @@ def empty_ledger_totals(schema_version=LEDGER_TOTALS_VERSION):
     if schema_version == 1:
         totals["overruns"] = {}
     else:
-        # Display only: how many requests are open per state (an ``unknown``
-        # row is "not priced yet"). Sealed so the shown count is verified.
+        # How many requests are open per state. Not cosmetic: ``_open_rows``
+        # compares it with the open rows it can query, which is what finds a
+        # row hidden from recovery or research cancel by a ``state`` edit. The
+        # ``unknown`` ("not priced yet") count is also shown to the operator.
         totals["open_rows_by_state"] = {state: 0 for state in _OPEN_STATES}
     return totals
 
@@ -367,7 +369,7 @@ class PolicyRevisionConflict(RuntimeError):
     pass
 
 
-def _publish_policy_locked(workspace, payload, *, target_path, expected_revision=None):
+def _publish_policy_locked(workspace, payload, *, target_path, expected_revision=None, staged=False):
     from src.workspace.production import write_lifecycle_receipt, _write_private_checkpoint
     _assert_credential_free_configuration(payload)
     receipt = read_lifecycle_receipt(workspace) or {}
@@ -386,7 +388,8 @@ def _publish_policy_locked(workspace, payload, *, target_path, expected_revision
         or revision < prior["revision"] or revision == prior["revision"] and record != prior):
         raise ProductionWorkspaceReconciliationError("provider_policy_revision_changed")
     checkpoint = {"schema_version": 1, "base": prior, "target": record, "configuration": payload,
-        "secret_values_included": False}
+        # For another generation than the active one; see settle_staged_policy.
+        "staged": staged, "secret_values_included": False}
     _write_private_checkpoint(workspace.lifecycle_directory / "provider-policy-checkpoint.json", checkpoint)
     receipt["provider_policy"] = record
     write_lifecycle_receipt(workspace, receipt, _accounting_lock_held=True)
@@ -399,32 +402,80 @@ def publish_policy_configuration(root, payload, *, expected_revision=None):
         return _publish_policy_locked(workspace, payload, target_path=root / "model-fabric-settings.json", expected_revision=expected_revision)
 
 
+MODEL_SETTINGS_UNREADABLE = "model settings cannot be read"
+
+
+def restorable_policy(raw):
+    """The settings object, or None when a restore could not record its consent as revoked."""
+    try:
+        payload = json.loads(raw)
+        _assert_credential_free_configuration(payload)
+    except (ValueError, ProductionWorkspaceReconciliationError):
+        return None
+    revision = payload.get("egress_revision", 1)
+    return {"configuration": payload} if type(revision) is int else None
+
+
 def revoke_restored_policy(*, active, target):
     """Only the existing fenced lifecycle calls this staged publication."""
     from src.workspace.lifecycle import _require_production_fence
     from src.workspace import canonical_workspace_registry
     _require_production_fence(canonical_workspace_registry(active.host_root))
-    existing = read_lifecycle_receipt(active) or {}
-    candidate = target / "model-fabric-settings.json"
-    if not existing.get("provider_policy", {}).get("revision", 0) and candidate.is_file() and not candidate.is_symlink():
-        contents = json.loads(candidate.read_text())
-        if not isinstance(contents, dict) or not (contents.get("openrouter_setup") or contents.get("near_text") or contents.get("inference_lane") or contents.get("near_tee")):
-            return {"state": "uninitialized"}
+    path = target / "model-fabric-settings.json"
+    payload = None
+    if path.is_file() and not path.is_symlink():
+        restorable = restorable_policy(path.read_bytes())
+        if restorable is None:
+            raise ProductionWorkspaceReconciliationError(MODEL_SETTINGS_UNREADABLE)
+        payload = restorable["configuration"]
+    revision = ((read_lifecycle_receipt(active) or {}).get("provider_policy") or {}).get("revision", 0)
+    has_setup = payload is not None and any(
+        payload.get(name) for name in ("openrouter_setup", "near_text", "inference_lane", "near_tee"))
+    if not revision and not has_setup:
+        return {"state": "uninitialized"}
+    if payload is None:
+        raise ProductionWorkspaceReconciliationError("provider policy restore configuration unavailable")
+    # Settings without any provider setup are revoked like others once inference was set up (#1138).
     with maintenance_accounting_lock(active) as workspace:
-        receipt = read_lifecycle_receipt(workspace) or {}
-        path = target / "model-fabric-settings.json"
-        if not path.is_file() or path.is_symlink():
-            if receipt.get("provider_policy", {}).get("revision", 0):
-                raise ProductionWorkspaceReconciliationError("provider policy restore configuration unavailable")
-            return {"state": "uninitialized"}
-        payload = json.loads(path.read_text())
-        if not isinstance(payload, dict) or not (payload.get("openrouter_setup") or payload.get("near_text") or payload.get("inference_lane") or payload.get("near_tee")):
-            if receipt.get("provider_policy", {}).get("revision", 0):
-                raise ProductionWorkspaceReconciliationError("provider policy restore configuration unavailable")
-            return {"state": "uninitialized"}
+        recorded = ((read_lifecycle_receipt(workspace) or {}).get("provider_policy") or {}).get("revision", 0)
         payload.update(egress_revoked=True, egress_revocation_key=None,
-            egress_revision=max(receipt.get("provider_policy", {}).get("revision", 0), payload.get("egress_revision", 1)) + 1)
-        return _publish_policy_locked(workspace, payload, target_path=path)
+            egress_revision=max(recorded, payload.get("egress_revision", 1)) + 1)
+        return _publish_policy_locked(workspace, payload, target_path=path, staged=True)
+
+
+def settle_staged_policy(workspace):
+    """Bind the witness to the active settings again after an abandoned restore or rollback (#1138).
+
+    Those publish the other generation's revoked settings before anything moves. If
+    that generation never became active, the untouched active settings match no
+    witness. They are published again as they are, but revoked, so consent has to be
+    given again and the other generation's settings never replace them.
+    """
+    from src.workspace.production import _read_private_checkpoint
+    from src.workspace.lifecycle import _require_production_fence
+    from src.workspace import canonical_workspace_registry
+    checkpoint_path = workspace.lifecycle_directory / "provider-policy-checkpoint.json"
+    if not (_read_private_checkpoint(checkpoint_path) or {}).get("staged"):
+        return False
+    _require_production_fence(canonical_workspace_registry(workspace.host_root))
+    with maintenance_accounting_lock(workspace):
+        record = (read_lifecycle_receipt(workspace) or {}).get("provider_policy")
+        checkpoint = _read_private_checkpoint(checkpoint_path)
+        path = workspace.host_root / "model-fabric-settings.json"
+        if record not in (checkpoint["target"], checkpoint["base"]) or not record.get("revision") or path.is_symlink():
+            return False
+        try:
+            current = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError:
+            return False  # unreadable settings stay blocked and visible in Settings
+        if not isinstance(current, dict) or configuration_digest(current) == record["configuration_digest"]:
+            return False
+        payload = {"schema_version": checkpoint["configuration"].get("schema_version"), **current,
+            "egress_revoked": True, "egress_revocation_key": None,
+            "egress_revision": max(record["revision"], current.get("egress_revision", 1)) + 1}
+        # Still marked as staged, so an interruption here is settled the same way.
+        _publish_policy_locked(workspace, payload, target_path=path, staged=True)
+        return True
 
 
 def reconcile_policy_checkpoint(root):

@@ -97,7 +97,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.delegation_contracts:_EVIDENCE_SOURCES": Entry("container", RESTORE),
     "src.workflows.general_task_guard:_LIVE_NATIVE_JOURNALS": Entry("container", RESTORE),
     "src.workflows.general_task_guard:_STAGED_NATIVE_JOURNALS": Entry("container", RESTORE),
-    "src.workflows.inference_ledger:_verified_at": Entry("container", RESTORE),
+    "src.workflows.inference_ledger:_running_pass": Entry("container", RESTORE),
+    "src.workflows.inference_ledger:_checked_revision": Entry("container", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTIONS": Entry("container", RESTORE),
     "src.workflows.repair_capacity:_QUARANTINED_LANES": Entry("container", RESTORE),
     "src.workflows.repo_repair_source:_COMPLETION_APPENDS": Entry("container", RESTORE),
@@ -192,6 +193,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.vault.refs:_lock": Entry("primitive", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTION_LOCK": Entry("primitive", RESTORE),
     "src.utils.background:_threads_lock": Entry("primitive", RESTORE),
+    "src.workflows.inference_ledger:_pass_lock": Entry("primitive", RESTORE),
     # ── singleton ─────────────────────────────────────────
     "src.agent.session:session_manager": Entry("singleton", RESTORE),
     "src.api.calendar:repository": Entry("singleton", RESTORE),

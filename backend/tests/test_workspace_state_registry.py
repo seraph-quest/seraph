@@ -297,7 +297,9 @@ def test_runtime_registry_declares_the_near_tee_atomic_staging_files(tmp_path):
                  "near-tee-credential-binding.json",
                  # #1141: the settings writers that stage in the workspace root.
                  "background-inference-settings.json", "model-fabric-settings.json",
-                 "screen-analysis-settings.json"):
+                 "screen-analysis-settings.json",
+                 # #1138: the extension state writers.
+                 "extensions-state.json"):
         staging = f".{name}.4242.tmp"
         assert registry.classify_path(staging) is WorkspaceStateClass.CACHE
         assert registry.path_spec(staging).required is False
@@ -352,6 +354,12 @@ def test_runtime_registry_declares_the_near_tee_atomic_staging_files(tmp_path):
         ("google_calendar_token.json.bak", AgentWorkspaceAccess.DENIED),
         ("evolution/runtime-state.json", AgentWorkspaceAccess.READ_ONLY),
         (".seraph-extension-lifecycle.lock", AgentWorkspaceAccess.READ_ONLY),
+        ("extensions-state.json.lock", AgentWorkspaceAccess.READ_ONLY),
+        ("skills-config.json", AgentWorkspaceAccess.READ_ONLY),
+        ("workflows-config.json", AgentWorkspaceAccess.READ_ONLY),
+        ("project-watch/owner__project.txt", AgentWorkspaceAccess.READ_ONLY),
+        (".browser-task-lane.lock", AgentWorkspaceAccess.READ_ONLY),
+        (".repo-repair-execution.lock", AgentWorkspaceAccess.READ_ONLY),
         (".seraph-workspace-maintenance.lock", AgentWorkspaceAccess.READ_ONLY),
         ("artifacts/tool-package-runtime/profile/state.json", AgentWorkspaceAccess.READ_ONLY),
         ("background-inference-settings.json", AgentWorkspaceAccess.READ_ONLY),

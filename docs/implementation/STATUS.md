@@ -169,7 +169,8 @@ Proof and limits:
   are follow-up work.
 
 Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
-is **Partial** (slice 1). `./manage.sh -e prod host build|preflight|up|run|
+is **Shipped** for the mechanics below; no real install or
+ingress has been recorded yet. `./manage.sh -e prod host build|preflight|up|run|
 down|status|logs|unit` runs the production backend on the host on
 `127.0.0.1` behind the operator's same-host HTTPS ingress, with a scrubbed
 environment (no `.env.dev`), the built cockpit served by the backend outside
@@ -189,13 +190,20 @@ Proof and limits: the launcher, the preflight checks, Compose/native
 environment parity, the build stamp, the owner lease (held, and free after its
 holder is SIGKILLed), the systemd unit text, the cockpit server and the HTTPS
 gate (including uvicorn's loopback-only forwarded-header trust) are covered by
-offline tests with stubs and plain ASGI apps; no real ingress, provider or
-production stack ran. Not yet recorded: an end-to-end `host build` / `host up`
-/ login / `/ws/chat` / `down` / `backup` / `restore` / `rollback` run with a
-simulated ingress, the Linux receipt with the sandbox `ready` and one
-sandboxed `run_command`, the macOS receipt with `platform_unsupported`, and
-the Linux test that a killed backend's sandboxed `start_process` child is gone
-before restore takes the lease. macOS native production blocks agent commands
+offline tests. `test_native_host_lifecycle_1138.py` also runs the real
+`manage.sh` and the real backend in a temporary install, with the ingress
+replaced by its forwarded headers: `host build` (with stand-ins for `uv` and
+`npm`), preflight, `host up`, the cockpit, sign-in, `/ws/chat`, the refusals
+while it runs, `host down`, `backup` (also after `host down --force`, with
+writes still in the database log), `restore`, `rollback` and the starts in
+between, checking that each brings back the right data. On Linux it runs one
+agent command in the sandbox with the running backend's exact environment, and
+shows that when a stand-in for the backend that owns the workspace is killed,
+its running agent command ends with it and
+that `restore` can then take the workspace. Not tried: a real `host build` from
+an empty checkout, a real HTTPS ingress, the systemd unit running under systemd
+(`systemd-analyze verify` accepts it), and an agent command started by a live
+model turn on such an install. macOS native production blocks agent commands
 until #1129; a launchd file and a remote ingress are not provided.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
@@ -1441,12 +1449,12 @@ require canonical startup migration before accounting readiness. Since #1086
 the hot accounting writers and status reads no longer load the deployment
 ledger: they verify the witness, the root of stored row digests and the rows
 they touch, and admit against digest-sealed running totals; full verification
-(every row) runs per process on first write, when over 20 minutes stale, at
-startup and every 10 minutes in the background. Since #1095 the rare writers
+(every row) runs in the background. Since #1095 the rare writers
 and readers (recovery, settings saves, denial quiescence, research funding,
-cancel and readback) use the same bounded verification, and startup's full pass
-runs on a worker thread without the writer lock (only a failed pass is
-re-checked in full under the lock, and resealed).
+cancel and readback) use the same bounded verification, and every full pass
+(at startup, after 256 ledger writes and every 10 minutes) runs on a worker
+thread without the writer lock; only a failed pass or a writer's own failed
+bounded check reads the whole ledger under the lock, and reseals.
 
 Private handoff publication derives at most twelve specialist callback identities
 from validated original-group reservations and uses exact unique run-identity

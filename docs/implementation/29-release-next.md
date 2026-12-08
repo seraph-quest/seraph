@@ -51,6 +51,72 @@ rest of its changes.
   earlier still contain them. Scripts: the two disconnect answers have a new
   `stored_results` field. Both disconnect requests and the startup cleanup also
   work in a management-only start.
+- **Native production install: fixes from its first end-to-end run**
+  ([#1138](https://github.com/seraph-quest/seraph/issues/1138)).
+  - `./manage.sh -e prod host up` no longer waits forever when
+    `OPERATOR_AUTH_ALLOWED_HOSTS` lists only your public host name.
+  - The production `identity`, `backup`, `restore` and `rollback` commands use
+    the checkout's own Python when it has one, so an old `python3` on `PATH` no
+    longer stops them.
+  - A new production install can be backed up straight away. Before, `backup`
+    was refused until files written only on first use (notes, plans, reports,
+    starter packs, model and screen settings) existed. Older archives still
+    restore. Take a new backup after setting up inference: `restore` and
+    `rollback` refuse a copy from before that.
+  - `backup` now includes the last writes of a backend that was killed. They
+    were only in SQLite's write-ahead log, which no archive contains, so such a
+    backup silently missed them. **If you made a production backup after a crash
+    or `host down --force`, make a new one.**
+  - Restores can follow each other: before, the third one in a row was refused.
+    A restore no longer deletes older backup archives, so remove old ones
+    yourself when you need the space.
+  - An install that has built its memory index can be backed up and restored.
+    Before, `backup` or `restore` was refused. The index is not in the archive:
+    after a restore, recall is lexical until you start a re-index
+    (Diagnostics, NEAR slots).
+    Copies kept for rolling back an extension update are not archived either.
+  - Backups include `composition.patch.json`; before, they were refused while it
+    existed. A refused backup now says what stopped it.
+  - Known limit, unchanged: `restore` needs the install's own readable
+    `seraph.db`, so a backup archive alone does not cover a lost disk or a new
+    machine. The refusal and the app guide now say so.
+  - An install with `VAULT_ENCRYPTION_KEY` in `.env.prod`, and one that has only
+    started management-only, can be backed up. Files in `tmp` and `cache` no
+    longer count towards the limits of a backup.
+  - A backup is no longer refused after you turn off a skill or workflow, write a
+    project watch view, change an extension, or run a browser task or repository
+    repair. Each left a file in the workspace that `backup` did not know.
+  - `backup` checks the finished archive as `restore` does. Before, an archive with
+    two names that differ only in capital letters was made but could not be
+    restored; `backup` now refuses and names the file. A workspace with a read-only
+    folder restores.
+  - A backup can be restored after more inference was used. Before, `restore`
+    was refused as soon as one more request had been recorded. The spending
+    record stays the current one.
+  - `host preflight`, `host up` and `host run` print the `chown` command to run
+    when the Docker backend left files that belong to another user.
+  - A restore or rollback that fails or is interrupted before it moves anything
+    keeps your current model settings. Consent for the provider is revoked, so
+    give it again in Settings.
+  - New: `./manage.sh -e prod recover --confirm` finishes a restore or rollback
+    that was interrupted while it moved the workspace. Until then Seraph does
+    not start, so it cannot start empty.
+  - `host down` no longer stops an unrelated process that got the PID of an
+    earlier screen daemon or MCP proxy.
+  - The preflight refuses an allowed origin that no browser would send, such as
+    one with capital letters or `:443`; sign-in never worked with those.
+  - `host up` succeeds only when the process it started answers, refuses a
+    second start or a build during a start, and needs `lsof` and `curl`. The launcher
+    no longer passes secrets as process arguments, which other local users
+    could read.
+  - Production no longer serves `/docs`, `/redoc` and `/openapi.json`, which
+    needed no sign-in.
+  - Put `OPERATOR_AUTH_SECRET_HASH` in single quotes in `.env.prod`. It contains
+    `$`, and without quotes the preflight refuses it. `env.prod.example` now
+    has the quotes.
+  - The printed systemd unit uses `KillMode=mixed`, so a stop lets the server
+    shut down in order. If you saved the unit earlier, print it again with
+    `./manage.sh -e prod host unit`.
 - **Without the Cordis runtime, Seraph starts management-only**
   ([#1210](https://github.com/seraph-quest/seraph/issues/1210)). When
   `./manage.sh -e dev local up` or `./manage.sh -e prod host up|run` finds no

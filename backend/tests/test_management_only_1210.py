@@ -258,7 +258,7 @@ def test_local_up_decides_management_only_from_the_typed_check(tmp_path, receipt
 def test_the_native_host_decides_the_same_and_the_env_file_never_does(tmp_path, receipt, code, reason):
     env_file = _env_file(tmp_path, tmp_path / "ws", SERAPH_MANAGEMENT_ONLY="from_env_file")
     result = _launch(tmp_path, "host_check_cordis\nhost_backend_env\n"
-                     f"env -i \"${{HOST_BACKEND_ENV[@]}}\" {shlex.quote(sys.executable)} -c "
+                     f"host_exec {shlex.quote(sys.executable)} -c "
                      "'import os; print(\"env=[\" + os.environ[\"SERAPH_MANAGEMENT_ONLY\"] + \"]\")'",
                      receipt=receipt, code=code, env="prod", env_file=env_file)
     assert result.returncode == 0, result.stderr

@@ -21,6 +21,10 @@ from src.runtime_plugins import capability_seams
 from src.runtime_plugins.adapters import AdapterBlock, adapter_gate, route_adapter_domain
 from src.runtime_plugins.interfaces import (
     WEBSOCKET_BLOCKED_CODE, WEBSOCKET_DOMAIN, InterfaceBlock, interface_gate, route_domain)
+# create_app() registers the other seams; the lifespan imports these two.
+from src.runtime_plugins.connectors_seam import connectors_seam  # noqa: F401 - registers the seam
+from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam
+from src.runtime_plugins.ownership import CAPABILITY_SEAM_DOMAINS
 
 ORIGIN = "http://localhost:3001"
 REACHED = 299  # the stub router's answer: no gate stopped the request
@@ -39,6 +43,22 @@ async def _stub_router(scope, receive, send):
     assert scope["type"] == "http"
     await send({"type": "http.response.start", "status": REACHED, "headers": []})
     await send({"type": "http.response.body", "body": b""})
+
+
+async def _connect(app, path: str) -> list[dict]:
+    """Open one WebSocket with no credentials; return every message the app sent."""
+    sent = []
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(message):
+        sent.append(message)
+
+    await app({"type": "websocket", "path": _concrete(path), "query_string": b"", "scheme": "ws",
+               "headers": [(b"host", b"test"), (b"origin", ORIGIN.encode())],
+               "client": ("127.0.0.1", 1), "server": ("test", 80), "subprotocols": []}, receive, send)
+    return sent
 
 
 def _concrete(path: str) -> str:
@@ -88,6 +108,20 @@ async def test_authentication_stops_every_api_route_but_the_listed_exceptions(ga
 
 
 @pytest.mark.asyncio
+async def test_every_websocket_route_refuses_an_unauthenticated_handshake(async_db, monkeypatch):
+    """Sockets skip the HTTP auth middleware, so each handler must refuse before accepting."""
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "test,localhost,127.0.0.1")
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", ORIGIN)
+    app = create_app()
+    monkeypatch.setattr(settings, "operator_auth_secret", "route-table-test-secret")
+    sockets = [route.path for route in app.routes if isinstance(route, WebSocketRoute)]
+    assert sockets
+    for path in sockets:
+        sent = await _connect(app, path)
+        assert [(message["type"], message.get("code")) for message in sent] == [("websocket.close", 4401)], path
+
+
+@pytest.mark.asyncio
 async def test_interface_gate_stops_every_route_of_a_blocked_domain(gated, monkeypatch):
     app, http, sockets = gated
     monkeypatch.setattr(interface_gate, "check", lambda domain: InterfaceBlock(domain, "blocked", "test_block"))
@@ -97,17 +131,7 @@ async def test_interface_gate_stops_every_route_of_a_blocked_domain(gated, monke
     assert all(statuses[key] == 503 for key in NESTED)
     for path in sockets:
         assert route_domain(_concrete(path), websocket=True) == WEBSOCKET_DOMAIN, path
-        sent = []
-
-        async def receive():
-            return {"type": "websocket.connect"}
-
-        async def send(message):
-            sent.append(message)
-
-        await app({"type": "websocket", "path": _concrete(path), "headers": [], "query_string": b"",
-                   "scheme": "ws", "client": ("127.0.0.1", 1), "server": ("test", 80), "subprotocols": []},
-                  receive, send)
+        sent = await _connect(app, path)
         assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == WEBSOCKET_BLOCKED_CODE, path
 
 
@@ -123,6 +147,7 @@ async def test_adapter_gate_stops_every_route_of_a_blocked_domain(gated, monkeyp
 @pytest.mark.asyncio
 async def test_capability_seams_stop_every_gated_route_when_blocked(gated, monkeypatch):
     app, http, _sockets = gated
+    assert set(capability_seams._SEAMS) == set(CAPABILITY_SEAM_DOMAINS)
     for seam in capability_seams._SEAMS.values():
         monkeypatch.setattr(seam, "evaluate", lambda seam=seam: seam._blocked("capability_not_activated"))
     expected = {}
@@ -130,4 +155,5 @@ async def test_capability_seams_stop_every_gated_route_when_blocked(gated, monke
         seam = capability_seams.seam_for_path(_concrete(path))
         expected[method, path] = REACHED if seam is None or seam.exempt(method, _concrete(path)) else 503
     assert await _statuses(app, http) == expected
-    assert expected["POST", "/api/capabilities/calendar/reschedule/operations/preview"] == 503
+    # Fixed expectations, not the seams' own classification: these nested routes are gated.
+    assert {expected[key] for key in NESTED} == {503}

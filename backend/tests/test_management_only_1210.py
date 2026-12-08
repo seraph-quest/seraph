@@ -168,9 +168,12 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
         raise AssertionError("the full composition was entered")
 
     monkeypatch.setattr(app_module, "_lifespan_services", full_services)
+    removed = AsyncMock(return_value=0)
+    monkeypatch.setattr("src.integrations.disconnected_reads.remove_stored_reads", removed)
     client, stack, _factory = _make_local_sync_client(monkeypatch)
     try:
         app_module.init_scheduler.assert_called_once_with(retention_only=True)
+        removed.assert_awaited_once_with()  # what disconnected accounts left goes without Node too
         assert client.get("/api/auth/session").status_code == 200
         assert client.get("/api/settings/approval-mode").status_code == 200
         assert client.get("/api/goals").json()["detail"]["code"] == REASON

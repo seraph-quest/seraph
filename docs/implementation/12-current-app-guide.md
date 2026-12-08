@@ -728,6 +728,25 @@ if no caller takes it; the periodic sweep expires it too. Backups taken before t
 the backup itself is pruned. No Gmail/Calendar operation is a native capability
 through `capabilities.invoke`.
 
+**Disconnecting a Google account removes what its reads stored.** Every Gmail
+read and every Gmail or Calendar sync page keeps an encrypted file in
+`artifacts/mail/private/`. `integrations/disconnected_reads.py` finds the files
+of a disconnected connection through the job: the file name follows from the job
+id, and the job's declared authority names the opaque `connection_id` (job inputs
+are stored redacted). It runs when the operator disconnects, when a read ends
+after that (its result is dropped and not returned), and at startup, which also
+covers a crash and disconnects made before this existed. Connection state drives
+it, never a timer, and an active connection's files are never selected. A read
+whose outcome is unknown does not hold up the disconnect; its file is removed
+with the others and its job stays on record as unknown. If a file cannot be
+deleted, the account is still disconnected: the answer's
+`stored_results.remaining` is the number of files left (`null` when the folder
+could not be checked), and Permissions shows it with **Delete stored results**.
+Permissions lists only the current login's accounts; files left by an earlier
+login's account are removed at the next startup.
+Reply drafts, calendar lists and meeting preparation results are separate stores
+and are not removed by this.
+
 ### Cordis agent loop (#1019)
 
 Chat routes on the `seraph.agent-loop.v1` owner row. While the row's owner is
@@ -1873,6 +1892,7 @@ only answered slowly (`node_probe_unresponsive`), starts Seraph in full.
 | WebSockets | accepted, then closed with 1013 `interface_blocked` |
 | Scheduled work, dispatch, capability seams, observer and channel adapters, the Cordis child | never started |
 | Retention jobs (`RETENTION_JOBS`) | run |
+| Startup removal of stored reads of disconnected Google accounts | runs |
 | Screen daemon and stdio proxy | not started by the launcher |
 
 It is not the legacy composition (#1026 D3). Owner rows are not changed, and a
@@ -2057,7 +2077,9 @@ withdrawal (`interfaces.is_consent_withdrawal`): `/api/telegram/revoke`,
 `/api/telegram/consent/<boundary>/revoke`, `/api/nodes/pairings/revoke`,
 `/clear` and `/expire`, and `POST /api/settings/screen-analysis/disable` (a
 withdraw-only route; `PUT /api/settings/screen-analysis` can also turn it on, so
-it stays gated). They are exempt from the #1208 interface gate too, `headless`
+it stays gated), and disconnecting Gmail or Calendar (`DELETE
+/api/capabilities/mail/connections/<id>`, `DELETE /api/calendar/connections/<id>`).
+They are exempt from the #1208 interface gate too, `headless`
 included: withdrawing consent never depends on a plugin. Granting consent is
 never exempt.
 

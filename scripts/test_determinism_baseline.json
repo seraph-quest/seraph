@@ -107,9 +107,6 @@
     "backend/tests/test_hermetic_test_inputs.py": {
       "settings-assign": 5
     },
-    "backend/tests/test_inference_contact_guard.py": {
-      "sleep": 1
-    },
     "backend/tests/test_llm_runtime.py": {
       "sleep": 5
     },

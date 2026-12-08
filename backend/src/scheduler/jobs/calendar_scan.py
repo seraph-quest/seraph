@@ -56,7 +56,6 @@ async def run_calendar_scan() -> None:
             )
             return
 
-        now = datetime.now()
         alerts = []
 
         for event in ctx.upcoming_events:
@@ -66,7 +65,8 @@ async def run_calendar_scan() -> None:
             except (ValueError, TypeError):
                 continue
 
-            delta = start - now
+            # Provider timestamps carry an offset; a naive one is local time.
+            delta = start - datetime.now(start.tzinfo)
             if timedelta(0) < delta <= timedelta(minutes=15):
                 alerts.append(event.get("summary", "Upcoming event"))
 

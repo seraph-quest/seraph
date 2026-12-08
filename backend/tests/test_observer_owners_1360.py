@@ -108,7 +108,8 @@ def _assert_neutralised(ctx, reason):
 
 async def _admitted_context_with_a_soon_event(monkeypatch):
     """One admitted refresh holding an event 10 minutes out, then the observer's Cordis child is lost."""
-    soon = (datetime.now() + timedelta(minutes=10)).isoformat()
+    # With an offset, as calendar providers send it: salience reads a naive time as UTC, the scan as local.
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     calls: list[str] = []
 
     async def calendar(**_kwargs):

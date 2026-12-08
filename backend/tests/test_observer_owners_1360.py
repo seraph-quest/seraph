@@ -525,7 +525,7 @@ def test_the_inventory_owns_the_gated_and_the_deliberately_ungated_observer_rows
     from src.runtime_plugins.inventory import OWNERS, _JOB, _LS
     owned = {entry.key: entry.domain for entry in OWNERS if entry.domain == OBSERVER_DOMAIN}
     for symbol in ("src.observer.sources.calendar_source:gather_calendar",
-                   "src.observer.manager:ContextManager.refresh",
+                   "src.observer.manager:ContextManager._start_bundle_delivery",
                    f"{_LS}context_manager.refresh]",
                    f"{_LS}context_manager.update_approval_mode]",
                    f"{_JOB}screen_cleanup]",

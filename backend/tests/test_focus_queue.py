@@ -23,7 +23,8 @@ def sent(monkeypatch):
         texts.append(message.content)
         return BroadcastResult(attempted_connections=1, delivered_connections=1, failed_connections=0)
 
-    monkeypatch.setattr("src.scheduler.connection_manager.ws_manager", SimpleNamespace(broadcast=broadcast))
+    monkeypatch.setattr("src.scheduler.connection_manager.ws_manager", SimpleNamespace(
+        broadcast=broadcast, active_count=1))
     monkeypatch.setattr("src.observer.delivery._active_channel_adapters", lambda: {"websocket"})
     monkeypatch.setattr("src.observer.sources.time_source.gather_time", lambda: {
         "time_of_day": "morning", "day_of_week": "Monday", "is_working_hours": True})

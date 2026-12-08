@@ -501,7 +501,8 @@ class ContextManager:
                 )
 
                 await self._read_unread_modes()
-                return new_context
+                # A scoped snapshot is a copy: a change made since the store reaches the caller too.
+                return self._with_shared_fields(new_context) if scope_key else new_context
         except Exception as exc:
             await log_background_task_event(
                 task_name="observer_context_refresh",

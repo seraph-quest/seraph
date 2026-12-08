@@ -261,9 +261,14 @@ def _differs_from_pre_image(state: "LedgerState", row: InferenceCostReservation)
 
 async def scan_row_digests(db) -> tuple[DigestIndex | None, bool]:
     """Stored row digests in ``operation_id`` order; False if any is unusable."""
-    # Index-only scan of (operation_id, ledger_row_digest). Plain driver
-    # tuples: building 10k SQLAlchemy rows would dominate the writer hold.
-    query = "SELECT operation_id, ledger_row_digest FROM inference_cost_reservations ORDER BY operation_id"
+    # Index-only scan of (operation_id, ledger_row_digest), returned as one row
+    # of two JSON arrays. Fetched row by row, the driver gives up and retakes
+    # the interpreter lock for each, and beside a running full pass (pure
+    # computation on another thread) a writer held its lock until that ended.
+    # A non-text digest becomes null, which is unusable like a missing one.
+    query = ("SELECT json_group_array(operation_id), "
+        "json_group_array(CASE WHEN typeof(digest) = 'text' THEN digest END) FROM (SELECT operation_id, "
+        "ledger_row_digest AS digest FROM inference_cost_reservations ORDER BY operation_id)")
     fetched = None
     connection_factory = getattr(db, "connection", None)
     if connection_factory is not None:
@@ -276,7 +281,8 @@ async def scan_row_digests(db) -> tuple[DigestIndex | None, bool]:
             await cursor.close()
     if fetched is None:
         fetched = (await db.execute(text(query))).fetchall()
-    index = DigestIndex.build(fetched)
+    ((operation_ids, digests),) = fetched
+    index = DigestIndex.build(zip(json.loads(operation_ids), json.loads(digests), strict=True))
     return index, index is not None
 
 

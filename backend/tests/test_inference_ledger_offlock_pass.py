@@ -149,6 +149,27 @@ async def test_one_request_is_three_ledger_writes(accounting_db, offlock):
     assert _revisions(root)[0] - before == 3
 
 
+@pytest.mark.asyncio
+async def test_a_writer_never_fetches_the_ledger_row_by_row(accounting_db, offlock, monkeypatch):
+    """Each fetched row retakes the interpreter lock, which a running pass
+    contends for: a writer fetching every digest waited for the pass to end."""
+    import aiosqlite
+    root, _engine, _factory = accounting_db
+    repository, _broker = await _ledger(root)
+    _seed_rows(root, _settled_fillers(0, 200))
+    await _verified(repository, root)
+    sizes, real = [], aiosqlite.Cursor.fetchall
+
+    async def fetchall(self):
+        rows = list(await real(self))
+        sizes.append(len(rows))
+        return rows
+    with monkeypatch.context() as patched:
+        patched.setattr(aiosqlite.Cursor, "fetchall", fetchall)
+        await _write(repository, root)
+    assert sizes and max(sizes) <= 1
+
+
 class _PausedPass:
     """Park each full pass on its worker thread right after it read its snapshot."""
 

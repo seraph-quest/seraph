@@ -811,9 +811,9 @@ async def _management_only_services(cause: str):
     reason = management_only_reason(cause)
     seams = (browser_seam, documents_seam, sandbox_seam, repository_seam, external_adapters_seam, mail_seam,
              calendar_seam, github_seam, connectors_seam)
-    adapter_gate.begin()
+    adapter_gate.begin(declined=reason)
     for seam in seams:
-        seam.begin()
+        seam.begin(reason)
     cordis_host.decline(cause)
     runtime_lifecycle.decline(reason)
     logging.getLogger(__name__).error("%s", management_only_recovery(reason))
@@ -851,11 +851,11 @@ async def _management_only_services(cause: str):
     finally:
         interface_gate.detach()
         shutdown_scheduler()
-        for seam in seams:
-            await seam.detach()
         adapter_gate.detach()
         runtime_lifecycle.decline(None)
         cordis_host.decline(None)
+        for seam in seams:
+            await seam.detach()
 
 
 @asynccontextmanager

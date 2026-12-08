@@ -69,8 +69,21 @@ def test_the_operator_text_names_the_cause_and_fix_and_fits_the_cockpit_banner(m
     for cause in sorted({*NODE_REASONS, *BUILD_REASONS, "build_dependencies_missing", UNKNOWN_CAUSE}):
         text = management_only_recovery(management_only_reason(cause))
         assert cause in text and "management-only" in text and "Fix: " in text
-        assert ("host build" in text) is (host_mode == "native"), text
+        # Only this launcher's commands; `up` alone leaves the running backend as it is.
+        assert ("-e prod host down" in text) is (host_mode == "native"), text
+        assert ("-e dev local down and ./manage.sh -e dev local up" in text) is (host_mode != "native"), text
+        assert "Docker" not in text
+        assert ("npm ci --prefix runtime/cordis" in text) is (cause in NODE_REASONS | {"build_dependencies_missing"})
         assert len(text) <= 600, (cause, len(text))  # the cockpit drops a longer recovery text
+
+
+def test_a_fresh_checkout_is_told_to_install_the_dependencies_first(tmp_path):
+    from src.runtime_plugins.composition import CompositionBlocked, _reviewed_package
+    root = (tmp_path / "cordis").resolve()
+    root.mkdir(mode=0o755)  # neither dist nor node_modules
+    with pytest.raises(CompositionBlocked) as missing:
+        _reviewed_package(Path("/opt/node"), "24.13.1", root)
+    assert missing.value.reason == "build_dependencies_missing"
 
 
 # ------------------------------------------------------------------ routes
@@ -161,6 +174,10 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
         status = client.get("/api/runtime/status").json()
         assert status["management_only"]["reason"] == REASON
         assert (cordis_host.state, cordis_host.reason) == ("blocked", CAUSE)
+        # Everything that never starts in this boot says so, not that it is still starting.
+        assert {(item["state"], item["reason"]) for item in status["adapter_runtime"]["adapters"]} == {("inactive", REASON)}
+        assert (mail_seam.status()["state"], mail_seam.status()["reason"]) == ("blocked", REASON)
+        assert status["scheduler_runtime"]["reason"] == status["dispatch_runtime"]["reason"] == REASON
     finally:
         stack.close()
     started.assert_not_called()
@@ -194,6 +211,7 @@ def _launch(tmp_path: Path, body: str, *, receipt: str = "", code: int = 1, env:
         f"LOCAL_BACKEND_LOG_FILE={shlex.quote(str(tmp_path / 'run-logs' / 'local.log'))}",
         *(() if env_file else ("ENV_FILE=.env.dev",)),
         "LOCAL_BACKEND_PORT=8123 LOCAL_FRONTEND_PORT=3123",
+        f"LOCAL_WORKSPACE_DIR={shlex.quote(str(tmp_path / 'ws'))}",
         "unset CORDIS_NODE_PATH; CORDIS_NODE_PATH=/opt/reviewed/node",
         f"cordis_cli() {{ [ \"$1\" = build ] && {{ echo build-called >&2; return 1; }}; "
         f"printf '%s\\n' {shlex.quote(receipt)}; return {code}; }}",
@@ -257,10 +275,10 @@ def test_a_missing_node_keeps_the_backend_up_when_the_cockpit_dev_server_cannot_
     assert "backend-started" in result.stdout and "stopped" not in result.stdout
     assert "daemon-started" not in result.stdout
     assert "management-only backend keeps running" in result.stderr
-    # A full start still fails as before when its frontend cannot start.
-    full = _launch(tmp_path, _STACK + "start_local_frontend() { return 1; }\nlocal_up",
-                   receipt='{"state": "available", "reason": null}', code=0)
-    assert full.returncode == 1 and "stopped Local backend" in full.stdout
+    # With Node there, a frontend that cannot start still fails as before.
+    for receipt, code in (('{"state": "available", "reason": null}', 0), (_receipt("runtime_build_stale"), 1)):
+        other = _launch(tmp_path, _STACK + "start_local_frontend() { return 1; }\nlocal_up", receipt=receipt, code=code)
+        assert other.returncode == 1 and "stopped Local backend" in other.stdout
 
 
 @POSIX_ONLY
@@ -281,6 +299,18 @@ def test_a_running_backend_keeps_the_mode_it_started_in(tmp_path):
                      "echo \"mode=[$MANAGEMENT_ONLY_REASON]\"")
     assert result.returncode == 0, result.stderr
     assert "mode=[]" in result.stdout and "keeps the mode it started in (full)" in result.stderr
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("failed", [False, True])
+def test_local_down_keeps_its_exit_code_and_the_mode_of_a_backend_that_survived(tmp_path, failed):
+    (tmp_path / "pids").mkdir()
+    marker = tmp_path / "pids" / "local-mo"
+    marker.write_text("node_missing\n")
+    result = _launch(tmp_path, "stop_daemon() { :; }\nstop_pid() { :; }\n"
+                     f"stop_port_listeners() {{ return {int(failed)}; }}\nlocal_down")
+    assert result.returncode == int(failed), result.stderr
+    assert marker.exists() is failed
 
 
 def test_compose_never_boots_management_only():

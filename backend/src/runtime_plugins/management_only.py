@@ -64,9 +64,8 @@ def management_only_reason(cause: str) -> str:
 
 def management_only_recovery(reason: str) -> str:
     """The operator text for a ``management_only_<cause>`` reason, with the launcher's exact fix."""
-    from config.settings import settings
     cause = reason.removeprefix(REASON_PREFIX)
-    fix = cordis_recovery("blocked", cause, native_host=settings.seraph_host_mode.strip().lower() == "native")
+    fix = cordis_recovery("blocked", cause, management_only=True)
     return (f"Seraph is running management-only because its Cordis runtime is not available ({cause}). Sign-in, status, "
             f"settings and the vault work; chat, scheduled work, channels and agent work are off. Fix: {fix}")
 

@@ -143,6 +143,10 @@ async def run_screenshot_folder_analysis() -> None:
                     stopped_reason = "backlog_empty"
                     break
     except asyncio.TimeoutError:
+        await adapter_gate.record_run(
+            "screenshot_folder_analysis", "screenshot_analysis_timed_out",
+            "The last screenshot analysis did not finish. Check the vision model in Settings; the next analysis that "
+            "works clears this.")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
             outcome="failed",
@@ -159,6 +163,10 @@ async def run_screenshot_folder_analysis() -> None:
         )
         return
     except Exception as exc:
+        await adapter_gate.record_run(
+            "screenshot_folder_analysis", "screenshot_analysis_failed",
+            "The last screenshot analysis did not finish. Check the vision model in Settings; the next analysis that "
+            "works clears this.")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
             outcome="failed",
@@ -170,6 +178,8 @@ async def run_screenshot_folder_analysis() -> None:
         logger.exception("screenshot_folder_analysis failed")
         return
 
+    if feeder_iterations:  # with no free slot nothing ran, so an earlier failure still stands
+        await adapter_gate.record_run("screenshot_folder_analysis")
     outcome = "succeeded"
     if result.failed:
         outcome = "degraded"

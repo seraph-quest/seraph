@@ -944,8 +944,8 @@ function host_check_cordis() {
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($MANAGEMENT_ONLY_REASON); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
         case "$MANAGEMENT_ONLY_REASON" in
-            node_*) echo "  Fix: install Node 22.12+ or 24.x, set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
-            build_dependencies_missing) echo "  Fix: stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            node_*) echo "  Fix: install Node 24.13.1 (22.12+ or another 24.x needs npm 11.8.0 beside it), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
+            build_dependencies_missing) echo "  Fix: stop the backend, run npm ci --prefix runtime/cordis --ignore-scripts (npm 11.8.0) and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             *) echo "  Fix: stop the backend, run '$PROG_NAME -e prod host build', then start again." >&2 ;;
         esac
     fi
@@ -1144,7 +1144,7 @@ function host_build() {
     local node_args=()
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
     if ! cordis_cli build "${node_args[@]}"; then
-        echo "Warning: the Cordis build did not complete; Seraph starts management-only (sign-in, status, settings and the vault) until it does (see '$PROG_NAME -e prod cordis status')." >&2
+        echo "Warning: the Cordis build did not complete (after a fresh checkout run npm ci --prefix runtime/cordis --ignore-scripts with npm 11.8.0 first, then repeat 'host build'); Seraph starts management-only (sign-in, status, settings and the vault) until it does (see '$PROG_NAME -e prod cordis status')." >&2
     fi
     "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
 }
@@ -1407,13 +1407,15 @@ function prepare_local_cordis() {
     else
         echo "Cordis runtime check did not finish (${reason:-unknown}); the backend starts and checks it again, and the cockpit shows the result." >&2
     fi
+    # `local up` leaves a running backend as it is, so it is stopped first.
+    local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."
     case "$reason" in
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
-            echo "  Fix: install Node 22.12+ or 24.x and set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH), then rerun." >&2 ;;
+            echo "  Fix: install Node 24.13.1 (22.12+ or another 24.x needs npm 11.8.0 beside it), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
         build_dependencies_missing)
-            echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0), then rerun; this run builds it." >&2 ;;
+            echo "  Fix: npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0)$again" >&2 ;;
         *)
-            echo "  Fix: run ./manage.sh -e $ENV cordis build (see $LOCAL_BACKEND_LOG_FILE), then rerun." >&2 ;;
+            echo "  Fix: run ./manage.sh -e $ENV cordis build (see $LOCAL_BACKEND_LOG_FILE)$again" >&2 ;;
     esac
     return 0
 }
@@ -1429,7 +1431,7 @@ function local_up() {
         return 1
     fi
     if ! start_local_frontend; then
-        if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        if [[ "$MANAGEMENT_ONLY_REASON" == node_* ]]; then
             # The cockpit's dev server needs Node too, so a missing Node must not take the backend down.
             echo "The cockpit did not start (its dev server needs Node as well). The management-only backend keeps running on http://127.0.0.1:$LOCAL_BACKEND_PORT; apply the fix above, then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up'." >&2
             return 0
@@ -1459,8 +1461,13 @@ function local_down() {
     stop_pid "$LOCAL_FRONTEND_PID_FILE" "Local frontend"
     stop_pid "$LOCAL_BACKEND_PID_FILE" "Local backend"
     stop_port_listeners "$LOCAL_FRONTEND_PORT" "Local frontend" frontend
-    stop_port_listeners "$LOCAL_BACKEND_PORT" "Local backend" backend
-    rm -f "$LOCAL_MANAGEMENT_ONLY_FILE"
+    local status=0
+    stop_port_listeners "$LOCAL_BACKEND_PORT" "Local backend" backend || status=$?
+    # A backend that survived keeps the mode it started in.
+    if [ "$status" -eq 0 ] && ! local_backend_is_running; then
+        rm -f "$LOCAL_MANAGEMENT_ONLY_FILE"
+    fi
+    return "$status"
 }
 
 function local_status() {

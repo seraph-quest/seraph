@@ -2126,8 +2126,9 @@ the `calendar_scan` job) are not yet adapters of `seraph.channels.v1`; their
 executors stay with the scheduler. Each governed Gmail watch occurrence is
 admitted by the #1333 mail seam and each governed due-event observation by the
 #1334 calendar seam, inside the transaction that reserves and claims the
-occurrence (#1367, #1385; see the seam sections). A failure inside a running adapter (for example a scan error)
-is recorded by its job, not yet reported in `adapter_runtime`. Audio observer
+occurrence (#1367, #1385; see the seam sections). A screenshot-folder scan or analysis that fails reports that
+adapter `degraded` in `adapter_runtime` with its fix until a later run works
+(`AdapterGate.record_run`); a missing folder reports it `inactive`. Audio observer
 adapters do not exist yet.
 
 ### Documents capability seam (#1330)
@@ -3463,7 +3464,7 @@ same Node: when the package is missing or stale it runs `cordis build`; like the
 frontend it never installs dependencies, so a fresh checkout first runs
 `npm ci --prefix runtime/cordis --ignore-scripts`. Otherwise it prints the
 blocked reason (`build_dependencies_missing`, `node_unsupported`, ...) and the
-exact fix while core startup continues. The host's `node --version` probe
+exact fix, and starts the backend [management-only](#management-only-start-1210). The host's `node --version` probe
 runs as an asyncio child, so the backend keeps serving while it runs, and
 shutdown kills and reaps it. It has no short limit, so a slow first run (macOS
 checking a new Node binary) never reads as unsupported; only a probe still

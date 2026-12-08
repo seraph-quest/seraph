@@ -58,6 +58,10 @@ async def run_screenshot_folder_ingest() -> None:
         return
 
     if not root.exists() or not root.is_dir():
+        # Ingest is on by default, so a folder nobody set up is inactive, not a fault.
+        await adapter_gate.record_run(
+            "screenshot_folder_ingest", "screenshot_folder_missing",
+            "The screenshot folder does not exist. Pick a folder in Settings, or turn screen analysis off.", fault=False)
         await log_scheduler_job_event(
             job_name="screenshot_folder_ingest",
             outcome="skipped",
@@ -73,6 +77,10 @@ async def run_screenshot_folder_ingest() -> None:
         async with _INGEST_LOCK:
             result = await scan_screenshot_folder(root, limit=_clamped_limit())
     except Exception as exc:
+        await adapter_gate.record_run(
+            "screenshot_folder_ingest", "screenshot_folder_scan_failed",
+            "The last scan of the screenshot folder failed. Check in Settings that the folder is readable or pick another "
+            "one; the next scan that works clears this.")
         await log_scheduler_job_event(
             job_name="screenshot_folder_ingest",
             outcome="failed",
@@ -85,6 +93,7 @@ async def run_screenshot_folder_ingest() -> None:
         logger.exception("screenshot_folder_ingest failed")
         return
 
+    await adapter_gate.record_run("screenshot_folder_ingest")
     outcome = "succeeded"
     if result.rejected:
         outcome = "degraded"

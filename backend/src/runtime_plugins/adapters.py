@@ -131,6 +131,9 @@ CHANNEL_PREFIXES = ("/api/telegram/",)
 ALWAYS_REACHABLE_PATHS = frozenset({"/api/telegram/status"})
 # An unauthenticated caller gets the #1208 stripped code, so it cannot tell which gate answered.
 JOB_STATUS_SOURCE = "adapter"
+# The source of a failure inside a running adapter job (``record_run``), and the jobs that record one.
+RUN_STATUS_SOURCE = "adapter_run"
+_ADAPTER_JOBS = {"screenshot_folder": ("screenshot_folder_ingest", "screenshot_folder_analysis")}
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,9 @@ def route_adapter_domain(path: str) -> str | None:
 
 def adapter_recovery(reason: str, domain: str) -> tuple[str, str]:
     """(recovery_action, operator text) for one domain block reason; names settings and routes, never values."""
+    if reason.startswith("management_only_"):
+        from .management_only import RECOVERY_ACTION, management_only_recovery
+        return RECOVERY_ACTION, management_only_recovery(reason)
     bundle = DOMAIN_BUNDLES.get(domain, "")
     if reason == "adapter_bundle_not_selected":
         return ("select_profile_with_bundle",
@@ -319,6 +325,21 @@ class DomainActivation:
     provider: str
 
 
+async def _failed_run(adapter_id: str) -> dict[str, Any] | None:
+    """The last run failure of this adapter's jobs that no later run has cleared (a fault before a missing setup)."""
+    jobs = _ADAPTER_JOBS.get(adapter_id, ())
+    if not jobs:
+        return None
+    try:
+        from src.scheduler import job_status
+        rows = await job_status.statuses(lambda row: row.job_id in jobs and row.source == RUN_STATUS_SOURCE
+                                         and row.state in {"blocked", "disabled"})
+    except Exception:  # noqa: BLE001 - status never fails because the job status is unreadable
+        logger.warning("Adapter run status unavailable for %s", adapter_id, exc_info=True)
+        return None
+    return min(rows.values(), key=lambda row: row["state"] != "blocked", default=None)
+
+
 class AdapterGate:
     """Process-local activation record of the optional adapter domains; one per process."""
 
@@ -326,6 +347,8 @@ class AdapterGate:
         self.attached = False
         # Begun by the lifespan and not yet attached: ``admit`` refuses (the boot window).
         self.pending = False
+        # #1210: why this management-only boot never attaches the gate, so status does not read "pending".
+        self.declined: str | None = None
         self.host: Any = None
         self.selected: dict[str, bool] = {domain: True for domain in ADAPTER_DOMAINS}
         self.activations: dict[str, DomainActivation] = {}
@@ -388,14 +411,19 @@ class AdapterGate:
                 blocks[domain] = AdapterBlock(domain, "inactive", "adapter_bundle_not_selected")
         self.activations, self.blocks = activations, blocks
 
-    def begin(self) -> None:
-        """Mark the boot window: from now until ``attach``, ``admit`` refuses in this process."""
+    def begin(self, declined: str | None = None) -> None:
+        """Mark the boot window: from now until ``attach``, ``admit`` refuses in this process.
+
+        ``declined`` is the reason of a management-only boot (#1210), which never attaches.
+        """
         if not self.attached:
             self.pending = True
+            self.declined = declined
 
     def detach(self) -> None:
         self.attached = False
         self.pending = False
+        self.declined = None
         self.host = None
         self.selected = {domain: True for domain in ADAPTER_DOMAINS}
         self.activations, self.blocks = {}, {}
@@ -468,6 +496,29 @@ class AdapterGate:
             logger.warning("Could not record the %s adapter block for %s", adapter_id, job_id, exc_info=True)
         return refusal
 
+    async def record_run(self, job_id: str, reason: str | None = None, recovery: str = "", *,
+                         fault: bool = True) -> None:
+        """Record how an admitted adapter tick ended: ``reason`` is why it could not do its work, None that it did.
+
+        A failure inside a running adapter is then as visible as a refusal:
+        ``status`` reports the adapter with this reason and fix until a later
+        run works. It has its own source, so admitting the next tick (which
+        clears only refusals) does not hide it. ``fault=False`` is a setup the
+        operator has not done: reported as inactive, never as degraded.
+        """
+        if not self.attached:
+            return
+        try:
+            from src.scheduler import job_status
+            if reason is None:
+                await job_status.clear_source(job_id, RUN_STATUS_SOURCE)
+            elif fault:
+                await job_status.record_blocked(job_id, reason, recovery, source=RUN_STATUS_SOURCE)
+            else:
+                await job_status.record_disabled(job_id, reason, recovery, source=RUN_STATUS_SOURCE)
+        except Exception:  # noqa: BLE001 - the job's own audit event still records the outcome
+            logger.warning("Could not record the adapter run of %s", job_id, exc_info=True)
+
     async def refuse_owner(self, status_key: str, domain: str = OBSERVER_DOMAIN) -> Refusal | None:
         """Admit one run of a domain-owned runtime owner that is not a consented adapter (#1360).
 
@@ -512,12 +563,17 @@ class AdapterGate:
         """Per domain and per adapter: active, inactive (a choice) or degraded (a fault), with the fix."""
         if not self.attached:
             unattached = "pending" if self.pending else "unmanaged"
+            reason = recovery = None
+            if self.declined is not None:
+                unattached, reason = "inactive", self.declined
+                recovery = adapter_recovery(reason, OBSERVER_DOMAIN)[1]
             return {"managed": False, "degraded": False,
-                    "domains": [{"domain": domain, "required": False, "state": unattached, "reason": None,
-                                 "recovery": None, "owner_kind": None, "epoch": None, "provider": None}
+                    "domains": [{"domain": domain, "required": False, "state": unattached, "reason": reason,
+                                 "recovery": recovery, "owner_kind": None, "epoch": None, "provider": None}
                                 for domain in ADAPTER_DOMAINS],
                     "adapters": [{"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
-                                  "state": unattached, "reason": None, "recovery": None} for adapter in ADAPTERS]}
+                                  "state": unattached, "reason": reason, "recovery": recovery}
+                                 for adapter in ADAPTERS]}
         domains, blocks = [], {}
         for domain in ADAPTER_DOMAINS:
             block = self.check(domain)
@@ -541,7 +597,12 @@ class AdapterGate:
                                  "recovery": block.recovery})
                 continue
             consent = await read_consent(adapter.adapter_id)
-            if consent.consented:
+            failed = await _failed_run(adapter.adapter_id) if consent.consented else None
+            if failed is not None:
+                adapters.append({"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
+                                 "state": "degraded" if failed["state"] == "blocked" else "inactive",
+                                 "reason": failed["reason"], "recovery": failed["recovery"]})
+            elif consent.consented:
                 adapters.append({"adapter": adapter.adapter_id, "domain": adapter.domain, "label": adapter.label,
                                  "state": "active", "reason": None, "recovery": None})
             else:

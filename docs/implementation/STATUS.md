@@ -740,7 +740,9 @@ an unreadable consent store degrades only that domain or adapter: its routes
 answer the shared typed 503 and its jobs skip, while chat, settings, the
 scheduler and the cockpit interfaces keep serving. `/api/runtime/status`
 reports `adapter_runtime`, and Settings lists each adapter that is not running
-with its fix. The #1205 inventory rows for these adapters are owned. Since
+with its fix. A failed screenshot-folder scan or analysis reports that adapter
+`degraded` with its fix until a later run works, and a screenshot folder that does
+not exist reports it `inactive`. The #1205 inventory rows for these adapters are owned. Since
 #1360 the observer's context refresh and calendar context source run only
 while `seraph.observer.v1` is active (otherwise the refresh fails closed,
 neutralising every stored snapshot's time, calendar, git and screen data, and
@@ -751,9 +753,8 @@ The screen retention job (it only deletes existing data) and the lifespan's
 policy-mode loading (skipping it would widen policy to the defaults) are owned
 but deliberately not gated. Partial because:
 - the Gmail and Calendar watchers (governed mail watches and `calendar_scan`)
-  are not yet adapters of `seraph.channels.v1`;
-- a failure inside a running adapter is recorded by its job, not yet reported
-  in `adapter_runtime`;
+  are not adapters of `seraph.channels.v1`; the mail and calendar capability
+  seams admit them instead;
 - the Cordis plugin set is still the one fixed `profile.json`, so `headless`
   still composes the observer plugin in the child (only its adapters stay
   inactive).

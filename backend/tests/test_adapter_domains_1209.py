@@ -358,6 +358,60 @@ async def test_a_blocked_channel_owner_keeps_revocation_reachable(client, db):
 
 
 @pytest.mark.asyncio
+async def test_a_failure_inside_a_running_adapter_is_degraded_with_its_fix_until_a_run_works(
+        client, db, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from src.scheduler.jobs import screenshot_folder_analysis, screenshot_folder_ingest
+    await _seed()
+    from src.runtime_plugins.bridge import cordis_host
+    await adapter_gate.attach(cordis_host, bundles=None, audit=False)
+    folder = tmp_path / "shots"
+    monkeypatch.setattr(screenshot_folder_ingest, "resolve_screenshot_folder", lambda: folder)
+    broken = True
+
+    async def scan(root, *, limit):
+        if broken:
+            raise PermissionError("unreadable")
+        return SimpleNamespace(scanned=0, ingested=0, skipped_duplicates=0, rejected=[])
+
+    async def analyze(*, limit, concurrency):
+        if broken:
+            raise RuntimeError("model unavailable")
+        return screenshot_folder_analysis.ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0)
+
+    async def slots():
+        return 1
+
+    monkeypatch.setattr(screenshot_folder_ingest, "scan_screenshot_folder", scan)
+    monkeypatch.setattr(screenshot_folder_analysis, "analyze_pending_screenshot_folder_observations", analyze)
+    monkeypatch.setattr(screenshot_folder_analysis, "screenshot_semantic_analysis_background_slots", slots)
+
+    async def adapter():
+        status = (await client.get("/api/runtime/status")).json()["adapter_runtime"]
+        entry = next(item for item in status["adapters"] if item["adapter"] == "screenshot_folder")
+        assert bool(entry["recovery"]) is (entry["state"] != "active")
+        return status["degraded"], entry["state"], entry["reason"]
+
+    # A folder nobody set up is a missing choice, not a fault.
+    await screenshot_folder_ingest.run_screenshot_folder_ingest()
+    assert await adapter() == (False, "inactive", "screenshot_folder_missing")
+    folder.mkdir()
+    for _ in range(2):  # admitting the next tick does not hide the failure
+        await screenshot_folder_ingest.run_screenshot_folder_ingest()
+        assert await adapter() == (True, "degraded", "screenshot_folder_scan_failed")
+    await _core_journeys_pass(client)
+    broken = False
+    await screenshot_folder_ingest.run_screenshot_folder_ingest()
+    assert await adapter() == (False, "active", None)
+    broken = True
+    await screenshot_folder_analysis.run_screenshot_folder_analysis()
+    assert await adapter() == (True, "degraded", "screenshot_analysis_failed")
+    broken = False
+    await screenshot_folder_analysis.run_screenshot_folder_analysis()
+    assert await adapter() == (False, "active", None)
+
+
+@pytest.mark.asyncio
 async def test_a_profile_without_the_edge_bundle_leaves_the_observer_inactive_not_degraded(client, db):
     from src.runtime_plugins.bridge import cordis_host
     from src.runtime_plugins.profiles import PROFILES

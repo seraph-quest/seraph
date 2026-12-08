@@ -325,7 +325,8 @@ async def test_restarting_the_expiry_keeps_the_order_and_messages_still_expire(c
         rows = await insight_queue.peek_all()
         assert [item.content for item in rows] == before == [f"Note {index}." for index in range(5)]
         assert [item.created_at for item in rows] == queued_at  # what the operator sees stays true
-    # Focus is off: a day later they expire as usual.
+    # Focus is off and the meeting, which also pauses the expiry, is over: a day later they expire as usual.
+    context_manager._context.user_state = "available"
     async with async_db() as db:
         await db.execute(update(QueuedInsight).values(expiry_from=now - timedelta(hours=25)))
     assert await insight_queue.peek_all() == [] and sent == []

@@ -1042,13 +1042,14 @@ async def test_runtime_status_blocks_instead_of_failing(client, model_fabric_wor
         # A stored URL that no longer parses makes the whole configuration
         # unreadable: no own-server route is claimed, and status still answers.
         def unparseable(_raw):
-            raise ValueError("own_server_base_url_invalid")
+            raise own_server_endpoint.OwnServerError("own_server_base_url_invalid")
         monkeypatch.setattr(own_server_endpoint, "parse_base_url", unparseable)
         assert own_server_chat_route_status({}) is None
     response = await client.get("/api/runtime/status")
     assert response.status_code == 200
     status = response.json()["effective_runtime"]
     assert status["inference_ready"] is False and status["provider"] != "own_server"
+    assert status["inference_readiness"]["status"] == "blocked"
     if case == "turn_too_short":
         assert status["inference_readiness"]["reasons"] == ["own_server_deadline_insufficient"]
     assert [request for request in server.requests if request.url.path.endswith("/chat/completions")] == []

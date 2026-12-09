@@ -507,7 +507,9 @@ def own_server_chat_route_status(vlm_status: dict[str, object]) -> dict[str, obj
     try:
         host = parse_base_url(base_url).host if base_url else ""
     except Exception:
-        # A corrupt stored URL reports a blocked route, never a failed status.
+        # Defensive: reading the configuration already validates the URL, so a
+        # corrupt stored URL normally makes the configuration unreadable and
+        # returns None above. Never fail the status call here.
         host, base_url, reason, active = "", None, "own_server_base_url_required", False
     model = slot.model_id if slot is not None else ""
     model_label = model.split("/")[-1]

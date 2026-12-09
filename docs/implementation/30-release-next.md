@@ -48,6 +48,15 @@ None yet.
   watches list when each runs next. Everything else is unchanged under
   **Details**. When a later read fails, a card keeps its last line, turns
   amber and offers **Try again**.
+- **Settings → Extensions is three short cards**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Skills, Find
+  more (the old Discover list) and MCP servers each show one line, such as
+  "3 skills, 2 on." or "No MCP servers yet.". Skills and MCP servers keep
+  their on/off switches on top, and Find more keeps its install button on each
+  row. **Add server** opens the new-server form under **Details**, where
+  **Save server** adds it; tool lists, requirements, and the test, token and
+  remove buttons are under **Details** too. When a later read fails, a card
+  keeps its last line, turns amber and offers **Try again**.
 
 ### Fixes
 

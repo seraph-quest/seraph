@@ -3971,7 +3971,7 @@ above each panel it absorbed, except where the panel already shows that name
 | **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
-| **Extensions** | Skills, Discover, MCP |
+| **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
 
 Each Accounts card (#1280 PR 4, `AccountCard` in
@@ -4033,6 +4033,27 @@ amber, says it shows the last state seen and offers **Try again**; when a
 switch, save or report action fails, it turns amber and says it may be out of
 date. A Settings deep link to an Automation card (for example
 `openSettingsSection("guardian")`) opens its Details.
+
+The Extensions tab uses the same card (#1280, design section 3), from
+`frontend/src/components/settings/ExtensionsCards.tsx`. Each card's line comes
+from a pure function over the tab's own reads (`skillsCard`, `findMoreCard`,
+`mcpCard`), and the first state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Skills | Each skill's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No skills yet · N skills, all off · N skills, M on (no button) | Each skill's "needs:" tool list, Reload skills |
+| Find more | Each catalog entry's name, description and its own **install** (or **update**) button | Checking · can't read (**Try again**) · Nothing to add right now · one or more can't be installed (**Review**, which lands on the first one's entry) · N extensions, M installed, and how many have an update (no button) | Each entry's kind, "needs:" tool list, what a pack adds, why one can't be installed, the last install failure |
+| MCP servers | Each server's name, status dot, description and tool count, and on/off switch | Checking · can't read (**Try again**) · No MCP servers yet (**Add server**) · N servers need a token (**Set up**, which lands on the first one's token button) · N servers can't connect (**Review**, on that server's reason) · all off (**Add server**) · N servers, M connected (**Add server**) | Each server's address and error, its token, test and remove buttons, the token form, the new-server form and its **Save server** button |
+
+**Add server** on the card only opens Details on the new-server form's name
+field; **Save server** in the form is what adds the server. Install stays a
+per-row button, and the on/off switches save exactly as before. When a read
+fails after an earlier one succeeded, an Extensions card keeps its last line,
+turns amber and offers **Try again**; when a switch, reload, install, add,
+test or remove fails, it turns amber and says it may be out of date, with the
+reason under Details. The tab mounts only while it is shown, so the skills,
+catalog and MCP reads (and the five-second MCP poll) start only then. A deep
+link to `skills`, `discover` or `mcp` opens that card's Details.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link

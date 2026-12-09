@@ -264,11 +264,17 @@ plain HTTP `local` stack is development-only.
   transaction, lifecycle-lock and artifact-adoption seams; preserve their lock
   ordering and current-authority checks. A storage/plugin adapter does not
   authorize a second canonical store or migration framework.
-- All inference targets NEAR AI TEE-hosted models (per NEAR catalog, not
-  verified by Seraph) from a closed per-slot allowlist under
-  [ADR-035](docs/implementation/decisions/035-near-tee-hosted-inference-only.md)
-  (runtime Planned; Development Status owns the effective route). OpenRouter is
-  retired by policy: no new contact, liabilities stay reconcilable. No fallback.
+- Each inference slot targets either NEAR AI TEE-hosted models (per NEAR
+  catalog, not verified by Seraph) from a closed per-slot allowlist under
+  [ADR-035](docs/implementation/decisions/035-near-tee-hosted-inference-only.md),
+  or the operator's own OpenAI-compatible server under
+  [ADR-040](docs/implementation/decisions/040-operator-own-model-server.md)
+  (one checked endpoint pinned to loopback, private or Tailscale addresses;
+  zero-cost receipts). Development Status owns the effective route. OpenRouter
+  is retired by policy: no new contact, liabilities stay reconcilable. No
+  fallback between providers, slots or models. Implementation and tests never
+  call the operator's server; only the operator's own clicks and real requests
+  of a ready slot do.
   Providers remain inference-only; no coding-agent runtime may replace
   Seraph authority.
 - Preserve one shared bounded remote-inference lane, highest-priority ready
@@ -279,8 +285,8 @@ plain HTTP `local` stack is development-only.
   spending limits live in the provider account.
 - CPU hosts remain usable without GPU/model services or the VLM wrapper.
   macOS/Linux are peer core-host targets; optional native profiles require their
-  own actual platform receipts. Local inference stays inactive/blocked rather
-  than being probed as a prerequisite. Historical GPU/admin diagnostics belong
+  own actual platform receipts. The operator's own model server stays an
+  optional per-slot choice and is never probed as a prerequisite. Historical GPU/admin diagnostics belong
   in the [Current App Guide](docs/implementation/12-current-app-guide.md#historical-develop-topology),
   not startup acceptance. SSH is administration only, never runtime transport
   or a user-required tunnel; app-network failures do not disprove operator-shell

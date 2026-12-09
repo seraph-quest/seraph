@@ -30,6 +30,7 @@ const sidebars: SidebarsConfig = {
             'decisions/no-local-cost-limits',
             'decisions/agent-process-sandbox',
             'decisions/agent-session-network',
+            'decisions/operator-own-model-server',
           ],
         },
         'docs-contract',

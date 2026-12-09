@@ -203,6 +203,14 @@ rest of its changes.
   were held could only go out through the desktop daemon. Held goal states no longer
   show up as empty lines.
 
+## Decisions
+
+- **Run model slots on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+  Each of the text, vision and embedding slots will be able to use either NEAR
+  AI or your own OpenAI-compatible server, chosen in Settings → Model. This
+  release records the decision only; the feature is Planned and nothing
+  changes until it ships. NEAR stays the default and nothing is turned on.
+
 ## Fixes
 
 - **The Docker backend no longer fails audio documentary cleanup at start.** The

@@ -88,9 +88,9 @@ Receive (streamed):
 | `AGENT_MAX_STEPS` | `10` | Max agent reasoning steps |
 | `DEBUG` | `false` | Enable debug mode |
 | `WORKSPACE_DIR` | `/app/data` | Agent file workspace |
-| `LOCAL_MODEL` | - | Model id for the local runtime profile |
-| `LOCAL_LLM_API_KEY` | - | Historical local-runtime credential; inactive while OpenRouter-only mode is enabled |
-| `LOCAL_LLM_API_BASE` | - | Historical local-runtime endpoint; inactive while OpenRouter-only mode is enabled |
+| `LOCAL_MODEL` | - | Historical local-runtime model id; creates no route. Being retired under ADR-040: use "Your own server" in Settings → Model |
+| `LOCAL_LLM_API_KEY` | - | Historical local-runtime credential; creates no route (retired under ADR-040) |
+| `LOCAL_LLM_API_BASE` | - | Historical local-runtime endpoint; creates no route (retired under ADR-040) |
 | `SCREEN_CAPTURE_ARCHIVE_DIR` | `~/Library/Application Support/Seraph/artifacts/screen-captures` | Durable local archive root for preserved screen capture images, redacted provider output, and normalized JSON served by localhost-only observer artifact endpoints |
 | `SCREEN_ANALYSIS_MIN_SECONDS_BETWEEN_CAPTURES` | `0` | Minimum seconds between screen-analysis captures; `0` disables this throttle |
 | `SCREEN_ANALYSIS_MAX_DAILY_CAPTURES` | `0` | Daily screen-analysis capture cap; `0` means unlimited |
@@ -143,8 +143,11 @@ Receive (streamed):
 ## Historical profile recipes
 
 The following recipes document the pre-#775 configurable provider surface for
-rollback and migration review. They must not be enabled for the active
-OpenRouter-only phase.
+rollback and migration review. They create no route under ADR-035. The local
+profiles below (`LOCAL_MODEL`, `LOCAL_LLM_API_BASE`, `local-ollama`) are being
+retired: under [ADR-040](../docs/implementation/decisions/040-operator-own-model-server.md)
+the only way to run a slot on a model server you operate is the "Your own
+server" choice in Settings → Model, never these environment values.
 
 ```bash
 # Built-in named profiles:

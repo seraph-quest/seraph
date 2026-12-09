@@ -1367,7 +1367,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         **schema_routes,
         title="Seraph AI Assistant",
-        version="2026.12.1",
+        version="2026.12.2",
         debug=settings.debug,
         lifespan=lifespan,
     )

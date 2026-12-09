@@ -215,7 +215,12 @@ rest of its changes.
   `node_is_version_manager_shim`, with the fix: set `CORDIS_NODE_PATH` to the
   real binary. A Node that bundles an npm other than the exact reviewed 11.8.0
   is reported as `npm_version_mismatch` with the version found and the fix
-  (Node 24.13.1 bundles npm 11.8.0). A chat message refused because the Cordis
+  (Node 24.13.1 bundles npm 11.8.0). On a very busy machine, an npm check or a
+  Cordis build that outlives its bound is reported as `npm_check_timed_out` or
+  `build_timed_out` with the fix "rerun when the machine is less busy", instead
+  of `unreviewed_runtime_path` or a bare `build_failed`. The npm version check
+  now has the same liveness bound as the Node check (120 s, not 2 s): on a
+  normal Mac its first run already took about 1.6 s. A chat message refused because the Cordis
   runtime is not available now says so, with an Open Settings link to the fix,
   instead of "Message delivery failed".
 

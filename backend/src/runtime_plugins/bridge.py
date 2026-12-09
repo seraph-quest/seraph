@@ -45,6 +45,8 @@ _NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the bui
 # Node on PATH is an asdf/mise/nodenv/volta shim: it cannot run in the keyless environment.
 _SHIM_FIX = "node on PATH is a version-manager shim; set CORDIS_NODE_PATH in {env} to the real node (what `asdf which node` prints)"
 _NPM_FIX = "your Node bundles an npm other than 11.8.0; set CORDIS_NODE_PATH in {env} to Node 24.13.1, which bundles it"
+# A build step that outlived its bound on a busy machine; nothing is wrong with the install.
+BUSY_REASONS = frozenset({"npm_check_timed_out", "build_timed_out"})
 _FIRST_STEP = {"node_is_version_manager_shim": _SHIM_FIX, "npm_version_mismatch": _NPM_FIX}
 _NPM_CI = "npm ci --prefix runtime/cordis --ignore-scripts"
 # npm looks `node` up on PATH, so CORDIS_NODE_PATH alone does not reach it.
@@ -105,6 +107,10 @@ def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str
             # Otherwise `local up` builds the package itself, with the configured Node.
             text = ", ".join(steps) + f", then restart with {restart}."
         return text[0].upper() + text[1:]
+    if reason in BUSY_REASONS:
+        again = ("stop the backend, run ./manage.sh -e prod host build again, then start it" if native
+                 else f"restart with {restart}, which builds again")
+        return f"The Cordis build did not finish in time; the machine was probably too busy. When it is less busy, {again}."
     if reason == PROVIDER_HANDSHAKE_DEFERRED:
         return ("An in-process maintenance step is running; this runtime starts again through the normal "
                 f"start path when the step resumes successfully. If the step failed, restart with {restart}.")

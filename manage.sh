@@ -1697,7 +1697,7 @@ function prepare_local_cordis() {
             detail="$(cordis_status_detail "$status")"
             # A build refused for its npm says why the package is missing: report that, not the missing package.
             build_reason="$(cordis_status_reason "$(printf '%s\n' "$build_output" | tail -n 1)")"
-            if [ -n "$reason" ] && [[ "$build_reason" == npm_* ]]; then
+            if [ -n "$reason" ] && { [[ "$build_reason" == npm_* ]] || [ "$build_reason" = build_timed_out ]; }; then
                 reason="$build_reason"
                 detail="$(cordis_status_detail "$(printf '%s\n' "$build_output" | tail -n 1)")"
             fi
@@ -1715,6 +1715,8 @@ function prepare_local_cordis() {
     case "$reason" in
         node_is_version_manager_shim)
             echo "  Fix: set CORDIS_NODE_PATH in $ENV_FILE to the real node binary (for asdf, the path 'asdf which node' prints)$again" >&2 ;;
+        npm_check_timed_out|build_timed_out)
+            echo "  Fix: the machine was too busy for the build to finish in time; rerun when it is less busy$again" >&2 ;;
         npm_version_mismatch)
             echo "  Fix: install Node 24.13.1 (it bundles npm 11.8.0, the exact npm the build needs) and set CORDIS_NODE_PATH in $ENV_FILE to its node binary$again" >&2 ;;
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)

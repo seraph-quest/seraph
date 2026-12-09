@@ -174,3 +174,68 @@ def test_local_up_reports_the_npm_mismatch_from_the_build_with_its_fix(tmp_path)
     assert "bundles npm 11.12.1" in result.stderr
     assert "install Node 24.13.1 (it bundles npm 11.8.0, the exact npm the build needs)" in result.stderr
     assert "npm_version_mismatch" in (tmp_path / "logs/local.log").read_text()
+
+
+# ------------------------------------------------------------------ a busy machine (operator's Mac, load ~140)
+
+def _timeout(argv, **kwargs):
+    raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+
+@POSIX_ONLY
+def test_an_npm_check_that_outlives_its_bound_is_reported_as_timed_out(tmp_path, monkeypatch):
+    fake = Fixture(tmp_path, npm=NPM_VERSION)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(cli.subprocess, "run", _timeout)
+    with pytest.raises(CompositionBlocked) as blocked:
+        cli.reviewed_npm(fake.node.resolve())
+    assert blocked.value.reason == "npm_check_timed_out"
+    assert "rerun when the machine is less busy" in blocked.value.detail
+
+
+def test_a_build_that_outlives_its_bound_is_reported_as_timed_out(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "cordis"
+    (root / "node_modules/typescript/bin").mkdir(parents=True)
+    (root / "node_modules/typescript/bin/tsc").write_text("")
+    monkeypatch.setattr(cli, "PACKAGE_ROOT", root)
+    monkeypatch.setattr(cli, "reviewed_node", lambda _path: (Path("/n/bin/node"), "v24.13.1"))
+    monkeypatch.setattr(cli, "reviewed_npm", lambda _node: Path("/n/lib/node_modules/npm/bin/npm-cli.js"))
+    bounds = []
+
+    def build_run(argv, **kwargs):
+        bounds.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(cli.subprocess, "run", build_run)
+    assert cli.build(None) == 1
+    assert bounds == [cli.BUILD_TIMEOUT_SECONDS] == [60]  # the bound is unchanged; only the reason is new
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["reason"] == "build_timed_out" and "rerun when the machine is less busy" in receipt["detail"]
+
+
+@pytest.mark.parametrize("host_mode", ["", "native"])
+@pytest.mark.parametrize("reason", ["npm_check_timed_out", "build_timed_out"])
+def test_the_cockpit_names_a_busy_machine_and_says_to_rerun(monkeypatch, host_mode, reason):
+    from config.settings import settings
+    from src.runtime_plugins.management_only import management_only_recovery
+    monkeypatch.setattr(settings, "seraph_host_mode", host_mode)
+    text = management_only_recovery("management_only_" + reason)
+    assert reason in text and "too busy" in text and "less busy" in text and len(text) <= 600
+    assert ("host build again" in text) is (host_mode == "native")
+
+
+@POSIX_ONLY
+def test_local_up_reports_a_timed_out_build_with_the_rerun_fix(tmp_path):
+    (tmp_path / "logs").mkdir()
+    build = json.dumps({"state": "blocked", "reason": "build_timed_out", "detail": "The Cordis build did not finish in time"})
+    status = json.dumps({"state": "blocked", "runtime_role": "lifecycle_host", "reason": "runtime_build_stale"})
+    body = "\n".join((
+        "ENV_FILE=.env.dev", "CORDIS_NODE_PATH=/n/node",
+        f"LOCAL_BACKEND_LOG_FILE={shlex.quote(str(tmp_path / 'logs/local.log'))}",
+        f"cordis_cli() {{ if [ \"$1\" = build ]; then printf '%s\\n' {shlex.quote(build)}; return 1; fi; "
+        f"printf '%s\\n' {shlex.quote(status)}; return 1; }}",
+        "prepare_local_cordis", "echo \"decided=[$MANAGEMENT_ONLY_REASON]\""))
+    result = _manage(tmp_path, body)
+    assert result.returncode == 0, result.stderr
+    assert "decided=[build_timed_out]" in result.stdout
+    assert "rerun when it is less busy" in result.stderr

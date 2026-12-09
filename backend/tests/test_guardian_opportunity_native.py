@@ -6,6 +6,7 @@ from sqlalchemy import select, func
 
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 from tests.test_guardian_opportunity_policy import publish_source
+from tests.support.http_clients import forbidden_async_client
 from src.db.models import GuardianOpportunity, InferenceCostReservation
 from src.guardian.opportunity_runtime import admit_assessment, _authority, RUNNER
 from src.workflows.job_runtime import (
@@ -77,9 +78,7 @@ async def test_unowned_claim_keeps_latest_candidate_waiting_without_replay(isola
         async with sessions() as db:
             await db.execute(delete(WorkflowRunState).where(WorkflowRunState.run_identity == old.job_id))
         assert await opportunity_runtime.quiesce_opportunity(old, coalesced=True) is False
-    def forbid_http(*args, **kwargs):
-        raise AssertionError("unproved old closure must never reach HTTP")
-    monkeypatch.setattr(httpx, "AsyncClient", forbid_http)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden_async_client("unproved old closure must never reach HTTP"))
     reason = "coalesced_binding_missing" if missing_binding else "coalesced_execution_waiting"
     with pytest.raises(OpportunityError, match=reason):
         await admit_assessment(latest.id)
@@ -207,9 +206,7 @@ async def test_expired_never_contacted_native_lease_recovers_same_job_bounded(is
         async with sessions() as db:
             assert (await db.get(GuardianOpportunity, row.id)).status == "assessing"
             assert (await db.execute(select(func.count()).select_from(InferenceCostReservation))).scalar() == 0
-    def forbid_http(*args, **kwargs):
-        raise AssertionError("unverified recovery must not reach HTTP")
-    monkeypatch.setattr(httpx, "AsyncClient", forbid_http)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden_async_client("unverified recovery must not reach HTTP"))
     tick = await opportunity_runtime.run_opportunity_tick()
     assert tick["started"] == 1
     task = opportunity_runtime._executions[row.id]
@@ -321,9 +318,7 @@ async def test_actual_startup_queue_rechecks_current_authority_and_exact_binding
             authority[change] = [] if change == "permissions" else "different-binding"
             run.declared_authority_json = json.dumps(authority)
         db.add(run)
-    def forbid_http(*args, **kwargs):
-        raise AssertionError("invalid restart must remain before HTTP")
-    monkeypatch.setattr(httpx, "AsyncClient", forbid_http)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden_async_client("invalid restart must remain before HTTP"))
     with pytest.raises(OpportunityError):
         await durable_job_repository.queue_job(row.job_id, expected_revision=native["revision"],
             expected_fencing_token=native["lease"]["fencing_token"])
@@ -391,9 +386,7 @@ async def test_verified_publication_handles_recovered_blocked_history_without_gu
     if change != "exact":
         return
     assert await opportunity_runtime.quiesce_opportunity(old, coalesced=True) is False
-    def forbid_http(*args, **kwargs):
-        raise AssertionError("unowned recovered execution has no Task closure proof")
-    monkeypatch.setattr(httpx, "AsyncClient", forbid_http)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden_async_client("unowned recovered execution has no Task closure proof"))
     for _ in range(2):
         assert (await opportunity_runtime.run_opportunity_tick())["started"] == 0
         async with sessions() as db:
@@ -463,9 +456,7 @@ async def test_invalid_recovered_goal_does_not_starve_independent_ready_goal(iso
                 current = await db.get(GuardianSourceWatch, watch["id"])
                 current.plan_revision += 1
             db.add(current)
-    def forbid_http(*args, **kwargs):
-        raise AssertionError("provider-free scheduler proof must not reach HTTP")
-    monkeypatch.setattr(httpx, "AsyncClient", forbid_http)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden_async_client("provider-free scheduler proof must not reach HTTP"))
     tick = await opportunity_runtime.run_opportunity_tick()
     assert tick == {"started": 1, "examined": 2}
     await asyncio.wait_for(opportunity_runtime._executions[ready.id], timeout=20)
@@ -504,9 +495,7 @@ async def test_recovery_queue_cas_loss_preserves_actual_winner_for_next_tick(iso
             # The canonical native owner itself rejects this caller's CAS.
         return await queue(job_id, **kwargs)
     monkeypatch.setattr(durable_job_repository, "queue_job", actual_winner_then_stale_caller)
-    def forbid_http(*args, **kwargs):
-        raise AssertionError("provider-free CAS proof must not reach HTTP")
-    monkeypatch.setattr(httpx, "AsyncClient", forbid_http)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden_async_client("provider-free CAS proof must not reach HTTP"))
     assert (await opportunity_runtime.run_opportunity_tick())["started"] == 0
     async with sessions() as db:
         current = await db.get(GuardianOpportunity, row.id)

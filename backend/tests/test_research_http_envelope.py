@@ -14,6 +14,7 @@ from src.workflows.job_runtime import DurableJobRepository
 from src.utils.clock import get_clock
 from tests.support.clock import advance_until_done, fake_clock  # noqa: F401
 from tests.support.sync import within
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins the bounded research HTTP envelope over the intercepted historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -49,10 +50,11 @@ def intercept(monkeypatch, stream, *, status=200, headers=None):
         assert http_request.headers["accept-encoding"] == "identity"
         return httpx.Response(status, headers=headers, stream=stream)
     original = httpx.AsyncClient
-    def client(**kwargs):
+    def check(kwargs):
         assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
-        return original(**kwargs, transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(httpx, "AsyncClient", client)
+        assert "transport" not in kwargs
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(
+        lambda: httpx.MockTransport(handler), base=original, check=check))
     return calls
 
 

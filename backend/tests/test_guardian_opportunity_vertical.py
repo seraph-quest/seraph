@@ -16,6 +16,7 @@ from src.auth.middleware import OperatorAuthMiddleware
 from src.db.models import GuardianOpportunity, GuardianIntervention, InferenceCostReservation, NativeNotificationOutbox
 from src.guardian.opportunity_runtime import execute_assessment, admit_assessment, assessment_context, read_snapshot
 from src.workflows.job_runtime import durable_job_repository
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins the guardian opportunity vertical whose setup saves the historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -94,11 +95,8 @@ async def test_actual_http_goal_watch_native_cited_inbox(accounting_db, real_aut
         from config.settings import settings
         monkeypatch.setattr(settings, "operator_auth_idle_seconds", 3600)
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if kwargs.get("transport") is None:
-            kwargs["transport"] = OpportunityHttpBoundary(calls, controls)
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(
+        lambda: OpportunityHttpBoundary(calls, controls), base=original_client))
     versions = iter(("Stable public line\nPrevious public release\n",
         "Stable public line\nA relevant new public release\n",
         "Stable public line\nA newer relevant public release with material detail\n"))

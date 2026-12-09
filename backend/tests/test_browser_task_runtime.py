@@ -606,11 +606,11 @@ async def test_transport_streams_and_closes_response_before_body_cap_overflow(mo
 
     client_kwargs: dict[str, Any] = {}
     client = FakeClient()
-    monkeypatch.setattr(
-        pinned_transport_module.httpx,
-        "AsyncClient",
-        lambda **kwargs: (client_kwargs.update(kwargs) or client),
-    )
+    class AsyncClientFactory:  # a class, so a module subclassing httpx.AsyncClient still imports
+        def __new__(cls, **kwargs):
+            client_kwargs.update(kwargs)
+            return client
+    monkeypatch.setattr(pinned_transport_module.httpx, "AsyncClient", AsyncClientFactory)
     transport = PinnedBrowserTransport(
         resolver=lambda *_: ["93.184.216.34"],
         site_policy=_policy,
@@ -680,11 +680,10 @@ async def test_transport_rejects_encoded_response_before_body_iteration(monkeypa
             return self.response
 
     client = FakeClient()
-    monkeypatch.setattr(
-        pinned_transport_module.httpx,
-        "AsyncClient",
-        lambda **kwargs: client,
-    )
+    class AsyncClientFactory:  # a class, so a module subclassing httpx.AsyncClient still imports
+        def __new__(cls, **kwargs):
+            return client
+    monkeypatch.setattr(pinned_transport_module.httpx, "AsyncClient", AsyncClientFactory)
     async def resolver(_: str, __: int) -> list[str]:
         return ["93.184.216.34"]
 

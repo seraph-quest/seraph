@@ -14,6 +14,7 @@ from src.work_board.contracts import GeneralTaskInput, TaskLimits, ToolDescripto
 from src.work_board.general_task_planner import GeneralTaskPlanner, planner_messages, public_schema
 from src.work_board.repository import BoardError
 from tests.support.brokers import use_inference_broker
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -193,10 +194,7 @@ async def test_real_serial_broker_records_planning_contact_without_task_executio
             calls.append(json.loads(request.content))
             return httpx.Response(200, request=request, stream=Bytes())
     original = httpx.AsyncClient
-    def intercepted(*args, **kwargs):
-        kwargs["transport"] = Boundary()
-        return original(*args, **kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", intercepted)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(Boundary, base=original, replace=True))
     if valid:
         plan = await propose(accounting_db, owner)
         assert plan.steps[0].tool_id == "fixture.read"

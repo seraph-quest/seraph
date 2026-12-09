@@ -21,6 +21,7 @@ from tests.test_near_text_work_journey import create_actual_near_task
 from tests.test_near_text_setup_api import near_payload
 from tests.test_openrouter_setup_api import _v2_setup_payload
 from tests.support.sync import wait_until
+from tests.support.http_clients import async_client_with_transport
 
 
 class Bytes(httpx.AsyncByteStream):
@@ -88,11 +89,8 @@ async def actual_billing_journey(accounting_db, real_auth, monkeypatch):
         finally:
             controls["active"] -= 1
     original = httpx.AsyncClient
-    def clients(**kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = httpx.MockTransport(provider)
-        return original(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(lambda: httpx.MockTransport(provider),
+                                                                          base=original))
     # Each fresh SQLite deployment uses the same actual canonical broker at every imported alias.
     app = FastAPI()
     app.add_middleware(OperatorAuthMiddleware)

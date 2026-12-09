@@ -41,14 +41,78 @@ DURABILITY_FILE = "durability.json"
 MAX_DURABILITY = 16 * 1024
 MAX_MESSAGE = 16 * 1024
 MAX_ENVELOPE = 2 * 1024 * 1024
-_OWNERS = weakref.WeakKeyDictionary()
-_READIES = weakref.WeakKeyDictionary()
-_COMMANDS = weakref.WeakKeyDictionary()
-_LIVE_COMPLETIONS = weakref.WeakKeyDictionary()
-_ENABLED_SERVICES = weakref.WeakKeyDictionary()
-_PHYSICAL_COMPLETIONS = weakref.WeakKeyDictionary()
-_PHYSICAL_SCOPES = weakref.WeakKeyDictionary()
-_PHYSICAL_GROUPS = weakref.WeakKeyDictionary()
+_KEY_STATE = "_original_producer_state"
+
+
+class _KeyStateSlot:
+    """The slot where a key object carries its own private map values."""
+    __slots__ = (_KEY_STATE,)
+
+
+class KeyOwnedMap:
+    """Weak-keyed private map whose values live on their keys.
+
+    A ``WeakKeyDictionary`` holds every value strongly from this module. Here
+    a value reaches its own key through other maps (a live completion's
+    result holds its ready record, whose entry holds the owner, whose entry
+    holds that result), so with ``WeakKeyDictionary`` no key ever died and a
+    long-running server kept every completed iteration and its outputs.
+
+    Storing each value on its key gives it the key's lifetime: the module
+    keeps only a ``WeakSet`` of members, so a cycle through values is an
+    ordinary object cycle that the garbage collector frees once nothing
+    outside it holds a key. Membership is by identity, and a copied key
+    carries no entry (dataclass ``__getstate__`` copies declared fields only).
+    """
+
+    def __init__(self, name):
+        self._name = name
+        self._keys = weakref.WeakSet()
+
+    def __contains__(self, key):
+        return key in self._keys
+
+    def __getitem__(self, key):
+        if key not in self._keys:
+            raise KeyError(key)
+        return getattr(key, _KEY_STATE)[self._name]
+
+    def get(self, key, default=None):
+        return self[key] if key in self._keys else default
+
+    def __setitem__(self, key, value):
+        state = getattr(key, _KEY_STATE, None)
+        if state is None:
+            state = {}
+            object.__setattr__(key, _KEY_STATE, state)
+        state[self._name] = value
+        self._keys.add(key)
+
+    def pop(self, key, default=None):
+        if key not in self._keys:
+            return default
+        self._keys.discard(key)
+        return getattr(key, _KEY_STATE).pop(self._name, default)
+
+    def items(self):
+        return [(key, self[key]) for key in list(self._keys) if key in self._keys]
+
+    def clear(self):
+        for key in list(self._keys):
+            self.pop(key)
+
+    def __len__(self):
+        return len(self._keys)
+
+
+_OWNERS = KeyOwnedMap("owners")
+_READIES = KeyOwnedMap("readies")
+_COMMANDS = KeyOwnedMap("commands")
+_LIVE_COMPLETIONS = KeyOwnedMap("live_completions")
+_ENABLED_SERVICES = KeyOwnedMap("enabled_services")
+_PHYSICAL_COMPLETIONS = KeyOwnedMap("physical_completions")
+_PHYSICAL_SCOPES = KeyOwnedMap("physical_scopes")
+_PHYSICAL_GROUPS = KeyOwnedMap("physical_groups")
 
 
 def canonical(value):
@@ -139,7 +203,7 @@ COMMAND_CLEANUP_RESERVE_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class OriginalProducerReady:
+class OriginalProducerReady(_KeyStateSlot):
     admission_digest: str
     public_key: str
     nonce: str
@@ -162,7 +226,7 @@ class OriginalProducerRegistrationAck:
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class OriginalProducerCommand:
+class OriginalProducerCommand(_KeyStateSlot):
     registration_digest: str
     ordinal: int
     argv_digest: str
@@ -209,7 +273,7 @@ def assert_original_producer_live_completion(owner, result):
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class _OriginalProducerPhysicalCompletion:
+class _OriginalProducerPhysicalCompletion(_KeyStateSlot):
     """Physical facts only; the Source owner supplies current-row authority."""
 
 
@@ -558,7 +622,7 @@ def stage_original_producer_completion(registration, *, owner=None, result=None)
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class OriginalProducerOwner:
+class OriginalProducerOwner(_KeyStateSlot):
     job_id: str
     iteration_id: str
     guard_fd: int

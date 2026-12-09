@@ -219,6 +219,7 @@ async def test_repository_repair_consents_to_the_exact_own_server_body_and_targe
         assert own_server_precontact_reason(other) == "repository_iteration_final_transport_changed"
     # Another base URL is another route: the consent no longer names this model.
     moved = replace(configured.own_server, base_url=f"http://other.tail1234.ts.net:{PORT}/v1")
-    write_model_fabric_configuration(replace(configured, own_server=moved))
+    write_model_fabric_configuration(replace(configured, own_server=moved,
+        egress_revision=configured.egress_revision + 1), expected_revision=configured.egress_revision)
     assert repository_repair_model(consented_route_digest=prepared["route_digest"]) is None
     assert server.requests == []

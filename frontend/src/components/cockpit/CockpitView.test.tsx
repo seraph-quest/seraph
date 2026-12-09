@@ -654,10 +654,9 @@ describe("CockpitView", () => {
       const button = loaders.find((candidate) => candidate.getAttribute("aria-label") === name);
       if (button) fireEvent.click(button);
     });
-    // Wait on the loader buttons themselves, then check the whole page once.
-    await waitFor(() => {
-      for (const loader of loaders) expect(loader.getAttribute("aria-label")).not.toMatch(/^loading /i);
-    });
+    // Wait until no deep loader anywhere is still loading, including one that
+    // started on mount, then confirm it once with the accessible-name query.
+    await waitFor(() => expect(document.querySelector('button[aria-label^="loading "]')).toBeNull());
     expect(screen.queryByRole("button", { name: /^loading /i })).not.toBeInTheDocument();
   }
 
@@ -4034,8 +4033,8 @@ describe("CockpitView", () => {
     expect(shellStatusItem("interruptions")).toHaveTextContent("1 deferred nudge queued");
     fireEvent.click(screen.getByTestId("cockpit-status-trigger"));
 
-    // All panes are already visible after renderLegacyCockpit. Close the
-    // launcher drawer without toggling the existing Desktop shell pane.
+    // The windows this test reads are already open after renderLegacyCockpit.
+    // Close the launcher drawer without toggling the Desktop shell pane.
     toggleWindowsMenu();
 
     expect(screen.getByText("Guardian nudge")).toBeInTheDocument();
@@ -6079,7 +6078,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane"]);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -8948,8 +8947,8 @@ describe("CockpitView", () => {
 
     await loadAllDeepPanes();
 
-    // All panes are already visible after renderLegacyCockpit. Close the
-    // launcher drawer without toggling the existing Desktop shell pane.
+    // The windows this test reads are already open after renderLegacyCockpit.
+    // Close the launcher drawer without toggling the Desktop shell pane.
     toggleWindowsMenu();
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Continue" })).toBeInTheDocument());

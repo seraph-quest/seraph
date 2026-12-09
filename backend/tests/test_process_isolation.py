@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -2132,3 +2133,30 @@ def test_a_failed_anchor_is_stopped_before_its_diagnostic_is_read(tmp_path):
     finally:
         os.close(fd)
     assert calls == ["kill", "wait"]
+
+
+@pytest.mark.parametrize(("platform", "container", "label", "expected"), [
+    ("darwin", False, None, ("INFO", "run_command runs in the Seatbelt sandbox")),
+    ("win32", False, None, ("WARNING", "process_isolation_unavailable:platform_unsupported")),
+    ("linux", True, "docker-default", ("WARNING", "container_apparmor_profile_missing")),
+    ("linux", True, "seraph-backend", None),
+    ("linux", True, "unconfined", None),
+    ("linux", True, None, None),
+    ("linux", False, None, None),
+])
+def test_startup_log_names_each_hosts_agent_command_posture(monkeypatch, caplog, platform, container, label,
+                                                            expected):
+    """The merged startup log keeps both sandboxes apart: Seatbelt on macOS (#1129), the container
+    AppArmor block only under a foreign profile (#1135), and silence where the probe decides."""
+    import src.app as app_module
+
+    monkeypatch.setattr(process_isolation, "in_container", lambda: container)
+    monkeypatch.setattr(process_isolation, "apparmor_label", lambda: label)
+    monkeypatch.setattr(app_module.sys, "platform", platform)
+    with caplog.at_level(logging.INFO, logger="src.app"):
+        app_module._log_agent_command_host()
+    records = [(record.levelname, record.getMessage()) for record in caplog.records if record.name == "src.app"]
+    if expected is None:
+        assert records == []
+    else:
+        assert len(records) == 1 and records[0][0] == expected[0] and expected[1] in records[0][1]

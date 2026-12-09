@@ -612,9 +612,10 @@ async def test_real_dispatcher_goal_snapshot_enters_api_and_exact_output_scope(c
 @pytest.mark.asyncio
 async def test_concurrent_adoption_has_one_canonical_winner(owner, evidence_storage):
     from contextlib import asynccontextmanager
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from sqlmodel import SQLModel
-    engine = create_async_engine(f"sqlite+aiosqlite:///{evidence_storage / 'adoption-race.db'}")
+    from src.db.engine import create_database_engine
+    engine = create_database_engine(f"sqlite+aiosqlite:///{evidence_storage / 'adoption-race.db'}")
     factory = async_sessionmaker(engine, expire_on_commit=False)
     @asynccontextmanager
     async def sessions():

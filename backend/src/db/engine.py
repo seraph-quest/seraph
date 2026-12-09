@@ -17,7 +17,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.db.connection import open_connection
+from src.db.connection import OwningQueuePool, open_connection
 from src.workspace import canonical_workspace_database_path, canonical_workspace_registry
 
 _db_path = str(canonical_workspace_database_path(settings.workspace_dir))
@@ -127,6 +127,7 @@ def create_database_engine(url: str) -> AsyncEngine:
         url,
         echo=settings.database_echo,
         connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
+        poolclass=OwningQueuePool,
         pool_size=20,
         max_overflow=0,
         pool_timeout=3,

@@ -18,14 +18,14 @@ import threading
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.db.engine import get_session, override_session_factory
+from src.db.engine import create_database_engine, get_session, override_session_factory
 from src.db.models import AuditEvent, Goal, Memory, OperatorSession, RuntimeCompositionState, WorkflowRunState
 from src.runtime_plugins.contracts import METHOD_DOMAINS, validate_result
 from src.runtime_plugins.dispatch import (
@@ -59,15 +59,8 @@ def _deny_external_transport(monkeypatch):
 
 
 def _engine(path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    engine = create_database_engine(f"sqlite+aiosqlite:///{path}")
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def configure(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
     return engine
 
 

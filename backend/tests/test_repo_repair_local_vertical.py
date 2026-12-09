@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 import threading
 from typing import Any
 
@@ -1506,9 +1505,7 @@ async def test_local_native_api_cancel_reconciles_same_job(
                 cancel_sent = emergency_cancel.status_code == 200
         await _quiesce_tasks(dispatch_task)
         if child_pid is not None:
-            child_deadline = time.monotonic() + 45.0
-            while time.monotonic() < child_deadline and _pid_is_running(child_pid):
-                await asyncio.sleep(0.02)
+            await wait_until(lambda: not _pid_is_running(child_pid), bound=45.0, what="the nested child exiting")
 
 
 @pytest.mark.asyncio

@@ -10,16 +10,10 @@ import importlib
 import json
 import logging
 import os
-import platform
 import sys
 from unittest.mock import patch
 
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS (PyObjC, Quartz)",
-)
 
 httpx = pytest.importorskip("httpx")
 

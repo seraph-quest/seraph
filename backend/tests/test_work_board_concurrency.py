@@ -4,12 +4,12 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
+from src.db.engine import create_database_engine
 from src.db.models import Goal, WorkBoardAttempt, WorkBoardEvent, WorkBoardLink, WorkBoardTask
 from src.work_board.contracts import WorkBoardLinkCreate, WorkBoardOwner, WorkBoardTaskCreate
 from src.work_board.repository import WorkBoardRepository
@@ -24,19 +24,8 @@ OWNER = WorkBoardOwner(
 @pytest.mark.asyncio
 async def test_concurrent_same_idempotency_key_returns_one_committed_task(tmp_path: Path):
     database_path = tmp_path / "board-idempotency-race.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{database_path}",
-        connect_args={"check_same_thread": False},
-        poolclass=NullPool,
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{database_path}")
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _configure_sqlite(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
 
     async with engine.begin() as connection:
         await connection.run_sync(
@@ -99,19 +88,8 @@ async def test_concurrent_same_idempotency_key_returns_one_committed_task(tmp_pa
 @pytest.mark.asyncio
 async def test_opposite_dependency_writes_serialize_cycle_check_and_insert(tmp_path):
     database_path = tmp_path / "board-concurrency.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{database_path}",
-        connect_args={"check_same_thread": False},
-        poolclass=NullPool,
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{database_path}")
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _configure_sqlite(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
 
     tables = [
         WorkBoardTask.__table__,
@@ -181,19 +159,8 @@ async def test_opposite_dependency_writes_serialize_cycle_check_and_insert(tmp_p
 @pytest.mark.asyncio
 async def test_task_list_snapshot_does_not_pair_old_tasks_with_new_event_cursor(tmp_path):
     database_path = tmp_path / "board-snapshot.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{database_path}",
-        connect_args={"check_same_thread": False},
-        poolclass=NullPool,
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{database_path}")
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _configure_sqlite(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
 
     tables = [
         WorkBoardTask.__table__,

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from tests.test_goal_programmes import programme_setup, deny_external_contacts, accept
 from src.guardian import programme_digest as digest
@@ -231,8 +231,15 @@ async def test_native_optout_race_after_atomic_enqueue_cancels_claim(digest_owne
     monkeypatch.setattr(NativeNotificationQueue, "enqueue", held_enqueue)
     delivery = asyncio.create_task(digest.deliver_notices(clock[0] + timedelta(minutes=7)))
     await asyncio.wait_for(reserved.wait(), 5)
+    optout_at_writer = asyncio.Event()
+
+    def note_writer(_conn, _cursor, statement, *_args):
+        if statement == "BEGIN IMMEDIATE":
+            optout_at_writer.set()
+    event.listen(async_db.engine.sync_engine, "before_cursor_execute", note_writer)
     optout = asyncio.create_task(digest.preferences(operator, digest.NotificationPreference(enabled=False)))
-    await asyncio.sleep(0.02)
+    await asyncio.wait_for(optout_at_writer.wait(), 5)  # the delivery still holds the writer lock
+    assert not optout.done()
     allow_insert.set()
     await asyncio.wait_for(asyncio.gather(delivery, optout), 5)
     monkeypatch.setattr("src.observer.native_notification_queue._utc_now", lambda: clock[0] + timedelta(minutes=8))

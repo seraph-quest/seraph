@@ -37,28 +37,30 @@ CATALOG = 'openrouter-audio-guide.v1'
 RESERVED_BYTES = 16384 + 2 * 262144
 # Fixed storage shapes for this documentary producer only. Partial acquisition
 # and rejected readback are bounded too; they never become cleanup authority.
-BUNDLE_STORAGE = ("typeof(id)='text' AND octet_length(id)=32 "
+# Byte lengths use length(CAST(x AS BLOB)), not octet_length: the backend
+# image ships SQLite 3.40.1 and octet_length only arrived in 3.43.
+BUNDLE_STORAGE = ("typeof(id)='text' AND length(CAST(id AS BLOB))=32 "
     "AND typeof(revision)='integer' AND revision BETWEEN 0 AND 2 "
     "AND typeof(reserved_bytes)='integer' AND reserved_bytes IN (0,540672) "
-    "AND typeof(owner_principal_id)='text' AND octet_length(owner_principal_id) BETWEEN 1 AND 128 "
-    "AND typeof(original_root_id)='text' AND octet_length(original_root_id) BETWEEN 1 AND 128 "
-    "AND typeof(profile_hash)='text' AND octet_length(profile_hash)=64 "
+    "AND typeof(owner_principal_id)='text' AND length(CAST(owner_principal_id AS BLOB)) BETWEEN 1 AND 128 "
+    "AND typeof(original_root_id)='text' AND length(CAST(original_root_id AS BLOB)) BETWEEN 1 AND 128 "
+    "AND typeof(profile_hash)='text' AND length(CAST(profile_hash AS BLOB))=64 "
     "AND typeof(state)='text' AND state IN ('staged','deleting','rejected','accepted') "
-    "AND typeof(binding_json)='text' AND octet_length(binding_json) BETWEEN 1 AND 16384 "
-    "AND typeof(bundle_digest)='text' AND octet_length(bundle_digest)=64 "
-    "AND (error_code IS NULL OR (typeof(error_code)='text' AND octet_length(error_code) BETWEEN 1 AND 64)) "
-    "AND typeof(created_at)='text' AND octet_length(created_at) BETWEEN 1 AND 32 "
-    "AND typeof(expires_at)='text' AND octet_length(expires_at) BETWEEN 1 AND 32 "
+    "AND typeof(binding_json)='text' AND length(CAST(binding_json AS BLOB)) BETWEEN 1 AND 16384 "
+    "AND typeof(bundle_digest)='text' AND length(CAST(bundle_digest AS BLOB))=64 "
+    "AND (error_code IS NULL OR (typeof(error_code)='text' AND length(CAST(error_code AS BLOB)) BETWEEN 1 AND 64)) "
+    "AND typeof(created_at)='text' AND length(CAST(created_at AS BLOB)) BETWEEN 1 AND 32 "
+    "AND typeof(expires_at)='text' AND length(CAST(expires_at AS BLOB)) BETWEEN 1 AND 32 "
     "AND ((revision=0 AND state='staged' AND reserved_bytes=540672 AND (error_code IS NULL OR error_code='audio_documentation_acquisition_incomplete')) "
     "OR (revision=1 AND state IN ('staged','deleting') AND reserved_bytes=540672 AND error_code='audio_documentation_source_incomplete') "
     "OR (revision=2 AND state='rejected' AND reserved_bytes=0 AND error_code='audio_documentation_source_incomplete'))")
-SOURCE_STORAGE = ("typeof(id)='text' AND octet_length(id)=32 "
-    "AND typeof(attestation_id)='text' AND octet_length(attestation_id)=32 "
-    "AND typeof(source_id)='text' AND octet_length(source_id) BETWEEN 1 AND 15 "
-    "AND typeof(source_url)='text' AND octet_length(source_url) BETWEEN 1 AND 320 "
-    "AND typeof(object_id)='text' AND octet_length(object_id)=39 "
-    "AND typeof(sha256)='text' AND octet_length(sha256)=64 "
-    "AND typeof(acquired_at)='text' AND octet_length(acquired_at) BETWEEN 1 AND 32 "
+SOURCE_STORAGE = ("typeof(id)='text' AND length(CAST(id AS BLOB))=32 "
+    "AND typeof(attestation_id)='text' AND length(CAST(attestation_id AS BLOB))=32 "
+    "AND typeof(source_id)='text' AND length(CAST(source_id AS BLOB)) BETWEEN 1 AND 15 "
+    "AND typeof(source_url)='text' AND length(CAST(source_url AS BLOB)) BETWEEN 1 AND 320 "
+    "AND typeof(object_id)='text' AND length(CAST(object_id AS BLOB))=39 "
+    "AND typeof(sha256)='text' AND length(CAST(sha256 AS BLOB))=64 "
+    "AND typeof(acquired_at)='text' AND length(CAST(acquired_at AS BLOB)) BETWEEN 1 AND 32 "
     "AND typeof(ordinal)='integer' AND ordinal IN (0,1) "
     "AND typeof(size_bytes)='integer' AND size_bytes BETWEEN 1 AND 262144")
 # Only the bounded final-CAS tuple can leave the charged candidate set.
@@ -554,10 +556,10 @@ async def cleanup_settled(repository):
         # Corrupt headers count as unknown without returning their raw bytes.
         # The fixed CASE projections precede even cleanup_witness's preflight.
         rows=(await db.execute(text("SELECT "
-            "CASE WHEN typeof(id)='text' AND octet_length(id)=32 THEN id END, "
+            "CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))=32 THEN id END, "
             "CASE WHEN typeof(revision)='integer' THEN revision END, "
-            "CASE WHEN typeof(state)='text' AND octet_length(state) BETWEEN 1 AND 8 THEN state END, "
-            "CASE WHEN typeof(error_code)='text' AND octet_length(error_code) BETWEEN 1 AND 38 THEN error_code END "
+            "CASE WHEN typeof(state)='text' AND length(CAST(state AS BLOB)) BETWEEN 1 AND 8 THEN state END, "
+            "CASE WHEN typeof(error_code)='text' AND length(CAST(error_code AS BLOB)) BETWEEN 1 AND 38 THEN error_code END "
             "FROM model_audio_documentation_attestations WHERE reserved_bytes>0 LIMIT 17"))).all()
     if len(rows)>16: return {'inspected':17,'deleted':0,'unknown':17}
     for identifier,revision,state,error in rows:
@@ -591,9 +593,9 @@ async def stage(repository, operator, request):
     async with repository._session() as db:
         await db.execute(text('BEGIN IMMEDIATE'))
         rows=(await db.execute(text("SELECT CASE WHEN "+BUNDLE_STORAGE+" THEN 1 ELSE 0 END, "
-            "CASE WHEN typeof(id)='text' AND octet_length(id)=32 THEN id END, "
-            "CASE WHEN typeof(original_root_id)='text' AND octet_length(original_root_id) BETWEEN 1 AND 128 THEN original_root_id END, "
-            "CASE WHEN typeof(profile_hash)='text' AND octet_length(profile_hash)=64 THEN profile_hash END, "
+            "CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))=32 THEN id END, "
+            "CASE WHEN typeof(original_root_id)='text' AND length(CAST(original_root_id AS BLOB)) BETWEEN 1 AND 128 THEN original_root_id END, "
+            "CASE WHEN typeof(profile_hash)='text' AND length(CAST(profile_hash AS BLOB))=64 THEN profile_hash END, "
             "CASE WHEN typeof(state)='text' AND state IN ('staged','deleting','rejected','accepted') THEN state END, "
             "CASE WHEN typeof(revision)='integer' AND revision BETWEEN 0 AND 2 THEN revision END "
             "FROM model_audio_documentation_attestations WHERE "+OPEN_RESERVATION+" LIMIT 17"))).all()
@@ -652,10 +654,10 @@ async def review(repository, operator, request):
     owner,root,_=await current_owner(repository,operator)
     async with repository._session() as db:
         header=(await db.execute(text("SELECT "
-            "CASE WHEN typeof(owner_principal_id)='text' AND octet_length(owner_principal_id) BETWEEN 1 AND 128 THEN owner_principal_id END, "
-            "CASE WHEN typeof(original_root_id)='text' AND octet_length(original_root_id) BETWEEN 1 AND 128 THEN original_root_id END, "
+            "CASE WHEN typeof(owner_principal_id)='text' AND length(CAST(owner_principal_id AS BLOB)) BETWEEN 1 AND 128 THEN owner_principal_id END, "
+            "CASE WHEN typeof(original_root_id)='text' AND length(CAST(original_root_id AS BLOB)) BETWEEN 1 AND 128 THEN original_root_id END, "
             "CASE WHEN typeof(revision)='integer' AND revision BETWEEN 0 AND 2 THEN revision END, "
-            "CASE WHEN typeof(bundle_digest)='text' AND octet_length(bundle_digest)=64 THEN bundle_digest END "
+            "CASE WHEN typeof(bundle_digest)='text' AND length(CAST(bundle_digest AS BLOB))=64 THEN bundle_digest END "
             "FROM model_audio_documentation_attestations WHERE id=:id"),{'id':request.staged_ref})).one_or_none()
         if header is None or header[0]!=owner or header[1]!=root:
             raise DocumentationError('audio_documentation_not_found',404)
@@ -697,9 +699,9 @@ async def require_execution_documentation(repository, operator, reference, expec
 async def owned_staging(repository, operator):
     owner, root, _ = await current_owner(repository, operator)
     async with repository._session() as db:
-        identifiers=(await db.execute(text("SELECT CASE WHEN typeof(id)='text' AND octet_length(id)=32 THEN id END "
+        identifiers=(await db.execute(text("SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))=32 THEN id END "
             "FROM model_audio_documentation_attestations WHERE owner_principal_id=:owner AND original_root_id=:root AND "+OPEN_RESERVATION+
-            " ORDER BY CASE WHEN typeof(created_at)='text' AND octet_length(created_at) BETWEEN 1 AND 32 THEN created_at END DESC LIMIT 2"),
+            " ORDER BY CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB)) BETWEEN 1 AND 32 THEN created_at END DESC LIMIT 2"),
             {'owner':owner,'root':root})).scalars().all()
         rows=[]
         for identifier in identifiers:

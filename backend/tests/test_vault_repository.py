@@ -211,3 +211,34 @@ class TestExists:
 
     async def test_nonexistent(self, async_db, repo):
         assert await repo.exists("nope") is False
+
+
+class TestBoundedSnapshotByteLimit:
+    """The 16384 limit counts stored bytes, on the image's SQLite 3.40.1 too."""
+
+    async def _put(self, async_db, encrypted_value):
+        from src.db.models import Secret
+        async with async_db() as db:
+            db.add(Secret(key="audio_key", owner_principal_id="owner-1", encrypted_value=encrypted_value))
+            await db.commit()
+
+    async def test_ascii_value_within_limit_is_returned(self, async_db, repo):
+        await self._put(async_db, "ENC:sk-abc")
+        snapshot = await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1")
+        assert snapshot is not None and snapshot.value == "sk-abc"
+
+    async def test_multibyte_value_at_byte_limit_reaches_decryption(self, async_db, repo):
+        # 8192 two-byte characters: 16384 bytes, inside the limit. It is then
+        # refused as an invalid credential, not as oversized.
+        await self._put(async_db, "é" * 8192)
+        with pytest.raises(ValueError, match="audio_metadata_credential_invalid"):
+            await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1")
+
+    async def test_multibyte_value_over_byte_limit_is_oversized(self, async_db, repo):
+        # 8193 characters is under 16384 characters but 16386 bytes.
+        await self._put(async_db, "é" * 8193)
+        with pytest.raises(ValueError, match="audio_metadata_credential_oversized"):
+            await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1")
+
+    async def test_missing_secret_is_none(self, async_db, repo):
+        assert await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1") is None

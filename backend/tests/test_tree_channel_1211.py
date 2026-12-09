@@ -15,6 +15,8 @@ import subprocess
 
 import pytest
 
+from tests.support.processes import spawned  # noqa: F401 - fixture
+
 from src.runtime_plugins.bridge import CordisHost, HostBlocked
 from src.runtime_plugins.composition import CHILD_ENV, PACKAGE_ROOT, CompositionBlocked, reviewed_composition
 from src.runtime_plugins.tree_channel import InheritedChannel, tree_descriptors_valid
@@ -39,11 +41,11 @@ def _node() -> Path:
 class Tree:
     """A Node process serving the tree on two pipes, and the worker's ends of them."""
 
-    def __init__(self, node: Path):
+    def __init__(self, node: Path, spawned):
         to_tree_read, self.to_tree = os.pipe()
         self.from_tree, from_tree_write = os.pipe()
         try:
-            self.process = subprocess.Popen(
+            self.process = spawned.popen(
                 [str(node), "--input-type=module", "-e", _SERVE % str(PACKAGE_ROOT / "dist/src/bootstrap.js")],
                 cwd=str(PACKAGE_ROOT), env=dict(CHILD_ENV), stdin=to_tree_read, stdout=from_tree_write,
                 stderr=subprocess.DEVNULL, close_fds=True)
@@ -54,17 +56,11 @@ class Tree:
     def channel(self) -> InheritedChannel:
         return InheritedChannel(self.from_tree, self.to_tree)
 
-    def close(self) -> None:
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=60)  # a hang guard, never the synchronisation
 
 
 @pytest.fixture
-def tree():
-    live = Tree(_node())
-    yield live
-    live.close()
+def tree(spawned):  # noqa: F811 - the helper kills and reaps the tree at teardown
+    return Tree(_node(), spawned)
 
 
 async def _stop(host: CordisHost) -> None:

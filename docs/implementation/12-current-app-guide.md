@@ -1611,7 +1611,8 @@ them against the catalogues:
 - a gap's seam must not already be a domain;
 - a gap's owner must be a tracked issue listed in `GAP_OWNERS`.
 
-The gaps, by planned owner:
+There are no gaps left (`GAPS` is empty since #1211): every finding is an owner
+or an exclusion. How the former gaps were closed:
 - since #1208 every router and WebSocket endpoint, the request-scoped threads
   and tasks of the API handlers, the REST and WebSocket chat turn workers, the
   composition owner-transition API, the native folder dialog and the
@@ -1626,8 +1627,11 @@ The gaps, by planned owner:
   the daemon-pairing consent read are `OWNERS` rows of `seraph.observer.v1`
   (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
   both `required: false`;
-- the Python-spawns-Node `CordisHost` and its composition steps (the next
-  #1211 slice);
+- since #1211 the Cordis plugin tree runs in the managed supervisor; `CordisHost`
+  starts no process and only opens sessions on the supervisor's channel, so it and
+  its composition steps are `bootstrap` exclusions. `tree_channel.SpawnedTree`, which
+  runs `bootstrap.js` as its own program for `cordis probe` and the tests, is a
+  `test_helper` exclusion;
 - no `seraph-capabilities` seam remains a gap. Since
   #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
   seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
@@ -1655,8 +1659,8 @@ must exist before it can be an owner; until then it is a gap.
 
 **Not yet built:** the inventory records ownership only. Since #1211
 `create_app()` starts nothing (see
-[Pure application factory](#pure-application-factory-1211)); the Cordis child
-is still started from Python until the next #1211 slice. The worker entry
+[Pure application factory](#pure-application-factory-1211)), and the Cordis
+plugin tree runs in the supervisor ([Managed entry](#managed-entry-1210)). The worker entry
 (#1207, below) has its rows under `seraph.state.v1`.
 
 ### Passive provider-worker entry (#1207)
@@ -1775,16 +1779,18 @@ the new rows, so the step is forward-only.
 | Domain | Bundle | Owner rule | Routes |
 | --- | --- | --- | --- |
 | `seraph.python-host.v1` | `seraph-trust` | pinned (`trust.TRUST_SERVICES`), never in the manifest | none: the provider-worker host |
-| `seraph.settings.v1` | `seraph-cockpit` | operator-only cutover; never closed by its owner row | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
-| `seraph.http.v1` | `seraph-cockpit` | operator-only cutover, after settings | every other `create_app` route |
-| `seraph.websocket.v1` | `seraph-cockpit` | operator-only cutover, after HTTP | `/ws/chat`, `/ws/work-board/events` |
+| `seraph.settings.v1` | `seraph-cockpit` | proof-gated boot cutover; never closed by its owner row | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
+| `seraph.http.v1` | `seraph-cockpit` | proof-gated boot cutover, after settings | every other `create_app` route |
+| `seraph.websocket.v1` | `seraph-cockpit` | proof-gated boot cutover, after HTTP | `/ws/chat`, `/ws/work-board/events` |
 
-**Operator-only cutover.** The interfaces are in the #1019 manifest so the
-composition API can move them, but `run_boot_cutover` skips them
-(`cutover.OPERATOR_ONLY_DOMAINS`): a boot never cuts them over, completes or
-refreshes them. An automatic cutover would let a later boot with a crashed or
-stale Cordis child close the cockpit. The #1210 management-only start
-covers a runtime that is missing at start, not a child lost later, so the rule stays.
+**Proof-gated cutover (#1211).** Boot cuts an interface over only when this boot's
+running plugin tree proves its plugin (`cutover.PROOF_GATED_DOMAINS`, like the
+#1025 scheduler and dispatch domains); without that proof, or with a profile that
+does not compose the plugin (`headless`), the domain stays on the legacy owner. The
+interfaces used to be operator-only, because a crashed Cordis child could close the
+cockpit while the worker kept running (review B1 on #1351). The tree now runs in the
+supervisor, and losing it ends the worker as well, so that case no longer exists.
+The capability seams and the observer and channel adapters follow the same rule.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
 `node`) records where a domain's implementation runs. `init_db` adds it to an
@@ -1904,9 +1910,8 @@ Since #1211 the Home read model starts only when the booted profile selects
 approval modes load in every profile, because they limit what any profile may do;
 skipping them would switch to stricter modes the operator never chose.
 
-**Not yet built:** automatic interface cutover; and a lost Cordis child closes
-an idle open WebSocket only at its next client message (no timer, no child-exit
-signal yet).
+A lost plugin tree ends the supervisor and therefore the worker, so it closes every
+open WebSocket with the process.
 
 ### Pure application factory (#1211)
 
@@ -1946,10 +1951,21 @@ files start the backend the same way (#1026 §7 phase 2):
 
 ```text
 launcher step (backend/managed_entry.py)  checks Node and the package, then becomes
-  Node supervisor (runtime/cordis/dist/src/managed.js)   the PID in the PID file
+  Node supervisor (runtime/cordis/dist/src/managed.js)   the PID in the PID file; runs the Cordis plugin tree
     Python worker (src.runtime_plugins.worker)   the application, the owner lease, the port
-      Cordis child, agent-command sandboxes
+      agent-command sandboxes
 ```
+
+**Plugin tree (#1211).** The supervisor runs the Cordis plugin tree itself and serves
+it to the worker over two inherited pipes, one per direction (descriptors 4 and 5 of
+the worker). The frames, digests, nonces and fencing are the ones the old Cordis
+child used; only the transport changed. The worker starts no Node process. A boot is
+one session on that channel: it starts with `bootstrap.hello` and ends with
+`runtime.shutdown`, so the #1344 maintenance restart is a new hello on the same
+channel. The hello names its composition by digest, and the tree composes the
+booted profile's scope that has that digest; it reads no setting. The supervisor
+now holds the tree's in-memory call data while a call runs, as the child did (same
+user, same platform protections); its environment is still only `LANG` and `TZ`.
 
 **Environment.** The supervisor's environment is `LANG` and `TZ`, and it refuses to
 start with any other name. The launcher step writes the backend's environment and
@@ -1979,20 +1995,21 @@ whole process tree and that group.
 | --- | --- |
 | The worker exits or is killed | the rest of its process group is killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
-| The supervisor is killed | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
+| The supervisor is killed (and with it the plugin tree) | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
+| The plugin tree fails (a protocol error or a failed cleanup) | the supervisor tells the worker by parent loss, the worker shuts down in order, and the supervisor exits 76 |
+| A session ends without a confirmed `runtime.shutdown` | the worker cannot prove what the tree disposed: Cordis stays `cleanup_unknown` until Seraph restarts |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
 | The launch record is unusable | exit 67 |
 | The supervisor is PID 1 | exit 64: containers need an init, which both Compose files set (`init: true`) |
 
-**Composition.** The Cordis child composes only the bundles of the booted profile.
-`headless` drops `seraph-cockpit` and `seraph-edge`, so the child has no settings,
+**Composition.** The plugin tree composes only the bundles of the booted profile.
+`headless` drops `seraph-cockpit` and `seraph-edge`, so the tree has no settings,
 HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a domain
 to Cordis is refused with `composition_bundle_not_selected` while the profile drops
 it; moving it back to legacy still works.
 
-**Limits.** The Cordis child is still started by the worker; the next #1211 slice
-moves it under the supervisor. Evidence is for Linux native
+**Limits.** Evidence is for Linux native
 hosts, plus one manual start, stop and restart of both Compose backends on Docker
 Desktop. There the production workspace was a Docker volume with an identity derived
 inside Docker's VM: a Mac folder cannot pass the production mount check. Compose gives a
@@ -2069,7 +2086,7 @@ The Cordis plugin `runtime/cordis/src/plugins/browser` is a readiness-only facad
 `profile.json`, so the rest of the reviewed composition starts without it.
 
 **Cutover.** The domain is in the #1019 manifest with no prerequisite and in
-`cutover.OPERATOR_ONLY_DOMAINS`: boot never moves it. An operator transition
+`cutover.PROOF_GATED_DOMAINS`, #1211: boot moves it only on its own proof. An operator transition
 through `/api/runtime/composition/domains/seraph.browser.v1/owner` refreshes the
 seam at once (`capability_seams.refresh_seam`).
 
@@ -2176,8 +2193,8 @@ other steps it is forward-only.
 listed with `required: false` in `profile.json`: a child without them still
 composes and is ready, and no core plugin depends on them. Both domains are in
 the cutover manifest after the interfaces, with no prerequisites, and are
-operator-only (`cutover.OPERATOR_ONLY_DOMAINS`): the boot cutover never moves
-them, so a later boot with a lost Cordis child can never take a core surface
+proof-gated (`cutover.PROOF_GATED_DOMAINS`, #1211): the boot cutover moves
+them only on its own proof, and a lost plugin tree ends the worker too, so it can never take a core surface
 down with them (the #1351 review lesson).
 
 **Domain activation.** `runtime_plugins.adapters.AdapterGate`, attached by the
@@ -2410,8 +2427,8 @@ lifespan's start, attached right after the browser seam under the booted
 profile's bundles, refreshed on an operator transition of the domain, and
 detached (`runtime_stopped`) at shutdown. A refresh publishes its block before
 it awaits anything, so a refresh that raises (cancellation included) leaves the
-seam closed (`capability_not_activated`). The boot cutover never moves it
-(`cutover.OPERATOR_ONLY_DOMAINS`).
+seam closed (`capability_not_activated`). The boot cutover moves it only on
+its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211).
 
 **Optional.** Nothing else depends on the domain or its plugin. The Cordis
 plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
@@ -2429,7 +2446,7 @@ The third `seraph-capabilities` seam, built on the generic part above
 (the optional order is browser, observer, channels, documents, sandbox); the
 readiness-only Cordis plugin
 `runtime/cordis/src/plugins/sandbox`, `"required": false` in `profile.json`; an
-operator-only manifest entry with no prerequisite. It owns no route.
+proof-gated manifest entry with no prerequisite (#1211). It owns no route.
 
 **Provider.** `ProcessRuntimeManager` (`run_command` through `run_owned_argv`,
 `start_process`, both launched by `process_limit_bootstrap` into the OS
@@ -2799,7 +2816,7 @@ The fourth `seraph-capabilities` seam (after browser, documents and sandbox), bu
 optional-domain rule (`introduced_by: "1328"`). The Cordis plugin
 `runtime/cordis/src/plugins/repository` is a readiness-only facade listed with
 `"required": false`. The domain is in the #1019 manifest with no prerequisite
-and in `cutover.OPERATOR_ONLY_DOMAINS`; an operator transition refreshes the
+and proof-gated (`cutover.PROOF_GATED_DOMAINS`, #1211); an operator transition refreshes the
 seam at once.
 
 **Provider.** The retained Python repository runtime: `src/execution/repo_*`
@@ -2942,8 +2959,8 @@ triggers is deferred by `connect`) and `DELETE /api/mcp/servers/{name}`
 (`EXEMPT_ROUTES`), none of which contacts a server. `/api/runtime/status` lists the seam under `capability_runtime.seams`
 with `roles` and the configured, connected and deferred server counts.
 
-**Optional.** The boot cutover never moves the domain
-(`cutover.OPERATOR_ONLY_DOMAINS`); nothing else depends on it. The Cordis plugin
+**Optional.** The boot cutover moves the domain only on its own proof
+(`cutover.PROOF_GATED_DOMAINS`, #1211); nothing else depends on it. The Cordis plugin
 (`runtime/cordis/src/plugins/external_adapters`) is readiness-only and
 `required: false` in `profile.json`.
 
@@ -3023,7 +3040,7 @@ an operator transition, and detached after the MCP seam (before the calendar
 seam) in the services' outer shutdown step. The optional-domain order is
 browser, observer, channels, documents, sandbox, repository,
 external-adapters, mail, calendar, github. The boot
-cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+cutover moves it only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211). The Cordis plugin
 (`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
 Authority stays with `seraph-trust`: consent, exact approvals, the send-once
 intent, fencing and the audit trail are unchanged.
@@ -3114,8 +3131,8 @@ attached after the #1333 mail seam (only the #1335 GitHub seam follows) under
 the booted profile's bundles, refreshed on an operator transition, and
 detached last, after the mail seam, in the services' outer shutdown step. The
 optional-domain order is browser, observer, channels, documents, sandbox,
-repository, external-adapters, mail, calendar, github. The boot cutover never moves it
-(`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+repository, external-adapters, mail, calendar, github. The boot cutover moves it
+only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211). The Cordis plugin
 (`runtime/cordis/src/plugins/calendar`) is readiness-only and
 `required: false`. Authority stays with `seraph-trust`: consent, exact
 approvals, the write-once intent, fencing and the audit trail are unchanged.
@@ -3196,8 +3213,8 @@ transition, and detached in the services' outer shutdown step after the MCP,
 mail and calendar seams (nested so each one still detaches if an earlier one
 fails; the #1309 connectors seam detaches after it). The optional-domain order
 is browser, observer, channels, documents, sandbox, repository,
-external-adapters, mail, calendar, github, connectors. The boot cutover never moves it
-(`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+external-adapters, mail, calendar, github, connectors. The boot cutover moves it
+only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211). The Cordis plugin
 (`runtime/cordis/src/plugins/github`, service `seraphGitHub`) is readiness-only
 and `required: false`. Authority stays with `seraph-trust`: consent, grants,
 exact approvals, the durable job ledger and the audit trail are unchanged.
@@ -3214,8 +3231,8 @@ provider, gates no route and changes nothing for the operator.
   (`introduced_by: "1309"`, last in the optional order, after github). One
   `CapabilitySeam` in `runtime_plugins/connectors_seam.py` with no route
   prefixes; `available()` is what a later admission check will use. It is
-  begun, attached and detached last of the capability seams and never moved by
-  the boot cutover (`cutover.OPERATOR_ONLY_DOMAINS`).
+  begun, attached and detached last of the capability seams and moved by the
+  boot cutover only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211).
 - **Cordis plugin:** `runtime/cordis/src/plugins/connectors` (service
   `seraphConnectors`), readiness-only and `required: false`. Its closed config
   is `{"providers": {<connector id>: <sha256 of its manifest>}}`; the reviewed

@@ -175,7 +175,14 @@ async def _compare_and_swap_soul_sections(
 async def get_or_create_profile() -> UserProfile:
     """Get the singleton user profile, creating it if needed."""
     async with get_db() as db:
-        return await _get_or_create_profile_record(db)
+        profile = await _get_or_create_profile_record(db)
+    from src.observer.manager import context_manager
+
+    try:
+        await context_manager.restore_saved_modes(profile)
+    except Exception:
+        logger.warning("The saved modes were read but not applied; the next read tries again", exc_info=True)
+    return profile
 
 
 async def mark_onboarding_complete() -> None:

@@ -388,3 +388,48 @@ class TestPollLoopOfflineBackend:
 
         # Only one POST since window never changes
         assert len(posts) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("idle_readings, expected_posts", [
+        # Away for ten minutes and back at the same window: said once.
+        ([1.0, 600.0, 1.0, 1.0], 2),
+        # Here all the time, reading one window: said once per idle timeout.
+        ([1.0, 1.0, 1.0, 1.0], 2),
+        # The idle check fails, so nothing is known about the user.
+        ([None, None, None, None], 1),
+        ([1.0, 600.0, 600.0, 600.0], 1),
+    ])
+    async def test_an_unchanged_window_is_posted_again_only_for_a_present_user(self, idle_readings, expected_posts):
+        posts = []
+        now = [1_000_000.0]
+        polls = iter(idle_readings)
+        offsets = iter([400.0, 10.0, 10.0])
+
+        async def mock_post(url, **kwargs):
+            posts.append(kwargs.get("json", {}))
+            return MagicMock(status_code=200)
+
+        async def next_poll(_interval):
+            step = next(offsets, None)
+            if step is None:
+                raise asyncio.CancelledError
+            now[0] += step
+
+        mock_client = AsyncMock()
+        mock_client.post = mock_post
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("seraph_daemon.get_frontmost_app_name", return_value="Safari"), \
+             patch("seraph_daemon.get_window_title", return_value="Docs"), \
+             patch("seraph_daemon.get_idle_seconds", side_effect=lambda: next(polls)), \
+             patch("seraph_daemon.fetch_next_notification", AsyncMock(return_value=None)), \
+             patch("seraph_daemon._write_daemon_status"), \
+             patch("seraph_daemon.time.time", side_effect=lambda: now[0]), \
+             patch("seraph_daemon.asyncio.sleep", next_poll), \
+             patch("httpx.AsyncClient", return_value=mock_client):
+            with pytest.raises(asyncio.CancelledError):
+                await poll_loop("http://localhost:9999", interval=1, idle_timeout=300, verbose=False)
+
+        unknown = {"user_present": False} if idle_readings[0] is None else {}
+        assert posts == [{"active_window": "Safari \u2014 Docs", **unknown}] * expected_posts

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import false, func, or_, text, update
+from sqlalchemy import and_, false, func, or_, text, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import select
@@ -8517,13 +8517,15 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         job_id: str,
         *,
         now: datetime | None = None,
+        goal_may_have_changed: bool = False,
     ) -> dict[str, Any]:
         from src.workflows.repo_repair_source import _repository_startup_mutation_fence
         async with _repository_startup_mutation_fence():
-            return await self._recover_stale_job_locked(job_id, now=now)
+            return await self._recover_stale_job_locked(
+                job_id, now=now, goal_may_have_changed=goal_may_have_changed)
 
     async def _recover_stale_job_locked(
-        self, job_id: str, *, now: datetime | None = None,
+        self, job_id: str, *, now: datetime | None = None, goal_may_have_changed: bool = False,
     ) -> dict[str, Any]:
         """Recover one expired lease without touching unrelated jobs.
 
@@ -8533,6 +8535,10 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         an expired worker is cleared to a visible blocked/failed state, while
         any unresolved effect remains authoritative.  A caller can then make
         a capability-specific decision under the new fencing token.
+
+        ``goal_may_have_changed`` is for a caller that only ends the run, never
+        resumes it: it also accepts a later revision of the same owner's Goal,
+        as the startup sweep does. Unresolved effects stay unresolved.
         """
 
         observed_at = now or _utc_now()
@@ -8573,7 +8579,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 WorkflowRunState.revision == expected_revision,
                 WorkflowRunState.fencing_token == expected_fence,
             ]
-            _append_goal_fence_condition(conditions, run)
+            goal_conditions: list[Any] = [true()]
+            _append_goal_fence_condition(goal_conditions, run)
+            if goal_may_have_changed:
+                later_goal: list[Any] = []
+                _append_stale_goal_revision_condition(later_goal, run, observed_at=observed_at)
+                conditions.append(or_(and_(*goal_conditions), and_(*later_goal)))
+            else:
+                conditions.extend(goal_conditions)
             updated = await db.execute(
                 update(WorkflowRunState)
                 .execution_options(synchronize_session=False)

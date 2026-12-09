@@ -46,6 +46,7 @@ from src.execution.repo_sandbox import (
     load_persisted_repo_sandbox_settings,
     persist_repo_sandbox_settings,
 )
+from src.observer.insight_queue import insight_queue
 from src.observer.manager import context_manager
 from src.observer.screen_analysis_settings import (
     SCREENSHOT_FOLDER_ENV,
@@ -1106,11 +1107,13 @@ def _archive_dir_status(path: Path) -> dict[str, object]:
 @router.get("/settings/interruption-mode")
 async def get_interruption_mode():
     """Get current interruption mode, attention budget, and user state."""
+    notice = await context_manager.unread_mode_notice("interruption_mode")
     ctx = context_manager.get_context()
     return {
         "mode": ctx.interruption_mode,
         "attention_budget_remaining": ctx.attention_budget_remaining,
         "user_state": ctx.user_state,
+        **notice,
     }
 
 
@@ -1125,7 +1128,17 @@ async def set_interruption_mode(body: InterruptionModeRequest):
             detail=f"Invalid mode '{body.mode}'. Must be one of: {', '.join(sorted(valid_modes))}",
         )
 
-    # Update in-memory context
+    focus = InterruptionMode.focus.value
+    if context_manager.get_context().interruption_mode == focus and body.mode != focus:
+        # Before the mode changes, so no reader expires what focus held back.
+        await insight_queue.restart_expiry()
+
+    elif body.mode == focus:
+        with contextlib.suppress(Exception):  # never a reason to refuse quiet
+            await insight_queue.peek_all()  # drops what has already expired, so focus does not keep it
+
+    # Update in-memory context. The user is here: they have just changed it.
+    context_manager.update_last_interaction()
     context_manager.update_interruption_mode(body.mode)
 
     # Persist to DB
@@ -1722,8 +1735,9 @@ async def set_agent_network_allowlist(body: AgentNetworkAllowListRequest):
 @router.get("/settings/tool-policy-mode")
 async def get_tool_policy_mode():
     """Get current tool policy mode."""
+    notice = await context_manager.unread_mode_notice("tool_policy_mode")
     ctx = context_manager.get_context()
-    return {"mode": ctx.tool_policy_mode}
+    return {"mode": ctx.tool_policy_mode, **notice}
 
 
 @router.put("/settings/tool-policy-mode")
@@ -1738,6 +1752,7 @@ async def set_tool_policy_mode(body: ToolPolicyModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_tool_policy_mode(body.mode)
 
     async with get_db() as db:
@@ -1756,15 +1771,17 @@ async def set_tool_policy_mode(body: ToolPolicyModeRequest):
 @router.get("/settings/approval-mode")
 async def get_approval_mode():
     """Get current approval mode for high-risk actions."""
+    notice = await context_manager.unread_mode_notice("approval_mode")
     ctx = context_manager.get_context()
-    return {"mode": ctx.approval_mode}
+    return {"mode": ctx.approval_mode, **notice}
 
 
 @router.get("/settings/mcp-policy-mode")
 async def get_mcp_policy_mode():
     """Get current MCP access policy mode."""
+    notice = await context_manager.unread_mode_notice("mcp_policy_mode")
     ctx = context_manager.get_context()
-    return {"mode": ctx.mcp_policy_mode}
+    return {"mode": ctx.mcp_policy_mode, **notice}
 
 
 @router.put("/settings/mcp-policy-mode")
@@ -1779,6 +1796,7 @@ async def set_mcp_policy_mode(body: McpPolicyModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_mcp_policy_mode(body.mode)
 
     async with get_db() as db:
@@ -1806,6 +1824,7 @@ async def set_approval_mode(body: ApprovalModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_approval_mode(body.mode)
 
     async with get_db() as db:

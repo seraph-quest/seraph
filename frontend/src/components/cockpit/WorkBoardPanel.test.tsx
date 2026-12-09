@@ -1672,6 +1672,48 @@ describe("WorkBoardPanel", () => {
     await waitFor(() => expect(actionBody).toEqual({ action: "retry", expected_revision: 3 }));
   });
 
+  it.each([
+    ["close", "cancel" as const],
+    ["nothing", null],
+  ])("never offers Retry for a paid answer the server will not retry, and offers %s", async (_name, recoveryAction) => {
+    const blocked = task({
+      status: "blocked",
+      title: "Cut-off draft",
+      block_kind: "capability",
+      block_reason: "near_tee_output_truncated",
+      recovery_action: recoveryAction,
+      latest_attempt: endedAttempt(),
+    });
+    let actionBody: unknown = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/work-board/tasks/task-1/actions")) {
+        actionBody = JSON.parse(String(init?.body));
+        return Promise.resolve(response({ task: task({ ...blocked, recovery_action: null, task_revision: 4 }) }));
+      }
+      if (url.includes("/api/work-board/tasks?") && !url.match(/\/tasks\/[^?]+/)) return Promise.resolve(response(page([blocked], 8)));
+      if (url.includes("/api/work-board/events")) return Promise.resolve(response(events(8)));
+      if (url.endsWith("/api/goals/tree")) return Promise.resolve(response([]));
+      if (url.includes("/api/work-board/goals/goal-1/execution-limits")) return Promise.resolve(response(limits()));
+      if (url.includes("/api/work-board/tasks/task-1")) return Promise.resolve(response(detail(blocked, { attempts: [endedAttempt()] })));
+      return Promise.resolve(response({}));
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    render(<WorkBoardPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open task Cut-off draft" }));
+    const details = await screen.findByRole("region", { name: "Task details for Cut-off draft" });
+    expect(await within(details).findByText(/This attempt cannot be retried/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+    if (!recoveryAction) {
+      expect(screen.queryByRole("button", { name: "Close this run" })).not.toBeInTheDocument();
+      return;
+    }
+    expect(within(details).getByText("Server recovery action: Close this run")).toBeInTheDocument();
+    fireEvent.click(within(details).getByRole("button", { name: "Close this run" }));
+    await waitFor(() => expect(actionBody).toEqual({ action: "cancel", expected_revision: 3 }));
+  });
+
   it("submits an operator unblock with only the task revision and bounded resolution", async () => {
     const blocked = task({ status: "blocked", title: "Operator recovery", block_kind: "operator", recovery_action: "unblock", block_reason: "Waiting for operator input." });
     taskResponse(fetchMock, blocked);

@@ -8,6 +8,7 @@ from src.approval.surfaces import approval_surface_metadata
 from src.agent.session import session_manager
 from src.audit.repository import audit_repository
 from src.conversation.identity import validate_attachment_refs
+from src.observer.manager import context_manager
 from src.tools.policy import get_current_tool_policy_mode
 
 router = APIRouter()
@@ -294,6 +295,7 @@ async def list_pending_approvals(
 @router.post("/approvals/{approval_id}/approve")
 async def approve_request(approval_id: str, request: Request):
     operator = _require_approval_operator(request)
+    context_manager.update_last_interaction()
     # Resolve only after authentication and owner binding, so a cross-session
     # caller cannot consume a pending approval as a side effect of probing it.
     pending = await approval_repository.get(approval_id)
@@ -365,6 +367,7 @@ async def approve_request(approval_id: str, request: Request):
 @router.post("/approvals/{approval_id}/deny")
 async def deny_request(approval_id: str, request: Request):
     operator = _require_approval_operator(request)
+    context_manager.update_last_interaction()
     pending = await approval_repository.get(approval_id)
     if pending is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
@@ -417,6 +420,7 @@ class ApprovalRevokeRequest(BaseModel):
 @router.post("/approvals/{approval_id}/revoke")
 async def revoke_unconsumed_approval(approval_id: str, body: ApprovalRevokeRequest, request: Request):
     operator=_require_approval_operator(request)
+    context_manager.update_last_interaction()
     row=await approval_repository.get(approval_id)
     if row is None:
         raise HTTPException(404,detail={"code":"approval_not_found"})

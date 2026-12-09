@@ -82,6 +82,19 @@ class TestDeriveState:
         )
         assert state == UserState.transitioning
 
+    @pytest.mark.parametrize("previous_state", ["away", "in_meeting", "deep_work"])
+    @pytest.mark.parametrize("idle", [None, timedelta(minutes=45)])
+    @pytest.mark.parametrize("time_of_day", ["morning", "night"])
+    def test_a_blocked_state_does_not_end_without_the_user(self, sm, previous_state, idle, time_of_day):
+        state = sm.derive_state(
+            current_event=None,
+            previous_state=previous_state,
+            time_of_day=time_of_day,
+            is_working_hours=True,
+            last_interaction=idle and datetime.now(timezone.utc) - idle,
+        )
+        assert state == UserState.away
+
     def test_away_no_interaction(self, sm):
         old_time = datetime.now(timezone.utc) - timedelta(minutes=45)
         state = sm.derive_state(

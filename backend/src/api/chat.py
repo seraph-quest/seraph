@@ -746,6 +746,8 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             envelope=ingress,
             status="accepted",
         )
+        from src.observer.manager import context_manager
+        context_manager.update_last_interaction()
 
         async def settle_cordis(content: str, message_id: str, metadata_json: str | None, *, outcome="succeeded",
                                 reason=None, direct=False) -> None:

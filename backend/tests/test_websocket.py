@@ -244,6 +244,7 @@ class TestWebSocket:
                 patch("src.api.ws.direct_local_chat_route_error", new=AsyncMock(return_value=None)),
                 patch("src.api.ws.stream_direct_local_chat", _fake_stream),
                 patch("src.api.ws.run_direct_local_chat", new=AsyncMock(return_value="Unused.")),
+                patch("src.observer.manager.context_manager.update_last_interaction") as user_was_active,
                 client.websocket_connect("/ws/chat") as ws,
             ):
                 _ = ws.receive_text()
@@ -275,6 +276,7 @@ class TestWebSocket:
             assert duplicate["transport"] == "websocket"
             assert duplicate["degraded_state"] == "duplicate_rejected"
             assert stream_calls == ["Retry-safe websocket message"]
+            user_was_active.assert_called_once_with()  # for the admitted message only
         finally:
             stack.close()
             for p in patches:

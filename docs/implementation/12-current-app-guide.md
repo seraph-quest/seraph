@@ -1089,10 +1089,20 @@ How a worker turn runs:
 Both refusals block the attempt root with the code (it is never left
 running), and the Board card shows the code with the exact fix for the
 underlying reason (`block_recovery`, derived from the stored codes). Retry on a
-mail draft closes the refused root as `cancelled`, so it no longer holds the
+mail draft or a standalone meeting preparation closes the refused root as `cancelled`, so it no longer holds the
 Goal's slot, and starts the second attempt. After two attempts the card says to
 create a new task. A procedure run whose draft is refused ends as `cancelled`,
 and its card says to start a new run; neither the run nor its step can be retried.
+The Board offers Retry after an ended attempt only when the server's own receipt
+rule accepts it. A NEAR answer that was paid for but not used (`near_tee_output_truncated`
+and similar) is not retried; the card says so. When a mail draft, a standalone
+meeting preparation or a procedure run has stopped with no retry left, its card
+offers **Close this run** instead: the existing cancel action ends the stopped
+run, so it no longer counts against the Goal's limit of open runs. It is refused
+while anything in the run is active or unresolved, and it contacts nothing. A
+run still marked running counts as stopped once its worker's lease has ended.
+Editing or pausing the Goal afterwards does not prevent the close. A
+mail draft or meeting preparation that finds its Goal full stays retryable.
 `/api/runtime/status` reports `board_worker_runtime`, and the Settings Cordis panel shows where drafts run and the fix when they are blocked.
 A legacy owner runs today's path holding the drain gate; a Cordis owner that is not
 ready never falls back. The domain is introduced into an existing inventory as
@@ -2227,7 +2237,11 @@ owners have no consent of their own, so only the domain decides them
   degraded source or a blocked observer still does. Goals belong to a scope, so
   a refresh that asks for none (startup and the scheduled jobs) leaves them out
   (`left_out`). That is expected: it changes neither `data_quality` nor
-  confidence. A refused scope (`goal_scope_required`) or a failed goals read
+  confidence. Only the scheduled `strategist_tick` job may read all goals; its
+  service id without the scheduler's principal is refused, and scoped goals are
+  never written to memory episodes. Modes, the attention budget, screen content
+  and daemon state have one source, the shared context, for every scope.
+  A refused scope (`goal_scope_required`) or a failed goals read
   (`goal_read_failed`) is degraded. Event times
   without an offset are in `user_timezone`; all-day events never count as
   about to start.
@@ -2250,10 +2264,44 @@ Deliberately not gated, though owned by the domain:
   size), and deleting data never depends on a plugin. It runs whatever the
   domain's state; its audit receipt carries `observer_domain_block` when it ran
   while the domain was not active.
-- the lifespan's `context_manager.update_*_mode` steps. They restore the
+- the lifespan's `context_manager.use_saved_modes` step. It restores the
   operator's persisted interruption, capture, tool, MCP and approval modes.
-  Skipping them would silently widen tool and MCP policy to `full` and
-  approvals to `high_risk`, so they always run.
+  Skipping it would silently widen tool and MCP policy to `full`, so it always
+  runs. If the profile cannot be read, `use_strictest_modes` sets tools `safe`,
+  MCP `disabled`, approvals `high_risk`, interruption `focus` and capture
+  `on_switch`. The mode settings routes then return a `reason`, which Settings
+  shows, and the status bar too for tools, MCP and approvals. Every later successful profile read (a chat turn, a
+  mode settings read, an admitted context refresh) restores the modes that were not
+  changed meanwhile. A missing profile row is not a failure: it is created with
+  the defaults.
+
+**Queued messages and focus.** `deliver_queued_bundle` sends nothing in `focus`
+mode. Queued messages go out when a meeting or other blocked state ends outside
+focus, or when focus ends while the user is free and a cockpit or the daemon is
+connected. Otherwise the release stays owed: a later refresh starts it once that
+is so, also after a restart, and tries again only after a connection is made or
+lost, or a try failed with an error. One delivery runs at a time.
+A message that a scheduler job queues without a session, goal or user has no owner, so
+it can go to the cockpit; an owner-bound one needs the daemon. An ambient state without
+text is not queued. The queue's 24-hour expiry pauses in focus and starts again when
+focus ends.
+
+**Away and back.** `derive_state` returns `away` once the last activity is more
+than 30 minutes old, and when a blocked state ends with no known activity. Only
+activity ends `away`: an admitted REST or WebSocket chat message, an approval decision, a
+created, changed or deleted goal, a change of the interruption, tool, MCP or approval
+mode, or a daemon post with an `active_window`. The daemon sends one only after recent
+input; if it cannot check for input it adds `user_present: false`, and the post does
+not count. A refresh, a connection, a post with only screen text or
+the end of a calendar event is not activity. A start sets `away`, so messages left
+from the last run wait for the first activity. The daemon repeats an unchanged
+window once per `--idle-timeout`, and at least every 10 minutes, while there is
+input. An IDE in front means `deep_work` only until the user is idle for 30 minutes.
+The queue's expiry also pauses while `away`, `in_meeting` or `deep_work`; when the user
+is free again, the messages that expired meanwhile get another 24 hours. Scheduled
+messages (the strategist's count as such), urgent ones (urgency 5) and those for which
+learned feedback prefers native delivery skip this gate. That feedback includes the
+daemon's receipt that it displayed a notification.
 
 **Watchers and run failures.** The Gmail and Calendar watchers (governed mail
 watches and the `calendar_scan` job) are by design not adapters of
@@ -6421,14 +6469,19 @@ Remote preparation requires an explicit model-egress choice.
 
 Work offers a meeting-preparation form using verified calendars and redacted
 events. Selecting an event creates an immutable typed input and a Todo task;
-the existing task controls govern admission and execution. Preparation rereads
+the existing task controls govern admission and execution. The dispatcher checks
+the connection, consent, model permission and selected event before it spends an
+attempt, and blocks the card if any of them changed or the saved selection
+expired. Preparation rereads
 the selected event, synthesizes one bounded brief through the governed
 strategist route, and rereads the event again. Changed or revoked authority
 blocks publication. Completion requires artifact readback and an explicit
 `no_learning` receipt. Work shows the actual route and outcome.
 
 An optional finite schedule observes the consented calendar without making a
-model call. It creates preparation tasks for operator review, coalesces missed
+model call. It creates preparation tasks in Triage for operator review; none runs
+until the operator moves it to Todo, and a proposal an earlier version left in
+Todo returns to Triage. It coalesces missed
 slots, and deduplicates unchanged event revisions. Pause and revoke are explicit
 controls. The current schedule lasts at most 24 hours, with earlier consent,
 goal, or input expiry tightening that limit. The form shows the effective bound;

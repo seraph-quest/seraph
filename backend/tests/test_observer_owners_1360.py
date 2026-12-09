@@ -311,6 +311,22 @@ async def test_an_unblock_records_no_transition_episodes_but_a_real_change_still
 
 
 @pytest.mark.asyncio
+async def test_screen_content_posted_after_the_block_stays_out_of_an_owners_blocked_context(monkeypatch):
+    """Every scope follows the shared screen content, but not a scope that was neutralised by a block."""
+    mgr, _calls = await _admitted_context_with_a_soon_event(monkeypatch)
+    scope = {"owner_principal_id": "principal", "owner_session_id": "session"}
+    await mgr.refresh(**scope)
+    mgr.update_screen_context("Terminal", "After the block")
+    mgr.update_approval_mode("high_risk")
+    _assert_neutralised(mgr.get_context(**scope), "cordis_boot_proof_missing")
+    # Admitted again, but not refreshed yet: still neutral, and the mode is current.
+    await _roll_observer_back_to_legacy()
+    ctx = mgr.get_context(**scope)
+    _assert_neutralised(ctx, "cordis_boot_proof_missing")
+    assert ctx.approval_mode == "high_risk"
+
+
+@pytest.mark.asyncio
 async def test_a_read_only_turn_sees_the_neutral_snapshot_before_any_blocked_refresh(monkeypatch):
     """Chat reads ``get_context()`` without refreshing: it never sees pre-block observations."""
     mgr, calls = await _admitted_context_with_a_soon_event(monkeypatch)
@@ -363,8 +379,10 @@ def test_the_lifespan_refreshes_the_context_only_after_every_gate_attached_and_a
         assert source.index(attach) < refresh, attach
     assert refresh < source.index("yield")
     # The persisted policy modes are restored unconditionally, before anything can use them.
-    approval = source.index("context_manager.update_approval_mode(")
+    approval = source.index("context_manager.use_saved_modes(")
     assert approval < source.index("init_scheduler()")
+    # ... or, if they cannot be read, the strictest ones.
+    assert approval < source.index("context_manager.use_strictest_modes(") < source.index("init_scheduler()")
     window = source[source.rindex("try:", 0, approval):approval]
     assert "adapter" not in window and "refuse" not in window
 
@@ -507,9 +525,10 @@ def test_the_inventory_owns_the_gated_and_the_deliberately_ungated_observer_rows
     from src.runtime_plugins.inventory import OWNERS, _JOB, _LS
     owned = {entry.key: entry.domain for entry in OWNERS if entry.domain == OBSERVER_DOMAIN}
     for symbol in ("src.observer.sources.calendar_source:gather_calendar",
-                   "src.observer.manager:ContextManager.refresh",
+                   "src.observer.manager:ContextManager._start_bundle_delivery",
                    f"{_LS}context_manager.refresh]",
-                   f"{_LS}context_manager.update_approval_mode]",
+                   f"{_LS}context_manager.use_saved_modes]",
+                   f"{_LS}context_manager.use_strictest_modes]",
                    f"{_JOB}screen_cleanup]",
                    "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads"):
         assert owned.get(symbol) == OBSERVER_DOMAIN, symbol

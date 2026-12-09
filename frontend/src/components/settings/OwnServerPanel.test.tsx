@@ -612,10 +612,11 @@ describe("Screenshots and memory search on your own server (PR 4)", () => {
   });
 
   it.each([
-    ["json_schema", "passed", "Your server followed the JSON schema."],
-    ["prompt_json", "failed", "keeps asking for JSON in the prompt and checks every answer strictly"],
-  ])("Check structured output (%s) says in plain words what screenshot analysis now asks for", async (mode, outcome, text) => {
-    const fetch = vi.fn(async () => json({ outcome, error_code: outcome === "failed" ? "own_server_response_invalid" : null,
+    ["json_schema", "passed", null, "Your server followed the JSON schema."],
+    ["prompt_json", "failed", "own_server_structured_output_invalid",
+      "Your server did not follow the JSON schema. Screenshot analysis keeps asking for JSON in the prompt and checks every answer strictly."],
+  ])("Check structured output (%s) says in plain words what screenshot analysis now asks for", async (mode, outcome, code, text) => {
+    const fetch = vi.fn(async () => json({ outcome, error_code: code,
       own_server_test: { latency_ms: 500, structured_mode: mode } }));
     vi.stubGlobal("fetch", fetch);
     renderPanel(settingsOf(ownSlots({ embedding: null })));
@@ -624,6 +625,22 @@ describe("Screenshots and memory search on your own server (PR 4)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Check structured output" }));
     expect(await screen.findByTestId("own-server-vision-structured-result")).toHaveTextContent(text);
     expect(bodyOf(fetch.mock.calls[0])).toEqual({ profile_id: "own_server.vision", capability: "structured_output", timeout_seconds: 120 });
+  });
+
+  it.each([
+    ["json_schema", "Screenshots keep using the JSON schema."],
+    ["prompt_json", "Screenshots keep asking for JSON in the prompt and checking every answer strictly."],
+  ])("a structured-output check that never reached the server leaves %s as it was", async (mode, keeps) => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ outcome: "failed", error_code: "own_server_unreachable",
+      own_server_test: { latency_ms: null, structured_mode: mode } })));
+    renderPanel(settingsOf(ownSlots({ embedding: null, vision: visionSlot({ structured_output: { mode,
+      checked_at: mode === "json_schema" ? "2026-12-09T11:00:00+00:00" : null } }) })));
+    fireEvent.click(screen.getByRole("button", { name: "Check structured output" }));
+    const result = await screen.findByTestId("own-server-vision-structured-result");
+    expect(result).toHaveTextContent("Your own server at gpu-host did not answer.");
+    expect(result).toHaveTextContent(keeps);
+    expect(result.textContent).not.toMatch(/followed the JSON schema|did not follow/);
+    expect(result).not.toHaveClass("text-green-400");
   });
 
   it("shows the schema mode once a structured-output check passed for the exact profile", () => {

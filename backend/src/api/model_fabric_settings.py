@@ -1623,11 +1623,15 @@ def _own_server_label(base_url: str | None, slot: str = "text") -> str | None:
 
 
 def _own_server_structured_mode(profile) -> str:
+    """The mode screenshots use for ``profile``: json_schema only while the
+    stored passing check is bound to this exact profile (ADR-040)."""
     from src.model_fabric.configuration import own_server_vision_structured, read_model_fabric_configuration
     try:
-        return "json_schema" if own_server_vision_structured(read_model_fabric_configuration()) else "prompt_json"
+        entry = own_server_vision_structured(read_model_fabric_configuration())
     except Exception:
         return "prompt_json"
+    bound = entry is not None and entry.get("profile_hash") == profile.contract_hash and entry.get("model") == profile.model
+    return "json_schema" if bound else "prompt_json"
 
 
 async def _own_server_setup_status(configured, *, read_key: bool = True) -> dict[str, object]:

@@ -556,6 +556,17 @@ async def test_own_server_reindex_never_names_near(client, model_fabric_workspac
     server.mode = "ok"
     seen(await client.get("/api/settings/model-fabric"))
 
+    # The projection itself fails: still the own server's notice and code.
+    from src.memory import near_embedding_reindex as reindex
+
+    def unreadable():
+        raise RuntimeError("fixture: metadata unreadable")
+    with monkeypatch.context() as patch:
+        patch.setattr(reindex, "_slot_and_metadata", unreadable)
+        broken = seen(await client.get("/api/settings/model-fabric/near-tee/embedding-reindex")).json()
+    assert broken["provider"] == "own_server" and broken["slot_reason_code"] == "own_server_embedding_metadata_unavailable"
+    assert broken["notice"] == reindex.OWN_SERVER_LEXICAL_NOTICE
+
     for text in texts:
         body = json.loads(text)
         if isinstance(body, dict) and "near_tee" in body and "own_server" in body:

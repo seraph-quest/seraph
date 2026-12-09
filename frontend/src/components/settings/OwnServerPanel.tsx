@@ -569,10 +569,13 @@ function OwnServerSlotEditor({
     }
     return `${result.message ?? (result.latency_ms !== null ? `Your server answered in ${result.latency_ms} ms.` : "Your server answered.")}${reported}`;
   };
+  /** Outcome first: `structured_mode` is the mode screenshots use now, not this check's result. */
   const structuredText = (result: OwnServerTestResult): string => {
-    if (result.structured_mode === "json_schema") return "Your server followed the JSON schema. Screenshot analysis now asks it for answers in that schema.";
-    if (result.outcome !== "passed" && result.structured_mode == null && result.error_code) return ownServerCodeText(result.error_code, own?.host);
-    return "Your server did not follow the JSON schema. Screenshot analysis keeps asking for JSON in the prompt and checks every answer strictly.";
+    if (result.outcome === "passed") return "Your server followed the JSON schema. Screenshot analysis now asks it for answers in that schema.";
+    if (result.error_code === "own_server_structured_output_invalid") return "Your server did not follow the JSON schema. Screenshot analysis keeps asking for JSON in the prompt and checks every answer strictly.";
+    const current = result.structured_mode === "json_schema" ? "Screenshots keep using the JSON schema."
+      : "Screenshots keep asking for JSON in the prompt and checking every answer strictly.";
+    return `${ownServerCodeText(result.error_code, own?.host)} ${current}`;
   };
 
   return (
@@ -673,7 +676,7 @@ function OwnServerSlotEditor({
           )}
           {structured && (
             <p role="status" data-testid="own-server-vision-structured-result"
-              className={structured.structured_mode === "json_schema" ? "text-green-400" : "text-yellow-300"}>{structuredText(structured)}</p>
+              className={structured.outcome === "passed" ? "text-green-400" : "text-yellow-300"}>{structuredText(structured)}</p>
           )}
         </div>
       )}

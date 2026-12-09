@@ -501,14 +501,20 @@ def _job_projection(job: dict[str, Any] | None) -> dict[str, Any] | None:
 async def reindex_status() -> dict[str, Any]:
     """Local-only projection: never contacts NEAR."""
     from src.workflows.job_runtime import durable_job_repository
+    from src.model_fabric.configuration import read_model_fabric_configuration
     provider, destination = "near_tee", None
     try:
+        # Decided first, so an own-server operator never reads NEAR's notice
+        # or codes when the rest of the projection fails.
+        provider = _embedding_provider(read_model_fabric_configuration())
+    except Exception:
+        pass
+    try:
         configured, slot, reason, metadata = _slot_and_metadata()
-        provider = _embedding_provider(configured)
         if provider == "own_server":
             destination = own_server_destination(configured)
     except Exception:
-        slot, reason, metadata = None, "near_tee_embedding_metadata_unavailable", None
+        slot, reason, metadata = None, _reason(provider, "embedding_metadata_unavailable"), None
     state = read_index_state()
     job = None
     if state.get("last_job_id"):

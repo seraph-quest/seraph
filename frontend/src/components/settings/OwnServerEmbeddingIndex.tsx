@@ -22,6 +22,11 @@ const REINDEX_STOPS: Record<string, string> = {
   own_server_unreachable: "{server} did not answer, so the re-index stopped. Start it again when the server is running.",
   own_server_transport_failed: "{server} did not answer, so the re-index stopped. Start it again when the server is running.",
   own_server_timeout: "{server} did not answer in time, so the re-index stopped. Start it again to resume.",
+  // Shared stops (not own-server codes), worded for this re-index only.
+  operator_cancelled: "You cancelled the re-index into {server_lower}. Start it again to resume.",
+  embedding_space_changed: "The memory search setup for {server_lower} changed during the re-index. Start it again.",
+  embedding_binding_changed: "The memory search setup for {server_lower} changed during a request. Start the re-index again.",
+  remote_inference_uncertain: "Seraph could not tell whether {server_lower} finished a request; it is not repeated. Start the re-index again.",
 };
 
 function readable(value: string | null | undefined): string { return (value ?? "").replace(/_/g, " "); }
@@ -98,6 +103,7 @@ export function OwnServerEmbeddingIndex({ index, slot, revision, disabled, runs,
   const server = host ? `Your own server at ${host}` : "Your own server";
   const jobReason = !job?.reason_code ? null
     : REINDEX_STOPS[job.reason_code] ? REINDEX_STOPS[job.reason_code].replace("{server}", server)
+      .replace("{server_lower}", server.charAt(0).toLowerCase() + server.slice(1))
     : OWN_SERVER_WORDED_CODES.includes(job.reason_code) || job.reason_code.startsWith("own_server_")
       ? ownServerCodeText(job.reason_code, host) : REINDEX_FALLBACK;
 

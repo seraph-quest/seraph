@@ -1438,11 +1438,6 @@ const OWN_SERVER_CODE_TEXT: Record<string, string> = {
   own_server_index_stale: "Memories changed since the re-index into {server}. Start it again.",
   own_server_index_changed_during_run: "Memories changed during the re-index into {server}. Start it again.",
   own_server_embedding_metadata_unavailable: "Seraph can't read the memory search setup for {server}. Reload Settings → Model.",
-  // Shared re-index stops, worded for the own server.
-  operator_cancelled: "You cancelled the re-index into {server}. Start it again to resume.",
-  embedding_space_changed: "The memory search setup for {server} changed during the re-index. Start it again.",
-  embedding_binding_changed: "The memory search setup for {server} changed during the request. Start the re-index again.",
-  remote_inference_uncertain: "Seraph could not tell whether {server} finished a request; it is not repeated. Start the re-index again.",
   // Address checks (own_server_endpoint.py).
   own_server_url_invalid: "That address is not a valid server address. Use something like http://gpu-host:18081/v1 in Settings → Model.",
   own_server_url_scheme_invalid: "The address must start with http:// or https://. Fix it in Settings → Model.",

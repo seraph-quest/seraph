@@ -55,7 +55,7 @@ async def _refresh_original_bearer_http(monkeypatch, issued, original_issuer, *,
     assert original_operator.principal.principal_id == owner.principal_id
     # End the observation before the router's independent genuine refresh call.
     monkeypatch.setattr(auth, "create_session", original_issuer)
-    from src.app import create_app
+    from tests.support.application import serving_app
     monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
     monkeypatch.setattr(settings, "operator_auth_secret", "planner-disposable-password")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
@@ -66,7 +66,7 @@ async def _refresh_original_bearer_http(monkeypatch, issued, original_issuer, *,
         before_root = (await jobs._fetch(db, job_id)).model_dump(mode="json")
         reservations = sorted(row.model_dump_json() for row in
             (await db.scalars(select(InferenceCostReservation))).all())
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()),
             base_url="http://localhost", headers={"Origin": "http://localhost:3001"}) as client:
         client.cookies.set(settings.operator_auth_cookie_name, token)
         before = await client.get("/api/auth/session")

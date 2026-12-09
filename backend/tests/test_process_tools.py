@@ -1996,7 +1996,7 @@ async def test_shutdown_stops_agent_commands_before_the_owner_lease_is_released(
     command under the launch fence first, long before the workspace owner lease is released."""
     from contextlib import asynccontextmanager
 
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.runtime_plugins import worker as worker_module
 
     order: list[str] = []
@@ -2018,9 +2018,9 @@ async def test_shutdown_stops_agent_commands_before_the_owner_lease_is_released(
         return original_release(self)
 
     monkeypatch.setattr(process_runtime_manager, "stop_all_processes", stop_all)
-    monkeypatch.setattr(app_module, "_lifespan_services", services)
+    monkeypatch.setattr(app_module, "_full_services", services)
     monkeypatch.setattr(worker_module.ProviderWorker, "release_workspace", release)
-    async with app_module._provider_worker_lifespan(SimpleNamespace(state=SimpleNamespace())):
+    async with app_module._provider_worker(SimpleNamespace(state=SimpleNamespace())):
         assert order == []
     assert order == ["agent_commands_stopped", "lease_released"]
     assert process_runtime_manager._launches_blocked == 0

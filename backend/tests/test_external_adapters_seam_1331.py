@@ -83,12 +83,12 @@ def test_boot_never_cuts_the_seam_over_and_nothing_depends_on_it():
 
 def test_every_mcp_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
-    assert {"src.app:_lifespan_services[step=mcp_manager.load_config]",
-            "src.app:_provider_worker_lifespan[step=mcp_manager.disconnect_all]",
+    assert {"src.runtime_plugins.application:_full_services[step=mcp_manager.load_config]",
+            "src.runtime_plugins.application:_provider_worker[step=mcp_manager.disconnect_all]",
             "src.tools.mcp_manager:MCPManager._run_async",
-            "src.app:_lifespan_services[step=external_adapters_seam.begin]",
-            "src.app:_lifespan_services[step=external_adapters_seam.attach]",
-            "src.app:_lifespan_services[step=external_adapters_seam.detach]"} == owned
+            "src.runtime_plugins.application:_full_services[step=external_adapters_seam.begin]",
+            "src.runtime_plugins.application:_full_services[step=external_adapters_seam.attach]",
+            "src.runtime_plugins.application:_full_services[step=external_adapters_seam.detach]"} == owned
     assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
                for row in inventory.OWNERS if row.domain == DOMAIN)
     assert not any(row.target == DOMAIN for row in inventory.GAPS)

@@ -95,8 +95,8 @@ def test_a_fresh_checkout_is_told_to_install_the_dependencies_first(tmp_path):
 # ------------------------------------------------------------------ routes
 
 def test_every_settings_route_is_classified_as_configuration_or_work():
-    from src.app import create_app
-    found = {(method, route.path) for route in create_app().routes for method in (getattr(route, "methods", None) or ())
+    from tests.support.application import serving_app
+    found = {(method, route.path) for route in serving_app().routes for method in (getattr(route, "methods", None) or ())
              if method != "HEAD" and route_domain(route.path) == SETTINGS_DOMAIN}
     assert not SETTINGS_WORK_ROUTES & SETTINGS_CONFIGURATION_ROUTES
     assert found == SETTINGS_WORK_ROUTES | SETTINGS_CONFIGURATION_ROUTES
@@ -152,7 +152,7 @@ async def test_no_owner_row_or_refresh_reopens_a_management_only_boot(client, db
 def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behind(monkeypatch):
     from unittest.mock import AsyncMock
     from starlette.websockets import WebSocketDisconnect
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.runtime_plugins.adapters import adapter_gate
     from src.runtime_plugins.lifecycle import runtime_lifecycle
     from src.runtime_plugins.mail_seam import mail_seam
@@ -168,7 +168,7 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     def full_services(app):
         raise AssertionError("the full composition was entered")
 
-    monkeypatch.setattr(app_module, "_lifespan_services", full_services)
+    monkeypatch.setattr(app_module, "_full_services", full_services)
     removed = AsyncMock(return_value=0)
     monkeypatch.setattr("src.integrations.disconnected_reads.remove_stored_reads", removed)
     client, stack, _factory = _make_local_sync_client(monkeypatch)
@@ -204,7 +204,7 @@ def test_a_ledger_check_still_running_at_the_stop_ends_before_the_lease_is_relea
     import asyncio
     import threading
     from types import SimpleNamespace
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.workflows.inference_ledger import start_due_full_pass
     from src.workspace.production import runtime_workspace_owner_held
 

@@ -653,7 +653,7 @@ class RuntimeLifecycle:
         if self.closing:
             raise LifecycleBlocked("dispatch_owner_not_active", lifecycle_recovery("lifecycle_shutdown"))
         if not self.managed:
-            return  # a process that never ran the lifespan (tests, host CLIs) has no lifecycle
+            return  # a process that never composed the application (tests, host CLIs) has no lifecycle
         if self.current(DISPATCH_DOMAIN) is None:
             raise LifecycleBlocked("dispatch_owner_not_active",
                                    (self._status.get(DISPATCH_DOMAIN) or {}).get("recovery")
@@ -674,7 +674,7 @@ class RuntimeLifecycle:
     # ------------------------------------------------------------ process lifecycle
 
     async def start(self, host, *, scheduler_enabled: bool) -> list[dict[str, Any]]:
-        """Called once by the lifespan after the host started and the boot cutover ran."""
+        """Called once by the application's composition after the host started and the boot cutover ran."""
         self.host = host
         self.closing = False
         self.managed = True

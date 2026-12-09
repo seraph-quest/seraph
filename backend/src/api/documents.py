@@ -14,7 +14,13 @@ from src.auth.service import AuthFailure
 
 
 @asynccontextmanager
-async def lifespan(app):
+async def document_service_lifecycle(app):
+    """The read provider's lifecycle (#1330): started and stopped by the application's composition (#1211).
+
+    It once ran as this router's lifespan, which FastAPI merged into the
+    application's; ``create_app()`` is now a pure factory, so
+    ``runtime_plugins.application.compose_application`` enters it.
+    """
     service = DocumentService()
     await service.start()
     app.state.document_service = service
@@ -28,7 +34,7 @@ async def lifespan(app):
         app.state.document_service = None
 
 
-router = APIRouter(prefix="/documents", lifespan=lifespan)
+router = APIRouter(prefix="/documents")
 
 from src.work_board.document_preparation import PreparationCreate
 from src.work_board.document_build_storage import BuildCreate, BuildPrepare, BuildRetire, BuildSourceSelection

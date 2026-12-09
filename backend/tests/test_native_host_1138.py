@@ -140,12 +140,12 @@ def test_host_up_refuses_before_starting_anything(tmp_path, stub, message):
 def test_server_argv_is_loopback_single_worker_with_loopback_proxy_trust_and_no_reload(tmp_path):
     result = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
     assert result.returncode == 0, result.stderr
-    direct = [
-        sys.executable, "-B", "-m", "uvicorn", "src.app:create_app", "--factory",
-        "--host", "127.0.0.1", "--port", "8123", "--workers", "1", "--no-server-header",
-        "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,::1"]
-    # #1210: the managed entry, which trusts FORWARDED_ALLOW_IPS from the environment; the direct
-    # server is only its management-only answer.
+    # #1211: the management-only server (one process, no server header, proxy headers trusted
+    # from FORWARDED_ALLOW_IPS, which host_backend_env sets to loopback only).
+    direct = [sys.executable, "-B", "-m", "src.runtime_plugins.management_serving", "--launcher", "host",
+              "--host", "127.0.0.1", "--port", "8123"]
+    # #1210: the managed entry, which trusts FORWARDED_ALLOW_IPS from the environment; the
+    # management-only server is only its management-only answer.
     assert result.stdout.splitlines() == [
         sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", "8123",
         "--ready-file", str(tmp_path / "pids" / "host.ready"),
@@ -271,7 +271,8 @@ def _fake_server_script(tmp_path: Path, mode: str) -> str:
         f"mkdir -p {shlex.quote(str(tmp_path / 'pids'))}",
         f"mkfifo {shlex.quote(str(fifo))}",
         f"( cd {shlex.quote(str(ROOT / 'backend'))}; {shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(tmp_path))} "
-        f"src.app:create_app {mode} --workers 1 --no-server-header --proxy-headers --forwarded-allow-ips 127.0.0.1,::1 "
+        # The management-only server's own command line (#1211), which host_backend_running knows.
+        f"fake-server {mode} src.runtime_plugins.management_serving --launcher host --host 127.0.0.1 --port 8003 "
         f"> {shlex.quote(str(fifo))} 2>/dev/null & echo $! > {shlex.quote(str(pid_file))} )",
         f"read -r ready < {shlex.quote(str(fifo))}",
         "[ \"$ready\" = ready ] || exit 9",
@@ -325,7 +326,7 @@ def test_a_development_backend_is_never_taken_for_the_native_one(tmp_path):
     """A stale PID file whose number the dev backend now has stops nothing."""
     pid_file = tmp_path / "pids" / "host.pid"
     body = "\n".join((
-        "process_command() { echo 'python -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port 8004'; }",
+        "process_command() { echo 'python -B -m src.runtime_plugins.management_serving --launcher local --host 127.0.0.1 --port 8004'; }",
         f"mkdir -p {shlex.quote(str(pid_file.parent))}; echo $$ > {shlex.quote(str(pid_file))}",
         "kill() { [ \"$1\" = -0 ] || echo \"signalled $*\"; }", "host_report_lease() { :; }", "host_command down"))
     result = _manage(tmp_path, body)
@@ -1114,6 +1115,9 @@ def test_create_app_installs_the_native_host_middlewares_outermost():
     source = (BACKEND / "src" / "app.py").read_text()
     create = source[source.index("def create_app()"):]
     install = create.index("install_native_host(app, host_mode=settings.seraph_host_mode")
-    assert create.rindex("app.add_middleware(") < install
+    # Only the composition guard (#1211) comes after it: an application that is not composed serves nothing.
+    after = create[install:]
+    assert after.count("app.add_middleware(") == 1
+    assert "app.add_middleware(ApplicationCompositionMiddleware)" in after
     assert create.index("app.add_middleware(\n        CORSMiddleware") < install
 

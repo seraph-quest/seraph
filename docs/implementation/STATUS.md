@@ -549,7 +549,7 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1211). #1327 moved the browser rows to the
+  issue: the remaining `CordisHost` rows cite the next #1211 slice. #1327 moved the browser rows to the
   `seraph.browser.v1` capability seam, #1330 the documents rows to
   `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
   `seraph.sandbox.v1`, #1328 the repository rows to `seraph.repository.v1`,
@@ -580,8 +580,9 @@ runs the #1024 `ProviderWorker` as a passive stdio-framed child:
 Component tests cover lock ownership, the second-worker refusal (exit 73),
 mandatory-first abort (exit 78), closed-env refusals (exit 64) and clean
 shutdown on parent loss (exit 71). The `/proc` unreadability test runs only on
-Linux. The managed entry (#1210, below) spawns it in serving mode. Partial because
-the application's lifespan still starts its services (#1211).
+Linux. The managed entry (#1210, below) spawns it in serving mode. Since #1211
+`create_app()` is a pure factory and only the composition the worker enters
+starts services. Partial because the worker still starts the Cordis child (#1211).
 
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
@@ -613,7 +614,7 @@ child composes only the bundles of the booted profile. Tests start the real back
 this way and, on Linux, run the real `manage.sh -e prod host` lifecycle in a
 temporary install with no inference configured. Both Compose backends were started,
 stopped and restarted once by hand on Docker Desktop. Partial because no long-running install has used it yet, and the Cordis
-child and the lifespan's services still start from Python (#1211). See the
+child still starts from Python (#1211). See the
 [guide section](./12-current-app-guide.md#managed-entry-1210).
 
 **Interface domains** from
@@ -659,13 +660,11 @@ and socket admitted before it, and only then moves the row; the wait ends on
 completion, the operator's request going away or shutdown, never a timer, and
 an abort leaves the row unchanged
 ([#1353](https://github.com/seraph-quest/seraph/issues/1353)). Partial because:
-- the worker still constructs `create_app` and runs its lifespan, and the
-  `python-host` plugin only reports readiness: the managed supervisor (#1210)
-  starts the worker, not the plugin (the pure factory is #1211);
+- the `python-host` plugin only reports readiness: the managed supervisor
+  (#1210) starts the worker, not the plugin. Since #1211 `create_app()` is a
+  pure factory and the worker composes it;
 - automatic interface cutover is not built; its #1210 management-only fallback
   now covers a runtime that is missing at start, not a child lost later;
-- the lifespan still starts the home projection and loads the profile settings
-  whatever bundles the profile selects;
 - a lost Cordis child (with no gate refresh) closes an idle open WebSocket
   only at its next client message: there is no child-exit signal into the gate.
 

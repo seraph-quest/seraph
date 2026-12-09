@@ -13,8 +13,8 @@ never re-cut by boot: an operator rollback to legacy is sticky.
 Operators move a domain either way, live, through the authenticated runtime
 composition API, at a higher epoch, with an audit event. Moving a domain to
 Cordis requires its prerequisites to be Cordis-owned, and a rollback to legacy
-is refused while a dependent domain is Cordis-owned. In production the backend
-lifespan holds the exclusive workspace owner lease for its whole life
+is refused while a dependent domain is Cordis-owned. In production the backend's
+composition holds the exclusive workspace owner lease for its whole life
 (``runtime_workspace_owner``), so no backup or restore can observe a
 transition; a production process without that lease refuses every transition.
 A development backend started by a managed launcher holds it too (#1210). A

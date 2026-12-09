@@ -424,7 +424,7 @@ def _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path):
 async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(client, monkeypatch, tmp_path, failure_point):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     import src.conversation.task_context as continuity_module
     from src.agent.session import session_manager
     from src.guardian.goal_programmes import goal_programme_service
@@ -433,6 +433,7 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
     _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path)
     host = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(app_module, "cordis_host", host)
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
     created, stopped, bound = [], [], []
     recovery = Mock()
     recovery.attach_mock(AsyncMock(return_value=[]), "recover")
@@ -486,7 +487,7 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
         monkeypatch.setattr(goal_programme_service, "start", AsyncMock(side_effect=goal_start))
 
     with pytest.raises(StartupFailure, match=failure_point):
-        async with app_module.lifespan(client._transport.app):
+        async with app_module.compose_application(client._transport.app):
             pytest.fail("Failed startup must not yield a live application")
     if failure_point == "goal_start":
         # Stored reads of disconnected accounts are removed at startup, after job recovery.
@@ -511,11 +512,12 @@ async def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_
         client, monkeypatch, tmp_path):
     """#1209, made behavioural by #1417: the real lifespan runs; the steps are stubs that record order."""
     from unittest.mock import Mock
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.runtime_plugins import cutover as cutover_module
     from src.runtime_plugins.adapters import adapter_gate
     from src.runtime_plugins.lifecycle import runtime_lifecycle
     monkeypatch.setattr(app_module, "cordis_host", CordisHost(node_path=tmp_path / "absent-node"))
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
     _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path)
     adapter_gate.detach()  # the client fixture attached it; boot starts from a detached gate
     order = []
@@ -555,7 +557,7 @@ async def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_
     monkeypatch.setattr(app_module, "init_scheduler", Mock(side_effect=lambda: order.append(("init_scheduler", gate_state()))))
     monkeypatch.setattr(runtime_lifecycle, "start", lifecycle_start)
     monkeypatch.setattr(runtime_lifecycle, "stop", lifecycle_stop)
-    async with app_module.lifespan(client._transport.app):
+    async with app_module.compose_application(client._transport.app):
         pass
     pending, attached = {"attached": False, "pending": True}, {"attached": True, "pending": False}
     # Begun before anything starts; attached after the boot cutover and before the
@@ -567,13 +569,30 @@ async def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("profile", "started"), [("local", True), ("headless", False)])
+async def test_the_home_read_model_starts_only_in_a_profile_with_the_cockpit(client, monkeypatch, tmp_path, profile, started):
+    """#1211: the Home projection serves only the cockpit, so the headless profile never starts it."""
+    import src.runtime_plugins.application as app_module
+    from src.operator.home_projection import home_projection
+    monkeypatch.setattr(app_module, "cordis_host", CordisHost(node_path=tmp_path / "absent-node"))
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
+    _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "composition_profile", profile)
+    home_projection.stop()
+    async with app_module.compose_application(client._transport.app):
+        assert home_projection.started is started
+    assert home_projection.started is False
+
+
+@pytest.mark.asyncio
 async def test_optional_cordis_app_lifespan_missing_node_keeps_core_open_and_runs_owned_stop(client, monkeypatch, tmp_path):
     """Execute actual lifespan wiring with unrelated startup owners isolated."""
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     host = CordisHost(node_path=tmp_path / "absent-node")
     monkeypatch.setattr(app_module, "cordis_host", host)
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
     _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path)
-    async with app_module.lifespan(client._transport.app):
+    async with app_module.compose_application(client._transport.app):
         assert host.snapshot()["state"] == "blocked"
         assert host.reason == "node_missing"
         assert (await client.get("/health")).json() == {"status": "ok"}
@@ -592,7 +611,7 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
     from pathlib import Path
     from types import SimpleNamespace
     from unittest.mock import Mock
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
 
     from src.browser.sessions import ProfiledInteractionSessions
     from src.browser.interaction_contracts import digest
@@ -609,6 +628,7 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
         pytest.skip("explicit reviewed Node required for native app-lifespan proof")
     host = CordisHost(node_path=Path(selected).resolve())
     monkeypatch.setattr(app_module, "cordis_host", host)
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
     from src.work_board.dispatcher import _dispatcher
     source_runtimes = []
     async def close_after_source_cleanup():
@@ -724,7 +744,7 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
         import asyncio
         expected = pytest.raises(asyncio.CancelledError) if host_failure == "cancel" else pytest.raises(RuntimeError, match="late Cordis stop failure") if host_failure == "stop" else nullcontext()
         with expected:
-            async with app_module.lifespan(client._transport.app):
+            async with app_module.compose_application(client._transport.app):
                 assert _dispatcher.general_tasks is not None
                 assert _dispatcher.goal_discovery is not None and _dispatcher.goal_discovery.started
                 assert _dispatcher.general_tasks.started and _dispatcher.general_tasks.registry.started
@@ -840,7 +860,7 @@ async def test_early_lifespan_failure_releases_exact_source_owner(app, async_db,
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import Mock
-    import src.app as application
+    import src.runtime_plugins.application as application
     import src.integrations.connection_sync as sources
     import src.guardian.goal_programmes as programmes
     from src.agent.session import session_manager
@@ -870,6 +890,7 @@ async def test_early_lifespan_failure_releases_exact_source_owner(app, async_db,
     monkeypatch.setattr("src.api.profile.get_or_create_profile", AsyncMock(return_value=profile))
     host = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(application, "cordis_host", host)
+    monkeypatch.setattr("src.app.cordis_host", application.cordis_host)
     browser = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr("src.browser.sessions.profiled_interaction_sessions", browser)
     prior_pointer = object() if failure == "source_create" else None
@@ -944,7 +965,7 @@ async def test_early_lifespan_failure_releases_exact_source_owner(app, async_db,
         monkeypatch.setattr(application, "sync_scheduled_jobs", AsyncMock(side_effect=fail))
     expected = asyncio.CancelledError if failure == "source_cancel" else RuntimeError
     with pytest.raises(expected, match="injected"):
-        async with application.lifespan(app):
+        async with application.compose_application(app):
             pytest.fail("early startup failure must never yield an app")
     assert not service._running
     assert stops == {"goal": 1, "source": 0 if failure == "source_create" else 1}

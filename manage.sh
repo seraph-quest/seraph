@@ -708,7 +708,7 @@ function refresh_production_bind_identity() {
 # --- Native host production (#1138) ---
 # `./manage.sh -e prod host ...` runs the production backend on this host
 # instead of in Docker, so agent commands get the bubblewrap process sandbox
-# (ADR-038). One managed process: uvicorn on 127.0.0.1 behind the operator's
+# (ADR-038). One managed backend on 127.0.0.1 behind the operator's
 # own HTTPS ingress on the same host. It serves the built cockpit itself.
 # Only `host build` installs anything. No step waits on a clock: `up` waits
 # for /health or for the process to exit, `down` waits for the process to exit.
@@ -887,16 +887,14 @@ function host_backend_env() {
 
 # The one place the server command line is decided: the managed entry (#1210),
 # which becomes the Node supervisor of the Python worker and keeps the PID. The
-# direct server runs only management-only: when the runtime check above said so,
-# or when the managed entry finds the runtime unavailable after all
-# (--otherwise). Either way: fixed loopback bind, one worker, forwarded headers
-# trusted from loopback only (FORWARDED_ALLOW_IPS for the managed worker).
+# management-only server (#1211) runs only management-only: when the runtime
+# check above said so, or when the managed entry finds the runtime unavailable
+# after all (--otherwise). Either way: fixed loopback bind, one process,
+# forwarded headers trusted from loopback only (FORWARDED_ALLOW_IPS).
 function host_backend_argv() {
     local direct=(
-        "$HOST_VENV_PYTHON" -B -m uvicorn src.app:create_app --factory
+        "$HOST_VENV_PYTHON" -B -m src.runtime_plugins.management_serving --launcher host
         --host 127.0.0.1 --port "$(host_backend_port)"
-        --workers 1 --no-server-header
-        --proxy-headers --forwarded-allow-ips "$HOST_LOOPBACK_TRUST"
     )
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         HOST_BACKEND_ARGV=("${direct[@]}")
@@ -933,9 +931,9 @@ os.execvpe(command[0], command, {name: os.environ[name] for name in names})
 # has others, so a reused PID is never taken for it.
 function host_backend_running() {
     local directory marker
-    # Two lines, either of which may match (grep -F): the managed entry, or the direct server.
+    # Two lines, either of which may match (grep -F): the managed entry, or the management-only server.
     marker="/pids/seraph-host-backend.ready
---workers 1 --no-server-header --proxy-headers --forwarded-allow-ips $HOST_LOOPBACK_TRUST"
+src.runtime_plugins.management_serving --launcher host "
     pid_is_running "$HOST_BACKEND_PID_FILE" "$marker" || return 1
     # Nor is the backend of another checkout (where lsof can tell).
     directory="$(process_cwd "$(cat "$HOST_BACKEND_PID_FILE")")"
@@ -1543,10 +1541,11 @@ function local_backend_env() {
     )
 }
 
-# The managed entry, or the direct server for a management-only start (see host_backend_argv).
+# The managed entry, or the management-only server (see host_backend_argv).
 function local_backend_argv() {
     local python="$SCRIPT_DIR/backend/.venv/bin/python"
-    local direct=("$python" -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT")
+    local direct=("$python" -B -m src.runtime_plugins.management_serving
+                  --launcher local --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT")
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         HOST_BACKEND_ARGV=("${direct[@]}")
         return 0

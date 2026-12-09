@@ -17,7 +17,19 @@ None yet.
 
 ### What you will notice
 
-None yet.
+- **Seraph starts only through `manage.sh` or Compose**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Loading the
+  application no longer starts anything. A backend run by hand, such as
+  `uvicorn src.app:create_app --factory`, starts no service, takes no workspace
+  lock and answers every request with 503 `application_not_composed`; its log
+  says to start Seraph with `./manage.sh -e dev local up`,
+  `./manage.sh -e prod host up` or Compose. The old `backend/main.py` entry is
+  removed. The management-only start now runs
+  `python -m src.runtime_plugins.management_serving` instead of `uvicorn`; a
+  process list or script that looked for the `uvicorn` command line of a
+  management-only backend needs that name. With the `headless` profile the Home
+  read model no longer starts. Saved observer, tool and approval modes still load
+  in every profile.
 
 ### Details
 

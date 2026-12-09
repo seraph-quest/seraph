@@ -26,8 +26,9 @@ Order, which the design review fixes (items 2, 3, 4 and 7 on #1026):
    profile is validated, the worker takes the workspace owner lock and
    activates the mandatory providers first (``ProviderWorker``, #1024).
    In serving mode (``SERAPH_WORKER_LAUNCH_FD``, #1210) the worker first takes
-   its environment from the launch record and then runs the application, whose
-   lifespan does all of this; see ``managed_serving``.
+   its environment from the launch record and then composes the application
+   (``application.compose_application``, #1211), which does all of this; see
+   ``managed_serving``.
 6. Frames are served until ``worker.shutdown``, a signal or parent loss, then
    the #1024 shutdown order runs and the lock is released last.
 
@@ -753,7 +754,7 @@ async def _host(open_session: Callable[[Any], _Session], outbox: FrameOutbox, st
                 raise WorkerExit("mandatory_provider_failed", exc.reason_code, provider=exc.provider) from exc
             outcome = await session.serve(stop, stop_reason)
         finally:
-            # The #1024 shutdown order (app.py's provider-worker lifespan); the lock goes last.
+            # The #1024 shutdown order (the application composition's provider worker); the lock goes last.
             provider_worker.begin_shutdown()
             try:
                 await session.drain()

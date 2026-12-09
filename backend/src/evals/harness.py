@@ -1724,8 +1724,8 @@ def _make_sync_client_with_db():
     # pointing later callers at this removed temporary database (#1223).
     patches = [_SessionFactoryScope(factory), patch("src.runtime_plugins.worker.init_db", _test_init_db)]
     patches.append(patch("src.runtime_plugins.worker.close_db", _test_close_db))
-    patches.append(patch("src.app.init_scheduler", return_value=None))
-    patches.append(patch("src.app.shutdown_scheduler"))
+    patches.append(patch("src.runtime_plugins.application.init_scheduler", return_value=None))
+    patches.append(patch("src.runtime_plugins.application.shutdown_scheduler"))
     patches.append(patch.object(settings, "workspace_dir", tmpdir))
     patches.append(patch.object(settings, "llm_log_dir", os.path.join(tmpdir, "logs")))
     patches.append(patch.object(soul_mod, "_soul_path", os.path.join(tmpdir, settings.soul_file)))
@@ -1739,7 +1739,11 @@ def _make_sync_client_with_db():
     try:
         for item in patches:
             item.start()
-        client = stack.enter_context(TestClient(create_app()))
+        # create_app() starts nothing (#1211): the client's lifespan runs the real composition.
+        from src.runtime_plugins.application import compose_application
+        app = create_app()
+        app.router.lifespan_context = compose_application
+        client = stack.enter_context(TestClient(app))
         return client, patches, stack
     except Exception:
         stack.close()

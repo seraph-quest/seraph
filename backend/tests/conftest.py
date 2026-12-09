@@ -62,7 +62,7 @@ CAPABILITY_SEAM_MODULES = (
 )
 for _module in CAPABILITY_SEAM_MODULES:
     importlib.import_module(_module)
-from src.app import create_app
+from tests.support.application import serving_app
 from src.audit.repository import AuditRepository, audit_repository
 from src.llm_runtime import _reset_target_health
 from src.memory.flush import _reset_memory_flush_state
@@ -228,7 +228,7 @@ def async_db(db):
 
 @pytest.fixture
 def app():
-    return create_app()
+    return serving_app()
 
 
 @pytest.fixture(autouse=True)

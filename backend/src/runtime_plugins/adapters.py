@@ -71,7 +71,7 @@ withdrawing consent never depends on the plugin that the consent governs.
 ``seraph.observer.v1`` are not consented adapters, so only the domain decides
 them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
 
-* ``ContextManager.refresh`` (every caller: the lifespan's initial refresh, the
+* ``ContextManager.refresh`` (every caller: the composition's initial refresh, the
   guardian state, the observer route and the briefing, review, goal-check and
   calendar-scan jobs) gathers no source while the domain is not active. It
   fails closed: every stored snapshot (so every later ``get_context`` read,
@@ -86,19 +86,19 @@ them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
   ``observer:calendar_context``; it also contacts Google only while the
   ``seraph.calendar.v1`` seam admits Calendar contact (its own refusal is
   recorded under the same key with source ``capability_seam``);
-* the lifespan's initial refresh runs after this gate and every capability
+* the composition's initial refresh runs after this gate and every capability
   seam has attached, so it is decided, never refused by a boot window.
 
 A fault records ``blocked`` (one Activity entry per transition), a profile
 without ``seraph-edge`` records ``disabled``, and the next admitted run clears
 it. Deliberately not gated: the screen retention job ``screen_cleanup`` only
 deletes data that already exists (observations past retention, capture files
-past age or size), and deletion never depends on a plugin; and the lifespan's
+past age or size), and deletion never depends on a plugin; and the composition's
 ``context_manager.update_*_mode`` steps restore the operator's persisted tool,
 MCP and approval policy (and interruption and capture modes), so skipping them
 would silently widen policy to the defaults.
 
-The gate is process-local. The lifespan marks it ``pending`` first
+The gate is process-local. The composition marks it ``pending`` first
 (``begin``): until it is attached, ``admit`` refuses, so a scheduler tick in
 the boot window can never run an adapter the gate has not yet decided. It is
 attached right after the boot cutover, before the scheduler and the lifecycle
@@ -346,7 +346,7 @@ class AdapterGate:
 
     def __init__(self) -> None:
         self.attached = False
-        # Begun by the lifespan and not yet attached: ``admit`` refuses (the boot window).
+        # Begun by the composition and not yet attached: ``admit`` refuses (the boot window).
         self.pending = False
         # #1210: why this management-only boot never attaches the gate, so status does not read "pending".
         self.declined: str | None = None

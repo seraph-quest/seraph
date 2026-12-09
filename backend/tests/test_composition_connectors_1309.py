@@ -88,7 +88,7 @@ def test_boot_never_cuts_the_seam_over_and_its_inventory_rows_are_its_lifespan_s
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
     assert entry.prerequisites == () and DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
-    assert owned == {f"src.app:_lifespan_services[step=connectors_seam.{step}]" for step in ("begin", "attach", "detach")}
+    assert owned == {f"src.runtime_plugins.application:_full_services[step=connectors_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert not any(row.target == DOMAIN for row in inventory.GAPS)
 
 

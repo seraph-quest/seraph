@@ -22,7 +22,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.app import create_app
+from tests.support.application import serving_app
 from src.auth import service as auth_service
 from src.db.engine import _ensure_search_indexes, create_database_engine, override_session_factory
 from src.utils.background import drain_tracked_tasks, join_tracked_threads
@@ -70,7 +70,7 @@ async def _cockpit(tmp_path, monkeypatch):
         with override_session_factory(factory):
             token, _operator = await create_session()
             async with AsyncClient(
-                transport=ASGITransport(app=create_app()),
+                transport=ASGITransport(app=serving_app()),
                 base_url="http://localhost",
                 cookies={settings.operator_auth_cookie_name: token},
                 timeout=30,

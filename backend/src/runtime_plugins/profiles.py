@@ -542,7 +542,7 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
 LAUNCHER_ENV_FILE_ENV = "SERAPH_LAUNCHER_ENV_FILE"
 
 # The composition this process booted through (one per process, set by the
-# lifespan before any provider activates and cleared on shutdown).
+# application's composition before any provider activates and cleared on shutdown).
 _booted: ComposedProfile | None = None
 
 
@@ -594,9 +594,9 @@ def effective_row(row_id: str, base: Any = _UNSET) -> Any:
         if set_by_patch:
             return value
     # #1417: with no booted composition (tests, offline tools, a process that
-    # never ran the lifespan) the patch layers are not consulted at all, so an
+    # never composed the application) the patch layers are not consulted at all, so an
     # operator patch row is not applied. Every entry point that serves the app
-    # or runs its jobs must call ``boot_profile`` first, as the lifespan does
+    # or runs its jobs must call ``boot_profile`` first, as the composition does
     # before any provider starts; tests/test_composition_profiles_1204.py pins
     # this fallback.
     if spec.env_stage == "retired":

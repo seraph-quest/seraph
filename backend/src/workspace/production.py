@@ -489,7 +489,7 @@ def _open_fenced_lock(workspace: ProductionWorkspace, *, exclusive: bool) -> int
     return descriptor
 
 
-# Process-wide count of held runtime owner leases (the backend lifespan takes one).
+# Process-wide count of held runtime owner leases (the backend's composition takes one).
 _RUNTIME_OWNER_DEPTH = 0
 
 

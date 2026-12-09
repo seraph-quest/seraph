@@ -312,7 +312,7 @@ def _isolate_startup(app_module, monkeypatch, root):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["init_db", "audit", "tasks", "service_start"])
 async def test_every_startup_failure_releases_the_lock_engine_and_mcp(monkeypatch, tmp_path, async_db, failure):
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.workspace.production import runtime_workspace_owner
     root = tmp_path / "data"
     (root / "artifacts").mkdir(parents=True)
@@ -329,7 +329,7 @@ async def test_every_startup_failure_releases_the_lock_engine_and_mcp(monkeypatc
         monkeypatch.setattr("src.integrations.connection_sync.ConnectionSyncService.stop", AsyncMock())
     app = SimpleNamespace(state=SimpleNamespace())
     with pytest.raises((ProviderActivationError, RuntimeError)):
-        async with app_module.lifespan(app):
+        async with app_module.compose_application(app):
             pass
     assert calls == ["disconnect", "drain", "close_db"]
     assert state_gate() == (None, None) and current_worker() is None
@@ -422,9 +422,10 @@ async def test_dependency_wide_provider_block(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_runtime_status_reports_rechecked_providers(client, app, monkeypatch):
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.runtime_plugins.bridge import CordisHost
     monkeypatch.setattr(app_module, "cordis_host", CordisHost())
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
     worker = attach(ProviderWorker())
     await worker.activate()
     app.state.provider_worker = worker
@@ -440,7 +441,7 @@ async def test_runtime_status_reports_rechecked_providers(client, app, monkeypat
 async def test_cancellation_during_the_drain_still_releases_the_lease(monkeypatch, tmp_path, async_db, phase):
     """A CancelledError raised by the task drain still closes the gate, the engine and the lease."""
     import asyncio
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.workspace.production import runtime_workspace_owner, runtime_workspace_owner_held
     root = tmp_path / "data"
     (root / "artifacts").mkdir(parents=True)
@@ -458,10 +459,10 @@ async def test_cancellation_during_the_drain_still_releases_the_lease(monkeypatc
         @asynccontextmanager
         async def services(_app):
             yield
-        monkeypatch.setattr(app_module, "_lifespan_services", services)
+        monkeypatch.setattr(app_module, "_full_services", services)
     app = SimpleNamespace(state=SimpleNamespace())
     with pytest.raises(asyncio.CancelledError):
-        async with app_module.lifespan(app):
+        async with app_module.compose_application(app):
             assert runtime_workspace_owner_held()
     assert calls == ["disconnect", "drain", "close_db"]
     assert not runtime_workspace_owner_held()

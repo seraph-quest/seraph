@@ -771,7 +771,7 @@ async def test_sigterm_ordering_aborts_a_drain_blocked_by_a_lifespan_owned_holde
     so the drain never completes into a backup during shutdown.
     """
     from contextlib import asynccontextmanager
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.api.runtime_composition import MaintenanceBackup, maintenance_backup
     from src.auth.service import AuthenticatedOperator
     from src.workspace import lifecycle
@@ -794,14 +794,14 @@ async def test_sigterm_ordering_aborts_a_drain_blocked_by_a_lifespan_owned_holde
             stopped.append(worker_module.current_worker()._maintenance_abort)
             release.set()
             await task
-    monkeypatch.setattr(app_module, "_lifespan_services", services)
+    monkeypatch.setattr(app_module, "_full_services", services)
     app = SimpleNamespace(state=SimpleNamespace())
     operator = AuthenticatedOperator.__new__(AuthenticatedOperator)
     object.__setattr__(operator, "principal", SimpleNamespace(authenticated=True, revoked=False,
                                                               principal_id="operator:root"))
     object.__setattr__(operator, "ownership_continuity", "stable")
     request = SimpleNamespace(state=SimpleNamespace(operator=operator), app=app)
-    async with app_module._provider_worker_lifespan(app):
+    async with app_module._provider_worker(app):
         await held.wait()
         response = await maintenance_backup(request, MaintenanceBackup(confirm="backup"))
         assert response["maintenance"]["phase"] == "draining"

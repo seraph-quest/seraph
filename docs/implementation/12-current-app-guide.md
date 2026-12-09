@@ -1616,14 +1616,17 @@ The gaps, by planned owner:
   composition owner-transition API, the native folder dialog and the
   operator-report routes that spawn the strategy-claim scan are `OWNERS` rows
   of `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`;
-  `create_app` itself, the home projection and the lifespan's profile load stay
-  gaps owned by #1211, because the lifespan still starts them;
+  since #1211 `create_app` (a pure factory) and the home projection are rows
+  of `seraph.http.v1`, and the composition's loading of the saved observer,
+  tool and approval modes, which happens in every profile, is a row of
+  `seraph.state.v1`;
 - since #1209 the observer, capture-upload, screenshot and selected-context
   adapters, the screen retention job, the lifespan's observer mode loading and
   the daemon-pairing consent read are `OWNERS` rows of `seraph.observer.v1`
   (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
   both `required: false`;
-- the Python-spawns-Node `CordisHost` and its lifespan steps (#1211);
+- the Python-spawns-Node `CordisHost` and its composition steps (the next
+  #1211 slice);
 - no `seraph-capabilities` seam remains a gap. Since
   #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
   seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
@@ -1649,9 +1652,11 @@ them, and the test checks that.
 A new capability (for example a #1308 child) adds its rows here. Its domain row
 must exist before it can be an owner; until then it is a gap.
 
-**Not yet built:** the inventory records ownership only. Removing the
-self-starting lifespan paths is #1211. The worker entry (#1207, below) has its
-rows under `seraph.state.v1`.
+**Not yet built:** the inventory records ownership only. Since #1211
+`create_app()` starts nothing (see
+[Pure application factory](#pure-application-factory-1211)); the Cordis child
+is still started from Python until the next #1211 slice. The worker entry
+(#1207, below) has its rows under `seraph.state.v1`.
 
 ### Passive provider-worker entry (#1207)
 
@@ -1893,11 +1898,45 @@ interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
-**Not yet built:** automatic interface cutover; the worker still runs
-`create_app` and its lifespan, which starts the home projection and
-loads profile settings whatever the profile (#1211); and a lost Cordis child closes
+Since #1211 the Home read model starts only when the booted profile selects
+`seraph-cockpit`, so `headless` never starts it. The saved observer, tool and
+approval modes load in every profile, because they limit what any profile may do;
+skipping them would switch to stricter modes the operator never chose.
+
+**Not yet built:** automatic interface cutover; and a lost Cordis child closes
 an idle open WebSocket only at its next client message (no timer, no child-exit
 signal yet).
+
+### Pure application factory (#1211)
+
+`src.app:create_app()` only builds the application: routes, middleware and the
+gates in front of them. Importing or calling it starts nothing: no workspace
+lease, database, scheduler, service, Cordis child or background task.
+
+The services start only in `src.runtime_plugins.application.compose_application`,
+which two entry points enter:
+
+- the managed worker (`managed_serving.serve_application`, under the #1210
+  supervisor), for a full or management-only boot;
+- the management-only server, `python -B -m src.runtime_plugins.management_serving
+  --launcher local|host --host 127.0.0.1 --port PORT`, which `manage.sh` and
+  `managed_entry.py --otherwise` start when the Cordis runtime is missing. It
+  refuses to start (exit 64) unless the launcher set `SERAPH_MANAGEMENT_ONLY`,
+  binds its listener before the application loads (exit 72 when the port is
+  busy), and on SIGTERM or SIGINT stops serving and then shuts the composition
+  down, releasing the lease last. A second SIGINT stops without waiting for
+  open connections.
+
+An application that was never composed, for example one a hand-run
+`uvicorn src.app:create_app --factory` serves, answers every HTTP request with
+`503` and `{"code": "application_not_composed", "automatic_retry": false,
+"recovery_action": "start_with_manage_sh"}`, closes every WebSocket with 1013
+and reason `application_not_composed`, and logs at startup how to start Seraph
+(`./manage.sh -e dev local up`, `./manage.sh -e prod host up` or Compose).
+
+The document service, which a router lifespan used to start, now starts inside
+the composition (`api.documents.document_service_lifecycle`). The legacy
+`backend/main.py` entry is removed.
 
 ### Managed entry (#1210)
 
@@ -1951,8 +1990,8 @@ HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a do
 to Cordis is refused with `composition_bundle_not_selected` while the profile drops
 it; moving it back to legacy still works.
 
-**Limits.** The Cordis child is still started by the worker, and the application's
-lifespan still starts its services; #1211 changes both. Evidence is for Linux native
+**Limits.** The Cordis child is still started by the worker; the next #1211 slice
+moves it under the supervisor. Evidence is for Linux native
 hosts, plus one manual start, stop and restart of both Compose backends on Docker
 Desktop. There the production workspace was a Docker volume with an identity derived
 inside Docker's VM: a Mac folder cannot pass the production mount check. Compose gives a
@@ -4618,7 +4657,9 @@ Open `http://127.0.0.1:3001` for the cockpit and
 
 In a managed development shell, use `./manage.sh -e dev local run` and keep the
 foreground session open while verifying live behavior. Direct `uvicorn`, Vite,
-or detached child-process launches are not the supported lifecycle path.
+or detached child-process launches are not the supported lifecycle path. A
+hand-run `uvicorn src.app:create_app --factory` starts nothing and answers every
+request with `503 application_not_composed` (#1211).
 
 The backend settings object also reads the repository `.env.dev` directly
 unless `SERAPH_SETTINGS_ENV_FILE` names another file (empty means none).
@@ -4861,15 +4902,16 @@ refuses the mode with a named error unless all of these hold:
 `BACKEND_BIND_HOST` names a loopback address (the managed
 `./manage.sh -e dev local` launcher exports `127.0.0.1` beside its
 `--host 127.0.0.1`); and the Host and Origin allow-lists each contain a
-loopback entry. The managed worker binds its socket first, so there the check reads the
-real address and `FORWARDED_ALLOW_IPS`. Otherwise uvicorn binds only after application startup, so
-the bind check fails closed on the process command line: it accepts only a
+loopback entry. The managed worker and the management-only server bind their socket
+first, so there the check reads the real address and `FORWARDED_ALLOW_IPS`. Any other
+server serves nothing since #1211 (every request answers `503 application_not_composed`),
+and the check still fails closed on its command line: it accepts only a
 `uvicorn` (or `python -m uvicorn`) invocation with an explicit loopback
 `--host`, at most one worker (`--workers`, `UVICORN_WORKERS`,
 `WEB_CONCURRENCY`), no inherited `--fd`/`--uds` listener, no non-loopback
 `UVICORN_HOST`, and loopback-only proxy trust (`--forwarded-allow-ips` /
 `FORWARDED_ALLOW_IPS`, so `*` is refused). `uvicorn.run(...)` entry points
-such as `backend/main.py` and gunicorn are refused because their bind is
+and gunicorn are refused because their bind is
 invisible to the process. The per-request checks below remain the enforcing
 boundary. Docker development is not supported because container peers are not
 loopback.

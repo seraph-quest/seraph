@@ -371,8 +371,8 @@ async def test_the_boot_window_refuses_the_refresh_and_records_nothing(monkeypat
 
 
 def test_the_lifespan_refreshes_the_context_only_after_every_gate_attached_and_always_loads_policy_modes():
-    from src import app as app_module
-    source = inspect.getsource(app_module._lifespan_services)
+    from src.runtime_plugins import application as app_module
+    source = inspect.getsource(app_module._full_services)
     refresh = source.index("await context_manager.refresh()")
     assert source.count("await context_manager.refresh()") == 1
     for attach in ("adapter_gate.attach(", "calendar_seam.attach(", "github_seam.attach("):

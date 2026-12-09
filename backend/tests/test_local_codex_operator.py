@@ -7,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 from fastapi import WebSocketDisconnect
 
 from config.settings import settings
-from src.app import create_app
+from tests.support.application import serving_app
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.llm_runtime import FallbackLiteLLMModel, completion_with_fallback_sync
 from src.operators.local_codex import (
@@ -219,7 +219,7 @@ async def test_runtime_status_has_no_external_operator_inventory(client):
 @pytest.mark.asyncio
 async def test_runtime_status_ignores_legacy_runtime_override_on_canonical_route():
     with patch.object(settings, "runtime_model_overrides", "chat_agent=CoDeX-LoCaL"):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.get("/api/runtime/status")
 
     assert response.status_code == 200
@@ -238,7 +238,7 @@ async def test_runtime_status_ignores_legacy_custom_profile_on_canonical_route()
         patch.object(settings, "runtime_profile_preferences", "chat_agent=removed-agent"),
         patch.object(settings, "runtime_model_overrides", ""),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.get("/api/runtime/status")
 
     assert response.status_code == 200
@@ -281,7 +281,7 @@ async def test_rest_chat_ignores_legacy_route_selection_and_uses_governed_path(
         patch("src.api.chat.log_agent_run_event", new=AsyncMock()),
         patch("litellm.completion") as completion,
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post("/api/chat", json={"message": "hello"})
 
     assert response.status_code == 200

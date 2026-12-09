@@ -228,12 +228,13 @@ async def test_real_source_distinct_immutable_versions_capacity_and_pointer_cas(
 async def test_actual_app_lifecycle_stages_method_key_before_consumer_and_stops(client, monkeypatch, tmp_path, no_inference, key_failure):
     from contextlib import contextmanager
     from unittest.mock import AsyncMock
-    import src.app as application
+    import src.runtime_plugins.application as application
     from src.memory import repository
     from src.work_board import general_task
     from tests.test_app import _isolate_unrelated_app_startup
     _isolate_unrelated_app_startup(application, monkeypatch, tmp_path)
     monkeypatch.setattr(application, "cordis_host", type("Host", (), {"start": AsyncMock(), "stop": AsyncMock()})())
+    monkeypatch.setattr("src.app.cordis_host", application.cordis_host)
     if key_failure:
         def unavailable_key():
             raise OSError("test-only unavailable private key")
@@ -248,7 +249,7 @@ async def test_actual_app_lifecycle_stages_method_key_before_consumer_and_stops(
         with original(*args, **kwargs) as service:
             yield service
     monkeypatch.setattr(general_task, "current_task_service", guarded_consumer)
-    async with application.lifespan(client._transport.app):
+    async with application.compose_application(client._transport.app):
         assert (await client.get("/health")).json() == {"status": "ok"}
         assert methods.current_method._started
     assert entered == [True]

@@ -242,16 +242,16 @@ def test_guard_fails_on_a_planted_unmapped_owner(tmp_path, scan):
 
 def test_scan_keys_lifespan_steps_by_callee(tmp_path):
     source = """
-        async def _lifespan_services(app):
+        async def _full_services(app):
             import logging
             logging.getLogger(__name__).warning("noise")
             await planted_service.start()
             async with planted_scope():
                 pass
     """
-    found = inventory.scan_lifecycle_shapes(_tree(tmp_path, {"app.py": source}))
-    assert found == {("src.app:_lifespan_services[step=planted_service.start]", "lifespan_step"),
-                     ("src.app:_lifespan_services[step=planted_scope]", "lifespan_step")}
+    found = inventory.scan_lifecycle_shapes(_tree(tmp_path, {"runtime_plugins/application.py": source}))
+    assert found == {("src.runtime_plugins.application:_full_services[step=planted_service.start]", "lifespan_step"),
+                     ("src.runtime_plugins.application:_full_services[step=planted_scope]", "lifespan_step")}
 
 
 def test_duplicate_keys_are_refused(monkeypatch):

@@ -162,7 +162,7 @@ UVICORN_MAIN = "/venv/lib/python3.12/site-packages/uvicorn/__main__.py"
 @pytest.mark.parametrize(
     ("argv", "environ", "message"),
     [
-        # backend/main.py: uvicorn.run(host="0.0.0.0") with argv ["main.py"].
+        # A uvicorn.run(host="0.0.0.0") script, such as the removed backend/main.py, has argv ["main.py"].
         (["main.py"], {}, "uvicorn command line"),
         (["python", "-c", "import uvicorn; uvicorn.run(app, host='0.0.0.0')"], {}, "uvicorn command line"),
         # A host only from UVICORN_HOST, or none at all, is not verifiable.
@@ -235,11 +235,10 @@ def test_default_off_keeps_unconfigured_fail_closed(monkeypatch):
 
 
 def test_create_app_refuses_invalid_local_configuration(local_mode, monkeypatch):
-    from src.app import create_app
-
+    from tests.support.application import serving_app
     monkeypatch.setattr(settings, "backend_bind_host", "0.0.0.0")
     with pytest.raises(RuntimeError, match="loopback bind"):
-        create_app()
+        serving_app()
 
 
 # ── Per-request boundary ────────────────────────────────────────────────
@@ -1170,23 +1169,22 @@ def _make_local_sync_client(monkeypatch):
     patches = [patch.object(db_engine, "engine", engine),
                patch.object(db_engine, "async_session_factory", factory)]
     patches += [
-        # #1024: the provider worker owns init_db/close_db in the lifespan.
+        # #1024: the provider worker owns init_db/close_db in the composition.
         patch("src.runtime_plugins.worker.init_db", _init_db),
         patch("src.runtime_plugins.worker.close_db", _close_db),
-        patch("src.app.init_scheduler", return_value=None),
-        patch("src.app.shutdown_scheduler"),
+        patch("src.runtime_plugins.application.init_scheduler", return_value=None),
+        patch("src.runtime_plugins.application.shutdown_scheduler"),
         patch("src.memory.flush.flush_session_memory", AsyncMock(return_value=None)),
     ]
     for item in patches:
         item.start()
-    from src.app import create_app
-
+    from tests.support.application import composed_app
     stack = ExitStack()
     stack.callback(lambda: shutil.rmtree(tmpdir, ignore_errors=True))
     for item in reversed(patches):
         stack.callback(item.stop)
     client = TestClient(
-        create_app(),
+        composed_app(),
         base_url=BASE_URL,
         client=("127.0.0.1", 52000),
         headers={"origin": ORIGIN},

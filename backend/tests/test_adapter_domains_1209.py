@@ -608,7 +608,7 @@ def test_the_adapter_entries_of_the_source_inventory_are_owned():
         "src.observer.screenshot_folder_source:scan_screenshot_folder": OBSERVER_DOMAIN,
         "src.scheduler.jobs.screenshot_folder_analysis:run_screenshot_folder_analysis": OBSERVER_DOMAIN,
         "src.runtime_plugins.adapters:_daemon_ingest_consent": OBSERVER_DOMAIN,
-        "src.app:_lifespan_services[step=adapter_gate.attach]": OBSERVER_DOMAIN,
+        "src.runtime_plugins.application:_full_services[step=adapter_gate.attach]": OBSERVER_DOMAIN,
         "src.api.telegram:router": CHANNELS_DOMAIN}
     for key, domain in owned.items():
         row = rows[key]

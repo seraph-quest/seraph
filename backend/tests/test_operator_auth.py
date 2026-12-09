@@ -585,9 +585,8 @@ async def test_concurrent_refresh_has_exactly_one_winner(db):
 
 @pytest.mark.asyncio
 async def test_concurrent_http_refresh_returns_one_success_and_one_bounded_denial(db):
-    from src.app import create_app
-
-    app = create_app()
+    from tests.support.application import serving_app
+    app = serving_app()
     clients = [
         AsyncClient(transport=ASGITransport(app=app), base_url="http://test"),
         AsyncClient(transport=ASGITransport(app=app), base_url="http://test"),

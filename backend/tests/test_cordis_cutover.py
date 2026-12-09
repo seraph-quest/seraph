@@ -334,7 +334,7 @@ async def test_a_failed_production_startup_releases_the_owner_lease(monkeypatch,
     """The lifespan takes the workspace owner lease first; a startup failure after that releases it."""
     from config.settings import settings
     from fastapi import FastAPI
-    from src import app as app_module
+    from src.runtime_plugins import application as app_module
     from src.workspace import production
     from tests.test_workspace_production import _workspace
     root = _workspace(tmp_path)
@@ -356,7 +356,7 @@ async def test_a_failed_production_startup_releases_the_owner_lease(monkeypatch,
         return leases[-1]
     monkeypatch.setattr(production, "runtime_workspace_owner", kept_owner)
     with pytest.raises(worker_module.ProviderActivationError) as failed:
-        async with app_module.lifespan(FastAPI()):
+        async with app_module.compose_application(FastAPI()):
             pass
     assert failed.value.reason_code == "state_init_db_failed"
     assert str(failed.value.__cause__) == "database unavailable"

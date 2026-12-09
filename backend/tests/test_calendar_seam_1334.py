@@ -78,8 +78,8 @@ def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
 def test_every_calendar_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == CALENDAR_DOMAIN}
     assert CALENDAR_ROWS <= owned
-    assert {key for key in owned if "_lifespan_services" in key} == {
-        f"src.app:_lifespan_services[step=calendar_seam.{step}]" for step in ("begin", "attach", "detach")}
+    assert {key for key in owned if "_full_services" in key} == {
+        f"src.runtime_plugins.application:_full_services[step=calendar_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
                for row in inventory.OWNERS if row.domain == CALENDAR_DOMAIN)
     assert not any(row.target == CALENDAR_DOMAIN for row in inventory.GAPS)

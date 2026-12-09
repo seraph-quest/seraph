@@ -288,6 +288,9 @@ async def test_mail_reply_reaches_own_server_and_settles_at_zero(accounting_db, 
     rows = _strategist_rows(await jobs.inference_accounting_snapshot())
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "own_server.text"
     assert rows[0]["actual_cost_microusd"] == 0
+    from src.security.trust_contract import canonical_digest
+    # The ledger binds exactly the body that left for the own server.
+    assert rows[0]["payload_digest"] == canonical_digest(body)
     job = await jobs.get_job(rows[0]["job_id"])
     assert job["job_kind"] == "mail_reply_draft" and job["status"] == "succeeded"
     assert isolated_broker._active_operation_id is None
@@ -465,7 +468,7 @@ async def test_repository_repair_generation_sends_only_the_consented_own_server_
             server.answer = {"role": "assistant", "content": _proposal(json.loads(request.content))}
         return real(request)
     server.handler = proposing
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
     sandbox = RootlessDockerRepoSandbox()
     sandbox.preflight = lambda: SimpleNamespace(ok=True, status="verified", reason="",
         as_receipt=lambda: {"ok": True, "status": "verified", "reason": "", "operator_visible": True})

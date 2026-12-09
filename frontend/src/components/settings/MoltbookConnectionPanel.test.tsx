@@ -7,7 +7,7 @@ import type { MoltbookJob } from "../../lib/moltbook";
 // Refresh and Retry stay disabled until this login's first read answers.
 // A click before then is dropped, so wait for the button to be enabled.
 async function clickWhenEnabled(text: string) {
-  const button = await screen.findByText(text);
+  const button = await screen.findByRole("button", { name: text });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
 }

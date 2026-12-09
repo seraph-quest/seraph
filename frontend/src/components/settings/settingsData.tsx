@@ -649,6 +649,8 @@ export type ArtifactSettingsSource = "fallback" | "screen" | "full";
 export function useArtifactStorageSettings() {
   const mountedRef = useRef(true);
   const fetchGenerationRef = useRef(0);
+  // A full read has answered at least once, so later partial answers must not replace it.
+  const hadFullReadRef = useRef(false);
   const [settings, setSettings] = useState<ArtifactStorageSettings | null>(
     () => settingsFromScreenAnalysis(FALLBACK_SCREEN_ANALYSIS_SETTINGS),
   );
@@ -671,6 +673,7 @@ export function useArtifactStorageSettings() {
         const artifactData = await fetchJsonWithTimeout("/api/settings/artifact-storage", ARTIFACT_METADATA_TIMEOUT_MS);
         if (isArtifactStorageSettings(artifactData)) {
           if (canPublish()) {
+            hadFullReadRef.current = true;
             setSettings(artifactData);
             setSource("full");
             setMetadataWarning(null);
@@ -692,9 +695,25 @@ export function useArtifactStorageSettings() {
       } else {
         throw new Error("Screen analysis settings response is invalid.");
       }
-      if (canPublish()) {
+      if (!canPublish()) return;
+      if (isArtifactStorageSettings(screenData)) {
+        hadFullReadRef.current = true;
         setSettings(screenSettings);
-        setSource(isArtifactStorageSettings(screenData) ? "full" : "screen");
+        setSource("full");
+        setFailed(false);
+        setReadFailed(false);
+        setMetadataWarning("Folder metadata is unavailable; analysis controls are live.");
+      } else if (hadFullReadRef.current) {
+        // Only the fallback answered after an earlier full read: keep the last
+        // full settings (the cards show them as the last state seen), with the
+        // live screen-analysis part from this answer.
+        setSettings((current) => (current ? { ...current, screen: screenSettings.screen } : screenSettings));
+        setFailed(false);
+        setReadFailed(true);
+        setMetadataWarning("Folder metadata is unavailable; showing the last folder and report settings seen.");
+      } else {
+        setSettings(screenSettings);
+        setSource("screen");
         setFailed(false);
         setReadFailed(false);
         setMetadataWarning("Folder metadata is unavailable; analysis controls are live.");

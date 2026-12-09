@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,8 +8,8 @@ import { BackgroundInferencePanel, backgroundJobsCard, normalizeBackgroundInfere
 import { ReportDeliveryPanel, reportsCard } from "./ReportDeliveryPanel";
 import { RepoSandboxPanel, repoSandboxCard, type RepoSandboxPayload } from "./RepoSandboxPanel";
 import { ScreenshotFolderPanel, screenshotFolderCard } from "./ScreenshotFolderPanel";
-import { goalWatchesCard, goalWatchLine, SourceWatchPanel } from "./SourceWatchPanel";
-import { ArtifactStorageScope, settingsFromScreenAnalysis, type ArtifactStorageSettings } from "./settingsData";
+import { goalWatchesCard, goalWatchLine, SourceWatchPanel, watchTargetLabel } from "./SourceWatchPanel";
+import { ArtifactStorageScope, settingsFromScreenAnalysis, type ArtifactStorageSettings, type ArtifactStorageState } from "./settingsData";
 import { CARD_LAST_SEEN, CARD_MAYBE_STALE, SettingsDeepLinkContext } from "./settingsLayout";
 import { WorkflowPanel, workflowsCard } from "./WorkflowPanel";
 import type { WorkflowInfo } from "./workflowDraft";
@@ -105,7 +105,7 @@ describe("Workflows card", () => {
     expect(details).toContainElement(screen.getByText(/missing tools: write_file/));
     expect(details).toContainElement(screen.getByText(/2 steps · medium risk/));
     expect(details).toContainElement(screen.getByRole("button", { name: "Reload" }));
-    const toggle = screen.getByRole("button", { name: "on" });
+    const toggle = screen.getByRole("button", { name: "Turn brief off" });
     expect(details.contains(toggle)).toBe(false);
     expect(details.contains(screen.getByText("brief description"))).toBe(false);
     // The row on top says it can't run, too.
@@ -120,7 +120,7 @@ describe("Workflows card", () => {
     ));
     render(<WorkflowPanel />);
     expect(await screen.findByText("The workflow is on.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "on" }));
+    fireEvent.click(screen.getByRole("button", { name: "Turn brief off" }));
     expect(await screen.findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(screen.getByText("The workflow is on.")).toBeInTheDocument();
     const before = writes().length;
@@ -178,6 +178,21 @@ describe("Goal watches card", () => {
     expect(nextCronRun("0 8 * * *", "UTC", now)?.toISOString()).toBe("2026-12-10T08:00:00.000Z");
     expect(nextCronRun("*/15 * * * *", "UTC", now)?.toISOString()).toBe("2026-12-09T10:45:00.000Z");
     expect(nextCronRun("0 8 * * 1", "UTC", now)).toBeNull();
+    // Midnight is hour 0, not 24.
+    expect(nextCronRun("0 0 * * *", "UTC", now)?.toISOString()).toBe("2026-12-10T00:00:00.000Z");
+    // A step of 0 never fires.
+    expect(nextCronRun("*/0 * * * *", "UTC", now)).toBeNull();
+    expect(nextCronRun("0 */0 * * *", "UTC", now)).toBeNull();
+  });
+
+  it("names a web address by its host only, so no URL sits above Details", () => {
+    const now = new Date("2026-12-09T10:30:00Z");
+    const web = watch({ sources: [{ source_key: "primary", kind: "https_text", target: "https://example.org/updates.txt" }] });
+    const line = goalWatchLine(web as never, goals, now);
+    expect(line).toMatch(/^Ship the report, watching example\.org: next run /);
+    expect(line).not.toMatch(NO_JARGON);
+    expect(watchTargetLabel("http://example.org:8080/feed?x=1")).toBe("example.org:8080");
+    expect(watchTargetLabel("notes/plan.md")).toBe("notes/plan.md");
   });
 
   it("lists watches with their next run on top; New watch opens Details on the source field", async () => {
@@ -191,6 +206,21 @@ describe("Goal watches card", () => {
     vi.stubGlobal("fetch", routes({ "/api/goals/tree": goalTree, "/api/capabilities/source-watches": [watch({ last_error_code: "source_unreachable" })] }));
     const view = render(<SourceWatchPanel />);
     await revealsOnto(view, "The goal watch is blocked.", "Review Goal watches", () => document.getElementById("source-watch-record-w1")!);
+  });
+
+  it("Review selects the goal of a blocked watch that isn't the first goal, and lands on it", async () => {
+    const twoGoals = [...goalTree, { id: "goal-2", title: "Read the news", revision: 3, status: "active", children: [] }];
+    vi.stubGlobal("fetch", routes({
+      "/api/goals/tree": twoGoals,
+      "/api/capabilities/source-watches": [watch(), watch({ id: "w2", goal_id: "goal-2", last_error_code: "source_unreachable" })],
+    }));
+    const view = render(<SourceWatchPanel />);
+    expect(await screen.findByText("1 of 2 goal watches is blocked.")).toBeInTheDocument();
+    // The form starts on the first goal, so the blocked watch is not listed yet.
+    await waitFor(() => expect(document.getElementById("source-watch-record-w1")).not.toBeNull());
+    expect(document.getElementById("source-watch-record-w2")).toBeNull();
+    await revealsOnto(view, "1 of 2 goal watches is blocked.", "Review Goal watches", () => document.getElementById("source-watch-record-w2")!);
+    expect(document.getElementById("source-watch-record-w1")).toBeNull();
   });
 
   it("shows the last list when a later read fails, and Try again reads goals and watches again", async () => {
@@ -254,6 +284,23 @@ describe("Repo sandbox card", () => {
     expect(writes()).toHaveLength(0);
   });
 
+  it("holds Check sandbox while a read is already running", async () => {
+    let finish: (response: Response) => void = () => undefined;
+    const pending = () => new Promise<Response>((resolve) => { finish = resolve; });
+    let calls = 0;
+    vi.stubGlobal("fetch", routes({ "/api/settings/repo-sandbox": () => (calls++ === 0 ? ok(sandboxPayload) : pending()) }));
+    render(<RepoSandboxPanel />);
+    expect(await screen.findByText("Blocked: not verified yet.")).toBeInTheDocument();
+    const check = screen.getByRole("button", { name: "Check sandbox" });
+    await waitFor(() => expect(check).toBeEnabled());
+    fireEvent.click(check);
+    await waitFor(() => expect(check).toBeDisabled());
+    fireEvent.click(check);
+    expect(calls).toBe(2);
+    await act(async () => { finish(ok({ ...sandboxPayload, execution_ready: true, preparation_ready: true })); });
+    expect(await screen.findByText("Ready.")).toBeInTheDocument();
+  });
+
   it("keeps the last state seen when a refresh fails, and Try again reads again", async () => {
     vi.stubGlobal("fetch", routes({ "/api/settings/repo-sandbox": inTurn(() => ok(sandboxPayload), down, () => ok({ ...sandboxPayload, enabled: false })) }));
     render(<RepoSandboxPanel />);
@@ -313,6 +360,23 @@ describe("Agent network card", () => {
     await revealsOnto(view, "The saved list can't be read, so nothing is allowed.", "Review Agent network", () => screen.getByLabelText("Allow-list entry value"));
   });
 
+  it("a refused entry (422) leaves the card current; a server error marks it maybe out of date", async () => {
+    let answer = () => new Response(JSON.stringify({ detail: { code: "agent_network_allowlist_invalid", message: "port 8004 is Seraph's own" } }), { status: 422 });
+    vi.stubGlobal("fetch", routes({ "/api/settings/agent-network-allowlist": allowList([TCP]) }, (_url, init) => (init.method === "PUT" ? answer() : undefined)));
+    render(<AgentNetworkAllowListPanel />);
+    expect(await screen.findByText("1 local service allowed.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Allow-list entry value"), { target: { value: "8004" } });
+    const add = screen.getByRole("button", { name: "Add" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not saved: port 8004 is Seraph's own");
+    expect(screen.queryByText(CARD_MAYBE_STALE)).not.toBeInTheDocument();
+    answer = down;
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    expect(await screen.findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+  });
+
   it("Try again reads again after a failed read, and sends nothing", async () => {
     vi.stubGlobal("fetch", routes({ "/api/settings/agent-network-allowlist": inTurn(down, () => ok(allowList([TCP]))) }));
     render(<AgentNetworkAllowListPanel />);
@@ -360,6 +424,9 @@ describe("Background jobs card", () => {
     const details = await revealsOnto(view, "1 job is blocked.", "Review Background jobs", () => screen.getByText(/blocked: cordis host unavailable/));
     expect(details.contains(screen.getByLabelText("Background inference: daily briefing"))).toBe(false);
     expect(details).toContainElement(screen.getByText(/fix: Start the Cordis runtime\./));
+    // The job's name is on top once; under Details it is "About …", not the same words again.
+    expect(details.contains(screen.getByText("daily briefing"))).toBe(false);
+    expect(details).toContainElement(screen.getByText("About daily briefing"));
   });
 
   it("Review opens Details on the confirm tick when the saved choices can't be read", async () => {
@@ -493,6 +560,38 @@ describe("Reports card", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again for Reports" }));
     expect(await screen.findByText("On. Every day at 21:00.")).toBeInTheDocument();
     expect(writes()).toEqual([]);
+  });
+});
+
+describe("Screenshot folder and Reports after a partial read", () => {
+  it("keep the last full settings, in amber, when a later read reaches only the screen-analysis fallback", async () => {
+    let full = true;
+    vi.stubGlobal("fetch", vi.fn((input: unknown) => {
+      const url = String(input);
+      if (url.endsWith("/api/settings/artifact-storage")) return full ? Promise.resolve(ok(storage({}))) : Promise.reject(new Error("offline"));
+      if (url.endsWith("/api/settings/screen-analysis")) return Promise.resolve(ok({ enabled: true, provider: "openrouter", model: "m" }));
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    }));
+    const latest: { current: ArtifactStorageState | null } = { current: null };
+    render(
+      <ArtifactStorageScope>{(value) => {
+        latest.current = value;
+        return <><ScreenshotFolderPanel storage={value} /><ReportDeliveryPanel storage={value} /></>;
+      }}</ArtifactStorageScope>,
+    );
+    expect(await screen.findByText("On. 15 images, 3 waiting for analysis.")).toBeInTheDocument();
+    expect(screen.getByText("On. Every day at 21:00.")).toBeInTheDocument();
+    full = false;
+    await act(async () => { await latest.current!.fetchSettings(); });
+    // Both cards keep the last state seen, in amber, with Try again.
+    expect(screen.getAllByText(CARD_LAST_SEEN)).toHaveLength(2);
+    expect(screen.getByText("On. 15 images, 3 waiting for analysis.")).toBeInTheDocument();
+    expect(screen.getAllByText("/Users/test/Pictures/Screenshots").length).toBeGreaterThan(0);
+    expect(screen.getByText("On. Every day at 21:00.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the report settings.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the folder details right now.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again for Screenshot folder" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again for Reports" })).toBeInTheDocument();
   });
 });
 

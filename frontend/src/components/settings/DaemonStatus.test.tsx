@@ -110,6 +110,9 @@ describe("DaemonStatus", () => {
     expect(screen.getByText(/via desktop notification/)).toBeInTheDocument();
     expect(screen.queryByText(/via native notification/)).not.toBeInTheDocument();
     expect(screen.getByText("Recent guardian continuity")).toBeInTheDocument();
+    // The continuity surface uses the same desktop wording.
+    expect(screen.getAllByText("desktop notification").length).toBeGreaterThan(0);
+    expect(screen.queryByText("native notification")).not.toBeInTheDocument();
     expect(screen.getByText("Desktop fallback is active.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
   });

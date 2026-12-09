@@ -252,12 +252,28 @@ export function markLastSeen<T extends CardState>(card: T): T {
   return { ...card, tone: card.tone === "bad" ? "bad" : "warn", detail: CARD_LAST_SEEN, action: "Try again", reveal: undefined, retry: true };
 }
 
-/** The card's one button: Try again re-reads; any other only opens Details and steps aside. */
-export function cardButton(card: CardState, details: CardDetails, onRetry: () => void): ReactNode {
+/**
+ * The card's one button: Try again re-reads; any other only opens Details and
+ * steps aside. `disabled` holds it while the panel is already reading or
+ * saving, so a late read can't land after a save. `beforeReveal` lets the panel
+ * change what Details shows (a view change, never a save) before it opens.
+ */
+export function cardButton(
+  card: CardState,
+  details: CardDetails,
+  onRetry: () => void,
+  options: { disabled?: boolean; beforeReveal?: () => void } = {},
+): ReactNode {
   if (!card.action) return null;
-  if (card.retry) return <button type="button" className={settingsActionClass} onClick={onRetry}>{card.action}</button>;
+  if (card.retry) {
+    return <button type="button" className={settingsActionClass} disabled={options.disabled} onClick={onRetry}>{card.action}</button>;
+  }
   if (details.open) return null;
-  return <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.reveal)}>{card.action}</button>;
+  const reveal = () => {
+    options.beforeReveal?.();
+    details.reveal(card.reveal);
+  };
+  return <button type="button" className={settingsActionClass} disabled={options.disabled} onClick={reveal}>{card.action}</button>;
 }
 
 /**

@@ -32,11 +32,26 @@ function flattenGoals(goals: GoalInfo[]): SourceWatchFormGoal[] {
 }
 
 
+/**
+ * What a watch watches, for the card line: a web address shows only its host
+ * ("example.org"), so no URL sits above Details; a file path stays as it is.
+ * The full target stays under Details.
+ */
+export function watchTargetLabel(target: string): string {
+  if (!/^https?:\/\//i.test(target.trim())) return target;
+  try {
+    return new URL(target.trim()).host || "a web address";
+  } catch {
+    return "a web address";
+  }
+}
+
 /** One watch on the card: its goal and when it runs next, in plain words. */
 export function goalWatchLine(watch: SourceWatchRecord, goals: SourceWatchFormGoal[], now: Date): string {
   // Two watches on one goal differ by what they watch, so name the source too.
   const title = goals.find((item) => item.id === watch.goal_id)?.title ?? "A goal";
-  const target = watch.sources?.length === 1 ? watch.sources[0].target : undefined;
+  const source = watch.sources?.length === 1 ? watch.sources[0].target : undefined;
+  const target = source ? watchTargetLabel(source) : undefined;
   const goal = target ? `${title}, watching ${target}` : title;
   if (sourceWatchBlocked(watch)) return `${goal}: blocked.`;
   if (watch.schedule?.enabled === false) {
@@ -54,7 +69,10 @@ export function goalWatchLine(watch: SourceWatchRecord, goals: SourceWatchFormGo
   return `${goal}: next run ${when}.`;
 }
 
-type GoalWatchesCard = CardState<"checking" | "unreadable" | "no-goals" | "none" | "blocked" | "on">;
+type GoalWatchesCard = CardState<"checking" | "unreadable" | "no-goals" | "none" | "blocked" | "on"> & {
+  /** The goal whose watch Review lands on; the form lists one goal's watches at a time. */
+  goalId?: string;
+};
 
 export interface GoalWatchesRead {
   goals: SourceWatchFormGoal[];
@@ -98,6 +116,7 @@ function watchListCard(watches: SourceWatchRecord[]): GoalWatchesCard {
       detail: "The reason is under Details.",
       action: "Review",
       reveal: sourceWatchRecordId(blocked[0].id),
+      goalId: blocked[0].goal_id,
     };
   }
   return {
@@ -118,6 +137,13 @@ export function SourceWatchPanel() {
   const [status, setStatus] = useState<string | null>(null);
   const [watchState, setWatchState] = useState<SourceWatchListState>({ watches: [], loaded: false, failed: false });
   const [reloadSignal, setReloadSignal] = useState(0);
+  const [selectGoal, setSelectGoal] = useState<{ goalId: string; signal: number } | null>(null);
+  // Next runs move on with the clock: work them out again each minute.
+  const [minuteTick, setMinuteTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setMinuteTick((value) => value + 1), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const loadGoals = useCallback(async () => {
     try {
@@ -154,11 +180,18 @@ export function SourceWatchPanel() {
 
   const read: GoalWatchesRead = { goals, goalsLoaded, goalsFailed, watches: watchState };
   const card = goalWatchesCard(read);
-  // Next runs are worked out once per list, not on every render.
+  // Next runs are worked out when the list changes and once a minute, not on every render.
   const lines = useMemo(() => {
     const now = new Date();
     return watchState.watches.map((watch) => ({ id: watch.id, text: goalWatchLine(watch, goals, now) }));
-  }, [watchState.watches, goals]);
+    // minuteTick only says a minute has passed, so `now` is read again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchState.watches, goals, minuteTick]);
+  // Review on a blocked watch first selects its goal, so its record is listed under Details.
+  const blockedGoalId = card.goalId;
+  const beforeReveal = blockedGoalId
+    ? () => setSelectGoal((current) => ({ goalId: blockedGoalId, signal: (current?.signal ?? 0) + 1 }))
+    : undefined;
   const body = watchState.loaded && lines.length > 0 ? (
     <ul className="flex flex-col gap-0.5 px-1 text-[10px] text-retro-text/80" aria-label="Goal watches">
       {lines.map((line) => <li key={line.id}>{line.text}</li>)}
@@ -171,7 +204,7 @@ export function SourceWatchPanel() {
       status={card.status}
       tone={card.tone}
       detail={card.detail}
-      action={cardButton(card, details, tryAgain)}
+      action={cardButton(card, details, tryAgain, { beforeReveal })}
       details={details}
       body={body}
     >
@@ -181,7 +214,7 @@ export function SourceWatchPanel() {
         </div>
         {status ? <div className="text-[9px] text-retro-highlight mb-1" role="status">{status}</div> : null}
         {goals.length > 0 ? (
-          <SourceWatchForm goal={null} goalOptions={goals} onWatchesChange={setWatchState} reloadSignal={reloadSignal} />
+          <SourceWatchForm goal={null} goalOptions={goals} onWatchesChange={setWatchState} reloadSignal={reloadSignal} selectGoal={selectGoal} />
         ) : (
           <div className="text-[9px] text-retro-text/30">No goal revisions are available for a source watch.</div>
         )}

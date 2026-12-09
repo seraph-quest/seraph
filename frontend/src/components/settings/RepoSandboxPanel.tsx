@@ -559,7 +559,7 @@ export function RepoSandboxPanel() {
 
   return (
     <AccountCard label="Repo sandbox" status={card.status} tone={card.tone} detail={card.detail}
-      action={cardButton(card, details, () => void load())} details={details}>
+      action={cardButton(card, details, () => void load(), { disabled: loading || saving })} details={details}>
     <section className="px-1" aria-label="Repository sandbox settings">
       <div className="text-[9px] text-retro-text/60 mb-3">Choose the server-owned executor for approved repository repairs. Selection never starts Docker, changes host limits, or grants a job permission to run.</div>
       <div className="grid gap-2">

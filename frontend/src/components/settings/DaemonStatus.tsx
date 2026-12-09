@@ -100,7 +100,9 @@ interface ContinuitySnapshot {
 
 function formatSurfaceLabel(value: string): string {
   // The settings card calls the macOS helper "Desktop", so its notifications
-  // are desktop notifications here too.
+  // are desktop notifications everywhere in this panel: route status and
+  // transport, and the continuity surface of recent guardian items. Summaries
+  // the backend writes ("falling back to native notification") are shown as sent.
   if (value === "native_notification") return "desktop notification";
   return value.replace(/_/g, " ");
 }

@@ -65,6 +65,12 @@ export interface SourceWatchFormProps {
   onWatchesChange?: (state: SourceWatchListState) => void;
   /** Bump to read the watches again. */
   reloadSignal?: number;
+  /**
+   * Select this goal, so its watches are the ones listed. A new `signal`
+   * selects it again even if the operator picked another goal since. It only
+   * changes the view; it saves nothing.
+   */
+  selectGoal?: { goalId: string; signal: number } | null;
 }
 
 /** DOM id of a watch's record, so a card button can land on it. */
@@ -96,7 +102,6 @@ function localParts(value: Date, timezone: string): Record<string, number> {
     return Object.fromEntries(
       new Intl.DateTimeFormat("en-US", {
         timeZone: timezone,
-        hour12: false,
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
@@ -154,11 +159,13 @@ export function nextCronRun(cron: string, timezone: string, now: Date): Date | n
   const minute = fixed(minuteField, 59);
   const hourStep = step(hourField);
   const hour = fixed(hourField, 23);
+  // A step of 0 ("*/0") never fires.
+  if ((minuteStep !== undefined && Number(minuteStep) === 0) || (hourStep !== undefined && Number(hourStep) === 0)) return null;
   if ((minuteStep === undefined && minute === null) || (hourField !== "*" && hourStep === undefined && hour === null)) return null;
   if (minuteStep !== undefined && hourField !== "*") return null;
   let formatter: Intl.DateTimeFormat;
   try {
-    formatter = new Intl.DateTimeFormat("en-US", { timeZone: timezone, hour12: false, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    formatter = new Intl.DateTimeFormat("en-US", { timeZone: timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   } catch {
     return null;
   }
@@ -193,7 +200,7 @@ function detailFromPayload(payload: unknown): string {
   return "request failed";
 }
 
-export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesChange, reloadSignal = 0 }: SourceWatchFormProps) {
+export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesChange, reloadSignal = 0, selectGoal = null }: SourceWatchFormProps) {
   const [watches, setWatches] = useState<SourceWatchRecord[]>([]);
   const [watchesLoaded, setWatchesLoaded] = useState(false);
   const [watchesFailed, setWatchesFailed] = useState(false);
@@ -210,6 +217,15 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesC
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  // Applied while rendering, not in an effect, so the chosen goal's watches are
+  // in the same commit and a caller's focus can land on one of them.
+  const [selectGoalSeen, setSelectGoalSeen] = useState<number | null>(null);
+  if (selectGoal && selectGoal.signal !== selectGoalSeen) {
+    setSelectGoalSeen(selectGoal.signal);
+    if (goalOptions?.some((option) => option.id === selectGoal.goalId) || goal?.id === selectGoal.goalId) {
+      setSelectedGoalId(selectGoal.goalId);
+    }
+  }
 
   const loadWatches = useCallback(async () => {
     try {

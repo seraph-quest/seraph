@@ -187,27 +187,34 @@ export function AgentNetworkAllowListPanel() {
     setSaving(true);
     setError(null);
     setSaveFailed(false);
+    // Only a save that may have half-happened (no answer, a server error, or an
+    // answer Seraph can't read) leaves the card maybe out of date. A refused
+    // entry (422, or any other 4xx) changed nothing, so the card stays current.
+    let unknownOutcome = true;
     try {
       const response = await apiFetch(API_URL + ENDPOINT, {
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ entries }),
         signal: AbortSignal.timeout(30_000),
       });
+      unknownOutcome = response.status >= 500;
       if (response.status === 422) {
         const detail = recordOf(recordOf(await response.json())?.detail);
         throw new Error(typeof detail?.message === "string" ? "Not saved: " + detail.message + "."
           : "Not saved: an entry is not allowed.");
       }
       if (!response.ok) throw new Error("Not saved (" + response.status + "); refresh before retrying.");
+      unknownOutcome = true;
       const next = normalizeAgentNetworkAllowList(await response.json());
       if (!next) throw new Error("Saved; refresh to verify the current state.");
+      unknownOutcome = false;
       if (!mounted.current) return;
       setStatus(next);
       setValue("");
     } catch (failure) {
       if (mounted.current) {
         setError(failure instanceof Error ? failure.message : "Not saved.");
-        setSaveFailed(true);
+        setSaveFailed(unknownOutcome);
       }
     } finally {
       if (mounted.current) setSaving(false);

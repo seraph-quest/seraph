@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
@@ -59,6 +59,18 @@ export const ADD_SERVER_FIELD_ID = "mcp-add-server-name";
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const itemKey = (item: CatalogItem) => item.catalog_id ?? item.name;
+/**
+ * Plain words for why the catalog holds an extension pack back. The catalog
+ * sends "ready" or "degraded" today; anything else reads as its words.
+ */
+const CATALOG_STATUS_WORDS: Record<string, string> = {
+  degraded: "the catalog found problems with it",
+};
+export function catalogStatusWords(status: string | undefined): string {
+  if (!status) return "the catalog doesn't say why";
+  return CATALOG_STATUS_WORDS[status] ?? `the catalog marks it ${status.replace(/_/g, " ")}`;
+}
+
 /** An extension pack the catalog marks as not ready can't be installed. */
 const installable = (item: CatalogItem) => item.type !== "extension_pack" || item.status === undefined || item.status === "ready";
 
@@ -298,6 +310,8 @@ function SkillsCardView({ read, refresh }: { read: Read<SkillInfo[]>; refresh: (
           </div>
           <button
             onClick={() => void handleToggle(skill.name, !skill.enabled)}
+            aria-label={`Turn ${skill.name} ${skill.enabled ? "off" : "on"}`}
+            aria-pressed={skill.enabled}
             className={`text-[9px] px-0.5 ${skill.enabled ? "text-green-400 hover:text-red-400" : "text-retro-text/40 hover:text-green-400"}`}
           >
             {skill.enabled ? "on" : "off"}
@@ -394,6 +408,7 @@ function FindMoreCardView({ read, refresh, afterInstall }: {
               <button
                 onClick={() => void handleInstall(item)}
                 disabled={installing === key}
+                aria-label={`${installLabel === "update" ? "Update" : "Install"} ${item.name}`}
                 className="text-[9px] text-retro-highlight hover:text-retro-text px-0.5 disabled:text-retro-text/20"
               >
                 {installing === key ? "..." : installLabel}
@@ -426,7 +441,7 @@ function FindMoreCardView({ read, refresh, afterInstall }: {
               {item.requires_tools.length > 0 ? item.requires_tools.join(", ") : "no tools"}
               {item.type === "extension_pack" && item.contribution_types?.length ? ` · adds: ${item.contribution_types.join(", ")}` : null}
               {!item.installed && !installable(item) && (
-                <div className="text-amber-300/70">{`Can't be installed: the catalog marks it ${item.status}.`}</div>
+                <div className="text-amber-300/70">{`Can't be installed: ${catalogStatusWords(item.status)}.`}</div>
               )}
             </div>
           );
@@ -457,9 +472,15 @@ function serverLine(server: McpServer): string | null {
 
 function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () => Promise<void> }) {
   const details = useCardDetails();
+  // A test's answer, shown for a few seconds; it never marks the card, since
+  // the row and the card's "can't connect" line already say when a server fails.
   const [testResult, setTestResult] = useState<string | null>(null);
+  // Why the latest switch or remove did not go through. It stays until the next one.
+  const [message, setMessage] = useState<string | null>(null);
   const [configuring, setConfiguring] = useState<string | null>(null);
   const [actionFailed, setActionFailed] = useState(false);
+  const testTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (testTimer.current !== null) window.clearTimeout(testTimer.current); }, []);
 
   const afterChange = () => {
     void refresh();
@@ -468,6 +489,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
 
   const handleToggle = async (name: string, enabled: boolean) => {
     setActionFailed(false);
+    setMessage(null);
     try {
       const response = await apiFetch(`${API_URL}/api/mcp/servers/${name}`, {
         method: "PUT",
@@ -476,47 +498,47 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
       });
       if (!response.ok) {
         setActionFailed(true);
-        setTestResult(`Couldn't turn ${name} ${enabled ? "on" : "off"}.`);
+        setMessage(`Couldn't turn ${name} ${enabled ? "on" : "off"}.`);
       }
       afterChange();
     } catch {
       setActionFailed(true);
-      setTestResult(`Couldn't turn ${name} ${enabled ? "on" : "off"}.`);
+      setMessage(`Couldn't turn ${name} ${enabled ? "on" : "off"}.`);
     }
   };
 
   const handleRemove = async (name: string) => {
     setActionFailed(false);
+    setMessage(null);
     try {
       const response = await apiFetch(`${API_URL}/api/mcp/servers/${name}`, { method: "DELETE" });
       if (!response.ok) {
         setActionFailed(true);
-        setTestResult(`Couldn't remove ${name}.`);
+        setMessage(`Couldn't remove ${name}.`);
       }
       afterChange();
     } catch {
       setActionFailed(true);
-      setTestResult(`Couldn't remove ${name}.`);
+      setMessage(`Couldn't remove ${name}.`);
     }
   };
 
   const handleTest = async (name: string) => {
-    setActionFailed(false);
+    if (testTimer.current !== null) window.clearTimeout(testTimer.current);
+    testTimer.current = null;
     setTestResult(`Testing ${name}...`);
+    let result: string;
     try {
       const response = await apiFetch(`${API_URL}/api/mcp/servers/${name}/test`, { method: "POST" });
       const payload = await response.json();
-      if (response.ok) {
-        setTestResult(`${name}: OK — ${payload.tool_count} tools`);
-      } else {
-        setActionFailed(true);
-        setTestResult(`${name}: ${detailText(payload) ?? "the test failed"}`);
-      }
+      result = response.ok
+        ? `${name}: OK — ${payload.tool_count} tools`
+        : `${name}: ${detailText(payload) ?? "the test failed"}`;
     } catch {
-      setActionFailed(true);
-      setTestResult(`${name}: connection failed`);
+      result = `${name}: connection failed`;
     }
-    setTimeout(() => setTestResult(null), 5000);
+    setTestResult(result);
+    testTimer.current = window.setTimeout(() => { testTimer.current = null; setTestResult(null); }, 5000);
   };
 
   const card = mcpCard(read.value, read.loaded, read.failed, actionFailed);
@@ -538,6 +560,8 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
             </div>
             <button
               onClick={() => void handleToggle(server.name, !server.enabled)}
+              aria-label={`Turn ${server.name} ${server.enabled ? "off" : "on"}`}
+              aria-pressed={server.enabled}
               className={`text-[9px] px-0.5 ${!server.enabled ? "text-retro-text/40 hover:text-green-400" : server.status === "connected" ? "text-green-400 hover:text-red-400" : server.status === "auth_required" ? "text-yellow-400 hover:text-red-400" : server.status === "error" ? "text-red-400 hover:text-red-400" : "text-retro-text/40 hover:text-red-400"}`}
             >
               {server.enabled ? "on" : "off"}
@@ -577,6 +601,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
                       onClick={() => setConfiguring(server.name)}
                       className="text-[9px] text-yellow-400 hover:text-retro-highlight px-0.5"
                       title="Set the server's token"
+                      aria-label={`Set token for ${server.name}`}
                     >
                       {server.status === "auth_required" ? "setup" : "key"}
                     </button>
@@ -585,6 +610,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
                     onClick={() => void handleTest(server.name)}
                     className="text-[9px] text-retro-text/40 hover:text-retro-highlight px-0.5"
                     title="Test connection"
+                    aria-label={`Test ${server.name}`}
                   >
                     test
                   </button>
@@ -604,6 +630,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
             ))}
           </div>
         )}
+        {message && <div className="text-[9px] text-retro-highlight px-1">{message}</div>}
         {testResult && <div className="text-[9px] text-retro-highlight px-1">{testResult}</div>}
         <AddServerForm
           onAdd={() => { setActionFailed(false); afterChange(); }}

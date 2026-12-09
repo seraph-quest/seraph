@@ -3963,7 +3963,7 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 Settings has six tabs and always opens on **Model**. The panels moved from the
 earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
 above each panel it absorbed, except where the panel already shows that name
-(General, Skills, Discover, MCP, and every Accounts and Automation card).
+(General, and every Accounts, Automation and Extensions card).
 
 | Tab | Holds (old tab) |
 | --- | --- |
@@ -4018,7 +4018,7 @@ state that applies wins:
 | Card | On top | States, in order (button in bold) | Under Details |
 | --- | --- | --- | --- |
 | Workflows | Each workflow's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No workflows yet · N workflows can't run right now (**Review**, which lands on the first one's entry) · all off · N of M on, or all on | Step count, risk, approval, tools and skills, what is missing, the draft button, Reload |
-| Goal watches | Each watch's goal, what it watches, and its next run (worked out from its schedule in its own time zone), or paused, runs only when you start it, or blocked | Checking · can't read your goals or the watches (**Try again**, which reads both) · No goals to watch yet · No goal watches yet (**New watch**) · the watch is blocked, or N of M are blocked (**Review**, which lands on the blocked watch when its goal is selected) · N goal watches (**New watch**) | The goal picker and new-watch form, legacy 15-minute schedules, each watch's record and its run, approve, cancel, recover and correction buttons, Refresh watches, Refresh goal labels |
+| Goal watches | Each watch's goal, what it watches (only the host for a web address), and its next run (worked out from its schedule in its own time zone), or paused, runs only when you start it, or blocked | Checking · can't read your goals or the watches (**Try again**, which reads both) · No goals to watch yet · No goal watches yet (**New watch**) · the watch is blocked, or N of M are blocked (**Review**, which selects the blocked watch's goal and lands on that watch) · N goal watches (**New watch**) | The goal picker and new-watch form, legacy 15-minute schedules, each watch's record and its run, approve, cancel, recover and correction buttons, Refresh watches, Refresh goal labels |
 | Repo sandbox | Status only | Checking · can't read (**Try again**) · Off · Ready (Docker), or Ready with each job asking for your OK (local runner) · Blocked: not verified yet (**Check sandbox**, which reads the status again) | Backend and profile selectors, the boundary and posture text, save selectors, refresh status |
 | Agent network | Status only | Checking · can't read (**Try again**) · the saved list can't be read, so nothing is allowed (**Review**, on the add field) · Nothing allowed (the default) · N allowed but not in effect, or some not in effect (**Review**, on the reason) · N local services allowed | The list with Remove, the add form, the approvals note, always-refused ports |
 | Screenshot folder | Status, and the folder path as the second line | Checking · can't read (**Try again**) · can't read the folder details (**Try again**) · No folder chosen, or Seraph can't read this folder (**Choose folder**, which lands on the folder picker; none while the path is locked by the environment) · Automatic scanning is off · On, with image and waiting counts | Folder field, Choose and Save, analysis switch, provider, the counter rows, inspect address, Scan folder, Clear stale |
@@ -4029,9 +4029,11 @@ A switch on top saves exactly as it did before; a card button never saves,
 runs, toggles or gives consent. Choosing a folder, adding a watch and
 replacing unreadable job choices all stay under Details. When a read fails
 after an earlier one succeeded, an Automation card keeps its last line, turns
-amber, says it shows the last state seen and offers **Try again**; when a
-switch, save or report action fails, it turns amber and says it may be out of
-date. A Settings deep link to an Automation card (for example
+amber, says it shows the last state seen and offers **Try again**; Screenshot
+folder and Reports do the same when a later read reaches only the
+screen-analysis fallback. When a switch, save or report action fails, a card
+turns amber and says it may be out of date; an Agent network entry the server
+refuses is not such a failure, since nothing changed. A Settings deep link to an Automation card (for example
 `openSettingsSection("guardian")`) opens its Details.
 
 The Extensions tab uses the same card (#1280, design section 3), from
@@ -4049,9 +4051,13 @@ from a pure function over the tab's own reads (`skillsCard`, `findMoreCard`,
 field; **Save server** in the form is what adds the server. Install stays a
 per-row button, and the on/off switches save exactly as before. When a read
 fails after an earlier one succeeded, an Extensions card keeps its last line,
-turns amber and offers **Try again**; when a switch, reload, install, add,
-test or remove fails, it turns amber and says it may be out of date, with the
-reason under Details. The tab mounts only while it is shown, so the skills,
+turns amber and offers **Try again**; when a switch, reload, install, add or
+remove fails, it turns amber and says it may be out of date, with the reason
+under Details until the next such action. A failed MCP test does not mark the
+card: its answer shows under Details for a few seconds, and the server's row
+and the card's "can't connect" line already say when a server fails. Each
+on/off switch, install, update, test, token and draft button is named for its
+item for screen readers ("Turn research off", "Install notes", "Test files"). The tab mounts only while it is shown, so the skills,
 catalog and MCP reads (and the five-second MCP poll) start only then. A deep
 link to `skills`, `discover` or `mcp` opens that card's Details.
 

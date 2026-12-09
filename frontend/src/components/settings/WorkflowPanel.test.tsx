@@ -53,7 +53,7 @@ describe("WorkflowPanel", () => {
     render(<WorkflowPanel />);
 
     await waitFor(() => expect(screen.getByText("web-brief-to-file")).toBeInTheDocument());
-    expect(screen.queryByRole("button", { name: "draft" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Draft web-brief-to-file" })).not.toBeInTheDocument();
     expect(screen.getByText(/unavailable now/i)).toBeInTheDocument();
     expect(screen.getByText(/missing tools: write_file/i)).toBeInTheDocument();
   });
@@ -89,6 +89,6 @@ describe("WorkflowPanel", () => {
     render(<WorkflowPanel />);
 
     await waitFor(() => expect(screen.getByText("goal-snapshot-to-file")).toBeInTheDocument());
-    expect(screen.getByRole("button", { name: "draft" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Draft goal-snapshot-to-file" })).toBeInTheDocument();
   });
 });

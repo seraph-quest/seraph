@@ -5,7 +5,7 @@ import { SettingsPanel } from "../SettingsPanel";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
 import { useChatStore } from "../../stores/chatStore";
 import {
-  ADD_SERVER_FIELD_ID, ExtensionsTab, findMoreCard, findMoreDetailsId, mcpCard, mcpDetailsId, mcpSetupId, skillsCard,
+  ADD_SERVER_FIELD_ID, catalogStatusWords, ExtensionsTab, findMoreCard, findMoreDetailsId, mcpCard, mcpDetailsId, mcpSetupId, skillsCard,
   type CatalogItem, type McpServer, type SkillInfo,
 } from "./ExtensionsCards";
 import { CARD_LAST_SEEN, CARD_MAYBE_STALE, SettingsAnchorTargetContext } from "./settingsLayout";
@@ -114,7 +114,7 @@ describe("Skills card", () => {
     const details = detailsOf("Skills");
     expect(details.open).toBe(false);
     expect(details.contains(within(card("Skills")).getByText("research description"))).toBe(false);
-    expect(details.contains(within(card("Skills")).getByRole("button", { name: "on" }))).toBe(false);
+    expect(details.contains(within(card("Skills")).getByRole("button", { name: "Turn research off" }))).toBe(false);
     expect(details).toContainElement(within(card("Skills")).getByText(/needs: web_search/));
     expect(details).toContainElement(within(card("Skills")).getByRole("button", { name: "Reload skills" }));
     // Nothing needs doing, so there is no card button.
@@ -129,7 +129,7 @@ describe("Skills card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("Skills")).findByText("1 skill, 1 on.")).toBeInTheDocument();
-    fireEvent.click(within(card("Skills")).getByRole("button", { name: "on" }));
+    fireEvent.click(within(card("Skills")).getByRole("button", { name: "Turn research off" }));
     expect(await within(card("Skills")).findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(within(card("Skills")).getByText("1 skill, 1 on.")).toBeInTheDocument();
     const before = writes().length;
@@ -143,7 +143,7 @@ describe("Skills card", () => {
     vi.stubGlobal("fetch", routes({ ...empty, "/api/skills": { skills: [skill("research")] } }, (url) => (url.endsWith("/api/skills/research") ? down() : undefined)));
     render(<ExtensionsTab />);
     expect(await within(card("Skills")).findByText("1 skill, 1 on.")).toBeInTheDocument();
-    fireEvent.click(within(card("Skills")).getByRole("button", { name: "on" }));
+    fireEvent.click(within(card("Skills")).getByRole("button", { name: "Turn research off" }));
     expect(await within(card("Skills")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
     expect(within(card("Skills")).getByText("Couldn't turn research off.")).toBeInTheDocument();
   });
@@ -187,16 +187,22 @@ describe("Find more card", () => {
     render(<ExtensionsTab />);
     expect(await within(card("Find more")).findByText("1 extension, 0 installed.")).toBeInTheDocument();
     const details = detailsOf("Find more");
-    expect(details.contains(within(card("Find more")).getByRole("button", { name: "install" }))).toBe(false);
+    expect(details.contains(within(card("Find more")).getByRole("button", { name: "Install notes" }))).toBe(false);
     expect(details.contains(within(card("Find more")).getByText("notes description"))).toBe(false);
     expect(details).toContainElement(within(card("Find more")).getByText(/needs: read_file/));
   });
 
+  it("says in plain words why the catalog holds one back", () => {
+    expect(catalogStatusWords("degraded")).toBe("the catalog found problems with it");
+    expect(catalogStatusWords("not_ready")).toBe("the catalog marks it not ready");
+    expect(catalogStatusWords(undefined)).toBe("the catalog doesn't say why");
+  });
+
   it("Review opens Details on the one that can't be installed", async () => {
-    vi.stubGlobal("fetch", routes({ ...empty, "/api/catalog": { items: [item("pack", { catalog_id: "pack:p", type: "extension_pack", status: "invalid" })] } }));
+    vi.stubGlobal("fetch", routes({ ...empty, "/api/catalog": { items: [item("pack", { catalog_id: "pack:p", type: "extension_pack", status: "degraded" })] } }));
     render(<ExtensionsTab />);
     const details = await revealsOnto("Find more", "1 extension, 0 installed.", "Review Find more", () => document.getElementById(findMoreDetailsId("pack:p"))!);
-    expect(details).toContainElement(within(card("Find more")).getByText(/Can't be installed/));
+    expect(details).toContainElement(within(card("Find more")).getByText("Can't be installed: the catalog found problems with it."));
   });
 
   it("installs from the row, reads skills and servers again, and marks a failed install", async () => {
@@ -205,11 +211,11 @@ describe("Find more card", () => {
     render(<ExtensionsTab />);
     expect(await within(card("Find more")).findByText("1 extension, 0 installed.")).toBeInTheDocument();
     const skillReads = reads("/api/skills");
-    fireEvent.click(within(card("Find more")).getByRole("button", { name: "install" }));
+    fireEvent.click(within(card("Find more")).getByRole("button", { name: "Install notes" }));
     await waitFor(() => expect(reads("/api/skills")).toBe(skillReads + 1));
     expect(writes().map(([input]) => String(input))).toEqual([expect.stringContaining("/api/catalog/install/skill%3Anotes")]);
     fail = true;
-    const button = within(card("Find more")).getByRole("button", { name: "install" });
+    const button = within(card("Find more")).getByRole("button", { name: "Install notes" });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     expect(await within(card("Find more")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
@@ -223,7 +229,7 @@ describe("Find more card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("Find more")).findByText("1 extension, 0 installed.")).toBeInTheDocument();
-    fireEvent.click(within(card("Find more")).getByRole("button", { name: "install" }));
+    fireEvent.click(within(card("Find more")).getByRole("button", { name: "Install notes" }));
     expect(await within(card("Find more")).findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(within(card("Find more")).getByText("1 extension, 0 installed.")).toBeInTheDocument();
     const before = writes().length;
@@ -254,7 +260,7 @@ describe("MCP servers card", () => {
     checkWording(state);
   });
 
-  it("keeps the last list when a later read fails, and marks a test, switch or remove that did not go through", () => {
+  it("keeps the last list when a later read fails, and marks a switch or remove that did not go through", () => {
     expect(mcpCard([server("a")], true, true)).toMatchObject({ status: "1 server, 1 connected.", tone: "warn", detail: CARD_LAST_SEEN, action: "Try again", retry: true });
     expect(mcpCard([server("a")], true, false, true)).toMatchObject({ status: "1 server, 1 connected.", tone: "warn", detail: CARD_MAYBE_STALE, action: "Add server" });
   });
@@ -290,24 +296,44 @@ describe("MCP servers card", () => {
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
     const details = detailsOf("MCP servers");
-    expect(details.contains(within(card("MCP servers")).getByRole("button", { name: "on" }))).toBe(false);
-    for (const name of ["test", "key", "Remove files"]) {
+    expect(details.contains(within(card("MCP servers")).getByRole("button", { name: "Turn files off" }))).toBe(false);
+    for (const name of ["Test files", "Set token for files", "Remove files"]) {
       expect(details).toContainElement(within(card("MCP servers")).getByRole("button", { name }));
     }
     const url = within(card("MCP servers")).getByText(/host\.docker\.internal/);
     expect(details).toContainElement(url);
   });
 
-  it("marks the card when a test fails, and keeps the reason under Details", async () => {
+  it("a failed test shows its reason under Details but does not mark the card", async () => {
     vi.stubGlobal("fetch", routes(
       { ...empty, "/api/mcp/servers": { servers: [server("files")] } },
       (url) => (url.endsWith("/api/mcp/servers/files/test") ? new Response(JSON.stringify({ detail: "Server did not answer" }), { status: 502 }) : undefined),
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "test" }));
-    expect(await within(card("MCP servers")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Test files" }));
+    expect(await within(card("MCP servers")).findByText("files: Server did not answer")).toBeInTheDocument();
     expect(detailsOf("MCP servers")).toContainElement(within(card("MCP servers")).getByText("files: Server did not answer"));
+    // The test's answer goes away on its own; the card must not stay amber after it.
+    expect(within(card("MCP servers")).queryByText(CARD_MAYBE_STALE)).not.toBeInTheDocument();
+    expect(within(card("MCP servers")).getByText("1 server, 1 connected.")).toBeInTheDocument();
+  });
+
+  it("keeps why a switch failed apart from a later test's answer", async () => {
+    vi.stubGlobal("fetch", routes(
+      { ...empty, "/api/mcp/servers": { servers: [server("files")] } },
+      (url, init) => (url.endsWith("/api/mcp/servers/files/test") ? ok({ status: "ok", tool_count: 3 }) : init.method === "PUT" ? down() : undefined),
+    ));
+    render(<ExtensionsTab />);
+    expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Turn files off" }));
+    expect(await within(card("MCP servers")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    expect(within(card("MCP servers")).getByText("Couldn't turn files off.")).toBeInTheDocument();
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Test files" }));
+    expect(await within(card("MCP servers")).findByText("files: OK — 3 tools")).toBeInTheDocument();
+    // The switch's reason has its own line, so the test's timer can't wipe it.
+    expect(within(card("MCP servers")).getByText("Couldn't turn files off.")).toBeInTheDocument();
+    expect(within(card("MCP servers")).getByText(CARD_MAYBE_STALE)).toBeInTheDocument();
   });
 
   it("marks the card when a remove does not go through", async () => {
@@ -327,7 +353,7 @@ describe("MCP servers card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "on" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Turn files off" }));
     expect(await within(card("MCP servers")).findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(within(card("MCP servers")).getByText("1 server, 1 connected.")).toBeInTheDocument();
     const before = writes().length;

@@ -45,8 +45,9 @@ None yet.
   Goal watches (the old Guardian section), Repo sandbox, Agent network,
   Screenshot folder, Background jobs and Reports each show one line saying how
   they are, such as "Blocked: not verified yet." or "On. 15 images, 3 waiting
-  for analysis.", and at most one button, such as **New watch**, **Check
-  sandbox** or **Choose folder**, which only opens the closed **Details**.
+  for analysis.", and at most one button, which either opens the closed
+  **Details** (**New watch**, **Choose folder**) or reads the status again
+  (**Check sandbox**, **Try again**); no card button saves anything.
   Workflows and background jobs keep their on/off switches on top, and goal
   watches list when each runs next. Everything else is unchanged under
   **Details**. When a later read fails, a card keeps its last line, turns

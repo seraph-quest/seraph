@@ -103,17 +103,31 @@ BUILD_TIMEOUT_SECONDS = 60
 
 def _run_build(node: Path, npm: Path) -> int:
     """``npm run build`` in its own process group, so a timeout or interrupt also stops the tsc it started."""
-    process = subprocess.Popen([str(node), str(npm), "--prefix", str(PACKAGE_ROOT), "run", "build"], cwd=PACKAGE_ROOT,
-                               env=_npm_env(node), close_fds=True, start_new_session=True)
+    # The group no longer gets the terminal's signals: a SIGTERM or SIGHUP to this CLI stops it too
+    # (an ignored SIGHUP, e.g. under nohup, stays ignored).
+    previous = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+    for number, handler in previous.items():
+        if handler is not signal.SIG_IGN:
+            signal.signal(number, _stop_build)
     try:
-        return process.wait(timeout=BUILD_TIMEOUT_SECONDS)
-    except BaseException:
+        process = subprocess.Popen([str(node), str(npm), "--prefix", str(PACKAGE_ROOT), "run", "build"], cwd=PACKAGE_ROOT,
+                                   env=_npm_env(node), close_fds=True, start_new_session=True)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        raise
+            return process.wait(timeout=BUILD_TIMEOUT_SECONDS)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _stop_build(number: int, _frame: object) -> None:
+    raise KeyboardInterrupt(f"signal {number}")
 
 
 def build(node_path: Path | None) -> int:

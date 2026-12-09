@@ -1050,7 +1050,10 @@ function host_check_cordis() {
     MANAGEMENT_ONLY_REASON=""
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
     local refused=""
-    if ! status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
+    if status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
+        # Built since, by any route: an old refusal no longer explains anything.
+        rm -f "$HOST_CORDIS_BUILD_REASON_FILE"
+    else
         set_management_only_reason "$(cordis_status_reason "$status")"
         # The package is missing or stale because the last `host build` was refused: name that cause.
         case "$MANAGEMENT_ONLY_REASON" in

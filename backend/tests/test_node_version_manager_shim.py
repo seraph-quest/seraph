@@ -207,6 +207,7 @@ def test_a_build_that_outlives_its_bound_is_reported_as_timed_out_and_its_group_
 
         def __init__(self, argv, **kwargs):
             seen["session"] = kwargs["start_new_session"]
+            seen["handler"] = cli.signal.getsignal(cli.signal.SIGTERM)
 
         def wait(self, timeout=None):
             if timeout is None:
@@ -221,6 +222,8 @@ def test_a_build_that_outlives_its_bound_is_reported_as_timed_out_and_its_group_
     # The bound is unchanged; only the reason is new, and the tsc that npm started is stopped with it.
     assert seen["bounds"] == [cli.BUILD_TIMEOUT_SECONDS] == [60]
     assert seen["session"] is True and seen["killed"] == [(4242, cli.signal.SIGKILL)] and seen["reaped"] == 1
+    assert seen["handler"] is cli._stop_build  # a SIGTERM/SIGHUP during the build also stops its group
+    assert cli.signal.getsignal(cli.signal.SIGTERM) is not cli._stop_build  # restored afterwards
     receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert receipt["reason"] == "build_timed_out" and "rerun when the machine is less busy" in receipt["detail"]
 
@@ -324,6 +327,14 @@ def test_the_native_host_names_a_refused_build_instead_of_the_missing_package(tm
     checked = _manage(tmp_path, common + "host_check_cordis\necho \"decided=[$MANAGEMENT_ONLY_REASON]\"")
     assert f"decided=[{refusal}]" in checked.stdout, checked.stderr
     assert "Fix: " in checked.stderr
+    # An available package (built by any route) removes the old cause too.
+    available = json.dumps({"state": "available", "reason": None})
+    ready = common.replace(f"printf '%s\\n' {shlex.quote(status)}; return 1",
+                           f"printf '%s\\n' {shlex.quote(available)}; return 0", 1)
+    assert ready != common
+    _manage(tmp_path, ready + "host_check_cordis")
+    assert not receipt_file.exists()
+    receipt_file.write_text(refusal + "\n")
     # A build that is not refused removes the old cause.
     rebuilt = _manage(tmp_path, common.replace(f"printf '%s\\n' {shlex.quote(build)}; return 1", "return 0", 1)
                       + "node_args=()\nhost_build_step() {\n" + build_step + "}\nhost_build_step")

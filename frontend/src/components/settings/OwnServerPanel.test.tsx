@@ -201,6 +201,10 @@ describe("Where models run", () => {
       expect(save).toBeDisabled();
       fireEvent.change(screen.getByLabelText(field), { target: { value: good } });
     }
+    // The earlier tick was given for other values: it is asked again.
+    expect(screen.getByRole("checkbox", { name: CONSENT })).not.toBeChecked();
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: CONSENT }));
     expect(save).toBeEnabled();
   });
 });

@@ -251,13 +251,19 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const ownerScope = ownerPrincipalId && ownerSessionId ? `${ownerPrincipalId}\u0000${ownerSessionId}` : null;
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
-  // Per connection, counts operator actions (Verify, Refresh labels) that
-  // start or write its label status line. A background cached-labels read
-  // only writes that line, or its labels, if the count has not moved since
-  // the read started. It is a sequence, not a timer.
+  // Per connection, counts operator actions (Verify, Refresh labels) on its
+  // label status line: each raises it when it starts and again when it writes
+  // the line. A background cached-labels read only writes the line if the
+  // count has not moved since the read started. It is a sequence, not a timer.
   const labelActionSeqRef = useRef<Record<string, number>>({});
   const bumpLabelAction = (connectionId: string) => {
     labelActionSeqRef.current[connectionId] = (labelActionSeqRef.current[connectionId] ?? 0) + 1;
+  };
+  // Per connection, counts Refresh labels runs, the only action that sets the
+  // label list. A cached read only sets the list if this has not moved.
+  const labelRefreshSeqRef = useRef<Record<string, number>>({});
+  const bumpLabelRefresh = (connectionId: string) => {
+    labelRefreshSeqRef.current[connectionId] = (labelRefreshSeqRef.current[connectionId] ?? 0) + 1;
   };
   const writeActionLabelStatus = (connectionId: string, text: string) => {
     bumpLabelAction(connectionId);
@@ -510,15 +516,17 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
     const generation = generationRef.current;
     const actionSeq = labelActionSeqRef.current[selectedConnectionId] ?? 0;
     const noActionSince = () => (labelActionSeqRef.current[selectedConnectionId] ?? 0) === actionSeq;
+    const refreshSeq = labelRefreshSeqRef.current[selectedConnectionId] ?? 0;
+    const noRefreshSince = () => (labelRefreshSeqRef.current[selectedConnectionId] ?? 0) === refreshSeq;
     const controller = new AbortController();
     void Promise.all([
       bounded((signal) => listMailLabels(selectedConnectionId, signal), controller.signal),
       bounded((signal) => listMailConsents(selectedConnectionId, signal), controller.signal),
     ]).then(([labelResult, consentResult]) => {
       if (!mountedRef.current || generation !== generationRef.current || controller.signal.aborted) return;
-      // An action the operator took after this read began owns the labels
-      // and the line now; consents are not touched by those actions.
-      if (noActionSince()) setLabels((current) => ({ ...current, [selectedConnectionId]: labelResult.labels }));
+      // A Refresh labels run after this read began owns the list, and any
+      // action owns the line; consents are not touched by those actions.
+      if (noRefreshSince()) setLabels((current) => ({ ...current, [selectedConnectionId]: labelResult.labels }));
       setConsents(consentResult.consents);
       if (noActionSince()) setLabelStatus((current) => ({ ...current, [selectedConnectionId]: "Cached labels loaded; no provider contact." }));
     }).catch((error) => {
@@ -641,11 +649,13 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const refreshLabelsFor = async (connection: MailConnectionMetadata) => {
     const generation = generationRef.current;
     setConnectionBusy(connection.connection_id);
+    bumpLabelRefresh(connection.connection_id);
     writeActionLabelStatus(connection.connection_id, "Refreshing labels with explicit account-label acknowledgement…");
     try {
       await bounded((signal) => refreshMailLabels({ connection_id: connection.connection_id, expected_connection_revision: connection.revision, acknowledge_account_label_read: true, request_uuid: idempotencyKey("gmail-labels") }, signal));
       const result = await bounded((signal) => listMailLabels(connection.connection_id, signal));
       if (!mountedRef.current || generation !== generationRef.current) return;
+      bumpLabelRefresh(connection.connection_id);
       setLabels((current) => ({ ...current, [connection.connection_id]: result.labels }));
       writeActionLabelStatus(connection.connection_id, `Cached ${result.labels.length} labels loaded after explicit provider contact.`);
     } catch (error) {

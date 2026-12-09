@@ -95,8 +95,8 @@ None yet.
   Opening the Mail card, or switching to another connection, reads that
   connection's saved labels in the background. If that read finished after you
   had pressed **Verify** or **Refresh labels**, its "Cached labels loaded" line
-  and its older label list replaced your result. Once you act on a connection,
-  that background read now leaves its line and labels alone.
+  replaced your result, and after **Refresh labels** its older label list
+  replaced the fresh one. That background read now leaves your result alone.
 
 ### Internal
 

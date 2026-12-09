@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, cardButton, markLastSeen, markMaybeStale, useCardDetails, type CardState } from "./settingsLayout";
 
 /** One allow-list entry: a port on this computer's loopback, or one local-network host (#1130 slice 3). */
 export type AgentNetworkEntry =
@@ -94,6 +95,56 @@ export function draftEntry(kind: DraftKind, raw: string): AgentNetworkEntry | st
     : "Enter a port from 1 to 65535.";
 }
 
+/** DOM ids under Details that the card's button can land on. */
+export const AGENT_NETWORK_VALUE_ID = "agent-network-entry-value";
+export const AGENT_NETWORK_INACTIVE_ID = "agent-network-inactive";
+
+type AgentNetworkCard = CardState<"checking" | "unreadable" | "saved-unreadable" | "none" | "inactive" | "partly" | "active">;
+
+const services = (count: number) => `${count} local service${count === 1 ? "" : "s"}`;
+
+/**
+ * The Agent network card (#1280, general rule): one plain line from the same
+ * read the list uses. `loadFailed` says the latest read failed; `saveFailed`
+ * that the latest save request did not go through (not a typo in the form).
+ */
+export function agentNetworkCard(status: AgentNetworkAllowList | null, loadFailed: boolean, saveFailed = false): AgentNetworkCard {
+  if (!status) {
+    return loadFailed
+      ? { kind: "unreadable", status: "Seraph can't read the agent network list.", tone: "bad", action: "Try again", retry: true }
+      : { kind: "checking", status: "Checking the agent network list…", tone: "off" };
+  }
+  const card = listCard(status);
+  if (loadFailed) return markLastSeen(card);
+  return saveFailed ? markMaybeStale(card) : card;
+}
+
+function listCard(status: AgentNetworkAllowList): AgentNetworkCard {
+  if (status.error_code) {
+    return {
+      kind: "saved-unreadable", status: "The saved list can't be read, so nothing is allowed.", tone: "warn",
+      detail: "Save the list again to replace it.", action: "Review", reveal: AGENT_NETWORK_VALUE_ID,
+    };
+  }
+  if (status.entries.length === 0) {
+    return { kind: "none", status: "Nothing allowed. Agent commands can't reach local services.", tone: "off" };
+  }
+  if (status.status === "inactive") {
+    return {
+      kind: "inactive", status: `${services(status.entries.length)} allowed, but not in effect right now.`, tone: "warn",
+      detail: "The reason is under Details.", action: "Review", reveal: AGENT_NETWORK_INACTIVE_ID,
+    };
+  }
+  const inactive = status.inactive_entries.length;
+  if (inactive > 0) {
+    return {
+      kind: "partly", status: `${services(status.entries.length)} allowed. ${inactive} ${inactive === 1 ? "isn't" : "aren't"} in effect.`, tone: "warn",
+      detail: "The reason is under Details.", action: "Review", reveal: AGENT_NETWORK_INACTIVE_ID,
+    };
+  }
+  return { kind: "active", status: `${services(status.entries.length)} allowed.`, tone: "good" };
+}
+
 /**
  * Local services agent commands may reach (#1130 slice 3). Off by default:
  * a port on this computer's loopback or one host on the local network. Seraph
@@ -102,6 +153,8 @@ export function draftEntry(kind: DraftKind, raw: string): AgentNetworkEntry | st
  */
 export function AgentNetworkAllowListPanel() {
   const mounted = useRef(true);
+  const details = useCardDetails();
+  const [saveFailed, setSaveFailed] = useState(false);
   const [status, setStatus] = useState<AgentNetworkAllowList | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -133,6 +186,7 @@ export function AgentNetworkAllowListPanel() {
     if (saving) return;
     setSaving(true);
     setError(null);
+    setSaveFailed(false);
     try {
       const response = await apiFetch(API_URL + ENDPOINT, {
         method: "PUT", headers: { "Content-Type": "application/json" },
@@ -151,7 +205,10 @@ export function AgentNetworkAllowListPanel() {
       setStatus(next);
       setValue("");
     } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : "Not saved.");
+      if (mounted.current) {
+        setError(failure instanceof Error ? failure.message : "Not saved.");
+        setSaveFailed(true);
+      }
     } finally {
       if (mounted.current) setSaving(false);
     }
@@ -174,8 +231,14 @@ export function AgentNetworkAllowListPanel() {
   const inactiveReason = (entry: AgentNetworkEntry) =>
     status?.inactive_entries.find((item) => sameEntry(item.entry, entry))?.reason ?? null;
 
+  const card = agentNetworkCard(status, loadError !== null, saveFailed);
+  // The first entry the server says is not in effect, for the card's Review.
+  const firstInactive = status?.entries.find((entry) => inactiveReason(entry) !== null) ?? null;
+
   return (
-    <div className="mt-2 border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="agent-network-allowlist-panel">
+    <AccountCard label="Agent network" status={card.status} tone={card.tone} detail={card.detail}
+      action={cardButton(card, details, () => void load())} details={details}>
+    <div className="border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="agent-network-allowlist-panel">
       <div className="mb-1 text-[10px] text-retro-text">Local services agent commands may reach</div>
       <div className="mb-1 text-retro-text/50">
         Agent commands run in a private network: they cannot reach Seraph, other services on this computer or your
@@ -190,7 +253,7 @@ export function AgentNetworkAllowListPanel() {
         </div>
       )}
       {status?.status === "inactive" && (
-        <div role="status" className="mb-1 text-yellow-400">
+        <div role="status" id={AGENT_NETWORK_INACTIVE_ID} tabIndex={-1} className="mb-1 text-yellow-400">
           Inactive: {status.inactive_detail ?? "agent commands have no internet on this host"}
         </div>
       )}
@@ -198,7 +261,8 @@ export function AgentNetworkAllowListPanel() {
       {status?.entries.map((entry) => {
         const reason = inactiveReason(entry);
         return (
-          <div key={entryLabel(entry)} className="flex flex-wrap items-center gap-1 py-0.5 text-retro-text/70">
+          <div key={entryLabel(entry)} className="flex flex-wrap items-center gap-1 py-0.5 text-retro-text/70"
+            {...(status.status !== "inactive" && firstInactive && sameEntry(firstInactive, entry) ? { id: AGENT_NETWORK_INACTIVE_ID, tabIndex: -1 } : {})}>
             <span className="text-retro-text">{entryLabel(entry)}</span>
             {reason && <span className="text-yellow-400">not in effect: {INACTIVE_REASONS[reason] ?? reason.replace(/_/g, " ")}</span>}
             <button type="button" disabled={saving} aria-label={"Remove " + entryLabel(entry)}
@@ -216,7 +280,7 @@ export function AgentNetworkAllowListPanel() {
             <option value="udp">Port on this computer (UDP)</option>
             <option value="local_network">Host on the local network</option>
           </select>
-          <input aria-label="Allow-list entry value" value={value} disabled={saving}
+          <input id={AGENT_NETWORK_VALUE_ID} aria-label="Allow-list entry value" value={value} disabled={saving}
             placeholder={kind === "local_network" ? "192.168.1.50" : "11434"}
             onChange={(event) => setValue(event.target.value)}
             className="w-28 border border-retro-text/20 bg-transparent px-1 text-retro-text" />
@@ -238,5 +302,6 @@ export function AgentNetworkAllowListPanel() {
       )}
       {error && <div role="alert" className="mt-1 text-red-400">{error}</div>}
     </div>
+    </AccountCard>
   );
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, cardButton, markLastSeen, markMaybeStale, useCardDetails, type CardState } from "./settingsLayout";
 
 type RepoSandboxExecutorKind = "local" | "docker_rootless" | "docker_rootful";
 
@@ -24,7 +25,7 @@ interface RepoSandboxPreflight {
   [key: string]: unknown;
 }
 
-interface RepoSandboxPayload {
+export interface RepoSandboxPayload {
   node_runtime_path?: string;
   metadata_available: boolean;
   executor_kind: RepoSandboxExecutorKind;
@@ -382,8 +383,49 @@ async function boundedJsonRequest(
   }
 }
 
+/** DOM id of the status re-read under Details, where Check sandbox lands. */
+export const REPO_SANDBOX_CHECK_ID = "repo-sandbox-check";
+
+type RepoSandboxCard = CardState<"checking" | "unreadable" | "off" | "ready" | "blocked">;
+
+const BACKEND_WORDS: Record<RepoSandboxExecutorKind, string> = {
+  local: "the local runner on this computer",
+  docker_rootless: "Docker (rootless)",
+  docker_rootful: "Docker (rootful)",
+};
+
+/**
+ * The Repo sandbox card (#1280 design §3), from the last complete server
+ * answer (`saved`), never from unsaved selector edits. `readFailed` says the
+ * latest read failed; `saveFailed` that the latest save did not go through.
+ */
+export function repoSandboxCard(saved: RepoSandboxPayload | null, loading: boolean, readFailed: boolean, saveFailed = false): RepoSandboxCard {
+  if (!saved) {
+    return loading && !readFailed
+      ? { kind: "checking", status: "Checking the repo sandbox…", tone: "off" }
+      : { kind: "unreadable", status: "Seraph can't read the repo sandbox status.", tone: "bad", action: "Try again", retry: true };
+  }
+  const card = savedSandboxCard(saved);
+  if (readFailed) return markLastSeen(card);
+  return saveFailed ? markMaybeStale(card) : card;
+}
+
+function savedSandboxCard(saved: RepoSandboxPayload): RepoSandboxCard {
+  const backend = `Uses ${BACKEND_WORDS[saved.executor_kind]}.`;
+  if (!saved.enabled) return { kind: "off", status: "Off.", tone: "off", detail: "Approved repo fixes can't run their tests until it is on." };
+  if (saved.executor_kind === "local" && saved.preparation_ready) {
+    return { kind: "ready", status: "Ready. Each job asks for your OK before it runs on this computer.", tone: "good", detail: backend };
+  }
+  if (saved.execution_ready) return { kind: "ready", status: "Ready.", tone: "good", detail: backend };
+  return { kind: "blocked", status: "Blocked: not verified yet.", tone: "warn", detail: backend, action: "Check sandbox", reveal: REPO_SANDBOX_CHECK_ID };
+}
+
 export function RepoSandboxPanel() {
+  const details = useCardDetails();
   const [value, setValue] = useState<RepoSandboxPayload>(FALLBACK);
+  const [saved, setSaved] = useState<RepoSandboxPayload | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -430,14 +472,18 @@ export function RepoSandboxPanel() {
         const normalized = normalizeRepoSandboxPayload(payload);
         if (normalized) {
           setValue(normalized);
+          setSaved(normalized);
+          setReadFailed(false);
         } else {
           setValue((current) => markMetadataUnavailable(current, MALFORMED_METADATA_MESSAGE));
+          setReadFailed(true);
         }
       }
     } catch (cause) {
       if (generationRef.current === generation) {
         setValue((current) => markMetadataUnavailable(current));
         setError(cause instanceof Error ? cause.message : "Repository sandbox metadata is unavailable.");
+        setReadFailed(true);
       }
     } finally {
       if (generationRef.current === generation) setLoading(false);
@@ -460,6 +506,7 @@ export function RepoSandboxPanel() {
     setSaving(true);
     setError(null);
     setNotice(null);
+    setSaveFailed(false);
     try {
       const payload = await requestJson({
         method: "PUT",
@@ -477,15 +524,18 @@ export function RepoSandboxPanel() {
         const normalized = normalizeRepoSandboxPayload(payload);
         if (!normalized) {
           setValue((current) => markMetadataUnavailable(current, MALFORMED_METADATA_MESSAGE));
+          setSaveFailed(true);
           return;
         }
         setValue(normalized);
+        setSaved(normalized);
         setNotice("Repository sandbox settings saved. Saving never starts Docker or changes host limits.");
       }
     } catch (cause) {
       if (generationRef.current === generation) {
         setValue((current) => markMetadataUnavailable(current));
         setError(cause instanceof Error ? cause.message : "Repository sandbox settings could not be saved.");
+        setSaveFailed(true);
       }
     } finally {
       if (generationRef.current === generation) setSaving(false);
@@ -505,9 +555,12 @@ export function RepoSandboxPanel() {
     ? "Local execution reports admission and wall-time bounds only; CPU, memory, PID, network, and filesystem isolation are not verified."
     : metadataAvailable ? `Resource posture: ${value.executor_posture.resource_enforcement}.` : "Effective resource posture is unknown until server metadata is refreshed.";
 
+  const card = repoSandboxCard(saved, loading, readFailed, saveFailed);
+
   return (
+    <AccountCard label="Repo sandbox" status={card.status} tone={card.tone} detail={card.detail}
+      action={cardButton(card, details, () => void load())} details={details}>
     <section className="px-1" aria-label="Repository sandbox settings">
-      <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-2">Repository sandbox</div>
       <div className="text-[9px] text-retro-text/60 mb-3">Choose the server-owned executor for approved repository repairs. Selection never starts Docker, changes host limits, or grants a job permission to run.</div>
       <div className="grid gap-2">
         <label className="text-[10px] text-retro-text">Execution backend
@@ -607,8 +660,9 @@ export function RepoSandboxPanel() {
       {notice && <div className="mt-2 text-[10px] text-green-400" role="status">{notice}</div>}
       <div className="mt-3 flex gap-2">
         <button type="button" className="text-[9px] text-retro-highlight hover:text-retro-text uppercase tracking-wider" onClick={() => void save()} disabled={saving || loading}>{saving ? "saving…" : "save selectors"}</button>
-        <button type="button" className="text-[9px] text-retro-text/60 hover:text-retro-highlight uppercase tracking-wider" onClick={() => void load()} disabled={loading || saving}>{loading ? "checking…" : "refresh status"}</button>
+        <button type="button" className="text-[9px] text-retro-text/60 hover:text-retro-highlight uppercase tracking-wider" onClick={() => void load()} disabled={loading || saving} id={REPO_SANDBOX_CHECK_ID}>{loading ? "checking…" : "refresh status"}</button>
       </div>
     </section>
+    </AccountCard>
   );
 }

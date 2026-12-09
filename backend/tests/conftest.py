@@ -14,6 +14,9 @@ from httpx import ASGITransport, AsyncClient
 
 os.environ.setdefault("OPENROUTER_API_KEY", "test-key")
 os.environ.setdefault("CAPABILITY_JOURNAL_SECRET", "test-capability-journal-secret")
+# litellm downloads its model cost map from GitHub when it is first imported unless told to use the copy it
+# ships. No test may reach the network, so every test process uses the bundled map.
+os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
 
 
 def pytest_configure(config):

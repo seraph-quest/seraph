@@ -43,10 +43,8 @@ DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.s
 # The build accepts only this npm; a Node that bundles another one cannot build the package.
 _NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
 # Node on PATH is an asdf/mise/nodenv/volta shim: it cannot run in the keyless environment.
-_SHIM_FIX = ("node on PATH is a version-manager shim (asdf, mise, nodenv, volta) that cannot run outside your shell; "
-             "set CORDIS_NODE_PATH in {env} to the real node binary (the path `asdf which node` prints)")
-_NPM_FIX = ("the build needs npm 11.8.0 exactly and your Node bundles another npm; install Node 24.13.1 (it bundles "
-            "npm 11.8.0) and set CORDIS_NODE_PATH to it in {env}")
+_SHIM_FIX = "node on PATH is a version-manager shim; set CORDIS_NODE_PATH in {env} to the real node (what `asdf which node` prints)"
+_NPM_FIX = "your Node bundles an npm other than 11.8.0; set CORDIS_NODE_PATH in {env} to Node 24.13.1, which bundles it"
 _FIRST_STEP = {"node_is_version_manager_shim": _SHIM_FIX, "npm_version_mismatch": _NPM_FIX}
 _NPM_CI = "npm ci --prefix runtime/cordis --ignore-scripts"
 # npm looks `node` up on PATH, so CORDIS_NODE_PATH alone does not reach it.

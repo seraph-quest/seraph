@@ -88,7 +88,7 @@ def _sandbox_prepared(monkeypatch) -> list[str]:
                                  close=lambda: steps.append("view_closed"), close_child_fds=lambda: None)
         return process_tools._PreparedSandbox(launch=launch, env={}, view_summary={})
 
-    monkeypatch.setattr(process_tools, "_require_sandbox_posture", lambda: steps.append("posture") or posture)
+    monkeypatch.setattr(process_tools, "_require_sandbox_posture", lambda *_tool: steps.append("posture") or posture)
     monkeypatch.setattr(process_tools, "_prepare_sandbox", prepared)
     return steps
 

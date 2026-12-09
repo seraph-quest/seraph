@@ -542,7 +542,7 @@ describe("ProcedureV2Review", () => {
     expect(screen.queryByText(/unconfirmed prepare request/)).not.toBeInTheDocument();
     isolated.unmount();
     render(<ProcedureV2Review ownerPrincipalId="operator:one" ownerSessionId="session-1" goals={[goal]} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Retry exact request" }));
+    await clickWhenEnabled("Retry exact request");
     await screen.findByText("binding-1");
     expect(prepareCall).toHaveBeenCalledTimes(2);
     expect(prepareCall.mock.calls[1]?.[0]).toEqual(firstRequest);
@@ -640,7 +640,10 @@ describe("ProcedureV2Review", () => {
 
     render(<ProcedureV2Review ownerPrincipalId="operator:one" ownerSessionId="session-1" goals={[goal]} />);
     await waitFor(() => expect(screen.getAllByRole("alert").some((node) => node.textContent?.includes("An unconfirmed prepare request"))).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "Retry exact request" }));
+    // The remount first tries to restore the routine (twice: the read starts
+    // again once the pending request is restored), and the retry button is
+    // disabled until that read answers. A click before then is dropped.
+    await clickWhenEnabled("Retry exact request");
     await screen.findByText("binding-readback");
     expect(prepareCall).toHaveBeenCalledTimes(2);
     expect(prepareCall.mock.calls[1]?.[0]).toEqual(firstRequest);
@@ -1037,7 +1040,7 @@ describe("ProcedureV2Review", () => {
     view = render(<ProcedureV2Review ownerPrincipalId="operator:one" ownerSessionId="session-1" selectedSourceTask={sourceTask} goals={[goal]} pendingApprovals={[]} />);
     await screen.findByText("binding-1");
     expect(screen.getByText("approval-install-1")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Preview reviewed package" }));
+    await clickWhenEnabled("Preview reviewed package");
     await screen.findByRole("region", { name: "Procedure package preview" });
     fireEvent.click(screen.getByRole("button", { name: "Install with exact approval" }));
     await waitFor(() => expect(procedureV2Api.lifecycle).toHaveBeenCalledWith("routine-1", "install", expect.objectContaining({ approval_id: "approval-install-1" })));
@@ -1222,7 +1225,7 @@ describe("ProcedureV2Review", () => {
     await screen.findByText(new RegExp(`Procedure ${action} is unverified`));
     expect(lifecycle).not.toHaveBeenCalled();
     getRoutine.mockResolvedValueOnce(afterRoutine);
-    fireEvent.click(screen.getByRole("button", { name: "Refresh authority" }));
+    await clickWhenEnabled("Refresh authority");
     await waitFor(() => expect(getRoutine).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(screen.queryByText(new RegExp(`Procedure ${action} is unverified`))).not.toBeInTheDocument());
     expect(JSON.parse(window.sessionStorage.getItem("seraph.procedure-v2.prepared:operator%3Aone:session-1") ?? "null")).toMatchObject({ lifecycleRecovery: null });
@@ -1481,7 +1484,7 @@ describe("ProcedureV2Review", () => {
     expect(screen.getByRole("button", { name: "Activate procedure" })).toBeDisabled();
 
     getRoutine.mockResolvedValueOnce(activePackageReadback);
-    fireEvent.click(screen.getByRole("button", { name: "Refresh authority" }));
+    await clickWhenEnabled("Refresh authority");
     await screen.findByText(/reviewed package activation is confirmed/i);
     expect(screen.queryByRole("button", { name: "Activate reviewed package" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Activate procedure" })).toBeEnabled();
@@ -1629,12 +1632,12 @@ describe("ProcedureV2Review", () => {
     render(<ProcedureV2Review ownerPrincipalId="operator:one" ownerSessionId="session-1" goals={[goal]} />);
     expect(await screen.findByText(/An unconfirmed invoke request is retained/)).toBeInTheDocument();
     expect(await screen.findByText(/The retained procedure could not restore its routine/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Retry exact request" }));
+    await clickWhenEnabled("Retry exact request");
     await waitFor(() => expect(invokeCall).toHaveBeenCalledTimes(2));
     expect(invokeCall.mock.calls[1]?.[1]).toEqual(firstRequest);
     await screen.findByText(/invocation outcome is degraded/);
     expect(window.sessionStorage.getItem("seraph.procedure-v2.pending:operator%3Aone:session-1")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Retry exact request" }));
+    await clickWhenEnabled("Retry exact request");
     await waitFor(() => expect(invokeCall).toHaveBeenCalledTimes(3));
     expect(invokeCall.mock.calls[2]?.[1]).toEqual(firstRequest);
     expect(window.sessionStorage.getItem("seraph.procedure-v2.pending:operator%3Aone:session-1")).toBeNull();

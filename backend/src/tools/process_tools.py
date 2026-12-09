@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -30,6 +30,8 @@ from config.settings import settings
 from src.approval.runtime import get_current_session_id
 from src.execution import agent_network_allowlist
 from src.execution import process_isolation as process_sandbox
+from src.execution import process_seatbelt
+from src.execution import seatbelt_supervisor
 from src.tools.policy import get_tool_execution_boundaries, get_tool_risk_level
 from src.workspace import (
     AgentAccessIndex,
@@ -904,9 +906,15 @@ def _sed_sandboxed_args(executable: str, args: list[str]) -> list[str]:
     the path-argument checks cannot see them.  The runtime always prepends
     ``--sandbox`` as the first option, so no later argument (an operand after
     ``--``, an option value, a duplicate) can stand in for it.  A sed without
-    ``--sandbox`` fails to start rather than running unsandboxed.
+    ``--sandbox`` fails to start rather than running unsandboxed, except
+    macOS's own ``/usr/bin/sed`` (#1129), which has neither the flag nor the
+    ``e`` command, and whose r/w files the Seatbelt view confines.
     """
     if Path(executable).name != "sed":
+        return args
+    if sys.platform == "darwin" and _sandbox_runtime()[1].get("sed") == Path("/usr/bin/sed"):
+        # #1129: macOS's BSD sed has no ``--sandbox`` and no ``e`` command;
+        # its r/w files are confined by the Seatbelt view like every other open.
         return args
     return ["--sandbox", *args]
 
@@ -1264,8 +1272,8 @@ def _sandbox_runtime() -> tuple[Any, dict[str, Path]]:
 
 
 def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
-    """The probed sandbox posture (cached per bwrap binary and runtime); never raises a block."""
-    if sys.platform != "linux":
+    """The probed sandbox posture (cached per sandbox binary and runtime); never raises a block."""
+    if sys.platform not in ("linux", "darwin"):
         # Decided before resolving any runtime: nothing to probe here.
         return process_sandbox.ProcessIsolationPosture(
             "unavailable", reason="platform_unsupported", in_container=process_sandbox.in_container()
@@ -1276,6 +1284,8 @@ def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
     # interface (#1130 slice 2): the probe then reports probe_failed, uncached.
     posture = process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors,
                                     forbidden_trees=trees, interrupted=process_runtime_manager.launches_refused)
+    if posture.seatbelt:
+        return posture  # no network, so no operator allow-list (#1129)
     return _with_operator_allowlist(posture)
 
 
@@ -1318,11 +1328,27 @@ def _approved_posture_digest() -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _require_sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
-    """Fail closed unless the OS sandbox is available and matches the approval."""
+# #1129: Seatbelt cannot keep a listener on loopback only, so macOS commands
+# have no IP network and background processes (servers) are refused until a
+# backend-owned loopback forwarder exists.
+_SEATBELT_START_PROCESS_REASON = "macos_listeners_not_supported"
+
+
+def _tool_refusal(posture: process_sandbox.ProcessIsolationPosture, tool: str) -> str | None:
+    """The typed reason this tool cannot run under an isolated posture, or None."""
+    if tool == "start_process" and getattr(posture, "seatbelt", False):
+        return _SEATBELT_START_PROCESS_REASON
+    return None
+
+
+def _require_sandbox_posture(tool: str = "run_command") -> process_sandbox.ProcessIsolationPosture:
+    """Fail closed unless the OS sandbox is available, runs ``tool`` and matches the approval."""
     posture = _sandbox_posture()
     if not posture.isolated:
         raise process_sandbox.blocked(posture.reason or "probe_failed")
+    refusal = _tool_refusal(posture, tool)
+    if refusal is not None:
+        raise process_sandbox.blocked(refusal)
     approved = _approved_posture_digest()
     if approved is not None and approved != posture.digest:
         raise process_sandbox.ProcessIsolationBlocked(
@@ -1349,6 +1375,13 @@ def _sandbox_view_policy() -> tuple[Path, list[tuple[str, str]], Callable[[str],
     return root, sorted(entries.items()), access_for
 
 
+def _build_sandbox_view(root: Path, protected: list[tuple[str, str]], access_for: Callable[[str], str]) -> Any:
+    """This platform's workspace view: bwrap binds on Linux, Seatbelt path rules on macOS (#1129)."""
+    if sys.platform == "darwin":
+        return process_seatbelt.build_seatbelt_view(root, protected, access_for)
+    return process_sandbox.build_workspace_view(root, protected, access_for)
+
+
 def _sandbox_protected_counts() -> dict[str, int]:
     try:
         _root, protected, _access = _sandbox_view_policy()
@@ -1362,7 +1395,7 @@ def _sandbox_protected_counts() -> dict[str, int]:
 
 @dataclass
 class _PreparedSandbox:
-    launch: process_sandbox.SandboxLaunch
+    launch: Any  # process_sandbox.SandboxLaunch, or process_seatbelt.SeatbeltLaunch on macOS
     env: dict[str, str]
     view_summary: dict[str, Any]
 
@@ -1382,6 +1415,9 @@ def _prepare_sandbox(
     ``network`` resolves the launch's agent network (#1130); it is called on
     the launcher thread right before the fork, which then joins it.
     """
+    if posture.seatbelt:
+        return _prepare_seatbelt(executable, args, cwd, worker_root, session_scoped=session_scoped,
+                                 posture=posture)
     root, protected, access_for = _sandbox_view_policy()
     # Only the probed runtime is bound read-only. Nothing is derived from
     # agent-writable state (a workspace .venv's pyvenv.cfg, a worker root):
@@ -1411,6 +1447,45 @@ def _prepare_sandbox(
         "agent_network_scope": "session" if session_scoped else "unscoped",
         "host_paths_outside_workspace_visible": False,
         "workspace_view_stale_inode_note": process_sandbox.STALE_INODE_NOTE,
+    }
+    return _PreparedSandbox(launch=launch, env=env, view_summary=summary)
+
+
+def _prepare_seatbelt(
+    executable: str,
+    args: list[str],
+    cwd: Path,
+    worker_root: Path,
+    *,
+    session_scoped: bool,
+    posture: process_sandbox.ProcessIsolationPosture,
+) -> _PreparedSandbox:
+    """macOS (#1129): this launch's Seatbelt profile and argv (bootstrap -> supervisor -> sandbox-exec -> guard).
+
+    There is no network to resolve: macOS commands have no IP network.
+    """
+    root, protected, access_for = _sandbox_view_policy()
+    runtime, executables = _sandbox_runtime()
+    view = process_seatbelt.build_seatbelt_view(root, protected, access_for)
+    try:
+        launch = process_seatbelt.launch([executable, *args], interpreter=runtime.interpreter,
+                                         runtime=runtime.read_only_paths, view=view, worker_root=worker_root)
+    except process_seatbelt.SeatbeltUnrepresentable:
+        raise process_sandbox.blocked("workspace_view_unsafe:path_unrepresentable") from None
+    try:
+        launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
+        env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
+    except BaseException:
+        # Nothing was forked: the launch's token goes with it.
+        launch.close()
+        launch.token.remove()
+        raise
+    summary = {
+        **view.summary(),
+        "process_isolation": process_seatbelt.CLAIM,
+        **posture.network_fields(),
+        "agent_network_scope": "session" if session_scoped else "unscoped",
+        "host_paths_outside_workspace_visible": False,
     }
     return _PreparedSandbox(launch=launch, env=env, view_summary=summary)
 
@@ -1461,17 +1536,37 @@ def _spawn_sandboxed(
     *,
     network: Callable[[], process_sandbox.AgentNetwork] | None,
     pass_fds: list[int],
+    seatbelt_token: Any = None,
     **kwargs: Any,
 ) -> subprocess.Popen[Any]:
     """The one sandbox launch site: forked on the launcher thread (``--die-with-parent``).
 
     The launch's agent network (#1130) is resolved in the same launcher job,
     right before the fork, so its held namespace fds cannot be released in
-    between (a network stop runs on this thread too).
+    between (a network stop runs on this thread too). On macOS (#1129) the
+    leader is the Seatbelt supervisor, and the launch's token is kept on the
+    ``Popen`` so every stop can find the launch's processes.
     """
     if network is None:
         raise process_sandbox.blocked("agent_network_failed", "the launch names no agent network")
+    if seatbelt_token is not None:
+        return _launcher.run(lambda: _fork_seatbelt(argv, network(), pass_fds, seatbelt_token, kwargs))
     return _launcher.run(lambda: _fork_into_network(argv, network(), pass_fds, kwargs))
+
+
+def _fork_seatbelt(
+    argv: list[str],
+    _network: None,
+    pass_fds: list[int],
+    token: Any,
+    kwargs: dict[str, Any],
+) -> subprocess.Popen[Any]:
+    """Fork the bootstrap -> Seatbelt supervisor leader (launcher thread only)."""
+    if argv[5:6] != ["--sandbox-monitor"] or Path(argv[4]).name != "process_limit_bootstrap.py":
+        raise ValueError("a sandbox launch starts with the process bootstrap")
+    process = subprocess.Popen(argv, pass_fds=pass_fds, **kwargs)
+    process._seraph_seatbelt_token = token  # type: ignore[attr-defined]
+    return process
 
 
 def _fork_into_network(
@@ -1508,6 +1603,14 @@ def _sandbox_startup_failure(reason: str, diagnostic: str) -> process_sandbox.Pr
     """Map a launch that never reached the guard's sentinel to its typed block."""
     if reason.startswith(("workspace_view_mismatch:", "agent_network_mismatch:")):
         return process_sandbox.blocked(reason)
+    if sys.platform == "darwin":
+        # #1129: sandbox-exec or the supervisor stopped before the guard's
+        # report (a profile the system refused, a supervisor that could not
+        # start). The host is re-probed on the next command.
+        process_sandbox.clear_probe_cache()
+        lines = [line.strip() for line in diagnostic.splitlines()
+                 if line.strip().startswith(("sandbox-exec:", "seatbelt_"))]
+        return process_sandbox.blocked(reason, lines[-1][:240] if lines else "")
     if "process_network_join_failed" in diagnostic:
         # The bootstrap could not enter the agent network (#1130); nothing ran,
         # and it never continues in the backend's network.
@@ -1543,7 +1646,8 @@ def _stop_unregistered_child(popen: subprocess.Popen[Any], identity: _ProcessLea
         if popen.poll() is None:
             popen.kill()
         popen.wait()
-        return True
+        # #1129: on macOS the leader's death does not end its sandbox; the token kill does.
+        return _seatbelt_members_remaining(popen) == 0
     except Exception:
         logger.exception("Failed to stop an unregistered process-tool child %s", popen.pid)
         return False
@@ -1638,7 +1742,8 @@ def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
         "agent_network_scope": "session" if session_scoped else "unscoped",
         "approval_notes": process_sandbox.approval_lines(tool_name, counts, session_scoped=session_scoped,
                                                          internet_note=posture.internet_note,
-                                                         allowlist_note=posture.allowlist_note),
+                                                         allowlist_note=posture.allowlist_note,
+                                                         seatbelt=posture.seatbelt),
     }
 
 
@@ -1648,7 +1753,7 @@ def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
 _ADMITTED_KEY = "process_sandbox_admitted"
 
 
-def process_call_admission(arguments: dict[str, Any]) -> Callable[[], None]:
+def process_call_admission(arguments: dict[str, Any], tool: str = "run_command") -> Callable[[], None]:
     """The admission of one ``run_command``/``start_process`` call (``get_capability_admission``).
 
     Runs every refusal that can be decided before the child: argument
@@ -1670,11 +1775,11 @@ def process_call_admission(arguments: dict[str, Any]) -> Callable[[], None]:
             cwd=str(arguments.get("cwd", "") or ""),
         )
         del cwd
-        _require_sandbox_posture()
+        _require_sandbox_posture(tool)
         if process_runtime_manager.launches_refused():
             raise ValueError("workspace maintenance is in progress; agent commands are temporarily unavailable.")
         root, protected, access_for = _sandbox_view_policy()
-        process_sandbox.build_workspace_view(root, protected, access_for).close()
+        _build_sandbox_view(root, protected, access_for).close()
         from src.runtime_plugins.sandbox_seam import require_sandbox
         require_sandbox()
         if scope is not None:
@@ -1694,11 +1799,12 @@ def _require_sandbox_unless_admitted() -> None:
     require_sandbox()
 
 
-def _sandbox_preflight_error() -> str | None:
+def _sandbox_preflight_error(tool: str = "run_command") -> str | None:
     """The typed block to answer before any approval is created, or None."""
     posture = _sandbox_posture()
     if posture.isolated:
-        return None
+        refusal = _tool_refusal(posture, tool)
+        return None if refusal is None else f"Error: {process_sandbox.blocked(refusal)}"
     return f"Error: {process_sandbox.blocked(posture.reason or 'probe_failed')}"
 
 
@@ -1734,10 +1840,58 @@ class _GroupTerminationResult:
     group_missing: bool
     parent_reaped: bool
     descendant_identities: tuple[_ProcessDescendantIdentity, ...] | None
+    # #1129 (macOS): processes of the launch's Seatbelt token still alive
+    # after the token kill (None: unknown). Always 0 on Linux, where the pid
+    # namespace ends with its sandbox.
+    sandbox_members_remaining: int | None = 0
+
+
+def _darwin_process_stat(pid: int) -> _ProcessTreeEntry | None:
+    """``_read_process_stat`` on macOS (``proc_pidinfo``); None for a gone process or a zombie."""
+    try:
+        info = seatbelt_supervisor.bsd_info(pid)
+    except OSError:
+        return None
+    if info is None:
+        return None
+    parent_pid, process_group_id, status, start_time, _uid = info
+    return _ProcessTreeEntry(pid=pid, parent_pid=parent_pid, process_group_id=process_group_id,
+                             start_time=start_time, state="Z" if status == seatbelt_supervisor.SZOMB else "S")
+
+
+def _darwin_process_entries() -> dict[int, _ProcessTreeEntry] | None:
+    try:
+        pids = seatbelt_supervisor.list_pids()
+    except OSError:
+        return None
+    entries: dict[int, _ProcessTreeEntry] = {}
+    for pid in pids:
+        entry = _darwin_process_stat(pid)
+        if entry is not None:
+            entries[pid] = entry
+    return entries
+
+
+def _seatbelt_members_remaining(process: subprocess.Popen[Any]) -> int | None:
+    """Kill every process of a Seatbelt launch's token (#1129); how many are still found (None: unknown).
+
+    A command that double-forks and calls ``setsid`` leaves the process group
+    the group kill reaches; it never leaves its sandbox, which the token finds.
+    """
+    token = getattr(process, "_seraph_seatbelt_token", None)
+    if token is None:
+        return 0
+    try:
+        return token.kill_members()
+    except OSError:
+        logger.warning("The Seatbelt token scan of process %s failed", process.pid, exc_info=True)
+        return None
 
 
 def _read_process_stat(pid: int) -> _ProcessTreeEntry | None:
     """Read the process identity fields needed for a bounded descendant scan."""
+    if sys.platform == "darwin":
+        return _darwin_process_stat(pid)
     try:
         stat_text = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -1830,6 +1984,8 @@ def _snapshot_process_descendants(
     """
     if _verified_process_group_id(process, leader_identity) is None:
         return None
+    if sys.platform == "darwin":
+        return _darwin_snapshot_descendants(process, leader_identity)
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return None
@@ -1903,6 +2059,35 @@ def _snapshot_process_descendants(
                 pending.append(child.pid)
         return tuple(sorted(descendants, key=lambda item: item.pid))
     return None
+
+
+def _darwin_snapshot_descendants(
+    process: subprocess.Popen[Any],
+    leader_identity: _ProcessLeaderIdentity,
+) -> tuple[_ProcessDescendantIdentity, ...] | None:
+    """``_snapshot_process_descendants`` on macOS: the same parent-PID walk over ``proc_pidinfo``."""
+    process_entries = _darwin_process_entries()
+    if process_entries is None:
+        return None
+    root_entry = process_entries.get(process.pid)
+    if root_entry is None or (root_entry.start_time, root_entry.process_group_id) != (
+            leader_identity.start_time, leader_identity.process_group_id):
+        return None
+    children_by_parent: dict[int, list[_ProcessTreeEntry]] = {}
+    for stat_entry in process_entries.values():
+        children_by_parent.setdefault(stat_entry.parent_pid, []).append(stat_entry)
+    descendants: list[_ProcessDescendantIdentity] = []
+    pending = [process.pid]
+    seen = {process.pid}
+    while pending:
+        for child in children_by_parent.get(pending.pop(), []):
+            if child.pid in seen:
+                continue
+            seen.add(child.pid)
+            descendants.append(_ProcessDescendantIdentity(pid=child.pid, process_group_id=child.process_group_id,
+                                                          start_time=child.start_time))
+            pending.append(child.pid)
+    return tuple(sorted(descendants, key=lambda item: item.pid))
 
 
 def _signal_verified_process_group(
@@ -2046,6 +2231,7 @@ def _kill_process_group(
         group_missing=group_missing,
         parent_reaped=process.poll() is not None,
         descendant_identities=descendant_identities,
+        sandbox_members_remaining=_seatbelt_members_remaining(process),
     )
 
 
@@ -2059,6 +2245,16 @@ def _remaining_process_group_members(
         return 0
 
     deadline = time.monotonic() + max(0.01, float(wait_timeout))
+    if sys.platform == "darwin":
+        while True:
+            entries = _darwin_process_entries()
+            if entries is None:
+                return None
+            member_count = sum(1 for entry in entries.values()
+                               if entry.process_group_id == process_group_id and entry.state != "Z")
+            if member_count == 0 or time.monotonic() >= deadline:
+                return member_count
+            time.sleep(0.01)
     proc_root = Path("/proc")
     while True:
         member_count: int | None = None
@@ -2156,9 +2352,10 @@ def _termination_cleanup_status(
         # unavailable or a captured identity remains live.
         group_remaining = _remaining_process_group_members(termination.process_group_id)
         descendant_remaining = _remaining_process_descendants(termination.descendant_identities)
-        if group_remaining is None or descendant_remaining is None:
+        members_remaining = termination.sandbox_members_remaining
+        if group_remaining is None or descendant_remaining is None or members_remaining is None:
             return "unknown", None
-        remaining = max(group_remaining, descendant_remaining)
+        remaining = max(group_remaining, descendant_remaining, members_remaining)
         if termination.parent_reaped and remaining == 0:
             return "stopped", 0
         return "unknown", remaining
@@ -2168,9 +2365,10 @@ def _termination_cleanup_status(
         return "failed", None
     group_remaining = _remaining_process_group_members(termination.process_group_id)
     descendant_remaining = _remaining_process_descendants(termination.descendant_identities)
-    if group_remaining is None or descendant_remaining is None:
+    members_remaining = termination.sandbox_members_remaining
+    if group_remaining is None or descendant_remaining is None or members_remaining is None:
         return "unknown", None
-    remaining = max(group_remaining, descendant_remaining)
+    remaining = max(group_remaining, descendant_remaining, members_remaining)
     if termination.parent_reaped and remaining == 0:
         return "stopped", 0
     if termination.parent_reaped and termination.group_signal_sent:
@@ -2471,6 +2669,7 @@ def run_owned_argv(
             process = _spawn_sandboxed(
                 argv,
                 network=sandbox.network,
+                seatbelt_token=getattr(sandbox, "token", None),
                 cwd=str(cwd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2912,6 +3111,7 @@ class ProcessRuntimeManager:
                     group_missing=group_missing,
                     parent_reaped=termination.parent_reaped,
                     descendant_identities=descendant_identities,
+                    sandbox_members_remaining=termination.sandbox_members_remaining,
                 )
             else:
                 termination = _GroupTerminationResult(
@@ -2922,6 +3122,7 @@ class ProcessRuntimeManager:
                     group_missing=group_missing,
                     parent_reaped=process.popen.poll() is not None,
                     descendant_identities=descendant_identities,
+                    sandbox_members_remaining=_seatbelt_members_remaining(process.popen),
                 )
 
         cleanup_status, remaining_descendants = _termination_cleanup_status(termination)
@@ -2940,6 +3141,13 @@ class ProcessRuntimeManager:
     @staticmethod
     def _delete_process_artifacts(process: ManagedProcess) -> bool:
         removed = True
+        token = getattr(process.popen, "_seraph_seatbelt_token", None)
+        if token is not None:
+            # #1129: the launch token goes with its stopped processes.
+            try:
+                token.remove()
+            except OSError:
+                removed = False
         try:
             process.output_path.unlink(missing_ok=True)
         except OSError:
@@ -3078,6 +3286,9 @@ class ProcessRuntimeManager:
         # #1130: then every agent network (anchors stopped by identity).
         networks = self._stop_agent_networks()
         network_unknown = sum(status != "stopped" for status in networks.values())
+        if sys.platform == "darwin":
+            # #1129: token files (and processes) a crashed backend left behind.
+            process_seatbelt.sweep_stale_tokens()
         return {"requested": len(claimed) + len(inflight) + conflicts, "stopped": stopped,
                 "unknown": unknown + network_unknown, "failed": failed, "conflict": conflicts,
                 "agent_networks": len(networks), "agent_networks_unknown": network_unknown}
@@ -3216,6 +3427,9 @@ class ProcessRuntimeManager:
     def _network_for(
         self, key: str | None, posture: process_sandbox.ProcessIsolationPosture
     ) -> Callable[[], process_sandbox.AgentNetwork]:
+        if posture.seatbelt:
+            # #1129: macOS commands have no network to resolve.
+            return lambda: None
         return lambda: self._agent_network(key, posture)
 
     def _release_idle_network(self, key: str | None) -> str:
@@ -3370,6 +3584,14 @@ class ProcessRuntimeManager:
                 sandbox.launch.close()
                 # The command is over (reaped above): its network goes once idle.
                 self._release_idle_network(session_id)
+                token = getattr(sandbox.launch, "token", None)
+                if token is not None and cleanup.status in {"not_requested", "stopped"}:
+                    # #1129: the supervisor ended the launch's processes when
+                    # the command exited; prove it before the token goes.
+                    if token.kill_members() == 0:
+                        token.remove()
+                    else:
+                        cleanup.status = "unknown"
             # Preserve the worker root when cleanup is unknown or failed so an
             # operator can inspect the retained state while the detached
             # descendant remains alive.  Successful bounded cleanup reclaims
@@ -3377,6 +3599,9 @@ class ProcessRuntimeManager:
             if cleanup.status in {"not_requested", "stopped"}:
                 _delete_runtime_dir(worker_root)
 
+        if cleanup.status == "unknown" and result.cleanup_status in {"not_requested", "stopped"}:
+            # #1129: a Seatbelt launch whose processes the token kill could not prove gone.
+            result = replace(result, cleanup_status="unknown")
         view_summary = sandbox.view_summary if sandbox is not None else {}
         if result.cancelled or result.timed_out:
             return {
@@ -3437,7 +3662,8 @@ class ProcessRuntimeManager:
             cwd=cwd,
         )
         # #1103: no OS sandbox, no process; decided before any state exists.
-        posture = _require_sandbox_posture()
+        # #1129: refused on macOS (macos_listeners_not_supported).
+        posture = _require_sandbox_posture("start_process")
         owner_session_id = get_current_session_id()
         # The sandbox is built and started outside the manager lock (startup
         # reads the guard's report); the launch fence and the registration
@@ -3471,6 +3697,7 @@ class ProcessRuntimeManager:
                     popen = _spawn_sandboxed(
                         sandbox.launch.argv,
                         network=sandbox.launch.network,
+                        seatbelt_token=getattr(sandbox.launch, "token", None),
                         cwd=str(resolved_cwd),
                         stdout=output_stream,
                         stderr=subprocess.STDOUT,
@@ -3554,6 +3781,10 @@ class ProcessRuntimeManager:
                     except OSError:
                         logger.debug("Failed to delete process log %s", output_path, exc_info=True)
                     _delete_runtime_dir(worker_root)
+                    token = getattr(sandbox.launch, "token", None) if sandbox is not None else None
+                    if token is not None and token.kill_members() == 0:
+                        # #1129: a refused macOS launch leaves no token behind.
+                        token.remove()
                 raise
             finally:
                 sandbox.launch.close()
@@ -4034,10 +4265,10 @@ class StartProcessTool(Tool):
         )
 
     def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
-        return _sandbox_preflight_error()
+        return _sandbox_preflight_error("start_process")
 
     def get_capability_admission(self, arguments: dict[str, Any]) -> Callable[[], None]:
-        return process_call_admission(arguments)
+        return process_call_admission(arguments, "start_process")
 
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):

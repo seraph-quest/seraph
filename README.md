@@ -111,9 +111,13 @@ management-only: chat, scheduled work, channels and discovery are off, and the
 launcher and the cockpit show the exact fix;
 `./manage.sh -e dev cordis build` repeats the build.
 
-Agent commands (`run_command`, `start_process`) need this host install with
-[bubblewrap](https://github.com/containers/bubblewrap) on Linux. On macOS and
-in Docker they are blocked with a typed reason (`process_isolation_unavailable`;
+Agent commands (`run_command`, `start_process`) run in a
+[bubblewrap](https://github.com/containers/bubblewrap) sandbox on Linux,
+including the Docker backend (on an AppArmor host, first run
+`sudo deploy/apparmor/load.sh`). On macOS `run_command` runs in the Seatbelt
+sandbox and `start_process` is refused
+(`process_isolation_unavailable:macos_listeners_not_supported`, #1129);
+Windows is blocked (`platform_unsupported`;
 [ADR-038](docs/implementation/decisions/038-agent-process-sandbox.md)).
 
 Use `./manage.sh -e dev local run` for a foreground session, particularly in

@@ -2269,7 +2269,7 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
     For readers that must not refuse anything themselves (runtime status, the
     native-mode preflight, #1138): ``available`` is whether agent
     command tools can run here, and an unavailable host names its typed code
-    and remedy (``platform_unsupported`` on macOS and Windows).
+    and remedy (``platform_unsupported`` on Windows).
     """
     payload = {"available": posture.isolated, "status": "ready", "variant": posture.variant,
                "platform": sys.platform, "in_container": posture.in_container,

@@ -406,8 +406,9 @@ and does not independently re-verify those products.
 - Tests that need real bwrap run on Linux only. CI installs bubblewrap and,
   once it works, sets `SERAPH_REQUIRE_REPO_ISOLATION_TESTS=1`, under which a
   host that cannot provide the sandbox fails these tests instead of skipping
-  them. Elsewhere (macOS, a container) they skip with the typed reason, and
-  the blocked-path tests run on every host.
+  them. Elsewhere (macOS, or a container without the shipped options) they
+  skip with the typed reason; the CI `container-process-sandbox` job runs
+  them inside the backend image. The blocked-path tests run on every host.
 - Container detection covers each signal. A container confined by another
   AppArmor profile blocks agent commands with
   `container_apparmor_profile_missing`; one whose namespaces or mounts are

@@ -589,3 +589,33 @@ def test_a_failed_container_sandbox_report_is_degraded_never_invalid(tmp_path, m
     assert check["status"] == "degraded" and check["detail"].startswith(
         "process_isolation_unavailable:probe_failed (RuntimeError)")
     assert report["core"]["status"] != "invalid"
+
+
+@pytest.mark.parametrize(("platform", "container", "label", "expected"), [
+    ("darwin", False, None, ("INFO", "run_command runs in the Seatbelt sandbox")),
+    ("win32", False, None, ("WARNING", "process_isolation_unavailable:platform_unsupported")),
+    ("linux", True, "docker-default", ("WARNING", "container_apparmor_profile_missing")),
+    ("linux", True, "seraph-backend", None),
+    ("linux", True, "unconfined", None),
+    ("linux", True, None, None),
+    ("linux", False, None, None),
+])
+def test_startup_log_names_each_hosts_agent_command_posture(monkeypatch, caplog, platform, container, label,
+                                                            expected):
+    """The merged startup log keeps both sandboxes apart: Seatbelt on macOS (#1129), the container
+    AppArmor block only under a foreign profile (#1135), and silence where the probe decides."""
+    import logging
+
+    import src.app as app_module
+    import src.execution.process_isolation as isolation
+
+    monkeypatch.setattr(isolation, "in_container", lambda: container)
+    monkeypatch.setattr(isolation, "apparmor_label", lambda: label)
+    monkeypatch.setattr(app_module.sys, "platform", platform)
+    with caplog.at_level(logging.INFO, logger="src.app"):
+        app_module._log_agent_command_host()
+    records = [(record.levelname, record.getMessage()) for record in caplog.records if record.name == "src.app"]
+    if expected is None:
+        assert records == []
+    else:
+        assert len(records) == 1 and records[0][0] == expected[0] and expected[1] in records[0][1]

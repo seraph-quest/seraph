@@ -1251,8 +1251,10 @@ def _process_launch_argv(executable: str, args: list[str]) -> list[str]:
 # ``run_command`` and ``start_process`` run every command in a bubblewrap
 # sandbox whose workspace is an OS-enforced view (``execution.process_isolation``,
 # ADR-038). There is no unprotected mode: a host that cannot provide the
-# sandbox (macOS, Windows, a container, Linux without bwrap or user
-# namespaces) answers ``process_isolation_unavailable:<reason>``.
+# sandbox (Windows, a container under another AppArmor profile or without
+# the shipped security options, Linux without bwrap or user namespaces)
+# answers ``process_isolation_unavailable:<reason>``; macOS runs
+# ``run_command`` under Seatbelt instead (#1129).
 
 # Commands may not take the maintenance fence (#1103 design decision): the
 # lock file is DENIED inside the process view even though file tools may read it.
@@ -1307,7 +1309,7 @@ def process_sandbox_report() -> dict[str, Any]:
 
     The native production preflight (#1138) and runtime status read it: an
     unavailable host reports its typed ``process_isolation_unavailable`` code
-    and remedy (``platform_unsupported`` on macOS) instead of refusing.
+    and remedy (``platform_unsupported`` on Windows) instead of refusing.
     """
     try:
         posture = _sandbox_posture()

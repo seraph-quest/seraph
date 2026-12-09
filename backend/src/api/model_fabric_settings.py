@@ -896,7 +896,8 @@ async def _put_own_server(body, persisted):
     """
     from src.model_fabric.configuration import (OWN_SERVER_CREDENTIAL_REF, OWN_SERVER_IMPLEMENTED_SLOTS,
         OWN_SERVER_PROVIDER_KIND, OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, OwnServerSetup, OwnServerSlot,
-        own_server_last_revision, read_own_server_endpoint, validate_own_server_setup)
+        own_server_last_revision, promote_own_server_candidate, read_own_server_candidate, read_own_server_endpoint,
+        validate_own_server_setup)
     from src.model_fabric.own_server_endpoint import OwnServerError, parse_base_url
     from src.workspace.accounting_witness import maintenance_accounting_lock, PolicyRevisionConflict, configuration_digest, policy_continuity
     from src.workspace.production import read_lifecycle_receipt
@@ -943,12 +944,28 @@ async def _put_own_server(body, persisted):
     if raw_key and incoming.clear_api_key:
         raise HTTPException(status_code=422, detail="own_server_api_key_conflict")
     credential_ref, fingerprint = prior.credential_ref, prior.credential_fingerprint
+
+    def origin(url):
+        if url is None:
+            return None
+        parsed = parse_base_url(url)
+        return parsed.scheme, parsed.host, parsed.port
+
+    # The stored key belongs to the address it was entered for: a new scheme,
+    # host or port drops it unless this same save supplies a key.
+    origin_changed = prior.credential_fingerprint is not None and origin(prior.base_url) != origin(base_url)
+    drop_key = bool(incoming.clear_api_key) or (origin_changed and not raw_key)
     if raw_key:
         credential_ref, fingerprint = OWN_SERVER_CREDENTIAL_REF, _fingerprint_secret(raw_key)
-    elif incoming.clear_api_key:
+    elif drop_key:
         credential_ref = fingerprint = None
     record = read_own_server_endpoint()
     matching = record if record is not None and base_url is not None and record.base_url == base_url else None
+    if matching is None and base_url is not None:
+        # A checked address not saved yet: its candidate record becomes the
+        # saved one only after this save is published.
+        candidate = read_own_server_candidate()
+        matching = candidate if candidate is not None and candidate.base_url == base_url else None
     floor = max(prior.endpoint_revision_floor, own_server_last_revision())
     setup = OwnServerSetup(base_url=base_url, credential_ref=credential_ref, credential_fingerprint=fingerprint,
         slot_providers=providers or None, slots=slots or None, endpoint_revision_floor=floor)
@@ -999,7 +1016,7 @@ async def _put_own_server(body, persisted):
         validate_active_model_fabric_configuration(target)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    previous_key = await vault_repository.get(OWN_SERVER_VAULT_KEY) if raw_key or incoming.clear_api_key else None
+    previous_key = await vault_repository.get(OWN_SERVER_VAULT_KEY) if raw_key or drop_key else None
     mutated = False
     root = Path(settings.workspace_dir).resolve()
     try:
@@ -1011,7 +1028,7 @@ async def _put_own_server(body, persisted):
                     mutated = True
                     await vault_repository.store(OWN_SERVER_VAULT_KEY, raw_key,
                         description="Seraph own model server key (write-only settings input)")
-                elif incoming.clear_api_key and previous_key is not None:
+                elif drop_key and previous_key is not None:
                     mutated = True
                     await vault_repository.delete(OWN_SERVER_VAULT_KEY)
                 await _ensure_spend_ledger(durable_job_repository, workspace)
@@ -1032,6 +1049,13 @@ async def _put_own_server(body, persisted):
         raise HTTPException(status_code=409, detail="provider_policy_revision_changed") from exc
     except (RuntimeError, OSError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="provider_policy_publication_unavailable") from exc
+    if base_url is not None and (record is None or record.base_url != base_url):
+        try:
+            # The saved address now has its checked record; a failure leaves the
+            # slot fail-closed (own_server_not_checked) until the next check.
+            promote_own_server_candidate(base_url)
+        except (OSError, ValueError):
+            pass
     return await model_fabric_settings_payload()
 
 
@@ -1515,11 +1539,11 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
     catalog check."""
     from src.auth.service import authenticate_principal
     from src.model_fabric.configuration import (OwnServerEndpoint, capture_own_server_credential,
-        own_server_last_revision, read_own_server_endpoint, write_own_server_endpoint)
+        own_server_last_revision, read_own_server_candidate, read_own_server_endpoint, write_own_server_endpoint)
     from src.model_fabric.effective_policy import configuration_mutation_lock
     from src.model_fabric.own_server import check_own_server
     from src.model_fabric.own_server_endpoint import OwnServerError, parse_base_url
-    from src.model_fabric.retirement import OWN_SERVER_SLOT_LABELS
+    from src.model_fabric.retirement import own_server_reason_label
     if not _is_local_request(request):
         raise HTTPException(status_code=403, detail="Checking your own server requires a loopback request or an authenticated operator")
     principal = getattr(getattr(request.state, "operator", None), "principal", None) or get_current_trust_principal()
@@ -1554,26 +1578,35 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
         except OwnServerError as exc:
             status = 422 if exc.code.startswith(("own_server_address", "own_server_url")) else 502
             raise HTTPException(status_code=status, detail={"code": exc.code,
-                "message": OWN_SERVER_SLOT_LABELS.get(exc.code, "Seraph could not check your server.")}) from None
+                "message": own_server_reason_label(exc.code, host=base.host,
+                    default="Seraph could not check {server}.")}) from None
         latency_ms = max(int((time.monotonic() - started) * 1000), 0)
         current = read_model_fabric_configuration()
         if current.egress_revision != configured.egress_revision:
             raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
-        prior = read_own_server_endpoint()
-        last = max(own_server_last_revision(), setup.endpoint_revision_floor if setup is not None else 0)
-        same = prior is not None and prior.base_url == base.base_url and prior.addresses == addresses
-        endpoint_revision = prior.revision if same else last + 1
+        # A check of an address other than the saved one is a candidate: it
+        # never replaces the record a working saved slot uses; the save
+        # promotes it (ADR-040).
+        saved_url = setup.base_url if setup is not None else None
+        candidate = saved_url is not None and saved_url != base.base_url
+        prior = next((item for item in (read_own_server_endpoint(), read_own_server_candidate())
+            if item is not None and item.base_url == base.base_url), None)
+        # Every check advances the revision floor, saved or not, so a
+        # revision is never handed out twice.
+        last = max(own_server_last_revision(), setup.endpoint_revision_floor if setup is not None else 0) + 1
+        same = prior is not None and prior.addresses == addresses
+        endpoint_revision = prior.revision if same else last
         record = OwnServerEndpoint(base_url=base.base_url, scheme=base.scheme, host=base.host, port=base.port,
             path=base.path, addresses=addresses, checked_at=datetime.now(timezone.utc).isoformat(),
-            revision=endpoint_revision, models=models, models_dropped=dropped,
-            last_revision=max(last, endpoint_revision))
+            revision=endpoint_revision, models=models, models_dropped=dropped, last_revision=last)
         try:
-            write_own_server_endpoint(record)
+            write_own_server_endpoint(record, candidate=candidate)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=503, detail="own_server_endpoint_record_unavailable") from exc
     payload = await model_fabric_settings_payload()
     payload["own_server_check"] = {"outcome": "passed", "base_url": base.base_url,
         "endpoint_revision": endpoint_revision, "revision_changed": not same, "models": list(models),
+        "saved": not candidate,
         "models_dropped": dropped, "latency_ms": latency_ms, "label": _own_server_label(base.base_url)}
     return payload
 
@@ -1588,7 +1621,7 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
     local-only, TEE or verified: the label says where the data goes and how."""
     from src.model_fabric.configuration import (OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, own_server_endpoint_for,
         own_server_slot_block_reason, read_own_server_endpoint, slot_provider)
-    from src.model_fabric.retirement import OWN_SERVER_SLOT_LABELS
+    from src.model_fabric.retirement import own_server_reason_label
     setup = configured.own_server
     record = read_own_server_endpoint()
     providers = {name: slot_provider(configured, name) for name in OWN_SERVER_SLOTS}
@@ -1613,7 +1646,7 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
             if key not in {"purpose_consent_revision", "consent_endpoint_revision"}}
         slots[name] = {**shown, "provider": providers[name], "profile_id": f"own_server.{name}",
             "status": ("not_selected" if providers[name] != "own_server" else "ready" if reason is None else "blocked"),
-            "reason_code": reason, "reason_label": OWN_SERVER_SLOT_LABELS.get(reason) if reason else None,
+            "reason_code": reason, "reason_label": own_server_reason_label(reason, base_url=setup.base_url) if reason else None,
             "consent_current": providers[name] == "own_server" and reason is None,
             "label": _own_server_label(setup.base_url, name)}
     ready = any(item["status"] == "ready" for item in slots.values())
@@ -1625,7 +1658,8 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
     base = parse_base_url(setup.base_url) if setup.base_url is not None else None
     return {"status": "ready" if ready else "blocked" if selected else "configured",
         "reason_code": None if ready else reason,
-        "reason_label": None if ready or reason is None else OWN_SERVER_SLOT_LABELS.get(reason),
+        "reason_label": (None if ready or reason is None
+            else own_server_reason_label(reason, base_url=setup.base_url)),
         "base_url": setup.base_url, "host": base.host if base else None, "scheme": base.scheme if base else None,
         "label": _own_server_label(setup.base_url),
         "key_present": key_present, "credential_fingerprint": setup.credential_fingerprint,
@@ -2177,13 +2211,13 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
         "proof_persistence": result.proof_persistence.status if result.proof_persistence else "not_persisted",
     }
     if profile.provider_kind == "own_server":
-        from src.model_fabric.retirement import OWN_SERVER_SLOT_LABELS
+        from src.model_fabric.retirement import own_server_reason_label
         latency = own_server_observed.get("elapsed_ms")
         response["own_server_test"] = {
             "latency_ms": latency, "response_model": own_server_observed.get("response_model"),
             "cost_label": "No charge — this is your own server.",
             "message": (f"Your server answered in {latency} ms." if result.outcome == "passed" and latency is not None
-                else OWN_SERVER_SLOT_LABELS.get(operator_error or "", "Your server did not give a usable answer.")),
+                else own_server_reason_label(operator_error, default="{Server} did not give a usable answer.")),
         }
     return response
 

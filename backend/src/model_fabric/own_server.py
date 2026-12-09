@@ -210,10 +210,12 @@ async def prepare_own_server_call(
         raise OwnServerDenied("own_server_deadline_insufficient")
     base = parse_base_url(setup.base_url)
     try:
-        # A local resolver lookup; the server itself is not contacted.
-        await confirm_pinned_addresses(base, record.addresses)
+        # A local resolver lookup bounded by the caller's deadline; the server
+        # itself is not contacted.
+        await confirm_pinned_addresses(base, record.addresses, deadline=bound.deadline_at)
     except OwnServerError as exc:
-        mark_own_server_address_changed(record)
+        if exc.code == "own_server_address_changed":
+            mark_own_server_address_changed(record)
         raise OwnServerDenied(exc.code) from None
     candidate = candidate_from_profile(profile)
     decision = select_route(bound, (candidate,), (), now=now, target_model_id=slot.model_id, target_api_key=key)
@@ -230,6 +232,10 @@ def own_server_precontact_reason(call: OwnServerCall, *, now: float | None = Non
     """Checks that must hold when bytes would leave; run under the contact writer."""
     from .accounting import assert_current_inference_policy
     from .configuration import read_own_server_endpoint
+    from .near_tee_egress import slot_egress_reason
+    if reason := slot_egress_reason(call):
+        # #1184: a consented code-egress request is still its exact body and target.
+        return reason
     try:
         assert_current_inference_policy()
     except Exception as exc:
@@ -245,18 +251,29 @@ def own_server_precontact_reason(call: OwnServerCall, *, now: float | None = Non
     return None
 
 
-async def _pinned(call_base: OwnServerBase, addresses: tuple[str, ...], revision: int):
-    """Re-resolve right before contact; a change refuses before anything is sent."""
+async def _pinned(call_base: OwnServerBase, addresses: tuple[str, ...], revision: int, *, deadline: float):
+    """Re-check right before contact, bounded by ``deadline``; any refusal is before anything is sent."""
     from .configuration import mark_own_server_address_changed, read_own_server_endpoint
     from .own_server_endpoint import confirm_pinned_addresses, pinned_target
     try:
-        await confirm_pinned_addresses(call_base, addresses)
-    except OwnServerError:
+        await confirm_pinned_addresses(call_base, addresses, deadline=deadline)
+    except OwnServerError as exc:
+        if exc.code != "own_server_address_changed":
+            raise
         record = read_own_server_endpoint()
         if record is not None and record.revision == revision:
             mark_own_server_address_changed(record)
         raise OwnServerError("own_server_address_changed") from None
     return pinned_target(call_base, addresses)
+
+
+def _window(call: OwnServerCall) -> float:
+    """Seconds this request may still use: the slot timeout and the caller's
+    deadline, whichever ends first. None left refuses before contact."""
+    remaining = min(call.inference_timeout_seconds, call.context.deadline_at - get_clock().time())
+    if remaining <= 0:
+        raise OwnServerError("own_server_deadline_insufficient")
+    return remaining
 
 
 async def own_server_transport(call: OwnServerCall) -> OwnServerOutcome:
@@ -265,10 +282,11 @@ async def own_server_transport(call: OwnServerCall) -> OwnServerOutcome:
     from .near_tee import near_tee_finish_reason
     from .own_server_endpoint import own_server_http_client, read_pinned_response
 
-    target = await _pinned(call.base, call.addresses, call.endpoint_revision)
+    target = await _pinned(call.base, call.addresses, call.endpoint_revision,
+        deadline=min(call.context.deadline_at, get_clock().time() + call.inference_timeout_seconds))
     encoded = json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
     model = str(call.body["model"])
-    timeout = max(0.5, min(call.inference_timeout_seconds, call.context.deadline_at - get_clock().time()))
+    timeout = _window(call)
     async with own_server_http_client() as client:
         raw = await read_pinned_response(client, target, "/chat/completions", body=encoded, key=call.key,
             timeout=timeout, cap=OWN_SERVER_RESPONSE_CAP)
@@ -341,12 +359,13 @@ async def own_server_stream_transport(call: OwnServerCall, state: OwnServerStrea
 
     if not call.stream or call.tool_names or call.body.get("stream") is not True:
         raise OwnServerError("own_server_stream_request_invalid")
-    target = await _pinned(call.base, call.addresses, call.endpoint_revision)
+    target = await _pinned(call.base, call.addresses, call.endpoint_revision,
+        deadline=min(call.context.deadline_at, get_clock().time() + call.inference_timeout_seconds))
     reader = _OwnServerStreamReader(str(call.body["model"]))
     opened: list = []
     failure = None
     async with own_server_http_client() as client:
-        stream_seconds = max(0.5, min(call.inference_timeout_seconds, call.context.deadline_at - get_clock().time()))
+        stream_seconds = _window(call)
         try:
             async with aclosing(_own_server_stream_deltas(client, target, body=call.body, key=call.key,
                     stream_seconds=stream_seconds, reader=reader, opened=opened)) as deltas:
@@ -402,11 +421,14 @@ async def own_server_capability_check_transport(*, profile, capability: str, bod
     if record is None or configured.own_server is None:
         return CapabilityProbeObservation(False, error_code="own_server_not_checked")
     try:
-        target = await _pinned(parse_base_url(configured.own_server.base_url), record.addresses, record.revision)
+        target = await _pinned(parse_base_url(configured.own_server.base_url), record.addresses, record.revision,
+            deadline=deadline_at)
     except OwnServerError as exc:
         return CapabilityProbeObservation(False, error_code=exc.code)
     encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-    window = max(0.5, deadline_at - get_clock().time())
+    window = deadline_at - get_clock().time()
+    if window <= 0:
+        return CapabilityProbeObservation(False, error_code="own_server_deadline_insufficient")
     started = get_clock().monotonic()
     try:
         async with own_server_http_client() as client:
@@ -437,8 +459,12 @@ async def check_own_server(base_url: str, *, key: str | None, timeout: float = 3
     from .own_server_endpoint import (MODELS_RESPONSE_CAP, own_server_http_client, parse_base_url, parse_models,
         pinned_target, read_pinned_response, resolve_addresses)
     base = parse_base_url(base_url)
-    addresses = await resolve_addresses(base)
+    deadline = get_clock().time() + timeout
+    addresses = await resolve_addresses(base, deadline=deadline)
     target = pinned_target(base, addresses)
+    timeout = deadline - get_clock().time()
+    if timeout <= 0:
+        raise OwnServerError("own_server_timeout")
     async with own_server_http_client() as client:
         raw = await read_pinned_response(client, target, "/models", body=None, key=key, timeout=timeout,
             cap=MODELS_RESPONSE_CAP, method="GET")

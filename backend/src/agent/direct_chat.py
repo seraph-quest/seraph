@@ -48,13 +48,19 @@ def direct_chat_context_timeout(runtime_path: str) -> float:
     """Inference deadline of a lightweight turn's governed context.
 
     On the NEAR TEE text slot the deadline sits inside the outer cut, so a
-    caller timeout never lands during the stream or billing window; other
-    routes keep the agent chat timeout.
+    caller timeout never lands during the stream or billing window; on the
+    own-server slot (ADR-040) it is the slot timeout, kept inside the same
+    outer cut. Other routes keep the agent chat timeout.
     """
-    from src.llm_runtime import _near_tee_runtime_controls
+    from src.llm_runtime import _near_tee_runtime_controls, _own_server_runtime_controls
 
     if _near_tee_runtime_controls(runtime_path) is not None:
         return max(direct_chat_turn_timeout() - NEAR_TEE_OUTER_MARGIN_SECONDS, 0.1)
+    if (own := _own_server_runtime_controls(runtime_path)) is not None:
+        # ADR-040: the own-server slot timeout, kept inside the outer cut by
+        # the same margin so the stream ends while the turn is still alive.
+        return max(min(float(own["timeout_seconds"]), direct_chat_turn_timeout() - NEAR_TEE_OUTER_MARGIN_SECONDS),
+            0.1)
     return float(settings.agent_chat_timeout)
 
 
@@ -77,6 +83,40 @@ _CONSENT_CODES = frozenset({"provider_policy_revoked", "near_tee_purpose_consent
 _SETUP_CODES = frozenset({"near_tee_slot_unconfigured", "near_tee_slot_disabled"})
 _CATALOG_CODES = frozenset({"near_tee_catalog_receipt_stale", "near_tee_catalog_receipt_missing"})
 CHAT_NEEDS_TEST_MESSAGE = "Chat needs one quick test first."
+_OWN_SERVER_ACTIONS = {"own_server_purpose_consent_required": "give_consent",
+    "own_server_slot_unconfigured": "choose_model", "own_server_slot_disabled": "choose_model",
+    "own_server_not_checked": "check_own_server", "own_server_address_changed": "check_own_server",
+    "own_server_model_not_listed": "check_own_server", "own_server_base_url_required": "check_own_server",
+    "own_server_credential_unavailable": "save_own_server_key"}
+
+
+def own_server_failure_code(error: BaseException) -> str | None:
+    """The ``own_server_*`` code of a failed own-server request in ``error``'s chain, or None."""
+    from src.model_fabric.own_server_endpoint import OwnServerError
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(seen) < 8:
+        if isinstance(current, OwnServerError) and str(current.code).startswith("own_server_"):
+            return current.code
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def own_server_failure_fields(error: BaseException) -> dict[str, str] | None:
+    """Chat error-frame fields for a request the operator's own server failed (ADR-040).
+
+    The server was contacted (or the address check refused it), so the
+    message never says nothing was sent; it names the host and opens
+    Settings → Model. None when ``error`` is not an own-server failure.
+    """
+    code = own_server_failure_code(error)
+    if code is None:
+        return None
+    from src.model_fabric.retirement import own_server_reason_label
+    return {"content": f"Chat stopped: {own_server_reason_label(code)}", "code": code,
+        "recovery_action": _OWN_SERVER_ACTIONS.get(code, "open_model_settings"),
+        "settings_section": CHAT_BLOCK_SETTINGS_SECTION}
 
 
 def _route_block_body(reason: str) -> tuple[str, str]:
@@ -87,6 +127,11 @@ def _route_block_body(reason: str) -> tuple[str, str]:
     """
     code, _, detail = reason.partition(":")
     capability = detail.replace("_", " ") if detail else ""
+    if code.startswith("own_server_"):
+        # ADR-040: the chat slot is on the operator's own server; the plain
+        # label names its host and points at Settings → Model.
+        from src.model_fabric.retirement import own_server_reason_label
+        return f"Chat is paused: {own_server_reason_label(code)}", _OWN_SERVER_ACTIONS.get(code, "open_model_settings")
     if code in _CONSENT_CODES:
         return "Chat is paused until you give your OK.", "give_consent"
     if code == "near_tee_credential_required":

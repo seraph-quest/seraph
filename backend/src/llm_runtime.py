@@ -3547,14 +3547,18 @@ def _own_server_completion_sync(
         OwnServerDenied, OwnServerError, own_server_precontact_reason, own_server_transport, prepare_own_server_call,
     )
 
+    from src.model_fabric.near_tee_egress import slot_egress_reason
+
     assert_runtime_not_revoked()
-    # #1184: consented NEAR code egress never goes to the operator's server.
-    _refuse_bound_near_tee_egress()
     receipt_session = _new_route_receipt_session(request_context)
     try:
         call = _run_receipt_hook_sync(prepare_own_server_call(
             context=request_context, messages=messages, temperature=temperature, max_tokens=max_tokens,
             tools=tools, tool_choice=tool_choice, stop=stop, response_format=response_format))
+        if reason := slot_egress_reason(call):
+            # #1184: consented code egress leaves only as its exact body to
+            # the consented own-server target; refused before admission.
+            raise OwnServerDenied(reason, call.decision)
     except OwnServerDenied as denied:
         _persist_denied_route_sync(request_context, denied.decision, (denied.code,))
         if _can_log_request(request_id):
@@ -3563,6 +3567,10 @@ def _own_server_completion_sync(
                 details={"runtime_path": runtime_path, "provider": "own_server", "reason": denied.code},
                 request_id=request_id)
         raise
+    # #1184: a repository iteration sends only its consented exact body to
+    # the consented own-server target; anything else is refused before admission.
+    from src.workflows.repo_repair_source import verify_repository_iteration_near_call
+    verify_repository_iteration_near_call(call, runtime_path=runtime_path)
     started = False
 
     def operation():
@@ -4273,7 +4281,10 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         if (self._runtime_path != "strategist_agent"
                 or type(max_tokens) is not int or not 1 <= max_tokens <= 4096):
             raise PermissionError("fixed governed repository strategist route required")
-        near_controls = _near_tee_runtime_controls("strategist_agent")
+        # The governed text slot serving the route: NEAR TEE or, under
+        # ADR-040, the operator's own server (same body, its own target).
+        near_controls = (_near_tee_runtime_controls("strategist_agent")
+            or _own_server_runtime_controls("strategist_agent"))
         if not near_controls:
             from src.model_fabric.near_tee_vertical import repository_repair_route_block
             raise PermissionError(repository_repair_route_block() or "near_tee_slot_unconfigured")
@@ -4313,9 +4324,12 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         # ADR-040: a usable own-server slot shapes the turn the same way.
         own_controls = (_own_server_runtime_controls(runtime_path)
             if not near_controls and (request_context is None or _own_server_context(request_context)) else None)
+        # The context timeout: the NEAR TEE slot timeout plus its reserved
+        # billing window, or the own-server slot timeout alone (no billing).
+        slot_timeout_seconds = (float(own_controls["timeout_seconds"]) if own_controls
+            else float(near_controls["timeout_seconds"]) + 16.0 if near_controls else None)
         if own_controls:
-            # Its slot timeout bounds the turn; no billing window is added.
-            near_controls = {**own_controls, "timeout_seconds": own_controls["timeout_seconds"] - 16.0}
+            near_controls = own_controls
         # A usable NEAR TEE slot owns the route; retired OpenRouter controls never apply.
         runtime_controls = {} if near_controls else _openrouter_runtime_controls(self._runtime_profile)
         if runtime_controls:
@@ -4363,9 +4377,8 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                     timeout_seconds=(
                         float(runtime_controls["timeout_seconds"])
                         if runtime_controls
-                        # The slot timeout plus the reserved NEAR billing window.
-                        else near_controls["timeout_seconds"] + 16.0
-                        if near_controls
+                        else slot_timeout_seconds
+                        if slot_timeout_seconds is not None
                         else float(settings.agent_chat_timeout)
                     ),
                     principal=principal,

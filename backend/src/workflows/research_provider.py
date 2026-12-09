@@ -37,8 +37,10 @@ def _target():
     configured, policy_digest, setup = vertical_inference_policy("readonly_research_child")
     if setup.timeout_seconds > 45:
         raise ValueError("research requires a reviewed provider timeout at most 45 seconds")
-    if setup.near_tee:
-        return setup, policy_digest, {"near_tee": True, "profile": setup.profile_id,
+    if setup.governed_slot:
+        # ``near_tee`` marks the governed text-slot target: NEAR TEE or, under
+        # ADR-040, the operator's own server (``provider_kind`` says which).
+        return setup, policy_digest, {"near_tee": True, "provider_kind": setup.provider_kind, "profile": setup.profile_id,
             "model_id": setup.model_id, "source": "primary", "options": {}}
     profile = _provider_profile(setup.profile_id)
     if profile is None or profile.provider_kind != "openrouter" or profile.transport_adapter != "openai_compatible_chat":

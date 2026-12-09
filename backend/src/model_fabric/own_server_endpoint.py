@@ -23,6 +23,7 @@ never echoed.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 import ipaddress
@@ -213,17 +214,36 @@ async def system_resolver(host: str, port: int) -> list[str]:
     return list(await default_resolver(host, port))
 
 
-async def resolve_addresses(base: OwnServerBase) -> tuple[str, ...]:
+OWN_SERVER_DEADLINE_CODE = "own_server_deadline_insufficient"
+
+
+def _remaining(deadline: float | None) -> float | None:
+    """Seconds left before ``deadline`` (clock time); refuses when none are left."""
+    if deadline is None:
+        return None
+    remaining = deadline - get_clock().time()
+    if remaining <= 0:
+        raise OwnServerError(OWN_SERVER_DEADLINE_CODE)
+    return remaining
+
+
+async def resolve_addresses(base: OwnServerBase, *, deadline: float | None = None) -> tuple[str, ...]:
     """The checked address set of ``base`` (a local resolver lookup, no contact).
 
     Raises ``own_server_address_unresolved`` when the name does not resolve
-    and the first refusal code when any resolved address is not allowed.
+    and the first refusal code when any resolved address is not allowed. The
+    lookup is bounded by ``deadline`` (clock time): no time left, or a lookup
+    still running at the deadline, raises ``own_server_deadline_insufficient``.
     """
     if base.ip_literal:
         raw = [base.host]
     else:
+        remaining = _remaining(deadline)
         try:
-            raw = await system_resolver(base.host, base.port)
+            lookup = system_resolver(base.host, base.port)
+            raw = await (lookup if remaining is None else asyncio.wait_for(lookup, remaining))
+        except asyncio.TimeoutError:
+            raise OwnServerError(OWN_SERVER_DEADLINE_CODE) from None
         except (OSError, UnicodeError, ValueError):
             raise OwnServerError("own_server_address_unresolved") from None
         if not isinstance(raw, (list, tuple)):
@@ -244,16 +264,28 @@ async def resolve_addresses(base: OwnServerBase) -> tuple[str, ...]:
     return addresses
 
 
-async def confirm_pinned_addresses(base: OwnServerBase, stored: tuple[str, ...]) -> None:
-    """Re-resolve before a request; a different set or a failed lookup refuses
-    before contact with ``own_server_address_changed``."""
+async def confirm_pinned_addresses(base: OwnServerBase, stored: tuple[str, ...], *,
+                                   deadline: float | None = None) -> None:
+    """Re-check the address before a request, bounded by ``deadline``.
+
+    A different set or a failed lookup refuses before contact with
+    ``own_server_address_changed``; an IP-literal base is judged again by
+    ``address_refusal`` (its refusal code); no time left refuses with
+    ``own_server_deadline_insufficient``.
+    """
     if base.ip_literal:
+        _remaining(deadline)
         if tuple(stored) != (base.host,):
             raise OwnServerError("own_server_address_changed")
+        from src.execution.agent_network_allowlist import seraph_ports
+        if reason := address_refusal(base.host, base.port, seraph_ports=seraph_ports()):
+            raise OwnServerError(reason)
         return
     try:
-        current = await resolve_addresses(base)
-    except OwnServerError:
+        current = await resolve_addresses(base, deadline=deadline)
+    except OwnServerError as exc:
+        if exc.code == OWN_SERVER_DEADLINE_CODE:
+            raise
         raise OwnServerError("own_server_address_changed") from None
     if current != tuple(stored):
         raise OwnServerError("own_server_address_changed")

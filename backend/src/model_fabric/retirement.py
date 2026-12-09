@@ -109,34 +109,72 @@ NEAR_TEE_SLOT_BLOCK_REASONS = frozenset({
 })
 # ADR-040: local reasons ``own_server_slot_block_reason`` returns for a slot
 # the operator moved to their own server, and the request failures a ready
-# slot can report. Each has a plain label that points to Settings → Model.
+# slot can report. Each has a plain label that names the server's host and
+# points to Settings → Model; ``{server}`` / ``{Server}`` become "your own
+# server at <host>" (``own_server_reason_label``).
 OWN_SERVER_SLOT_LABELS = {
-    "own_server_slot_unconfigured": "This slot is set to your own server but has no model yet. Pick one in Settings → Model.",
-    "own_server_slot_disabled": "This slot is set to your own server but is turned off in Settings → Model.",
-    "own_server_slot_not_implemented": "Your own server cannot serve this slot yet. Choose NEAR AI for it in Settings → Model.",
+    "own_server_slot_unconfigured": "This slot is set to {server} but has no model yet. Pick one in Settings → Model.",
+    "own_server_slot_disabled": "This slot is set to {server} but is turned off in Settings → Model.",
+    "own_server_slot_not_implemented": "{Server} cannot serve this slot yet. Choose NEAR AI for it in Settings → Model.",
     "own_server_base_url_required": "Enter your server's address in Settings → Model.",
-    "own_server_not_checked": "Check your server in Settings → Model before using it.",
-    "own_server_address_changed": ("The address of your server changed since you checked it. "
+    "own_server_not_checked": "Check {server} in Settings → Model before using it.",
+    "own_server_address_changed": ("The address of {server} changed since you checked it. "
         "Check the server again in Settings → Model."),
-    "own_server_model_not_listed": ("Your server no longer lists the model chosen for this slot. "
+    "own_server_model_not_listed": ("{Server} no longer lists the model chosen for this slot. "
         "Pick another model or check the server again in Settings → Model."),
-    "own_server_purpose_consent_required": "Confirm in Settings → Model that this slot may send data to your own server.",
-    "own_server_unreachable": ("Your own server did not answer. Check that it is running, "
+    "own_server_purpose_consent_required": "Confirm in Settings → Model that this slot may send data to {server}.",
+    "own_server_unreachable": ("{Server} did not answer. Check that it is running, "
         "or choose NEAR AI for this slot in Settings → Model."),
-    "own_server_timeout": ("Your own server did not answer in time. A model that is still loading can be slow; "
+    "own_server_timeout": ("{Server} did not answer in time. A model that is still loading can be slow; "
         "try again, or raise the timeout in Settings → Model."),
-    "own_server_http_error": "Your own server refused the request. Check the server and its model in Settings → Model.",
-    "own_server_redirect_refused": "Your own server answered with a redirect, which Seraph never follows. Check the address in Settings → Model.",
+    "own_server_deadline_insufficient": ("There was not enough time left to ask {server}. "
+        "Try again, or raise the timeout in Settings → Model."),
+    "own_server_http_error": "{Server} refused the request. Check the server and its model in Settings → Model.",
+    "own_server_redirect_refused": ("{Server} answered with a redirect, which Seraph never follows. "
+        "Check the address in Settings → Model."),
     "own_server_input_too_large": "The request is larger than this slot's input limit in Settings → Model.",
-    "own_server_credential_unavailable": "The API key for your own server could not be read. Enter it again in Settings → Model.",
+    "own_server_credential_unavailable": ("The API key for {server} could not be read. "
+        "Enter it again in Settings → Model."),
 }
+OWN_SERVER_FALLBACK_LABEL = "{Server} could not answer this request. Check the server in Settings → Model."
 OWN_SERVER_SLOT_BLOCK_REASONS = frozenset({"own_server_slot_unconfigured", "own_server_slot_disabled",
     "own_server_slot_not_implemented", "own_server_base_url_required", "own_server_not_checked",
     "own_server_address_changed", "own_server_model_not_listed", "own_server_purpose_consent_required"})
-# The own-server codes join the Work Board route-block set with their cockpit
-# text in ADR-040 PR 3 (frontend); until then they stay out of it.
 ROUTE_BLOCK_REASONS = frozenset({OPENROUTER_RETIRED_REASON, NO_ACTIVE_PROVIDER_REASON,
-    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS
+    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS \
+    | OWN_SERVER_SLOT_BLOCK_REASONS
+
+
+def _own_server_host(base_url: str | None = None) -> str | None:
+    """The configured own server's host (local, no contact), or None."""
+    try:
+        if base_url is None:
+            from .configuration import read_model_fabric_configuration
+            base_url = getattr(read_model_fabric_configuration().own_server, "base_url", None)
+        if not base_url:
+            return None
+        from .own_server_endpoint import parse_base_url
+        return parse_base_url(base_url).host
+    except Exception:
+        return None
+
+
+def own_server_reason_label(reason: str | None, *, base_url: str | None = None, host: str | None = None,
+                            default: str | None = None) -> str | None:
+    """The plain own-server label for ``reason`` naming the server's host.
+
+    ``host`` (or the host of ``base_url``, else of the configured base URL)
+    fills the label. None for a code that is not an own-server code unless
+    ``default`` is given.
+    """
+    template = OWN_SERVER_SLOT_LABELS.get(reason or "")
+    if template is None:
+        if default is None and not str(reason or "").startswith("own_server_"):
+            return None
+        template = default if default is not None else OWN_SERVER_FALLBACK_LABEL
+    host = host or _own_server_host(base_url)
+    server = f"your own server at {host}" if host else "your own server"
+    return template.format(server=server, Server=server[0].upper() + server[1:])
 
 
 def inference_block_reason(configured, *, near_tee_ready: bool, near_tee_reason: str | None) -> str | None:
@@ -200,6 +238,5 @@ def inactive_route_label(reason: str) -> str:
         NO_ACTIVE_PROVIDER_REASON: NO_ACTIVE_PROVIDER_LABEL,
         PROVIDER_POLICY_REVOKED_REASON: "Inference egress is revoked in Settings",
         NEAR_TEE_ROUTE_UNSUPPORTED_REASON: NEAR_TEE_ROUTE_UNSUPPORTED_LABEL,
-        **OWN_SERVER_SLOT_LABELS,
-    }.get(reason, "The NEAR TEE slot for this route is not ready — see Settings")
+    }.get(reason) or own_server_reason_label(reason) or "The NEAR TEE slot for this route is not ready — see Settings"
     return f"{label} ({reason})"

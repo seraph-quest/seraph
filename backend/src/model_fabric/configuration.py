@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 from threading import RLock
+import secrets
+import threading
 from urllib.parse import urlsplit
 
 from config.settings import settings
@@ -790,8 +792,7 @@ OWN_SERVER_SLOT_CAPABILITIES: dict[str, tuple[str, ...]] = {
 OWN_SERVER_MAX_INPUT_TOKENS = 2_097_152
 OWN_SERVER_MAX_OUTPUT_TOKENS = 131_072
 OWN_SERVER_MAX_TIMEOUT_SECONDS = 600.0
-OWN_SERVER_PRICING_BASIS = "operator's own server, no charge"
-OWN_SERVER_COST_SOURCE = "own_server_no_charge"
+from .receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS  # noqa: E402,F401  (one definition)
 
 
 @dataclass(frozen=True)
@@ -1015,33 +1016,56 @@ def _endpoint_from_payload(payload: object) -> OwnServerEndpoint | None:
     return record
 
 
-def read_own_server_endpoint() -> OwnServerEndpoint | None:
-    """The stored endpoint record, or None (missing or unreadable: not checked)."""
+# One process-wide lock around every endpoint-record read-modify-write: a
+# check (event loop) and an address-change marker (worker threads) compare
+# under it, so a newer record is never overwritten by an older one.
+_OWN_SERVER_ENDPOINT_LOCK = RLock()
+
+
+def own_server_candidate_path() -> Path:
+    return Path(settings.workspace_dir).expanduser().resolve() / "own-server-endpoint-candidate.json"
+
+
+def _read_endpoint_file(path: Path) -> OwnServerEndpoint | None:
     try:
-        payload = json.loads(own_server_endpoint_path().read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return _endpoint_from_payload(payload)
 
 
+def read_own_server_endpoint() -> OwnServerEndpoint | None:
+    """The stored endpoint record, or None (missing or unreadable: not checked)."""
+    return _read_endpoint_file(own_server_endpoint_path())
+
+
+def read_own_server_candidate() -> OwnServerEndpoint | None:
+    """The last check of an address that is not the saved one, or None."""
+    return _read_endpoint_file(own_server_candidate_path())
+
+
 def own_server_last_revision() -> int:
-    """The highest endpoint revision on disk, even when the record is unusable."""
-    try:
-        payload = json.loads(own_server_endpoint_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0
-    value = payload.get("last_revision") if isinstance(payload, dict) else None
-    return value if type(value) is int and value >= 0 else 0
+    """The highest endpoint revision on disk (saved and candidate), even when unusable."""
+    highest = 0
+    for path in (own_server_endpoint_path(), own_server_candidate_path()):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        value = payload.get("last_revision") if isinstance(payload, dict) else None
+        if type(value) is int and value > highest:
+            highest = value
+    return highest
 
 
-def write_own_server_endpoint(record: OwnServerEndpoint) -> None:
+def _write_endpoint_file(path: Path, record: OwnServerEndpoint) -> None:
     if _endpoint_from_payload(_endpoint_payload(record)) != record:
         raise ValueError("invalid own server endpoint record")
-    path = own_server_endpoint_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # Unique per process, thread and write; the declared ``.<name>.<digits>.tmp`` staging shape.
+    temporary = path.with_name(f".{path.name}.{os.getpid()}{threading.get_ident()}{secrets.randbelow(10**9):09d}.tmp")
     try:
-        descriptor = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(descriptor, "w") as handle:
             json.dump(_endpoint_payload(record), handle, sort_keys=True, separators=(",", ":"))
             handle.flush()
@@ -1049,6 +1073,41 @@ def write_own_server_endpoint(record: OwnServerEndpoint) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def write_own_server_endpoint(record: OwnServerEndpoint, *, candidate: bool = False) -> None:
+    """Store a checked endpoint record; never replaces a newer one.
+
+    ``candidate`` stores the check of an address that is not saved yet, so a
+    working saved slot keeps its own record until the save (ADR-040).
+    Raises ``ValueError`` when the stored record is newer.
+    """
+    path = own_server_candidate_path() if candidate else own_server_endpoint_path()
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        if record.last_revision < own_server_last_revision():
+            raise ValueError("own_server_endpoint_record_newer")
+        current = _read_endpoint_file(path)
+        if current is not None and current.revision > record.revision:
+            raise ValueError("own_server_endpoint_record_newer")
+        _write_endpoint_file(path, record)
+
+
+def promote_own_server_candidate(base_url: str) -> OwnServerEndpoint | None:
+    """Make the candidate check of ``base_url`` the saved record (after the save).
+
+    None when there is no candidate for ``base_url`` (nothing changes).
+    """
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        candidate = read_own_server_candidate()
+        if candidate is None or candidate.base_url != base_url:
+            return None
+        current = read_own_server_endpoint()
+        if current is not None and current.base_url == base_url and current.revision >= candidate.revision:
+            return current
+        record = replace(candidate, last_revision=max(candidate.last_revision, own_server_last_revision()))
+        _write_endpoint_file(own_server_endpoint_path(), record)
+        own_server_candidate_path().unlink(missing_ok=True)
+        return record
 
 
 def _endpoint_payload(record: OwnServerEndpoint) -> dict[str, object]:
@@ -1061,18 +1120,20 @@ def _endpoint_payload(record: OwnServerEndpoint) -> dict[str, object]:
 def mark_own_server_address_changed(record: OwnServerEndpoint) -> None:
     """Block the slot with ``own_server_address_changed`` until the next check.
 
-    Written only when the stored record is still the one the request pinned,
-    so a concurrent check is never overwritten by a stale marker.
+    Compared and written under the endpoint lock, and only while the stored
+    record is still the one the request pinned, so a concurrent check is
+    never overwritten by a stale marker.
     """
-    current = read_own_server_endpoint()
-    if current is None or current.address_changed or (current.revision, current.addresses, current.base_url) != (
-            record.revision, record.addresses, record.base_url):
-        return
-    try:
-        write_own_server_endpoint(replace(current, address_changed=True))
-    except (OSError, ValueError):
-        # The request itself is refused either way; the marker only keeps it so.
-        pass
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        current = read_own_server_endpoint()
+        if current is None or current.address_changed or (current.revision, current.addresses, current.base_url) != (
+                record.revision, record.addresses, record.base_url):
+            return
+        try:
+            _write_endpoint_file(own_server_endpoint_path(), replace(current, address_changed=True))
+        except (OSError, ValueError):
+            # The request itself is refused either way; the marker only keeps it so.
+            pass
 
 
 def own_server_slot(configuration: "ModelFabricConfiguration", slot: str) -> OwnServerSlot | None:

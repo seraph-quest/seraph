@@ -1513,8 +1513,8 @@ def _near_known_cost_failure(exc: BaseException) -> str | None:
 
 def _route_provider(context: Any) -> str:
     """The provider class of a governed Mail/Calendar context (#1159)."""
-    from src.model_fabric.near_tee_vertical import is_near_tee_context
-    return "near_tee" if is_near_tee_context(context) else "openrouter"
+    from src.model_fabric.near_tee_vertical import context_provider_kind
+    return context_provider_kind(context)
 
 
 # The one model call of a Mail reply draft and a meeting brief. It is checked against the
@@ -1542,7 +1542,9 @@ def _strategist_model_route_ready(policy: Any) -> bool:
     """
     from src.model_fabric.retirement import openrouter_retired
     provider_kinds = set(getattr(policy, "allowed_provider_kinds", ()) or ())
-    allowed = ({"near_tee"},) if openrouter_retired() else ({"near_tee"}, {"openrouter"})
+    # ADR-040: the text slot may be on the operator's own server instead.
+    allowed = (({"near_tee"}, {"own_server"}) if openrouter_retired()
+        else ({"near_tee"}, {"own_server"}, {"openrouter"}))
     # ADR-037 (#1284): availability never depends on a cost ceiling.
     return not bool(getattr(policy, "fallback_allowed", False)) and provider_kinds in allowed
 
@@ -8706,7 +8708,7 @@ class WorkBoardDispatcher:
                         upstream = actual_model.split("/", 1)[0] if "/" in actual_model else "unknown"
                         cost = getattr(route_receipt, "cost", None)
                         cost_microusd = None
-                        if getattr(cost, "kind", None) == "estimated" and str(getattr(cost, "currency", "")).upper() == "USD" and isinstance(getattr(cost, "amount", None), (int, float)) and math.isfinite(float(cost.amount)) and float(cost.amount) >= 0:
+                        if getattr(cost, "kind", None) in {"estimated", "no_charge"} and str(getattr(cost, "currency", "")).upper() == "USD" and isinstance(getattr(cost, "amount", None), (int, float)) and math.isfinite(float(cost.amount)) and float(cost.amount) >= 0:
                             cost_microusd = int(round(float(cost.amount) * 1_000_000))
                         effective_route = {**route_metadata, "model": actual_model, "upstream_provider": upstream, "profile_id": _text(route_receipt.actual_profile_id), "status": "succeeded", "cost_microusd": cost_microusd}
                         return raw
@@ -9533,7 +9535,8 @@ class WorkBoardDispatcher:
                         cost_microusd: int | None = None
                         cost = route_receipt.cost
                         if (
-                            getattr(cost, "kind", None) == "estimated"
+                            # ADR-040: an own-server call is ``no_charge`` (zero).
+                            getattr(cost, "kind", None) in {"estimated", "no_charge"}
                             and str(getattr(cost, "currency", "")).upper() == "USD"
                             and isinstance(getattr(cost, "amount", None), (int, float))
                             and math.isfinite(float(cost.amount))

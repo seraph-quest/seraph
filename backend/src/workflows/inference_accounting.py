@@ -36,6 +36,7 @@ from sqlalchemy import event, text, inspect, or_
 from sqlmodel import select
 
 from config.settings import settings
+from src.model_fabric.receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS
 from src.db.models import InferenceAccountingOwner, InferenceCostReservation, WorkflowRunState, ModelRouteAttemptReceiptRecord
 from src.workspace.production import (
     CANONICAL_CONTAINER_WORKSPACE, ProductionWorkspace, read_lifecycle_receipt,
@@ -1418,8 +1419,8 @@ class InferenceAccountingRepositoryMixin:
                     await accounting_pair(db, audio_run, require_current=False,
                         changes={"transport_status": row.state})
                 history.append({"kind": row.state, "reason": reason, "actual_cost_microusd": actual,
-                    "provenance": "manual_externally_unverified" if operator_id else "near_billing_costs" if billing is not None else "own_server_no_charge" if own_server_row else "provider_account_usage" if actual is not None else "unresolved_provider_contact",
-                    **({"pricing_basis": "operator's own server, no charge"} if own_server_row else {}),
+                    "provenance": "manual_externally_unverified" if operator_id else "near_billing_costs" if billing is not None else OWN_SERVER_COST_SOURCE if own_server_row else "provider_account_usage" if actual is not None else "unresolved_provider_contact",
+                    **({"pricing_basis": OWN_SERVER_PRICING_BASIS} if own_server_row else {}),
                     **({"billing_response_sha256": billing.response_sha256,
                         "cost_nano_usd": billing.cost_nano_usd} if billing is not None else {}),
                     "provider_charge_verified": actual is not None and operator_id is None and not own_server_row,

@@ -1686,6 +1686,9 @@ _RUNTIME_PATH_SPECS = (
     # record and the slot fails closed (own_server_not_checked) until the
     # operator checks again; the policy keeps the revision floor.
     ("own-server-endpoint.json", WorkspaceStateClass.CACHE),
+    # A check of an address not yet saved (ADR-040): kept apart so it never
+    # replaces the saved slot's record; promoted on save. Same class.
+    ("own-server-endpoint-candidate.json", WorkspaceStateClass.CACHE),
     ("local-runtime-profile-receipts", WorkspaceStateClass.DERIVED),
     ("lance", WorkspaceStateClass.DERIVED),
     # Audio documentation source objects (ADR-033). Re-acquirable evidence, so
@@ -1748,6 +1751,7 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     "near-tee-catalog-observations.json",
     # Written by the first own-server check (ADR-040).
     "own-server-endpoint.json",
+    "own-server-endpoint-candidate.json",
     # Written by the first NEAR TEE embedding re-index.
     "near-tee-embedding-index.json",
     ".near-tee-embedding-index.json.lock",
@@ -1765,6 +1769,7 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "near-tee-credential-binding.json",
     # configuration.write_own_server_endpoint (ADR-040).
     "own-server-endpoint.json",
+    "own-server-endpoint-candidate.json",
     # agent_network_allowlist.write (#1130 slice 3).
     "agent-network-settings.json",
     # #1141: background inference toggles, the legacy model-fabric settings

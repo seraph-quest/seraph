@@ -151,7 +151,10 @@ export function TelegramPairingPanel() {
   }
   // A failure is flagged on the card while Details is closed; its raw reason, and
   // any success message, stay under Details (the status line already shows the result).
-  if (status && message && failed && !details.open) cardDetail = "That didn't work. The reason is under Details.";
+  if (status && message && failed && !details.open) {
+    if (tone === "good") tone = "warn";
+    cardDetail = "That didn't work. The reason is under Details.";
+  }
 
   return (
     <AccountCard label="Telegram" status={cardStatus} tone={tone} detail={cardDetail} action={action} details={details}>

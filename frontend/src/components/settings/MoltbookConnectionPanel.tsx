@@ -29,6 +29,8 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   const [pending, setPending] = useState<MoltbookPending | null>(null);
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  // The whole first read (connection, Vault keys, Goals) finished for this login.
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const storageKey = ownerPrincipalId && ownerSessionId ? moltbookStorageKey(ownerPrincipalId, ownerSessionId) : null;
   const selectedGoal = goals.find(value => value.id === goalId);
@@ -42,7 +44,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   useEffect(() => {
     const current = ++generation.current;
     controller.current?.abort(); controller.current = null;
-    setBusy(false); setError(null); setConnection(null); setPending(null); setJob(null); setOutput("");
+    setLoaded(false); setBusy(false); setError(null); setConnection(null); setPending(null); setJob(null); setOutput("");
     setAcknowledged(false); setAllowWrites(false); setGoals([]); setKeys([]); setVaultKey(""); setGoalId("");
     if (!storageKey) return;
     try { setPending(readMoltbookPending(storageKey)); } catch (failure) { setError(String(failure)); return; }
@@ -57,7 +59,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       const visit = (entry: GoalInfo) => { flat.push(entry); entry.children?.forEach(visit); };
       tree.forEach(visit);
       if (current !== generation.current) return;
-      setConnection(value); setKeys(keyData.map(item => item.key)); setGoals(flat.filter(item => item.status === "active"));
+      setLoaded(true); setConnection(value); setKeys(keyData.map(item => item.key)); setGoals(flat.filter(item => item.status === "active"));
       setGoalId(value.consent?.goal_id ?? "");
     }).catch(failure => { if (current === generation.current) setError(String(failure)); })
       .finally(() => window.clearTimeout(timer));
@@ -156,7 +158,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       goal_id: selectedGoal.id, goal_revision: selectedGoal.revision, expected_revision: connection.revision,
     } });
   }
-  const card = moltbookCard(storageKey, connection, error, !!pending && !busy);
+  const card = moltbookCard(storageKey, connection, error, !!pending && !busy, loaded);
   const cardAction = card.kind === "unreadable"
     // Re-run the whole first load: keys and Goals failing also leave the card unreadable.
     ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => setReload((count) => count + 1)}>Try again</button>
@@ -219,10 +221,11 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
 type MoltbookCard = { kind: "signed-out" | "unconfirmed" | "unreadable" | "checking" | "off" | "set-up"; status: string; tone: SettingsTone; detail?: string; action?: string };
 
 /** The card's plain status, from the same connection read the controls use. */
-export function moltbookCard(storageKey: string | null, connection: MoltbookConnection | null, error: string | null, unconfirmed: boolean): MoltbookCard {
+export function moltbookCard(storageKey: string | null, connection: MoltbookConnection | null, error: string | null, unconfirmed: boolean, loaded = true): MoltbookCard {
   if (!storageKey) return { kind: "signed-out", status: "Sign in to set up Moltbook.", tone: "off" };
-  // Without the first read the controls can't act, a retained retry included: Try again comes first.
-  if (!connection && error) return { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad", detail: unconfirmed ? "A request isn't confirmed yet. Try again, then check it under Details." : undefined };
+  // Without the whole first read the controls can't act, a retained retry included:
+  // Try again comes first. A connection without it came from the Details refresh alone.
+  if ((!connection && error) || (!loaded && (error || connection))) return { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad", detail: unconfirmed ? "A request isn't confirmed yet. Try again, then check it under Details." : undefined };
   if (unconfirmed) return { kind: "unconfirmed", status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review" };
   if (!connection) return { kind: "checking", status: "Checking Moltbook…", tone: "off" };
   const card = moltbookConnectionCard(connection);

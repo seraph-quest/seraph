@@ -240,6 +240,10 @@ describe("Moltbook card", () => {
     expect(moltbookCard(key as string | null, value as never, error as string | null, unconfirmed as boolean).status).toBe(status);
   });
 
+  it("keeps Try again while only part of the first read came back", () => {
+    expect(moltbookCard("key", connection({ configured: false }), null, false, false)).toMatchObject({ kind: "unreadable" });
+  });
+
   it("puts Try again before a retained request when the first read failed, and marks later failures", () => {
     expect(moltbookCard("key", null, "Error: unavailable", true)).toMatchObject({ kind: "unreadable" });
     expect(moltbookCard("key", connection({ account_name: "seraph-bot" }), "Error: unavailable", false))
@@ -457,6 +461,21 @@ describe("Cards rendered with their panels", () => {
     expect(screen.getByRole("button", { name: "Retry exact retained request" })).toBeInTheDocument();
   });
 
+  it("Moltbook: the Details refresh alone doesn't hide Try again after a failed first read", async () => {
+    const table = routes({
+      "/api/capabilities/moltbook/connection": { configured: false, mode: "off", credential_is_consent: false, no_learning: true },
+      "/api/vault/keys": [],
+    });
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/goals/tree")
+      ? Promise.resolve(new Response("{}", { status: 503 })) : table(input, init)));
+    render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(await screen.findByText("Seraph can't read Moltbook's status.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh local metadata and original job" }));
+    expect(await screen.findByText(/^off · /)).toBeInTheDocument();
+    expect(screen.getByText("Seraph can't read Moltbook's status.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
   it("Moltbook: Try again re-runs the whole first load, so the pickers fill", async () => {
     let goalsOk = false;
     const table = routes({
@@ -516,6 +535,17 @@ describe("Card Details", () => {
       </AccountCard>
     );
   }
+
+  it("follows the browser when it opens Details on its own, without toggling back", () => {
+    const view = render(<Card target="enabled-target" />);
+    const details = view.container.querySelector("details") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    expect(details.open).toBe(true);
+    // React state followed: one click on the summary now closes it.
+    fireEvent.click(screen.getByLabelText("Desktop details"));
+    expect(details.open).toBe(false);
+  });
 
   it("keeps focus on the card when the field to focus is disabled", () => {
     render(<Card target="disabled-target" />);

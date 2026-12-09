@@ -209,11 +209,45 @@ describe("Where models run", () => {
   });
 });
 
+const OWN_ROUTE = { inference_ready: true, reasons: [], policy: "own_server_only", reason_label: null };
+
 describe("Saved own server", () => {
-  it("reports text running on the own server, the key only as a fingerprint, and the honest label", () => {
+  const dotOf = () => panel().querySelector("[aria-hidden='true']")?.className ?? "";
+
+  it("stale settings are only a last-known statement, never green", () => {
+    renderPanel(settingsOf(raw(ownReady())), { stale: true, route: OWN_ROUTE });
+    expect(statusLine()).toHaveTextContent("Last known: text is set to your own server at gpu-host.");
+    expect(dotOf()).not.toContain("green");
+  });
+
+  it.each([
+    ["own_server_route_inactive", "Your own server is not the active chat route yet — see Settings → Model."],
+    ["own_server_deadline_insufficient", "There was not enough time left to ask your own server at gpu-host. Try again, or raise the timeout in Settings → Model."],
+  ])("a blocked chat route (%s) is shown with its reason, never green", (code, label) => {
+    renderPanel(settingsOf(raw(ownReady())), { route: { inference_ready: false, reasons: [code], policy: "own_server_only",
+      reason_label: label } });
+    expect(statusLine()).toHaveTextContent("Text is set to your own server at gpu-host.");
+    expect(statusLine()).not.toHaveTextContent("runs");
+    expect(screen.getByTestId("own-server-reason")).toHaveTextContent(label);
+    expect(dotOf()).not.toContain("green");
+  });
+
+  it("without the chat route it says it can't confirm it, and is not green", () => {
+    renderPanel(settingsOf(raw(ownReady())), { route: null });
+    expect(statusLine()).toHaveTextContent("Text is set to your own server at gpu-host.");
+    expect(panel()).toHaveTextContent("Seraph can't confirm the chat route right now.");
+    expect(dotOf()).not.toContain("green");
+  });
+
+  it("a ready chat route is green", () => {
+    renderPanel(settingsOf(raw(ownReady())), { route: OWN_ROUTE });
+    expect(dotOf()).toContain("green");
+  });
+
+  it("reports text set to the own server, the key only as a fingerprint, and the honest label", () => {
     const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
-    renderPanel(settingsOf(raw(ownReady(), { active_inference_provider: "own_server" })));
-    expect(statusLine()).toHaveTextContent("Text runs on your own server at gpu-host.");
+    renderPanel(settingsOf(raw(ownReady(), { active_inference_provider: "own_server" })), { route: OWN_ROUTE });
+    expect(statusLine()).toHaveTextContent("Text is set to your own server at gpu-host.");
     expect(panel()).toHaveTextContent("No charge — this is your own server.");
     expect(screen.getByRole("radio", { name: "Text: Your own server" })).toBeChecked();
     expect(screen.getByTestId("own-server-key-line")).toHaveTextContent("API key saved (fingerprint 0123456789ab).");

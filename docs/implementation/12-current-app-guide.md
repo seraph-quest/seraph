@@ -4272,7 +4272,10 @@ in `/api/runtime/status` (`active_provider_policy: "own_server_only"`, route
 a blocked route shows its plain reason. If the route is missing, the card
 uses the slot status from `GET /api/settings/model-fabric` to say why chat is
 blocked, but never shows it as on. The cockpit chat status names the same
-route and, when blocked, the same plain reason.
+route and, when blocked, the same plain reason. The "Where models run" line itself is a settings
+statement ("Text is set to your own server at `<host>`"): green only when the
+chat route is ready, with the route's reason when it is blocked, and "Last
+known: …" when only last-known settings could be read.
 
 The same steps through the API (authenticated operator):
 

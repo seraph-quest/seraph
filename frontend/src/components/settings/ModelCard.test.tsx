@@ -412,6 +412,8 @@ describe("Model card with text on your own server", () => {
     ["own_ready", ownRaw(), OWN_ROUTE],
     // Ready needs the route ready and the slot not contradicting it.
     ["own_blocked", ownRaw({ status: "blocked", reason_code: "own_server_not_checked" }), OWN_ROUTE],
+    // Route ready, but the slot's consent is not current (no reason code): never green.
+    ["own_blocked", ownRaw({ consent_current: false }), OWN_ROUTE],
     ["own_blocked", ownRaw(), OWN_ROUTE_BLOCKED("own_server_route_inactive")],
     ["own_blocked", ownRaw(), OWN_ROUTE_BLOCKED("own_server_unreachable")],
     ["own_needs_ok", ownRaw(), OWN_ROUTE_BLOCKED("own_server_purpose_consent_required")],

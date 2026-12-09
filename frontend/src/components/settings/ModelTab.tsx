@@ -320,6 +320,7 @@ export function ModelTab() {
         onSave={fabric.save}
         onSettings={fabric.publish}
         onRefresh={refresh}
+        route={fabric.chatRoute}
       />
       <ScreenshotAnalysisRow
         screen={artifacts.settings?.screen ?? null}

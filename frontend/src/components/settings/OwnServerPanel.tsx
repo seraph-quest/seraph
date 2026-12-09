@@ -8,6 +8,8 @@ import type {
   ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerProviderChoice, OwnServerSlotName, OwnServerTestResult,
 } from "../../lib/modelFabric";
 import { CLIENT_STOPPED_WAITING, OwnServerRequestError, postOwnServerCheck, postOwnServerTest } from "../../lib/ownServerActions";
+import { isOwnServerRoute } from "./ModelCard";
+import type { ChatRouteReadiness } from "./ModelCard";
 import { SettingsRow, settingsActionClass, settingsLinkClass } from "./settingsLayout";
 import type { SettingsTone } from "./settingsLayout";
 
@@ -85,11 +87,13 @@ interface Props {
   /** Publish settings returned by "Check server". */
   onSettings: (next: ModelFabricSettingsStatus) => void;
   onRefresh: () => Promise<void>;
+  /** The chat route from /api/runtime/status, when it could be read. */
+  route?: ChatRouteReadiness | null;
 }
 
 interface SessionCheck { input: string; result: OwnServerCheckResult }
 
-export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh }: Props) {
+export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh, route = null }: Props) {
   const own = settings?.own_server ?? null;
   const revision = settings?.egress_revision;
   const savedProvider: OwnServerProviderChoice = own?.slot_providers.text ?? "near_tee";
@@ -264,9 +268,19 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
   if (!settings) { status = "Checking where models run…"; }
   else if (unreadable) { tone = "bad"; status = "Seraph can't read where its models run."; detail = "Nothing was sent anywhere. Reload Settings to try again."; }
   else if (busy) { tone = "warn"; status = busy; }
-  else if (savedProvider === "own_server" && savedSlot?.status === "ready" && savedSlot.consent_current && !settings.egress_revoked) {
-    tone = "good"; status = `Text runs on your own server${own?.host ? ` at ${own.host}` : ""}.`;
-    detail = own?.cost_label ?? null;
+  else if (savedProvider === "own_server" && stale) {
+    // Last-known settings are a statement about the past, never green.
+    tone = "warn"; status = `Last known: text is set to your own server${own?.host ? ` at ${own.host}` : ""}.`;
+  } else if (savedProvider === "own_server" && savedSlot?.status === "ready" && savedSlot.consent_current && !settings.egress_revoked) {
+    // A settings statement; whether chat actually runs there is the route's call.
+    const ownRoute = isOwnServerRoute(route) ? route : null;
+    status = `Text is set to your own server${own?.host ? ` at ${own.host}` : ""}.`;
+    if (ownRoute && ownRoute.inference_ready) { tone = "good"; detail = own?.cost_label ?? null; }
+    else if (ownRoute) {
+      tone = "bad";
+      detail = <p className="text-[10px] text-retro-text/80" data-testid="own-server-reason">{ownRoute.reason_label
+        ?? ownServerCodeText(ownRoute.reasons[0] ?? null, own?.host)}</p>;
+    } else { tone = "warn"; detail = "Seraph can't confirm the chat route right now."; }
   } else if (savedProvider === "own_server") {
     tone = "bad"; status = "Text is set to your own server, but it is blocked.";
     detail = <p className="text-[10px] text-retro-text/80" data-testid="own-server-reason">{reasonText ?? ownServerCodeText(null)}</p>;

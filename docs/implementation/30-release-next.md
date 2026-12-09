@@ -62,7 +62,7 @@ None yet.
   and the Work verticals to the chosen model, at no charge in the ledger. If
   the server is down or its address changes, the request fails; Seraph never
   falls back to NEAR. NEAR stays the default and nothing is turned on.
-- **Settings → Model: choose where text runs** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+- **Settings → Model: choose where text runs** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1480](https://github.com/seraph-quest/seraph/pull/1480), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
   "Where models run" offers NEAR AI or your own server for text (screenshots
   and memory search: coming soon). Enter the server's address and an optional
   key, check it to list its models (models that are not loaded yet included),

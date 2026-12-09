@@ -38,9 +38,6 @@
     "backend/tests/test_browser_api.py": {
       "sleep": 3
     },
-    "backend/tests/test_browser_downloads.py": {
-      "sleep": 1
-    },
     "backend/tests/test_browser_task_lifecycle.py": {
       "popen": 1
     },
@@ -138,7 +135,7 @@
       "sleep": 1
     },
     "backend/tests/test_provider_worker.py": {
-      "sleep": 2
+      "sleep": 1
     },
     "backend/tests/test_read_path_write_locks.py": {
       "sleep": 1
@@ -159,8 +156,6 @@
       "popen": 1
     },
     "backend/tests/test_repo_repair_executors.py": {
-      "sleep": 1,
-      "clock-compare": 1,
       "popen": 1
     },
     "backend/tests/test_repo_repair_local_vertical.py": {

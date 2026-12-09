@@ -8,7 +8,6 @@ from sqlalchemy import create_engine as create_sync_engine
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
 from config.settings import settings
@@ -16,6 +15,7 @@ import src.db.engine as db_engine
 from tests.support.db import install_session_factory
 from src.db.engine import (
     _configure_sqlite_connection,
+    create_database_engine,
     _ensure_calendar_columns,
     _ensure_legacy_columns,
     _ensure_guardian_inbox_columns,
@@ -36,8 +36,7 @@ from src.db.models import (
 async def test_guardian_inbox_pending_index_shape_is_stable_for_fresh_and_legacy_databases(tmp_path):
     expected_columns = ["inbox_pending", "updated_at", "id"]
 
-    fresh_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fresh-guardian-packet.db'}")
-    event.listen(fresh_engine.sync_engine, "connect", _configure_sqlite_connection)
+    fresh_engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'fresh-guardian-packet.db'}")
     try:
         async with fresh_engine.begin() as conn:
             await conn.run_sync(
@@ -776,8 +775,7 @@ async def test_ensure_legacy_columns_upgrades_early_model_fabric_tables_idempote
 
 async def test_sqlite_connection_enables_foreign_keys(tmp_path):
     db_path = tmp_path / "fk-check.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    event.listen(engine.sync_engine, "connect", _configure_sqlite_connection)
+    engine = create_database_engine(f"sqlite+aiosqlite:///{db_path}")
 
     try:
         async with engine.connect() as conn:
@@ -793,8 +791,7 @@ async def test_sqlite_connection_enables_foreign_keys(tmp_path):
 
 async def test_ensure_search_indexes_backfills_session_message_and_event_rows(tmp_path):
     db_path = tmp_path / "fts-check.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    event.listen(engine.sync_engine, "connect", _configure_sqlite_connection)
+    engine = create_database_engine(f"sqlite+aiosqlite:///{db_path}")
 
     try:
         async with engine.begin() as conn:
@@ -896,15 +893,7 @@ async def _run_file_backed_sqlite_auth_pool_is_bounded(
     assert pool._pre_ping is True
 
     db_path = tmp_path / "operator-auth-pool.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{db_path}",
-        connect_args={"check_same_thread": False},
-        pool_size=20,
-        max_overflow=0,
-        pool_timeout=3,
-        pool_pre_ping=True,
-    )
-    event.listen(engine.sync_engine, "connect", _configure_sqlite_connection)
+    engine = create_database_engine(f"sqlite+aiosqlite:///{db_path}")
 
     checked_out = 0
     max_checked_out = 0
@@ -997,15 +986,7 @@ async def _run_file_backed_sqlite_auth_touch_is_coalesced(
     assert pool._pre_ping is True
 
     db_path = tmp_path / "operator-auth-contention.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{db_path}",
-        connect_args={"check_same_thread": False},
-        pool_size=20,
-        max_overflow=0,
-        pool_timeout=3,
-        pool_pre_ping=True,
-    )
-    event.listen(engine.sync_engine, "connect", _configure_sqlite_connection)
+    engine = create_database_engine(f"sqlite+aiosqlite:///{db_path}")
 
     updates_entered = 0
     initial_auth_reads_started = 0
@@ -1130,12 +1111,7 @@ async def _run_file_backed_sqlite_auth_touch_is_coalesced(
             warm_connections.append(await engine.connect())
         for connection in warm_connections:
             await connection.close()
-        lock_engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-            poolclass=NullPool,
-        )
-        event.listen(lock_engine.sync_engine, "connect", _configure_sqlite_connection)
+        lock_engine = create_database_engine(f"sqlite+aiosqlite:///{db_path}")
         lock_connection = await lock_engine.connect()
         await lock_connection.exec_driver_sql("BEGIN IMMEDIATE")
         auth_tasks = [

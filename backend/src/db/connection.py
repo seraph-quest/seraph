@@ -13,14 +13,14 @@ With the stock driver that close does not end the transaction:
   first close: one clears the connection before the other closes it, and a
   close queued after the worker thread ended waits forever.
 
-``open_connection`` gives both layers one owner for the close. It is the
-``async_creator_fn`` of every engine in ``src``.
+``open_connection`` gives both layers one owner for the close. Every engine in
+``src`` opens its connections through it.
 
 A pool sets a new connection up (SQL functions, pragmas) before it records it.
 If a setup step fails or is cancelled, SQLAlchemy drops the connection without
 closing it, and its worker thread lives until garbage collection.
-``open_pooled_connection`` closes itself in that case; the engine calls
-``setup_finished`` after its last setup step (#1241).
+``open_pooled_connection``, which ``create_database_engine`` uses, closes itself
+in that case; the engine calls ``setup_finished`` after its last setup step (#1241).
 """
 from __future__ import annotations
 
@@ -83,6 +83,14 @@ class _OwnedConnection(aiosqlite.Connection):
             if self._in_setup:
                 self.stop()
             raise
+
+    async def rollback(self) -> None:
+        # SQLAlchemy ends an engine's first setup with a rollback, also after a
+        # failed or cancelled step. The close that step requested already rolls
+        # back, and an error from here would replace the original exception.
+        if self._in_setup and self._closed is not None:
+            return
+        await super().rollback()
 
     def setup_finished(self) -> None:
         """From here the pool owns this connection and closes it."""

@@ -492,9 +492,9 @@ async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_
     assert not any(re.match(pattern, message) for pattern in ignored)
 
 
-@pytest.mark.parametrize("interruption", [asyncio.CancelledError, sqlite3.OperationalError])
+@pytest.mark.parametrize("interruption", ["cancelled", "failed"])
 async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monkeypatch, interruption):
-    """Whatever setup step is cut short, the new connection's worker ends and the pool still works."""
+    """Whatever setup step is cut short, the caller sees that cause, the worker ends and the pool still works."""
     real_execute = aiosqlite.Connection._execute
     seen, steps, interrupt_at = [], 0, None
 
@@ -503,8 +503,10 @@ async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monke
         if self not in seen:
             seen.append(self)
         steps += 1
+        if steps == interrupt_at and interruption == "failed":
+            raise sqlite3.OperationalError("interrupted setup step")
         if steps == interrupt_at:
-            raise interruption("interrupted setup step")
+            asyncio.current_task().cancel()  # lands while this step is queued on the worker
         return await real_execute(self, fn, *args, **kwargs)
 
     monkeypatch.setattr(aiosqlite.Connection, "_execute", interrupted)
@@ -515,8 +517,9 @@ async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monke
             return (await connection.execute(text("SELECT 1"))).scalar_one()
 
     setup_ended = []
+    finish = db_engine._finish_connection_setup
     monkeypatch.setattr(db_engine, "_finish_connection_setup",
-                        lambda dbapi, _record: (setup_ended.append(steps), dbapi.driver_connection.setup_finished()))
+                        lambda *args: (setup_ended.append(steps), finish(*args)))
     probe = db_engine.create_database_engine(url)
     assert await use(probe) == 1
     await probe.dispose()
@@ -528,8 +531,11 @@ async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monke
         seen.clear()
         steps, interrupt_at = 0, step
         try:
-            with pytest.raises((interruption, db_engine.OperationalError)):
-                await use(database_engine)
+            (outcome,) = await asyncio.gather(asyncio.create_task(use(database_engine)), return_exceptions=True)
+            if interruption == "cancelled":
+                assert type(outcome) is asyncio.CancelledError, (step, outcome)
+            else:
+                assert "interrupted setup step" in str(outcome), (step, outcome)
             (dropped,) = seen
             await asyncio.to_thread(dropped._thread.join, LIVENESS_SECONDS)
             assert not dropped._thread.is_alive(), f"setup step {step} left its worker running"

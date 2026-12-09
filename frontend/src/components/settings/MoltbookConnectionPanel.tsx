@@ -3,6 +3,7 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import type { GoalInfo } from "../../types";
 import { MoltbookWriteControls } from "./MoltbookWriteControls";
+import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 import { clearMoltbookPending, moltbookRequest, moltbookStorageKey, readMoltbookPending,
   submitMoltbook, originalExecution, pendingApplied, equalMoltbookBody, readMoltbookLastJob, type MoltbookConnection, type MoltbookJob, type MoltbookPending } from "../../lib/moltbook";
 
@@ -11,6 +12,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
 }) {
   const generation = useRef(0);
   const controller = useRef<AbortController | null>(null);
+  const details = useCardDetails();
   const [connection, setConnection] = useState<MoltbookConnection | null>(null);
   const [keys, setKeys] = useState<string[]>([]);
   const [vaultKey, setVaultKey] = useState("");
@@ -153,11 +155,18 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       goal_id: selectedGoal.id, goal_revision: selectedGoal.revision, expected_revision: connection.revision,
     } });
   }
-  return <section aria-label="Moltbook connection" className="space-y-3 px-1">
+  const card = moltbookCard(storageKey, connection, error, !!pending);
+  const cardAction = card.kind === "unreadable"
+    ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => void refresh()}>Try again</button>
+    : details.open || !card.action ? null
+      : <button type="button" className={settingsActionClass} onClick={() => details.reveal("moltbook-vault-key")}>{card.action}</button>;
+
+  return <AccountCard label="Moltbook" status={card.status} tone={card.tone} detail={card.detail} action={cardAction} details={details}>
+  <section aria-label="Moltbook connection" className="space-y-3 px-1">
     <p>Moltbook is optional. Imported credentials grant no read or write consent. Account claim remains a manual human action.</p>
     <p role="status">{connection ? `${connection.mode.replace(/_/g, " ")} · ${connection.account_name || "Account not yet inspected"}` : "Loading local metadata"}</p>
     <button disabled={busy || !storageKey} onClick={() => void refresh()}>Refresh local metadata and original job</button>
-    <label className="block">Private Vault credential <select aria-label="Moltbook Vault credential" value={vaultKey} onChange={event => setVaultKey(event.target.value)}>
+    <label className="block">Private Vault credential <select id="moltbook-vault-key" aria-label="Moltbook Vault credential" value={vaultKey} onChange={event => setVaultKey(event.target.value)}>
       <option value="">Choose an owner Vault entry</option>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
     <button disabled={busy || !!pending || !vaultKey || !!connection?.active_job_id} onClick={() => void act({ method: "PUT", path: "/connection",
       body: { vault_key: vaultKey, request_key: crypto.randomUUID(), expected_revision: connection?.revision ?? null } })}>Import selected credential</button>
@@ -201,5 +210,22 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
     {output && <pre aria-label="Moltbook literal private output" className="whitespace-pre-wrap">{output}</pre>}
     {error && <p role="alert">{error}</p>}
     <p>No model call, heartbeat, voting, follow, private message, export, or learning is performed.</p>
-  </section>;
+  </section>
+  </AccountCard>;
+}
+
+type MoltbookCard = { kind: "signed-out" | "unconfirmed" | "unreadable" | "checking" | "off" | "set-up"; status: string; tone: SettingsTone; detail?: string; action?: string };
+
+/** The card's plain status, from the same connection read the controls use. */
+export function moltbookCard(storageKey: string | null, connection: MoltbookConnection | null, error: string | null, unconfirmed: boolean): MoltbookCard {
+  if (!storageKey) return { kind: "signed-out", status: "Sign in to set up Moltbook.", tone: "off" };
+  if (unconfirmed) return { kind: "unconfirmed", status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review" };
+  if (!connection) return error ? { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad" } : { kind: "checking", status: "Checking Moltbook…", tone: "off" };
+  if (!connection.configured) return { kind: "off", status: "Off (optional).", tone: "off", action: "Set up" };
+  return {
+    kind: "set-up",
+    status: connection.account_name ? `Set up as ${connection.account_name}.` : "Set up. Account not checked yet.",
+    tone: connection.account_name ? "good" : "warn",
+    detail: "Each read and post asks for your OK.",
+  };
 }

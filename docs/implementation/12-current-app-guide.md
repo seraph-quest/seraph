@@ -3969,10 +3969,36 @@ above each panel it absorbed, except where the panel already shows that name
 | --- | --- |
 | **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
 | **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
-| **Accounts** | Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook, Native |
+| **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
 | **Extensions** | Skills, Discover, MCP |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+Each Accounts card (#1280 PR 4, `AccountCard` in
+`frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
+one plain status line and at most one button; everything else sits under a
+closed **Details**, which holds the panel's earlier controls unchanged. The
+status comes from the same read the controls use, and the first state that
+applies wins:
+
+| Card | States, in order (button in bold) |
+| --- | --- |
+| Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, the same transit consent call) · Paired, notices allowed |
+| Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Not connected (**Connect calendar**) |
+| Mail | The same states for Gmail, with **Connect Gmail** |
+| GitHub | Checking · can't read (**Try again**) · Needs your OK, no repository chosen (**Choose repository**) · Allowed for owner/repository · Needs your OK, again after a new login (**Give your OK**) |
+| Forgejo | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Review**) · Off, optional (**Set up**) · Set up, account not verified (**Verify account**) · signed in, reading needs your OK (**Give your OK**) · Connected as login |
+| Moltbook | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Try again**) · Off, optional (**Set up**) · Set up as account |
+| Desktop | Checking · can't read · live (**Send test notification**) · turned off · needs a permission · running, waiting for a window · not running |
+
+A button whose only job is to open Details (Pair Telegram, Connect calendar,
+Connect Gmail, Choose repository, Give your OK, Set up, Verify account, Review)
+opens it on the first field to fill in and then steps aside. No card button
+saves a credential or gives consent that the panel did not already give with
+one click: **Allow notices** is the existing transit consent button, and **Try
+again** re-reads. Calendar reschedule profiles sit under the Calendar card's
+Details, GitHub activity under GitHub's, and selected-text pairing under
+Desktop's.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link

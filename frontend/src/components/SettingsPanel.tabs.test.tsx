@@ -17,7 +17,10 @@ import { useChatStore } from "../stores/chatStore";
 // #1280 PR 2: the 17 old tabs become 6. Every panel is a stub here; the test
 // checks where each one lands, not what it renders.
 vi.mock("./auth/OperatorAuthGate", () => ({ useOptionalOperatorAuth: () => null }));
-const { stub } = vi.hoisted(() => ({ stub: (name: string) => () => <div data-testid={`panel-${name}`} /> }));
+// A stub keeps the children a card holds under its Details (#1280 PR 4).
+const { stub } = vi.hoisted(() => ({
+  stub: (name: string) => ({ children }: { children?: unknown }) => <div data-testid={`panel-${name}`}>{children as never}</div>,
+}));
 vi.mock("./settings/ModelTab", () => ({ ModelTab: stub("model-tab") }));
 vi.mock("./settings/ScreenshotFolderPanel", () => ({ ScreenshotFolderPanel: stub("screenshot-folder") }));
 vi.mock("./settings/ReportDeliveryPanel", () => ({ ReportDeliveryPanel: stub("reports") }));

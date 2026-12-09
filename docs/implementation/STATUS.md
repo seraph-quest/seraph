@@ -1963,6 +1963,11 @@ output stay in that fold until a later #1280 slice. Evidence is component
 tests covering every old id and a mocked-API browser check of the Native and
 MCP deep links; the only backend changes are user-facing path strings. See the
 [app guide](./12-current-app-guide.md#settings-tabs-1280).
+#1280 PR 4 gives every Accounts panel (Telegram, Calendar, Mail, GitHub,
+Forgejo, Moltbook, Desktop) one card: a plain status line, at most one button,
+and the earlier controls unchanged under a closed Details. No request, payload
+or consent changed. Evidence is component tests per card state and a
+mocked-API browser check at three widths in both themes.
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 

@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 interface DaemonStatusData {
   connected: boolean;
@@ -101,7 +102,12 @@ function formatSurfaceLabel(value: string): string {
   return value.replace(/_/g, " ");
 }
 
-export function DaemonStatus() {
+export function DaemonStatus({ children }: {
+  /** More desktop controls, shown under the same Details. */
+  children?: ReactNode;
+} = {}) {
+  const details = useCardDetails();
+  const [readFailed, setReadFailed] = useState(false);
   const [status, setStatus] = useState<DaemonStatusData | null>(null);
   const [notifications, setNotifications] = useState<PendingNotification[]>([]);
   const [queuedInsights, setQueuedInsights] = useState<QueuedInsightItem[]>([]);
@@ -120,9 +126,12 @@ export function DaemonStatus() {
         setQueuedInsights(data.queued_insights ?? []);
         setRecentInterventions(data.recent_interventions ?? []);
         setRouteStatuses(data.reach?.route_statuses ?? []);
+        setReadFailed(false);
+      } else {
+        setReadFailed(true);
       }
     } catch {
-      // ignore
+      setReadFailed(true);
     }
   }
 
@@ -236,7 +245,45 @@ export function DaemonStatus() {
             ? "Desktop notification dismissed in browser"
           : "No desktop notification sent yet";
 
+  let cardStatus: string;
+  let tone: SettingsTone;
+  let cardDetail: string | undefined;
+  if (!status) {
+    cardStatus = readFailed ? "Seraph can't read the desktop app's status." : "Checking the desktop app…";
+    tone = readFailed ? "bad" : "off";
+  } else if (connected) {
+    cardStatus = "Desktop link is live.";
+    tone = "good";
+  } else if (isConfiguredOff) {
+    cardStatus = "The desktop app is turned off.";
+    tone = "off";
+  } else if (isPermissionBlocked) {
+    cardStatus = "The desktop app needs a permission.";
+    tone = "warn";
+  } else if (status.daemon_alive) {
+    cardStatus = "The desktop app is running and waiting for a window.";
+    tone = "warn";
+  } else {
+    cardStatus = "The desktop app isn't running.";
+    tone = "off";
+  }
+  if (status && needsRecovery) cardDetail = "How to fix it is under Details.";
+  if (connected && testState !== "idle") {
+    cardDetail = testState === "sent" ? "Test notification queued." : testState === "failed" ? "The test notification failed." : "Sending a test notification…";
+  }
+  const testButton = (
+    <button
+      type="button"
+      onClick={() => void handleSendTestNotification()}
+      disabled={testState === "sending"}
+      className={settingsActionClass}
+    >
+      {testState === "sending" ? "Sending..." : "Send test notification"}
+    </button>
+  );
+
   return (
+    <AccountCard label="Desktop" status={cardStatus} tone={tone} detail={cardDetail} action={connected ? testButton : null} details={details}>
     <div className="px-1">
       <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-2">
         Native Presence
@@ -286,7 +333,8 @@ export function DaemonStatus() {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        {/* While the link is live, the card's own button sends the test. */}
+        {!connected && <div className="flex items-center gap-2">
           <button
             onClick={() => void handleSendTestNotification()}
             disabled={testState === "sending"}
@@ -299,7 +347,7 @@ export function DaemonStatus() {
               {testState === "sent" ? "Queued" : testState === "failed" ? "Failed" : "Sending"}
             </span>
           )}
-        </div>
+        </div>}
 
         <div className="text-[9px] text-retro-text/50">
           <div className="flex items-center justify-between gap-2 mb-1">
@@ -432,5 +480,7 @@ export function DaemonStatus() {
         </div>
       </div>
     </div>
+    {children}
+    </AccountCard>
   );
 }

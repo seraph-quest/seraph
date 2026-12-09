@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 interface ConsentState { state: string; expires_at: string | null }
 interface TelegramStatus {
@@ -50,6 +51,7 @@ export function TelegramPairingPanel() {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
 
   async function call(path: string, init?: RequestInit): Promise<unknown> {
     const response = await apiFetch(API_URL + path, { ...init, signal: AbortSignal.timeout(10_000) });
@@ -67,7 +69,10 @@ export function TelegramPairingPanel() {
       if (!next) throw new Error("Telegram status response is invalid.");
       if (mounted.current) setStatus(next);
     } catch (failure) {
-      if (mounted.current) setMessage((failure instanceof Error ? failure.message : "Telegram status is unavailable.") + (status ? " Showing last-known status." : ""));
+      if (mounted.current) {
+        setFailed(true);
+        setMessage((failure instanceof Error ? failure.message : "Telegram status is unavailable.") + (status ? " Showing last-known status." : ""));
+      }
     }
   }
 
@@ -81,6 +86,7 @@ export function TelegramPairingPanel() {
     if (busy) return;
     setBusy(true);
     setMessage(null);
+    setFailed(false);
     try {
       await call(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
       if (!mounted.current) return;
@@ -88,7 +94,10 @@ export function TelegramPairingPanel() {
       setMessage(done);
       await refresh();
     } catch (failure) {
-      if (mounted.current) setMessage(failure instanceof Error ? failure.message : "Telegram request failed.");
+      if (mounted.current) {
+        setFailed(true);
+        setMessage(failure instanceof Error ? failure.message : "Telegram request failed.");
+      }
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -106,8 +115,41 @@ export function TelegramPairingPanel() {
 
   const paired = status?.pairing_state === "active";
   const transitActive = status?.transit?.state === "active";
+  const details = useCardDetails();
+  const allowNotices = () => void act("/api/telegram/consent", { boundary: "telegram_transit" }, "Transit consent granted.");
+
+  let cardStatus: string;
+  let tone: SettingsTone;
+  let action: ReactNode = null;
+  let cardDetail: string | undefined;
+  if (!status) {
+    cardStatus = message ? "Seraph can't read Telegram's status." : "Checking Telegram…";
+    tone = message ? "bad" : "off";
+    if (message) action = <button type="button" className={settingsActionClass} onClick={() => { setMessage(null); setFailed(false); void refresh(); }}>Try again</button>;
+  } else if (!paired) {
+    cardStatus = "Not paired.";
+    tone = "off";
+    // A button that only opens Details steps aside once Details is open.
+    if (!details.open) action = <button type="button" className={settingsActionClass} onClick={() => details.reveal("telegram-operator-id")}>Pair Telegram</button>;
+  } else if (!transitActive) {
+    cardStatus = "Paired. Notices need your OK.";
+    tone = "warn";
+    action = <button type="button" className={settingsActionClass} disabled={busy} onClick={allowNotices}>Allow notices</button>;
+  } else {
+    cardStatus = "Paired. Seraph may send you notices.";
+    tone = "good";
+  }
+  if (status?.last_error) {
+    tone = "warn";
+    cardDetail = "The last message didn't go through. See Details.";
+  }
+  // The outcome of the card's own button shows next to it while Details is closed.
+  // A failure's raw reason stays under Details.
+  if (status && message && !details.open) cardDetail = failed ? "That didn't work. The reason is under Details." : message;
+
   return (
-    <div className="mt-2 border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="telegram-pairing-panel">
+    <AccountCard label="Telegram" status={cardStatus} tone={tone} detail={cardDetail} action={action} details={details}>
+    <div className="border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="telegram-pairing-panel">
       <div className="flex items-center justify-between gap-2 mb-1">
         <div className="text-[10px] text-retro-text">Telegram pairing</div>
         <div className="text-retro-text/60">{status ? status.pairing_state.replace(/_/g, " ") : "status loading"}</div>
@@ -136,11 +178,12 @@ export function TelegramPairingPanel() {
       </div>
       <div className="mt-2 flex flex-wrap gap-2">
         <button type="button" disabled={busy} onClick={pair} className={buttonClass}>{paired ? "Re-pair Telegram" : "Pair Telegram"}</button>
-        <button type="button" disabled={busy || !paired || transitActive} onClick={() => void act("/api/telegram/consent", { boundary: "telegram_transit" }, "Transit consent granted.")} className={buttonClass}>Grant transit consent</button>
+        <button type="button" disabled={busy || !paired || transitActive} onClick={allowNotices} className={buttonClass}>Grant transit consent</button>
         <button type="button" disabled={busy || !transitActive} onClick={() => void act("/api/telegram/consent/telegram_transit/revoke", null, "Transit consent revoked.")} className={buttonClass}>Revoke transit consent</button>
         <button type="button" disabled={busy || !paired} onClick={() => void act("/api/telegram/revoke", null, "Telegram pairing revoked.")} className={buttonClass}>Unpair</button>
       </div>
       {message && <div role="status" className="mt-1 text-retro-text/70">{message}</div>}
     </div>
+    </AccountCard>
   );
 }

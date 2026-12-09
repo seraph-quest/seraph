@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
 
@@ -13,7 +13,8 @@ const DOT: Record<SettingsTone, string> = {
   good: "bg-green-400",
   warn: "bg-yellow-400",
   bad: "bg-red-400",
-  off: "bg-retro-text/30",
+  // A hollow ring in the text colour, so "off" stays visible in the light theme too.
+  off: "border border-current opacity-60",
 };
 
 export const settingsActionClass =
@@ -83,5 +84,77 @@ export function SettingsFold({
       </summary>
       {opened && <div className="mt-2 flex flex-col gap-2">{children}</div>}
     </details>
+  );
+}
+
+/**
+ * A closed "Details" fold inside an Accounts card (#1280 PR 4). Its content
+ * stays mounted, because the card's status line is computed from the same
+ * reads; it is only folded away until the operator (or the card's primary
+ * button) opens it.
+ */
+export function SettingsDetails({ open, onToggle, children }: {
+  open: boolean;
+  onToggle: (open: boolean) => void;
+  children: ReactNode;
+}) {
+  return (
+    <details open={open} className="text-[10px]">
+      <summary
+        className="cursor-pointer text-retro-text/70"
+        onClick={(event) => {
+          event.preventDefault();
+          onToggle(!open);
+        }}
+      >
+        Details
+      </summary>
+      <div className="mt-2 flex flex-col gap-3">{children}</div>
+    </details>
+  );
+}
+
+/** Open state of a card's Details, plus a way to open it and focus a field in it. */
+export interface CardDetails {
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  /** Open Details and move focus to the element with this DOM id. */
+  reveal: (focusId?: string) => void;
+}
+
+export function useCardDetails(): CardDetails {
+  const [open, setOpen] = useState(false);
+  const [focusId, setFocusId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open || !focusId) return;
+    document.getElementById(focusId)?.focus();
+    setFocusId(null);
+  }, [open, focusId]);
+  const reveal = useCallback((id?: string) => {
+    setOpen(true);
+    if (id) setFocusId(id);
+  }, []);
+  return { open, setOpen, reveal };
+}
+
+/**
+ * One Accounts card (#1280 PR 4, design section 3): the service name, one plain
+ * status line, at most one button, and everything else under a closed Details.
+ */
+export function AccountCard({
+  label, status, tone, detail, action, details, children,
+}: {
+  label: string;
+  status: string;
+  tone: SettingsTone;
+  detail?: ReactNode;
+  action?: ReactNode;
+  details: CardDetails;
+  children: ReactNode;
+}) {
+  return (
+    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={action}>
+      <SettingsDetails open={details.open} onToggle={details.setOpen}>{children}</SettingsDetails>
+    </SettingsRow>
   );
 }

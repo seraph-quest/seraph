@@ -170,7 +170,7 @@ interface McpServer {
  */
 function SettingsGroup({ anchor, title, children }: { anchor: string; title?: string; children: ReactNode }) {
   return (
-    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4">
+    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4 empty:hidden">
       {title && (
         <div className="px-1 text-[10px] uppercase tracking-wider text-retro-border font-bold">{title}</div>
       )}
@@ -823,43 +823,46 @@ export function SettingsPanel() {
 
           {activeSection === "accounts" && (
           <>
-          <SettingsGroup anchor="telegram" title="Telegram">
+          {/* One card per account (#1280 PR 4): a status line, at most one button, a closed Details. */}
+          <SettingsGroup anchor="telegram">
             <TelegramPairingPanel />
           </SettingsGroup>
-          <SettingsGroup anchor="calendar" title="Calendar">
+          <SettingsGroup anchor="calendar">
             <CalendarConnectionPanel
               service="calendar_readonly"
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-            <CalendarRescheduleProfiles
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
+            >
+              <CalendarRescheduleProfiles
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </CalendarConnectionPanel>
           </SettingsGroup>
-          <SettingsGroup anchor="mail" title="Mail">
+          <SettingsGroup anchor="mail">
             <MailConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
             />
           </SettingsGroup>
-          <SettingsGroup anchor="github" title="GitHub">
+          <SettingsGroup anchor="github">
             <GitHubConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-            <GitHubActivityPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
+            >
+              <GitHubActivityPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </GitHubConnectionPanel>
           </SettingsGroup>
-          <SettingsGroup anchor="forgejo" title="Forgejo">
+          <SettingsGroup anchor="forgejo">
             <ForgejoTitlePanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
             />
           </SettingsGroup>
-          <SettingsGroup anchor="moltbook" title="Moltbook">
+          <SettingsGroup anchor="moltbook">
             <MoltbookConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
@@ -868,9 +871,10 @@ export function SettingsPanel() {
           <SettingsGroup anchor="connectors">
             <ConnectorAccounts />
           </SettingsGroup>
-          <SettingsGroup anchor="native" title="Native">
-            <DaemonStatus />
-            <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
+          <SettingsGroup anchor="native">
+            <DaemonStatus>
+              <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
+            </DaemonStatus>
           </SettingsGroup>
           </>
           )}

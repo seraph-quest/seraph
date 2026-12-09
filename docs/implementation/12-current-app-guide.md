@@ -4005,9 +4005,9 @@ Details control. Button words several cards share carry the card's name for
 screen readers ("Set up Forgejo", "Try again for Telegram", "Review Calendar").
 A card says Checking until its first read answers; Moltbook's Details refresh
 and retry wait for that read. After a desktop test notification the card shows
-the result beside the current waiting count. A Settings deep link to an Accounts card (for example the
-"Needs you" rail's **Open Settings → Accounts → Desktop**) opens that card's
-Details.
+the result beside the current waiting count. A Settings deep link to an
+Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
+Desktop**) opens that card's Details.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link

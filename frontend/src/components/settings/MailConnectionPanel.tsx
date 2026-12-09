@@ -418,6 +418,8 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
     if (!ownerScope) {
       generationRef.current += 1;
       requestControllerRef.current?.abort();
+      // The aborted read can no longer clear this; without it the card would stay on Checking.
+      setLoading(false);
       setConnections([]);
       setSelectedConnectionId("");
       setLabels({});

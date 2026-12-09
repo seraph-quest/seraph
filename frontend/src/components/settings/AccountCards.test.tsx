@@ -39,14 +39,13 @@ async function revealsOnto(view: ReturnType<typeof render>, status: string, butt
   expect(details.open).toBe(false);
   const fetchMock = vi.mocked(fetch);
   const callsBefore = fetchMock.mock.calls.length;
-  const named = new RegExp(`^${button.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
-  fireEvent.click(screen.getAllByRole("button", { name: named })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: button })[0]);
   expect(details.open).toBe(true);
   // The card's button only opens Details: it sends nothing.
   const sent = fetchMock.mock.calls.slice(callsBefore).filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET").toUpperCase() !== "GET");
   expect(sent).toEqual([]);
   expect(focused()).toHaveFocus();
-  expect(screen.queryAllByRole("button", { name: named }).filter((node) => !details.contains(node))).toHaveLength(0);
+  expect(screen.queryAllByRole("button", { name: button }).filter((node) => !details.contains(node))).toHaveLength(0);
   return details;
 }
 
@@ -398,7 +397,7 @@ describe("Cards rendered with their panels", () => {
       "/api/goals/tree": [], "/api/vault/keys": [],
     }));
     const view = render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
-    await revealsOnto(view, "Off (optional).", "Set up", () => screen.getByLabelText("Forgejo credential Vault key"));
+    await revealsOnto(view, "Off (optional).", "Set up Forgejo", () => screen.getByLabelText("Forgejo credential Vault key"));
   });
 
   it("Forgejo: Try again re-runs the whole first load, so the card and pickers recover", async () => {
@@ -510,6 +509,16 @@ describe("Cards rendered with their panels", () => {
     expect(await screen.findByText("Not connected.")).toBeInTheDocument();
   });
 
+  it("Mail: signing out during the first read leaves Checking for the sign-in line", async () => {
+    const table = routes({ "/api/capabilities/mail/watches": { watches: [] }, "/api/goals/tree": [] });
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/capabilities/mail/connections")
+      ? new Promise<Response>(() => undefined) : table(input, init)));
+    const view = render(<MailConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(screen.getByText("Checking Gmail…")).toBeInTheDocument();
+    view.rerender(<MailConnectionPanel ownerPrincipalId={null} ownerSessionId={null} />);
+    expect(await screen.findByText("Sign in to connect Gmail.")).toBeInTheDocument();
+  });
+
   it("names shared card buttons after their card", async () => {
     vi.stubGlobal("fetch", routes({
       "/api/capabilities/forgejo/connection": { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null, provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true },
@@ -544,7 +553,7 @@ describe("Cards rendered with their panels", () => {
       "/api/goals/tree": [], "/api/vault/keys": [],
     }));
     const view = render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
-    await revealsOnto(view, "Off (optional).", "Set up", () => screen.getByLabelText("Moltbook Vault credential"));
+    await revealsOnto(view, "Off (optional).", "Set up Moltbook", () => screen.getByLabelText("Moltbook Vault credential"));
   });
 });
 

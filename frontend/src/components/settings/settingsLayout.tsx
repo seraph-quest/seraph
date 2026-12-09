@@ -178,10 +178,6 @@ export function useCardDetails(): CardDetails {
 }
 
 /**
- * One Accounts card (#1280 PR 4, design section 3): the service name, one plain
- * status line, at most one button, and everything else under a closed Details.
- */
-/**
  * Button words several cards share get the card's name, so a screen reader's
  * button list says which card each one acts on ("Set up Forgejo"). The visible
  * words stay first in the name.
@@ -201,6 +197,10 @@ function namedAction(action: ReactNode, label: string): ReactNode {
   return cloneElement(action, { "aria-label": name(label) });
 }
 
+/**
+ * One Accounts card (#1280 PR 4, design section 3): the service name, one plain
+ * status line, at most one button, and everything else under a closed Details.
+ */
 export function AccountCard({
   label, status, tone, detail, action, details, children,
 }: {

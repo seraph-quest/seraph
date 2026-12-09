@@ -117,7 +117,7 @@ describe("Where models run", () => {
     expect(save).toBeEnabled();
     fireEvent.click(save);
     await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
-    expect(props.onSave.mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
+    expect(vi.mocked(props.onSave).mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
       schema_version: "seraph.own_server.setup.v1", base_url: URL_HTTP, slot_providers: { text: "own_server" },
       api_key: "typed-key", slots: { text: { model_id: "parked-model", enabled: true, max_input_tokens: 32768,
         max_output_tokens: 2048, timeout_seconds: 120, data_egress_acknowledged: true } } } });
@@ -287,7 +287,7 @@ describe("Saved own server", () => {
     expect(props.onSave).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Use NEAR AI for text" }));
     await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
-    expect(props.onSave.mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
+    expect(vi.mocked(props.onSave).mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
       schema_version: "seraph.own_server.setup.v1", slot_providers: { text: "near_tee" } } });
   });
 
@@ -300,7 +300,7 @@ describe("Saved own server", () => {
     fireEvent.click(screen.getByRole("button", { name: "Keep the saved key" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove key" }));
     await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
-    expect(props.onSave.mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
+    expect(vi.mocked(props.onSave).mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
       schema_version: "seraph.own_server.setup.v1", clear_api_key: true } });
   });
 

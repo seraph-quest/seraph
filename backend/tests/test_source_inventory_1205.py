@@ -87,7 +87,10 @@ _GAP = inventory.Gap("src.pkg.mod:Thing", frozenset({"router"}), None, None, "py
     (inventory.Exclusion("src.pkg.mod:Thing", frozenset({"thread"}), "vibes", "why"), "exclusion_kind_unknown"),
     (inventory.Exclusion("src.pkg.mod:Thing", frozenset({"thread"}), "utility", " "), "reason_not_one_line"),
 ])
-def test_row_problems_rejects_a_planted_bad_row(row, problem):
+def test_row_problems_rejects_a_planted_bad_row(row, problem, monkeypatch):
+    # No gap is left (#1211), so the planted gap's owner is registered for this check only.
+    from types import MappingProxyType
+    monkeypatch.setattr(inventory, "GAP_OWNERS", MappingProxyType({"#1211": "a planted gap owner"}))
     assert inventory.row_problems(_OWNER) == [] and inventory.row_problems(_GAP) == []
     assert problem in inventory.row_problems(row)
 

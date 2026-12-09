@@ -1,6 +1,6 @@
 """#1327 (ADR-036 §5): the browser capability seam ``seraph.browser.v1``.
 
-The domain row and its exact-prefix introduction, its bundle and operator-only
+The domain row and its exact-prefix introduction, its bundle and proof-gated (#1211)
 cutover, the seam's activation of the browser provider, and the route and tool
 gates (the admitting commits are in ``test_browser_seam_admission_1327``). Losing the
 seam blocks only browser capability; chat, settings and management keep
@@ -220,14 +220,22 @@ def sessions():
 # ------------------------------------------------------------------ activation
 
 @pytest.mark.asyncio
-async def test_boot_never_cuts_the_browser_seam_over(db):
+async def test_boot_cuts_the_browser_seam_over_only_on_its_proof(db):
+    """#1211: proof-gated. Without this boot's proof the seam stays legacy; with it, it is cut over once."""
+    from src.runtime_plugins.bridge import CordisHost
     from tests.test_cordis_services_core import _boot_host
     await _seed(db)
-    receipts = await run_boot_cutover(_boot_host({BROWSER_DOMAIN: "d" * 64}))
-    assert BROWSER_DOMAIN not in {item["runtime_domain"] for item in receipts}
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(CordisHost())}
+    assert receipts[BROWSER_DOMAIN] == {"runtime_domain": BROWSER_DOMAIN, "action": "deferred",
+                                        "reason": "cordis_boot_proof_missing"}
     async with db() as session:
         row = await session.get(RuntimeCompositionState, BROWSER_DOMAIN)
     assert (row.owner_kind, row.epoch, row.state) == ("legacy", 1, "ready")
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(_boot_host({BROWSER_DOMAIN: "d" * 64}))}
+    assert (receipts[BROWSER_DOMAIN]["action"], receipts[BROWSER_DOMAIN]["state"]) == ("cut_over", "ready")
+    async with db() as session:
+        row = await session.get(RuntimeCompositionState, BROWSER_DOMAIN)
+    assert (row.owner_kind, row.epoch, row.state) == ("cordis", 2, "ready")
 
 
 def test_an_unattached_seam_serves_as_before():

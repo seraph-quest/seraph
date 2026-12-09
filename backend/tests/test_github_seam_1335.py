@@ -1,7 +1,7 @@
 """#1335: the GitHub execution capability seam ``seraph.github.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the boundary against the
+proof-gated boot cutover (#1211), the inventory mapping, the boundary against the
 repository seam, the shared capability-seam activation rules and every
 admission point: a closed seam refuses new GitHub work at (or inside) its
 admitting commit, before any run row, job, approval use, reservation, intent,
@@ -79,7 +79,7 @@ def test_the_boundary_leaves_repository_publication_and_the_connection_to_their_
     assert not github_seam.serves("/api/capabilities/github/preparex")
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == GITHUB_DOMAIN)
     assert entry.prerequisites == ()
     assert GITHUB_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof

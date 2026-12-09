@@ -45,9 +45,6 @@ def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_hos
         WEBSOCKET_DOMAIN)
     prerequisites = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert prerequisites[HTTP_DOMAIN] == (SETTINGS_DOMAIN,) and prerequisites[WEBSOCKET_DOMAIN] == (HTTP_DOMAIN,)
-    # Review B1 on #1351: boot never cuts an interface over; only an explicit operator transition does.
-    # Exactly the interfaces plus the optional capability seams (#1327) and adapter interfaces (#1209);
-    # nothing else is operator-only.
     from src.runtime_plugins.ownership import ADAPTER_DOMAINS, CAPABILITY_SEAM_DOMAINS
     # #1211 PR B: no operator-only domain is left; boot cuts these over on its own proof.
     assert {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS, *ADAPTER_DOMAINS} <= PROOF_GATED_DOMAINS
@@ -367,25 +364,21 @@ async def test_an_unauthenticated_request_gets_the_503_without_composition_detai
 
 @pytest.mark.asyncio
 async def test_a_lost_cordis_child_never_takes_down_the_cockpit_repair_surface(client, db):
-    """Review B1 on #1351: a stale or crashed child after an interface cutover."""
+    """Review B1 on #1351: a later boot without the tree's proof after an interface cutover."""
     from src.runtime_plugins.bridge import CordisHost
     from tests.test_cordis_services_core import _boot_host
     await _seed(db)
     digests = {domain: f"{index}" * 64 for index, domain in enumerate(INTERFACE_DOMAINS, start=1)}
     proving = _boot_host(digests)
-    # Boot, even with a child proving every interface plugin, never cuts an interface over.
-    receipts = await run_boot_cutover(proving)
-    assert not {item["runtime_domain"] for item in receipts} & set(INTERFACE_DOMAINS)
+    # #1211: boot cuts the interfaces over on its own proof (settings, then HTTP, then WebSocket).
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(proving)}
+    assert all((receipts[domain]["action"], receipts[domain]["state"]) == ("cut_over", "ready")
+               for domain in INTERFACE_DOMAINS), receipts
     await interface_gate.attach(proving, bundles=None, audit=False)
     assert {item["domain"]: (item["state"], item["owner_kind"]) for item in interface_gate.status()} == {
-        domain: ("active", "legacy") for domain in INTERFACE_DOMAINS}
-    # An operator moves all three to Cordis explicitly (settings, then HTTP, then WebSocket).
-    for domain in INTERFACE_DOMAINS:
-        moved = await transition_domain(domain, "cordis", host=proving, actor="operator:test")
-        assert (moved["owner_kind"], moved["state"]) == ("cordis", "ready")
-    await interface_gate.refresh()
+        domain: ("active", "cordis") for domain in INTERFACE_DOMAINS}
     assert (await client.get("/api/tools")).status_code == 200
-    # A later boot: the child is down (or Node/dist is stale). Boot moves nothing back or forth.
+    # A later boot without the tree's proof (Node or dist stale) moves nothing back or forth.
     stopped = CordisHost()
     assert not {item["runtime_domain"] for item in await run_boot_cutover(stopped)} & set(INTERFACE_DOMAINS)
     await interface_gate.attach(stopped, bundles=None, audit=False)

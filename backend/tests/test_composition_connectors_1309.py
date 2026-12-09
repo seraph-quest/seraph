@@ -84,7 +84,7 @@ def test_the_row_is_an_optional_capability_seam_last_in_the_capabilities_bundle(
     assert spec == {"id": DOMAIN, "required": False, "dependencies": [], "config": {"providers": {}}}
 
 
-def test_boot_never_cuts_the_seam_over_and_its_inventory_rows_are_its_lifespan_steps():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_its_inventory_rows_are_its_lifespan_steps():
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
     assert entry.prerequisites == () and DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}

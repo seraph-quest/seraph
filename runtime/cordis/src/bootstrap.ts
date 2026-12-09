@@ -10,7 +10,7 @@
  * the supervisor ends, which its worker sees as parent loss. */
 import type { Readable, Writable } from 'node:stream';
 import { Composition, DROPPABLE_BUNDLES, packageIdentity, PACKAGE_ROOT, parseDropped } from './composition.js';
-import { MAX_PENDING, ProtocolError, readFrames, writeFrame, validateFacadeRequest, validateIncomingDeadline, validateProviderReport, type FacadeActivate, type Frame, type Json, type Method } from './protocol.js';
+import { InputEnded, MAX_PENDING, ProtocolError, readFrames, writeFrame, validateFacadeRequest, validateIncomingDeadline, validateProviderReport, type FacadeActivate, type Frame, type Json, type Method } from './protocol.js';
 import { isServiceMethod, validateInput, validateResult, type Input, type ServiceMethod } from './contracts/methods.js';
 import type { ScopedRequestClient } from './contracts/client.js';
 import { Resources } from './resources.js';
@@ -52,7 +52,11 @@ export async function serveTree(input: Readable, output: Writable, scopes: reado
 
 /** One session. Resolves true after a clean `runtime.shutdown` and false when the input ended. */
 async function serveSession(frames: AsyncIterator<Frame>, output: Writable, identities: ReadonlyMap<string, Identity>, closeInput: () => void): Promise<boolean> {
-  const first = await frames.next();
+  // The worker's end closing is the end of the channel, never a failure of the tree.
+  const next = async (): Promise<IteratorResult<Frame>> => {
+    try { return await frames.next(); } catch (error) { if (error instanceof InputEnded) return { done: true, value: undefined }; throw error; }
+  };
+  const first = await next();
   if (first.done) return false;
   const hello = first.value;
   const identity = identities.get(hello.composition_digest);
@@ -115,8 +119,8 @@ async function serveSession(frames: AsyncIterator<Frame>, output: Writable, iden
     return Promise.resolve();
   };
   try {
-    for (let next: IteratorResult<Frame> = first; !next.done; next = await frames.next()) {
-      const frame = next.value;
+    for (let item: IteratorResult<Frame> = first; !item.done; item = await next()) {
+      const frame = item.value;
       if (failure || frame.seq !== inboundSeq + 1 || frame.composition_digest !== identity.composition_digest || frame.package_digest !== identity.package_digest) throw new ProtocolError("frame identity or deadline mismatch");
       validateIncomingDeadline(frame);
       if (nonce === undefined) {

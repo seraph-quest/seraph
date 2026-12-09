@@ -25,6 +25,8 @@ export interface Frame {
   deadline_at: number; payload: Record<string, Json>;
 }
 export class ProtocolError extends Error {}
+/** The input ended, cleanly or mid-frame: the peer is gone. Not a frame the tree rejected (#1211). */
+export class InputEnded extends ProtocolError {}
 const fields = ['protocol', 'boot_nonce', 'request_id', 'seq', 'kind', 'method', 'invocation_ref', 'composition_epoch', 'composition_digest', 'package_digest', 'deadline_at', 'payload'];
 const methods = new Set<string>(['bootstrap.hello', 'runtime.ready', 'runtime.status', 'runtime.quiesce', 'runtime.shutdown', 'invocation.cancel', 'provider.readiness', 'provider.quiesce', 'provider.activate', 'provider.deactivate']);
 const hex64 = /^[0-9a-f]{64}$/;
@@ -254,7 +256,7 @@ export async function* readFrames(stream: Readable): AsyncGenerator<Frame> {
     }
     if (buffered.length > MAX_FRAME) throw new ProtocolError('frame buffer exceeded');
   }
-  throw new ProtocolError('owned pipe lost or incomplete frame');
+  throw new InputEnded('owned pipe lost or incomplete frame');
 }
 export async function writeFrame(stream: Writable, frame: Frame, resources: Resources): Promise<void> {
   const remaining = Math.min(CONTROL_TIMEOUT_MS, frame.deadline_at - Date.now());

@@ -1,7 +1,7 @@
 """#1209 (A3.3-6): the optional observer and channel interface domains.
 
 Their rows are optional domains added by the shared additive rule (#1327); both are ``required: false``,
-operator-only and degrade only their own adapters. Each adapter runs only while
+proof-gated (#1211) and degrade only their own adapters. Each adapter runs only while
 its domain is active and its own durable consent is current, which survives a
 restart. External transports stay denied: the Telegram state is a database row,
 no provider is contacted and no daemon is started.
@@ -29,7 +29,7 @@ from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 
 # ------------------------------------------------------------------ tables and migration
 
-def test_the_adapter_rows_are_optional_domains_and_operator_only():
+def test_the_adapter_rows_are_optional_domains_and_proof_gated():
     assert ADAPTER_DOMAINS == (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
     # Added by the shared additive optional-domain rule, after the #1327 browser seam, under #1209
     # (the #1330 documents, #1329 sandbox, #1328 repository, #1331 MCP, #1333 mail, #1334 calendar, #1335 GitHub and #1309 connectors seams follow them).
@@ -47,7 +47,7 @@ def test_the_adapter_rows_are_optional_domains_and_operator_only():
     assert adapters.DOMAIN_BUNDLES == {domain: DOMAIN_BUNDLES[domain] for domain in ADAPTER_DOMAINS}
     assert not any(is_pinned_domain(domain) for domain in ADAPTER_DOMAINS)
     assert {DOMAIN_PROVIDERS[domain] for domain in ADAPTER_DOMAINS} == {"python"}
-    # Review lesson on #1351: boot never moves an optional adapter domain, so a lost child can't take core down.
+    # #1211: boot moves an optional adapter domain only on its own proof; a lost tree ends the worker too.
     manifest = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert all(manifest[domain] == () for domain in ADAPTER_DOMAINS)
     assert set(ADAPTER_DOMAINS) <= PROOF_GATED_DOMAINS  # #1211: boot cuts them over on its own proof

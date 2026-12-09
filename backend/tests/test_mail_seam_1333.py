@@ -1,7 +1,7 @@
 """#1333: the mail capability seam ``seraph.mail.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the shared capability-seam
+proof-gated boot cutover (#1211), the inventory mapping, the shared capability-seam
 activation rules and every admission point: a closed seam refuses new mail
 work at (or inside) its admitting commit, before any job, lease, approval use,
 send-once intent or Gmail contact, answers its routes with the shared typed
@@ -67,7 +67,7 @@ def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle(
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == MAIL_DOMAIN)
     assert entry.prerequisites == ()
     assert MAIL_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof

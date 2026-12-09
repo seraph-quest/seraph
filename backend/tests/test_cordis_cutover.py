@@ -27,24 +27,29 @@ pytestmark = [needs_cordis, pytest.mark.asyncio]
 
 # #1020 adds the presets (cut over first; agent-loop's prerequisite) and guardian domains.
 # #1025 appends the scheduler lifecycle, then the dispatcher lifecycle (D3 order).
-# #1208's interface domains follow in the manifest but are operator-only: boot never moves them.
+# #1208's interface domains, the capability seams and the adapters follow; since #1211 boot cuts them
+# over on its own proof, like the lifecycle domains.
 MANIFEST = [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN, "seraph.delegation.v1", "seraph.board-workers.v1",
             "seraph.scheduler.v1", "seraph.dispatch.v1"]
 # What the operator API lists and can move: the boot manifest plus the interfaces.
 OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
-                     "seraph.browser.v1",  # #1327 capability seam, operator-only too
-                     # #1209: the optional observer and channel interfaces, operator-only too.
+                     "seraph.browser.v1",  # #1327 capability seam
+                     # #1209: the optional observer and channel interfaces.
                      "seraph.observer.v1", "seraph.channels.v1",
-                     "seraph.documents.v1",  # #1330 capability seam, operator-only too
+                     "seraph.documents.v1",  # #1330 capability seam
                      "seraph.sandbox.v1",  # #1329 capability seam
                      "seraph.repository.v1",  # #1328 capability seam
-                     "seraph.external-adapters.v1",  # #1331 capability seam, operator-only too
-                     "seraph.mail.v1",  # #1333 capability seam, operator-only too
-                     "seraph.calendar.v1",  # #1334 capability seam, operator-only too
-                     "seraph.github.v1",  # #1335 capability seam, operator-only too
-                     "seraph.connectors.v1"]  # #1309 capability seam, operator-only too
+                     "seraph.external-adapters.v1",  # #1331 capability seam
+                     "seraph.mail.v1",  # #1333 capability seam
+                     "seraph.calendar.v1",  # #1334 capability seam
+                     "seraph.github.v1",  # #1335 capability seam
+                     "seraph.connectors.v1"]  # #1309 capability seam
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
+# #1211: proof-gated like the lifecycle domains. Without proof the ones with no prerequisite are deferred;
+# HTTP and WebSocket wait for settings and HTTP and say nothing.
+GATED_MANIFEST = OPERATOR_MANIFEST[len(MANIFEST):]
+UNBLOCKED_GATED = [domain for domain in GATED_MANIFEST if domain not in ("seraph.http.v1", "seraph.websocket.v1")]
 
 
 def _by_domain(receipts):
@@ -66,9 +71,11 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
     receipts = _by_domain(await run_boot_cutover(stopped))
     # #1025: the lifecycle domains move only on this boot's proof; without it the scheduler
     # stays legacy/ready (deferred, unmarked) and dispatch waits for its prerequisite.
-    assert list(receipts) == TURN_MANIFEST + ["seraph.scheduler.v1"]
+    assert list(receipts) == TURN_MANIFEST + ["seraph.scheduler.v1"] + UNBLOCKED_GATED
     assert all(receipts[domain]["action"] == "cut_over" and receipts[domain]["state"] == "blocked"
                for domain in TURN_MANIFEST)
+    assert all(receipts[domain] == {"runtime_domain": domain, "action": "deferred", "reason": "cordis_boot_proof_missing"}
+               for domain in UNBLOCKED_GATED)
     assert receipts["seraph.scheduler.v1"] == {"runtime_domain": "seraph.scheduler.v1", "action": "deferred",
                                                "reason": "cordis_boot_proof_missing"}
     status = await chat_runtime_status(stopped)
@@ -76,7 +83,7 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
     assert status["reason"].startswith("cordis_") and status["recovery"]
     # A restart while the host is still down changes nothing, so it audits nothing and never says "completed".
     again = _by_domain(await run_boot_cutover(stopped))
-    assert list(again) == TURN_MANIFEST + ["seraph.scheduler.v1"]
+    assert list(again) == TURN_MANIFEST + ["seraph.scheduler.v1"] + UNBLOCKED_GATED
     assert all(again[domain]["action"] == "still_blocked" for domain in TURN_MANIFEST)
     assert again["seraph.scheduler.v1"]["action"] == "deferred"
     assert await _events(BOOT_EVENT) == []
@@ -85,11 +92,11 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
         # A later boot with a ready runtime completes the same cutover, never a second one,
         # and cuts the lifecycle domains over for the first time on its proof.
         completed = _by_domain(await run_boot_cutover(host))
-        assert list(completed) == MANIFEST
+        assert list(completed) == OPERATOR_MANIFEST
         assert all(completed[domain]["action"] == "completed" and completed[domain]["state"] == "ready"
                    for domain in TURN_MANIFEST)
         assert all(completed[domain]["action"] == "cut_over" and completed[domain]["state"] == "ready"
-                   for domain in LIFECYCLE_MANIFEST)
+                   for domain in LIFECYCLE_MANIFEST + GATED_MANIFEST)
         # Each completion is audited, but none is a second cutover marker.
         boots = await _events(BOOT_EVENT)
         assert sorted(item["runtime_domain"] for item in boots) == sorted(TURN_MANIFEST)
@@ -98,7 +105,7 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
         status = await chat_runtime_status(host)
         assert (status["loop"], status["owner_kind"]) == ("cordis.agent-loop.v1", "cordis")
         assert await run_boot_cutover(host) == []
-        assert len(await _events(CUTOVER_EVENT)) == len(MANIFEST)
+        assert len(await _events(CUTOVER_EVENT)) == len(OPERATOR_MANIFEST)
 
 
 async def test_rollback_is_sticky_and_re_cutover_takes_a_higher_epoch(accounting_db, real_auth):  # noqa: F811
@@ -235,7 +242,7 @@ async def test_production_transitions_require_the_runtime_owner_lease(accounting
         assert not production.runtime_workspace_owner_held()
         # Without the lease a production process moves nothing, at boot or live.
         assert await run_boot_cutover(host) == [{"runtime_domain": domain, "action": "deferred",
-                                                 "reason": "composition_owner_lease_missing"} for domain in MANIFEST]
+                                                 "reason": "composition_owner_lease_missing"} for domain in OPERATOR_MANIFEST]
         with pytest.raises(CompositionBindingError) as missing:
             await transition_domain(AGENT_LOOP_DOMAIN, "cordis", host=host, actor="operator:test")
         assert missing.value.reason_code == "composition_owner_lease_missing"
@@ -317,7 +324,7 @@ async def test_boot_refreshes_a_stale_cordis_digest_and_status_names_the_drift(a
         assert (await chat_runtime_status(rebuilt))["loop"] == "cordis.agent-loop.v1"
         assert await run_boot_cutover(rebuilt) == []
         # Still one default cutover marker per domain: a refresh is not a re-cut, but it is audited.
-        assert len(await _events(CUTOVER_EVENT)) == len(MANIFEST)
+        assert len(await _events(CUTOVER_EVENT)) == len(OPERATOR_MANIFEST)
         [boot] = [item for item in await _events(BOOT_EVENT) if item["runtime_domain"] == AGENT_LOOP_DOMAIN]
         assert (boot["reason"], boot["epoch"], boot["prior"]["epoch"]) == ("digest_refreshed", cut["epoch"] + 1, cut["epoch"])
 

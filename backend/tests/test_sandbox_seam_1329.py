@@ -1,6 +1,6 @@
 """#1329 (ADR-036 §5): the sandbox, process and tool-package capability seam ``seraph.sandbox.v1``.
 
-The domain row, its bundle and operator-only cutover, the inventory rows it now
+The domain row, its bundle and proof-gated boot cutover (#1211), the inventory rows it now
 owns, the seam's activation, and every consumer gate: the tool registry,
 ``run_command``, ``start_process``, the tool-package supervisor start, the
 native tool-package claim and the dispatcher preflight. Each refusal happens

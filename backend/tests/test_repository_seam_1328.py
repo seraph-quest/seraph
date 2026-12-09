@@ -1,6 +1,6 @@
 """#1328 (ADR-036 §5): the repository-work capability seam ``seraph.repository.v1``.
 
-The domain row and its additive introduction, its bundle and operator-only
+The domain row and its additive introduction, its bundle and proof-gated (#1211)
 cutover, the seam's activation, and every consumer gate: the routes, repository
 Task admission, WorkBoard dispatch, iteration consent and execution, repair
 proposals, publication, the native fixture and the sandbox launch chokepoint.
@@ -228,15 +228,16 @@ async def _events(db, event_type):
 
 
 @pytest.mark.asyncio
-async def test_boot_never_cuts_the_repository_seam_over(db):
+async def test_boot_cuts_the_repository_seam_over_only_on_its_proof(db):
+    """#1211: proof-gated. A boot whose running tree proves the plugin cuts the seam over once."""
     from src.db.engine import init_db
     from tests.test_cordis_services_core import _boot_host
     await init_db()
-    receipts = await run_boot_cutover(_boot_host({REPOSITORY_DOMAIN: "d" * 64}))
-    assert REPOSITORY_DOMAIN not in {item["runtime_domain"] for item in receipts}
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(_boot_host({REPOSITORY_DOMAIN: "d" * 64}))}
+    assert (receipts[REPOSITORY_DOMAIN]["action"], receipts[REPOSITORY_DOMAIN]["state"]) == ("cut_over", "ready")
     async with db() as session:
         row = await session.get(RuntimeCompositionState, REPOSITORY_DOMAIN)
-    assert (row.owner_kind, row.epoch, row.state) == ("legacy", 1, "ready")
+    assert (row.owner_kind, row.epoch, row.state) == ("cordis", 2, "ready")
 
 
 @pytest.mark.asyncio

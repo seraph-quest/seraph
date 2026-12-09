@@ -20,7 +20,7 @@ services:
         cordis: ./runtime/cordis
     # An init reaps orphans and passes SIGTERM on; the managed entry refuses to be PID 1 (#1210).
     init: true
-    # As long as systemd gives the native host. Docker's own default can kill a start or stop that is still saving.
+    # As long as systemd's usual default for the native host. Docker's own default can kill a start or stop that is still saving.
     stop_grace_period: 90s
     command:
       - sh

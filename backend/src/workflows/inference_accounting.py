@@ -36,7 +36,6 @@ from sqlalchemy import event, text, inspect, or_
 from sqlmodel import select
 
 from config.settings import settings
-from src.model_fabric.receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS
 from src.db.models import InferenceAccountingOwner, InferenceCostReservation, WorkflowRunState, ModelRouteAttemptReceiptRecord
 from src.workspace.production import (
     CANONICAL_CONTAINER_WORKSPACE, ProductionWorkspace, read_lifecycle_receipt,
@@ -1319,6 +1318,9 @@ class InferenceAccountingRepositoryMixin:
                                     job_id: str | None = None,
                                     idempotency_key: str | None = None,
                                     reason: str = "provider_account_usage") -> dict[str, object]:
+        # Imported here: src.model_fabric imports this module while it initialises,
+        # so a top-level import is circular for processes that load job_runtime first.
+        from src.model_fabric.receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS
         actual, provider_id = account_charge_microusd(payload)
         if actual_cost_microusd is not None:
             actual = integer_amount(actual_cost_microusd)

@@ -44,7 +44,16 @@ vi.mock("./settings/GitHubConnectionPanel", () => ({ GitHubConnectionPanel: stub
 vi.mock("./settings/GitHubActivityPanel", () => ({ GitHubActivityPanel: stub("github-activity") }));
 vi.mock("./settings/ForgejoTitlePanel", () => ({ ForgejoTitlePanel: stub("forgejo") }));
 vi.mock("./settings/MoltbookConnectionPanel", () => ({ MoltbookConnectionPanel: stub("moltbook") }));
-vi.mock("./settings/DaemonStatus", () => ({ DaemonStatus: stub("native") }));
+// Desktop keeps a real card shell, so a deep link can be seen opening its Details.
+vi.mock("./settings/DaemonStatus", async () => {
+  const { AccountCard, useCardDetails } = await import("./settings/settingsLayout");
+  return {
+    DaemonStatus: ({ children }: { children?: unknown }) => {
+      const details = useCardDetails();
+      return <div data-testid="panel-native"><AccountCard label="Desktop" status="Stub." tone="off" details={details}>{children as never}</AccountCard></div>;
+    },
+  };
+});
 vi.mock("./settings/SelectedContextPairing", () => ({ SelectedContextPairing: stub("selected-context") }));
 vi.mock("./settings/WorkflowPanel", () => ({ WorkflowPanel: stub("workflows") }));
 vi.mock("./settings/SourceWatchPanel", () => ({ SourceWatchPanel: stub("guardian") }));
@@ -220,6 +229,14 @@ describe("Settings tabs (#1280 PR 2)", () => {
     act(() => openSettingsSection("native"));
     expect(screen.getByRole("button", { name: "Accounts" })).toHaveAttribute("aria-pressed", "true");
     expect(scrollIntoView.mock.contexts[scrollIntoView.mock.contexts.length - 1]).toBe(document.getElementById(settingsAnchorId("native")));
+  });
+
+  it("opens the linked card's Details, so a deep link lands on its controls", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    act(() => openSettingsSection("native"));
+    const details = screen.getByLabelText("Desktop details").closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(true);
   });
 
   it("does not scroll again when the operator just switches tabs after a deep link", () => {

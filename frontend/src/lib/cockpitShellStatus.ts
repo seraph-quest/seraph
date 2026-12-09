@@ -302,7 +302,7 @@ export function deriveDesktopItem(
         daemon.recovery_hint ? `To enable it: ${daemon.recovery_hint}` : null,
       ].filter(Boolean).join(" "),
       source: "/api/observer/continuity",
-      action: { kind: "settings", label: "Open Settings → Accounts → Native", section: "native" },
+      action: { kind: "settings", label: "Open Settings → Accounts → Desktop", section: "native" },
     };
   }
   return {
@@ -315,7 +315,7 @@ export function deriveDesktopItem(
       daemon.recovery_hint ?? null,
     ].filter(Boolean).join(" "),
     source: "/api/observer/continuity",
-    action: { kind: "settings", label: "Open Settings → Accounts → Native", section: "native" },
+    action: { kind: "settings", label: "Open Settings → Accounts → Desktop", section: "native" },
   };
 }
 

@@ -7,6 +7,7 @@ import { GitHubConnectionPanel, githubCard } from "./GitHubConnectionPanel";
 import { ForgejoTitlePanel, forgejoCard } from "./ForgejoTitlePanel";
 import { MoltbookConnectionPanel, moltbookCard } from "./MoltbookConnectionPanel";
 import { DaemonStatus } from "./DaemonStatus";
+import { AccountCard, SettingsDeepLinkContext, useCardDetails } from "./settingsLayout";
 
 // #1280 PR 4: every Accounts card leads with one plain status line and at most
 // one button; everything else sits under a closed Details.
@@ -35,8 +36,13 @@ async function revealsOnto(view: ReturnType<typeof render>, status: string, butt
   expect(await screen.findByText(status)).toBeInTheDocument();
   const details = view.container.querySelector("details") as HTMLDetailsElement;
   expect(details.open).toBe(false);
+  const fetchMock = vi.mocked(fetch);
+  const callsBefore = fetchMock.mock.calls.length;
   fireEvent.click(screen.getAllByRole("button", { name: button })[0]);
   expect(details.open).toBe(true);
+  // The card's button only opens Details: it sends nothing.
+  const sent = fetchMock.mock.calls.slice(callsBefore).filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET").toUpperCase() !== "GET");
+  expect(sent).toEqual([]);
   expect(focused()).toHaveFocus();
   expect(screen.queryAllByRole("button", { name: button }).filter((node) => !details.contains(node))).toHaveLength(0);
   return details;
@@ -69,6 +75,16 @@ describe("Calendar card", () => {
     expect(`${card.status} ${card.detail ?? ""}`).not.toMatch(NO_JARGON);
   });
 
+  it("marks last-known connections when a refresh fails", () => {
+    expect(calendarCard([calendarConnection("active")], false, "unavailable", false)).toMatchObject({
+      kind: "connected", tone: "warn", detail: "Seraph can't refresh this right now. This is the last state it saw.",
+    });
+  });
+
+  it("asks for sign-in instead of offering a setup that can't be saved", () => {
+    expect(calendarCard([], false, null, false, true)).toMatchObject({ kind: "signed-out", status: "Sign in to connect a calendar." });
+  });
+
   it("names the stuck connection's state in plain words", () => {
     expect(calendarCard([calendarConnection("blocked_cleanup")], false, null, false).detail)
       .toBe("Work calendar is blocked until stored results are cleaned up.");
@@ -90,8 +106,16 @@ describe("Mail card", () => {
     expect(`${card.status} ${card.detail ?? ""}`).not.toMatch(NO_JARGON);
   });
 
-  it("keeps last-known connections when a refresh fails", () => {
-    expect(mailCard([mailConnection("active")], false, "unavailable", false).kind).toBe("connected");
+  it("keeps last-known connections when a refresh fails, marked as the last state seen", () => {
+    expect(mailCard([mailConnection("active")], false, "unavailable", false)).toMatchObject({
+      kind: "connected", tone: "warn", detail: "Seraph can't refresh this right now. This is the last state it saw.",
+    });
+    expect(mailCard([mailConnection("active")], false, null, false)).toMatchObject({ tone: "good" });
+  });
+
+  it("asks for sign-in instead of offering a setup that can't be saved", () => {
+    expect(mailCard([], false, null, false, true)).toMatchObject({ kind: "signed-out", status: "Sign in to connect Gmail." });
+    expect(mailCard([mailConnection("active")], false, null, false, true).kind).toBe("connected");
   });
 });
 
@@ -150,6 +174,7 @@ describe("Forgejo card", () => {
     ["scope", connection({ provider_login: "nat" }), true, null, false, "Signed in as nat. Reading needs your OK."],
     ["scope", connection({ provider_login: "nat", read_consent_active: true }), true, null, false, "Connected as nat."],
     ["scope", connection({ provider_login: "nat", read_consent_active: true }), true, null, true, "A request isn't confirmed yet."],
+    ["scope", connection({ provider_login: "nat", state: "revoked" }), true, null, false, "Forgejo was disconnected. Set it up again to use it."],
   ])("%#: picks the first state that applies", (scope, value, loaded, error, unconfirmed, status) => {
     expect(forgejoCard(scope as string | null, value as never, loaded as boolean, error as string | null, unconfirmed as boolean).status).toBe(status);
   });
@@ -157,6 +182,11 @@ describe("Forgejo card", () => {
   it("offers only a button that opens Details, never one that saves", () => {
     expect(forgejoCard("scope", connection({}), true, null, false)).toMatchObject({ action: "Verify account", reveal: "forgejo-read-ack" });
     expect(forgejoCard("scope", connection({ provider_login: "nat", read_consent_active: true }), true, null, false).action).toBeUndefined();
+  });
+
+  it("sends a revoked connection back to setup, not to an OK the backend would refuse", () => {
+    expect(forgejoCard("scope", connection({ provider_login: "nat", state: "revoked" }), true, null, false))
+      .toMatchObject({ tone: "off", action: "Set up", reveal: "forgejo-vault-key" });
   });
 });
 
@@ -170,8 +200,16 @@ describe("Moltbook card", () => {
     ["key", connection({}), null, false, "Set up. Account not checked yet."],
     ["key", connection({ account_name: "seraph-bot" }), null, false, "Set up as seraph-bot."],
     ["key", connection({}), null, true, "A request isn't confirmed yet."],
+    ["key", connection({ mode: "disabled", account_name: "seraph-bot" }), null, false, "Off."],
+    ["key", connection({ mode: "pending_claim", account_name: "seraph-bot" }), null, false, "Set up as seraph-bot, but the account isn't claimed yet."],
+    ["key", connection({ mode: "pending_claim" }), null, false, "Set up. The account isn't claimed yet."],
   ])("%#: picks the first state that applies", (key, value, error, unconfirmed, status) => {
     expect(moltbookCard(key as string | null, value as never, error as string | null, unconfirmed as boolean).status).toBe(status);
+  });
+
+  it("never shows a disabled or unclaimed account as healthy", () => {
+    expect(moltbookCard("key", connection({ mode: "disabled", account_name: "seraph-bot" }), null, false)).toMatchObject({ tone: "off", action: "Set up" });
+    expect(moltbookCard("key", connection({ mode: "pending_claim", account_name: "seraph-bot" }), null, false).tone).toBe("warn");
   });
 });
 
@@ -270,6 +308,22 @@ describe("Cards rendered with their panels", () => {
     expect(details).toContainElement(screen.getByText("Gmail read-only Mail"));
   });
 
+  it("Mail: a save still in flight is not shown as unconfirmed", async () => {
+    let release: (value: Response) => void = () => undefined;
+    vi.stubGlobal("fetch", routes({ "/api/capabilities/mail/connections": { connections: [] }, "/api/capabilities/mail/watches": { watches: [] }, "/api/goals/tree": [] },
+      (url) => url.endsWith("/api/capabilities/mail/connections") ? new Promise<Response>((resolve) => { release = resolve; }) : undefined));
+    render(<MailConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    await screen.findByText("Not connected.");
+    fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Personal" } });
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "client" } });
+    fireEvent.change(screen.getByLabelText("Refresh token"), { target: { value: "token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await screen.findByRole("button", { name: "Saving…" });
+    expect(screen.queryByText("Setup isn't confirmed yet.")).not.toBeInTheDocument();
+    release(new Response(JSON.stringify({ detail: { code: "mail_setup_invalid", message: "Invalid." } }), { status: 422 }));
+    await screen.findByRole("button", { name: /Save connection|Reconcile with metadata/ });
+  });
+
   it("Forgejo: Set up opens Details on the credential picker", async () => {
     vi.stubGlobal("fetch", routes({
       "/api/capabilities/forgejo/connection": { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null, provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true },
@@ -307,5 +361,36 @@ describe("Card wording", () => {
   it("Forgejo is not green while the site is unavailable", () => {
     expect(forgejoCard("scope", { configured: true, provider_login: "nat", read_consent_active: true, available: false, state: "active" } as never, true, null, false))
       .toMatchObject({ tone: "warn", status: "Signed in as nat, but Forgejo isn't available right now." });
+  });
+});
+
+describe("Card Details", () => {
+  function Card({ target }: { target: string }) {
+    const details = useCardDetails();
+    return (
+      <AccountCard label="Desktop" status="Running." tone="good" details={details}
+        action={<button type="button" onClick={() => details.reveal(target)}>Open</button>}>
+        <button type="button" id="enabled-target">Enabled</button>
+        <button type="button" id="disabled-target" disabled>Disabled</button>
+      </AccountCard>
+    );
+  }
+
+  it("keeps focus on the card when the field to focus is disabled", () => {
+    render(<Card target="disabled-target" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    expect(screen.getByLabelText("Desktop details")).toHaveFocus();
+  });
+
+  it("opens when a deep link targets the card's group, and again for a repeated link", () => {
+    const view = render(<SettingsDeepLinkContext.Provider value={null}><Card target="enabled-target" /></SettingsDeepLinkContext.Provider>);
+    const details = view.container.querySelector("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    view.rerender(<SettingsDeepLinkContext.Provider value={1}><Card target="enabled-target" /></SettingsDeepLinkContext.Provider>);
+    expect(details.open).toBe(true);
+    fireEvent.click(screen.getByLabelText("Desktop details"));
+    expect(details.open).toBe(false);
+    view.rerender(<SettingsDeepLinkContext.Provider value={2}><Card target="enabled-target" /></SettingsDeepLinkContext.Provider>);
+    expect(details.open).toBe(true);
   });
 });

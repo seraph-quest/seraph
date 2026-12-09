@@ -3984,11 +3984,11 @@ applies wins:
 | Card | States, in order (button in bold) |
 | --- | --- |
 | Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, which opens Details on **Grant transit consent**) · Paired and allowed, but delivery not live yet · Paired, notices on (only when live delivery exists) |
-| Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Not connected (**Connect calendar**) |
-| Mail | The same states for Gmail, with **Connect Gmail** |
+| Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Sign in to connect (no button) · Not connected (**Connect calendar**). When a later read fails, a connected card turns amber and says it shows the last state seen |
+| Mail | The same states for Gmail, with **Connect Gmail**, including the sign-in and last-state-seen lines |
 | GitHub | Checking · can't read (**Try again**) · Needs your OK, no repository chosen (**Choose repository**) · Needs a credential (**Choose credential**) · Allowed for owner/repository · Needs your OK for owner/repository, or again after a new login (**Give your OK**) |
-| Forgejo | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Review**) · Off, optional (**Set up**) · Set up, account not verified (**Verify account**) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
-| Moltbook | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Try again**) · Off, optional (**Set up**) · Set up as account |
+| Forgejo | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Review**) · Off, optional (**Set up**) · disconnected, set it up again (**Set up**) · Set up, account not verified (**Verify account**) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
+| Moltbook | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Try again**) · Off, optional (**Set up**) · Off after being turned off (**Set up**) · Set up, account not claimed yet (amber) · Set up, account not checked yet (amber) · Set up as account |
 | Desktop | Checking · can't read · live (**Send test notification**; the copy under Details shows only while the link is down) · turned off · needs a permission · running, waiting for a window · not running. The second line counts waiting desktop notifications, and says when a later read failed and the line is the last state seen |
 
 A button whose only job is to open Details (Pair Telegram, Connect calendar,
@@ -3999,14 +3999,17 @@ only under Details, next to its explanation. **Try again** re-reads, and
 **Send test notification** is the panel's existing test. A save still in flight
 is not shown as unconfirmed. Calendar reschedule profiles sit under the Calendar card's
 Details, GitHub activity under GitHub's, and selected-text pairing under
-Desktop's.
+Desktop's. If the field to focus is disabled, focus stays on the card's
+Details control. A Settings deep link to an Accounts card (for example the
+"Needs you" rail's **Open Settings → Accounts → Desktop**) opens that card's
+Details.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
-and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native)
-Native, `policies` opens General at Policies, `audit` opens Diagnostics, and
+and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
+its Details open, `policies` opens General at Policies, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
 background inference. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
@@ -7399,7 +7402,7 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Needs you.** At the top of the navigation rail: pending approvals, from
   `/api/approvals/pending`, open the approvals pane. The shell reads one page of
   8, so a full page shows as **8+**. Queued native desktop
-  notifications open Settings → Accounts → Desktop, whose card says how many wait; the list is under Details. A link leads to Home for next steps,
+  notifications open Settings → Accounts → Desktop with its Details open, and the card says how many wait. A link leads to Home for next steps,
   Inbox decisions and blocked work. If approvals have not loaded, the rail says
   so ("Approvals not confirmed · check again") instead of showing zero.
 - **Narrow windows (#1368).** At 768 px and below the dock sits above the

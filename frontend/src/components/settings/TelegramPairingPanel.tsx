@@ -107,6 +107,7 @@ export function TelegramPairingPanel() {
     const operator = Number(operatorId);
     const chat = Number(chatId);
     if (!Number.isSafeInteger(operator) || operator < 1 || !Number.isSafeInteger(chat) || chat < 1) {
+      setFailed(false);
       setMessage("Enter the numeric Telegram user ID and chat ID.");
       return;
     }
@@ -147,9 +148,9 @@ export function TelegramPairingPanel() {
     tone = "warn";
     cardDetail = "The last message didn't go through. See Details.";
   }
-  // The outcome of the card's own button shows next to it while Details is closed.
-  // A failure's raw reason stays under Details.
-  if (status && message && !details.open) cardDetail = failed ? "That didn't work. The reason is under Details." : message;
+  // A failure is flagged on the card while Details is closed; its raw reason, and
+  // any success message, stay under Details (the status line already shows the result).
+  if (status && message && failed && !details.open) cardDetail = "That didn't work. The reason is under Details.";
 
   return (
     <AccountCard label="Telegram" status={cardStatus} tone={tone} detail={cardDetail} action={action} details={details}>

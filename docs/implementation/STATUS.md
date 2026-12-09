@@ -1966,7 +1966,10 @@ MCP deep links; the only backend changes are user-facing path strings. See the
 #1280 PR 4 gives every Accounts panel (Telegram, Calendar, Mail, GitHub,
 Forgejo, Moltbook, Desktop) one card: a plain status line, at most one button,
 and the earlier controls unchanged under a closed Details. No request, payload
-or consent changed, and no card button gives consent. Evidence is component tests per card state and a
+or consent changed, and no card button gives consent. Cards read the backend's
+own mode (a disabled or unclaimed Moltbook account, a revoked Forgejo session)
+rather than only whether a row exists, and a deep link to a card opens its
+Details. Evidence is component tests per card state and a
 mocked-API browser check at three widths in both themes.
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)

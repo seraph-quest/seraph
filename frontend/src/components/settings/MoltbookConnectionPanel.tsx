@@ -155,7 +155,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       goal_id: selectedGoal.id, goal_revision: selectedGoal.revision, expected_revision: connection.revision,
     } });
   }
-  const card = moltbookCard(storageKey, connection, error, !!pending);
+  const card = moltbookCard(storageKey, connection, error, !!pending && !busy);
   const cardAction = card.kind === "unreadable"
     ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => void refresh()}>Try again</button>
     : details.open || !card.action ? null
@@ -222,6 +222,9 @@ export function moltbookCard(storageKey: string | null, connection: MoltbookConn
   if (unconfirmed) return { kind: "unconfirmed", status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review" };
   if (!connection) return error ? { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad" } : { kind: "checking", status: "Checking Moltbook…", tone: "off" };
   if (!connection.configured) return { kind: "off", status: "Off (optional).", tone: "off", action: "Set up" };
+  // The backend keeps the account name after a disable, so mode decides.
+  if (connection.mode === "disabled") return { kind: "off", status: "Off.", tone: "off", detail: "Moltbook was turned off. Set it up again to use it.", action: "Set up" };
+  if (connection.mode === "pending_claim") return { kind: "set-up", status: connection.account_name ? `Set up as ${connection.account_name}, but the account isn't claimed yet.` : "Set up. The account isn't claimed yet.", tone: "warn", detail: "Posting waits until the account is claimed on Moltbook." };
   return {
     kind: "set-up",
     status: connection.account_name ? `Set up as ${connection.account_name}.` : "Set up. Account not checked yet.",

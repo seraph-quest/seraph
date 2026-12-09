@@ -124,7 +124,7 @@ export interface CalendarConnectionPanelProps {
   children?: ReactNode;
 }
 
-type CalendarCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "none"; status: string; tone: SettingsTone; detail?: string };
+type CalendarCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "signed-out" | "none"; status: string; tone: SettingsTone; detail?: string };
 
 const CALENDAR_STATE_WORDS: Record<string, string> = {
   preparing: "is still being set up",
@@ -134,17 +134,20 @@ const CALENDAR_STATE_WORDS: Record<string, string> = {
 };
 
 /** The card's plain status, from the same connection list the controls use. */
-export function calendarCard(connections: CalendarConnectionMetadata[], loading: boolean, metadataError: string | null, setupUnconfirmed: boolean): CalendarCard {
+export function calendarCard(connections: CalendarConnectionMetadata[], loading: boolean, metadataError: string | null, setupUnconfirmed: boolean, signedOut = false): CalendarCard {
   if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "The last save needs a check. Open Details to retry it." };
   if (metadataError && connections.length === 0) return { kind: "unreadable", status: "Seraph can't read the calendar connection.", tone: "bad" };
   if (loading && connections.length === 0) return { kind: "checking", status: "Checking calendar…", tone: "off" };
   const active = connections.filter((connection) => connection.state === "active");
-  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: "good", detail: "Read-only." };
-  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} calendars.`, tone: "good", detail: "Read-only." };
+  // A later read failed: show the last state seen, marked as such.
+  const stale = metadataError ? "Seraph can't refresh this right now. This is the last state it saw." : null;
+  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: stale ? "warn" : "good", detail: stale ?? "Read-only." };
+  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} calendars.`, tone: stale ? "warn" : "good", detail: stale ?? "Read-only." };
   const stuck = connections.find((connection) => connection.state !== "revoked");
   if (stuck) {
     return { kind: "attention", status: "Calendar needs attention.", tone: "warn", detail: `${stuck.label} ${CALENDAR_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.` };
   }
+  if (signedOut) return { kind: "signed-out", status: "Sign in to connect a calendar.", tone: "off" };
   return { kind: "none", status: "Not connected.", tone: "off" };
 }
 
@@ -607,7 +610,7 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
   };
 
   // A save in flight is not "unconfirmed" yet.
-  const card = calendarCard(connections, loading, metadataError, Boolean(pending) && !submitting);
+  const card = calendarCard(connections, loading, metadataError, Boolean(pending) && !submitting, authBlocked);
   const reveal = (label: string, focusId: string) => details.open ? null
     : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{label}</button>;
   const action = card.kind === "unreadable"

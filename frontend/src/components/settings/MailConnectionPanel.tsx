@@ -217,7 +217,7 @@ function activeConsent(consent: MailConsentMetadata | null): boolean {
   return Boolean(consent && consent.state === "active" && consent.source_read_allowed && Date.parse(consent.expires_at) > Date.now());
 }
 
-type MailCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "none"; status: string; tone: SettingsTone; detail?: string };
+type MailCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "signed-out" | "none"; status: string; tone: SettingsTone; detail?: string };
 
 const MAIL_STATE_WORDS: Record<string, string> = {
   preparing: "is still being set up",
@@ -227,15 +227,18 @@ const MAIL_STATE_WORDS: Record<string, string> = {
 };
 
 /** The card's plain status, from the same connection list the controls use. */
-export function mailCard(connections: MailConnectionMetadata[], loading: boolean, connectionError: string | null, setupUnconfirmed: boolean): MailCard {
+export function mailCard(connections: MailConnectionMetadata[], loading: boolean, connectionError: string | null, setupUnconfirmed: boolean, signedOut = false): MailCard {
   if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "The last save needs a check. Open Details to check it." };
   if (connectionError && connections.length === 0) return { kind: "unreadable", status: "Seraph can't read the Gmail connection.", tone: "bad" };
   if (loading && connections.length === 0) return { kind: "checking", status: "Checking Gmail…", tone: "off" };
   const active = connections.filter((connection) => connection.state === "active");
-  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: "good" };
-  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: "good" };
+  // A later read failed: show the last state seen, marked as such.
+  const stale = connectionError ? "Seraph can't refresh this right now. This is the last state it saw." : undefined;
+  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: stale ? "warn" : "good", detail: stale };
+  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: stale ? "warn" : "good", detail: stale };
   const stuck = connections.find((connection) => connection.state !== "revoked");
   if (stuck) return { kind: "attention", status: "Gmail needs attention.", tone: "warn", detail: `${stuck.label} ${MAIL_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.` };
+  if (signedOut) return { kind: "signed-out", status: "Sign in to connect Gmail.", tone: "off" };
   return { kind: "none", status: "Not connected.", tone: "off" };
 }
 
@@ -922,7 +925,7 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   };
 
   // A save in flight is not "unconfirmed" yet.
-  const card = mailCard(connections, loading, connectionError, Boolean(pendingSetup) && !submitting);
+  const card = mailCard(connections, loading, connectionError, Boolean(pendingSetup) && !submitting, !ownerScope);
   const reveal = (text: string, focusId: string) => details.open ? null
     : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{text}</button>;
   const cardAction = card.kind === "unreadable"

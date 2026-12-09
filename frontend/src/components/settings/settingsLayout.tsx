@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import type { ReactNode, Ref, RefObject } from "react";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
 
 /**
@@ -93,8 +93,9 @@ export function SettingsFold({
  * reads; it is only folded away until the operator (or the card's primary
  * button) opens it.
  */
-export function SettingsDetails({ open, onToggle, label, children }: {
+export function SettingsDetails({ open, onToggle, label, summaryRef, children }: {
   open: boolean;
+  summaryRef?: Ref<HTMLElement>;
   onToggle: (open: boolean) => void;
   /** Accessible name, so seven "Details" in one tab stay distinguishable. */
   label?: string;
@@ -103,6 +104,7 @@ export function SettingsDetails({ open, onToggle, label, children }: {
   return (
     <details open={open} className="text-[10px]">
       <summary
+        ref={summaryRef}
         className="cursor-pointer text-retro-text/70"
         aria-label={label}
         onClick={(event) => {
@@ -117,27 +119,47 @@ export function SettingsDetails({ open, onToggle, label, children }: {
   );
 }
 
+/**
+ * Set by a Settings group while a deep link is bringing it into view: the
+ * link's request number, so a repeated link opens the card again. A card in
+ * that group opens its Details, the way SettingsFold opens for openAnchor.
+ */
+export const SettingsDeepLinkContext = createContext<number | null>(null);
+
+/** The current deep-link target, shared with the groups that may match it. */
+export const SettingsAnchorTargetContext = createContext<{ count: number; elementId: string } | null>(null);
+
 /** Open state of a card's Details, plus a way to open it and focus a field in it. */
 export interface CardDetails {
   open: boolean;
   setOpen: (open: boolean) => void;
   /** Open Details and move focus to the element with this DOM id. */
   reveal: (focusId?: string) => void;
+  /** The Details toggle; focus falls back to it when the target can't take focus. */
+  summaryRef: RefObject<HTMLElement | null>;
 }
 
 export function useCardDetails(): CardDetails {
   const [open, setOpen] = useState(false);
   const [focusId, setFocusId] = useState<string | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const deepLink = useContext(SettingsDeepLinkContext);
+  useEffect(() => {
+    if (deepLink !== null) setOpen(true);
+  }, [deepLink]);
   useEffect(() => {
     if (!open || !focusId) return;
-    document.getElementById(focusId)?.focus();
+    const target = document.getElementById(focusId);
+    target?.focus();
+    // A disabled or missing target would drop focus to the page; keep it on the card.
+    if (!target || document.activeElement !== target) summaryRef.current?.focus();
     setFocusId(null);
   }, [open, focusId]);
   const reveal = useCallback((id?: string) => {
     setOpen(true);
     if (id) setFocusId(id);
   }, []);
-  return { open, setOpen, reveal };
+  return { open, setOpen, reveal, summaryRef };
 }
 
 /**
@@ -157,7 +179,7 @@ export function AccountCard({
 }) {
   return (
     <SettingsRow label={label} status={status} tone={tone} detail={detail} action={action}>
-      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`}>{children}</SettingsDetails>
+      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef}>{children}</SettingsDetails>
     </SettingsRow>
   );
 }

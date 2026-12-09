@@ -38,9 +38,13 @@ SUPPORTED_SECRET_REFS = frozenset(
         "LOCAL_LLM_API_KEY",
         "SERAPH_VLM_API_KEY",
         "NEAR_API_KEY",
+        "OWN_SERVER_API_KEY",
     }
 )
 NEAR_TEE_PROVIDER_KIND = "near_tee"
+# ADR-040: the operator's own OpenAI-compatible server, one checked and
+# pinned endpoint; its optional key lives write-only in the vault.
+OWN_SERVER_PROVIDER_KIND = "own_server"
 NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
 PROVIDER_CREDENTIAL_REFS: dict[str, frozenset[str]] = {
     "local": frozenset({"LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}),
@@ -50,6 +54,8 @@ PROVIDER_CREDENTIAL_REFS: dict[str, frozenset[str]] = {
     # ADR-035: the write-only vault key, captured per request by the caller;
     # never read from settings or the environment.
     "near_tee": frozenset({"NEAR_API_KEY"}),
+    # ADR-040: the optional write-only vault key, captured per request.
+    "own_server": frozenset({"OWN_SERVER_API_KEY"}),
     "openai_compatible": frozenset(
         {"LLM_API_KEY", "LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}
     ),
@@ -137,8 +143,8 @@ class ProviderProfile:
     def api_key(self) -> str:
         if self.secret_env and self.secret_env not in SUPPORTED_SECRET_REFS:
             raise ValueError("provider profile references an unsupported secret")
-        if self.secret_env == "NEAR_API_KEY":
-            # No environment or settings fallback (ADR-035); the NEAR TEE
+        if self.secret_env in {"NEAR_API_KEY", "OWN_SERVER_API_KEY"}:
+            # No environment or settings fallback (ADR-035, ADR-040); the
             # caller captures the vault key with a fingerprint fence.
             return ""
         configured = {

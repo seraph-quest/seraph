@@ -1241,8 +1241,13 @@ def test_every_route_block_reason_has_work_board_text():
     panel = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "cockpit"
         / "WorkBoardPanel.tsx").read_text()
     block = panel[panel.index("const BLOCK_REASON_TEXT"):panel.index("const blockReasonText")]
-    missing = sorted(code for code in retirement.ROUTE_BLOCK_REASONS if f"  {code}: \"{code} · " not in block)
+    # ADR-040: the own-server codes carry their plain host-naming label from
+    # the backend (``own_server_reason_label``); their cockpit text lands with
+    # the Settings → Model frontend (ADR-040 PR 3).
+    missing = sorted(code for code in retirement.ROUTE_BLOCK_REASONS - retirement.OWN_SERVER_SLOT_BLOCK_REASONS
+        if f"  {code}: \"{code} · " not in block)
     assert missing == []
+    assert sorted(retirement.OWN_SERVER_SLOT_BLOCK_REASONS - set(retirement.OWN_SERVER_SLOT_LABELS)) == []
 
 
 # ── Communication preparation (Mail source inside a general task) ─

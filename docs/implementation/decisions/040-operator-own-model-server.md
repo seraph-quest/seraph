@@ -305,6 +305,40 @@ enforcement coverage record) are updated in the same change.
 - OpenRouter stays retired. This decision reactivates no other provider.
 - Seraph applies no cost limit (ADR-037).
 
+### Implementation notes (PR 2, backend text slot)
+
+- The endpoint record and its model list are stored beside the provider
+  policy, in `own-server-endpoint.json` in the workspace, not in the policy
+  file. "Check server" therefore never republishes the provider policy or
+  changes its revision (NEAR catalog receipts stay bound to it); the check is
+  still bound to the configuration revision like the NEAR catalog check. The
+  policy keeps the highest endpoint revision a save has seen, so a deleted
+  record never lets a revision repeat. A request that finds another address
+  set marks the record, and the slot stays blocked with
+  `own_server_address_changed` until the next check.
+- A Test is never required for the text slot, so PR 2 stores no Test result;
+  the own-server profile carries the endpoint revision, so its profile hash
+  changes with it for the embedding Test in PR 4.
+- A "Check server" of an address that is not the saved one is kept as a
+  separate candidate record (`own-server-endpoint-candidate.json`), so a
+  working saved slot keeps its record until the save; the save promotes the
+  candidate. Every check advances the endpoint revision floor.
+- The Work verticals (planning, Work Board proposals, Mail, Calendar,
+  research, guardian opportunities) and repository repair reach the text slot
+  through the shared vertical helper, which picks the NEAR TEE or own-server
+  adapter by the slot's provider. Tests against the fake own server cover
+  planning, Work Board proposals, Mail drafts (including a failure, which
+  blocks the card under its `own_server_*` code), research children and one
+  full repository-repair generation; Calendar meeting prep and guardian
+  opportunities share the same helper and failure handling but have no
+  own-server journey test yet. Repository repair consents to the exact
+  own-server body and target (base URL and slot profile), sends exactly that
+  body, and its code-egress consent names the own server and its host.
+- A saved key belongs to the scheme, host and port it was entered for; a save
+  that changes any of them without a new key drops the stored key.
+- Own-server receipts use the cost kind `no_charge` (zero, with the pricing
+  basis "operator's own server, no charge"), not an estimate.
+
 ## Verification
 
 **The no-model rule stays.** Workers, tests and acceptance never call a model,

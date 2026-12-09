@@ -1498,14 +1498,26 @@ def holds_goal_slot(task: WorkBoardTask, attempt: WorkBoardAttempt | None) -> bo
     )
 
 
+# The model answer was settled (NEAR billing, or zero on the operator's own
+# server) and not used.
+_NOT_ADOPTED_SUMMARY = "Model answer not adopted; its request was settled"
+
+
 def _near_known_cost_failure(exc: BaseException) -> str | None:
-    """The NEAR TEE code of a completed provider failure in ``exc``'s chain."""
+    """The slot code of a settled provider failure in ``exc``'s chain.
+
+    A NEAR TEE known-cost failure (settled from NEAR billing) or an
+    own-server failure (ADR-040, settled at zero cost). Precontact denials
+    are not settled failures and keep their own handling.
+    """
     from src.model_fabric.near_tee import NearTeeError
+    from src.model_fabric.near_tee_vertical import near_tee_failure_code
+    from src.model_fabric.own_server_endpoint import OwnServerError
     seen = 0
     current: BaseException | None = exc
     while current is not None and seen < 4:
-        if isinstance(current, NearTeeError):
-            return current.code
+        if isinstance(current, (NearTeeError, OwnServerError)):
+            return near_tee_failure_code(current)
         current = current.__cause__ or current.__context__
         seen += 1
     return None
@@ -1513,8 +1525,8 @@ def _near_known_cost_failure(exc: BaseException) -> str | None:
 
 def _route_provider(context: Any) -> str:
     """The provider class of a governed Mail/Calendar context (#1159)."""
-    from src.model_fabric.near_tee_vertical import is_near_tee_context
-    return "near_tee" if is_near_tee_context(context) else "openrouter"
+    from src.model_fabric.near_tee_vertical import context_provider_kind
+    return context_provider_kind(context)
 
 
 # The one model call of a Mail reply draft and a meeting brief. It is checked against the
@@ -1542,7 +1554,9 @@ def _strategist_model_route_ready(policy: Any) -> bool:
     """
     from src.model_fabric.retirement import openrouter_retired
     provider_kinds = set(getattr(policy, "allowed_provider_kinds", ()) or ())
-    allowed = ({"near_tee"},) if openrouter_retired() else ({"near_tee"}, {"openrouter"})
+    # ADR-040: the text slot may be on the operator's own server instead.
+    allowed = (({"near_tee"}, {"own_server"}) if openrouter_retired()
+        else ({"near_tee"}, {"own_server"}, {"openrouter"}))
     # ADR-037 (#1284): availability never depends on a cost ceiling.
     return not bool(getattr(policy, "fallback_allowed", False)) and provider_kinds in allowed
 
@@ -2962,7 +2976,7 @@ class WorkBoardDispatcher:
                 job_id, "blocked", owner=self.runner_id, fencing_token=int(lease.get("fencing_token") or 0),
                 expected_state="running", expected_revision=int((current or {}).get("revision") or 0), reason=code,
                 result={"memory_status": "no_learning"},
-                result_summary="NEAR TEE answer not adopted; its cost settled from NEAR billing")
+                result_summary=_NOT_ADOPTED_SUMMARY)
             result = {"job_id": job_id, "status": "blocked", "reason_code": code, "memory_status": "no_learning"}
         latest = await self.jobs.get_job(job_id)
         await self._validate_procedure_child_binding(binding, projection=latest if isinstance(latest, Mapping) else None)
@@ -7034,7 +7048,7 @@ class WorkBoardDispatcher:
                                 expected_revision=int(current_projection.get("revision") or 0),
                                 reason=near_known_cost or _safe_error_code(exc),
                                 result={"memory_status": "no_learning"},
-                                result_summary=("NEAR TEE answer not adopted; its cost settled from NEAR billing"
+                                result_summary=(_NOT_ADOPTED_SUMMARY
                                     if near_known_cost else "Mail reply authority changed before draft publication"),
                             )
                     except Exception:
@@ -8706,7 +8720,7 @@ class WorkBoardDispatcher:
                         upstream = actual_model.split("/", 1)[0] if "/" in actual_model else "unknown"
                         cost = getattr(route_receipt, "cost", None)
                         cost_microusd = None
-                        if getattr(cost, "kind", None) == "estimated" and str(getattr(cost, "currency", "")).upper() == "USD" and isinstance(getattr(cost, "amount", None), (int, float)) and math.isfinite(float(cost.amount)) and float(cost.amount) >= 0:
+                        if getattr(cost, "kind", None) in {"estimated", "no_charge"} and str(getattr(cost, "currency", "")).upper() == "USD" and isinstance(getattr(cost, "amount", None), (int, float)) and math.isfinite(float(cost.amount)) and float(cost.amount) >= 0:
                             cost_microusd = int(round(float(cost.amount) * 1_000_000))
                         effective_route = {**route_metadata, "model": actual_model, "upstream_provider": upstream, "profile_id": _text(route_receipt.actual_profile_id), "status": "succeeded", "cost_microusd": cost_microusd}
                         return raw
@@ -9533,7 +9547,8 @@ class WorkBoardDispatcher:
                         cost_microusd: int | None = None
                         cost = route_receipt.cost
                         if (
-                            getattr(cost, "kind", None) == "estimated"
+                            # ADR-040: an own-server call is ``no_charge`` (zero).
+                            getattr(cost, "kind", None) in {"estimated", "no_charge"}
                             and str(getattr(cost, "currency", "")).upper() == "USD"
                             and isinstance(getattr(cost, "amount", None), (int, float))
                             and math.isfinite(float(cost.amount))

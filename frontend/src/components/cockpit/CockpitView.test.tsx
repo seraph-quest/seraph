@@ -7,7 +7,7 @@ import { useChatStore } from "../../stores/chatStore";
 import { useCockpitLayoutStore } from "../../stores/cockpitLayoutStore";
 import { usePanelLayoutStore } from "../../stores/panelLayoutStore";
 import { useQuestStore } from "../../stores/questStore";
-import { getDefaultPaneVisibility } from "./layouts";
+import { getDefaultPaneVisibility, type CockpitPaneId } from "./layouts";
 
 function mockResponse(data: unknown, ok = true, status = ok ? 200 : 500) {
   return {
@@ -182,17 +182,35 @@ function mockOperatorControlPlaneRuntime(runtime: Record<string, unknown>) {
   };
 }
 
-async function renderLegacyCockpit(ui: Parameters<typeof render>[0]) {
+/**
+ * Renders the cockpit and opens the floating workspace. By default every
+ * window is shown. A test that only reads some windows names them, and the
+ * rest are hidden before anything loads: each hidden window then skips its
+ * deep loads and renders, and queries search a smaller page.
+ */
+async function renderLegacyCockpit(ui: Parameters<typeof render>[0], windows?: readonly CockpitPaneId[]) {
   let result!: ReturnType<typeof render>;
   await act(async () => { result = render(ui); });
   // Navigate only after the initial mocked GETs and auth updates settle.
   // Each operator action commits before the next control is queried.
   await act(async () => { fireEvent.click(screen.getByTestId("cockpit-section-work")); });
   // #1172: the Windows manager moved into More → Workspace windows.
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "More actions" })); });
-  await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Workspace windows" })); });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Show all" })); });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Close windows menu" })); });
+  // The shell header and the windows dialog are small, so their controls are
+  // found there rather than across the whole page.
+  const header = document.querySelector(".cockpit-shell-header") as HTMLElement;
+  await act(async () => { fireEvent.click(within(header).getByRole("button", { name: "More actions" })); });
+  const moreMenu = screen.getByRole("menu", { name: "More actions" });
+  await act(async () => { fireEvent.click(within(moreMenu).getByRole("menuitem", { name: "Workspace windows" })); });
+  const windowsMenu = screen.getByRole("dialog", { name: "Workspace windows" });
+  await act(async () => { fireEvent.click(within(windowsMenu).getByRole("button", { name: "Show all" })); });
+  await act(async () => { fireEvent.click(within(windowsMenu).getByRole("button", { name: "Close windows menu" })); });
+  if (windows) {
+    const shown = new Set<CockpitPaneId>(windows);
+    const paneVisibility = Object.fromEntries(
+      Object.keys(useCockpitLayoutStore.getState().paneVisibility).map((id) => [id, shown.has(id as CockpitPaneId)]),
+    ) as Record<CockpitPaneId, boolean>;
+    await act(async () => { useCockpitLayoutStore.setState({ paneVisibility }); });
+  }
   return result;
 }
 
@@ -611,7 +629,13 @@ describe("CockpitView", () => {
   });
 
   async function loadAllDeepPanes() {
-    await screen.findByRole("button", { name: "load activity ledger" });
+    // Each loader sits in its own window, and a test may show only some. One
+    // role query finds them all; each name below then clicks its first button.
+    let loaders: HTMLElement[] = [];
+    await waitFor(() => {
+      loaders = screen.queryAllByRole("button", { name: /^load / });
+      expect(loaders.length).toBeGreaterThan(0);
+    });
     const loaderNames = [
       "load activity ledger",
       "load workflow runs",
@@ -627,12 +651,13 @@ describe("CockpitView", () => {
       "load M5 operating layer",
     ];
     loaderNames.forEach((name) => {
-      const button = screen.queryAllByRole("button", { name })[0];
+      const button = loaders.find((candidate) => candidate.getAttribute("aria-label") === name);
       if (button) fireEvent.click(button);
     });
-    await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /^loading /i })).not.toBeInTheDocument();
-    });
+    // Wait until no deep loader anywhere is still loading, including one that
+    // started on mount, then confirm it once with the accessible-name query.
+    await waitFor(() => expect(document.querySelector('button[aria-label^="loading "]')).toBeNull());
+    expect(screen.queryByRole("button", { name: /^loading /i })).not.toBeInTheDocument();
   }
 
   it("keeps deep operator endpoints out of the baseline cockpit refresh", async () => {
@@ -3298,7 +3323,7 @@ describe("CockpitView", () => {
       },
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -3977,7 +4002,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_timeline_pane", "audit_pane", "desktop_shell_pane", "guardian_state_pane", "operator_surface_pane", "outputs_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -4008,8 +4033,8 @@ describe("CockpitView", () => {
     expect(shellStatusItem("interruptions")).toHaveTextContent("1 deferred nudge queued");
     fireEvent.click(screen.getByTestId("cockpit-status-trigger"));
 
-    // All panes are already visible after renderLegacyCockpit. Close the
-    // launcher drawer without toggling the existing Desktop shell pane.
+    // The windows this test reads are already open after renderLegacyCockpit.
+    // Close the launcher drawer without toggling the Desktop shell pane.
     toggleWindowsMenu();
 
     expect(screen.getByText("Guardian nudge")).toBeInTheDocument();
@@ -4829,7 +4854,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["desktop_shell_pane", "operator_surface_pane", "approvals_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -5576,7 +5601,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -6053,7 +6078,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -6311,7 +6336,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -6603,7 +6628,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -6951,7 +6976,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -7161,7 +7186,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -7885,7 +7910,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -8113,7 +8138,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_timeline_pane"]);
 
     await loadAllDeepPanes();
 
@@ -8265,7 +8290,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_timeline_pane"]);
 
     await loadAllDeepPanes();
 
@@ -8561,7 +8586,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_timeline_pane"]);
 
     await loadAllDeepPanes();
 
@@ -8666,7 +8691,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_timeline_pane"]);
 
     await loadAllDeepPanes();
 
@@ -8918,12 +8943,12 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["desktop_shell_pane", "operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
-    // All panes are already visible after renderLegacyCockpit. Close the
-    // launcher drawer without toggling the existing Desktop shell pane.
+    // The windows this test reads are already open after renderLegacyCockpit.
+    // Close the launcher drawer without toggling the Desktop shell pane.
     toggleWindowsMenu();
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Continue" })).toBeInTheDocument());
@@ -9043,7 +9068,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["guardian_state_pane", "workflows_pane", "approvals_pane"]);
 
     await loadAllDeepPanes();
 
@@ -10056,7 +10081,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />);
+    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />, ["guardian_state_pane", "operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -10456,7 +10481,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -10797,7 +10822,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "inspector_pane"]);
 
     await loadAllDeepPanes();
 
@@ -11133,7 +11158,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "inspector_pane"]);
 
     await loadAllDeepPanes();
 
@@ -11289,7 +11314,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "inspector_pane"]);
 
     await loadAllDeepPanes();
 
@@ -11576,7 +11601,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -11763,7 +11788,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -11911,7 +11936,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -12232,7 +12257,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "inspector_pane", "workflows_pane"]);
 
     await loadAllDeepPanes();
 
@@ -15494,7 +15519,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />);
+    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />, ["operator_timeline_pane", "operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -15908,7 +15933,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />);
+    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />, ["operator_surface_pane"]);
 
     await loadAllDeepPanes();
 
@@ -16085,7 +16110,7 @@ describe("CockpitView", () => {
       return Promise.resolve(mockResponse({}));
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />);
+    await renderLegacyCockpit(<CockpitView onSend={vi.fn()} />, ["operator_surface_pane"]);
 
     await loadAllDeepPanes();
 

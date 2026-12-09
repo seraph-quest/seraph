@@ -70,12 +70,13 @@ def programme_policy_facts(configured) -> tuple[int, str, str | None]:
     OpenRouter projection applies only in the explicit legacy test mode.
     Returns ``(epoch, digest, blocked_reason)``; never reads credentials.
     """
-    from src.model_fabric.effective_policy import inference_policy_from_configuration, near_tee_policy_from_configuration
-    from src.model_fabric.near_tee_vertical import near_tee_vertical_route
+    from src.model_fabric.effective_policy import inference_policy_from_configuration
+    from src.model_fabric.near_tee_vertical import near_tee_vertical_route, vertical_slot_policy
     from src.model_fabric.retirement import openrouter_retired
     try:
-        if near_tee_vertical_route("readonly_research_child", configured) is not None:
-            _configured, digest = near_tee_policy_from_configuration(configured, "text")
+        if (route := near_tee_vertical_route("readonly_research_child", configured)) is not None:
+            # The governed text slot: NEAR TEE or (ADR-040) the own server.
+            _configured, digest = vertical_slot_policy(configured, route)
             return configured.egress_revision, digest, None
         if openrouter_retired():
             raise PermissionError("no_active_provider")

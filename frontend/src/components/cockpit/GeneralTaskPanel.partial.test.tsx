@@ -289,6 +289,11 @@ it.each(["success", "http failure", "missing artifact", "wrong digest", "wrong s
   await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Workspace windows" })); });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Show all" })); });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Close windows menu" })); });
+  // Only Tasks and the inspector are read here. Hiding the other windows keeps
+  // their loads and renders out of this test.
+  const shown = new Set<string>(["work_board_pane", "inspector_pane"]);
+  const paneVisibility = Object.fromEntries(Object.keys(useCockpitLayoutStore.getState().paneVisibility).map((id) => [id, shown.has(id)]));
+  await act(async () => { useCockpitLayoutStore.setState({ paneVisibility: paneVisibility as ReturnType<typeof getDefaultPaneVisibility> }); });
   fireEvent.click(await screen.findByRole("button", { name: "Open task Stopped specialist work" }));
   await selectAndInspect(false);
   fireEvent.click(screen.getByRole("button", { name: `Inspect partial artifact ${output.artifact_id}` }));

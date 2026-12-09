@@ -1732,8 +1732,11 @@ the Constitution and ADRs remain the target authority.
 Readiness remains specific to the selected profile. The CPU core, canonical
 workspace and operator controls work without a local model, GPU, VLM service or
 optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
-accepts the operator's own OpenAI-compatible server as a per-slot choice; it
-is **Planned**: no route uses it yet. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+accepts the operator's own OpenAI-compatible server as a per-slot choice. The
+text slot on the operator's own server is **Partial, backend only** (PR 2):
+the API can check the server, save the slot and dispatch text routes to it,
+including the Work verticals and repository repair; the Settings controls
+come in PR 3, and vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator
@@ -1840,6 +1843,39 @@ Since #1147 PR3b (ADR-035) the route uses the shared NEAR client: every NEAR
 text request, inference and billing readback, also sends
 `x-no-aliasing: true`; the response model echo check is unchanged. The ADR-035
 catalog-receipt gate for `near.text` is not implemented yet.
+
+## Text slot on the operator's own server (ADR-040, #1452 PR 2)
+
+**Partial, backend only** until the Settings controls (PR 3) and live operator
+use. Disabled by default; an existing settings file reads back unchanged. The
+`own_server` provider serves the text slot (non-streaming, streaming and
+chat-agent tool turns) when the operator sets the slot's provider to their own
+server. `POST /api/settings/model-fabric/own-server/check` resolves the
+entered base URL, refuses any address outside loopback, RFC 1918, ULA and the
+Tailscale range (and Tailscale's service addresses, link-local and Seraph's own
+loopback ports), reads `GET <base>/models` over the pinned client and stores
+the endpoint record and model list in `own-server-endpoint.json`; the endpoint
+revision changes only when the base URL or the address set changes. The
+model-fabric PUT takes `own_server` as its own witnessed mutation (write-only
+`vault:own_server_api_key`, fingerprint readback, per-slot provider choice,
+explicit acknowledgement); consent is bound to the provider, the endpoint
+revision and the model. Every request re-resolves the host and refuses with
+`own_server_address_changed` before sending anything when the address set
+moved; failures (`own_server_unreachable`, `own_server_timeout`,
+`own_server_http_error`, `own_server_redirect_refused`) fail the request with
+no fallback to NEAR. Calls run inside the shared broker lease and settle at
+zero cost (receipt cost kind `no_charge`, "operator's own server, no
+charge"). The model-fabric canary endpoint runs the own-server Test over the
+pinned client. The Work verticals (planning, Work Board proposals, Mail,
+Calendar, research, guardian opportunities) reach the slot through the shared
+vertical helper (journey tests cover planning, proposals, Mail, research and
+repository repair; Calendar meeting prep and guardian opportunities share the
+helper without an own-server journey test yet); repository repair consents to
+the exact own-server body and target and its code-egress consent names the own
+server and its host. A check
+of an unsaved address never replaces the saved slot's record, and a saved key
+is dropped when the scheme, host or port changes without a new key. Vision
+and embeddings on the operator's server are not part of PR 2.
 
 ## NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 

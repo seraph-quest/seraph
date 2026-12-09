@@ -33,7 +33,7 @@ from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 
 # ------------------------------------------------------------------ tables
 
-def test_the_browser_seam_is_an_optional_capability_domain_moved_only_by_an_operator():
+def test_the_browser_seam_is_an_optional_capability_domain_cut_over_on_proof():
     assert BROWSER_DOMAIN in CAPABILITY_SEAM_DOMAINS and set(CAPABILITY_SEAM_DOMAINS) <= set(OPTIONAL_DOMAINS)
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS) and OPTIONAL_DOMAIN_INTRODUCTIONS[BROWSER_DOMAIN] == "1327"
     assert DOMAIN_BUNDLES[BROWSER_DOMAIN] == "seraph-capabilities" and DOMAIN_PROVIDERS[BROWSER_DOMAIN] == "python"

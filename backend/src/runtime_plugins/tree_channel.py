@@ -135,19 +135,24 @@ class InheritedChannel:
             raise TreeChannelUnavailable("cordis_channel_unavailable")
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=READ_LIMIT)
+        read_file = write_file = transport = None
         try:
+            read_file = os.fdopen(self.read_fd, "rb", 0)
+            write_file = os.fdopen(self.write_fd, "wb", 0)
             self._read_transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader),
-                                                                   os.fdopen(self.read_fd, "rb", 0))
-            transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin,
-                                                                os.fdopen(self.write_fd, "wb", 0))
-        except BaseException:
-            # A descriptor may already belong to a closed file object, and its number may be reused: never
-            # attach again.
+                                                                   read_file)
+            transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, write_file)
+        except Exception as exc:
+            # Never attach again: a descriptor number given up here may be reused by something else. The host
+            # treats this like any closed channel, so the worker stops (#1211).
             self.closed = True
             if self._read_transport is not None:
                 self._read_transport.close()
                 self._read_transport = None
-            raise
+            for file in (read_file, write_file):
+                if file is not None and not file.closed:
+                    file.close()
+            raise TreeChannelUnavailable("cordis_channel_unavailable") from exc
         self.reader, self.writer = reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 
     async def open_session(self, argv: tuple[str, ...], *, cwd: str, env: dict[str, str]) -> TreeSession:

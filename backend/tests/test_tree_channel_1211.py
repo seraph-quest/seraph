@@ -207,6 +207,27 @@ async def test_a_channel_that_cannot_attach_stops_the_worker(tree):
         os.close(tree.to_tree)
 
 
+async def test_a_failed_attach_closes_the_channel_and_stops_the_worker(tree, monkeypatch):
+    """Third review of #1211 PR B: an attach that fails after the descriptors were checked gives both of them
+    up, never attaches again, and tells the worker to stop."""
+    loop = asyncio.get_running_loop()
+
+    async def refused(*_args, **_kwargs):
+        raise OSError("write pipe refused")
+
+    monkeypatch.setattr(loop, "connect_write_pipe", refused)
+    channel = tree.channel()
+    host = CordisHost(node_path=_node(), channel=channel)
+    lost = []
+    host.on_session_lost = lost.append
+    assert not await host.start()
+    assert (host.state, host.reason) == ("blocked", "cordis_channel_unavailable")
+    assert lost == ["plugin_tree_channel_closed"] and channel.closed
+    for descriptor in (tree.from_tree, tree.to_tree):
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
 async def test_a_deferred_boot_restarts_on_the_same_channel(tree):
     """#1344 on the supervisor's channel: the deferred boot ends its session in order, and the restart is a
     new hello on the same tree."""

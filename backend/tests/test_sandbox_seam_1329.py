@@ -95,7 +95,7 @@ def _sandbox_prepared(monkeypatch) -> list[str]:
 
 # ------------------------------------------------------------------ tables
 
-def test_the_sandbox_seam_is_an_optional_capability_domain_moved_only_by_an_operator():
+def test_the_sandbox_seam_is_an_optional_capability_domain_cut_over_on_proof():
     assert SANDBOX_DOMAIN == "seraph.sandbox.v1"
     assert SANDBOX_DOMAIN in CAPABILITY_SEAM_DOMAINS and SANDBOX_DOMAIN in OPTIONAL_DOMAINS
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[SANDBOX_DOMAIN] == "1329"

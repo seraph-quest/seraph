@@ -38,7 +38,7 @@ def test_the_interface_rows_are_the_next_chained_step_and_python_host_is_pinned(
     assert set(DOMAIN_PROVIDERS) == set(DOMAINS) and set(DOMAIN_PROVIDERS.values()) == {"python"}
 
 
-def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_host():
+def test_the_manifest_lists_interfaces_last_proof_gated_and_never_the_host():
     order = [entry.domain for entry in cutover_manifest()]
     # Looked up by id, never by position: later slices append their domains after the interfaces.
     assert order.index("seraph.dispatch.v1") < order.index(SETTINGS_DOMAIN) < order.index(HTTP_DOMAIN) < order.index(

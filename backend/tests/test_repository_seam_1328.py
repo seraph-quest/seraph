@@ -44,7 +44,7 @@ def _block(reason="capability_owner_blocked"):
 
 # ------------------------------------------------------------------ tables
 
-def test_the_repository_seam_is_an_optional_capability_domain_moved_only_by_an_operator():
+def test_the_repository_seam_is_an_optional_capability_domain_cut_over_on_proof():
     assert REPOSITORY_DOMAIN == "seraph.repository.v1"
     assert REPOSITORY_DOMAIN in CAPABILITY_SEAM_DOMAINS and set(CAPABILITY_SEAM_DOMAINS) <= set(OPTIONAL_DOMAINS)
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)

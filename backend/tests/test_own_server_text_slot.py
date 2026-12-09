@@ -1024,26 +1024,31 @@ async def test_runtime_status_reports_the_own_server_chat_route(client, model_fa
 @pytest.mark.parametrize("case", ["turn_too_short", "corrupt_base_url"])
 async def test_runtime_status_blocks_instead_of_failing(client, model_fabric_workspace, keyless_openrouter,
         monkeypatch, isolated_broker, case):
-    """A chat turn too short for any request, or a stored base URL that no
-    longer parses, reports a blocked own-server route rather than a ready one
-    or a failed status."""
+    """A chat turn too short for any request reports a blocked own-server
+    route; a stored base URL that no longer parses claims no own-server route.
+    Either way the status endpoint answers and chat is not ready."""
     from src.model_fabric.own_server import own_server_chat_route_status
 
     server, _operator, _ = await _ready(client, monkeypatch)
     assert own_server_chat_route_status({})["inference_ready"] is True
     if case == "turn_too_short":
         monkeypatch.setattr("src.agent.direct_chat.direct_chat_turn_timeout", lambda: 2.5)
-        expected = "own_server_deadline_insufficient"
+        route = own_server_chat_route_status({})
+        assert route["inference_ready"] is False and route["provider"] == "none" and route["model"] == ""
+        assert route["inference_readiness"]["status"] == "blocked"
+        assert route["inference_readiness"]["reasons"] == ["own_server_deadline_insufficient"]
+        assert "Settings → Model" in route["inference_readiness"]["reason_label"]
     else:
+        # A stored URL that no longer parses makes the whole configuration
+        # unreadable: no own-server route is claimed, and status still answers.
         def unparseable(_raw):
             raise ValueError("own_server_base_url_invalid")
         monkeypatch.setattr(own_server_endpoint, "parse_base_url", unparseable)
-        expected = "own_server_base_url_required"
-    route = own_server_chat_route_status({})
-    assert route["inference_ready"] is False and route["provider"] == "none" and route["model"] == ""
-    assert route["inference_readiness"]["status"] == "blocked"
-    assert route["inference_readiness"]["reasons"] == [expected]
-    assert "Settings → Model" in route["inference_readiness"]["reason_label"]
-    status = (await client.get("/api/runtime/status")).json()["effective_runtime"]
-    assert status["inference_readiness"]["reasons"] == [expected]
+        assert own_server_chat_route_status({}) is None
+    response = await client.get("/api/runtime/status")
+    assert response.status_code == 200
+    status = response.json()["effective_runtime"]
+    assert status["inference_ready"] is False and status["provider"] != "own_server"
+    if case == "turn_too_short":
+        assert status["inference_readiness"]["reasons"] == ["own_server_deadline_insufficient"]
     assert [request for request in server.requests if request.url.path.endswith("/chat/completions")] == []

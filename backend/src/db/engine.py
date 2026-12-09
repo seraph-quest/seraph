@@ -108,8 +108,11 @@ def _wake_write_end_waiter(task) -> None:
 
 def _resolve_waiter(waiter: asyncio.Future, task) -> None:
     # Woken by a release: drop the done callback, or a long-lived holder that
-    # defers on every pass collects one per wait.
-    task.remove_done_callback(_wake_write_end_waiter)
+    # defers on every pass collects one per wait. Not while a newer waiter for
+    # the same task is registered: removal strips every copy, and that waiter
+    # still needs the task's end to wake it.
+    if task not in _write_end_waiters:
+        task.remove_done_callback(_wake_write_end_waiter)
     if not waiter.done():
         waiter.set_result(None)
 

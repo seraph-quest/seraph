@@ -16,11 +16,10 @@ With the stock driver that close does not end the transaction:
 ``open_connection`` gives both layers one owner for the close. Every engine in
 ``src`` opens its connections through it.
 
-A pool sets a new connection up (SQL functions, pragmas) before it records it.
-If a setup step fails or is cancelled, SQLAlchemy drops the connection without
-closing it, and its worker thread lives until garbage collection.
-``open_pooled_connection``, which ``create_database_engine`` uses, closes itself
-in that case; the engine calls ``setup_finished`` after its last setup step (#1241).
+SQLAlchemy sets a new connection up (SQL functions, pragmas, and on an engine's
+first use a wait for another task's setup) before its pool owns it. When that
+fails or is cancelled, the stock pool drops the connection unclosed and its
+worker thread lives until garbage collection. ``OwningQueuePool`` closes it (#1241).
 """
 from __future__ import annotations
 
@@ -33,6 +32,8 @@ from typing import Any
 
 import aiosqlite
 from aiosqlite.core import _STOP_RUNNING_SENTINEL
+from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
+from sqlalchemy.pool.base import _ConnectionRecord
 
 
 class _ReleasingConnection(sqlite3.Connection):
@@ -74,27 +75,6 @@ class _OwnedConnection(aiosqlite.Connection):
     """One close, queued once behind the running query, that every closer waits for."""
 
     _closed: concurrent.futures.Future[None] | None = None
-    _in_setup = False
-
-    async def _execute(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        try:
-            return await super()._execute(fn, *args, **kwargs)
-        except BaseException:
-            if self._in_setup:
-                self.stop()
-            raise
-
-    async def rollback(self) -> None:
-        # SQLAlchemy ends an engine's first setup with a rollback, also after a
-        # failed or cancelled step. The close that step requested already rolls
-        # back, and an error from here would replace the original exception.
-        if self._in_setup and self._closed is not None:
-            return
-        await super().rollback()
-
-    def setup_finished(self) -> None:
-        """From here the pool owns this connection and closes it."""
-        self._in_setup = False
 
     def _request_close(self) -> concurrent.futures.Future[None]:
         if self._closed is None:
@@ -146,8 +126,16 @@ def open_connection(database: str, *, iter_chunk_size: int = 64, **kwargs: Any) 
     return connection
 
 
-def open_pooled_connection(database: str, **kwargs: Any) -> aiosqlite.Connection:
-    """``open_connection`` for a pool: closes itself if its setup does not finish."""
-    connection = open_connection(database, **kwargs)
-    connection._in_setup = True
-    return connection
+class OwningQueuePool(AsyncAdaptedQueuePool):
+    """The async queue pool, but a connection whose setup does not finish is closed."""
+
+    def _create_connection(self) -> ConnectionPoolEntry:
+        record = _ConnectionRecord(self, connect=False)
+        try:
+            record.get_connection()  # opens it and runs every setup step
+        except BaseException:
+            connection = record.driver_connection
+            if connection is not None:
+                connection.stop()  # does not wait, so a second cancel cannot interrupt it
+            raise
+        return record

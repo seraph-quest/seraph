@@ -17,7 +17,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.db.connection import open_pooled_connection
+from src.db.connection import OwningQueuePool, open_connection
 from src.workspace import canonical_workspace_database_path, canonical_workspace_registry
 
 _db_path = str(canonical_workspace_database_path(settings.workspace_dir))
@@ -33,10 +33,6 @@ def _configure_sqlite_connection(dbapi_connection, _connection_record) -> None:
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
     cursor.close()
-
-
-def _finish_connection_setup(dbapi_connection, _connection_record) -> None:
-    dbapi_connection.driver_connection.setup_finished()
 
 
 def _restore_sqlite_busy_timeout(dbapi_connection, connection_record, _connection_proxy) -> None:
@@ -130,7 +126,8 @@ def create_database_engine(url: str) -> AsyncEngine:
     database_engine = create_async_engine(
         url,
         echo=settings.database_echo,
-        connect_args={"check_same_thread": False, "async_creator_fn": open_pooled_connection},
+        connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
+        poolclass=OwningQueuePool,
         pool_size=20,
         max_overflow=0,
         pool_timeout=3,
@@ -138,7 +135,6 @@ def create_database_engine(url: str) -> AsyncEngine:
     )
     sync_engine = database_engine.sync_engine
     event.listen(sync_engine, "connect", _configure_sqlite_connection)
-    event.listen(sync_engine, "connect", _finish_connection_setup)  # last: the pool owns it from here
     event.listen(sync_engine, "checkout", _restore_sqlite_busy_timeout)
     mark_write_transactions(sync_engine)
     return database_engine

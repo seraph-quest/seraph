@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -42,6 +43,7 @@ from src.llm_runtime import (
     set_current_llm_request_id,
 )
 from src.operators.local_codex import ExternalAgentRuntimeRemovedError
+from tests.support.sync import LIVENESS_SECONDS
 
 # Every test here reaches the database (#1222).
 pytestmark = pytest.mark.usefixtures("db")
@@ -4103,6 +4105,21 @@ def test_fallback_litellm_model_deduplicates_chain_targets():
     ]
 
 
+def _watch_completion_worker():
+    """A patch of the worker's entry point and the event set when the worker has finished."""
+    import src.llm_runtime as runtime
+
+    finished = threading.Event()
+    original = runtime.completion_with_fallback_sync
+
+    def watched(**kwargs):
+        try:
+            return original(**kwargs)
+        finally:
+            finished.set()
+    return patch.object(runtime, "completion_with_fallback_sync", side_effect=watched), finished
+
+
 @pytest.mark.asyncio
 # The worker thread writes its own audit rows (routing decision) while the
 # caller's loop records the timeout. A file database gives each writer its own
@@ -4111,9 +4128,12 @@ def test_fallback_litellm_model_deduplicates_chain_targets():
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_completion_with_fallback_timeout_does_not_log_late_success(async_db):
     success_response = MagicMock()
+    release, returned = threading.Event(), threading.Event()
+    watched_worker, worker_finished = _watch_completion_worker()
 
     def _slow_success(**_kwargs):
-        time.sleep(0.1)
+        release.wait(LIVENESS_SECONDS)
+        returned.set()
         return success_response
 
     with (
@@ -4122,6 +4142,7 @@ async def test_completion_with_fallback_timeout_does_not_log_late_success(async_
         patch.object(settings, "llm_api_base", "http://localhost:11434/v1"),
         patch.object(settings, "fallback_model", ""),
         patch("litellm.completion", side_effect=_slow_success),
+        watched_worker,
     ):
         with pytest.raises(asyncio.TimeoutError):
             await completion_with_fallback(
@@ -4130,7 +4151,9 @@ async def test_completion_with_fallback_timeout_does_not_log_late_success(async_
                 max_tokens=256,
                 timeout=0.01,
             )
-        await asyncio.sleep(0.15)
+        release.set()
+        assert await asyncio.to_thread(worker_finished.wait, LIVENESS_SECONDS)
+        assert returned.is_set()  # the provider's success did arrive, late
 
     events = await audit_repository.list_events(limit=10)
     success_events = [e for e in events if e["event_type"] == "llm_primary_success"]
@@ -4149,14 +4172,18 @@ async def test_completion_timeout_ignores_late_success_even_when_the_loop_stalls
     import src.llm_runtime as runtime
 
     success_response = MagicMock()
+    release, returned = threading.Event(), threading.Event()
+    watched_worker, worker_finished = _watch_completion_worker()
     original_mark = runtime._mark_request_timed_out
 
     def _slow_success(**_kwargs):
-        time.sleep(0.1)
+        release.wait(LIVENESS_SECONDS)
+        returned.set()
         return success_response
 
     def _stalled_mark(request_id):
-        time.sleep(0.25)  # the loop is blocked past the provider's late return
+        release.set()  # the loop is blocked here past the provider's late return
+        assert worker_finished.wait(LIVENESS_SECONDS)
         original_mark(request_id)
 
     with (
@@ -4165,6 +4192,7 @@ async def test_completion_timeout_ignores_late_success_even_when_the_loop_stalls
         patch.object(settings, "llm_api_base", "http://localhost:11434/v1"),
         patch.object(settings, "fallback_model", ""),
         patch("litellm.completion", side_effect=_slow_success),
+        watched_worker,
         patch.object(runtime, "_mark_request_timed_out", side_effect=_stalled_mark),
     ):
         with pytest.raises(asyncio.TimeoutError):
@@ -4174,7 +4202,8 @@ async def test_completion_timeout_ignores_late_success_even_when_the_loop_stalls
                 max_tokens=256,
                 timeout=0.01,
             )
-        await asyncio.sleep(0.15)
+        assert await asyncio.to_thread(worker_finished.wait, LIVENESS_SECONDS)
+        assert returned.is_set()  # the provider's success did arrive, late
 
     events = await audit_repository.list_events(limit=10)
     assert [e for e in events if e["event_type"] == "llm_primary_success"] == []

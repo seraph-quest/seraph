@@ -25,6 +25,7 @@ from seraph_daemon import (
 from capture_archive import ARCHIVE_FILE_RE
 from capture_upload import CaptureUploadResult
 from ocr.base import AnalysisResult
+from tests.polls import run_polls
 
 
 class _RuntimeSettingsResponse:
@@ -292,20 +293,15 @@ class TestPeriodicCaptureLoop:
              patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 periodic_capture_loop(
                     "http://localhost:8004",
                     idle_timeout=300,
                     verbose=False,
                     screen_runtime=None,
-                )
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.3)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         # No posts should have been made
         assert len(posts) == 0
@@ -462,20 +458,15 @@ class TestPeriodicCaptureLoop:
              patch("seraph_daemon.get_idle_seconds", return_value=600.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 periodic_capture_loop(
                     "http://localhost:8004",
                     idle_timeout=300,
                     verbose=False,
                     screen_runtime=None,
-                )
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.3)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         assert len(posts) == 0
 

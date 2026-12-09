@@ -1,6 +1,5 @@
 """Tests for native notification polling in the macOS daemon."""
 
-import asyncio
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +11,7 @@ httpx = pytest.importorskip("httpx")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from seraph_daemon import ack_notification, fail_notification, fetch_next_notification, poll_loop
+from tests.polls import run_polls
 
 
 class TestNotificationPolling:
@@ -161,15 +161,10 @@ class TestNotificationPolling:
                 patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
                 patch("seraph_daemon.show_notification", return_value=True) as mock_show, \
                 patch("httpx.AsyncClient", return_value=mock_client):
-            task = asyncio.create_task(
-                poll_loop("http://localhost:8004", interval=0.05, idle_timeout=300, verbose=False)
+            await run_polls(
+                poll_loop("http://localhost:8004", interval=0.05, idle_timeout=300, verbose=False),
+                polls=4,
             )
-            await asyncio.sleep(0.2)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         mock_show.assert_called_once_with("Seraph alert", "Native path online")
         assert len(ack_posts) == 2
@@ -218,15 +213,10 @@ class TestNotificationPolling:
                 patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
                 patch("seraph_daemon.show_notification", return_value=True) as mock_show, \
                 patch("httpx.AsyncClient", return_value=mock_client):
-            task = asyncio.create_task(
-                poll_loop("http://localhost:8004", interval=0.05, idle_timeout=300, verbose=False)
+            await run_polls(
+                poll_loop("http://localhost:8004", interval=0.05, idle_timeout=300, verbose=False),
+                polls=4,
             )
-            await asyncio.sleep(0.2)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         mock_show.assert_called_once_with("Seraph alert", "Native path online")
         assert len(ack_posts) >= 2

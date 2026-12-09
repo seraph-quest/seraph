@@ -19,9 +19,12 @@ With the stock driver that close does not end the transaction:
 SQLAlchemy sets a new connection up (SQL functions, pragmas, and on an engine's
 first use a wait for another task's setup) before its pool owns it. When that
 fails or is cancelled, the stock pool drops the connection unclosed and its
-worker thread lives until garbage collection. When a pool record reconnects, the
-stock pool waits for that close, and a second cancel there loses the record's
-place in the pool for good. ``OwningQueuePool`` closes without waiting (#1241).
+worker thread lives until garbage collection. When a record whose connection was
+invalidated reconnects, the stock pool waits for that close, and a second cancel
+there loses the record's place in the pool for good. ``OwningQueuePool`` closes
+without waiting in both cases (#1241). A second cancel during a pre-ping, or while
+a record recycled after a pool-wide invalidation reconnects, can still lose the
+place, as in the stock pool.
 """
 from __future__ import annotations
 

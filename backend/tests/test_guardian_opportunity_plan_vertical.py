@@ -3,6 +3,7 @@
 Only named public DNS/HTTPS and OpenRouter HTTP boundaries are intercepted.
 No browser, policy decision, Work status, or native result is manufactured.
 """
+import ipaddress
 import json
 import socket
 from dataclasses import replace
@@ -59,6 +60,14 @@ async def test_actual_succeeded_generation_readback_adopted_after_local_finalize
     await _actual_plan_journey(accounting_db, real_auth, monkeypatch, 'public-browser-check', finalizer_cut=True)
 
 
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host.decode() if isinstance(host, bytes) else host)
+    except ValueError:
+        return False
+    return True
+
+
 async def _actual_plan_journey(accounting_db, real_auth, monkeypatch, blueprint, *, finalizer_cut=False):
     from src.api import auth, goals, model_fabric_settings, work_board, approvals
     from src.browser.pinned_transport import PinnedBrowserTransport, PinnedBrowserResponse
@@ -78,6 +87,16 @@ async def _actual_plan_journey(accounting_db, real_auth, monkeypatch, blueprint,
             raise AssertionError('vertical fixture denies all nonlocal network')
         return original_connect(sock, address)
     monkeypatch.setattr(socket.socket, 'connect', local_connect)
+    original_getaddrinfo = socket.getaddrinfo
+    def named_getaddrinfo(host, *args, **kwargs):
+        # The dispatcher's browser preflight resolves the site with a 1 s bound;
+        # a real lookup made the test fail as site_policy_timeout on a slow resolver.
+        if host == 'example.com':
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('93.184.216.34', 0))]
+        if host in (None, 'localhost') or _is_ip_literal(host):
+            return original_getaddrinfo(host, *args, **kwargs)
+        raise AssertionError(f'vertical fixture denies nonlocal DNS: {host}')
+    monkeypatch.setattr(socket, 'getaddrinfo', named_getaddrinfo)
     monkeypatch.setattr(settings, 'operator_auth_idle_seconds', 3600)
     monkeypatch.setattr(settings, 'browser_site_allowlist', 'example.com')
     assert evaluate_site_access('https://example.com/public').allowed

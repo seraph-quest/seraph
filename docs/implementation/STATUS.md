@@ -169,8 +169,7 @@ Proof and limits:
   work.
 
 Agent commands in the Docker backend
-([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are **Partial**
-until the CI `container-process-sandbox` job has a first green run:
+([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are **Shipped**:
 the backend image runs as uid/gid 10001 under the vendored seccomp profile
 (Docker's default plus the bubblewrap namespace, mount and typed `setns`
 calls), `systempaths=unconfined`, `no-new-privileges` and no capabilities;
@@ -182,7 +181,10 @@ mounts to 10001 before every start. Proof and limits: the CI
 root-owned tree, and runs the probe, a real command and
 `tests/test_process_isolation.py` inside it (skips other than the image's
 missing npm fail it), with and without the AppArmor
-profile and under Docker's defaults; on Docker Desktop (no AppArmor) the same
+profile and under Docker's defaults, on ubuntu-24.04 (AppArmor 4) and
+ubuntu-22.04 (AppArmor 3); its first green run is
+[48363683082](https://github.com/seraph-quest/seraph/actions/runs/48363683082)
+on PR #1458. On Docker Desktop (no AppArmor) the same
 checks and a root-image-to-new-image production upgrade were run by hand;
 agent commands in the container have no internet (no pasta in the image).
 

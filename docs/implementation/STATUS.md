@@ -1733,10 +1733,11 @@ Readiness remains specific to the selected profile. The CPU core, canonical
 workspace and operator controls work without a local model, GPU, VLM service or
 optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
 accepts the operator's own OpenAI-compatible server as a per-slot choice. The
-text slot on the operator's own server is **Partial, backend only** (PR 2):
-the API can check the server, save the slot and dispatch text routes to it,
-including the Work verticals and repository repair; the Settings controls
-come in PR 3, and vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+text slot on the operator's own server is **Partial** (PR 2 backend, PR 3
+Settings → Model controls): the operator can check the server, pick a listed
+model, consent under the honest label, save the slot and run Test from
+Settings → Model, and text routes, the Work verticals and repository repair
+dispatch to it; vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator
@@ -1844,10 +1845,18 @@ text request, inference and billing readback, also sends
 `x-no-aliasing: true`; the response model echo check is unchanged. The ADR-035
 catalog-receipt gate for `near.text` is not implemented yet.
 
-## Text slot on the operator's own server (ADR-040, #1452 PR 2)
+## Text slot on the operator's own server (ADR-040, #1452 PR 2 and PR 3)
 
-**Partial, backend only** until the Settings controls (PR 3) and live operator
-use. Disabled by default; an existing settings file reads back unchanged. The
+**Partial** until live operator use. PR 3 adds the Settings → Model
+controls ("Where models run": NEAR AI or Your own server per slot, text only;
+address, write-only key with fingerprint readback, Check server, model picker
+that lists parked models, limits with the 600 s timeout note, explicit
+consent under the backend's honest label, Test, plain blocked messages) and
+own-server states in the Model card, covered by mocked-fetch component tests
+(`frontend/src/components/settings/OwnServerPanel.test.tsx`,
+`ModelCard.test.tsx`, `frontend/src/lib/modelFabric.ownServer.test.ts`). The
+chat route in `/api/runtime/status` still describes NEAR only; the Model card
+reads the own-server slot status from the settings payload instead. Disabled by default; an existing settings file reads back unchanged. The
 `own_server` provider serves the text slot (non-streaming, streaming and
 chat-agent tool turns) when the operator sets the slot's provider to their own
 server. `POST /api/settings/model-fabric/own-server/check` resolves the

@@ -56,13 +56,20 @@ None yet.
   sandbox cannot be applied, `run_command` returns
   `process_isolation_unavailable:<reason>`; there is no unsandboxed fallback.
 
-- **The text slot can run on your own server (backend only)** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1467](https://github.com/seraph-quest/seraph/pull/1467), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+- **The text slot can run on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1467](https://github.com/seraph-quest/seraph/pull/1467), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
   The settings API can check your OpenAI-compatible server (on your network or
   Tailscale only), list its models, and send chat, reports, agent tool turns
   and the Work verticals to the chosen model, at no charge in the ledger. If
   the server is down or its address changes, the request fails; Seraph never
-  falls back to NEAR. NEAR stays the default and nothing is turned on. The
-  Settings → Model controls follow in the next change.
+  falls back to NEAR. NEAR stays the default and nothing is turned on.
+- **Settings → Model: choose where text runs** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+  "Where models run" offers NEAR AI or your own server for text (screenshots
+  and memory search: coming soon). Enter the server's address and an optional
+  key, check it to list its models (models that are not loaded yet included),
+  pick one, set limits and a timeout of up to 600 s, and allow it under a
+  plain label that says whether text goes unencrypted or over HTTPS to your
+  host. Test sends one fixed request on your click. The Model card shows when
+  chat runs on your own server, and why it is blocked when it is not.
 
 ### Fixes
 

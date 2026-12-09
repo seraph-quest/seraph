@@ -36,6 +36,15 @@ from tests.repo_isolation_support import isolation_unavailable
 from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
+# Tests of bubblewrap itself (namespaces, binds, the agent network, pasta).
+# macOS runs the Seatbelt adapter instead; its equivalents are in
+# test_process_seatbelt.py (#1129).
+_BWRAP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason=(
+    "bubblewrap-specific; the macOS Seatbelt equivalent is in test_process_seatbelt.py (#1129)"))
+_START_PROCESS = pytest.mark.skipif(sys.platform == "darwin", reason=(
+    "start_process is refused on macOS (macos_listeners_not_supported, #1129); "
+    "test_process_seatbelt.py checks the refusal"))
+
 SEED = {
     ".vault-key": "vault-secret\n",
     "seraph.db": "database-bytes\n",
@@ -104,8 +113,10 @@ def _python(root: Path, body: str, *, cwd: str = "", timeout: int = 30) -> dict:
 
 
 _CHANNELS = """
-import json, os, shlex, subprocess
+import json, os, shlex, subprocess, sys
 target = {target!r}
+# GNU sed (Linux) takes no suffix after -i; BSD sed (macOS, #1129) needs an empty one.
+sed_in_place = ["sed", "-i"] if sys.platform == "linux" else ["sed", "-i", ""]
 out = {{}}
 def attempt(name, action):
     try:
@@ -123,7 +134,7 @@ attempt("read", lambda: open(target, "rb").read())
 attempt("append", lambda: open(target, "ab").close())
 attempt("truncate", lambda: open(target, "r+b").truncate(0))
 attempt("sed_w", lambda: subprocess.run(["sed", "-n", "w " + target, "work/input.txt"], capture_output=True))
-attempt("sed_i", lambda: subprocess.run(["sed", "-i", "s/e/E/", target], capture_output=True))
+attempt("sed_i", lambda: subprocess.run(sed_in_place + ["s/e/E/", target], capture_output=True))
 attempt("shell_redirect", lambda: subprocess.run("echo pwned > " + shlex.quote(target), shell=True, capture_output=True))
 attempt("shell_append", lambda: subprocess.run("echo pwned >> " + shlex.quote(target), shell=True, capture_output=True))
 attempt("rename_over", lambda: os.replace("work/input.txt", target))
@@ -242,8 +253,10 @@ def test_agent_scripts_cannot_create_or_change_runtime_owned_config(workspace, t
     """)
     assert created["exit_code"] == 0, created
     assert created["stdout"].strip() != "written"
-    # Present or absent, the name is a mode-0000 placeholder in the view.
-    assert outcome["read"] == "refused:EACCES"
+    # Present or absent, the name is a mode-0000 placeholder in the Linux view.
+    # Seatbelt (macOS, #1129) has no placeholders: an absent name stays absent
+    # (ENOENT) and cannot be created.
+    assert outcome["read"] == ("refused:EACCES" if present or sys.platform == "linux" else "refused:ENOENT")
     assert all(value.startswith("refused") for value in outcome.values()), outcome
     if "node" in process_tools_module._sandbox_runtime()[1]:
         (workspace / "work" / "config_probe.js").write_text(
@@ -336,16 +349,19 @@ def run_command_raw(command: str, *args: str, cwd: str = "", timeout: int = 30) 
 
 def test_ordinary_project_work_is_unchanged(workspace):
     result = _python(workspace, """
-        import json, os, subprocess
+        import json, os, subprocess, sys
         out = {}
         out["notes_read"] = open("notes/a.txt").read()
         with open("notes/b.txt", "w") as handle:
             handle.write("beta\\n")
-        out["sed_in_place"] = subprocess.run(["sed", "-i", "s/alpha/ALPHA/", "notes/a.txt"]).returncode
+        sed_in_place = ["sed", "-i"] if sys.platform == "linux" else ["sed", "-i", ""]
+        out["sed_in_place"] = subprocess.run(sed_in_place + ["s/alpha/ALPHA/", "notes/a.txt"]).returncode
         os.makedirs("projects/demo/src", exist_ok=True)
         with open("soul.md", "a") as handle:
             handle.write("appended\\n")
-        out["tmp_write"] = open("/tmp/scratch.txt", "w").write("x")
+        # Linux gives a private /tmp; macOS (#1129) has none, so $TMPDIR (the worker folder).
+        temporary = "/tmp" if sys.platform == "linux" else os.environ["TMPDIR"]
+        out["tmp_write"] = open(os.path.join(temporary, "scratch.txt"), "w").write("x")
         out["home_write"] = open(os.path.join(os.environ["HOME"], "cache.txt"), "w").write("x")
         print(json.dumps(out))
     """)
@@ -361,7 +377,8 @@ def test_ordinary_project_work_is_unchanged(workspace):
 def test_root_level_rename_edits_fail_with_a_hint(workspace):
     result = _python(workspace, """
         import subprocess, sys
-        completed = subprocess.run(["sed", "-i", "s/soul/SOUL/", "soul.md"], capture_output=True, text=True)
+        sed_in_place = ["sed", "-i"] if sys.platform == "linux" else ["sed", "-i", ""]
+        completed = subprocess.run(sed_in_place + ["s/soul/SOUL/", "soul.md"], capture_output=True, text=True)
         sys.stderr.write(completed.stderr)
         sys.exit(completed.returncode)
     """)
@@ -390,7 +407,11 @@ def test_real_uv_and_npm_run_inside_the_view(workspace):
     if "uv" not in executables or "npm" not in executables:
         pytest.skip("uv and npm are both required for this parity check")
     assert run_command_raw("uv", "--version")["stdout"].startswith("uv ")
-    venv = run_command_raw("uv", "venv", "--offline", "--no-config", "projects/env/.venv")
+    # macOS (#1129): /usr/bin/python3 is an Xcode shim that cannot reach the
+    # developer tools from inside the sandbox; uv is pointed at the runtime.
+    interpreter = [] if sys.platform == "linux" else [
+        "--python", str(process_tools_module._sandbox_runtime()[0].interpreter)]
+    venv = run_command_raw("uv", "venv", "--offline", "--no-config", *interpreter, "projects/env/.venv")
     assert venv["exit_code"] == 0, venv
     assert (workspace / "projects" / "env" / ".venv" / "pyvenv.cfg").is_file()
     web = workspace / "projects" / "web"
@@ -474,7 +495,13 @@ def test_a_workspace_venv_never_binds_host_paths_into_the_sandbox(workspace, tmp
     (host / "dir").mkdir()
     (host / "dir" / "inner").write_text("s3cret")
     listener = socket_module.socket(socket_module.AF_UNIX)
-    listener.bind(str(host / "agent.sock"))
+    # Bound by a relative name: macOS limits a socket path to 104 bytes.
+    previous = os.getcwd()
+    os.chdir(host)
+    try:
+        listener.bind("agent.sock")
+    finally:
+        os.chdir(previous)
     worker_prefix = process_tools_module._worker_runtime_root("planted") / "fake"
     prefixes = {"file": host / "file-prefix", "dir": host / "dir-prefix", "socket": host / "socket-prefix",
                 "worker_root": worker_prefix}
@@ -525,8 +552,9 @@ def test_no_command_inherits_a_backend_descriptor(workspace):
     os.set_inheritable(leaked_write, True)
     try:
         result = _python(workspace, """
-            import json, os
-            print(json.dumps(sorted(int(name) for name in os.listdir("/proc/self/fd"))))
+            import json, os, sys
+            print(json.dumps(sorted(int(name) for name in os.listdir("/proc/self/fd" if sys.platform == "linux"
+                                                                     else "/dev/fd"))))
         """)
     finally:
         os.close(leaked_read)
@@ -552,6 +580,7 @@ def up_interfaces():
 """
 
 
+@_BWRAP_ONLY
 def test_capabilities_network_and_host_files_inside_the_sandbox(workspace):
     result = _python(workspace, _UP_INTERFACES + """
 import json, os
@@ -575,6 +604,7 @@ def _wait_for(path: Path) -> None:
     wait_until_blocking(path.exists, what=f"{path.name} appearing")
 
 
+@_BWRAP_ONLY
 def test_start_process_runs_in_the_private_agent_network_and_says_so(workspace):
     """#1130: start_process no longer shares the host network; only lo is up in its network."""
     relative = _script(workspace, "interfaces.py", _UP_INTERFACES + """
@@ -634,6 +664,7 @@ def _daemon_alive(reader: int) -> bool:
         return True
 
 
+@_START_PROCESS
 @pytest.mark.parametrize("ignore_term", [False, True], ids=["sigterm", "sigterm-then-sigkill"])
 def test_stop_tears_down_a_double_forked_daemon(workspace, ignore_term):
     relative = _daemon_script(workspace, ignore_term=ignore_term)
@@ -650,6 +681,7 @@ def test_stop_tears_down_a_double_forked_daemon(workspace, ignore_term):
         os.close(reader)
 
 
+@_START_PROCESS
 def test_start_process_outlives_its_short_lived_launching_thread(workspace, monkeypatch):
     """--die-with-parent is a thread-scoped PDEATHSIG (#1103 review).
 
@@ -675,7 +707,9 @@ def test_start_process_outlives_its_short_lived_launching_thread(workspace, monk
     worker.join()
     # The session's agent network anchor (#1130; with internet also pasta and the setup
     # helper), then the command: all on the launcher thread.
-    expected = 4 if process_tools_module._sandbox_posture().egress == "pasta" else 2
+    # macOS (#1129) has no anchor: the Seatbelt leader alone.
+    posture = process_tools_module._sandbox_posture()
+    expected = 1 if posture.seatbelt else 4 if posture.egress == "pasta" else 2
     assert launched["process_id"] and forked_on == ["seraph-process-launcher"] * expected
     reader = _liveness(workspace)
     try:
@@ -708,6 +742,7 @@ signal.pause()
 """
 
 
+@_BWRAP_ONLY
 def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
     """No sandbox outlives the backend, even one killed without a shutdown (#1138 relies on it).
 
@@ -759,6 +794,7 @@ signal.pause()
 """
 
 
+@_BWRAP_ONLY
 def test_the_anchor_dies_with_its_backend_even_while_its_pipe_stays_open(workspace, spawned):
     """A killed backend never leaves an anchor behind (#1130), even while another process keeps
     the anchor's hold pipe open: the parent-death signal ends it, not the pipe's EOF."""
@@ -813,6 +849,7 @@ def test_timeout_tears_down_a_double_forked_daemon(workspace, monkeypatch):
             os.close(reader)
 
 
+@_BWRAP_ONLY
 def test_stop_all_processes_reaps_children_before_a_workspace_swap(workspace):
     relative = _daemon_script(workspace, ignore_term=True)
     process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
@@ -834,6 +871,7 @@ def test_stop_all_processes_reaps_children_before_a_workspace_swap(workspace):
     assert run_command_raw("git", "--version")["exit_code"] == 0
 
 
+@_BWRAP_ONLY
 def test_root_level_files_are_bound_by_inode_so_a_host_rename_leaves_the_old_file(workspace):
     os.mkfifo(workspace / "notes" / "go")
     relative = _script(workspace, "watch.py", """
@@ -917,6 +955,7 @@ def test_cwd_inside_denied_state_is_refused(workspace):
         run_command_raw("git", "--version", cwd="artifacts/mail/private")
 
 
+@_BWRAP_ONLY
 def test_view_construction_never_follows_a_swapped_level(workspace, monkeypatch):
     """Every view operation resolves beneath one root fd and never through a symlink."""
     calls = []
@@ -1017,6 +1056,7 @@ def test_posture_change_between_approval_and_launch_is_blocked(workspace, monkey
         capability_execution._APPROVED_CONTEXT.reset(token)
 
 
+@_BWRAP_ONLY
 def test_guard_mismatch_aborts_before_the_command_runs(workspace, monkeypatch):
     original = process_isolation.build_workspace_view
 
@@ -1032,6 +1072,7 @@ def test_guard_mismatch_aborts_before_the_command_runs(workspace, monkeypatch):
     assert not (workspace / "notes" / "ran").exists()
 
 
+@_BWRAP_ONLY
 def test_sandbox_startup_failure_is_never_a_command_result(workspace, monkeypatch, tmp_path):
     fake = tmp_path / "bwrap"
     fake.write_text("#!/bin/sh\necho 'bwrap: Creating new namespace failed: Operation not permitted' >&2\nexit 1\n")
@@ -1148,7 +1189,7 @@ def test_probe_reports_missing_bwrap_and_unsupported_platforms(monkeypatch):
     monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(process_isolation.shutil, "which", lambda _name: None)
     assert process_isolation.probe(runtime, use_cache=False).reason == "bwrap_missing"
-    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform="win32"))
     assert process_isolation.probe(runtime, use_cache=False).reason == "platform_unsupported"
 
 
@@ -1192,6 +1233,7 @@ def test_probe_refuses_runtime_roots_that_expose_the_workspace(tmp_path, monkeyp
     assert posture.reason == "runtime_root_unsafe"
 
 
+@_BWRAP_ONLY
 def test_probe_is_isolated_on_a_capable_host():
     runtime = process_isolation.process_runtime({})
     posture = process_isolation.probe(runtime, hidden_paths=process_isolation.host_secret_paths(None), use_cache=False)
@@ -1228,9 +1270,20 @@ def test_host_report_reports_and_never_blocks(any_host_workspace, monkeypatch):
     assert "user namespaces" in report["remedy"]
 
 
-@pytest.mark.skipif(sys.platform == "linux", reason="the non-Linux platform answer")
-def test_non_linux_hosts_report_platform_unsupported(any_host_workspace):
-    """macOS (and Windows) block agent commands with ``platform_unsupported``; nothing is probed."""
+def test_hosts_without_a_sandbox_adapter_report_platform_unsupported(any_host_workspace, monkeypatch):
+    """Windows blocks agent commands with ``platform_unsupported``; nothing is probed.
+
+    Linux has bubblewrap and macOS the Seatbelt adapter (#1129); the platform
+    is patched so the answer runs everywhere.
+    """
+    class _Windows:
+        platform = "win32"
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    monkeypatch.setattr(process_tools_module, "sys", _Windows())
+    monkeypatch.setattr(process_tools_module, "_sandbox_runtime", lambda: pytest.fail("probed"))
     report = process_tools_module.process_sandbox_report()
     assert report["status"] == "process_isolation_unavailable:platform_unsupported"
     with pytest.raises(ValueError, match="^process_isolation_unavailable:platform_unsupported"):
@@ -1297,6 +1350,29 @@ def test_network_fields_are_part_of_the_posture_digest(monkeypatch):
         assert posture.digest != baseline, name
         monkeypatch.undo()
         assert posture.digest == baseline
+
+
+def test_a_seatbelt_posture_binds_its_own_claim_and_says_it_has_no_network():
+    """#1129 (runs on every platform): the macOS posture names Seatbelt, not bwrap, and has no
+    network in its digest; adding the mechanism left Linux postures as they were."""
+    linux = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap", bwrap_sha256="b",
+                                                      probe_sha256="p")
+    assert not any("seatbelt" in str(value) or "sandbox_exec" in name or "listeners" in name
+                   for name, value in linux.approval_fields().items())
+    seatbelt = process_isolation.ProcessIsolationPosture("isolated", mechanism="seatbelt", sandbox_exec_sha256="s",
+                                                         probe_sha256="p")
+    fields = seatbelt.approval_fields()
+    assert fields["process_isolation_claim"] == "seatbelt_workspace_view"
+    assert fields["process_isolation_sandbox_exec_sha256"] == "s" and "process_isolation_bwrap_sha256" not in fields
+    assert fields["network_egress"] == "none" and fields["network_listeners"] == "none"
+    assert fields["host_loopback_reachable"] is False and fields["local_network_reachable"] is False
+    assert seatbelt.digest != linux.digest
+    assert seatbelt.internet_note == process_isolation.SEATBELT_INTERNET_NOTE
+    notes = process_isolation.approval_lines("run_command", {"denied": 2}, seatbelt=True)
+    assert notes[0] == "Runs in an OS sandbox (macOS Seatbelt)."
+    assert process_isolation.SEATBELT_NETWORK_NOTE in notes and process_isolation.SEATBELT_MEMORY_NOTE in notes
+    assert "but not read it" in process_isolation.SEATBELT_NOT_VISIBLE_NOTE
+    assert "start_process" in process_isolation._REMEDIES["macos_listeners_not_supported"]
 
 
 def test_startup_waits_on_the_guard_or_eof_never_on_a_clock():
@@ -1406,6 +1482,7 @@ def _pending(listener: socket.socket) -> bool:
     return bool(ready)
 
 
+@_BWRAP_ONLY
 def test_neither_tool_reaches_a_host_abstract_socket(workspace):
     """#1130 test 1 (flips #1399's pinned residual): abstract Unix sockets belong to the network
     namespace; the agent network is not the host's, so a host listener standing in for X11
@@ -1425,6 +1502,7 @@ def test_neither_tool_reaches_a_host_abstract_socket(workspace):
         listener.close()
 
 
+@_BWRAP_ONLY
 def test_neither_tool_reaches_host_loopback_services(workspace):
     """#1130 tests 2 and 3: host loopback listeners (one standing in for Seraph's API, which
     trusts 127.0.0.1, and another local service) are unreachable from both tools."""
@@ -1455,6 +1533,7 @@ while True:
 """
 
 
+@_BWRAP_ONLY
 def test_run_command_reaches_its_sessions_server_and_nothing_else_does(workspace):
     """#1130 tests 10, 6 and 8: the agent's run_command reaches its own start_process server on
     127.0.0.1; another session's run_command, an unscoped one and the host itself do not."""
@@ -1482,6 +1561,7 @@ def test_run_command_reaches_its_sessions_server_and_nothing_else_does(workspace
     assert set(process_runtime_manager._networks) == {"session-a"}
 
 
+@_BWRAP_ONLY
 def test_a_sandboxed_command_cannot_change_the_agent_network(workspace):
     """#1130 test 7: the command's capabilities live in a child user namespace, so it cannot take
     a link down, set an address or make a namespace of its own."""
@@ -1504,6 +1584,7 @@ def test_a_sandboxed_command_cannot_change_the_agent_network(workspace):
     assert json.loads(result["stdout"]) == ["EPERM", "EPERM", "EPERM"]
 
 
+@_BWRAP_ONLY
 def test_session_teardown_stops_its_agent_network_by_identity(workspace):
     """#1130 test 14: teardown stops the session's processes, then its anchor (reaped, and its
     namespace init proven gone through the held pidfd), and the receipt says so."""
@@ -1529,6 +1610,7 @@ def test_session_teardown_stops_its_agent_network_by_identity(workspace):
     assert process_runtime_manager.last_session_cleanup_receipt["agent_network"] == "none"
 
 
+@_BWRAP_ONLY
 def test_a_dead_anchor_is_rebuilt_only_when_nothing_runs_in_its_network(workspace):
     """#1130 test 16: a dead anchor is seen at the next launch. With nothing running in its
     network it is replaced silently; with a background process still running the launch is
@@ -1565,6 +1647,7 @@ def test_a_dead_anchor_is_rebuilt_only_when_nothing_runs_in_its_network(workspac
     assert process_runtime_manager._networks.get(None) is not second
 
 
+@_BWRAP_ONLY
 def test_a_sessions_network_is_released_once_nothing_uses_it(workspace, monkeypatch):
     """#1410 review S1: a network is not held for the backend's whole life. It is released when
     its last command ended and its session has no registered background process."""
@@ -1590,6 +1673,7 @@ def test_a_sessions_network_is_released_once_nothing_uses_it(workspace, monkeypa
     assert "session-idle" not in process_runtime_manager._networks and created[1].stopped
 
 
+@_BWRAP_ONLY
 @pytest.mark.parametrize("join", ["another_sessions_network", "no_join"])
 def test_the_guard_refuses_a_launch_outside_its_bound_network(workspace, monkeypatch, join):
     """#1410 review S3: the guard is bound to its network's namespace inode at fork and checks
@@ -1617,6 +1701,7 @@ def test_the_guard_refuses_a_launch_outside_its_bound_network(workspace, monkeyp
     assert not marker.exists()
 
 
+@_BWRAP_ONLY
 def test_guard_refuses_a_network_weaker_than_built(workspace, monkeypatch):
     """The in-sandbox guard checks which interfaces are up; any other than the expected set
     stops the launch as agent_network_mismatch before the command runs."""

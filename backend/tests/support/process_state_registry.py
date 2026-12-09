@@ -53,6 +53,9 @@ PROCESS_STATE: dict[str, Entry] = {
         "another posture patches the probe or clears the cache, never relies on a cached entry")),
     "src.execution.process_isolation:_help_cache": Entry("container", Shared(
         "#1103 bwrap --help flag set per resolved binary path; a pure function of that binary")),
+    "src.execution.process_seatbelt:_probe_cache": Entry("container", Shared(
+        "#1129 macOS probe posture keyed by the sandbox-exec digest, runtime identity and hidden paths; "
+        "cleared with process_isolation.clear_probe_cache, never relied on across tests")),
     "src.execution.repo_isolation:_cache": Entry("container", RESTORE),
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS": Entry("container", RESTORE),
@@ -119,6 +122,10 @@ PROCESS_STATE: dict[str, Entry] = {
         "#1130 slice 3 the empty operator allow-list: a frozen dataclass of empty tuples, never mutated")),
     "src.execution.process_isolation:_libc": Entry("rebound", Shared(
         "#1103 the process's own libc handle for the openat2 syscall, loaded once; holds no test input")),
+    "src.execution.seatbelt_supervisor:_libc": Entry("rebound", Shared(
+        "#1129 the process's own libproc handle (macOS), loaded once; holds no test input")),
+    "src.execution.seatbelt_supervisor:_sandbox": Entry("rebound", Shared(
+        "#1129 the process's own libsandbox handle for sandbox_check (macOS), loaded once; holds no test input")),
     "src.agent.context_window:completion_with_fallback_sync": Entry("rebound", RESTORE),
     "src.api.extension_metadata:_pending": Entry("rebound", RESTORE),
     "src.auth.service:_auth_touch_retry_after": Entry("rebound", RESTORE),
@@ -167,6 +174,7 @@ PROCESS_STATE: dict[str, Entry] = {
         "its queued work, and a call already running is bounded by its own OS/library timeout")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS_GUARD": Entry("primitive", RESTORE),
     "src.execution.process_isolation:_cache_lock": Entry("primitive", RESTORE),
+    "src.execution.process_seatbelt:_probe_lock": Entry("primitive", RESTORE),
     "src.execution.repo_isolation:_cache_lock": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS_GUARD": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts_lock": Entry("primitive", RESTORE),

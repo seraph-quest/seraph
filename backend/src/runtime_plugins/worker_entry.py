@@ -124,6 +124,7 @@ EXIT_CODES: Mapping[str, int] = MappingProxyType({
     "workspace_owner_busy": 73,       # another process holds the workspace owner lock
     "workspace_lock_unavailable": 74,  # the lock path is unsafe, unavailable or the root moved
     "hangup": 75,                     # an unrequested SIGHUP that is not PDEATHSIG; orderly, but worker loss
+    "plugin_tree_lost": 77,           # serving mode: the admitted Cordis session on the supervisor's tree was lost (#1211); orderly
     "mandatory_provider_failed": 78,  # state, authority, audit, tasks or vault failed to activate
 })
 EXIT_EVENT = "seraph_worker_exit"
@@ -820,7 +821,10 @@ def main() -> int:
             frames_in, frames_out = _detach_stdio()
             if LAUNCH_FD_ENV in os.environ:
                 from .tree_channel import detach_tree_descriptors
-                detach_tree_descriptors()
+                # The supervisor always passes its plugin tree's channel; a serving worker without it was not
+                # started by the supervisor (#1211).
+                if not detach_tree_descriptors():
+                    raise WorkerExit("invocation_refused", "worker_tree_channel_missing")
             env_names = sorted(os.environ)  # what the parent passed; never the launch record's names
             launch, loop_factory = None, None
             if LAUNCH_FD_ENV in os.environ:

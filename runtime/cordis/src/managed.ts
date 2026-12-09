@@ -61,6 +61,15 @@ async function main(): Promise<number> {
   process.on('SIGTERM', () => host.stop());
   process.on('SIGINT', () => { if (++interrupts > 1) host.force(); else host.stop(); });
   process.on('SIGHUP', () => { if (options.hangup === 'stop') host.stop(); });
+  // A plugin that throws outside any call ends this process; say so, and leave no ready file behind. The
+  // worker sees parent loss and stops in order.
+  const crashed = (): void => {
+    removeReady(options.readyFile);
+    report('exit', { code: EXIT.treeLost, reason: 'plugin_tree_crashed' });
+    process.exit(EXIT.treeLost);
+  };
+  process.on('uncaughtException', crashed);
+  process.on('unhandledRejection', crashed);
   const outcome = await host.run();
   removeReady(options.readyFile);
   report('exit', { code: outcome.code, reason: outcome.reason });

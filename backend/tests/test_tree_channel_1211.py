@@ -17,7 +17,8 @@ import pytest
 
 from tests.support.processes import spawned  # noqa: F401 - fixture
 
-from src.runtime_plugins.bridge import CordisHost, HostBlocked
+from src.runtime_plugins.bridge import (PROVIDER_HANDSHAKE_DEFERRED, CordisHost, HostBlocked,
+                                        ProviderHandshakeDeferred)
 from src.runtime_plugins.composition import CHILD_ENV, PACKAGE_ROOT, CompositionBlocked, reviewed_composition
 from src.runtime_plugins.tree_channel import InheritedChannel, tree_descriptors_valid
 
@@ -91,6 +92,8 @@ async def test_a_restart_is_a_new_session_on_the_same_tree(tree):
 
 async def test_losing_the_tree_fences_effects_and_readback(tree):
     host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost = []
+    host.on_session_lost = lost.append
     try:
         assert await host.start(), host.snapshot()
         assert (await host.request())["state"] == "ready"
@@ -109,9 +112,11 @@ async def test_losing_the_tree_fences_effects_and_readback(tree):
             await host.request("invocation.cancel", invocation_ref="after-loss")
         snapshot = host.snapshot()
         assert (snapshot["state"], snapshot["cleanup"]["state"]) == ("cleanup_unknown", "unknown")
-        # Only a restart of the whole tree brings Cordis back: this host never starts another one.
+        # Only a restart of the whole tree brings Cordis back: this host never starts another one, and the
+        # worker is told once, so it stops in order and the tree restarts with it.
         assert not await host.start()
         assert host.state == "cleanup_unknown"
+        assert lost == ["protocol_rejected_or_pipe_lost"]
     finally:
         await _stop(host)
 
@@ -133,6 +138,50 @@ async def test_a_blocked_boot_still_ends_its_session_in_order(tree, monkeypatch)
         assert host.snapshot()["cleanup"]["cordis_disposal"] == "confirmed"
         host.provider_reports_source = None
         assert await host.start(), host.snapshot()
+    finally:
+        await _stop(host)
+
+
+async def test_a_fenced_session_stops_the_worker_even_when_its_cleanup_is_clean(tree):
+    """Review of #1211 PR B: a session fenced while the tree lives (a status call past its deadline) must not
+    leave a running worker whose Cordis-owned interfaces stay blocked; the worker is told to stop."""
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost = []
+    host.on_session_lost = lost.append
+    try:
+        assert await host.start(), host.snapshot()
+        host._fence("rpc_failed_or_deadline_expired")
+        await host._cleanup_task
+        assert lost == ["rpc_failed_or_deadline_expired"]
+        assert not host.admitting and host.snapshot()["cleanup"]["state"] == "clean"
+        # A stop the host asks for itself is not a lost session.
+        assert await host.start(), host.snapshot()
+        await host.stop()
+        assert lost == ["rpc_failed_or_deadline_expired"] and tree.process.poll() is None
+    finally:
+        await _stop(host)
+
+
+async def test_a_deferred_boot_restarts_on_the_same_channel(tree):
+    """#1344 on the supervisor's channel: the deferred boot ends its session in order, and the restart is a
+    new hello on the same tree."""
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+
+    async def deferring(_host):
+        raise ProviderHandshakeDeferred()
+
+    async def reporting(_host):
+        return []
+
+    host.provider_reports_source = deferring
+    try:
+        assert not await host.start()
+        assert (host.state, host.reason, host.snapshot()["cleanup"]["state"]) == (
+            "blocked", PROVIDER_HANDSHAKE_DEFERRED, "clean")
+        deferred = host.boot_nonce
+        host.provider_reports_source = reporting
+        assert await host.restart_deferred(deferred), host.snapshot()
+        assert host.boot_nonce != deferred and tree.process.poll() is None
     finally:
         await _stop(host)
 

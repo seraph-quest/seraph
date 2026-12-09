@@ -49,8 +49,10 @@ rest of its changes.
   process tree loses one process: the backend no longer starts a separate Cordis
   Node process. Commands are unchanged. The supervisor's environment is still only
   `LANG` and `TZ`, but it now holds the plugins' in-memory call data while a call
-  runs, as the old child did. If the plugin tree fails, the backend stops in order
-  and the supervisor exits 76; systemd or you start it again.
+  runs, as the old child did. If the plugin tree fails, or the backend loses its
+  Cordis session, the backend stops in order (exit 76 or 77) instead of serving with
+  Cordis blocked; systemd or you start it again. Plugin code that blocks also delays
+  the supervisor's own stop handling until then.
 - **The interfaces, adapters and capability seams move to Cordis at boot**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Settings, HTTP,
   WebSocket, the observer and channel adapters and the capability seams were moved

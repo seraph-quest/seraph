@@ -197,6 +197,13 @@ class CordisHost:
         self._facade_activations: dict[str, dict[str, Any]] = {}
         # (reports source set, activation source set) for the current boot (#1344).
         self._boot_sources: tuple[bool, bool] = (False, False)
+        # #1211: this session answered its hello, and was admitted. Only an answered session can be ended with
+        # the orderly shutdown; losing an admitted one on the supervisor's channel ends the worker.
+        self._hello_answered = False
+        self._session_admitted = False
+        # Called once with the fence reason when an admitted session on the supervisor's channel is lost
+        # (managed_serving sets it to the worker's typed stop).
+        self.on_session_lost: Any = None
 
     @property
     def admitting(self) -> bool:
@@ -262,6 +269,11 @@ class CordisHost:
         return task
 
     def _fence(self, reason: str) -> None:
+        lost = self._session_admitted and getattr(self.process, "orderly_only", False)
+        self._session_admitted = False
+        if lost and self.on_session_lost is not None:
+            # Nothing on this channel can be restarted provably while the worker runs: the worker stops.
+            self.on_session_lost(reason)
         self.state, self.reason = "blocked", reason
         for pending in self._pending.values():
             if not pending.future.done():
@@ -341,6 +353,7 @@ class CordisHost:
         # Which sources this boot ran with: a deferred restart needs the same ones (#1344).
         self._boot_sources = (reports_source is not None, activation_source is not None)
         self.state, self.reason = "starting", None
+        self._hello_answered = self._session_admitted = False
         self.boot_nonce = secrets.token_hex(32)
         self._provider_reports = {}
         self._facade_activations = {}
@@ -364,6 +377,7 @@ class CordisHost:
                 # Only a separately run tree has its own stderr; the supervisor's tree logs to the supervisor's.
                 self._task("stderr", self._stderr_loop())
             response = await self._rpc("bootstrap.hello", internal=True)
+            self._hello_answered = True
             self._plugins = response["payload"]["plugins"]
             self._verify_plugins(self._plugins)
             if reports_source is not None:
@@ -394,6 +408,7 @@ class CordisHost:
                 except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
                     raise HostBlocked("provider_activation_unavailable") from exc
             self.state, self.reason = "ready", None
+            self._session_admitted = True
             return True
         except asyncio.CancelledError:
             self.process = await spawn
@@ -405,8 +420,8 @@ class CordisHost:
                 exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
             await self._stop_owned(preserve_blocked=True)
             return False
-        except TreeChannelUnavailable:
-            self.state, self.reason = "blocked", self.reason or "cordis_channel_unavailable"
+        except TreeChannelUnavailable as exc:
+            self.state, self.reason = "blocked", str(exc) or "cordis_channel_unavailable"
             await self._stop_owned(preserve_blocked=True)
             return False
         except (OSError, ProtocolError, asyncio.TimeoutError):
@@ -727,6 +742,8 @@ class CordisHost:
             raise
 
     async def _stop_owned(self, *, preserve_blocked: bool) -> None:
+        # A stop the host asked for is not a lost session (#1211).
+        self._session_admitted = False
         previous_reason = self.reason
         process = self.process
         if process is None:
@@ -748,7 +765,7 @@ class CordisHost:
         # A session on the supervisor's channel cannot be ended any other provable way (#1211): while its frames
         # are still in step, even a blocked boot (a deferred handshake, #1344) ends it with the orderly shutdown.
         reader = self._tasks.get("stdout")
-        orderly = (not preserve_blocked or (getattr(process, "orderly_only", False)
+        orderly = (not preserve_blocked or (getattr(process, "orderly_only", False) and self._hello_answered
                                             and reader is not None and not reader.done()))
         if process.returncode is None and orderly:
             try:

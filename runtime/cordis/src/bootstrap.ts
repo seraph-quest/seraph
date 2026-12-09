@@ -44,7 +44,8 @@ export async function serveTree(input: Readable, output: Writable, scopes: reado
   channel.track("owned-input", () => { input.destroy(); });
   const frames = readFrames(input)[Symbol.asyncIterator]();
   try {
-    while (await serveSession(frames, output, identities, () => { input.destroy(); }) && !once) { /* the next session */ }
+    // A fenced tree closes both directions at once, so its worker learns at its next read, not after cleanup.
+    while (await serveSession(frames, output, identities, () => { input.destroy(); output.destroy(); }) && !once) { /* the next session */ }
   } finally {
     await channel.dispose();
   }
@@ -111,6 +112,9 @@ async function serveSession(frames: AsyncIterator<Frame>, output: Writable, iden
     scope.done = (async () => {
       try {
         const result = await composition.invoke(incoming.method, validateInput(incoming.method, incoming.payload), client);
+        // A call that finished after the host quiesced the session is dropped, not a failure of the tree:
+        // the host already stopped waiting for it (#1211).
+        if (!client.isActive() && quiescing && !failure) return;
         if (!client.isActive()) throw new ProtocolError("service response scope expired");
         await response(incoming, incoming.method, result as unknown as Record<string, Json>);
       } finally { scope.active = false; scopes.delete(incoming.request_id); }
@@ -183,6 +187,7 @@ async function serveSession(frames: AsyncIterator<Frame>, output: Writable, iden
     }
   } catch (error) {
     failure ??= error instanceof Error ? error : new ProtocolError("session failed");
+    closeInput();
   } finally {
     for (const scope of scopes.values()) scope.active = false;
     for (const item of pending.values()) item.reject(new ProtocolError("owned pipe closed"));

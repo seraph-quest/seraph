@@ -21,6 +21,7 @@ and the tests use it; the application never does.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import stat
 from typing import Any, Protocol
@@ -51,10 +52,15 @@ class TreeChannel(Protocol):
 
 
 def tree_descriptors_valid(read_fd: int = TREE_READ_FD, write_fd: int = TREE_WRITE_FD) -> bool:
-    """Both descriptors are open and are pipes or socket pairs: nothing else is the supervisor's channel."""
+    """Both descriptors are open pipes or socket pairs, readable and writable the right way round: nothing
+    else is the supervisor's channel."""
     try:
-        return all(stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) for mode in (os.fstat(read_fd).st_mode,
-                                                                            os.fstat(write_fd).st_mode))
+        if not all(stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) for mode in (os.fstat(read_fd).st_mode,
+                                                                           os.fstat(write_fd).st_mode)):
+            return False
+        read_mode = fcntl.fcntl(read_fd, fcntl.F_GETFL) & os.O_ACCMODE
+        write_mode = fcntl.fcntl(write_fd, fcntl.F_GETFL) & os.O_ACCMODE
+        return read_mode in (os.O_RDONLY, os.O_RDWR) and write_mode in (os.O_WRONLY, os.O_RDWR)
     except OSError:
         return False
 

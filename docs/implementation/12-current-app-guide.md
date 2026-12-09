@@ -1789,7 +1789,8 @@ running plugin tree proves its plugin (`cutover.PROOF_GATED_DOMAINS`, like the
 does not compose the plugin (`headless`), the domain stays on the legacy owner. The
 interfaces used to be operator-only, because a crashed Cordis child could close the
 cockpit while the worker kept running (review B1 on #1351). The tree now runs in the
-supervisor, and losing it ends the worker as well, so that case no longer exists.
+supervisor, and a worker whose admitted Cordis session is lost or fenced stops with
+exit 77, so the whole tree restarts instead of serving a blocked cockpit.
 The capability seams and the observer and channel adapters follow the same rule.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
@@ -1910,8 +1911,8 @@ Since #1211 the Home read model starts only when the booted profile selects
 approval modes load in every profile, because they limit what any profile may do;
 skipping them would switch to stricter modes the operator never chose.
 
-A lost plugin tree ends the supervisor and therefore the worker, so it closes every
-open WebSocket with the process.
+A lost plugin tree, or a lost or fenced Cordis session, stops the worker (exit 77 or
+76), so every open WebSocket closes with the process and the restart reopens them.
 
 ### Pure application factory (#1211)
 
@@ -1996,8 +1997,8 @@ whole process tree and that group.
 | The worker exits or is killed | the rest of its process group is killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
 | The supervisor is killed (and with it the plugin tree) | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
-| The plugin tree fails (a protocol error or a failed cleanup) | the supervisor tells the worker by parent loss, the worker shuts down in order, and the supervisor exits 76 |
-| A session ends without a confirmed `runtime.shutdown` | the worker cannot prove what the tree disposed: Cordis stays `cleanup_unknown` until Seraph restarts |
+| The plugin tree fails (a protocol error, a failed cleanup or a plugin crash) | the tree closes its channel and the supervisor tells the worker by parent loss; the worker shuts down in order and the supervisor exits 76 |
+| The worker loses or fences its admitted Cordis session (the channel ends, a frame is wrong, a call runs past its deadline) | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor with it; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its Cordis session gone |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
 | The launch record is unusable | exit 67 |
@@ -2009,7 +2010,10 @@ HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a do
 to Cordis is refused with `composition_bundle_not_selected` while the profile drops
 it; moving it back to legacy still works.
 
-**Limits.** Evidence is for Linux native
+**Limits.** The plugin tree shares the supervisor's event loop: plugin code that
+blocks synchronously also delays the supervisor's own signal handling until the
+worker's deadline fences the session and the worker stops (exit 77); a stop then
+falls back to Compose's 90 seconds or systemd's kill. Evidence is for Linux native
 hosts, plus one manual start, stop and restart of both Compose backends on Docker
 Desktop. There the production workspace was a Docker volume with an identity derived
 inside Docker's VM: a Mac folder cannot pass the production mount check. Compose gives a

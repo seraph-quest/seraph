@@ -22,6 +22,8 @@ export const LAUNCH_FD = 3;
 /** The plugin tree's channel, as the worker sees it: it reads frames on the first and writes them on the second. */
 export const TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 });
 /** Exits of the managed entry itself; every other code is the worker's own (worker_entry.EXIT_CODES). */
+/** worker_entry.EXIT_CODES.parent_lost: how a worker that was abandoned stops. */
+const PARENT_LOST = 71;
 export const EXIT = Object.freeze({ stopped: 0, refused: 64, protocol: 65, spawnFailed: 70, workerLost: 71, treeLost: 76 });
 
 export interface WorkerSpec { interpreter: string; backendRoot: string; }
@@ -96,7 +98,8 @@ export class WorkerHost {
     let served: Promise<void>;
     try { served = tree(fromWorker, toWorker); } catch (error) { served = Promise.reject(error); }
     served.then(() => {}, () => {
-      if (child.exitCode === null && child.signalCode === null) this.abandon('plugin_tree_lost', EXIT.treeLost);
+      // A stop that is already under way is not a lost tree: the worker's own exit says how it went.
+      if (!this.stopping && child.exitCode === null && child.signalCode === null) this.abandon('plugin_tree_lost', EXIT.treeLost);
     });
   }
 
@@ -121,7 +124,9 @@ export class WorkerHost {
   }
 
   private outcome(code: number | null, signal: NodeJS.Signals | null): WorkerExit {
-    if (this.abandoned) return this.abandoned;
+    // The abandonment explains the exit only when the worker stopped because of it (orderly, or on parent loss).
+    // A worker that crashed or stopped for its own reason meanwhile reports that instead.
+    if (this.abandoned && signal === null && (code === 0 || code === PARENT_LOST)) return this.abandoned;
     if (signal !== null) return { code: 128 + constants.signals[signal], reason: this.forced ? 'worker_force_killed' : 'worker_killed' };
     if (code !== 0) return { code: code ?? EXIT.workerLost, reason: 'worker_failed' };
     // Exit 0 is a clean stop only when this process asked for it.

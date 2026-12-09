@@ -16,12 +16,17 @@ rest of its changes.
 - **Docker installs ([#1135](https://github.com/seraph-quest/seraph/issues/1135)):**
   rebuild the images. On a Docker host with AppArmor (Ubuntu, Debian), install
   the backend profile once with `sudo deploy/apparmor/load.sh`; it is kept
-  across reboots. Run it again after updating Seraph or AppArmor.
+  across reboots. Run it again after updating Seraph or AppArmor. If you run
+  the image without our Compose files, give it the same security options and
+  run the ownership step yourself.
 
 ### What you will notice
 
 - **Docker installs ([#1135](https://github.com/seraph-quest/seraph/issues/1135)):**
-  the backend runs as uid/gid 10001, and on the host the data, log and
+  `run_command` and `start_process` now work in the backend container (no
+  internet there). Without the AppArmor profile on an AppArmor host they
+  answer `container_apparmor_profile_missing` instead of `container_unsupported`.
+  The backend runs as uid/gid 10001, and on the host the data, log and
   lifecycle folders are now owned by 10001 instead of root.
 
 ### Details

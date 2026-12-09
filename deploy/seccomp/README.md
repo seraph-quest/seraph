@@ -6,7 +6,9 @@
   were left out, so the base can only deny more than Docker, never less.
   The `container-process-sandbox` CI job fetches moby's `v28.0.0` profile and
   fails if any base rule is missing from it
-  (`scripts/check_container_process_sandbox.py --compare-seccomp`).
+  (`scripts/check_container_process_sandbox.py --compare-seccomp`). Rules are
+  compared key for key, so the base keeps Docker's exact form (for example
+  `clone`'s argument filter has no `valueTwo`, as in moby's file).
 - `seraph-backend.json` is the profile Compose loads. It is exactly
   `docker-default.json` plus the rules whose `comment` starts with
   `seraph #` (#1103, #1135): `clone` and `unshare` with user, mount, pid,

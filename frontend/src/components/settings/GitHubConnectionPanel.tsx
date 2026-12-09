@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
-import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
+import { AccountCard, markMaybeStale, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 export const GITHUB_ACTIONS = [
   ["github_issue_write", "Create issues"],
@@ -132,6 +132,11 @@ export function githubCard(connection: Connection | null, error: string | null):
       ? { kind: "unreadable", status: "Seraph can't read GitHub's status.", tone: "bad" }
       : { kind: "checking", status: "Checking GitHub…", tone: "off" };
   }
+  const card = githubConnectionCard(connection);
+  return error ? markMaybeStale(card) : card;
+}
+
+function githubConnectionCard(connection: Connection): GitHubCard {
   const busy = connection.active_job_id ? "A publication is using this connection right now." : undefined;
   if (!connection.repository) return { kind: "no-repository", status: "Needs your OK. No repository chosen.", tone: "warn", detail: busy };
   if (!connection.credential_configured) return { kind: "no-credential", status: `Needs a credential for ${connection.repository}.`, tone: "warn", detail: busy };

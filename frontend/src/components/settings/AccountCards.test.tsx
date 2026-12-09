@@ -7,7 +7,7 @@ import { GitHubConnectionPanel, githubCard } from "./GitHubConnectionPanel";
 import { ForgejoTitlePanel, forgejoCard } from "./ForgejoTitlePanel";
 import { MoltbookConnectionPanel, moltbookCard } from "./MoltbookConnectionPanel";
 import { DaemonStatus } from "./DaemonStatus";
-import { AccountCard, SettingsDeepLinkContext, useCardDetails } from "./settingsLayout";
+import { AccountCard, CARD_MAYBE_STALE, SettingsDeepLinkContext, useCardDetails } from "./settingsLayout";
 
 // #1280 PR 4: every Accounts card leads with one plain status line and at most
 // one button; everything else sits under a closed Details.
@@ -130,6 +130,7 @@ describe("GitHub card", () => {
     [{ ...base, consent: { state: "active", actions: ["github_issue_write"], root_bound: true } }, null, "allowed", "Allowed for acme/example."],
   ])("%#: picks the first state that applies", (connection, error, kind, status) => {
     const card = githubCard(connection as never, error);
+    if (connection) expect(card.tone).not.toBe("bad");
     expect(card.kind).toBe(kind);
     expect(card.status).toBe(status);
   });
@@ -160,6 +161,14 @@ describe("GitHub card", () => {
   });
 });
 
+describe("GitHub card after a failure", () => {
+  it("marks the last-known line instead of showing it as current", () => {
+    const allowed = { id: "g", repository: "acme/example", revision: 3, mode: "active", credential_configured: true, active_job_id: null, consent: { state: "active", actions: ["github_issue_write"], root_bound: true } };
+    expect(githubCard(allowed as never, "Outcome unconfirmed. Refresh metadata before another submission."))
+      .toMatchObject({ kind: "allowed", tone: "warn", detail: CARD_MAYBE_STALE });
+  });
+});
+
 describe("Forgejo card", () => {
   const connection = (extra: Record<string, unknown>) => ({
     configured: true, connection_id: "f", revision: 1, state: "active", provider_user_id: 7, provider_login: "",
@@ -184,9 +193,27 @@ describe("Forgejo card", () => {
     expect(forgejoCard("scope", connection({ provider_login: "nat", read_consent_active: true }), true, null, false).action).toBeUndefined();
   });
 
-  it("points Verify account at the session job once reading is already allowed", () => {
+  it("points Verify account at the Goal the session job needs once reading is already allowed", () => {
     expect(forgejoCard("scope", connection({ read_consent_active: true }), true, null, false))
-      .toMatchObject({ status: "Set up, account not verified.", reveal: "forgejo-prepare-session" });
+      .toMatchObject({ status: "Set up, account not verified.", reveal: "forgejo-goal" });
+  });
+
+  it("doesn't offer Verify account while Forgejo can't run the check", () => {
+    expect(forgejoCard("scope", connection({ available: false }), true, null, false))
+      .toMatchObject({ status: "Set up, but Forgejo isn't available to verify the account.", action: "Review", reveal: "forgejo-read-state" });
+  });
+
+  it("offers Try again whenever the first read is incomplete, even with a retained request", () => {
+    expect(forgejoCard("scope", null, false, "Error: unavailable", true))
+      .toMatchObject({ status: "Seraph can't read Forgejo's status.", action: "Try again", retry: true });
+    // "Read current state" alone fills the connection but not the Goals or keys.
+    expect(forgejoCard("scope", connection({ provider_login: "nat", read_consent_active: true }), false, null, false))
+      .toMatchObject({ action: "Try again", retry: true });
+  });
+
+  it("marks a later failure on the card instead of showing the old line as current", () => {
+    expect(forgejoCard("scope", connection({ provider_login: "nat", read_consent_active: true }), true, "Error: unavailable", false))
+      .toMatchObject({ status: "Connected as nat.", tone: "warn", detail: CARD_MAYBE_STALE });
   });
 
   it("sends a revoked connection back to setup, not to an OK the backend would refuse", () => {
@@ -211,6 +238,12 @@ describe("Moltbook card", () => {
     ["key", connection({ mode: "pending_claim" }), null, false, "Set up. Account not checked yet."],
   ])("%#: picks the first state that applies", (key, value, error, unconfirmed, status) => {
     expect(moltbookCard(key as string | null, value as never, error as string | null, unconfirmed as boolean).status).toBe(status);
+  });
+
+  it("puts Try again before a retained request when the first read failed, and marks later failures", () => {
+    expect(moltbookCard("key", null, "Error: unavailable", true)).toMatchObject({ kind: "unreadable" });
+    expect(moltbookCard("key", connection({ account_name: "seraph-bot" }), "Error: unavailable", false))
+      .toMatchObject({ status: "Set up as seraph-bot.", tone: "warn", detail: CARD_MAYBE_STALE });
   });
 
   it("never shows a disabled or unclaimed account as healthy", () => {
@@ -377,6 +410,51 @@ describe("Cards rendered with their panels", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Off (optional).")).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "forgejo-token" })).toBeInTheDocument();
+  });
+
+  it("Forgejo: Try again keeps a retained request and sends nothing", async () => {
+    const retained = JSON.stringify({ method: "PUT", path: "/connection", body: { vault_key: "forgejo-token", expected_revision: 0 } });
+    sessionStorage.setItem("seraph.forgejo.p.s.pending", retained);
+    let keysOk = false;
+    const table = routes({
+      "/api/capabilities/forgejo/connection": { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null, provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true },
+      "/api/goals/tree": [],
+    });
+    const fetchMock = vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/vault/keys")
+      ? Promise.resolve(keysOk ? new Response("[]", { status: 200 }) : new Response("{}", { status: 503 }))
+      : table(input, init));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(await screen.findByText("A request isn't confirmed yet. Try again, then check it under Details.")).toBeInTheDocument();
+    keysOk = true;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("A request isn't confirmed yet.")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET") !== "GET")).toEqual([]);
+    expect(sessionStorage.getItem("seraph.forgejo.p.s.pending")).toBe(retained);
+    expect(screen.getByRole("button", { name: "Retry exact retained request" })).toBeInTheDocument();
+  });
+
+  it("Moltbook: Try again keeps a retained request and sends nothing", async () => {
+    const key = "seraph.moltbook.v1:p:s";
+    const retained = JSON.stringify({ method: "PUT", path: "/connection", body: { vault_key: "moltbook-token", request_key: "req-1", expected_revision: null } });
+    sessionStorage.setItem(key, retained);
+    let goalsOk = false;
+    const table = routes({
+      "/api/capabilities/moltbook/connection": { configured: false, mode: "off", credential_is_consent: false, no_learning: true },
+      "/api/vault/keys": [],
+    });
+    const fetchMock = vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/goals/tree")
+      ? Promise.resolve(goalsOk ? new Response("[]", { status: 200 }) : new Response("{}", { status: 503 }))
+      : table(input, init));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(await screen.findByText("A request isn't confirmed yet. Try again, then check it under Details.")).toBeInTheDocument();
+    goalsOk = true;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("A request isn't confirmed yet.")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET") !== "GET")).toEqual([]);
+    expect(sessionStorage.getItem(key)).toBe(retained);
+    expect(screen.getByRole("button", { name: "Retry exact retained request" })).toBeInTheDocument();
   });
 
   it("Moltbook: Try again re-runs the whole first load, so the pickers fill", async () => {

@@ -1970,7 +1970,7 @@ or consent changed, and no card button gives consent. Cards read the backend's
 own mode (a disabled or unclaimed Moltbook account, a revoked Forgejo session)
 rather than only whether a row exists, and a deep link to a card opens its
 Details. Evidence is component tests per card state and a
-mocked-API browser check at three widths in both themes.
+mocked-API browser check at 1440, 1024 and 390 px, in dark and light.
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 

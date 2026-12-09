@@ -144,9 +144,10 @@ export function TelegramPairingPanel() {
     cardStatus = "Paired. Seraph may send you notices.";
     tone = "good";
   }
-  if (status?.last_error) {
+  // last_error also holds poll and control problems, and outlives an unpairing.
+  if (status?.last_error && paired) {
     tone = "warn";
-    cardDetail = "The last message didn't go through. See Details.";
+    cardDetail = "Telegram reported a problem. See Details.";
   }
   // A failure is flagged on the card while Details is closed; its raw reason, and
   // any success message, stay under Details (the status line already shows the result).

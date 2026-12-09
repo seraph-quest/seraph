@@ -102,7 +102,12 @@ export function SettingsDetails({ open, onToggle, label, summaryRef, children }:
   children: ReactNode;
 }) {
   return (
-    <details open={open} className="text-[10px]">
+    <details
+      open={open}
+      className="text-[10px]"
+      // The browser can open it on its own (find in page); keep the state in step.
+      onToggle={(event) => { if (event.currentTarget.open !== open) onToggle(event.currentTarget.open); }}
+    >
       <summary
         ref={summaryRef}
         className="cursor-pointer text-retro-text/70"
@@ -128,6 +133,16 @@ export const SettingsDeepLinkContext = createContext<number | null>(null);
 
 /** The current deep-link target, shared with the groups that may match it. */
 export const SettingsAnchorTargetContext = createContext<{ count: number; elementId: string } | null>(null);
+
+/**
+ * A card whose last read or action failed keeps its last-known line but must not
+ * look current: it turns amber and says so (#1280 PR 4).
+ */
+export const CARD_MAYBE_STALE = "Something didn't go through, so this may be out of date. The reason is under Details.";
+
+export function markMaybeStale<T extends { tone: SettingsTone; detail?: string }>(card: T): T {
+  return { ...card, tone: card.tone === "bad" ? "bad" : "warn", detail: CARD_MAYBE_STALE };
+}
 
 /** Open state of a card's Details, plus a way to open it and focus a field in it. */
 export interface CardDetails {

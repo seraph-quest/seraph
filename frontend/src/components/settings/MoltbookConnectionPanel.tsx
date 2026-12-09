@@ -3,7 +3,7 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import type { GoalInfo } from "../../types";
 import { MoltbookWriteControls } from "./MoltbookWriteControls";
-import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
+import { AccountCard, markMaybeStale, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 import { clearMoltbookPending, moltbookRequest, moltbookStorageKey, readMoltbookPending,
   submitMoltbook, originalExecution, pendingApplied, equalMoltbookBody, readMoltbookLastJob, type MoltbookConnection, type MoltbookJob, type MoltbookPending } from "../../lib/moltbook";
 
@@ -221,8 +221,15 @@ type MoltbookCard = { kind: "signed-out" | "unconfirmed" | "unreadable" | "check
 /** The card's plain status, from the same connection read the controls use. */
 export function moltbookCard(storageKey: string | null, connection: MoltbookConnection | null, error: string | null, unconfirmed: boolean): MoltbookCard {
   if (!storageKey) return { kind: "signed-out", status: "Sign in to set up Moltbook.", tone: "off" };
+  // Without the first read the controls can't act, a retained retry included: Try again comes first.
+  if (!connection && error) return { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad", detail: unconfirmed ? "A request isn't confirmed yet. Try again, then check it under Details." : undefined };
   if (unconfirmed) return { kind: "unconfirmed", status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review" };
-  if (!connection) return error ? { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad" } : { kind: "checking", status: "Checking Moltbook…", tone: "off" };
+  if (!connection) return { kind: "checking", status: "Checking Moltbook…", tone: "off" };
+  const card = moltbookConnectionCard(connection);
+  return error ? markMaybeStale(card) : card;
+}
+
+function moltbookConnectionCard(connection: MoltbookConnection): MoltbookCard {
   if (!connection.configured) return { kind: "off", status: "Off (optional).", tone: "off", action: "Set up" };
   // The backend keeps the account name after a disable, so mode decides.
   if (connection.mode === "disabled") return { kind: "off", status: "Off.", tone: "off", detail: "Moltbook was turned off. Set it up again to use it.", action: "Set up" };

@@ -3983,12 +3983,12 @@ applies wins:
 
 | Card | States, in order (button in bold) |
 | --- | --- |
-| Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, which opens Details on **Grant transit consent**) · Paired and allowed, but delivery not live yet · Paired, notices on (only when live delivery exists) |
+| Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, which opens Details on **Grant transit consent**) · Paired and allowed, but delivery not live yet · Paired, notices on (only when live delivery exists). While paired, a problem Telegram reported turns the card amber |
 | Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Sign in to connect (no button) · Not connected (**Connect calendar**). When a later read fails, a connected card turns amber and says it shows the last state seen |
 | Mail | The same states for Gmail, with **Connect Gmail**, including the sign-in and last-state-seen lines |
 | GitHub | Checking · can't read (**Try again**) · Needs your OK, no repository chosen (**Choose repository**) · Needs a credential (**Choose credential**) · Allowed for owner/repository · Needs your OK for owner/repository, or again after a new login (**Give your OK**) |
-| Forgejo | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Try again**, which redoes the whole first read) · Off, optional (**Set up**) · disconnected, set it up again (**Set up**) · Set up, account not verified (**Verify account**, which opens on the reading OK, or on the session job once reading is allowed) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
-| Moltbook | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Try again**, which redoes the whole first read) · Off, optional (**Set up**) · Off after being turned off (**Set up**) · Set up, account not checked yet (amber; every new import starts here) · Set up as account, not claimed yet (amber) · Set up as account |
+| Forgejo | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, since the retry under Details needs that read) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · disconnected, set it up again (**Set up**) · Set up, but Forgejo isn't available to verify the account (**Review**) · Set up, account not verified (**Verify account**, which opens on the reading OK, or on the Goal the session job needs once reading is allowed) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
+| Moltbook | Sign in first · request not confirmed (**Review**) · Checking · can't read (**Try again**, which redoes the whole first read and comes before a retained request) · Off, optional (**Set up**) · Off after being turned off (**Set up**) · Set up, account not checked yet (amber; every new import starts here) · Set up as account, not claimed yet (amber) · Set up as account |
 | Desktop | Checking · can't read · live (**Send test notification**; the copy under Details shows only while the link is down) · turned off · needs a permission · running, waiting for a window · not running. The second line counts waiting desktop notifications, and says when a later read failed and the line is the last state seen (that wins over a test result). When the app is off on purpose it points to how to turn it on |
 
 A button whose only job is to open Details (Pair Telegram, Connect calendar,
@@ -3997,7 +3997,8 @@ opens it on the first field to fill in, or on the control to check, and then
 steps aside. No card button saves anything or gives consent: consent is given
 only under Details, next to its explanation. **Try again** re-reads, and
 **Send test notification** is the panel's existing test. A save still in flight
-is not shown as unconfirmed. Calendar reschedule profiles sit under the Calendar card's
+is not shown as unconfirmed. When a later read or action fails, GitHub, Forgejo and Moltbook keep
+their last line but turn amber and say it may be out of date. Calendar reschedule profiles sit under the Calendar card's
 Details, GitHub activity under GitHub's, and selected-text pairing under
 Desktop's. If the field to focus is disabled, focus stays on the card's
 Details control. A Settings deep link to an Accounts card (for example the

@@ -25,6 +25,7 @@ from src.agent.exceptions import AgentControlFlowInterrupt, ClarificationRequire
 from src.agent.tool_calling_agent import ToolCallingAgent
 from src.approval.exceptions import ApprovalRequired
 from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
+from tests.support.http_clients import client_with_transport
 
 # ADR-035: drives the real agent loop over the scripted governed OpenRouter transport; retired chat denial is covered in test_openrouter_retirement.py
 pytestmark = [pytest.mark.openrouter_legacy, pytest.mark.usefixtures("db")]
@@ -131,8 +132,7 @@ def scripted_chat_model(monkeypatch):
         provider = ScriptedProvider(tool, arguments)
         providers.append(provider)
 
-        def client(*args, **kwargs):
-            return real_client(*args, **{**kwargs, "transport": httpx.MockTransport(provider.handle)})
+        client = client_with_transport(lambda: httpx.MockTransport(provider.handle), base=real_client, replace=True)
         # Only the governed transport builds a synchronous httpx.Client here.
         stack.enter_context(patch.object(httpx, "Client", client))
         return provider

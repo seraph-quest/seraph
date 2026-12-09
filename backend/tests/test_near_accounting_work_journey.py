@@ -21,7 +21,7 @@ from tests.test_near_text_work_journey import create_actual_near_task
 from tests.test_near_text_setup_api import near_payload
 from tests.test_openrouter_setup_api import _v2_setup_payload
 from tests.support.sync import wait_until
-from tests.support.http_clients import async_client_with_transport
+from tests.support.http_clients import async_client_with_transport, client_with_transport
 
 
 class Bytes(httpx.AsyncByteStream):
@@ -452,7 +452,8 @@ async def test_two_ready_ordinary_or_contenders_and_near_choose_highest_priority
                 'usage': {'cost': '0.000003', 'prompt_tokens': 1, 'completion_tokens': 1}})
         finally:
             controls['active'] -= 1
-    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original_sync(**{**kwargs, 'transport': httpx.MockTransport(ordinary_provider)}))
+    monkeypatch.setattr(httpx, 'Client', client_with_transport(lambda: httpx.MockTransport(ordinary_provider),
+                                                              base=original_sync, replace=True))
     async def ordinary(route, label):
         messages = [{'role': 'user', 'content': label}]
         context = build_canonical_inference_context(route, payload=messages, output_tokens=32, timeout_seconds=45,

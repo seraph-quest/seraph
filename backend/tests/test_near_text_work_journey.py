@@ -15,6 +15,7 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth
 from tests.test_near_text_setup_api import near_payload
+from tests.support.http_clients import async_client_with_transport
 
 class ResponseBytes(httpx.AsyncByteStream):
     def __init__(self,value):self.data=json.dumps(value,separators=(',',':')).encode()
@@ -133,10 +134,7 @@ async def test_actual_native_https_answer_and_unknown_no_release(accounting_db,r
         return response({'requests':[{'requestId':provider_id,'costNanoUsd':1001}],
             **({'warning':'not ready'} if scenario=='missing_cost' else {})})
     original=httpx.AsyncClient
-    def clients(**kwargs):
-        if 'transport' not in kwargs:kwargs['transport']=httpx.MockTransport(provider)
-        return original(**kwargs)
-    monkeypatch.setattr(httpx,'AsyncClient',clients)
+    monkeypatch.setattr(httpx,'AsyncClient',async_client_with_transport(lambda:httpx.MockTransport(provider),base=original))
     app=FastAPI();app.add_middleware(OperatorAuthMiddleware)
     for router,prefix in ((auth.router,'/api/auth'),(work_board.router,'/api'),(model_fabric_settings.router,'/api'),(goals.router,'/api')):
         app.include_router(router,prefix=prefix)
@@ -238,10 +236,7 @@ async def test_actual_plaintext_consent_cannot_replace_reviewed_goal_grant(accou
     _,_,factory=accounting_db
     def forbidden(request):raise AssertionError('Goal denial must never contact a provider')
     original=httpx.AsyncClient
-    def clients(**kwargs):
-        if 'transport' not in kwargs:kwargs['transport']=httpx.MockTransport(forbidden)
-        return original(**kwargs)
-    monkeypatch.setattr(httpx,'AsyncClient',clients)
+    monkeypatch.setattr(httpx,'AsyncClient',async_client_with_transport(lambda:httpx.MockTransport(forbidden),base=original))
     app=FastAPI();app.add_middleware(OperatorAuthMiddleware)
     for router,prefix in ((auth.router,'/api/auth'),(work_board.router,'/api'),(model_fabric_settings.router,'/api'),(goals.router,'/api')):
         app.include_router(router,prefix=prefix)
@@ -280,10 +275,7 @@ async def test_expired_contact_finance_recovers_ended_attempt_without_current_gr
         await release.wait()
         raise httpx.ReadError('Original response permanently unavailable')
     original=httpx.AsyncClient
-    def clients(**kwargs):
-        if 'transport' not in kwargs:kwargs['transport']=httpx.MockTransport(provider)
-        return original(**kwargs)
-    monkeypatch.setattr(httpx,'AsyncClient',clients)
+    monkeypatch.setattr(httpx,'AsyncClient',async_client_with_transport(lambda:httpx.MockTransport(provider),base=original))
     app=FastAPI();app.add_middleware(OperatorAuthMiddleware)
     for router,prefix in ((auth.router,'/api/auth'),(work_board.router,'/api'),(model_fabric_settings.router,'/api')):
         app.include_router(router,prefix=prefix)

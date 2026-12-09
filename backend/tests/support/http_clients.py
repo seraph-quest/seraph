@@ -11,7 +11,7 @@ from typing import Callable
 import httpx
 
 
-def async_client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTransport | httpx.BaseTransport], *,
+def client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTransport | httpx.BaseTransport], *,
                                 base: type | None = None, replace: bool = False,
                                 check: Callable[[dict], None] | None = None) -> type:
     """A subclass of ``base`` (``httpx.AsyncClient`` by default; ``httpx.Client`` works too) whose clients use
@@ -30,6 +30,10 @@ def async_client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTran
     return InterceptedClient
 
 
+# The usual case; the same function serves httpx.Client with base=httpx.Client.
+async_client_with_transport = client_with_transport
+
+
 def forbidden_async_client(message: str) -> type[httpx.AsyncClient]:
     """``httpx.AsyncClient`` that fails the test as soon as anything builds a client."""
 
@@ -38,3 +42,8 @@ def forbidden_async_client(message: str) -> type[httpx.AsyncClient]:
             raise AssertionError(message)
 
     return ForbiddenAsyncClient
+
+
+def no_caller_transport(kwargs: dict) -> None:
+    """A ``check`` for stand-ins that always supply the transport: the code under test must not bring its own."""
+    assert "transport" not in kwargs, "the code under test chose its own transport"

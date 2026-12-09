@@ -138,6 +138,10 @@ class NearFixture:
         raise AssertionError(f"unexpected NEAR path {path}")
 
     def install(self, monkeypatch):
+        # litellm (and openai) subclass the httpx clients at import: load them against the real classes, so
+        # no later test inherits this fixture's transport through them.
+        import litellm
+
         # Still a class: a module that subclasses httpx.AsyncClient may be imported under this patch.
         clients = async_client_with_transport(lambda: httpx.MockTransport(self.handler), base=_REAL_ASYNC_CLIENT)
         monkeypatch.setattr(httpx, "AsyncClient", clients)
@@ -152,7 +156,6 @@ class NearFixture:
         monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbidden)
         monkeypatch.setattr(httpx.Client, "post", forbidden)
         monkeypatch.setattr(httpx.Client, "stream", forbidden)
-        import litellm
         monkeypatch.setattr(litellm, "completion", forbidden)
         monkeypatch.setattr(litellm, "acompletion", forbidden)
         return self

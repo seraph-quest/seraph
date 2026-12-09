@@ -15,6 +15,7 @@ from src.model_fabric.configuration import ModelFabricConfiguration,write_model_
 from src.vault.repository import vault_repository
 from src.workspace.production import ProductionWorkspace,prepare_lifecycle_directory
 from tests.test_audio_model_fabric_v3 import configured_audio
+from tests.support.http_clients import async_client_with_transport, no_caller_transport
 
 # ADR-035 retired OpenRouter by policy: audio documentation metadata reads are
 # refused (tests/test_openrouter_retirement.py). This module pins the historical
@@ -54,7 +55,8 @@ async def documentary(async_db,tmp_path,monkeypatch):
         if calls.mode=='duplicate-endpoint' and request.url.path.endswith('/endpoints'):value={'data':{'id':'vendor/audio','endpoints':[{'tag':'deepinfra/turbo'},{'tag':'deepinfra/turbo'}]}}
         if calls.mode=='oversize':return httpx.Response(200,headers={'content-type':'application/json'},stream=httpx.ByteStream(b' '*16385))
         return httpx.Response(200,headers={'content-type':'application/json'},stream=httpx.ByteStream(json.dumps(value).encode()))
-    monkeypatch.setattr(httpx,'AsyncClient',lambda **kwargs:original(**kwargs,transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(httpx,'AsyncClient',async_client_with_transport(lambda:httpx.MockTransport(respond),
+        base=original,replace=True,check=no_caller_transport))
     return repository,operator,request,calls
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)

@@ -216,20 +216,28 @@ def _write_safe_pending_projection(payload: dict[str, Any]) -> None:
 
 
 def _git_env(home: Path) -> dict[str, str]:
-    # maintenance.auto=false: otherwise ``git commit`` starts the detached
-    # ``git maintenance run --auto``. Since git 2.55 (git commit 6e95b07e5fd8)
-    # that child owns the empty ``.git/objects/maintenance.lock`` until it
-    # finishes, after the commit has returned, so the receipt taken right after
-    # the commit could include the lock and a later one not. Seraph's own git
-    # calls already pass this setting (src/execution/repo_supervisor.py).
+    # maintenance.auto=false and gc.auto=0: otherwise ``git commit`` starts the
+    # detached ``git maintenance run --auto`` (``git gc --auto`` before 2.29).
+    # Since git 2.55 (git commit 6e95b07e5fd8) that child owns the empty
+    # ``.git/objects/maintenance.lock`` until it finishes, after the commit has
+    # returned, so the receipt taken right after the commit could include the
+    # lock and a later one not. The repo-repair supervisor's own git calls pass
+    # the same settings (src/execution/repo_supervisor.py). Inherited variables
+    # that would override them or redirect the fixture repository are dropped.
+    inherited = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_TEMPLATE_DIR"}
+    }
     return {
-        **os.environ,
+        **inherited,
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(home / "gitconfig"),
-        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_COUNT": "2",
         "GIT_CONFIG_KEY_0": "maintenance.auto",
         "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "gc.auto",
+        "GIT_CONFIG_VALUE_1": "0",
     }
 
 

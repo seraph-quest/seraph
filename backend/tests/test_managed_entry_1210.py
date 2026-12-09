@@ -130,7 +130,9 @@ def test_a_killed_supervisor_leaves_no_worker_and_no_lease(tmp_path, spawned):  
     wait_until_blocking(lambda: support.group_members(worker) == [], what="the orphaned worker to stop by itself",
                         state=lambda: backend.text()[-2000:], bound=120.0)
     record = backend.exit_record("seraph_worker_exit")
-    assert (record["exit"], record["workspace_lock"]) == ("parent_lost", "released")
+    # The supervisor is also the plugin tree (#1211): the kernel closes its descriptors before the worker is
+    # reparented, so the worker sees either loss first. Both are its orderly stop, with the lease released last.
+    assert record["exit"] in {"parent_lost", "plugin_tree_lost"} and record["workspace_lock"] == "released"
     # The stale ready file belongs to the dead supervisor; the next start replaces it.
     again = support.start(spawned, base)
     assert again.worker() != worker and again.wait_ready()["supervisor"] == again.process.pid

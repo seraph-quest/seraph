@@ -37,6 +37,17 @@ None yet.
   read or action fails on GitHub, Forgejo or Moltbook, the card turns amber and
   says it may be out of date; on those three, a card that is already red stays
   red and gets the same note. A link to a card opens its Details.
+- **Settings → Automation is one short list too**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Workflows,
+  Goal watches (the old Guardian section), Repo sandbox, Agent network,
+  Screenshot folder, Background jobs and Reports each show one line saying how
+  they are, such as "Blocked: not verified yet." or "On. 15 images, 3 waiting
+  for analysis.", and at most one button, such as **Add watch**, **Check
+  sandbox** or **Choose folder**, which only opens the closed **Details**.
+  Workflows and background jobs keep their on/off switches on top, and goal
+  watches list when each runs next. Everything else is unchanged under
+  **Details**. When a later read fails, a card keeps its last line, turns
+  amber and offers **Try again**.
 
 ### Fixes
 

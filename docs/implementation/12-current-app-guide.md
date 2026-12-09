@@ -3963,14 +3963,14 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 Settings has six tabs and always opens on **Model**. The panels moved from the
 earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
 above each panel it absorbed, except where the panel already shows that name
-(General, Workflows, Repo Sandbox, background inference, Skills, Discover, MCP).
+(General, Skills, Discover, MCP, and every Accounts and Automation card).
 
 | Tab | Holds (old tab) |
 | --- | --- |
 | **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
 | **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
-| **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
+| **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
 | **Extensions** | Skills, Discover, MCP |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
 
@@ -4009,6 +4009,31 @@ the result beside the current waiting count. A Settings deep link to an
 Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
 Desktop**) opens that card's Details.
 
+The Automation tab uses the same card (#1280, design section 3). Each card's
+line comes from a pure function over the panel's own reads (`workflowsCard`,
+`goalWatchesCard`, `repoSandboxCard`, `agentNetworkCard`,
+`screenshotFolderCard`, `backgroundJobsCard`, `reportsCard`), and the first
+state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Workflows | Each workflow's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No workflows yet · N workflows can't run right now (**Review**, which lands on the first one's entry) · all off · N of M on, or all on | Step count, risk, approval, tools and skills, what is missing, the draft button, Reload |
+| Goal watches | Each watch's goal and next run (worked out from its schedule in its own time zone), or paused, runs only when you start it, or blocked | Checking · can't read your goals or the watches (**Try again**, which reads both) · No goals to watch yet · No goal watches yet (**Add watch**) · the watch is blocked, or N of M are blocked (**Review**, which lands on the blocked watch when its goal is selected) · N goal watches (**Add watch**) | The goal picker and new-watch form, legacy 15-minute schedules, each watch's record and its run, approve, cancel, recover and correction buttons, Refresh watches, Refresh goal labels |
+| Repo sandbox | Status only | Checking · can't read (**Try again**) · Off · Ready (Docker), or Ready with each job asking for your OK (local runner) · Blocked: not verified yet (**Check sandbox**, which lands on the status re-check) | Backend and profile selectors, the boundary and posture text, save selectors, refresh status |
+| Agent network | Status only | Checking · can't read (**Try again**) · the saved list can't be read, so nothing is allowed (**Review**, on the add field) · Nothing allowed (the default) · N allowed but not in effect, or some not in effect (**Review**, on the reason) · N local services allowed | The list with Remove, the add form, the approvals note, always-refused ports |
+| Screenshot folder | Status, and the folder path as the second line | Checking · can't read (**Try again**) · can't read the folder details (**Try again**) · No folder chosen, or Seraph can't read this folder (**Choose folder**, which lands on the folder picker; none while the path is locked by the environment) · Automatic scanning is off · On, with image and waiting counts | Folder field, Choose and Save, analysis switch, provider, the counter rows, inspect address, Scan folder, Clear stale |
+| Background jobs | One on/off switch per job | Checking · can't read (**Try again**) · saved choices can't be read, so every job is paused (**Review**, on the confirm tick) · the scheduler is off · No background jobs · N jobs are blocked (**Review**, on the block reason) · all off · N of M on, or all on | Call estimates, last run and skip, block reasons and fixes, the replace-unreadable confirmation, what the switches don't cover |
+| Reports | Status, and where reports go (kept in Seraph, also emailed, or email not fully set up) | Checking · can't read (**Try again**) · Off · On, but the report folder can't be written · On, every day at HH:00 (no button) | Report folder, provider, hour, receipts, Preview, Send and Test, email delivery rows |
+
+A switch on top saves exactly as it did before; a card button never saves,
+runs, toggles or gives consent. Choosing a folder, adding a watch and
+replacing unreadable job choices all stay under Details. When a read fails
+after an earlier one succeeded, an Automation card keeps its last line, turns
+amber, says it shows the last state seen and offers **Try again**; when a
+switch, save or report action fails, it turns amber and says it may be out of
+date. A Settings deep link to an Automation card (for example
+`openSettingsSection("guardian")`) opens its Details.
+
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
@@ -4028,7 +4053,7 @@ was removed and every control saves through the same endpoint as before:
 
 | Control (old place: Model → Advanced and diagnostics) | Now | Deep link |
 | --- | --- | --- |
-| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder's closed **Details**) | Automation → Screenshot Folder | `screenshot-folder` |
+| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder card's closed **Details**) | Automation → Screenshot folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
 | Inference gateway, model-fabric topology, profiles, routes, fallback, proofs, local runtime | Diagnostics → Model routes | `model-routes` |

@@ -58,6 +58,9 @@ latest plugin capability seams, cockpit ease-of-use work and upgrade notes.
 **Python 3.12 · [uv](https://docs.astral.sh/uv/) · Node.js 24 · npm**
 
 The core runs on a CPU host. No GPU or local model server is required.
+Running a model slot on your own OpenAI-compatible server is an optional
+choice under [ADR-040](docs/implementation/decisions/040-operator-own-model-server.md)
+(Planned; see Development Status), never a prerequisite.
 
 For a fresh development checkout:
 
@@ -123,7 +126,9 @@ Local-first means Seraph owns your canonical goals, memory, jobs, artifacts,
 and history. It does not mean inference is offline. Ordinary text, vision,
 and embedding use NEAR TEE-hosted models (per NEAR's catalog, not verified by
 Seraph) under ADR-035; NEAR receives requests in plaintext and OpenRouter is
-retired. The optional NEAR HTTPS text
+retired. ADR-040 (Planned) adds a per-slot choice of your own
+OpenAI-compatible server instead of NEAR; it is off by default and never a
+fallback. The optional NEAR HTTPS text
 capability is disabled by default, requires separate setup and consent, and
 sends provider-readable plaintext.
 

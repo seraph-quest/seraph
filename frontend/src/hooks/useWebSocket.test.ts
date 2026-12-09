@@ -16,6 +16,7 @@ import {
   useWebSocket,
   buildClarificationMessage,
   buildWsErrorMessage,
+  buildCordisUnavailableMessage,
   reconcileStreamedFinalAnswer,
   reduceAssistantDelta,
   resolveClarificationSessionId,
@@ -439,5 +440,38 @@ describe("route-block error frames (#1280)", () => {
   it("drops an unknown section and leaves plain errors unchanged", () => {
     expect(buildWsErrorMessage({ type: "error", content: "x", session_id: "s1", step: null, seq: 1, settings_section: "elsewhere" }, "id-2", 2))
       .toEqual({ id: "id-2", role: "error", content: "x", timestamp: 2, sessionId: "s1" });
+  });
+});
+
+describe("chat refused because Cordis is not available", () => {
+  const base: ChatMessage = { id: "e1", role: "error", content: "", timestamp: 1, sessionId: "s1" };
+  const blocked = (code: string, action: string) => ({
+    detail: { code, automatic_retry: false, recovery_action: action, domain: "seraph.http.v1", state: "blocked",
+      recovery: "Seraph is running management-only ... Fix: set CORDIS_NODE_PATH ..." },
+  });
+
+  it("says Cordis is unavailable in one sentence and links the runtime host fix", () => {
+    const message = buildCordisUnavailableMessage(
+      503, blocked("management_only_node_is_version_manager_shim", "restore_cordis_runtime"), base);
+    expect(message).toEqual({
+      ...base,
+      content: "Chat is off because Seraph's Cordis runtime is not available (node_is_version_manager_shim); Open Settings shows the fix.",
+      code: "management_only_node_is_version_manager_shim",
+      recoveryAction: "restore_cordis_runtime",
+      settingsSection: "runtime-host",
+    });
+    expect(message?.content).not.toContain("Message delivery failed");
+  });
+
+  it("covers a Cordis-owned interface whose child is not running", () => {
+    const message = buildCordisUnavailableMessage(503, blocked("cordis_plugin_not_running", "start_cordis_or_roll_back"), base);
+    expect(message?.content).toContain("Cordis runtime is not available (cordis_plugin_not_running)");
+    expect(message?.settingsSection).toBe("runtime-host");
+  });
+
+  it("leaves other answers to the generic error path", () => {
+    expect(buildCordisUnavailableMessage(503, blocked("interface_owner_draining", "finish_owner_transition"), base)).toBeNull();
+    expect(buildCordisUnavailableMessage(500, blocked("management_only_node_missing", "restore_cordis_runtime"), base)).toBeNull();
+    expect(buildCordisUnavailableMessage(503, { detail: "busy" }, base)).toBeNull();
   });
 });

@@ -75,6 +75,21 @@ export function isManagementOnlyBlock(block: InterfaceDomainBlock): boolean {
   return block.reason.startsWith("management_only_");
 }
 
+/**
+ * Whether this block means chat is off because the Cordis runtime is not
+ * available: a management-only boot (#1210), or a Cordis-owned interface whose
+ * child does not prove its plugin.
+ */
+export function isCordisUnavailableBlock(block: InterfaceDomainBlock): boolean {
+  return isManagementOnlyBlock(block) || block.recoveryAction === "start_cordis_or_roll_back";
+}
+
+/** One plain sentence for a chat message refused because Cordis is not available; the fix is in Settings. */
+export function cordisUnavailableChatText(block: InterfaceDomainBlock): string {
+  const cause = block.reason.replace(/^management_only_/, "");
+  return `Chat is off because Seraph's Cordis runtime is not available (${cause}); Open Settings shows the fix.`;
+}
+
 /** Operator-facing label for one block. */
 export function interfaceDomainBlockLabel(block: InterfaceDomainBlock): string {
   const name = block.domain === "seraph.settings.v1" ? "Settings" : block.domain === "seraph.http.v1" ? "Cockpit API" : "Live chat connection";

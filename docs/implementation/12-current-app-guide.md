@@ -4261,7 +4261,8 @@ your own server.", or "Chat is blocked." / "Chat is paused. It needs your OK
 for your own server." with the plain reason (address changed, model not
 listed, not checked, server did not answer, …) and a button to the server
 settings. It shows no NEAR key, model or check controls while text is on the
-own server. The card reads the own-server slot status from
+own server, and **Diagnostics → NEAR slots** hides the NEAR controls of a
+slot that runs on the own server. The card reads the own-server slot status from
 `GET /api/settings/model-fabric`; the chat route in `/api/runtime/status`
 still describes NEAR only.
 

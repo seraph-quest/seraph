@@ -120,6 +120,7 @@ class InheritedChannel:
         self.read_fd, self.write_fd = read_fd, write_fd
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
+        self._read_transport: asyncio.BaseTransport | None = None
         self.closed = False
         self._session: _InheritedSession | None = None
 
@@ -128,7 +129,8 @@ class InheritedChannel:
             raise TreeChannelUnavailable("cordis_channel_unavailable")
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=READ_LIMIT)
-        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(self.read_fd, "rb", 0))
+        self._read_transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader),
+                                                               os.fdopen(self.read_fd, "rb", 0))
         transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin,
                                                             os.fdopen(self.write_fd, "wb", 0))
         self.reader, self.writer = reader, asyncio.StreamWriter(transport, protocol, reader, loop)
@@ -147,10 +149,14 @@ class InheritedChannel:
         return self._session
 
     def close(self) -> None:
+        """Both directions. The tree sees the end of its input and disposes; nothing can use the channel again."""
         self.closed = True
         if self.writer is not None:
             self.writer.close()
             self.writer = None
+        if self._read_transport is not None:
+            self._read_transport.close()
+            self._read_transport = None
 
 
 _inherited: InheritedChannel | None = None

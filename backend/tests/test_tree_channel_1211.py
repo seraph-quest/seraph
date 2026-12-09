@@ -67,6 +67,8 @@ async def _stop(host: CordisHost) -> None:
     await host.stop(preserve_blocked=host.state == "blocked")
     if host._cleanup_task is not None:
         await host._cleanup_task
+    # The supervisor's channel lives as long as the worker; this test's ends with the test.
+    host.channel.close()
 
 
 async def test_a_restart_is_a_new_session_on_the_same_tree(tree):

@@ -1,5 +1,6 @@
 """Tests for VaultRepository (src/vault/repository.py)."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -166,6 +167,48 @@ class TestListSecretValues:
             and event["details"]["undecryptable_count"] == 1
             for event in events
         )
+
+    async def test_audit_inside_the_callers_write_is_deferred_not_waited_out_or_lost(
+        self, async_db, repo, monkeypatch,
+    ):
+        """A Board write redacts through the vault while it holds SQLite's writer
+        lock. The vault's audit event must not wait on that lock (the whole busy
+        timeout, and then the event was lost); it is written after the caller's
+        transaction ends.
+        """
+        from sqlalchemy import update
+
+        from src.db.engine import get_session
+        from src.db.models import Secret
+        from src.utils.background import drain_tracked_tasks
+
+        await repo.store("api_key", "sk-123456")
+        caller = asyncio.current_task()
+        caller_holds_lock = False
+        attempts = []
+        original_log_event = audit_repository.log_event
+
+        async def watched_log_event(**kwargs):
+            if (kwargs.get("details") or {}).get("operation") == "list_secret_values":
+                # (made by the caller's own task, made while the caller still
+                # holds the writer lock)
+                attempts.append((asyncio.current_task() is caller, caller_holds_lock))
+            return await original_log_event(**kwargs)
+
+        monkeypatch.setattr(audit_repository, "log_event", watched_log_event)
+        async with get_session() as db:
+            await db.execute(update(Secret).values(description="held by the caller"))
+            caller_holds_lock = True
+            assert await repo.list_secret_values() == [("api_key", "sk-123456")]
+            await db.commit()
+            caller_holds_lock = False
+        await drain_tracked_tasks(timeout_seconds=30)
+
+        events = await audit_repository.list_events(limit=10)
+        persisted = [event["details"]["operation"] for event in events
+                     if event["tool_name"] == "vault:secrets"].count("list_secret_values")
+        assert (attempts, persisted) == ([(False, False)], 1), (
+            "audit attempts as (by the caller's task, under the caller's lock), and events persisted")
 
 
 class TestDelete:

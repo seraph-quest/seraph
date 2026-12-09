@@ -2,7 +2,13 @@ import { useEffect, useRef, useCallback } from "react";
 import { API_URL, WS_URL, WS_RECONNECT_DELAY_MS, WS_PING_INTERVAL_MS } from "../config/constants";
 import { apiFetch } from "../lib/api";
 import { signalAuthRequired } from "../lib/operatorAuthEvents";
-import { announceWebSocketClose, INTERFACE_DOMAIN_RETRY_EVENT } from "../lib/interfaceDomainBlock";
+import {
+  announceWebSocketClose,
+  cordisUnavailableChatText,
+  INTERFACE_DOMAIN_RETRY_EVENT,
+  isCordisUnavailableBlock,
+  parseInterfaceDomainBlock,
+} from "../lib/interfaceDomainBlock";
 import { useChatStore } from "../stores/chatStore";
 import { detectToolFromStep } from "../lib/toolParser";
 import { getIdleState, getThinkingState } from "../lib/animationStateMachine";
@@ -150,6 +156,24 @@ export function buildWsErrorMessage(data: WSResponse, id: string, timestamp: num
     ...(typeof data.code === "string" ? { code: data.code } : {}),
     ...(typeof data.recovery_action === "string" ? { recoveryAction: data.recovery_action } : {}),
     ...(settingsSection ? { settingsSection } : {}),
+  };
+}
+
+/**
+ * The chat error for a message refused because the Cordis runtime is not
+ * available (a typed interface 503, #1210), or `null` for any other answer.
+ * One plain sentence, with the "Open Settings" link to the runtime host fix (#1280).
+ */
+export function buildCordisUnavailableMessage(status: number, body: unknown, base: ChatMessage): ChatMessage | null {
+  const block = parseInterfaceDomainBlock(status, body);
+  if (!block || !isCordisUnavailableBlock(block)) return null;
+  return {
+    ...base,
+    role: "error",
+    content: cordisUnavailableChatText(block),
+    code: block.reason,
+    ...(block.recoveryAction ? { recoveryAction: block.recoveryAction } : {}),
+    settingsSection: "runtime-host",
   };
 }
 
@@ -409,6 +433,13 @@ export function useWebSocket() {
           }
           addMessage(buildClarificationMessage(detail, nextSessionId));
           await useChatStore.getState().loadSessions();
+          return false;
+        }
+
+        // Chat refused because the Cordis runtime is not available (#1210): say so, and link the fix (#1280).
+        const blocked = buildCordisUnavailableMessage(response.status, payload, buildErrorMessage(""));
+        if (blocked) {
+          addMessage(blocked);
           return false;
         }
 

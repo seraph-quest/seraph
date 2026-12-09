@@ -156,7 +156,7 @@
       "realtime": 1
     },
     "backend/tests/test_repo_work_task_publication.py": {
-      "sleep": 2
+      "sleep": 1
     },
     "backend/tests/test_repository_work_lane_release.py": {
       "sleep": 4

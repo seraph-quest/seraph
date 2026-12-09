@@ -111,14 +111,47 @@ def _origin_hostname(origin: str) -> str:
         return ""
 
 
+_LOCALHOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _is_localhost_subdomain(hostname: str | None) -> bool:
+    """True for a well-formed ``<label>(.<label>)*.localhost`` name.
+
+    RFC 6761 reserves ``.localhost``: browsers resolve every such name to
+    loopback themselves and never ask DNS, so a page cannot rebind it to
+    another address. Case and one trailing dot are normalised first; every
+    label must be a non-empty LDH label, so ``.localhost``,
+    ``a..localhost``, ``localhost.evil.com`` and ``evil-localhost`` fail.
+    """
+    raw = str(hostname or "").strip().lower()
+    if raw.endswith("."):
+        raw = raw[:-1]
+    labels = raw.split(".")
+    if len(labels) < 2 or labels[-1] != "localhost" or len(raw) > 253:
+        return False
+    return all(_LOCALHOST_LABEL.fullmatch(label) for label in labels[:-1])
+
+
+def _local_no_login_name(hostname: str | None) -> bool:
+    """Loopback test for the no-login Host/Origin checks only.
+
+    Callers check membership in OPERATOR_AUTH_ALLOWED_HOSTS or
+    OPERATOR_AUTH_ALLOWED_ORIGINS first, so a ``*.localhost`` name is
+    accepted only when the operator listed it explicitly. Peer, forwarded-hop,
+    bind and startup checks keep using ``is_loopback_host``.
+    """
+    return is_loopback_host(hostname) or _is_localhost_subdomain(hostname)
+
+
 def validate_request_boundary(*, host: str, origin: str | None, method: str) -> str | None:
     allowed_hosts = {_hostname(item) for item in _csv(settings.operator_auth_allowed_hosts)}
     if not _hostname(host) or _hostname(host) not in allowed_hosts:
         return "origin_forbidden"
     local = local_no_login_active()
-    if local and not is_loopback_host(_hostname(host)):
+    if local and not _local_no_login_name(_hostname(host)):
         # No-login authority is loopback-only: a configured LAN or test host
-        # name never reaches it (DNS-rebinding defence).
+        # name never reaches it (DNS-rebinding defence). A listed
+        # ``*.localhost`` name counts, because browsers pin it to loopback.
         return "origin_forbidden"
     if method.upper() not in _SAFE_METHODS:
         if not origin:
@@ -128,10 +161,11 @@ def validate_request_boundary(*, host: str, origin: str | None, method: str) -> 
     if local and origin:
         # Without a login there is no cookie to withhold from a cross-site
         # page, so any Origin a browser sends must be an allowed loopback one,
-        # even on a safe method.
+        # even on a safe method. The membership test comes first, so the name
+        # test only refuses listed origins that are not loopback names.
         if (
             origin.rstrip("/") not in _csv(settings.operator_auth_allowed_origins)
-            or not is_loopback_host(_origin_hostname(origin))
+            or not _local_no_login_name(_origin_hostname(origin))
         ):
             return "origin_forbidden"
     return None

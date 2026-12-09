@@ -468,7 +468,9 @@ async def test_repository_repair_generation_sends_only_the_consented_own_server_
             server.answer = {"role": "assistant", "content": _proposal(json.loads(request.content))}
         return real(request)
     server.handler = proposing
-    now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    # The service clock must agree with the job runtime, which checks lease
+    # expiry against the real time; a fixed date would expire the lease.
+    now = datetime.now(timezone.utc)
     sandbox = RootlessDockerRepoSandbox()
     sandbox.preflight = lambda: SimpleNamespace(ok=True, status="verified", reason="",
         as_receipt=lambda: {"ok": True, "status": "verified", "reason": "", "operator_visible": True})

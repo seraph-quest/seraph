@@ -1953,7 +1953,10 @@ it; moving it back to legacy still works.
 
 **Limits.** The Cordis child is still started by the worker, and the application's
 lifespan still starts its services; #1211 changes both. Evidence is for Linux native
-hosts only. The Compose start has not been run in a container. Docker itself keeps a container's environment, and
+hosts, plus one manual start, stop and restart of both Compose backends on Docker
+Desktop. There the production workspace was a Docker volume with an identity derived
+inside Docker's VM: a Mac folder cannot pass the production mount check. Compose gives a
+stop 90 seconds. Docker itself keeps a container's environment, and
 its init process has it too. The development container no longer reloads on code
 changes: run `./manage.sh -e dev restart backend-dev`.
 

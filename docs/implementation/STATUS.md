@@ -611,8 +611,8 @@ SIGTERM and SIGINT stop it in order, whatever it leaves in its process group is
 killed, and a killed supervisor leaves no worker and no lease behind. The Cordis
 child composes only the bundles of the booted profile. Tests start the real backend
 this way and, on Linux, run the real `manage.sh -e prod host` lifecycle in a
-temporary install with no inference configured. Partial because the Compose start
-was not run in a container, no long-running install has used it yet, and the Cordis
+temporary install with no inference configured. Both Compose backends were started,
+stopped and restarted once by hand on Docker Desktop. Partial because no long-running install has used it yet, and the Cordis
 child and the lifespan's services still start from Python (#1211). See the
 [guide section](./12-current-app-guide.md#managed-entry-1210).
 

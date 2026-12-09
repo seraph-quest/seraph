@@ -140,6 +140,7 @@ rest of its changes.
     `./manage.sh -e dev restart backend-dev`.
   - Rebuild the Docker images. If you run the image without our Compose files,
     start it with an init (`docker run --init`).
+  - `docker stop` now gives the backend up to 90 seconds to finish saving.
   - The `headless` profile no longer loads the cockpit and screen-observer plugins
     in the Cordis process.
 

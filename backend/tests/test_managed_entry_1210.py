@@ -549,6 +549,41 @@ def test_a_port_is_busy_even_when_lsof_cannot_name_its_owner(tmp_path):
     assert free.stdout.strip() == "free"
 
 
+# ------------------------------------------------------------------ containers
+
+@pytest.mark.parametrize("name", ["dev", "prod"])
+def test_both_compose_backends_run_the_managed_entry_under_an_init(name):
+    import yaml
+    service = yaml.safe_load((BACKEND.parent / f"docker-compose.{name}.yaml").read_text())["services"][f"backend-{name}"]
+    assert service["init"] is True and service["stop_grace_period"] == "90s"
+    # `exec`: the supervisor takes the shell's place, so the init's signal reaches it.
+    assert service["command"][-1].strip().endswith(
+        "&& exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003")
+
+
+def test_the_lease_is_locked_on_a_file_that_already_exists(tmp_path, monkeypatch):
+    """Docker Desktop: a lock on the descriptor that created the file is not seen by other processes."""
+    from src.workspace import production
+    lock = tmp_path.resolve() / ".seraph-workspace-maintenance.lock"
+    created, locked, real_open, real_flock = set(), [], os.open, production.fcntl.flock
+
+    def opened(path, flags, *rest, **options):
+        descriptor = real_open(path, flags, *rest, **options)
+        if Path(path) == lock:
+            (created.add if flags & os.O_CREAT else created.discard)(descriptor)
+        return descriptor
+
+    def flocked(descriptor, operation):
+        locked.append(descriptor in created)
+        return real_flock(descriptor, operation)
+
+    monkeypatch.setattr(production.os, "open", opened)
+    monkeypatch.setattr(production.fcntl, "flock", flocked)
+    with runtime_workspace_owner(tmp_path.resolve()):
+        assert lock.exists()
+    assert locked and not any(locked)
+
+
 # ------------------------------------------------------------------ the local no-login bind check
 
 @pytest.mark.parametrize(("host", "environ", "accepted"), [

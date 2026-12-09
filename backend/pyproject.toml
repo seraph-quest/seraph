@@ -45,7 +45,6 @@ dependencies = [
     # Vault
     "cryptography>=50.0.0",
     # Reliability
-    "slowapi>=0.1.9",
     "xlsxwriter==3.2.9",
     "reportlab==5.0.1",
 ]

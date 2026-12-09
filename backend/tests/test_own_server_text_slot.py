@@ -1053,3 +1053,16 @@ async def test_runtime_status_blocks_instead_of_failing(client, model_fabric_wor
     if case == "turn_too_short":
         assert status["inference_readiness"]["reasons"] == ["own_server_deadline_insufficient"]
     assert [request for request in server.requests if request.url.path.endswith("/chat/completions")] == []
+
+
+def test_job_runtime_imports_first_in_a_fresh_process():
+    """The provider worker imports job_runtime before anything else; the
+    own-server pricing constants must not make that import circular."""
+    import pathlib
+    import subprocess
+    import sys
+
+    backend = pathlib.Path(__file__).resolve().parents[1]
+    completed = subprocess.run([sys.executable, "-c", "import src.workflows.job_runtime"],
+        cwd=backend, capture_output=True, text=True, timeout=120)
+    assert completed.returncode == 0, completed.stderr[-2000:]

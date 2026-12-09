@@ -1318,8 +1318,9 @@ class InferenceAccountingRepositoryMixin:
                                     job_id: str | None = None,
                                     idempotency_key: str | None = None,
                                     reason: str = "provider_account_usage") -> dict[str, object]:
-        # Imported here: src.model_fabric imports this module while it initialises,
-        # so a top-level import is circular for processes that load job_runtime first.
+        # Imported here: loading src.model_fabric reaches model_fabric/accounting.py,
+        # which imports this module, so a top-level import is circular for any
+        # process that imports job_runtime first (the provider worker).
         from src.model_fabric.receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS
         actual, provider_id = account_charge_microusd(payload)
         if actual_cost_microusd is not None:

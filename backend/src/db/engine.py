@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar, Token
 from typing import AsyncGenerator, Callable, Iterable, Iterator
@@ -51,13 +52,51 @@ logger = logging.getLogger(__name__)
 # when it held SQLite's writer lock long enough to stall other requests.
 _WRITE_HOLD_WARN_SECONDS = 1.0
 _WRITE_STARTED_AT = "seraph_write_started_at"
+# The asyncio task that started each open write transaction. A task that holds
+# SQLite's writer lock and then writes on a second connection waits out the
+# whole busy timeout behind itself; ``current_task_holds_write`` lets a
+# best-effort writer (the runtime audit) defer instead.
+_WRITE_TASK = "seraph_write_task"
+_tasks_holding_write: "weakref.WeakKeyDictionary[asyncio.Task, int]" = weakref.WeakKeyDictionary()
 _WRITE_STATEMENTS = ("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE", "REPLACE")
 _CODE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + os.sep
+
+
+def _running_task() -> asyncio.Task | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:  # a worker thread without an event loop
+        return None
 
 
 def _note_write_start(conn, _cursor, statement, _parameters, _context, _executemany) -> None:
     if _WRITE_STARTED_AT not in conn.info and statement.lstrip()[:15].upper().startswith(_WRITE_STATEMENTS):
         conn.info[_WRITE_STARTED_AT] = time.monotonic()
+        task = _running_task()
+        if task is not None:
+            conn.info[_WRITE_TASK] = task
+            _tasks_holding_write[task] = _tasks_holding_write.get(task, 0) + 1
+
+
+def _release_write_task(info) -> None:
+    task = info.pop(_WRITE_TASK, None)
+    if task is None:
+        return
+    remaining = _tasks_holding_write.get(task, 0) - 1
+    if remaining > 0:
+        _tasks_holding_write[task] = remaining
+    else:
+        _tasks_holding_write.pop(task, None)
+
+
+def current_task_holds_write() -> bool:
+    """Whether the running task has a write transaction open on some connection.
+
+    A write on another connection would then wait for a lock its own caller
+    holds: the full busy timeout, and then fail.
+    """
+    task = _running_task()
+    return task is not None and _tasks_holding_write.get(task, 0) > 0
 
 
 def _write_call_site() -> str:
@@ -93,6 +132,7 @@ def _report_write_hold(conn) -> None:
     # (``_forget_write_start``, #1408).
     if conn.invalidated:
         return
+    _release_write_task(conn.info)
     started = conn.info.pop(_WRITE_STARTED_AT, None)
     if started is not None:
         _warn_if_long_hold(started)
@@ -102,6 +142,7 @@ def _forget_write_start(_dbapi_connection, connection_record) -> None:
     # #1408: a mark still present here belongs to a write transaction that
     # ended without a commit/rollback report (its connection was invalidated
     # by a cancellation). Report a long hold before dropping the mark.
+    _release_write_task(connection_record.info)
     started = connection_record.info.pop(_WRITE_STARTED_AT, None)
     if started is not None:
         _warn_if_long_hold(started)

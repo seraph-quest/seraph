@@ -4,9 +4,6 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 from config.settings import settings
 from src.llm_runtime import effective_runtime_model_id, provider_profile_statuses, provider_profiles, resolve_runtime_profile
@@ -103,8 +100,6 @@ async def _lifecycle_runtime_or_unavailable(domain: str) -> dict:
 from src.security.trust_contract import EgressClass
 from src.auth.middleware import OperatorAuthMiddleware, auth_failure_handler
 from src.auth.service import AuthFailure, auth_mode_status, validate_auth_configuration
-
-limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 
 def _safe_runtime_endpoint(value: object) -> str:
@@ -635,8 +630,6 @@ def create_app() -> FastAPI:
     # composes it (``runtime_plugins.application.compose_application``); until then it serves nothing.
     app.state.composition = None
 
-    app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     from src.extensions.state import ExtensionStateBusy
     from fastapi.responses import JSONResponse
     async def extension_state_busy(_request, _error):

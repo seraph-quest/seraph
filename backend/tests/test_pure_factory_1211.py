@@ -44,6 +44,22 @@ def _children(pid: int) -> list[str]:
 
 # ------------------------------------------------------------------ in process
 
+def test_importing_the_application_and_building_it_starts_no_thread(tmp_path):
+    """#1461 CI: src.app built an unused slowapi Limiter at import, whose in-memory storage started a timer
+    thread; the first test to import the module was charged with it. Importing and building start none."""
+    probe = ("import threading\n"
+             "before = {thread.ident for thread in threading.enumerate()}\n"
+             "from src.app import create_app\n"
+             "create_app()\n"
+             "print(sorted(thread.name for thread in threading.enumerate() if thread.ident not in before))\n")
+    environment = support.backend_environment(tmp_path, 0, LITELLM_LOCAL_MODEL_COST_MAP="true")
+    result = subprocess.run([sys.executable, "-B", "-c", probe], cwd=str(BACKEND), env=environment,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,  # a hang guard
+                            check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "[]", result.stdout
+
+
 def test_an_application_that_was_never_composed_starts_nothing_and_answers_only_the_typed_503(caplog):
     from src.app import create_app
     from src.runtime_plugins.bridge import cordis_host

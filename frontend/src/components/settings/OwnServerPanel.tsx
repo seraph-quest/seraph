@@ -7,7 +7,7 @@ import {
 import type {
   ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerProviderChoice, OwnServerSlotName, OwnServerTestResult,
 } from "../../lib/modelFabric";
-import { OwnServerRequestError, postOwnServerCheck, postOwnServerTest } from "../../lib/ownServerActions";
+import { CLIENT_STOPPED_WAITING, OwnServerRequestError, postOwnServerCheck, postOwnServerTest } from "../../lib/ownServerActions";
 import { SettingsRow, settingsActionClass, settingsLinkClass } from "./settingsLayout";
 import type { SettingsTone } from "./settingsLayout";
 
@@ -59,6 +59,7 @@ function temperatureField(value: string): number | null | undefined {
 /** Plain text for a failed own-server request. */
 export function ownServerFailureText(reason: unknown, host: string | null): string {
   if (reason instanceof OwnServerRequestError) {
+    if (reason.code === CLIENT_STOPPED_WAITING) return "Seraph stopped waiting; the server may still be working.";
     if (reason.status === null) return "Seraph's backend did not answer. Nothing was changed; try again.";
     if (reason.code && OWN_SERVER_WORDED_CODES.includes(reason.code)) return ownServerCodeText(reason.code, host);
     return reason.serverMessage ?? ownServerCodeText(reason.code, host);
@@ -108,7 +109,8 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
   const [maxOutput, setMaxOutput] = useState(String(savedSlot?.max_output_tokens ?? TEXT_DEFAULTS.maxOutput));
   const [timeout, setTimeoutText] = useState(String(savedSlot?.timeout_seconds ?? TEXT_DEFAULTS.timeout));
   const [temperature, setTemperature] = useState(savedSlot?.temperature != null ? String(savedSlot.temperature) : "");
-  const [acknowledged, setAcknowledged] = useState(false);
+  /** The tick, stored with the exact inputs it was given for; any change un-ticks it in the same render. */
+  const [ackFor, setAckFor] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [test, setTest] = useState<OwnServerTestResult | null>(null);
@@ -125,8 +127,6 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
     setTimeoutText(String(savedSlot?.timeout_seconds ?? TEXT_DEFAULTS.timeout));
     setTemperature(savedSlot?.temperature != null ? String(savedSlot.temperature) : "");
   }, [savedSlot?.model_id, savedSlot?.max_input_tokens, savedSlot?.max_output_tokens, savedSlot?.timeout_seconds, savedSlot?.temperature]);
-  // A consent tick never outlives the settings or the choices it was given for.
-  useEffect(() => { setAcknowledged(false); }, [revision, savedSlot?.consent_current, model, url, keyDraft, choice]);
 
   const urlInput = url.trim();
   const checkCurrent = check !== null && check.input === urlInput ? check.result : null;
@@ -148,14 +148,37 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
     temperature: temperatureField(temperature),
   };
   const fieldsValid = fields.maxInput !== null && fields.maxOutput !== null && fields.timeout !== null && fields.temperature !== undefined;
-  /** Whether this save needs a new OK: the stored consent cannot carry over. */
+  /**
+   * Whether this save needs a new OK. The backend keeps consent only for an
+   * identical slot (carry_own_server_consents), so any slot setting counts:
+   * model, limits, timeout and temperature, as well as the address and key.
+   */
   const needsConsent = savedProvider !== "own_server" || !savedSlot || !savedSlot.consent_current || !savedSlot.enabled
-    || model !== savedSlot.model_id || addressChanges || Boolean(keyDraft.trim()) || Boolean(settings?.egress_revoked)
+    || model !== savedSlot.model_id || fields.maxInput !== savedSlot.max_input_tokens
+    || fields.maxOutput !== savedSlot.max_output_tokens || fields.timeout !== savedSlot.timeout_seconds
+    || (fields.temperature ?? null) !== savedSlot.temperature
+    || addressChanges || Boolean(keyDraft.trim()) || Boolean(settings?.egress_revoked)
     || Boolean(checkCurrent?.revision_changed && !addressChanges);
+  const ackKey = JSON.stringify([revision, savedSlot?.consent_current ?? null, choice, url, keyDraft, model, maxInput,
+    maxOutput, timeout, temperature, checkCurrent?.endpoint_revision ?? null, label]);
+  const acknowledged = ackFor === ackKey;
+  const setAcknowledged = (value: boolean) => setAckFor(value ? ackKey : null);
   const disabled = busy !== null || stale || unreadable || !Number.isSafeInteger(revision);
   const modelListed = model !== "" && models.includes(model);
   const canSave = !disabled && target !== null && !addressMoved && modelListed && fieldsValid && label !== null
     && (!needsConsent || acknowledged);
+  /** Why Save is off, in plain words (first that applies). */
+  const saveBlocker = busy !== null ? null
+    : stale ? "Showing last-known settings; changes wait until they load again."
+    : !urlInput && !savedUrl ? "Enter the server address."
+    : target === null ? "Check this address before you save it."
+    : addressMoved ? "Check the server again: its address changed."
+    : !model ? "Choose a model."
+    : !modelListed ? "Choose a model the server lists."
+    : !fieldsValid ? "Fix the limits above."
+    : label === null ? "Check the server first, so Seraph can say where your text goes."
+    : needsConsent && !acknowledged ? "Tick the box above to allow it."
+    : null;
 
   async function run(text: string, body: () => Promise<void>) {
     setBusy(text); setFailure(null);
@@ -164,7 +187,7 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
     finally {
       // Always re-read: the panel renders whatever the backend now says (a local read; the server is not contacted).
       try { await onRefresh(); } catch { /* the Model card shows its own metadata warning */ }
-      if (mounted.current) { setBusy(null); setAcknowledged(false); }
+      if (mounted.current) { setBusy(null); setAckFor(null); }
     }
   }
 
@@ -235,12 +258,13 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
   let tone: SettingsTone = "off";
   let status: string;
   let detail: ReactNode = null;
-  const textReason = savedSlot?.reason_code ?? own?.reason_code ?? null;
-  const reasonText = savedSlot?.reason_label ?? own?.reason_label ?? (textReason ? ownServerCodeText(textReason, own?.host) : null);
+  const textReason = savedSlot?.reason_code ?? own?.reason_code ?? (settings?.egress_revoked ? "provider_policy_revoked" : null);
+  const reasonText = (savedSlot?.reason_code ? savedSlot.reason_label : null) ?? (own?.reason_code ? own.reason_label : null)
+    ?? (textReason ? ownServerCodeText(textReason, own?.host) : null);
   if (!settings) { status = "Checking where models run…"; }
   else if (unreadable) { tone = "bad"; status = "Seraph can't read where its models run."; detail = "Nothing was sent anywhere. Reload Settings to try again."; }
   else if (busy) { tone = "warn"; status = busy; }
-  else if (savedProvider === "own_server" && savedSlot?.status === "ready" && savedSlot.consent_current) {
+  else if (savedProvider === "own_server" && savedSlot?.status === "ready" && savedSlot.consent_current && !settings.egress_revoked) {
     tone = "good"; status = `Text runs on your own server${own?.host ? ` at ${own.host}` : ""}.`;
     detail = own?.cost_label ?? null;
   } else if (savedProvider === "own_server") {
@@ -322,7 +346,6 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
           <p data-testid="own-server-saved-check" className="text-retro-text/70">Last checked {savedEndpoint.checked_at}: {savedEndpoint.models.length} model{savedEndpoint.models.length === 1 ? "" : "s"} listed.</p>
         )}
         {addressMoved && <p role="alert" className="text-yellow-300" data-testid="own-server-address-moved">{ownServerCodeText("own_server_address_changed", host)}</p>}
-        {!checkCurrent && target === null && urlInput !== "" && <p className="text-retro-text/60">Check this address before you save it.</p>}
         <p className="text-retro-text/60">Models that aren't loaded yet are listed too. The first request to one can be slow while it loads.</p>
       </div>
 
@@ -369,6 +392,7 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
         </button>
         <span className="text-retro-text/60">No charge in Seraph: this is your own server. There is no fallback to NEAR if it is down.</span>
       </div>
+      {saveBlocker && <p className="text-retro-text/70" data-testid="own-server-save-blocker">{saveBlocker}</p>}
 
       {savedProvider === "own_server" && savedSlot?.status === "ready" && (
         <div className="flex flex-col gap-1" data-testid="own-server-test">
@@ -401,6 +425,7 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh 
             {choice === "own_server" && editor}
           </div>
         )}
+        {stale && settings && !unreadable && <p className="text-[10px] text-retro-text/60" data-testid="own-server-stale">Showing last-known settings; changes wait until they load again.</p>}
         {failure && <p role="alert" className="text-[10px] text-red-400" data-testid="own-server-failure">{failure}</p>}
       </SettingsRow>
     </div>

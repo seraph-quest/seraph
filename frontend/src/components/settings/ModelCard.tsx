@@ -27,7 +27,9 @@ export type ModelCardState =
   | "loading" | "unreadable" | "missing_key" | "not_set_up" | "needs_ok"
   | "near_down" | "needs_test" | "route_unknown" | "ready" | "blocked"
   /** ADR-040: the text slot is set to the operator's own server. */
-  | "own_ready" | "own_needs_ok" | "own_blocked";
+  | "own_ready" | "own_needs_ok" | "own_blocked"
+  /** Own server, but only last-known settings could be read: never green. */
+  | "own_unknown";
 
 /** Chat checks in the order the Model card runs them; structured output is last and optional. */
 export const CHAT_REQUIRED_CHECKS = ["health", "latency_ms", "text", "streaming", "tool_use"] as const;
@@ -89,7 +91,8 @@ export function missingChatChecks(slot: NearTeeSlotStatus | null | undefined): {
 }
 
 /** Appendix B of the #1280 design: the first state that applies. */
-export function modelCardState(settings: ModelFabricSettingsStatus | null, route: ChatRouteReadiness | null, nearDown = false): ModelCardState {
+export function modelCardState(settings: ModelFabricSettingsStatus | null, route: ChatRouteReadiness | null, nearDown = false,
+  stale = false): ModelCardState {
   if (!settings) return "loading";
   const reasons = blockReasons(settings, route);
   const near = settings.near_tee;
@@ -102,6 +105,8 @@ export function modelCardState(settings: ModelFabricSettingsStatus | null, route
     // catalog and checks do not apply. Green only when the backend reports the
     // slot ready with current consent and the own server as the active provider.
     const own = settings.own_server?.slots.text ?? null;
+    // Last-known settings say nothing about now; the card never guesses green.
+    if (stale) return "own_unknown";
     if (own && own.status === "ready" && own.consent_current && !settings.egress_revoked
       && settings.active_inference_provider === "own_server") return "own_ready";
     if (settings.egress_revoked || (own && own.reason_code === "own_server_purpose_consent_required")) return "own_needs_ok";
@@ -188,7 +193,7 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
   // A consent tick never outlives the settings it was given for.
   useEffect(() => { setAcknowledged(false); }, [revision, slot?.model_id, slot?.enabled, slot?.consent_current]);
 
-  const state = busy ? null : modelCardState(settings, route, nearDown);
+  const state = busy ? null : modelCardState(settings, route, nearDown, stale);
   const accounting = settings?.inference_accounting;
   /** NEAR's listed price for one capability check on this model, when the catalog gave one. */
   const checkPrice = slot?.catalog_receipt?.required_cost_microusd;
@@ -329,7 +334,7 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
   const ownSlot = own?.slots.text ?? null;
   const ownHost = own?.host ?? null;
   const ownLabel = ownSlot?.label ?? own?.label ?? null;
-  const ownReasonCode = ownSlot?.reason_code ?? own?.reason_code ?? (settings?.egress_revoked ? "own_server_purpose_consent_required" : null);
+  const ownReasonCode = ownSlot?.reason_code ?? own?.reason_code ?? (settings?.egress_revoked ? "provider_policy_revoked" : null);
   const ownReason = (ownSlot?.reason_code ? ownSlot.reason_label : null) ?? (own?.reason_code ? own.reason_label : null)
     ?? ownServerCodeText(ownReasonCode, ownHost);
   const ownButton = (text: string) => onOpenOwnServer
@@ -442,6 +447,11 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
         {ownLabel && <p data-testid="model-card-own-label">{ownLabel}.</p>}
       </div>;
       action = ownButton("Server settings");
+      break;
+    case "own_unknown":
+      status = "Can't check chat on your own server right now.";
+      second = "Showing the last settings Seraph could read; they may be out of date.";
+      action = <button type="button" className={buttonClass} disabled={busy} onClick={recheck}>Try again</button>;
       break;
     case "own_needs_ok":
       status = "Chat is paused. It needs your OK for your own server.";

@@ -11,6 +11,9 @@ import type { ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerTestResu
  * real request with fixed text). Both run only on the operator's click.
  */
 
+/** The page stopped waiting for a reply; the request may still be running. */
+export const CLIENT_STOPPED_WAITING = "client_stopped_waiting";
+
 /** A refused or failed request. `status` is null when no answer came back. */
 export class OwnServerRequestError extends Error {
   readonly status: number | null;
@@ -29,7 +32,11 @@ export class OwnServerRequestError extends Error {
 async function refusal(response: Response): Promise<OwnServerRequestError> {
   let detail: unknown = null;
   try { detail = (await response.json())?.detail; } catch { /* not JSON */ }
-  if (typeof detail === "string") return new OwnServerRequestError(detail, null, response.status);
+  if (typeof detail === "string") {
+    // A code is snake_case; a plain sentence is the backend's own message.
+    return /^[a-z0-9_]+$/.test(detail) ? new OwnServerRequestError(detail, null, response.status)
+      : new OwnServerRequestError(null, detail.slice(0, 512), response.status);
+  }
   const record = detail && typeof detail === "object" ? detail as Record<string, unknown> : null;
   return new OwnServerRequestError(typeof record?.code === "string" ? record.code : null,
     typeof record?.message === "string" ? record.message : null, response.status);
@@ -43,7 +50,8 @@ async function post(path: string, body: unknown, timeoutSeconds: number): Promis
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: controller.signal,
     });
   } catch {
-    throw new OwnServerRequestError(null, null, null);
+    // Seraph stopped waiting (its own bound) or never got an answer.
+    throw new OwnServerRequestError(controller.signal.aborted ? CLIENT_STOPPED_WAITING : null, null, null);
   } finally {
     window.clearTimeout(timer);
   }

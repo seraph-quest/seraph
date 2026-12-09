@@ -62,6 +62,11 @@ describe("own server settings mirror", () => {
       expect(honestOwnServerLabel(`${HTTP_LABEL} (${word})`, "http://gpu-host/v1")).toBeNull();
     }
     expect(honestOwnServerLabel("Your own server — screenshots is sent unencrypted to gpu-host", "http://gpu-host/v1", "text")).toBeNull();
+    // The host must be the base URL's host.
+    expect(honestOwnServerLabel(HTTP_LABEL, "http://other-host:18081/v1")).toBeNull();
+    expect(honestOwnServerLabel("Your own server — text is sent unencrypted to GPU-Host", "http://gpu-host/v1")).not.toBeNull();
+    expect(honestOwnServerLabel("Your own server — text is sent unencrypted to fd00::5", "http://[fd00::5]:18081/v1")).not.toBeNull();
+    expect(honestOwnServerLabel("Your own server — text is sent unencrypted to fd00::6", "http://[fd00::5]:18081/v1")).toBeNull();
   });
 
   it("reads the check result and bounds model ids as the backend does", () => {
@@ -97,6 +102,9 @@ describe("own server settings mirror", () => {
       .toBe("The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model.");
     expect(ownServerCodeText("own_server_unreachable", "gpu-host")).toMatch(/^Your own server at gpu-host did not answer/);
     expect(ownServerCodeText("own_server_something_new", null)).toBe("Your own server could not answer this request. Check the server in Settings → Model.");
+    expect(ownServerCodeText("provider_policy_revoked", "h")).toBe("Sending data to model providers is switched off (revoked). Allow it again for this slot in Settings → Model.");
+    expect(ownServerCodeText("configuration_unreadable", "h")).toContain("Settings → Model");
+    expect(ownServerCodeText("own_server_check_unreadable", "h")).toContain("not a server outage");
     for (const code of OWN_SERVER_WORDED_CODES) expect(ownServerCodeText(code, "h")).not.toMatch(/\{server\}|\{Server\}/);
   });
 

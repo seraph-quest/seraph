@@ -162,6 +162,11 @@ describe("Where models run", () => {
     [502, { detail: { code: "own_server_unreachable", message: "Your own server at gpu-host did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model." } },
       "Your own server at gpu-host did not answer. Check that it is running"],
     [409, { detail: "provider_policy_revision_changed" }, "Model settings changed somewhere else."],
+    // A plain sentence is shown as the backend's message, not as a code.
+    [403, { detail: "Checking your own server requires a loopback request or an authenticated operator" },
+      "Checking your own server requires a loopback request or an authenticated operator"],
+    // A 200 without the check result: Seraph could not read the reply; not an outage.
+    [200, { schema_version: "seraph.model-fabric.settings.v1", status: "ready" }, "This is not a server outage"],
   ])("a failed check (%s) says why in plain words and stores nothing", async (status, body, text) => {
     const fetch = vi.fn(async () => json(body, status)); vi.stubGlobal("fetch", fetch);
     const { props } = renderPanel(settingsOf(raw()));
@@ -273,12 +278,66 @@ describe("Saved own server", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
   });
 
-  it("a refused save says why", async () => {
-    const onSave = vi.fn(async () => { throw new Error("Request failed: 409 · own_server_not_checked"); });
+  it.each([
+    ["Max input tokens", "16384"], ["Max output tokens", "4096"], ["Timeout (seconds)", "300"], ["Temperature (optional, 0–2)", "0.4"],
+  ])("changing %s withdraws consent on the backend, so the OK is asked again", (field, value) => {
+    renderPanel(settingsOf(raw(ownReady())));
+    fireEvent.change(screen.getByLabelText(field), { target: { value } });
+    const tick = screen.getByRole("checkbox", { name: CONSENT });
+    expect(tick).not.toBeChecked();
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    expect(screen.getByTestId("own-server-save-blocker")).toHaveTextContent("Tick the box above to allow it.");
+    fireEvent.click(tick);
+    expect(save).toBeEnabled();
+  });
+
+  it("a tick never survives a changed input: the box is unticked in the same render", () => {
+    renderPanel(settingsOf(raw(ownReady())));
+    fireEvent.change(screen.getByLabelText("Timeout (seconds)"), { target: { value: "300" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: CONSENT }));
+    expect(screen.getByRole("checkbox", { name: CONSENT })).toBeChecked();
+    fireEvent.change(screen.getByLabelText("Timeout (seconds)"), { target: { value: "301" } });
+    expect(screen.getByRole("checkbox", { name: CONSENT })).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("a refused save says why, sent the tick, and leaves no typed key in the page", async () => {
+    const onSave = vi.fn(async (_payload: Record<string, unknown>): Promise<ModelFabricSettingsStatus> => {
+      throw new Error("Request failed: 409 · own_server_not_checked");
+    });
     renderPanel(settingsOf(raw(ownReady())), { onSave });
     fireEvent.change(screen.getByLabelText("Timeout (seconds)"), { target: { value: "300" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace key" }));
+    fireEvent.change(screen.getByLabelText("Server API key"), { target: { value: "typed-secret-key" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: CONSENT }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByTestId("own-server-failure")).toHaveTextContent("Check your own server at gpu-host in Settings → Model before using it.");
+    const sent = onSave.mock.calls[0][0] as { own_server: { api_key: string; slots: { text: Record<string, unknown> } } };
+    expect(sent.own_server.slots.text).toMatchObject({ timeout_seconds: 300, data_egress_acknowledged: true });
+    expect(sent.own_server.api_key).toBe("typed-secret-key");
+    await waitFor(() => expect(document.body.innerHTML).not.toContain("typed-secret-key"));
+    expect((screen.getByLabelText("Server API key") as HTMLInputElement).value).toBe("");
+  });
+
+  it("a revoked egress policy is never green and says so in plain words", () => {
+    renderPanel(settingsOf(raw(ownReady(), { egress_revoked: true })));
+    expect(statusLine()).toHaveTextContent("Text is set to your own server, but it is blocked.");
+    expect(screen.getByTestId("own-server-reason")).toHaveTextContent("switched off (revoked). Allow it again for this slot in Settings → Model.");
+    expect(screen.getByTestId("own-server-reason").textContent).not.toContain("provider_policy_revoked");
+  });
+
+  it("says why Save is off", async () => {
+    const fetch = vi.fn(async () => json(checkReply())); vi.stubGlobal("fetch", fetch);
+    renderPanel(settingsOf(raw()));
+    fireEvent.click(screen.getByRole("radio", { name: "Text: Your own server" }));
+    const blocker = () => screen.getByTestId("own-server-save-blocker");
+    expect(blocker()).toHaveTextContent("Enter the server address.");
+    fireEvent.change(screen.getByLabelText("Server address"), { target: { value: URL_HTTP } });
+    expect(blocker()).toHaveTextContent("Check this address before you save it.");
+    fireEvent.click(screen.getByRole("button", { name: "Check server" }));
+    await screen.findByTestId("own-server-check-result");
+    expect(blocker()).toHaveTextContent("Choose a model.");
   });
 
   it("switching text back to NEAR AI is one explicit save", async () => {
@@ -317,9 +376,16 @@ describe("Saved own server", () => {
   });
 
   it("nothing can be saved or checked from last-known settings or an unreadable block", () => {
-    renderPanel(settingsOf(raw(ownReady())), { stale: true });
+    const stale = renderPanel(settingsOf(raw(ownReady())), { stale: true });
     expect(screen.getByRole("button", { name: "Check server" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByTestId("own-server-stale")).toHaveTextContent("Showing last-known settings; changes wait");
+    stale.unmount();
+    renderPanel(settingsOf(raw(ownReady(), { configuration_status: "degraded" })));
+    expect(statusLine()).toHaveTextContent("Seraph can't read where its models run.");
+    expect(screen.queryByRole("button", { name: "Check server" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Test" })).toBeNull();
   });
 
   it("an unreadable own-server block is reported, not guessed", () => {

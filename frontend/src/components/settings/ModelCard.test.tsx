@@ -406,6 +406,7 @@ describe("Model card with text on your own server", () => {
 
   it.each([
     ["own_ready", ownRaw(), NEAR_ROUTE_BLOCKED],
+    // Fresh settings without a runtime route: the own-server slot status still decides.
     ["own_ready", ownRaw(), null],
     ["own_blocked", ownRaw({}, { active_inference_provider: null }), READY],
     ["own_blocked", ownRaw({ status: "blocked", reason_code: "own_server_address_changed", consent_current: false }), READY],
@@ -414,6 +415,23 @@ describe("Model card with text on your own server", () => {
     ["unreadable", raw({ top: { own_server: { status: "ready" } } }), READY],
   ] as Array<[string, Raw, ChatRouteReadiness | null]>)("%s", (expected, value, route) => {
     expect(modelCardState(settingsOf(value), route)).toBe(expected);
+  });
+
+  it("never turns green from last-known (stale) settings", () => {
+    expect(modelCardState(settingsOf(ownRaw()), null, false, true)).toBe("own_unknown");
+    expect(modelCardState(settingsOf(ownRaw()), READY, false, true)).toBe("own_unknown");
+    renderCard(settingsOf(ownRaw()), null, { stale: true, onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Can't check chat on your own server right now.");
+    expect(card()).not.toHaveTextContent("Chat is on.");
+    expect(card().getAttribute("data-state")).toBe("own_unknown");
+  });
+
+  it("a revoked egress policy says so in plain words, not as a code", () => {
+    renderCard(settingsOf(ownRaw({}, { egress_revoked: true })), READY, { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Chat is paused. It needs your OK for your own server.");
+    expect(card()).toHaveTextContent("Sending data to model providers is switched off (revoked). Allow it again for this slot in Settings → Model.");
+    const second = card().querySelector("[role=status]")?.parentElement?.textContent ?? "";
+    expect(second).not.toContain("provider_policy_revoked");
   });
 
   it("text back on NEAR uses the NEAR states again", () => {

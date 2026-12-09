@@ -1149,7 +1149,15 @@ export function honestOwnServerLabel(value: unknown, baseUrl: string | null | un
   if (!match || match[1] !== OWN_SERVER_SLOT_WORD[slot]) return null;
   const scheme = schemeOf(baseUrl);
   if (scheme === null || (match[2] === "over HTTPS") !== (scheme === "https")) return null;
+  // The label must name the host the base URL points at (IPv6 without brackets).
+  const host = ownServerUrlHost(baseUrl);
+  if (host === null || match[3].replace(/^\[|\]$/g, "").toLowerCase() !== host) return null;
   return value;
+}
+
+/** The host of a base URL, lower-case and without IPv6 brackets; null when it does not parse. */
+export function ownServerUrlHost(baseUrl: string | null | undefined): string | null {
+  try { return new URL(baseUrl ?? "").hostname.replace(/^\[|\]$/g, "").toLowerCase() || null; } catch { return null; }
 }
 
 /** A listed model id within the ADR-040 bound: 1-256 printable ASCII characters, no whitespace. */
@@ -1324,7 +1332,11 @@ const OWN_SERVER_CODE_TEXT: Record<string, string> = {
   own_server_address_set_too_large: "{Server} resolves to too many addresses. Use a name with fewer addresses in Settings → Model.",
   own_server_address_invalid: "{Server} resolved to an address Seraph could not read. Check the name in Settings → Model.",
   own_server_address_zone_id_forbidden: "{Server} resolved to an address with a zone id, which Seraph never uses. Use another address in Settings → Model.",
+  // The check reply itself.
+  own_server_check_unreadable: "Seraph couldn't read the reply to the check. This is not a server outage; try Check server again, or reload Settings → Model.",
   // Shared refusals.
+  provider_policy_revoked: "Sending data to model providers is switched off (revoked). Allow it again for this slot in Settings → Model.",
+  configuration_unreadable: "Seraph can't read its model settings, so nothing is sent. Reload Settings → Model and try again.",
   provider_policy_revision_changed: "Model settings changed somewhere else. Nothing was saved; look at the settings again and retry.",
   provider_policy_publication_unavailable: "Seraph could not save model settings right now. Nothing was changed; try again.",
 };

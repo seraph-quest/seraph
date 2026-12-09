@@ -23,13 +23,14 @@ export const settingsLinkClass = "text-[10px] underline text-retro-text/70 hover
 
 /** One row: a name, a plain status, at most one action, and optional content below. */
 export function SettingsRow({
-  label, status, detail, tone, action, children,
+  label, status, detail, tone, action, statusTestId, children,
 }: {
   label: string;
   status: string;
   detail?: ReactNode;
   tone: SettingsTone;
   action?: ReactNode;
+  statusTestId?: string;
   children?: ReactNode;
 }) {
   return (
@@ -39,7 +40,7 @@ export function SettingsRow({
           <span aria-hidden="true" data-tone={tone} className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="text-[10px] uppercase tracking-wider text-retro-text/60">{label}</div>
-            <div role="status" className="text-[11px] text-retro-text">{status}</div>
+            <div role="status" className="text-[11px] text-retro-text" data-testid={statusTestId}>{status}</div>
             {detail && (typeof detail === "string" ? <p className="text-[10px] text-retro-text/70">{detail}</p> : detail)}
           </div>
         </div>
@@ -93,17 +94,19 @@ export function SettingsFold({
  * reads; it is only folded away until the operator (or the card's primary
  * button) opens it.
  */
-export function SettingsDetails({ open, onToggle, label, summaryRef, children }: {
+export function SettingsDetails({ open, onToggle, label, summaryRef, testId, children }: {
   open: boolean;
   summaryRef?: Ref<HTMLElement>;
   onToggle: (open: boolean) => void;
   /** Accessible name, so seven "Details" in one tab stay distinguishable. */
   label?: string;
+  testId?: string;
   children: ReactNode;
 }) {
   return (
     <details
       open={open}
+      data-testid={testId}
       className="text-[10px]"
       // The browser can open it on its own (find in page); keep the state in step.
       onToggle={(event) => { if (event.currentTarget.open !== open) onToggle(event.currentTarget.open); }}
@@ -202,7 +205,7 @@ function namedAction(action: ReactNode, label: string): ReactNode {
  * status line, at most one button, and everything else under a closed Details.
  */
 export function AccountCard({
-  label, status, tone, detail, action, details, children,
+  label, status, tone, detail, action, details, body, statusTestId, detailsTestId, children,
 }: {
   label: string;
   status: string;
@@ -210,11 +213,49 @@ export function AccountCard({
   detail?: ReactNode;
   action?: ReactNode;
   details: CardDetails;
+  /** What the design keeps on top besides the status: a short list such as one row per workflow. */
+  body?: ReactNode;
+  statusTestId?: string;
+  detailsTestId?: string;
   children: ReactNode;
 }) {
   return (
-    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={namedAction(action, label)}>
-      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef}>{children}</SettingsDetails>
+    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={namedAction(action, label)} statusTestId={statusTestId}>
+      {body}
+      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef} testId={detailsTestId}>{children}</SettingsDetails>
     </SettingsRow>
   );
+}
+
+/**
+ * A card read failed after an earlier one succeeded: keep the last line seen,
+ * say so, and offer Try again (#1280, Automation cards).
+ */
+export const CARD_LAST_SEEN = "Seraph can't refresh this right now. This is the last state it saw.";
+
+/**
+ * One card's state, computed by a pure function from the panel's own reads.
+ * `action` is the one button's words: it either re-reads (`retry`) or opens
+ * Details on the control with the DOM id `reveal`. It never saves.
+ */
+export interface CardState<Kind extends string = string> {
+  kind: Kind;
+  status: string;
+  tone: SettingsTone;
+  detail?: string;
+  action?: string;
+  reveal?: string;
+  retry?: boolean;
+}
+
+export function markLastSeen<T extends CardState>(card: T): T {
+  return { ...card, tone: card.tone === "bad" ? "bad" : "warn", detail: CARD_LAST_SEEN, action: "Try again", reveal: undefined, retry: true };
+}
+
+/** The card's one button: Try again re-reads; any other only opens Details and steps aside. */
+export function cardButton(card: CardState, details: CardDetails, onRetry: () => void): ReactNode {
+  if (!card.action) return null;
+  if (card.retry) return <button type="button" className={settingsActionClass} onClick={onRetry}>{card.action}</button>;
+  if (details.open) return null;
+  return <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.reveal)}>{card.action}</button>;
 }

@@ -29,10 +29,11 @@ None yet.
   It was blocked on macOS (`platform_unsupported`). It now runs under a
   Seatbelt (`sandbox-exec`) profile with the same workspace rules as on
   Linux. Host files outside the workspace and the command runtime cannot be
-  read or listed (a command can still test whether a path it guesses exists,
-  such as a file in your home folder, but not read it), and commands cannot
-  list or inspect other processes. Commands have no network at all: no
-  internet, no connection to Seraph or other local services, and no servers.
+  read (a command can still see the top-level folder names and test whether a
+  path it guesses exists, such as a file in your home folder, but not read
+  it), and commands cannot list or inspect other processes. Commands have no IP network: no internet,
+  no connection to Seraph or other local services, and no servers (only Unix
+  sockets inside the workspace and the command's own folder work).
   Every process a command starts is stopped when it ends, even one that
   leaves its process group or keeps forking. Commands have no memory limit
   on macOS, and `/tmp` is not available (use `$TMPDIR`). `start_process` is

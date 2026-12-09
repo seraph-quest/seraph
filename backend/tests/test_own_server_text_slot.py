@@ -1006,6 +1006,8 @@ async def test_runtime_status_reports_the_own_server_chat_route(client, model_fa
     assert status["own_server_label"] == f"Your own server — text is sent unencrypted to {HOST}"
     assert status["api_base"] == BASE_URL and status["tee_hosting_label"] is None and status["tee_verified"] is False
     assert status["cost_label"] == "operator's own server, no charge"
+    from src.runtime_plugins.agent_turns import chat_runtime_status_text
+    assert chat_runtime_status_text(status) == f"Chat is using {MODEL} via your own server."
 
     mark_own_server_address_changed(read_own_server_endpoint())
     blocked_payload = (await client.get("/api/runtime/status")).json()

@@ -503,12 +503,21 @@ def own_server_chat_route_status(vlm_status: dict[str, object]) -> dict[str, obj
     inactive_label = "Your own server is not the active chat route yet — see Settings → Model."
     if reason is None and not active:
         reason = "own_server_route_inactive"
-    host = parse_base_url(setup.base_url).host if setup.base_url else ""
+    base_url = setup.base_url
+    try:
+        host = parse_base_url(base_url).host if base_url else ""
+    except Exception:
+        # A corrupt stored URL reports a blocked route, never a failed status.
+        host, base_url, reason, active = "", None, "own_server_base_url_required", False
     model = slot.model_id if slot is not None else ""
     model_label = model.split("/")[-1]
     turn_timeout = direct_chat_turn_timeout()
     turn_deadline = max(turn_timeout - 2.0, 0.1)
     window = min(float(slot.timeout_seconds), turn_deadline) if slot is not None else 0.0
+    if active and window < 1:
+        # The same floor ``prepare_own_server_call`` refuses below, so status
+        # never says ready while every turn would be refused.
+        reason, active = "own_server_deadline_insufficient", False
     reasons = [reason] if reason else []
     route_label = f"Your own server ({host})" if active else "blocked"
     return {
@@ -516,17 +525,18 @@ def own_server_chat_route_status(vlm_status: dict[str, object]) -> dict[str, obj
         "active_profile": profile_id if active else "",
         "configured_profile": profile_id,
         "provider": OWN_SERVER_PROVIDER_KIND if active else "none",
-        "provider_label": OWN_SERVER_PROVIDER_KIND if active else "none",
+        # Plain wording: the chat status line and cockpit show this label.
+        "provider_label": "your own server" if active else "none",
         "model": model if active else "",
         "configured_model": model,
         "model_label": model_label if active else "",
         "mode": "operator_server" if active else "blocked",
         "route_label": route_label,
         "summary_label": f"{route_label} · {model_label}" if active else "blocked · " + (
-            own_server_reason_label(reason, base_url=setup.base_url) or inactive_label),
-        "api_base": (setup.base_url or "") if active else "",
+            own_server_reason_label(reason, base_url=base_url) or inactive_label),
+        "api_base": (base_url or "") if active else "",
         "own_server_host": host,
-        "own_server_label": own_server_label(setup.base_url, "text"),
+        "own_server_label": own_server_label(base_url, "text"),
         "vlm_configured": bool(vlm_status.get("configured")),
         "active_provider_policy": "own_server_only",
         "chat_turn_cap": {
@@ -543,7 +553,7 @@ def own_server_chat_route_status(vlm_status: dict[str, object]) -> dict[str, obj
         "inference_readiness": {
             "status": "ready" if not reasons else "blocked",
             "reasons": reasons,
-            "reason_label": (own_server_reason_label(reason, base_url=setup.base_url) or inactive_label)
+            "reason_label": (own_server_reason_label(reason, base_url=base_url) or inactive_label)
                 if reason else None,
             "provider": OWN_SERVER_PROVIDER_KIND if active else None,
             "active_only": True,

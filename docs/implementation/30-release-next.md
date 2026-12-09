@@ -35,8 +35,8 @@ None yet.
   button saves anything or gives consent. When a later read fails, Calendar,
   Mail and Desktop turn amber and say they show the last state seen; when a
   read or action fails on GitHub, Forgejo or Moltbook, the card turns amber and
-  says it may be out of date. A card that is already red stays red and gets the
-  same note. A link to a card opens its Details.
+  says it may be out of date; on those three, a card that is already red stays
+  red and gets the same note. A link to a card opens its Details.
 
 ### Fixes
 

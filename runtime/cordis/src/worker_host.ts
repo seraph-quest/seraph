@@ -88,7 +88,8 @@ export class WorkerHost {
   /** The tree's end of the channel. A tree that fails while the worker lives is lost: the worker is told the
    * orderly way, by parent loss, and this process ends with `treeLost` once the worker has gone. */
   private serveTree(child: ChildProcess, tree: TreeServer): void {
-    const toWorker = child.stdio[TREE_FDS.toWorker] as Writable, fromWorker = child.stdio[TREE_FDS.fromWorker] as Readable;
+    const streams = child.stdio as unknown as readonly (Readable | Writable | null | undefined)[];
+    const toWorker = streams[TREE_FDS.toWorker] as Writable, fromWorker = streams[TREE_FDS.fromWorker] as Readable;
     // A worker that is already gone reports itself through `exit`.
     toWorker.on('error', () => {});
     fromWorker.on('error', () => {});

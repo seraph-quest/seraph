@@ -216,11 +216,20 @@ def _write_safe_pending_projection(payload: dict[str, Any]) -> None:
 
 
 def _git_env(home: Path) -> dict[str, str]:
+    # maintenance.auto=false: otherwise ``git commit`` starts the detached
+    # ``git maintenance run --auto``. Since git 2.55 (git commit 6e95b07e5fd8)
+    # that child owns the empty ``.git/objects/maintenance.lock`` until it
+    # finishes, after the commit has returned, so the receipt taken right after
+    # the commit could include the lock and a later one not. Seraph's own git
+    # calls already pass this setting (src/execution/repo_supervisor.py).
     return {
         **os.environ,
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(home / "gitconfig"),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "maintenance.auto",
+        "GIT_CONFIG_VALUE_0": "false",
     }
 
 

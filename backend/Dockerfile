@@ -43,4 +43,5 @@ COPY --from=cordis-build /usr/local/bin/node /usr/local/bin/node
 COPY --from=cordis-build /runtime/cordis /runtime/cordis
 ENV CORDIS_NODE_PATH=/usr/local/bin/node
 
-CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8003", "--reload"]
+# The managed entry (#1210). It refuses to be PID 1: run the container with an init (`init: true`, `--init`).
+CMD [".venv/bin/python", "-I", "-B", "managed_entry.py", "--host", "0.0.0.0", "--port", "8003"]

@@ -23,6 +23,7 @@ from src.runtime_plugins.worker_entry import (CONTROL_RESERVED, EXIT_CODES, INTE
                                               encode, validate_frame, worker_launch)
 from src.workspace.production import DuplicateWorkspaceOwnerError, runtime_workspace_owner
 from tests.support import worker_entry_1207 as harness
+from tests.support.processes import spawned  # noqa: F401 - fixture
 
 LINUX = sys.platform == "linux"
 ALL_INACTIVE = [{"provider": name, "state": "inactive", "reason_code": None} for name in PROVIDERS]
@@ -244,6 +245,13 @@ def test_frames_are_a_closed_method_set():
             validate_frame(bad, kind="request")
     with pytest.raises(ProtocolError):
         encode({**good, "kind": "response", "payload": {"state": "ready"}}, kind="response")
+    # #1210: a provider that failed after activation is reported; it does not make the hello invalid.
+    hello = {"state": "ready", "pid": 5, "workspace_lock": "held", "activation_order": [], "providers": [],
+             "mandatory_ready": False, "env_names": [],
+             "hardening": {"platform": "linux", "dumpable": 0, "parent_death_signal": 1, "parent_watch": ["stdin_eof"]}}
+    encode({**good, "kind": "response", "payload": hello}, kind="response")
+    with pytest.raises(ProtocolError):
+        encode({**good, "kind": "response", "payload": {**hello, "workspace_lock": "released"}}, kind="response")
 
 
 # ------------------------------------------------------------------ component: the spawned entry
@@ -368,6 +376,44 @@ def test_an_unrequested_sighup_while_the_parent_lives_is_an_orderly_hangup_with_
     assert record["workspace_lock"] == "released" and _lock_is_free(workspace)
 
 
+@pytest.mark.skipif(not LINUX, reason="/proc/<pid>/stat flags are Linux-only")
+def test_an_ending_parent_is_told_from_a_living_one(spawned):  # noqa: F811
+    """#1210: a killed Node supervisor is still the parent pid while its other threads end."""
+    from src.runtime_plugins.worker_entry import _linux_exiting
+    child = spawned.popen([sys.executable, "-c", "import signal; signal.pause()"])
+    assert _linux_exiting(child.pid) is False
+    child.kill()
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # ended, but not reaped: its pid still exists
+    assert _linux_exiting(child.pid) is True
+    child.wait()
+    assert _linux_exiting(child.pid) is True
+
+
+@pytest.mark.skipif(not LINUX, reason="PDEATHSIG is Linux-only")
+def test_parent_loss_is_named_while_another_thread_keeps_the_parent_pid(workspace):
+    """#1210: what a killed Node supervisor looks like until its last thread is gone, held still."""
+    orphan = harness.spawn_with_parent(workspace, test_holds_stdin=True)
+    try:
+        assert harness.read_response(orphan.stdout_r) is not None
+        orphan.end_parent_main_thread()
+        record = harness.read_exit(orphan.stderr_r)
+        assert orphan.parent.poll() is None  # its other thread still runs
+    finally:
+        orphan.close()
+    assert (record["exit"], record["reason_code"]) == ("parent_lost", "worker_parent_death_signal")
+    assert record["workspace_lock"] == "released" and _lock_is_free(workspace)
+
+
+def test_an_unreadable_parent_state_never_loses_the_hangup(monkeypatch):
+    from src.runtime_plugins.worker_entry import _linux_exiting
+
+    def denied(_path):
+        raise PermissionError("hidepid")
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    assert _linux_exiting(os.getpid()) is False
+
+
 def test_a_broken_stdout_stops_the_worker_as_parent_loss(workspace):
     worker = harness.spawn(workspace)
     worker.call("worker.hello")
@@ -476,8 +522,8 @@ def test_readiness_is_served_as_an_ordinary_request(workspace):
 
 def test_exit_code_table_is_fixed():
     assert dict(EXIT_CODES) == {"stopped": 0, "invocation_refused": 64, "protocol_violation": 65,
-                                "composition_refused": 66, "hardening_unavailable": 69, "internal_error": 70,
-                                "parent_lost": 71, "workspace_owner_busy": 73, "workspace_lock_unavailable": 74,
+                                "composition_refused": 66, "launch_record_invalid": 67, "hardening_unavailable": 69, "internal_error": 70,
+                                "parent_lost": 71, "listener_unavailable": 72, "workspace_owner_busy": 73, "workspace_lock_unavailable": 74,
                                 "hangup": 75, "mandatory_provider_failed": 78}
     # Only a stop the parent asked for (shutdown frame, SIGTERM, SIGINT) exits 0.
     assert [name for name, code in EXIT_CODES.items() if code == 0] == ["stopped"]

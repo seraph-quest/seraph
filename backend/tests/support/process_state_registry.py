@@ -136,6 +136,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.model_fabric.configuration:_openrouter_route_revoke_status": Entry("rebound", RESTORE),
     "src.native_tools.loader:_discovered_tools": Entry("rebound", RESTORE),
     "src.runtime_plugins.documents:_read_provider": Entry("rebound", RESTORE),
+    "src.runtime_plugins.managed_serving:_listener": Entry("rebound", RESTORE),
     "src.runtime_plugins.profiles:_booted": Entry("rebound", RESTORE),
     "src.scheduler.engine:_scheduler": Entry("rebound", RESTORE),
     "src.scheduler.engine:_scheduler_loop": Entry("rebound", RESTORE),

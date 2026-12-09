@@ -133,7 +133,11 @@ for fd in (stdin_r, stdout_w, stderr_w):
 if stdin_w >= 0:
     os.write(stdin_w, bytes.fromhex(sys.argv[6]))
 print(child.pid, flush=True)
-sys.stdin.read()
+if sys.stdin.readline() == "end-main-thread\n":
+    # Only the thread that started the worker ends; the process and its pid stay.
+    import ctypes, platform, threading
+    threading.Thread(target=sys.stdin.read).start()
+    ctypes.CDLL(None).syscall({"x86_64": 60, "aarch64": 93}[platform.machine()], 0)  # SYS_exit
 """
 
 
@@ -147,6 +151,10 @@ class Orphanable:
     stderr_r: int
     stdin_w: int | None
     nonce: str
+
+    def end_parent_main_thread(self) -> None:
+        self.parent.stdin.write(b"end-main-thread\n")
+        self.parent.stdin.flush()
 
     def kill_parent(self) -> None:
         self.parent.kill()

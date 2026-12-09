@@ -398,7 +398,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "model_fabric/audio_documentation.py",
-        289,
+        291,
         "metadata_get",
         "client.stream",
         "non_model_transport",

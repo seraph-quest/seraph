@@ -448,11 +448,11 @@ def _open_fenced_lock(workspace: ProductionWorkspace, *, exclusive: bool) -> int
         _assert_no_symlink_components(workspace.host_root, label="production workspace root")
         if lock_path.is_symlink():
             raise DuplicateWorkspaceOwnerError("workspace owner lock path is a symlink")
-        descriptor = os.open(
-            lock_path,
-            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        # Create first, then lock a second open: on a Docker Desktop bind mount a lock on the descriptor
+        # that created the file does not keep other processes out (#1210).
+        os.close(os.open(lock_path, flags | os.O_CREAT, 0o600))
+        descriptor = os.open(lock_path, flags)
     except DuplicateWorkspaceOwnerError:
         raise
     except OSError as exc:

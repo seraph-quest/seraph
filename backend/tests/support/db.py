@@ -43,6 +43,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 import src.db.engine as db_engine
+from tests.support.sqlite_floor import shadow_functions_newer_than_floor
 from tests.support.sync import LIVENESS_SECONDS, Signal
 
 # The engine ``src.db.engine`` built at import, for the session workspace.
@@ -184,7 +185,10 @@ async def create_test_database(path: Path, *, template_directory: Path) -> TestD
         # is missing.
         _template = await _build_template(template_directory)
     shutil.copyfile(_template.path, path)
-    return TestDatabase(engine=db_engine.create_database_engine(f"sqlite+aiosqlite:///{path}"), path=path)
+    database_engine = db_engine.create_database_engine(f"sqlite+aiosqlite:///{path}")
+    # Functions the image's older SQLite lacks fail here too (sqlite_floor.py).
+    shadow_functions_newer_than_floor(database_engine)
+    return TestDatabase(engine=database_engine, path=path)
 
 
 def remove_test_database(path: Path) -> None:

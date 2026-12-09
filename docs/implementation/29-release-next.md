@@ -126,6 +126,25 @@ rest of its changes.
   run. The launcher and the cockpit show the fix. Owner rows are not changed,
   and the retention jobs still delete expired data.
   See the [guide section](./12-current-app-guide.md#management-only-start-1210).
+- **A small Node process now starts and supervises the backend**
+  ([#1210](https://github.com/seraph-quest/seraph/issues/1210)). This applies to
+  `local up`, `host up|run` and both Compose files. Commands are unchanged.
+  - The Node process sees only `LANG` and `TZ`; on Linux the backend's own
+    environment can no longer be read by your other processes.
+  - **Development: your shell's variables no longer reach the backend.** Put every
+    setting Seraph should see, such as a proxy address, in `.env.dev`. The guide
+    lists the few names that still pass.
+  - Development now holds the workspace lock that production already held. A second
+    backend on the same workspace is refused.
+  - The development container no longer reloads on code changes. Run
+    `./manage.sh -e dev restart backend-dev`.
+  - Rebuild the Docker images. If you run the image without our Compose files,
+    start it with an init (`docker run --init`).
+  - `docker stop` now gives the backend up to 90 seconds to finish saving.
+  - The `headless` profile no longer loads the cockpit and screen-observer plugins
+    in the Cordis process.
+
+  See the [guide section](./12-current-app-guide.md#managed-entry-1210).
 - **GitHub and Forgejo consents no longer expire, and must be given once more**
   ([#1400](https://github.com/seraph-quest/seraph/issues/1400)). A consent given
   before this release had a time limit, so it is not extended silently: give it
@@ -186,6 +205,11 @@ rest of its changes.
 
 ## Fixes
 
+- **The Docker backend no longer fails audio documentary cleanup at start.** The
+  image's SQLite (3.40.1) has no `octet_length` function, so the cleanup logged
+  a traceback at every start and the audio credential read from the vault
+  failed. Both now count bytes with an expression SQLite 3.40.1 supports, with
+  the same results. Backend tests now refuse SQL functions newer than 3.40.1.
 - **A chat message sent twice at the same moment is answered once**
   ([#1137](https://github.com/seraph-quest/seraph/issues/1137)). On the Cordis
   loop, a duplicate could take the message from the original request, so neither

@@ -18,13 +18,16 @@ services:
       # Resolved relative to this Compose file (verified with `docker compose config`).
       additional_contexts:
         cordis: ./runtime/cordis
+    # An init reaps orphans and passes SIGTERM on; the managed entry refuses to be PID 1 (#1210).
+    init: true
+    # As long as systemd's usual default for the native host. Docker's own default can kill a start or stop that is still saving.
+    stop_grace_period: 90s
     command:
       - sh
       - -c
       - >-
         python production_preflight.py --format json &&
-        exec uv run uvicorn src.app:create_app --factory --host 0.0.0.0
-        --port 8003 --workers 1 --no-server-header
+        exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003
     volumes:
       - ${BACKEND_DATA_PATH_PROD:-./docker-data/prod/backend/data}:/app/data
       # Managed descriptor; retained outside backup/restore root snapshots.

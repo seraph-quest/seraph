@@ -580,18 +580,15 @@ runs the #1024 `ProviderWorker` as a passive stdio-framed child:
 Component tests cover lock ownership, the second-worker refusal (exit 73),
 mandatory-first abort (exit 78), closed-env refusals (exit 64) and clean
 shutdown on parent loss (exit 71). The `/proc` unreadability test runs only on
-Linux. Partial because no managed entry spawns it yet: `manage.sh`, compose and
-the uvicorn lifespan are unchanged, the Node `python-provider-host` plugin is
-readiness-only since #1208 (spawning the worker is #1210), and there are no host
-receipts yet.
+Linux. The managed entry (#1210, below) spawns it in serving mode. Partial because
+the application's lifespan still starts its services (#1211).
 
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
 
 **Management-only start without the Cordis runtime** from
 [#1210](https://github.com/seraph-quest/seraph/issues/1210) (A3.3 slice 7 of
-[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**: the
-first slice of that issue. When the launcher's own check finds no reviewed Node
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Shipped**. When the launcher's own check finds no reviewed Node
 or no built `runtime/cordis` package, `./manage.sh -e dev local up` and
 `./manage.sh -e prod host up|run` start the backend management-only. Sign-in,
 status, composition repair, consent withdrawal, settings and the vault work with
@@ -601,11 +598,23 @@ scheduled job (except retention), dispatch, adapter or Cordis child starts. This
 includes domains rolled back to the legacy owner: they run again at the next full
 start. The launcher, `local status`/`host status`, `/api/runtime/status`
 (`management_only`) and a cockpit banner that cannot be dismissed name the reason
-and the fix. Partial because the Node bootstrap entry that spawns the Python
-worker, its scrubbed `process.env` allowlist, its PID 1 and signal handling, the
-Docker entry, the profile-scoped child composition and the Linux host receipts
-are not built. See the
+and the fix. See the
 [guide section](./12-current-app-guide.md#management-only-start-1210).
+
+**Managed Node entry** from the same issue
+([#1210](https://github.com/seraph-quest/seraph/issues/1210), design §7 phase 2) is
+**Partial**. `manage.sh` (local and native host) and both Compose files start a small
+Node supervisor whose environment is only `LANG` and `TZ`. It starts exactly one
+hardened Python worker, which gets its environment through a pipe Node never reads,
+holds the workspace owner lease in every environment and serves the application.
+SIGTERM and SIGINT stop it in order, whatever it leaves in its process group is
+killed, and a killed supervisor leaves no worker and no lease behind. The Cordis
+child composes only the bundles of the booted profile. Tests start the real backend
+this way and, on Linux, run the real `manage.sh -e prod host` lifecycle in a
+temporary install with no inference configured. Both Compose backends were started,
+stopped and restarted once by hand on Docker Desktop. Partial because no long-running install has used it yet, and the Cordis
+child and the lifespan's services still start from Python (#1211). See the
+[guide section](./12-current-app-guide.md#managed-entry-1210).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
@@ -650,18 +659,15 @@ and socket admitted before it, and only then moves the row; the wait ends on
 completion, the operator's request going away or shutdown, never a timer, and
 an abort leaves the row unchanged
 ([#1353](https://github.com/seraph-quest/seraph/issues/1353)). Partial because:
-- uvicorn still constructs `create_app` and runs its lifespan; nothing spawns
-  the passive worker from Node, and the `python-host` plugin only reports
-  readiness (the Node entry is #1210, the pure factory #1211);
+- the worker still constructs `create_app` and runs its lifespan, and the
+  `python-host` plugin only reports readiness: the managed supervisor (#1210)
+  starts the worker, not the plugin (the pure factory is #1211);
 - automatic interface cutover is not built; its #1210 management-only fallback
   now covers a runtime that is missing at start, not a child lost later;
 - the lifespan still starts the home projection and loads the profile settings
   whatever bundles the profile selects;
 - a lost Cordis child (with no gate refresh) closes an idle open WebSocket
-  only at its next client message: there is no child-exit signal into the gate;
-- the Cordis plugin set is still the one fixed `profile.json`, so `headless`
-  still composes the interface plugins in the child (only their routes stay
-  inactive).
+  only at its next client message: there is no child-exit signal into the gate.
 
 See the
 [guide section](./12-current-app-guide.md#interface-domains-1208).
@@ -773,10 +779,8 @@ The screen retention job (it only deletes existing data) and the lifespan's
 policy-mode loading (skipping it would widen policy to the defaults) are owned
 but deliberately not gated. The Gmail and Calendar watchers (governed mail
 watches and `calendar_scan`) are by design not adapters of `seraph.channels.v1`:
-the mail and calendar capability seams admit them. The Cordis plugin set is still
-the one fixed `profile.json`, so `headless` still composes the observer plugin in
-the child (only its adapters stay inactive); profile-scoped composition is part of
-#1210.
+the mail and calendar capability seams admit them. Under `headless` the Cordis
+child does not compose the observer plugin (#1210).
 
 See the
 [guide section](./12-current-app-guide.md#optional-adapter-interfaces-1209).

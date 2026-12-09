@@ -433,6 +433,20 @@ def _batches(items, *, max_batch: int, max_tokens: int):
 # ── Projection ──────────────────────────────────────────────────────────
 
 
+def _reason(provider: str | None, suffix: str) -> str:
+    """The reason code of ``suffix`` for the run's provider: ``own_server_*``
+    for the operator's own server, NEAR's ``near_tee_*`` codes unchanged."""
+    return ("own_server_" if provider == "own_server" else "near_tee_") + suffix
+
+
+def own_server_reason(code: str | None) -> str | None:
+    """An index or job reason as an own-server run reports it: shared index
+    bookkeeping codes (``near_tee_index_stale`` …) name the own server."""
+    if isinstance(code, str) and code.startswith("near_tee_"):
+        return "own_server_" + code.removeprefix("near_tee_")
+    return code
+
+
 def _embedding_provider(configured) -> str:
     from src.model_fabric.configuration import OWN_SERVER_PROVIDER_KIND, slot_provider
     return "own_server" if (configured.status == "ready"
@@ -507,13 +521,19 @@ async def reindex_status() -> dict[str, Any]:
     entry = state["namespaces"].get(metadata.namespace) if metadata else None
     complete = isinstance(entry, dict) and entry.get("status") == "complete"
     semantic = complete and reason is None
+    index_reason = None if complete else (entry or {}).get("reason_code") if isinstance(entry, dict) else None
+    if provider == "own_server":
+        # ADR-040: nothing an own-server operator reads names NEAR.
+        index_reason, reason = own_server_reason(index_reason), own_server_reason(reason)
+        if job is not None:
+            job = {**job, "reason_code": own_server_reason(job.get("reason_code"))}
     return {"schema_version": "seraph.near.tee.embedding.reindex.status.v1",
         "slot_configured": slot is not None, "slot_reason_code": reason,
         "namespace": metadata.namespace if metadata else None,
         "provider": provider, "model": metadata.model if metadata else (slot.model_id if slot else None),
         "measured_dimension": metadata.dimension if metadata else None,
         "index_complete": complete, "recall_mode": "semantic" if semantic else "lexical",
-        "index_reason_code": None if complete else (entry or {}).get("reason_code") if isinstance(entry, dict) else None,
+        "index_reason_code": index_reason,
         "notice": None if semantic else OWN_SERVER_LEXICAL_NOTICE if provider == "own_server" else LEXICAL_NOTICE,
         "job": job, "max_items": MAX_REINDEX_ITEMS, "automatic": False, "destination": destination}
 
@@ -530,14 +550,15 @@ async def _retire_interrupted(job_id: str | None) -> None:
     if not job or job.get("status") in _TERMINAL:
         return
     lease = job.get("lease") or {}
+    provider = (job.get("inputs") or {}).get("provider") if isinstance(job.get("inputs"), dict) else None
     try:
         await durable_job_repository.cancel_job(job_id, owner=lease.get("owner"),
             fencing_token=lease.get("fencing_token"), expected_revision=job.get("revision"),
-            reason="near_tee_reindex_interrupted", result={"memory_status": "derived_index_only"},
+            reason=_reason(provider, "reindex_interrupted"), result={"memory_status": "derived_index_only"},
             result_summary="Interrupted run closed before a new run")
     except Exception:
-        logger.warning("could not close interrupted NEAR re-index job", exc_info=True)
-        raise ReindexRefused(409, "near_tee_reindex_interrupted_job_unclosed") from None
+        logger.warning("could not close an interrupted re-index job", exc_info=True)
+        raise ReindexRefused(409, _reason(provider, "reindex_interrupted_job_unclosed")) from None
 
 
 async def start_reindex(principal, request: ReindexStartRequest) -> dict[str, Any]:
@@ -623,7 +644,7 @@ async def _start_own_server_reindex(principal, request: ReindexStartRequest, con
     if metadata is None:
         raise ReindexRefused(409, "own_server_embedding_test_required")
     if any(runner.task is not None and not runner.task.done() for runner in _runners.values()):
-        raise ReindexRefused(409, "near_tee_reindex_already_running")
+        raise ReindexRefused(409, "own_server_reindex_already_running")
     await _retire_interrupted(read_index_state().get("last_job_id"))
     profile = own_server_profile_for_slot("embedding", slot, configured.own_server, own_server_endpoint_for(configured))
     owner = principal.principal_id
@@ -671,7 +692,12 @@ async def cancel_reindex(request: ReindexCancelRequest) -> dict[str, Any]:
         return await reindex_status()
     job = await durable_job_repository.get_job(request.job_id)
     if not job or job.get("job_kind") != JOB_KIND:
-        raise ReindexRefused(404, "near_tee_reindex_job_not_found")
+        from src.model_fabric.configuration import read_model_fabric_configuration
+        try:
+            provider = _embedding_provider(read_model_fabric_configuration())
+        except Exception:
+            provider = "near_tee"
+        raise ReindexRefused(404, _reason(provider, "reindex_job_not_found"))
     await _retire_interrupted(request.job_id)
     return await reindex_status()
 
@@ -796,7 +822,7 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
         progress["covered_items"] = len(covered)
         if over_cap:
             # More canonical memories than one run may cover: never complete.
-            _update_namespace(metadata, status="incomplete", job_id=job_id, reason_code="near_tee_reindex_over_cap",
+            _update_namespace(metadata, status="incomplete", job_id=job_id, reason_code=_reason(plan.get("provider"), "reindex_over_cap"),
                 remaining_items=max(remaining, 0))
         elif remaining == 0:
             # Oversize memories (over the slot's input bound) are never
@@ -806,16 +832,16 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
                 completed_at=datetime.now(timezone.utc).isoformat())
         else:
             _update_namespace(metadata, status="incomplete", job_id=job_id, remaining_items=max(remaining, 0),
-                reason_code="near_tee_reindex_items_remaining", oversize_items=progress["oversize_items"])
+                reason_code=_reason(plan.get("provider"), "reindex_items_remaining"), oversize_items=progress["oversize_items"])
         await _finish(job_id, owner, fence, "succeeded", summary=f"Indexed {progress['indexed_items']} memories",
             result={**result, **progress, "remaining_items": max(remaining, 0)})
     except Exception:
-        logger.exception("NEAR re-index run failed")
+        logger.exception("re-index run failed")
         try:
-            await _finish(job_id, owner, fence, "blocked", reason="near_tee_reindex_failed",
+            await _finish(job_id, owner, fence, "blocked", reason=_reason(plan.get("provider"), "reindex_failed"),
                 summary="Re-index failed; start another run to resume", result={**result, **progress})
         except Exception:
-            logger.exception("could not record NEAR re-index failure")
+            logger.exception("could not record the re-index failure")
     finally:
         _runners.pop(job_id, None)
 

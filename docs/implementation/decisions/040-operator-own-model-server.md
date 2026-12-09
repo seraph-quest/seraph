@@ -350,6 +350,11 @@ enforcement coverage record) are updated in the same change.
   and the vision structured-output check's outcome, each bound to the slot's
   profile hash, endpoint revision and model. They never expire by age. A
   restored workspace has none, so the embedding slot asks for its Test again.
+  Only a passing embedding Test replaces the stored one: a later Test that
+  fails (server down, timeout, a bad answer) keeps the last pass, so memory
+  search stays on in the same namespace. A structured-output check counts as
+  failing only when the server's parsed answer does not follow the schema; a
+  contact or transport failure leaves the mode as it was.
 - The embedding slot is blocked with `own_server_embedding_test_required`
   until a passing Test exists for its current binding. The consent gate and
   the Test gate are separate: the Test itself only needs consent.
@@ -366,7 +371,9 @@ enforcement coverage record) are updated in the same change.
   refused with `own_server_memory_egress_destination_required`, a stale one
   with `own_server_memory_egress_destination_changed`. The destination is
   recorded in the job's declared authority (`own_server_embedding_egress`).
-  The NEAR path is unchanged.
+  An own-server run reports its own reasons (`own_server_reindex_*`,
+  `own_server_index_*`) and nothing it shows names NEAR; NEAR's codes are
+  unchanged. The NEAR path is unchanged.
 - Screen analysis keeps one choice, "the vision slot": a stored `near_tee` or
   `own_server` both analyse on the vision slot, and the route follows the
   slot's provider. With no passing structured-output check of the exact

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ownServerCodeText } from "../../lib/modelFabric";
+import { OWN_SERVER_WORDED_CODES, ownServerCodeText } from "../../lib/modelFabric";
 import type { OwnServerEmbeddingIndexStatus, OwnServerSlotStatus } from "../../lib/modelFabric";
 import { postOwnServerReindexCancel, postOwnServerReindexStart } from "../../lib/ownServerActions";
 import { settingsActionClass, settingsLinkClass } from "./settingsLayout";
@@ -14,7 +14,15 @@ import { settingsActionClass, settingsLinkClass } from "./settingsLayout";
  */
 
 const inputClass = "min-w-0 border border-retro-text/20 bg-retro-bg px-1 py-0.5 text-[10px] text-retro-text disabled:opacity-40";
-const TEST_CODES = new Set(["own_server_embedding_test_required", "own_server_embedding_dimension_mismatch"]);
+const TEST_CODES = new Set(["own_server_embedding_test_required"]);
+/** A stop the panel has no wording for: never the raw code (which could name another provider). */
+const REINDEX_FALLBACK = "The re-index stopped. Start it again to resume.";
+/** Request failures, worded for a re-index (the slot-wide wording offers NEAR AI, which does not fit here). */
+const REINDEX_STOPS: Record<string, string> = {
+  own_server_unreachable: "{server} did not answer, so the re-index stopped. Start it again when the server is running.",
+  own_server_transport_failed: "{server} did not answer, so the re-index stopped. Start it again when the server is running.",
+  own_server_timeout: "{server} did not answer in time, so the re-index stopped. Start it again to resume.",
+};
 
 function readable(value: string | null | undefined): string { return (value ?? "").replace(/_/g, " "); }
 
@@ -87,9 +95,11 @@ export function OwnServerEmbeddingIndex({ index, slot, revision, disabled, runs,
   }
 
   const semantic = index?.recall_mode === "semantic" && index.index_complete;
-  const jobReason = job?.reason_code
-    ? (job.reason_code.startsWith("own_server_") ? ownServerCodeText(job.reason_code, host) : readable(job.reason_code))
-    : null;
+  const server = host ? `Your own server at ${host}` : "Your own server";
+  const jobReason = !job?.reason_code ? null
+    : REINDEX_STOPS[job.reason_code] ? REINDEX_STOPS[job.reason_code].replace("{server}", server)
+    : OWN_SERVER_WORDED_CODES.includes(job.reason_code) || job.reason_code.startsWith("own_server_")
+      ? ownServerCodeText(job.reason_code, host) : REINDEX_FALLBACK;
 
   return (
     <div className="flex flex-col gap-1 border-t border-retro-text/10 pt-2" data-testid="own-server-reindex" aria-label="Memory re-index on your own server" role="group">

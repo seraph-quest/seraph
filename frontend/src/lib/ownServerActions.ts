@@ -108,9 +108,15 @@ const REINDEX_WAIT_SECONDS = 30;
 const REINDEX_PATH = "/api/settings/model-fabric/near-tee/embedding-reindex";
 
 /** An idempotency key for one start click. */
-function requestUuid(): string {
+export function requestUuid(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
-  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`;
+  // A canonical RFC 4122 version 4 UUID from the platform's secure random source.
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export interface OwnServerReindexStart {

@@ -1199,11 +1199,11 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
         from src.observer.screen_analysis_settings import selectable_screen_analysis_providers
         if body.provider == "near_tee" and body.provider not in selectable_screen_analysis_providers():
             raise HTTPException(status_code=422, detail={"code": "near_tee_vision_slot_required",
-                "message": "Configure and consent to the NEAR TEE vision slot in model settings first."})
+                "message": "Set up the vision slot (screenshots) in Settings → Model and allow it first."})
         if body.provider == "own_server" and body.provider not in selectable_screen_analysis_providers():
             # ADR-040: the screenshots slot on the operator's own server.
             raise HTTPException(status_code=422, detail={"code": "own_server_vision_slot_required",
-                "message": "Set screenshots to your own server and confirm it in Settings → Model first."})
+                "message": "Set up the vision slot (screenshots) in Settings → Model and allow it first."})
         if body.provider in _VALID_SCREEN_ANALYSIS_PROVIDERS and body.provider not in selectable_screen_analysis_providers():
             raise HTTPException(status_code=422, detail={"code": OPENROUTER_RETIRED_REASON,
                 "message": "OpenRouter is retired (ADR-035); no cloud screenshot provider can be selected."})

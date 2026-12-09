@@ -62,9 +62,7 @@ const SLOT_BACK_TO_NEAR: Record<OwnServerSlotName, string> = {
   embedding: "Memory search goes back to NEAR AI. Vectors from your own server are never mixed with NEAR's; memory search matches words, not meaning, until a NEAR index is complete.",
 };
 /** Reasons that only a passing embedding Test clears; Test is offered while one of them is the slot's reason. */
-export const OWN_SERVER_EMBEDDING_TEST_CODES: ReadonlySet<string> = new Set([
-  "own_server_embedding_test_required", "own_server_embedding_dimension_mismatch",
-]);
+export const OWN_SERVER_EMBEDDING_TEST_CODES: ReadonlySet<string> = new Set(["own_server_embedding_test_required"]);
 const inputClass = "min-w-0 border border-retro-text/20 bg-retro-bg px-1 py-0.5 text-[10px] text-retro-text disabled:opacity-40";
 export const OWN_SERVER_TIMEOUT_NOTE = "Up to 600 seconds. While a slow model loads, it holds Seraph's one shared inference slot, so every other request, NEAR chat included, waits behind it. Use Test to load the model before you rely on it.";
 export const OWN_SERVER_ADDRESS_NOTE = "Only a server on this computer, your local network or Tailscale. If this computer moves between networks, use https or a Tailscale name: a private address can belong to another machine on another network.";
@@ -508,7 +506,7 @@ function OwnServerSlotEditor({
     || model !== savedSlot.model_id || fields.maxInput !== savedSlot.max_input_tokens
     || (!embedding && fields.maxOutput !== savedSlot.max_output_tokens) || fields.timeout !== savedSlot.timeout_seconds
     || (!embedding && (fields.temperature ?? null) !== savedSlot.temperature)
-    || (embedding && fields.batch !== savedSlot.max_batch_size)
+    || (embedding && fields.batch !== (savedSlot.max_batch_size ?? OWN_SERVER_LIMITS.defaultBatchSize))
     || addressChanges || Boolean(keyDraft.trim()) || revoked || checkRevisionChanged;
   const ackKey = JSON.stringify([revision, savedSlot?.consent_current ?? null, savedProvider, url, keyDraft, model, maxInput,
     maxOutput, timeout, temperature, batch, checkRevision, label, runs]);

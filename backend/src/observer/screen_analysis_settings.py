@@ -36,8 +36,10 @@ RETIRED_SCREEN_ANALYSIS_PROVIDERS = {"openrouter"}
 def selectable_screen_analysis_providers() -> set[str]:
     from src.model_fabric.retirement import openrouter_retired
     selectable = {""} if openrouter_retired() else set(VALID_SCREEN_ANALYSIS_PROVIDERS)
-    if (route := vision_slot_route()) is not None:
-        selectable.add(route[0])
+    if vision_slot_route() is not None:
+        # Either stored value means "the vision slot"; the route follows the
+        # slot's provider (NEAR TEE or, ADR-040, the operator's own server).
+        selectable |= SLOT_SCREEN_ANALYSIS_PROVIDERS
     return selectable
 
 

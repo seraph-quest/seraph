@@ -4326,9 +4326,10 @@ label ("Your own server — screenshots are sent …" / "… memory text is sent
 …", unencrypted for `http`, over HTTPS for `https`). Each slot has its own
 consent.
 
-- **Screenshots.** To analyse screenshots there, choose the vision slot under
-  Screenshot analysis (`PUT /api/settings/screen-analysis` with `provider:
-  "own_server"`; a stored `near_tee` choice also follows the slot to your
+- **Screenshots.** To analyse screenshots there, choose **Vision slot
+  (Settings → Model)** under Screenshot analysis (`PUT
+  /api/settings/screen-analysis` with `provider: "near_tee"` or
+  `"own_server"`; both mean the vision slot, which follows the slot to your
   server). **Test** sends one tiny fixed image. **Check structured output**
   sends one fixed request asking for an answer in a JSON schema: if your
   server follows it, screenshot analysis asks for that schema; if not, or
@@ -4339,7 +4340,8 @@ consent.
   search first") until **Test** embeds one fixed sentence and records the
   size of the vectors your server returns. That result is kept until the
   model, the server's endpoint revision or the slot settings change; it never
-  expires by age. Memory search then uses a new index that belongs to that
+  expires by age, and a later Test that fails (for example while the server
+  is down) does not undo it. Memory search then uses a new index that belongs to that
   server, model and vector size; it never searches vectors from NEAR or from
   another server or model. Until the index is complete, recall matches words,
   not meaning. Under **Memory re-index**, tick the box that names your server
@@ -4472,7 +4474,7 @@ Status: **Partial** until live operator use; disabled by default. In
    **Run prompt-JSON check**. The reasoning hint shows what a 4096-token
    maximum output costs at the receipt's catalog prices.
 
-Then choose **NEAR TEE vision slot** as the screen-analysis provider (choosing
+Then choose **Vision slot (Settings → Model)** as the screen-analysis provider (choosing
 "off" keeps background analysis off while the slot stays configured). The vision
 timeout is capped at the background job budget minus the billing window and a
 10 s margin (94 s by default). When NEAR starts listing structured outputs, a

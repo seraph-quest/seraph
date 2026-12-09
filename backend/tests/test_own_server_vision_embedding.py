@@ -445,3 +445,131 @@ async def test_screenshots_on_own_server_use_json_schema_only_after_a_passing_ch
     assert rows and all(row["actual_cost_microusd"] == 0 for row in rows if row["state"] == "settled")
     assert snapshot["unpriced_requests"] == 0 and isolated_broker._active_operation_id is None
     assert {request.url.host for request in server.requests} == {ADDRESS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_a_failed_test_never_undoes_the_last_pass(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch, isolated_broker):
+    """ADR-040: a Test is needed again only when the endpoint revision, model or
+    profile changes. A later Test that cannot reach the server keeps the last
+    passing embedding Test (memory search stays on, same namespace) and the
+    vision structured-output mode; only a parsed answer that does not follow
+    the schema switches screenshots back to prompt JSON."""
+    from src.approval.runtime import reset_runtime_context
+    from src.memory.embedder import embedding_metadata
+
+    server = SlotServer()
+    monkeypatch.setattr("tests.test_own_server_text_slot.OwnServer", lambda: server)
+    server, operator, payload = await _ready(client, monkeypatch)
+    await _add_slots(client, payload, embedding=True, vision=True)
+    assert (await _test(client, "embedding", "embedding"))["outcome"] == "passed"
+    assert (await _test(client, "vision", "structured_output"))["outcome"] == "passed"
+    tokens = _bind(operator)
+    try:
+        before = await asyncio.to_thread(embedding_metadata)
+    finally:
+        reset_runtime_context(tokens)
+    assert before is not None
+
+    # (a) Server down: the embedding Test fails, the slot stays ready.
+    server.mode = "down"
+    failed = await _test(client, "embedding", "embedding")
+    assert failed["outcome"] != "passed" and failed["own_server_test"]["dimension"] is None
+    # (b) Server down: the structured-output check fails by contact, not by schema.
+    contact = await _test(client, "vision", "structured_output")
+    assert contact["outcome"] != "passed" and contact["own_server_test"]["structured_mode"] == "json_schema"
+    server.mode = "ok"
+    slots = (await client.get("/api/settings/model-fabric")).json()["own_server"]["slots"]
+    assert slots["embedding"]["status"] == "ready" and slots["embedding"]["test"]["dimension"] == DIMENSION
+    assert slots["embedding"]["test_required"] is False
+    assert slots["vision"]["structured_output"]["mode"] == "json_schema"
+    tokens = _bind(operator)
+    try:
+        assert await asyncio.to_thread(embedding_metadata) == before
+    finally:
+        reset_runtime_context(tokens)
+
+    # A parsed answer that does not follow the schema is a failing check.
+    server.structured_ok = False
+    mismatch = await _test(client, "vision", "structured_output")
+    assert mismatch["outcome"] != "passed" and mismatch["own_server_test"]["structured_mode"] == "prompt_json"
+    slots = (await client.get("/api/settings/model-fabric")).json()["own_server"]["slots"]
+    assert slots["vision"]["structured_output"]["mode"] == "prompt_json"
+    assert slots["embedding"]["status"] == "ready"
+
+
+_NEAR_WORDING = __import__("re").compile(r"NEAR|near[ _]tee")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_own_server_reindex_never_names_near(client, model_fabric_workspace, keyless_openrouter, monkeypatch,
+        isolated_broker):
+    """Start, progress, cancel and failure of an own-server re-index: every
+    reason, notice and label the operator reads names the own server."""
+    from src.memory.near_embedding_reindex import wait_for_reindex
+
+    server = SlotServer()
+    monkeypatch.setattr("tests.test_own_server_text_slot.OwnServer", lambda: server)
+    server, _operator, payload = await _ready(client, monkeypatch)
+    payload = await _add_slots(client, payload)
+    revision = payload["egress_revision"]
+    texts = []
+
+    def seen(response):
+        body = response.json()
+        if isinstance(body, dict):
+            body = {key: value for key, value in body.items() if key != "schema_version"}
+        texts.append(json.dumps(body))
+        return response
+
+    # Before the Test: the refusal and the status name the own server.
+    seen(await client.get("/api/settings/model-fabric/near-tee/embedding-reindex"))
+    seen(await _start(client, revision, None))
+    assert (await _test(client, "embedding", "embedding"))["outcome"] == "passed"
+    await _seed_memories(3)
+    status = seen(await client.get("/api/settings/model-fabric/near-tee/embedding-reindex")).json()
+    destination = status["destination"]["id"]
+    seen(await _start(client, revision, destination, acknowledged=False))
+    seen(await _start(client, revision, "own_server:elsewhere:1:r1"))
+
+    # Progress: a partial run, then its status.
+    started = seen(await _start(client, revision, destination, max_items=2))
+    await wait_for_reindex(started.json()["job"]["job_id"])
+    progress = seen(await client.get("/api/settings/model-fabric/near-tee/embedding-reindex")).json()
+    assert progress["index_reason_code"] == "own_server_reindex_items_remaining"
+
+    # Cancel: an unknown job, then a finished one.
+    unknown = seen(await client.post("/api/settings/model-fabric/near-tee/embedding-reindex/cancel",
+        json={"job_id": "near-reindex:" + "0" * 40}))
+    assert unknown.status_code == 404 and unknown.json()["detail"] == "own_server_reindex_job_not_found"
+    seen(await client.post("/api/settings/model-fabric/near-tee/embedding-reindex/cancel",
+        json={"job_id": started.json()["job"]["job_id"]}))
+
+    # Failure: the server is down during the run.
+    server.mode = "down"
+    failing = seen(await _start(client, revision, destination))
+    await wait_for_reindex(failing.json()["job"]["job_id"])
+    failed = seen(await client.get("/api/settings/model-fabric/near-tee/embedding-reindex")).json()
+    assert failed["job"]["status"] == "blocked" and failed["job"]["reason_code"] == "own_server_unreachable"
+    server.mode = "ok"
+    seen(await client.get("/api/settings/model-fabric"))
+
+    for text in texts:
+        body = json.loads(text)
+        if isinstance(body, dict) and "near_tee" in body and "own_server" in body:
+            # The full settings payload carries NEAR's own section and the
+            # other slots' providers; the re-index part is what this operator
+            # reads for the re-index.
+            text = json.dumps(body["own_server"]["embedding_index"])
+        assert not _NEAR_WORDING.search(text), text
+
+    from src.model_fabric.retirement import own_server_reason_label
+    for code in ("own_server_reindex_items_remaining", "own_server_reindex_job_not_found",
+            "own_server_reindex_failed", "own_server_reindex_interrupted", "own_server_index_stale",
+            "own_server_index_changed_during_run", "own_server_reindex_already_running",
+            "own_server_memory_egress_acknowledgement_required", "own_server_memory_egress_destination_required",
+            "own_server_memory_egress_destination_changed"):
+        label = own_server_reason_label(code, base_url=BASE_URL)
+        assert label and not _NEAR_WORDING.search(label), (code, label)

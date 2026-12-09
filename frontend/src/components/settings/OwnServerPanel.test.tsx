@@ -714,6 +714,34 @@ describe("Memory re-index on your own server (PR 4)", () => {
     expect(screen.getByTestId("own-server-reindex-blocker")).toHaveTextContent("Seraph can't say where memory text would go");
   });
 
+  it.each([
+    ["running", { ...runningJob }],
+    ["blocked", { ...runningJob, status: "blocked", live: false, reason_code: "own_server_unreachable" }],
+    ["cancelled", { ...runningJob, status: "cancelled", live: false, reason_code: "operator_cancelled" }],
+    ["succeeded", { ...runningJob, status: "succeeded", live: false, reason_code: null }],
+    ["failed", { ...runningJob, status: "blocked", live: false, reason_code: "own_server_reindex_failed" }],
+    ["interrupted", { ...runningJob, status: "cancelled", live: false, reason_code: "own_server_reindex_interrupted" }],
+    // A code the panel has no wording for is never shown raw.
+    ["unworded", { ...runningJob, status: "blocked", live: false, reason_code: "near_tee_reindex_failed" }],
+  ] as const)("never names NEAR for a re-index into the own server (%s)", (_state, job) => {
+    renderPanel(settingsOf(ownSlots({ vision: null, index: reindex({ index_reason_code: "own_server_reindex_items_remaining",
+      notice: "Semantic recall is unavailable: memory recall uses lexical search until the re-index of your memories on your own server completes." },
+    job) })));
+    const text = screen.getByTestId("own-server-reindex").textContent ?? "";
+    expect(text).not.toMatch(/NEAR|near[ _-]?tee/i);
+    expect(text).toMatch(/your own server|gpu-host/);
+  });
+
+  it("a refused start or cancel never names NEAR", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ detail: "own_server_reindex_already_running" }, 409)));
+    renderPanel(settingsOf(ownSlots({ vision: null })));
+    fireEvent.click(screen.getByRole("checkbox", { name: REINDEX_CONSENT }));
+    fireEvent.click(start());
+    const failure = await screen.findByTestId("own-server-failure");
+    expect(failure).toHaveTextContent("A re-index into your own server at gpu-host is already running.");
+    expect(failure.textContent).not.toMatch(/NEAR|near[ _-]?tee/i);
+  });
+
   it("cannot start before memory search has passed its Test", () => {
     renderPanel(settingsOf(ownSlots({ vision: null, embedding: embeddingSlot({ status: "blocked", test: null, test_required: true,
       reason_code: "own_server_embedding_test_required" }) })));

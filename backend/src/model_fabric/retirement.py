@@ -146,6 +146,24 @@ OWN_SERVER_SLOT_LABELS = {
         "sent to {server} for the re-index."),
     "own_server_memory_egress_destination_changed": ("The memory search server changed since you confirmed "
         "the re-index. Confirm it again in Settings → Model."),
+    # The re-index on the own server (never NEAR wording; ADR-040).
+    "own_server_memory_egress_acknowledgement_required": ("Tick the box naming {server} before re-indexing "
+        "memory in Settings → Model."),
+    "own_server_reindex_already_running": "A re-index into {server} is already running.",
+    "own_server_reindex_interrupted": ("The last re-index into {server} was interrupted. "
+        "Start it again to resume."),
+    "own_server_reindex_interrupted_job_unclosed": ("Seraph could not close the interrupted re-index into "
+        "{server}. Try again."),
+    "own_server_reindex_job_not_found": "Seraph has no such re-index into {server}.",
+    "own_server_reindex_over_cap": ("There are more memories than one re-index into {server} covers; "
+        "recall matches words until all are indexed."),
+    "own_server_reindex_items_remaining": "Some memories are not indexed on {server} yet. Start the re-index again.",
+    "own_server_reindex_failed": "The re-index into {server} failed. Start it again to resume.",
+    "own_server_index_stale": "Memories changed since the re-index into {server}. Start it again.",
+    "own_server_index_changed_during_run": ("Memories changed during the re-index into {server}. "
+        "Start it again."),
+    "own_server_embedding_metadata_unavailable": ("Seraph can't read the memory search setup for {server}. "
+        "Reload Settings → Model."),
 }
 OWN_SERVER_FALLBACK_LABEL = "{Server} could not answer this request. Check the server in Settings → Model."
 OWN_SERVER_SLOT_BLOCK_REASONS = frozenset({"own_server_slot_unconfigured", "own_server_slot_disabled",

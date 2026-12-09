@@ -522,6 +522,9 @@ async def own_server_capability_check_transport(*, profile, capability: str, bod
         from .near_tee_vision import STRUCTURED_MODE_JSON_SCHEMA
         observed["structured_mode"] = STRUCTURED_MODE_JSON_SCHEMA
         if not _structured_check_passed(text):
+            # A parsed answer that does not follow the schema: the only
+            # failure that counts as a failing structured-output check.
+            observed["schema_mismatch"] = True
             return CapabilityProbeObservation(False, error_code="own_server_structured_output_invalid")
         return CapabilityProbeObservation(True, proven_value=STRUCTURED_MODE_JSON_SCHEMA)
     return CapabilityProbeObservation(True, proven_value="verified")
@@ -532,7 +535,12 @@ def record_own_server_test_result(profile, capability: str, *, passed: bool, obs
     structured-output check's outcome, bound to the exact profile (ADR-040).
 
     The text and vision ``vision`` Tests need no record (they gate nothing).
-    A failed check replaces an earlier pass of the same key.
+    Only a passing embedding Test replaces the embedding entry: a failed one
+    (server down, timeout, bad answer) keeps the last passing result, because
+    a Test is needed again only when the endpoint revision, model or profile
+    changes. A structured-output check is recorded as failing only when the
+    server's parsed answer did not follow the schema; a contact or transport
+    failure records nothing.
     """
     from datetime import datetime, timezone
     from .configuration import record_own_server_test
@@ -540,6 +548,8 @@ def record_own_server_test_result(profile, capability: str, *, passed: bool, obs
     key = {("embedding", "embedding"): "embedding",
         ("vision", "structured_output"): "vision_structured_output"}.get((slot, capability))
     if key is None:
+        return
+    if not passed and (key == "embedding" or not observed.get("schema_mismatch")):
         return
     controls = (profile.options or {}).get("_seraph_own_server", {})
     entry = {"passed": bool(passed), "profile_hash": profile.contract_hash, "model": profile.model,

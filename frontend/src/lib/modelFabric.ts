@@ -1427,6 +1427,22 @@ const OWN_SERVER_CODE_TEXT: Record<string, string> = {
   // Re-index refusals (the embedding re-index routes).
   own_server_memory_egress_destination_required: "Tick the box naming {server} before re-indexing memory in Settings → Model.",
   own_server_memory_egress_destination_changed: "Where memory text would go changed since this page loaded. Look at the destination again and tick the box in Settings → Model.",
+  own_server_memory_egress_acknowledgement_required: "Tick the box naming {server} before re-indexing memory in Settings → Model.",
+  own_server_reindex_already_running: "A re-index into {server} is already running.",
+  own_server_reindex_interrupted: "The last re-index into {server} was interrupted. Start it again to resume.",
+  own_server_reindex_interrupted_job_unclosed: "Seraph could not close the interrupted re-index into {server}. Try again.",
+  own_server_reindex_job_not_found: "Seraph has no such re-index into {server}.",
+  own_server_reindex_over_cap: "There are more memories than one re-index into {server} covers; recall matches words until all are indexed.",
+  own_server_reindex_items_remaining: "Some memories are not indexed on {server} yet. Start the re-index again.",
+  own_server_reindex_failed: "The re-index into {server} failed. Start it again to resume.",
+  own_server_index_stale: "Memories changed since the re-index into {server}. Start it again.",
+  own_server_index_changed_during_run: "Memories changed during the re-index into {server}. Start it again.",
+  own_server_embedding_metadata_unavailable: "Seraph can't read the memory search setup for {server}. Reload Settings → Model.",
+  // Shared re-index stops, worded for the own server.
+  operator_cancelled: "You cancelled the re-index into {server}. Start it again to resume.",
+  embedding_space_changed: "The memory search setup for {server} changed during the re-index. Start it again.",
+  embedding_binding_changed: "The memory search setup for {server} changed during the request. Start the re-index again.",
+  remote_inference_uncertain: "Seraph could not tell whether {server} finished a request; it is not repeated. Start the re-index again.",
   // Address checks (own_server_endpoint.py).
   own_server_url_invalid: "That address is not a valid server address. Use something like http://gpu-host:18081/v1 in Settings → Model.",
   own_server_url_scheme_invalid: "The address must start with http:// or https://. Fix it in Settings → Model.",

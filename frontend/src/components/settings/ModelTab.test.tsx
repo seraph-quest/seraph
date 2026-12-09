@@ -309,7 +309,6 @@ describe("Rows for slots on your own server", () => {
   it.each([
     ["needs_ok", withOwn({ memory: embedding({ consent_current: false }) })],
     ["needs_test", withOwn({ memory: embedding({ status: "blocked", test: null, test_required: true, reason_code: "own_server_embedding_test_required" }) })],
-    ["needs_test", withOwn({ memory: embedding({ status: "blocked", reason_code: "own_server_embedding_dimension_mismatch" }) })],
     ["blocked", withOwn({ memory: embedding({ status: "blocked", reason_code: "own_server_unreachable" }) })],
     ["not_indexed", withOwn()],
     ["not_indexed", withOwn({ idx: index({ recall_mode: "semantic", index_complete: false }) })],

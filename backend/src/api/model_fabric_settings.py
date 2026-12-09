@@ -1622,7 +1622,15 @@ def _own_server_label(base_url: str | None, slot: str = "text") -> str | None:
     return own_server_label(base_url, slot)
 
 
-async def _own_server_setup_status(configured) -> dict[str, object]:
+def _own_server_structured_mode(profile) -> str:
+    from src.model_fabric.configuration import own_server_vision_structured, read_model_fabric_configuration
+    try:
+        return "json_schema" if own_server_vision_structured(read_model_fabric_configuration()) else "prompt_json"
+    except Exception:
+        return "prompt_json"
+
+
+async def _own_server_setup_status(configured, *, read_key: bool = True) -> dict[str, object]:
     """Plain-language own-server status (ADR-040). Never says private,
     local-only, TEE or verified: the label says where the data goes and how."""
     from src.model_fabric.configuration import (OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, own_server_embedding_test,
@@ -1637,7 +1645,10 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
             "credential_fingerprint": None, "slot_providers": providers, "slots": {}, "endpoint": None,
             "check_endpoint": "/api/settings/model-fabric/own-server/check"}
     key_present = False
-    if setup.credential_fingerprint is not None:
+    if setup.credential_fingerprint is not None and not read_key:
+        # Runtime status: no vault read per call; the fingerprint stands in.
+        key_present = None
+    elif setup.credential_fingerprint is not None:
         try:
             key = await vault_repository.get(OWN_SERVER_VAULT_KEY)
             key_present = isinstance(key, str) and bool(key) and _fingerprint_secret(key) == setup.credential_fingerprint
@@ -1701,7 +1712,7 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
 async def _reindex_principal(request: Request):
     from src.auth.service import authenticate_principal
     if not _is_local_request(request):
-        raise HTTPException(status_code=403, detail="NEAR re-index requires a loopback request or an authenticated operator")
+        raise HTTPException(status_code=403, detail="Memory re-index requires a loopback request or an authenticated operator")
     principal = getattr(getattr(request.state, "operator", None), "principal", None) or get_current_trust_principal()
     if principal is None or not principal.authenticated:
         raise HTTPException(status_code=403, detail="authenticated operator required")
@@ -2250,9 +2261,10 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
         from src.model_fabric.retirement import own_server_reason_label
         latency = own_server_observed.get("elapsed_ms")
         passed = result.outcome == "passed"
-        if passed or "elapsed_ms" in own_server_observed:
-            # ADR-040: a contacted Test keeps its outcome bound to the exact
-            # profile (the embedding dimension; the vision structured mode).
+        if passed or own_server_observed.get("schema_mismatch"):
+            # ADR-040: a passing Test, or a structured-output answer that did
+            # not follow the schema, is kept bound to the exact profile. A
+            # failed contact never undoes an earlier pass.
             try:
                 record_own_server_test_result(profile, body.capability, passed=passed, observed=own_server_observed)
             except (OSError, ValueError):
@@ -2262,7 +2274,7 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
             else own_server_reason_label(operator_error, default="{Server} did not give a usable answer."))
         if dimension is not None:
             message += f" Its vectors have {dimension} numbers."
-        if body.capability == "structured_output":
+        if body.capability == "structured_output" and (passed or own_server_observed.get("schema_mismatch")):
             message = ("Your server returned schema-checked JSON; screenshots now ask for it." if passed
                 else "Your server did not return schema-checked JSON; screenshots keep using strictly checked "
                     "prompt JSON.")
@@ -2270,7 +2282,8 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
             "latency_ms": latency, "response_model": own_server_observed.get("response_model"),
             "cost_label": "No charge — this is your own server.",
             "dimension": dimension,
-            "structured_mode": (("json_schema" if passed else "prompt_json")
+            # The mode screenshots use now; a failed contact leaves it as it was.
+            "structured_mode": (_own_server_structured_mode(profile)
                 if body.capability == "structured_output" else None),
             "message": message,
         }
@@ -2690,7 +2703,7 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
     try:
         # ADR-040: every slot on the operator's own server (text, vision,
         # embedding) with its plain reason. Local reads only.
-        own_server_status = await _own_server_setup_status(configured)
+        own_server_status = await _own_server_setup_status(configured, read_key=False)
     except Exception:
         own_server_status = None
         degraded = True

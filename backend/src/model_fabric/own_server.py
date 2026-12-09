@@ -470,3 +470,85 @@ async def check_own_server(base_url: str, *, key: str | None, timeout: float = 3
             cap=MODELS_RESPONSE_CAP, method="GET")
     models, dropped = parse_models(raw)
     return base, addresses, models, dropped
+
+
+def own_server_chat_route_status(vlm_status: dict[str, object]) -> dict[str, object] | None:
+    """ADR-040: the ``chat_agent`` route of ``/api/runtime/status`` when the
+    operator chose their own server for the text slot.
+
+    None while the text slot runs on NEAR AI (the NEAR route reports it).
+    Otherwise the effective own-server route when the slot is ready, or the
+    slot's plain block reason with no provider. Local reads only: no DNS
+    lookup and no contact with the server.
+    """
+    from src.agent.direct_chat import direct_chat_context_timeout, direct_chat_turn_timeout
+    from .configuration import (OWN_SERVER_PROVIDER_KIND, effective_workload_policy, own_server_endpoint_for,
+        own_server_label, own_server_profile_id, own_server_slot, own_server_slot_block_reason,
+        read_model_fabric_configuration, slot_provider)
+    from .own_server_endpoint import parse_base_url
+    from .receipts import OWN_SERVER_PRICING_BASIS
+    from .retirement import own_server_reason_label
+
+    configured = read_model_fabric_configuration()
+    if configured.status != "ready" or getattr(configured, "own_server", None) is None \
+            or slot_provider(configured, "text") != OWN_SERVER_PROVIDER_KIND:
+        return None
+    setup = configured.own_server
+    slot = own_server_slot(configured, "text")
+    reason = own_server_slot_block_reason(configured, "text", own_server_endpoint_for(configured))
+    policy = effective_workload_policy("chat_agent")
+    profile_id = own_server_profile_id("text")
+    active = reason is None and tuple(policy.allowed_provider_kinds) == (OWN_SERVER_PROVIDER_KIND,) \
+        and tuple(policy.allowed_profile_ids) == (profile_id,)
+    inactive_label = "Your own server is not the active chat route yet — see Settings → Model."
+    if reason is None and not active:
+        reason = "own_server_route_inactive"
+    host = parse_base_url(setup.base_url).host if setup.base_url else ""
+    model = slot.model_id if slot is not None else ""
+    model_label = model.split("/")[-1]
+    turn_timeout = direct_chat_turn_timeout()
+    turn_deadline = max(turn_timeout - 2.0, 0.1)
+    window = min(float(slot.timeout_seconds), turn_deadline) if slot is not None else 0.0
+    reasons = [reason] if reason else []
+    route_label = f"Your own server ({host})" if active else "blocked"
+    return {
+        "runtime_path": "chat_agent",
+        "active_profile": profile_id if active else "",
+        "configured_profile": profile_id,
+        "provider": OWN_SERVER_PROVIDER_KIND if active else "none",
+        "provider_label": OWN_SERVER_PROVIDER_KIND if active else "none",
+        "model": model if active else "",
+        "configured_model": model,
+        "model_label": model_label if active else "",
+        "mode": "operator_server" if active else "blocked",
+        "route_label": route_label,
+        "summary_label": f"{route_label} · {model_label}" if active else "blocked · " + (
+            own_server_reason_label(reason, base_url=setup.base_url) or inactive_label),
+        "api_base": (setup.base_url or "") if active else "",
+        "own_server_host": host,
+        "own_server_label": own_server_label(setup.base_url, "text"),
+        "vlm_configured": bool(vlm_status.get("configured")),
+        "active_provider_policy": "own_server_only",
+        "chat_turn_cap": {
+            "turn_timeout_seconds": turn_timeout,
+            "inference_deadline_seconds": direct_chat_context_timeout("chat_agent") if active else turn_deadline,
+            "stream_window_seconds": max(window, 0.0),
+        },
+        "tee_hosting_label": None,
+        "tee_verified": False,
+        "e2ee": False,
+        "provider_receives_plaintext": True,
+        "cost_label": OWN_SERVER_PRICING_BASIS,
+        "inference_ready": not reasons,
+        "inference_readiness": {
+            "status": "ready" if not reasons else "blocked",
+            "reasons": reasons,
+            "reason_label": (own_server_reason_label(reason, base_url=setup.base_url) or inactive_label)
+                if reason else None,
+            "provider": OWN_SERVER_PROVIDER_KIND if active else None,
+            "active_only": True,
+            "cloud_egress": policy.egress_class.value,
+            "cloud_consent": bool(policy.cloud_egress_acknowledged),
+        },
+        "legacy_local_route_blocked": True,
+    }

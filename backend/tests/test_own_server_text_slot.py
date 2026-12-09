@@ -983,3 +983,36 @@ async def test_receipts_are_no_charge_with_the_pricing_basis(client, model_fabri
     assert receipt.cost.kind == "no_charge" and receipt.cost.amount == 0
     assert receipt.cost.pricing_basis == OWN_SERVER_PRICING_BASIS
     assert receipt.cost.as_safe_dict()["pricing_basis"] == OWN_SERVER_PRICING_BASIS
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_reports_the_own_server_chat_route(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch, isolated_broker):
+    """ADR-040: with text on the own server, ``/api/runtime/status`` reports chat
+    ready on the own-server route, naming the host; a blocked slot reports its
+    plain reason. Reading status never contacts the server."""
+    from src.model_fabric.configuration import mark_own_server_address_changed, read_own_server_endpoint
+
+    server, _operator, _ = await _ready(client, monkeypatch)
+    before = len(server.requests)
+    payload = (await client.get("/api/runtime/status")).json()
+    status = payload["effective_runtime"]
+    assert payload["provider"] == "own_server" and payload["model"] == MODEL
+    assert payload["active_profile"] == "own_server.text"
+    assert status["provider"] == "own_server" and status["model"] == MODEL
+    assert status["active_profile"] == "own_server.text" and status["inference_ready"] is True, status
+    assert status["inference_readiness"]["status"] == "ready" and status["inference_readiness"]["reasons"] == []
+    assert status["active_provider_policy"] == "own_server_only" and HOST in status["route_label"]
+    assert status["own_server_label"] == f"Your own server — text is sent unencrypted to {HOST}"
+    assert status["api_base"] == BASE_URL and status["tee_hosting_label"] is None and status["tee_verified"] is False
+    assert status["cost_label"] == "operator's own server, no charge"
+
+    mark_own_server_address_changed(read_own_server_endpoint())
+    blocked_payload = (await client.get("/api/runtime/status")).json()
+    blocked = blocked_payload["effective_runtime"]
+    assert blocked["inference_ready"] is False and blocked["provider"] == "none" and blocked["model"] == ""
+    assert blocked["inference_readiness"]["reasons"] == ["own_server_address_changed"]
+    assert HOST in blocked["inference_readiness"]["reason_label"]
+    assert "Settings → Model" in blocked["inference_readiness"]["reason_label"]
+    assert blocked_payload["provider"] == "none" and blocked_payload["model_label"] == "not configured"
+    assert len(server.requests) == before  # status is local: no contact, no DNS

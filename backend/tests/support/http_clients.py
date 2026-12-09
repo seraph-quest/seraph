@@ -20,6 +20,8 @@ def client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTransport 
     real = httpx.AsyncClient if base is None else base
 
     class InterceptedClient(real):  # type: ignore[valid-type, misc]
+        _intercepted_client_base = getattr(real, "_intercepted_client_base", real)
+
         def __init__(self, *args, **kwargs):
             if check is not None:
                 check(kwargs)
@@ -28,6 +30,13 @@ def client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTransport 
             super().__init__(*args, **kwargs)
 
     return InterceptedClient
+
+
+
+def wrapped_client_class(cls: type) -> type:
+    """The client class a stand-in wraps (``cls`` itself when it is no stand-in). ``type(httpx.AsyncClient())``
+    under a fixture is the stand-in; under the old function stand-ins it was the real class."""
+    return getattr(cls, "_intercepted_client_base", cls)
 
 
 # The usual case; the same function serves httpx.Client with base=httpx.Client.

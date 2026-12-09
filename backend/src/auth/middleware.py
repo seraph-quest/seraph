@@ -161,7 +161,8 @@ def validate_request_boundary(*, host: str, origin: str | None, method: str) -> 
     if local and origin:
         # Without a login there is no cookie to withhold from a cross-site
         # page, so any Origin a browser sends must be an allowed loopback one,
-        # even on a safe method.
+        # even on a safe method. The membership test comes first, so the name
+        # test only refuses listed origins that are not loopback names.
         if (
             origin.rstrip("/") not in _csv(settings.operator_auth_allowed_origins)
             or not _local_no_login_name(_origin_hostname(origin))

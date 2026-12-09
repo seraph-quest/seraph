@@ -4895,8 +4895,9 @@ A friendly local name such as `http://seraph.localhost` (a local reverse proxy
 in front of the Vite server) is opt-in. RFC 6761 reserves `.localhost`, and
 browsers resolve every such name to loopback without asking DNS, so the
 no-login Host and Origin checks treat a well-formed `<label>.localhost` name
-as loopback, but only after it matched an entry the operator listed in
-`OPERATOR_AUTH_ALLOWED_HOSTS` or `OPERATOR_AUTH_ALLOWED_ORIGINS`. There is no
+as loopback, but only after it matched an entry the operator listed: the
+Host check needs the name in `OPERATOR_AUTH_ALLOWED_HOSTS` and the Origin check
+needs the exact origin in `OPERATOR_AUTH_ALLOWED_ORIGINS`. There is no
 wildcard: listing `seraph.localhost` does not admit `other.localhost`, and
 lookalikes such as `localhost.evil.com` or `evil-localhost` are refused even
 when listed. Add the origin (`http://seraph.localhost`) and, because the

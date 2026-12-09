@@ -209,8 +209,9 @@ rest of its changes.
   cockpit as `http://seraph.localhost` through a local reverse proxy was refused
   with `403 origin_forbidden`, even when the name was listed. A well-formed
   `.localhost` name (RFC 6761) now counts as loopback for the no-login Host and
-  Origin checks, but only when it is listed exactly in
-  `OPERATOR_AUTH_ALLOWED_HOSTS` or `OPERATOR_AUTH_ALLOWED_ORIGINS`. Defaults are
+  Origin checks, but only when it is listed exactly: the host in
+  `OPERATOR_AUTH_ALLOWED_HOSTS` and the origin in
+  `OPERATOR_AUTH_ALLOWED_ORIGINS` (the WebSocket needs both). Defaults are
   unchanged and nothing is wildcarded; lookalikes such as `localhost.evil.com`
   stay refused.
 - **The Docker backend no longer fails audio documentary cleanup at start.** The

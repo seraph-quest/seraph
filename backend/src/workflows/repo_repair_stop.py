@@ -1056,6 +1056,8 @@ async def stop_repository_root(service, jobs, *, job_id, owner, general_task_ser
     lane = service._iterative_lanes.pop(job_id, None)
     if lane is not None:
         lane.clear_quarantine()
+    source.release_repository_iteration_handles(service, job_id=job_id,
+        original=context["original"], work=context["work"])
     return result
 
 

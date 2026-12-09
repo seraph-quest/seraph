@@ -297,7 +297,8 @@ def pinned_target(base: OwnServerBase, addresses: tuple[str, ...]) -> PinnedTarg
 
 def own_server_http_client() -> httpx.AsyncClient:
     """The one client shape every own-server request uses (ADR-040 "Pinning")."""
-    return httpx.AsyncClient(verify=True, trust_env=False, follow_redirects=False)
+    client = httpx.AsyncClient(verify=True, trust_env=False, follow_redirects=False)
+    return client
 
 
 def _transport_code(exc: BaseException) -> str:

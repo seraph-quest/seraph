@@ -305,6 +305,24 @@ enforcement coverage record) are updated in the same change.
 - OpenRouter stays retired. This decision reactivates no other provider.
 - Seraph applies no cost limit (ADR-037).
 
+### Implementation notes (PR 2, backend text slot)
+
+- The endpoint record and its model list are stored beside the provider
+  policy, in `own-server-endpoint.json` in the workspace, not in the policy
+  file. "Check server" therefore never republishes the provider policy or
+  changes its revision (NEAR catalog receipts stay bound to it); the check is
+  still bound to the configuration revision like the NEAR catalog check. The
+  policy keeps the highest endpoint revision a save has seen, so a deleted
+  record never lets a revision repeat. A request that finds another address
+  set marks the record, and the slot stays blocked with
+  `own_server_address_changed` until the next check.
+- A Test is never required for the text slot, so PR 2 stores no Test result;
+  the own-server profile carries the endpoint revision, so its profile hash
+  changes with it for the embedding Test in PR 4.
+- Work verticals that build their own NEAR TEE calls (Work Board triage and
+  dispatcher, guardian opportunities) get no own-server handling or tests in
+  PR 2; they are checked when vision and embeddings follow.
+
 ## Verification
 
 **The no-model rule stays.** Workers, tests and acceptance never call a model,

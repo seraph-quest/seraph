@@ -4182,6 +4182,38 @@ NEAR not answering. The WebSocket error frame carries `code`,
 `recovery_action` and `settings_section: "model"`; the chat shows an **Open
 Settings** button that opens the Model tab with the card in view.
 
+### Run the text slot on your own server (ADR-040, #1452 PR 2)
+
+Status: **Partial, backend only**; nothing is enabled by default and the
+Settings → Model controls come in PR 3. Through the API (authenticated
+operator):
+
+1. `POST /api/settings/model-fabric/own-server/check` with
+   `expected_policy_revision` and `base_url` (for example
+   `http://gpu-host:18081/v1`; `/v1` is added when the path is empty). Seraph
+   resolves the name, refuses public, link-local and Tailscale service
+   addresses and its own loopback ports, then reads `GET <base>/models`. The
+   model list (parked models included) and the endpoint revision are stored;
+   a failed check stores nothing and keeps the earlier list. An optional
+   `api_key` is used for this check only; the saved key goes only to the
+   saved address.
+2. `PUT /api/settings/model-fabric` with `own_server`: `base_url`, optional
+   write-only `api_key` (or `clear_api_key`), `slot_providers.text =
+   "own_server"` and `slots.text` (`model_id` from the list, limits, timeout up
+   to 600 s, optional temperature, `data_egress_acknowledged: true`). Vision
+   and embedding cannot be moved yet (`own_server_slot_not_implemented`).
+3. `GET /api/settings/model-fabric` returns `own_server` with the honest label
+   ("Your own server — text is sent unencrypted to `<host>`" for `http`, "…
+   over HTTPS to `<host>`" for `https`), the slot status and a plain reason
+   that points to Settings → Model. The key is never returned.
+4. Optional: `POST /api/settings/model-fabric/canary` with
+   `profile_id: "own_server.text"`, `capability: "text"` sends one fixed test
+   request and reports whether the server answered and how long it took.
+
+Switching the slot's provider, a re-check that finds new addresses or another
+model withdraws the consent. If the server's address changes after the check,
+requests are refused with `own_server_address_changed` until you check again.
+
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
 Status: **Partial** until live operator use; nothing is enabled by default.

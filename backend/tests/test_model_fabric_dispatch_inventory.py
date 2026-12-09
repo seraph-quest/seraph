@@ -303,6 +303,24 @@ def _review(
 
 _CANONICAL_ADAPTERS = (
     _review(
+        "model_fabric/own_server_endpoint.py",
+        332,
+        "read_pinned_response",
+        "client.stream",
+        "canonical_adapter",
+        "ADR-040 own-server HTTP leaf: one bounded request to the operator's checked server over the pinned address (Host header and TLS name are the entered host). Reached from the own-server text slot (prepare_own_server_call precontact gates, then the shared serial broker lease with accounting and the sealed precontact guard), its Test (capability probe through the broker) and the authenticated \"Check server\" GET /models (no inference, no operator content). Address set re-confirmed before contact, identity encoding, byte cap, deadline, TLS verification, trust_env=False, redirects never followed (a 30x fails).",
+        "Retain as the one own-server transfer leaf; vision and embedding slots (ADR-040 PR 4) must keep shared serial admission, the pinned address check, policy rechecks and accounting ownership before reusing it.",
+    ),
+    _review(
+        "model_fabric/own_server_endpoint.py",
+        370,
+        "stream_pinned_events",
+        "client.send",
+        "canonical_adapter",
+        "ADR-040 own-server streaming leaf, reached only from the own-server text slot's stream transport inside the shared serial broker lease with durable accounting and the sealed precontact guard. Same pinned client shape as read_pinned_response, text/event-stream, raw-byte and line caps, strict JSON events and per-read deadlines.",
+        "Retain beside read_pinned_response as the own-server streaming leaf; new callers must keep shared serial admission, the pinned address check and accounting ownership.",
+    ),
+    _review(
         "model_fabric/near_client.py",
         99,
         "read_near_response",
@@ -340,7 +358,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5337,
+        5624,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
@@ -425,7 +443,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "llm_runtime.py",
-        4353,
+        4616,
         "FallbackLiteLLMModel.generate.invoke_primary_transport",
         "BaseLiteLLMModel.generate",
         "transitional_provider_call",
@@ -434,7 +452,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "llm_runtime.py",
-        4433,
+        4696,
         "FallbackLiteLLMModel.generate.invoke_fallback_transport",
         "fallback_model.generate",
         "transitional_provider_call",
@@ -443,7 +461,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "llm_runtime.py",
-        4930,
+        5207,
         "completion_with_fallback_sync.invoke_primary_transport",
         "litellm.completion",
         "transitional_provider_call",
@@ -452,7 +470,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "llm_runtime.py",
-        5009,
+        5286,
         "completion_with_fallback_sync.invoke_fallback_transport",
         "litellm.completion",
         "transitional_provider_call",
@@ -461,7 +479,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2265,
+        2707,
         "_execute_canary_transport",
         "client.post",
         "capability_probe",
@@ -470,7 +488,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2278,
+        2720,
         "_execute_canary_transport",
         "client.stream",
         "capability_probe",
@@ -479,7 +497,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2294,
+        2736,
         "_execute_canary_transport",
         "client.post",
         "capability_probe",

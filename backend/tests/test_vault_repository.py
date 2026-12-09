@@ -190,9 +190,9 @@ class TestListSecretValues:
 
         async def watched_log_event(**kwargs):
             if (kwargs.get("details") or {}).get("operation") == "list_secret_values":
-                # Whether the caller itself waits on this write: it runs in the
-                # caller's task while the caller still holds the writer lock.
-                attempts.append(caller_holds_lock and asyncio.current_task() is caller)
+                # (made by the caller's own task, made while the caller still
+                # holds the writer lock)
+                attempts.append((asyncio.current_task() is caller, caller_holds_lock))
             return await original_log_event(**kwargs)
 
         monkeypatch.setattr(audit_repository, "log_event", watched_log_event)
@@ -200,14 +200,15 @@ class TestListSecretValues:
             await db.execute(update(Secret).values(description="held by the caller"))
             caller_holds_lock = True
             assert await repo.list_secret_values() == [("api_key", "sk-123456")]
+            await db.commit()
             caller_holds_lock = False
         await drain_tracked_tasks(timeout_seconds=30)
 
         events = await audit_repository.list_events(limit=10)
         persisted = [event["details"]["operation"] for event in events
                      if event["tool_name"] == "vault:secrets"].count("list_secret_values")
-        assert (attempts, persisted) == ([False], 1), (
-            "attempts made by the caller itself under its own lock, and events persisted")
+        assert (attempts, persisted) == ([(False, False)], 1), (
+            "audit attempts as (by the caller's task, under the caller's lock), and events persisted")
 
 
 class TestDelete:

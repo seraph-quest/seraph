@@ -107,7 +107,8 @@ def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, sp
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
-    assert any("dist/src/bootstrap.js" in command for command in support.group_members(worker))
+    # #1211: the plugin tree runs in the supervisor; the worker starts no Cordis child of its own.
+    assert not any("dist/src/bootstrap.js" in command for command in support.group_members(worker))
     os.kill(worker, signal.SIGKILL)
     assert backend.wait_exit() == 128 + signal.SIGKILL
     assert backend.exit_record("seraph_managed_exit")["reason"] == "worker_killed"
@@ -119,6 +120,8 @@ def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, sp
 
 @needs_runtime
 def test_a_killed_supervisor_leaves_no_worker_and_no_lease(tmp_path, spawned):  # noqa: F811
+    """Killing the supervisor kills the plugin tree it runs (#1211): the worker sees parent loss and stops in
+    order, so nothing of it can act or read back without the tree."""
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
@@ -205,6 +208,10 @@ def test_the_supervisor_refuses_to_be_pid_1(tmp_path):
      "open(os.path.join(sys.argv[-1], 'stopped'), 'w')", 65, "worker_frame_invalid"),
     ("import os\nos.write(1, b'\\xff\\xff\\xff\\xff')\nimport sys\nsys.stdin.buffer.read()\n"
      "open(os.path.join(sys.argv[-1], 'stopped'), 'w')", 65, "worker_frame_invalid"),
+    # #1211: a frame the plugin tree rejects fences the tree. The supervisor that runs it tells its worker by
+    # the end of its stdin (parent loss) and ends with treeLost once the worker has stopped.
+    ("import os, sys\nos.write(5, b'\\0\\0\\0\\2{}')\nsys.stdin.buffer.read()\n"
+     "open(os.path.join(sys.argv[-1], 'stopped'), 'w')", 76, "plugin_tree_lost"),
     # Exit 0 without being asked is a lost worker, so systemd restarts it.
     ("import os, sys\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')", 71, "worker_stopped_unasked"),
     ("import os, sys\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')\nsys.exit(78)", 78, "worker_failed"),

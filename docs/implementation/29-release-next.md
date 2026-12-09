@@ -205,6 +205,11 @@ rest of its changes.
 
 ## Fixes
 
+- **The Docker backend no longer fails audio documentary cleanup at start.** The
+  image's SQLite (3.40.1) has no `octet_length` function, so the cleanup logged
+  a traceback at every start and the audio credential read from the vault
+  failed. Both now count bytes with an expression SQLite 3.40.1 supports, with
+  the same results. Backend tests now refuse SQL functions newer than 3.40.1.
 - **A chat message sent twice at the same moment is answered once**
   ([#1137](https://github.com/seraph-quest/seraph/issues/1137)). On the Cordis
   loop, a duplicate could take the message from the original request, so neither

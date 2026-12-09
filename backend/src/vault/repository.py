@@ -80,11 +80,14 @@ class VaultRepository:
 
     async def bounded_snapshot(self, key: str, *, owner_principal_id: str) -> SecretSnapshot | None:
         """Single owner/name lookup; oversized ciphertext never reaches Python."""
-        from sqlalchemy import case, func
+        from sqlalchemy import LargeBinary, case, cast, func
         from types import SimpleNamespace
         if not isinstance(key, str) or not 1 <= len(key) <= 128 or any(ord(c) < 32 for c in key):
             raise ValueError("audio_metadata_key_name_invalid")
-        bounded = case((func.octet_length(Secret.encrypted_value) <= 16384, Secret.encrypted_value), else_=None)
+        # Byte length, not character length. length(CAST(x AS BLOB)) works on the
+        # image's SQLite 3.40.1; octet_length needs 3.43.
+        byte_length = func.length(cast(Secret.encrypted_value, LargeBinary))
+        bounded = case((byte_length <= 16384, Secret.encrypted_value), else_=None)
         async with get_session() as db:
             item = (await db.execute(select(Secret.id, Secret.key, Secret.owner_principal_id,
                 Secret.updated_at, bounded).where(Secret.key == key,

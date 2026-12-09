@@ -315,6 +315,8 @@ def test_isolation_and_process_rules(tmp_path: Path) -> None:
                 monkeypatch.setattr(module, "get_session", object())
                 with patch("src.api.mail.get_session"):
                     pass
+                with patch("src.api.browser.browser_session_runtime.get_session"):  # not the database
+                    pass
                 subprocess.Popen(["true"])
                 Popen(["true"])
                 subprocess.run(["true"])

@@ -210,7 +210,7 @@ def _process_descendants(snapshot: dict[int, dict[str, Any]], root_pid: int) -> 
     os.environ.get("SERAPH_RUN_REAL_CHROMIUM_LIFECYCLE") != "1",
     reason="installed-Chromium worker-death proof is an explicit opt-in integration test",
 )
-def test_real_chromium_worker_death_reaps_exact_process_identities(tmp_path: Path) -> None:
+def test_real_chromium_worker_death_reaps_exact_process_identities() -> None:
     """A killed worker must not leave its Playwright driver or Chromium tree alive."""
 
     try:
@@ -219,19 +219,15 @@ def test_real_chromium_worker_death_reaps_exact_process_identities(tmp_path: Pat
     except ImportError:
         pytest.skip("Playwright is not installed")
 
-    ready_path = tmp_path / "ready.json"
     worker = r'''
 import asyncio
 import json
 import os
-import sys
-from pathlib import Path
 
 from playwright.async_api import async_playwright
 
 
 async def main():
-    ready = Path(sys.argv[1])
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -243,25 +239,26 @@ async def main():
         await page.set_content("<main>lifecycle fixture</main>")
         driver = getattr(getattr(playwright, "_impl_obj", None), "_connection", None)
         driver = getattr(getattr(driver, "_transport", None), "_proc", None)
-        ready.write_text(json.dumps({
+        print(json.dumps({
             "worker_pid": os.getpid(),
             "driver_pid": getattr(driver, "pid", None),
-        }))
+        }), flush=True)
         await asyncio.Event().wait()
 
 
 asyncio.run(main())
 '''
     child = subprocess.Popen(
-        [sys.executable, "-c", worker, str(ready_path)],
+        [sys.executable, "-c", worker],
         start_new_session=True,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
     identities: dict[int, tuple[int, int]] = {}
     try:
-        wait_until_blocking(ready_path.exists, what="Chromium worker publishing its process identity")
-        ready = json.loads(ready_path.read_text())
+        line = child.stdout.readline()
+        assert line, "the Chromium worker exited before it reported its process identity"
+        ready = json.loads(line)
         assert ready["worker_pid"] == child.pid
         before = _proc_snapshot()
         descendants = _process_descendants(before, child.pid)
@@ -291,6 +288,7 @@ asyncio.run(main())
         if child.poll() is None:
             os.kill(child.pid, signal.SIGKILL)
             child.wait(timeout=5)
+        child.stdout.close()
 
 
 @pytest.mark.asyncio

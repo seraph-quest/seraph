@@ -41,6 +41,12 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.connectors.credentials:_REFRESH_LOCKS": Entry("container", RESTORE),
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),
     "src.db.engine:_MAINTENANCE_CONTROL_OPEN": Entry("container", RESTORE),
+    "src.db.engine:_write_end_waiters": Entry("container", Shared(
+        "keyed weakly by a task holding a write; each future is popped and resolved when that task's "
+        "write ends or the task finishes, so no test waits on another test's entry")),
+    "src.db.engine:_tasks_holding_write": Entry("container", Shared(
+        "keyed weakly by the asyncio task holding an open write transaction; an entry ends with that "
+        "transaction's commit, rollback or checkin, or with its task, so no test sees another test's entry")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS": Entry("container", RESTORE),
     "src.execution.process_isolation:_cache": Entry("container", Shared(
         "#1103 probe posture keyed by the bwrap digest, runtime identity and hidden paths; a test that needs "
@@ -49,14 +55,6 @@ PROCESS_STATE: dict[str, Entry] = {
         "#1103 bwrap --help flag set per resolved binary path; a pure function of that binary")),
     "src.execution.repo_isolation:_cache": Entry("container", RESTORE),
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_COMMANDS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_OWNERS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_READIES": Entry("container", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS": Entry("container", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts": Entry("container", RESTORE),
     "src.guardian.opportunity_runtime:_executions": Entry("container", RESTORE),
@@ -204,6 +202,18 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.audit.repository:audit_repository": Entry("singleton", RESTORE),
     "src.browser.sessions:browser_session_runtime": Entry("singleton", RESTORE),
     "src.browser.sessions:profiled_interaction_sessions": Entry("singleton", RESTORE),
+    # The original producer's weak-keyed maps keep each value on its key, so an
+    # entry dies with its key and a cycle through values is ordinary garbage.
+    # They no longer need the per-test reset #1457 added: a regression is
+    # caught by tests/test_repo_original_producer_lifetime.py, not hidden.
+    "src.execution.repo_original_producer:_COMMANDS": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_OWNERS": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("singleton", RESTORE),
+    "src.execution.repo_original_producer:_READIES": Entry("singleton", RESTORE),
     "src.extensions.browser_providers:_LOCAL_PROVIDER_ENTRY": Entry("singleton", RESTORE),
     "src.extensions.capability_execution:capability_execution_host": Entry("singleton", RESTORE),
     "src.extensions.github_followthrough:github_followthrough_service": Entry("singleton", RESTORE),

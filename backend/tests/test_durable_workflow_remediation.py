@@ -862,7 +862,8 @@ import json
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
+from src.db.engine import create_database_engine
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 from src.workflows import job_runtime
@@ -884,7 +885,7 @@ async def session_factory(engine):
     return get_session
 
 async def run():
-    engine = create_async_engine(f"sqlite+aiosqlite:///{path}", connect_args={"check_same_thread": False})
+    engine = create_database_engine(f"sqlite+aiosqlite:///{path}")
     if os.environ.get("DURABLE_PROOF_PHASE") == "seed":
         async with engine.begin() as conn:
             await conn.run_sync(SQLModel.metadata.create_all)
@@ -932,29 +933,23 @@ asyncio.run(run())
     env = os.environ.copy()
     env["DURABLE_PROOF_DB"] = str(db_path)
     seed_env = {**env, "DURABLE_PROOF_PHASE": "seed"}
-    try:
-        first = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=str(Path(__file__).parents[1]),
-            env=seed_env,
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.skip("file-backed durable seed stalled after 25s before DB receipt")
+    first = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).parents[1]),
+        env=seed_env,
+        capture_output=True,
+        text=True,
+        timeout=120,  # a child that hangs fails the test; it used to skip
+    )
     assert first.returncode == 0, first.stderr
     recover_env = {**env, "DURABLE_PROOF_PHASE": "recover"}
-    try:
-        second = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=str(Path(__file__).parents[1]),
-            env=recover_env,
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.skip("file-backed durable recovery stalled after 25s before DB receipt")
+    second = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).parents[1]),
+        env=recover_env,
+        capture_output=True,
+        text=True,
+        timeout=120,  # a child that hangs fails the test; it used to skip
+    )
     assert second.returncode == 0, second.stderr
     assert '"status": "unknown_external_effect"' in second.stdout

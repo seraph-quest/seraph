@@ -1,12 +1,8 @@
 """Tests for periodic capture loop and fetch_capture_mode helper.
-
-These tests depend on macOS-specific packages (PyObjC, Quartz) via seraph_daemon.
-They are automatically skipped on non-macOS platforms.
 """
 
 import asyncio
 import json
-import platform
 import stat
 import sys
 import os
@@ -15,11 +11,6 @@ from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS (PyObjC, Quartz)",
-)
 
 httpx = pytest.importorskip("httpx")
 
@@ -34,6 +25,7 @@ from seraph_daemon import (
 from capture_archive import ARCHIVE_FILE_RE
 from capture_upload import CaptureUploadResult
 from ocr.base import AnalysisResult
+from tests.polls import run_polls
 
 
 class _RuntimeSettingsResponse:
@@ -274,6 +266,18 @@ class TestFetchCaptureMode:
         assert result == "detailed"
 
 
+def _capturing_runtime():
+    """A runtime with which the loop posts a budget skip as soon as it decides to capture."""
+    return SimpleNamespace(
+        provider=SimpleNamespace(name="apple-vision"),
+        blocklist=set(),
+        uploader=None,
+        refresh=AsyncMock(),
+        budget_skip_reason=MagicMock(return_value="max_daily_captures"),
+        budget_status=MagicMock(return_value={}),
+    )
+
+
 class TestPeriodicCaptureLoop:
     @pytest.mark.asyncio
     async def test_skips_when_on_switch(self):
@@ -301,20 +305,15 @@ class TestPeriodicCaptureLoop:
              patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 periodic_capture_loop(
                     "http://localhost:8004",
                     idle_timeout=300,
                     verbose=False,
-                    screen_runtime=None,
-                )
+                    screen_runtime=_capturing_runtime(),
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.3)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         # No posts should have been made
         assert len(posts) == 0
@@ -471,20 +470,15 @@ class TestPeriodicCaptureLoop:
              patch("seraph_daemon.get_idle_seconds", return_value=600.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 periodic_capture_loop(
                     "http://localhost:8004",
                     idle_timeout=300,
                     verbose=False,
-                    screen_runtime=None,
-                )
+                    screen_runtime=_capturing_runtime(),
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.3)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         assert len(posts) == 0
 

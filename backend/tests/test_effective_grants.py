@@ -282,7 +282,8 @@ async def test_exact_owner_can_revoke_stale_goal_watch_but_cannot_edit_through_s
 async def test_actual_host_local_command_exact_fixture_and_compatibility_guard(tmp_path,monkeypatch):
     import asyncio,hashlib,json,subprocess,sys
     from pathlib import Path
-    from sqlalchemy.ext.asyncio import create_async_engine,async_sessionmaker
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from src.db.engine import create_database_engine
     from sqlalchemy import text
     from sqlmodel import SQLModel,select
     from src.db.models import Secret
@@ -298,7 +299,7 @@ async def test_actual_host_local_command_exact_fixture_and_compatibility_guard(t
         'owner_principal_id':'operator:old-fixture','owner_session_id':'root-old-fixture','paired':True,
         'credential_ref':PAIRING_CREDENTIAL_PREFIX+hashlib.sha256(key.encode()).hexdigest()[:24]})
     revision=save_extension_state_payload(payload,expected_revision=int(payload.get('revision') or 0))
-    engine=create_async_engine('sqlite+aiosqlite:///'+str(workspace/'seraph.db'))
+    engine=create_database_engine('sqlite+aiosqlite:///'+str(workspace/'seraph.db'))
     factory=async_sessionmaker(engine,expire_on_commit=False)
     try:
         async with engine.begin() as conn:await conn.run_sync(SQLModel.metadata.create_all)

@@ -21,12 +21,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from starlette.testclient import TestClient
 
 from config.settings import settings
-from src.db.connection import open_connection
+from src.db.engine import create_database_engine
 from tests.cordis_agent_loop import (AGENT_LOOP, ScriptedModel, call, cutover_agent_loop, deny_sockets, final,
                                      near_scripted_gateway, text, tools)
 from tests.cordis_research import NODE, needs_cordis, seed_composition_inventory
@@ -95,8 +94,7 @@ def chat_env(tmp_path, monkeypatch, script, *, loop: str, onboarded: bool = True
     from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
     prepare_lifecycle_directory(ProductionWorkspace(host_root=workspace))
     # The connections are the production ones: a cancelled query releases its locks (#1361).
-    engine = create_async_engine(f"sqlite+aiosqlite:///{workspace / 'seraph.db'}",
-                                 connect_args={"timeout": 5, "async_creator_fn": open_connection})
+    engine = create_database_engine(f"sqlite+aiosqlite:///{workspace / 'seraph.db'}")
     # This environment's database is the default for every get_session caller (#1241).
     install_database(monkeypatch, engine)
     if governed:

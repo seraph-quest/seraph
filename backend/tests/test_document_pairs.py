@@ -213,6 +213,9 @@ async def test_authenticated_private_pair_reserve_stream_seal_and_exact_bind(acc
                     return await original_stage(*args,**kwargs)
                 monkeypatch.setattr(document_compare_native,"stage_current",barrier_stage)
             if mode=="recovery":
+                # The control module binds adopt_output when it is first imported.
+                # Load it before the patch, or it keeps the crash seam for good.
+                from src.work_board import document_compare_control  # noqa: F401
                 original_adopt=document_compare_native.adopt_output
                 async def interrupted_adoption(*args,**kwargs):
                     raise RuntimeError("isolated crash seam after actual output/witness before canonical adoption")

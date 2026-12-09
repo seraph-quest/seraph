@@ -371,3 +371,6 @@ seraph-quest.github.io/
 
 # Backend JUnit reports from scripts/run_backend_test_shard.py --junit-dir (#1218)
 backend/test-results/
+
+# Private fixture folders the CI-preparation tests make next to themselves (removed after each test)
+backend/tests/fixture-*/

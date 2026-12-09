@@ -1,0 +1,375 @@
+---
+id: operator-own-model-server
+title: "ADR-040: The operator's own model server as a per-slot choice"
+---
+
+# ADR-040: The operator's own model server as a per-slot choice
+
+**Status:** Accepted under [#1452](https://github.com/seraph-quest/seraph/issues/1452) on the operator's approval of 2026-12-09
+(plan given to the lead in chat), effective on the independently reviewed merge to
+`develop`. Runtime capability **Planned**: the pull requests that follow this
+one build it. [Development Status](../STATUS.md) owns what is shipped. This
+decision authorizes no contact with any model server during implementation or
+acceptance (see [Verification](#verification)).
+
+**Tracked work:** [#1452](https://github.com/seraph-quest/seraph/issues/1452).
+
+**Decision class:** Superseding provider target. Supersedes the "NEAR AI
+TEE-hosted models only" clause of
+[ADR-035](./035-near-tee-hosted-inference-only.md) (its Context item 1, the
+"Reactivating OpenRouter or any other provider needs a superseding ADR"
+sentence as it applies to this one provider, and the runtime invariant in the
+[Project Constitution](../00-project-constitution.md#runtime-invariants)).
+Every other ADR-035 rule for NEAR TEE slots stays in force unchanged.
+[ADR-037](./037-no-local-cost-limits.md) (no Seraph cost limits),
+[ADR-001](./001-inference-only-model-providers.md) (providers are inference
+only) and the
+[no-evals boundary](../00-project-constitution.md#no-evals-and-provider-free-implementation)
+apply in full.
+
+## Context
+
+On 2026-12-09 the operator approved a plan to run Seraph's models on their own
+OpenAI-compatible server. Their server today is a model gateway on their GPU
+host, which their Mac reaches over Tailscale. It speaks OpenAI Chat
+Completions, wants an API key header (any value works), and loads some models
+on demand, so the first call to such a model can be slow.
+
+ADR-035 made NEAR AI TEE-hosted models the only inference target. Seraph also
+still carries inert code from the earlier local-model phase (listed under
+"Retiring the old local path" below). None of it is reachable under ADR-035,
+and none of it meets the endpoint, consent and accounting rules below.
+
+The endpoint classifier (`classify_endpoint` in
+`backend/src/model_fabric/selector.py`) and the strict-local check in
+`llm_runtime.py` treat only loopback, `localhost`, link-local, RFC 1918 and
+ULA addresses as local or trusted LAN. They class every hostname, and the Tailscale range `100.64.0.0/10`,
+as remote. A Tailscale MagicDNS name such as the operator's GPU host is
+therefore remote to both.
+
+## Decision
+
+### One provider per slot, chosen by the operator
+
+Each of the `text`, `vision` and `embedding` slots is served by exactly one
+provider, chosen by the operator in Settings → Model under "Where models run":
+
+- **NEAR AI** (`near_tee`), unchanged from ADR-035; or
+- **Your own server** (provider kind `own_server`): one OpenAI-compatible
+  server that the operator names.
+
+The default stays NEAR AI with every slot disabled. Nothing is enabled, probed
+or contacted by default, and no GPU or local model server is a prerequisite of
+any Seraph host.
+
+There is no fallback between providers, slots or models. If the chosen server
+is down, unreachable or refuses a request, the request fails and the slot is
+reported blocked with a plain message that links to Settings → Model (for
+example "Your own server at `<host>` did not answer. Check that it is
+running, or choose NEAR AI for this slot in Settings → Model."). Data never
+goes to the other provider without the operator changing the slot.
+
+Audio stays unimplemented (ADR-035 "Audio"). Every canonical route in
+`backend/src/model_fabric/caller_context.py` follows its slot exactly as today
+(`route_slot_for_task_class`); a route's provider is its slot's provider.
+
+### The endpoint
+
+The operator enters one base URL, for example `http://gpu-host:18081/v1`.
+
+- **Shape.** `http` or `https`, a host, an optional port and a path that ends
+  in `/v1` (Seraph appends `/v1` when the path is empty, and otherwise refuses
+  a path that does not end in it, so `<base>/models` is always the server's
+  `/v1/models`). The path is normalized; dot segments (`.`, `..`), empty
+  segments (`//`), percent-encoded `/`, `\` or `.`, and any user name,
+  password, query or fragment are refused. An IPv6 zone id (`%25…`) is
+  refused. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is judged by its
+  IPv4 address; NAT64 and other translated forms are refused.
+- **Check before use.** An explicit, authenticated settings action ("Check
+  server") resolves the host name with the system resolver and stores the
+  endpoint record: the normalized base URL, scheme, host, port, the complete
+  sorted set of resolved addresses, the time of the check and an
+  **endpoint revision**. The revision increases whenever the base URL or the
+  resolved address set changes. A re-check that finds the same addresses keeps
+  the revision.
+- **Allowed addresses.** Every resolved address must be loopback
+  (`127.0.0.0/8`, `::1`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), ULA
+  (`fc00::/7`, which contains Tailscale's IPv6 range) or the Tailscale range
+  `100.64.0.0/10`. If any resolved address is outside these ranges the check
+  fails and nothing is stored. Link-local (including `169.254.169.254`),
+  unspecified, multicast and every public address are refused. A public address
+  is therefore never reachable, whatever the scheme. Tailscale's own service
+  addresses, `100.100.100.100` and `fd7a:115c:a1e0::53` (MagicDNS and the local
+  Tailscale API), are refused (the agent network allow-list in
+  `backend/src/execution/agent_network_allowlist.py` already refuses
+  `100.100.100.100`). On loopback, the
+  ports Seraph itself uses are refused: `RESERVED_PORTS` plus the configured
+  backend and frontend ports, as that module combines them.
+- **Scheme.** Plain `http` is accepted only because every pinned address is
+  one of the private or Tailscale addresses above. `https` is always accepted
+  and verifies the certificate against the entered host name.
+- **Pinning.** Each request goes only to the stored scheme, host and port, and
+  connects to the first stored address (IPv4 before IPv6, then in sorted
+  order). The HTTP client is built like the NEAR client
+  (`backend/src/model_fabric/near_client.py`): `trust_env=False` (no proxy or
+  netrc from the environment), no redirects, identity encoding, byte-capped
+  reads and duplicate-key JSON rejection. The `Host` header (and, for `https`,
+  the TLS server name) is the entered host name.
+- **Address changes.** Before each request Seraph resolves the host name again
+  (a local resolver lookup; the server itself is not contacted). If the
+  resolved set differs from the stored set, or the name no longer resolves,
+  the request is refused before contact and the slot is blocked with
+  `own_server_address_changed` ("The address of `<host>` changed since you
+  checked it. Check the server again in Settings → Model.") until the operator
+  re-checks. Seraph re-pins only on that explicit check; it never follows a
+  new address silently. A base URL with an IP literal is not resolved, so it
+  has no address-change check: the address is the pin.
+- **Scope of the trust.** The global endpoint classification is not widened:
+  `classify_endpoint` and the strict-local check keep classing
+  `100.64.0.0/10` and host names as remote. Only this one operator-entered,
+  checked and pinned endpoint is trusted, and only for the `own_server`
+  provider kind.
+
+"Check server" and "Test" use only this pinned client. They never use the
+generic capability-check HTTP client in `backend/src/api/model_fabric_settings.py`,
+which does not pin or cap. "Check server" reads no model and sends no operator
+content, so like the NEAR catalog check it does not go through the broker or
+the ledger.
+
+Settings GET and PUT stay local and never contact the server. There is no
+background contact with the server: no startup probe, no periodic check, no
+catalog refresh. The server is contacted only by the operator's "Check
+server" and "Test" clicks and by real requests of a ready slot.
+
+### API key
+
+Optional. When the operator supplies one it is stored write-only in the vault under
+`own_server_api_key` (referenced as `vault:own_server_api_key`, like NEAR's
+`near_api_key`), shown only as a short fingerprint, and sent only
+as `Authorization: Bearer <key>` to the pinned endpoint. There is no
+environment or cross-provider fallback: the NEAR key is never sent to the
+operator's server and this key is never sent to NEAR. The credential binding in
+`_credential_destination_reason` binds the `own_server` key to the
+`own_server` provider kind and the checked host and port, and refuses it for
+any other destination. Without a key no `Authorization` header is sent.
+
+### Models
+
+"Check server" also reads `GET <base>/models` (no inference, no operator
+content) and stores the listed model ids with the endpoint record. A model the
+server lists as not loaded ("parked") is still listed and selectable. The
+operator picks one model per slot from that list. Seraph keeps no allowlist for
+this provider: the operator owns the server and its models. Server-supplied
+text is bounded before it is stored or shown: at most 256 model ids, each at
+most 256 characters of printable ASCII without whitespace; other entries are
+dropped and counted. The response model name recorded in receipts follows the
+same rule.
+
+A slot's model must be in the list of the latest successful check. A failed
+later check does not withdraw the earlier list; a successful check that no
+longer lists the slot's model blocks the slot with
+`own_server_model_not_listed` until the operator picks another model or the
+server lists it again.
+
+Per slot the operator also sets the input bound (`max_input_tokens`), the
+output bound, the timeout and, for text, an optional temperature. Requests over
+the input bound are rejected before contact, as for NEAR. Because a parked
+model can take minutes to load, the slot timeout may be set up to 600 seconds;
+the request still never outlives its caller's own deadline. The shared broker
+runs one request at a time across all providers, so while a slow request
+waits for a model to load, every other inference request (NEAR chat included)
+waits behind it. Settings says this next to the timeout, and suggests
+loading the model with "Test" before relying on the slot.
+
+The request body is the OpenAI-compatible one the NEAR adapter builds, without
+the NEAR-only parts: no `x-no-aliasing` header and no billing readback. The
+response must name a model; Seraph records it but does not refuse a different
+name, because many servers report a path or alias. Reasoning fields are never
+answer text, exactly as for NEAR.
+
+### Test
+
+"Test" makes one real request to the slot's model, only when the operator
+clicks it, with fixed test content (no operator data), through the existing
+capability-check endpoint, the shared broker and the ledger, but over the
+pinned own-server client. It reports in
+plain language whether the server answered, how long it took and, for the
+embedding slot, the vector dimension. The first call to a parked model may be
+slow; Settings says so.
+
+A passing Test is not required before the text or vision slot dispatches. It
+is required once for the embedding slot, because the measured dimension keys
+the vector namespace. Like the NEAR setup gate after the 2026-11-14 amendment
+of ADR-035, a Test result never expires by age; it is bound to the endpoint
+revision, the slot's model and its profile hash, and is needed again only when
+one of those changes.
+
+Callers that need tools, streaming or structured output keep asking for them.
+For this provider Seraph does not gate those capabilities on a proof: the
+server either serves them or the request fails visibly. The vision slot uses
+strictly validated prompt JSON unless a passing structured-output check exists
+for its exact profile.
+
+### Accounting
+
+The shared admission broker applies unchanged: one in-flight request across
+all providers, chat before background work, original deadlines, cancellation,
+idempotency and one request record per call in the existing ledger. Receipts
+and the inference ledger record each `own_server` call at zero cost with the
+pricing basis "operator's own server, no charge". There is no new queue, lane,
+budget or ledger, and no Seraph-side cost or rate limit (ADR-037). A contact
+error is a failed request, not an unknown liability: no charge can be owed.
+
+### Consent and the honest label
+
+Each slot served by the operator's server needs its own revision-bound purpose
+consent, published through the existing ADR-024 / ADR-035 protocol. The
+consent is bound to the provider (`own_server`), the endpoint revision and the
+slot's model. Changing the provider of a slot, re-checking to a new endpoint
+revision or picking another model withdraws the slot's consent; the operator
+grants it again. Global revoke covers this provider too.
+
+The label says what happens, not what it hopes:
+
+- `http`: "Your own server — text is sent unencrypted to `<host>`."
+- `https`: "Your own server — text is sent over HTTPS to `<host>`."
+
+For the vision slot "text" reads "screenshots"; for embeddings, "memory text".
+Settings and receipts never call this provider private, local-only,
+confidential, a TEE or verified. Seraph cannot see what the server does with
+the data it receives.
+
+### Settings
+
+Settings → Model owns the "Where models run" choice per slot (NEAR AI or Your
+own server) and every own-server control: the base URL, the optional API key,
+"Check server" (lists the models), a per-slot model picker, "Test", and plain
+status and blocked messages. The NEAR slot editors keep their current place
+and controls; a slot set to Your own server shows no NEAR controls there.
+
+### Embeddings
+
+The vector namespace stays keyed by provider, model and measured dimension
+and schema version (`EmbeddingMetadata.namespace` in
+`backend/src/memory/embedder.py`). For this provider the provider part also
+carries the endpoint revision, which only ever increases for the workspace
+(deleting the endpoint record and adding it again never reuses a revision), so a re-check that points the name at another
+machine, or a changed base URL, starts a new namespace. Switching the
+embedding slot's provider, server or model therefore targets a new namespace;
+vectors of another namespace are never queried with it. Seraph cannot detect
+new weights served under the same model id on the same endpoint; the
+operator re-indexes after such a change. Existing memories are re-indexed into
+the new namespace by the existing re-index job
+(`backend/src/memory/near_embedding_reindex.py`, generalized to the slot's
+provider). As today the operator starts it from Settings, with its
+memory-egress consent naming the new destination. It never starts by itself.
+The job is checkpointed, resumable, cancellable and runs at background
+priority on the shared broker. Until the namespace is complete, recall uses clearly labelled
+lexical search, as today.
+
+### Retiring the old local path
+
+As the implementation lands, these are removed, so `own_server` is the only
+path to an operator-run model:
+
+- the env-driven local profiles in `backend/src/llm_runtime.py`
+  (`local-ollama`, `local-gemma-*`, the VLM wrapper chat base) and their
+  settings (`LOCAL_MODEL`, `LOCAL_LLM_API_BASE`, `LOCAL_RUNTIME_PATHS`, the
+  `SERAPH_VLM_*` and local-runtime settings);
+- `backend/src/local_runtime_profiles.py`,
+  `backend/src/local_runtime_profile_verifier.py` and their status surfaces
+  (`local_runtime_profile_statuses` in `backend/src/api/settings.py`, the
+  local-gemma labels in `backend/src/app.py`);
+- the `local`/`ollama` provider kinds and local contracts in
+  `backend/src/model_fabric/contracts.py` and the selector, and the
+  `LOCAL_LLM_API_KEY` / `SERAPH_VLM_API_KEY` credential binding in
+  `_credential_destination_reason`.
+
+`litellm` is not only a local transport: the smolagents wrapper
+(`FallbackLiteLLMModel`) and `completion_with_fallback_sync` import it. This
+decision does not remove the package. It removes, or makes unreachable, every
+ungoverned `litellm.completion` call (today `completion_with_fallback_sync`
+calls it directly when there is no governed context, for its primary and its
+fallback targets), so the wrapper only hands requests to the NEAR and
+own-server adapters. The dispatch inventory test proves that no
+`litellm.completion` call site is left. Leftover environment values are ignored with a logged
+notice; they never create a route. The trust-boundary docs that describe the
+strict-local gate (`docs/implementation/01-trust-boundaries.md` and its
+enforcement coverage record) are updated in the same change.
+
+### What does not change
+
+- NEAR TEE slots keep every ADR-035 rule: closed allowlist, catalog check,
+  `x-no-aliasing`, model echo, billing readback and the honest TEE label.
+- `near_text` (ADR-025) is unchanged.
+- OpenRouter stays retired. This decision reactivates no other provider.
+- Seraph applies no cost limit (ADR-037).
+
+## Verification
+
+**The no-model rule stays.** Workers, tests and acceptance never call a model,
+including the operator's own server. Implementation tests use
+`httpx.MockTransport` or a fake server started inside the test on loopback,
+and an injected resolver; any other host or a real DNS lookup fails the test.
+The operator makes the first real call from Settings after merge.
+
+Required tests:
+
+- a MagicDNS-style name that resolves to a `100.x` address is accepted and
+  pinned;
+- a name that resolves to a public address (alone or among private ones) is
+  refused, and nothing is stored;
+- link-local, Tailscale service addresses, Seraph's own loopback ports, zone
+  ids, dot segments and encoded separators in the base URL are refused, and an
+  IPv4-mapped IPv6 address is judged by its IPv4 address;
+- an address that changes after the check blocks the slot with
+  `own_server_address_changed` and nothing is sent;
+- `http` to a public address is refused;
+- a server that is down fails the request with no fallback to NEAR or another
+  slot;
+- `GET /models` lists a parked model;
+- receipts and ledger rows record zero cost;
+- the credential binding refuses the own-server key for any other destination
+  and the NEAR key for the own server;
+- switching the embedding provider or model targets a new namespace and recall
+  stays lexical until the re-index completes;
+- the dispatch inventory and the other line-pinned inventories account for
+  the new transport.
+
+Docs: both docs scripts, docs typecheck and build, path and link checks and an
+independent critic review of this ADR.
+
+## Consequences
+
+- The operator can keep text, vision and embeddings on hardware they control,
+  slot by slot, at no per-request cost.
+- Over plain `http`, prompts, screenshots, memory text and the API key cross
+  the operator's network unencrypted (Tailscale encrypts its own tunnel;
+  Seraph does not claim that). The label says so.
+- Pinning checks addresses, not machines. A private address names whatever
+  machine holds it on the network the Seraph host is on: a laptop that roams
+  to another network, an IP-literal base URL, or a name that resolves to the
+  same private address elsewhere would send requests to a stranger.
+  `100.64.0.0/10` is also ordinary carrier-grade NAT space outside Tailscale.
+  Settings therefore recommends `https` or a Tailscale name for a host that
+  moves between networks.
+- A slow request (a parked model loading) holds the one shared inference
+  slot and delays every other request, NEAR chat included, up to the slot
+  timeout.
+- A server that is down blocks its slots. There is no automatic switch to
+  NEAR; the operator switches in Settings.
+- A changed address blocks the slot until the operator checks again. This is a
+  one-time gate keyed to a real change, not a time-based expiry.
+- Seraph's endpoint classification stays narrow; the trust in a Tailscale
+  address is scoped to this one checked endpoint.
+- Embedding switches cost a re-index; recall is lexical until it finishes. A
+  re-check that finds new addresses (for example after a DHCP change) is a new
+  endpoint revision and also needs a full re-index.
+
+## Inspected sources
+
+- `develop` @ `6bbe5f93`: `backend/src/model_fabric/{configuration,selector,retirement,near_client,near_tee,near_tee_embeddings,caller_context}.py`,
+  `backend/src/llm_runtime.py` (legacy local profiles, strict-local check,
+  NEAR TEE dispatch), `backend/src/memory/{embedder,near_embedding_reindex}.py`.
+- ADR-035 and its amendments, ADR-037, the Project Constitution.
+- The operator's plan as approved on 2026-12-09.

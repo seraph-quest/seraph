@@ -10,7 +10,8 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import update, text, event
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from src.db.engine import create_database_engine
 from sqlmodel import select
 
 from config.settings import settings
@@ -233,7 +234,7 @@ async def test_corrupt_outer_header_is_bounded_before_any_body_or_file(documenta
 def process_cleaner(database_url,workspace,values,mode,barrier,results):
     settings.workspace_dir=workspace
     async def run():
-        engine=create_async_engine(database_url,connect_args={'timeout':10})
+        engine=create_database_engine(database_url)
         shadow_functions_newer_than_floor(engine)
         factory=async_sessionmaker(engine,expire_on_commit=False)
         sessions=0;physical=0;unlinks=0;final_cas=[]

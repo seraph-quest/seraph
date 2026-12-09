@@ -16,6 +16,7 @@ from config.settings import settings
 from src.db import engine as db_engine
 from src.db.engine import StateProviderUnavailable, set_state_gate, state_gate
 from src.runtime_plugins import worker as worker_module
+from tests.support.sync import within
 from src.runtime_plugins.worker import (DEGRADABLE, MANDATORY, ProviderActivationError, ProviderWorker, attach,
                                         current_worker, domain_provider_unavailable)
 
@@ -479,7 +480,7 @@ async def contended_database(tmp_path):
     ``override_session_factory`` for the test's task.
     """
     from sqlalchemy import create_engine, event
-    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import sessionmaker
     from sqlmodel import SQLModel
     import src.db.models  # noqa: F401 - registers every table
@@ -490,11 +491,15 @@ async def contended_database(tmp_path):
     with sync.begin() as connection:
         seed_legacy_inventory_sync(connection)
     sync.dispose()
-    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    engine = db_engine.create_database_engine(f"sqlite+aiosqlite:///{path}")
 
     @event.listens_for(engine.sync_engine, "connect")
-    def configure(connection, _record):
-        connection.cursor().execute("PRAGMA busy_timeout=50")
+    def configure(connection, _record):  # after the production pragmas
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA busy_timeout=50")
+        cursor.close()
+    async with engine.connect():
+        pass  # the file is in WAL mode, as in production, before a test holds its writer lock
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     with db_engine.override_session_factory(factory):
         yield path, factory
@@ -581,10 +586,12 @@ async def test_concurrent_rechecks_and_shutdown_serialize_status(contended_db, m
     import asyncio
     worker = _active_worker()
     inside = []
+    entered = asyncio.Event()
     original = worker_module._tasks_predicate
 
     async def slow_tasks():
         inside.append("enter")
+        entered.set()
         await asyncio.sleep(0.05)
         inside.append("exit")
         return await original()
@@ -594,8 +601,9 @@ async def test_concurrent_rechecks_and_shutdown_serialize_status(contended_db, m
     assert inside == ["enter", "exit", "enter", "exit"]
     assert first["mandatory_ready"] and second["mandatory_ready"]
     # Shutdown marks taken mid-recheck are never overwritten by that recheck.
+    entered.clear()
     recheck = asyncio.create_task(worker.readiness())
-    await asyncio.sleep(0.01)
+    await within(entered.wait(), what="the recheck running its predicate")
     worker.close_gate()
     await recheck
     assert all(worker.status[name].state == "deactivated" for name in worker.status)

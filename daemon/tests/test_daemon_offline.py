@@ -1,12 +1,8 @@
 """Daemon offline backend resilience — verify daemon handles unreachable backend gracefully.
-
-These tests depend on macOS-specific packages (PyObjC, Quartz) via seraph_daemon.
-They are automatically skipped on non-macOS platforms (e.g., GitHub CI on Linux).
 """
 
 import asyncio
 import json
-import platform
 import sys
 import os
 from pathlib import Path
@@ -14,18 +10,13 @@ from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
 
-# Skip entire module on non-macOS (daemon uses PyObjC / Quartz)
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS (PyObjC, Quartz)",
-)
-
 httpx = pytest.importorskip("httpx")
 
 # We need to import the daemon module; adjust sys.path for the daemon directory
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from seraph_daemon import format_active_window, get_frontmost_app_name, poll_loop
+from tests.polls import run_polls
 
 
 class _NoopScreenRuntime:
@@ -110,21 +101,16 @@ class TestPollLoopOfflineBackend:
              patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 poll_loop(
                     "http://localhost:9999",
                     interval=0.05,
                     idle_timeout=300,
                     verbose=False,
                     screen_runtime=_NoopScreenRuntime(),
-                )
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.12)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         mock_client.post.assert_not_called()
         status = json.loads(Path(status_file).read_text(encoding="utf-8"))
@@ -172,21 +158,16 @@ class TestPollLoopOfflineBackend:
              patch("ocr.screenshot.capture_screen_png", side_effect=RuntimeError("boom")), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 poll_loop(
                     "http://localhost:9999",
                     interval=0.05,
                     idle_timeout=300,
                     verbose=False,
                     screen_runtime=_NoopScreenRuntime(),
-                )
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.12)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         status = json.loads(Path(status_file).read_text(encoding="utf-8"))
         assert status["capture_ready"] is False
@@ -233,21 +214,16 @@ class TestPollLoopOfflineBackend:
              patch("ocr.screenshot.capture_screen_png", return_value=None), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
+            await run_polls(
                 poll_loop(
                     "http://localhost:9999",
                     interval=0.05,
                     idle_timeout=300,
                     verbose=False,
                     screen_runtime=_NoopScreenRuntime(),
-                )
+                ),
+                polls=3,
             )
-            await asyncio.sleep(0.12)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         status = json.loads(Path(status_file).read_text(encoding="utf-8"))
         assert status["capture_ready"] is False
@@ -275,16 +251,10 @@ class TestPollLoopOfflineBackend:
              patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            # Run the poll loop for a short time
-            task = asyncio.create_task(
-                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False)
+            await run_polls(
+                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False),
+                polls=4,
             )
-            await asyncio.sleep(0.2)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         # Should have attempted at least one post
         assert call_count >= 1
@@ -313,15 +283,10 @@ class TestPollLoopOfflineBackend:
              patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
-                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False)
+            await run_polls(
+                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False),
+                polls=4,
             )
-            await asyncio.sleep(0.2)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         assert call_count >= 1
 
@@ -344,15 +309,10 @@ class TestPollLoopOfflineBackend:
              patch("seraph_daemon.get_idle_seconds", return_value=600.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
-                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False)
+            await run_polls(
+                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False),
+                polls=4,
             )
-            await asyncio.sleep(0.2)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         # Should NOT have posted since user is idle
         assert call_count == 0
@@ -376,15 +336,10 @@ class TestPollLoopOfflineBackend:
              patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
              patch("httpx.AsyncClient", return_value=mock_client):
 
-            task = asyncio.create_task(
-                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False)
+            await run_polls(
+                poll_loop("http://localhost:9999", interval=0.05, idle_timeout=300, verbose=False),
+                polls=6,
             )
-            await asyncio.sleep(0.3)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
         # Only one POST since window never changes
         assert len(posts) == 1

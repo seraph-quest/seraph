@@ -88,7 +88,9 @@ async def create_kernel(accounting_db, *, strategy=None, admit_only=False, prepa
             owner_principal_id=task.owner_principal_id,owner_session_id=task.owner_session_id,
             admission_budget_json=serialize_admission_budget(GoalAdmissionBudget(reviewed_grant=True,
                 grant_id="kernel-review",max_outstanding_jobs=1,max_attempts=1,max_runtime_seconds=300))))
-        db.add(task);db.add(attempt)
+        db.add(task)
+        await db.flush()  # the attempt's foreign key needs the task row first
+        db.add(attempt)
     spec=spec_for(task,attempt,inputs(),deadline=now+timedelta(seconds=300),strategy=strategy)
     if prepare_only:
         return jobs,task,attempt,spec,None,None

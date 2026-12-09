@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar, Token
 from typing import AsyncGenerator, Callable, Iterable, Iterator
@@ -17,7 +18,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.db.connection import open_connection
+from src.db.connection import OwningQueuePool, open_connection
 from src.workspace import canonical_workspace_database_path, canonical_workspace_registry
 
 _db_path = str(canonical_workspace_database_path(settings.workspace_dir))
@@ -51,13 +52,104 @@ logger = logging.getLogger(__name__)
 # when it held SQLite's writer lock long enough to stall other requests.
 _WRITE_HOLD_WARN_SECONDS = 1.0
 _WRITE_STARTED_AT = "seraph_write_started_at"
+# The asyncio task that started each open write transaction. A task that holds
+# SQLite's writer lock and then writes on a second connection waits out the
+# whole busy timeout behind itself; ``current_task_holds_write`` lets a
+# best-effort writer (the runtime audit) defer instead.
+_WRITE_TASK = "seraph_write_task"
+_tasks_holding_write: "weakref.WeakKeyDictionary[asyncio.Task, int]" = weakref.WeakKeyDictionary()
+# Futures that ``wait_for_write_to_end`` callers await, one per holding task.
+_write_end_waiters: "weakref.WeakKeyDictionary[asyncio.Task, asyncio.Future]" = weakref.WeakKeyDictionary()
 _WRITE_STATEMENTS = ("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE", "REPLACE")
 _CODE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + os.sep
+
+
+def _running_task() -> asyncio.Task | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:  # a worker thread without an event loop
+        return None
 
 
 def _note_write_start(conn, _cursor, statement, _parameters, _context, _executemany) -> None:
     if _WRITE_STARTED_AT not in conn.info and statement.lstrip()[:15].upper().startswith(_WRITE_STATEMENTS):
         conn.info[_WRITE_STARTED_AT] = time.monotonic()
+        task = _running_task()
+        # The task stays marked until checkin, not just to the COMMIT event:
+        # that event fires before the DBAPI commit, while SQLite still holds
+        # the lock. One mark per connection, however many transactions it runs.
+        if task is not None and _WRITE_TASK not in conn.info:
+            conn.info[_WRITE_TASK] = task
+            _tasks_holding_write[task] = _tasks_holding_write.get(task, 0) + 1
+
+
+def _release_write_task(info) -> None:
+    task = info.pop(_WRITE_TASK, None)
+    if task is None:
+        return
+    remaining = _tasks_holding_write.get(task, 0) - 1
+    if remaining > 0:
+        _tasks_holding_write[task] = remaining
+    else:
+        _tasks_holding_write.pop(task, None)
+        _wake_write_end_waiter(task)
+
+
+def _wake_write_end_waiter(task) -> None:
+    waiter = _write_end_waiters.pop(task, None)
+    if waiter is None or waiter.done():
+        return
+    try:
+        # A connection's checkin can run on another thread (garbage collection).
+        waiter.get_loop().call_soon_threadsafe(_resolve_waiter, waiter, task)
+    except RuntimeError:  # that loop has closed: nothing can still be waiting
+        pass
+
+
+def _resolve_waiter(waiter: asyncio.Future, task) -> None:
+    # Woken by a release: drop the done callback, or a long-lived holder that
+    # defers on every pass collects one per wait. Not while a newer waiter for
+    # the same task is registered: removal strips every copy, and that waiter
+    # still needs the task's end to wake it.
+    if task not in _write_end_waiters:
+        task.remove_done_callback(_wake_write_end_waiter)
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+def current_task_holds_write() -> bool:
+    """Whether the running task has a write transaction open on some connection.
+
+    Counted from the first write statement until the connection is checked in.
+    Sessions check in at commit and rollback. A connection kept checked out
+    past its commit (``engine.connect()`` with a mid-life commit) still counts
+    until it is returned, so a best-effort write deferred in that window is
+    written later, not lost.
+
+    A write on another connection would then wait for a lock its own caller
+    holds: the full busy timeout, and then fail.
+    """
+    task = _running_task()
+    return task is not None and _tasks_holding_write.get(task, 0) > 0
+
+
+async def wait_for_write_to_end(task: asyncio.Task) -> None:
+    """Return once ``task`` holds no open write transaction, or has finished.
+
+    A connection the garbage collector reclaims without a checkin can keep a
+    finished task's mark, so the task's end also releases the wait.
+
+    ``task`` itself must never await this (directly, or through an untimed
+    ``drain_tracked_tasks``) while it holds the write: it would wait on itself.
+    """
+    if task.done() or _tasks_holding_write.get(task, 0) <= 0:
+        return
+    waiter = _write_end_waiters.get(task)
+    if waiter is None:
+        waiter = asyncio.get_running_loop().create_future()
+        _write_end_waiters[task] = waiter
+        task.add_done_callback(_wake_write_end_waiter)
+    await asyncio.shield(waiter)
 
 
 def _write_call_site() -> str:
@@ -102,6 +194,7 @@ def _forget_write_start(_dbapi_connection, connection_record) -> None:
     # #1408: a mark still present here belongs to a write transaction that
     # ended without a commit/rollback report (its connection was invalidated
     # by a cancellation). Report a long hold before dropping the mark.
+    _release_write_task(connection_record.info)
     started = connection_record.info.pop(_WRITE_STARTED_AT, None)
     if started is not None:
         _warn_if_long_hold(started)
@@ -127,6 +220,7 @@ def create_database_engine(url: str) -> AsyncEngine:
         url,
         echo=settings.database_echo,
         connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
+        poolclass=OwningQueuePool,
         pool_size=20,
         max_overflow=0,
         pool_timeout=3,

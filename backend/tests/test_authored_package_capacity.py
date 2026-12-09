@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select,text
 
 from tests.test_inference_accounting import accounting_db
-from src.db.models import WorkflowRunState
+from src.db.models import Session,WorkflowRunState
 from src.execution.tool_package_profile import canonical
 from src.work_board.repository import BoardError
 from src.work_board.tool_package_native import claim_authored_capacity,job_id
@@ -26,13 +26,20 @@ def queued(name,package="local.capacity-test",goal="goal-one",priority=50):
         status="queued",priority=priority,declared_authority_json=canonical(authority).decode(),authority_digest=_digest(authority))
 
 
+async def seed(factory,rows):
+    """The owner's session, then the jobs that reference it."""
+    async with factory.accounting_sessions() as db:
+        db.add(Session(id="capacity-root",owner_principal_id="capacity-owner"))
+        await db.flush()
+        db.add_all(rows)
+
+
 @pytest.mark.asyncio
 async def test_two_goal_claim_race_and_distinct_package(accounting_db):
     _,_,factory=accounting_db
     first=queued("first",goal="goal-one");second=queued("second",goal="goal-two")
     other=queued("other",package="local.independent-test",goal="goal-three")
-    async with factory.accounting_sessions() as db:
-        db.add_all([first,second,other])
+    await seed(factory,[first,second,other])
     start=asyncio.Event()
     async def claim(identity):
         await start.wait()
@@ -66,7 +73,7 @@ async def test_higher_numeric_priority_owns_next_claim(accounting_db,candidate_p
     candidate=queued("candidate",priority=candidate_priority)
     peer=queued("peer",priority=peer_priority)
     candidate.started_at=peer.started_at=datetime(2026,10,4,tzinfo=timezone.utc)
-    async with factory.accounting_sessions() as db:db.add_all([candidate,peer])
+    await seed(factory,[candidate,peer])
     async with factory.accounting_sessions() as db:
         await db.execute(text("BEGIN IMMEDIATE"))
         row=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==candidate.run_identity))
@@ -89,7 +96,7 @@ async def test_equal_priority_orders_earlier_start_then_identity(accounting_db,t
         # The later identity still wins when it was ready first.
         first.started_at+=timedelta(seconds=1)
         first,last=last,first
-    async with factory.accounting_sessions() as db:db.add_all([first,last])
+    await seed(factory,[first,last])
     async with factory.accounting_sessions() as db:
         await db.execute(text("BEGIN IMMEDIATE"))
         later=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==last.run_identity))
@@ -106,7 +113,7 @@ async def test_malformed_binding_fail_closed(accounting_db):
     _,_,factory=accounting_db
     low=queued("low",priority=80);high=queued("high",priority=100)
     high.started_at=low.started_at
-    async with factory.accounting_sessions() as db:db.add_all([low,high])
+    await seed(factory,[low,high])
     async with factory.accounting_sessions() as db:
         await db.execute(text("BEGIN IMMEDIATE"))
         row=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==low.run_identity))
@@ -126,7 +133,7 @@ async def test_malformed_binding_fail_closed(accounting_db):
 async def test_owner_history_query_is_bounded(accounting_db):
     _,_,factory=accounting_db
     rows=[queued(f"bounded-{index}") for index in range(4097)]
-    async with factory.accounting_sessions() as db:db.add_all(rows)
+    await seed(factory,rows)
     async with factory.accounting_sessions() as db:
         await db.execute(text("BEGIN IMMEDIATE"))
         row=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==rows[0].run_identity))

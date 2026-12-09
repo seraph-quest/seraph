@@ -1712,7 +1712,9 @@ the Constitution and ADRs remain the target authority.
 
 Readiness remains specific to the selected profile. The CPU core, canonical
 workspace and operator controls work without a local model, GPU, VLM service or
-optional companion. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
+accepts the operator's own OpenAI-compatible server as a per-slot choice; it
+is **Planned**: no route uses it yet. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator

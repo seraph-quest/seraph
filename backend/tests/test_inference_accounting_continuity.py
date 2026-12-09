@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-from sqlalchemy.ext.asyncio import create_async_engine
+from src.db.engine import create_database_engine
 from sqlmodel import SQLModel
 
 from tests.test_inference_accounting import accounting_db, request, setup_configuration
@@ -59,7 +59,7 @@ async def test_empty_other_root_cannot_bootstrap_and_managed_rebind_retains_liab
     await engine.dispose()
     target = root.parent / "new-empty-root"
     target.mkdir()
-    new_engine = create_async_engine(f"sqlite+aiosqlite:///{target / 'seraph.db'}")
+    new_engine = create_database_engine(f"sqlite+aiosqlite:///{target / 'seraph.db'}")
     async with new_engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)
     await new_engine.dispose()

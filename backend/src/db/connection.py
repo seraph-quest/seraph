@@ -13,8 +13,18 @@ With the stock driver that close does not end the transaction:
   first close: one clears the connection before the other closes it, and a
   close queued after the worker thread ended waits forever.
 
-``open_connection`` gives both layers one owner for the close. It is the
-``async_creator_fn`` of every engine in ``src``.
+``open_connection`` gives both layers one owner for the close. Every engine in
+``src`` opens its connections through it.
+
+SQLAlchemy sets a new connection up (SQL functions, pragmas, and on an engine's
+first use a wait for another task's setup) before its pool owns it. When that
+fails or is cancelled, the stock pool drops the connection unclosed and its
+worker thread lives until garbage collection. When a record whose connection was
+invalidated reconnects, the stock pool waits for that close, and a second cancel
+there loses the record's place in the pool for good. ``OwningQueuePool`` closes
+without waiting in both cases (#1241). A second cancel during a pre-ping, or while
+a record recycled after a pool-wide invalidation reconnects, can still lose the
+place, as in the stock pool.
 """
 from __future__ import annotations
 
@@ -27,6 +37,8 @@ from typing import Any
 
 import aiosqlite
 from aiosqlite.core import _STOP_RUNNING_SENTINEL
+from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
+from sqlalchemy.pool.base import _ConnectionRecord
 
 
 class _ReleasingConnection(sqlite3.Connection):
@@ -117,3 +129,33 @@ def open_connection(database: str, *, iter_chunk_size: int = 64, **kwargs: Any) 
     # As SQLAlchemy does for its own aiosqlite connections: never block interpreter exit.
     connection._thread.daemon = True
     return connection
+
+
+class OwningQueuePool(AsyncAdaptedQueuePool):
+    """The async queue pool, but a connection whose setup does not finish is closed."""
+
+    def _create_connection(self) -> ConnectionPoolEntry:
+        record = _ConnectionRecord(self, connect=False)
+        self._connect(record)
+        return record
+
+    def _do_get(self) -> ConnectionPoolEntry:
+        record = super()._do_get()
+        if record.dbapi_connection is None:  # its last connection was invalidated
+            try:
+                self._connect(record)
+            except BaseException:
+                self._do_return_conn(record)
+                raise
+        return record
+
+    @staticmethod
+    def _connect(record: _ConnectionRecord) -> None:
+        try:
+            record.get_connection()  # opens it and runs every setup step
+        except BaseException:
+            connection = record.driver_connection
+            record.dbapi_connection = None
+            if connection is not None:
+                connection.stop()  # does not wait, so a second cancel cannot interrupt it
+            raise

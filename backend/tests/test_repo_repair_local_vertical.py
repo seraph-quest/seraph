@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 import threading
 from typing import Any
 
@@ -217,11 +216,28 @@ def _write_safe_pending_projection(payload: dict[str, Any]) -> None:
 
 
 def _git_env(home: Path) -> dict[str, str]:
+    # maintenance.auto=false and gc.auto=0: otherwise ``git commit`` starts the
+    # detached ``git maintenance run --auto``.
+    # Since git 2.55 (git commit 6e95b07e5fd8) that child owns the empty
+    # ``.git/objects/maintenance.lock`` until it finishes, after the commit has
+    # returned, so the receipt taken right after the commit could include the
+    # lock and a later one not. The repo-repair supervisor's own git calls pass
+    # the same settings (src/execution/repo_supervisor.py). Inherited variables
+    # that would override them or redirect the fixture repository are dropped.
+    inherited = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_TEMPLATE_DIR"}
+    }
     return {
-        **os.environ,
+        **inherited,
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(home / "gitconfig"),
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "maintenance.auto",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "gc.auto",
+        "GIT_CONFIG_VALUE_1": "0",
     }
 
 
@@ -970,6 +986,30 @@ async def _prepare_native_flow(
     }
 
 
+def test_fixture_repository_receipt_follows_its_last_git_process(tmp_path: Path, monkeypatch):
+    """No fixture git process may still be alive to change the tree after the receipt.
+
+    git's own trace2 log records every process it starts. If ``git commit``
+    starts the detached ``git maintenance run --auto``, that child can hold the
+    empty ``.git/objects/maintenance.lock`` after the commit returns and delete
+    it after ``source_before`` was taken (git >= 2.55; CI on PR #1455).
+    """
+
+    trace = tmp_path / "git-trace2.jsonl"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    repository, source_before, git_before = _init_repository(workspace)
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert [event["name"] for event in events if event["event"] == "cmd_name"] == [
+        "init", "config", "config", "add", "commit",
+    ]
+    assert [event["argv"] for event in events if event["event"] == "child_start"] == []
+    assert not (repository / ".git" / "objects" / "maintenance.lock").exists()
+    assert _tree_receipt(repository) == source_before
+    assert _tree_receipt(repository / ".git") == git_before
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_local_native_repo_repair_api_vertical(client, async_db, tmp_path: Path, monkeypatch):
@@ -1506,9 +1546,7 @@ async def test_local_native_api_cancel_reconciles_same_job(
                 cancel_sent = emergency_cancel.status_code == 200
         await _quiesce_tasks(dispatch_task)
         if child_pid is not None:
-            child_deadline = time.monotonic() + 45.0
-            while time.monotonic() < child_deadline and _pid_is_running(child_pid):
-                await asyncio.sleep(0.02)
+            await wait_until(lambda: not _pid_is_running(child_pid), bound=45.0, what="the nested child exiting")
 
 
 @pytest.mark.asyncio

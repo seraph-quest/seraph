@@ -12,13 +12,13 @@ import uuid
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
 from config.settings import settings
+from src.db.engine import create_database_engine
 from src.db.models import (
     Goal,
     Secret,
@@ -2586,11 +2586,7 @@ async def test_goal_snapshot_artifact_readback_success_contract_passes_readiness
 @pytest.mark.asyncio
 async def test_claim_enforces_global_and_per_executor_limits(tmp_path):
     repository = WorkBoardRepository()
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'dispatcher-limits.db'}",
-        connect_args={"check_same_thread": False},
-        poolclass=NullPool,
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'dispatcher-limits.db'}")
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -2799,19 +2795,8 @@ async def test_priority_then_fifo(async_db):
 async def test_racing_passes_create_one_attempt(tmp_path: Path):
     """Two real SQLite writers can produce only one fenced active attempt."""
 
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'racing-dispatch.db'}",
-        connect_args={"check_same_thread": False},
-        poolclass=NullPool,
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'racing-dispatch.db'}")
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _configure_sqlite(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
 
     runtime_tables = [
         Session.__table__,

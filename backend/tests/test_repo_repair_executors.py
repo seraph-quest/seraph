@@ -225,7 +225,7 @@ def test_local_executor_rejects_and_reaps_nested_processes(tmp_path: Path):
         "from pathlib import Path\n\n"
         "def test_value():\n"
         "    child = subprocess.Popen([sys.executable, '-c', "
-        "\"from pathlib import Path; import os, time; Path('child.pid').write_text(str(os.getpid())); time.sleep(30)\"])\n"
+        "\"from pathlib import Path; import os, time; Path('child.pid').write_text(str(os.getpid())); time.sleep(300)\"])\n"
         "    time.sleep(0.2)\n"
         "    assert child.poll() is None\n",
         encoding="utf-8",
@@ -245,15 +245,15 @@ def test_local_executor_rejects_and_reaps_nested_processes(tmp_path: Path):
     pid_file = stage / "child.pid"
     assert pid_file.is_file()
     child_pid = int(pid_file.read_text(encoding="utf-8"))
-    deadline = time.monotonic() + 1
-    while time.monotonic() < deadline:
+
+    def gone() -> bool:
         try:
             os.kill(child_pid, 0)
         except ProcessLookupError:
-            break
-        time.sleep(0.02)
-    else:
-        pytest.fail("nested child survived the executor cleanup boundary")
+            return True
+        return False
+    # The child would live 300 s on its own, far longer than this wait.
+    wait_until_blocking(gone, bound=15, what="the executor cleanup ending the nested child")
 
 
 def test_local_executor_rejects_child_created_output_symlink(tmp_path: Path):

@@ -1505,6 +1505,8 @@ async def _reconcile_original_repository_stop(service, jobs, *, job_id, owner,
     lane = service._iterative_lanes.pop(job_id, None)
     if lane is not None:
         lane.clear_quarantine()
+    source.release_repository_iteration_handles(service, job_id=job_id,
+        original=context["original"], work=context["work"])
 
 
 async def _reconcile_original_repository_cleanup(service, jobs, *, job_id, owner,
@@ -1533,7 +1535,7 @@ async def _reconcile_original_repository_cleanup(service, jobs, *, job_id, owner
         readback = source._repository_record(run, "repository:readback:" + identity)
         stopping = source._repository_record(run, "repository:stop-intent:v1")
         committed = cleanup is not None or readback is not None
-        _, work, *_ = source.read_repository_original(run)
+        original, work, *_ = source.read_repository_original(run)
         capped_failure = readback is not None and readback.get("status") == "failed" and index == work.limits.max_iterations
     if unknown and committed:
         # The Source GET owns its one registered knownpost fence/primary.
@@ -1624,6 +1626,7 @@ async def _reconcile_original_repository_cleanup(service, jobs, *, job_id, owner
         lane = service._iterative_lanes.pop(job_id, None)
         if lane is not None:
             lane.clear_quarantine()
+        source.release_repository_iteration_handles(service, job_id=job_id, original=original, work=work)
     if terminal_stop is not None:
         async with jobs._session() as db:
             revision = (await jobs._fetch(db, job_id)).revision

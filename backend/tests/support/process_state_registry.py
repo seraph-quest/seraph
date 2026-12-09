@@ -52,14 +52,19 @@ PROCESS_STATE: dict[str, Entry] = {
         "#1103 bwrap --help flag set per resolved binary path; a pure function of that binary")),
     "src.execution.repo_isolation:_cache": Entry("container", RESTORE),
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_COMMANDS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_OWNERS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_READIES": Entry("container", RESTORE),
+    # The original producer's weak maps hold each other's keys in their values
+    # (a ready holds its owner, an owner its service, a service its jobs), so
+    # their entries never die with a test: before this reset every test's
+    # engine and compiled-statement cache stayed alive, and a single-process
+    # shard's full collections grew to several seconds (#1217).
+    "src.execution.repo_original_producer:_COMMANDS": Entry("container", Reset("src.execution.repo_original_producer:_COMMANDS.clear")),
+    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", Reset("src.execution.repo_original_producer:_ENABLED_SERVICES.clear")),
+    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", Reset("src.execution.repo_original_producer:_LIVE_COMPLETIONS.clear")),
+    "src.execution.repo_original_producer:_OWNERS": Entry("container", Reset("src.execution.repo_original_producer:_OWNERS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_GROUPS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_SCOPES.clear")),
+    "src.execution.repo_original_producer:_READIES": Entry("container", Reset("src.execution.repo_original_producer:_READIES.clear")),
     "src.extensions.capability_execution:_JOURNAL_LOCKS": Entry("container", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts": Entry("container", RESTORE),
     "src.guardian.opportunity_runtime:_executions": Entry("container", RESTORE),

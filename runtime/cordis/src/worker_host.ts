@@ -4,8 +4,12 @@
  * transferable plugin. It starts exactly one worker (backend/src/runtime_plugins/worker_entry.py), in its own
  * process group and with a closed argv and environment, and never starts a second one: losing the worker ends
  * the managed entry, and a restart is a fresh start. It reads no setting and no secret. The launch record
- * (the backend's environment) is a pipe on descriptor 3 that only the worker reads. */
+ * (the backend's environment) is a pipe on descriptor 3 that only the worker reads.
+ *
+ * The plugin tree's channel (#1211) is two more inherited descriptors, one per direction: the worker reads
+ * frames on 4 and writes them on 5. Losing the tree is parent loss to the worker. */
 import { spawn, type ChildProcess } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import { closeSync } from 'node:fs';
 import { constants } from 'node:os';
@@ -15,8 +19,10 @@ import { closed, decodeJson, integer, MAX_FRAME, ProtocolError, type Json } from
 export const WORKER_BOOTSTRAP = "import runpy,sys\nsys.path.insert(0,sys.argv[1])\nrunpy.run_module('src.runtime_plugins.worker',run_name='__main__',alter_sys=True)\n";
 /** Where the launcher leaves the launch record. */
 export const LAUNCH_FD = 3;
+/** The plugin tree's channel, as the worker sees it: it reads frames on the first and writes them on the second. */
+export const TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 });
 /** Exits of the managed entry itself; every other code is the worker's own (worker_entry.EXIT_CODES). */
-export const EXIT = Object.freeze({ stopped: 0, refused: 64, protocol: 65, spawnFailed: 70, workerLost: 71 });
+export const EXIT = Object.freeze({ stopped: 0, refused: 64, protocol: 65, spawnFailed: 70, workerLost: 71, treeLost: 76 });
 
 export interface WorkerSpec { interpreter: string; backendRoot: string; }
 export interface WorkerLaunch { command: string; args: string[]; env: Record<string, string>; cwd: string; }
@@ -32,6 +38,8 @@ export function workerLaunch(spec: WorkerSpec, parentPid: number): WorkerLaunch 
 type WorkerMethod = 'worker.hello' | 'worker.shutdown';
 const FRAME_FIELDS = ['protocol', 'boot_nonce', 'request_id', 'seq', 'kind', 'method', 'payload'];
 export interface WorkerExit { code: number; reason: string; }
+/** Serves the plugin tree on the worker's channel until the worker closes it (resolves) or the tree fails (rejects). */
+export type TreeServer = (input: Readable, output: Writable) => Promise<void>;
 
 export class WorkerHost {
   private child: ChildProcess | undefined;
@@ -46,7 +54,7 @@ export class WorkerHost {
 
   /** `onReady` gets the worker's pid once it holds the workspace and listens. A provider that failed meanwhile does
    * not change that: the application serves its status and repair routes with typed blocks. */
-  constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void) {}
+  constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void, private readonly tree?: TreeServer) {}
 
   /** Start the worker and resolve when it is gone and its process group is empty of survivors. Call once. */
   run(): Promise<WorkerExit> {
@@ -55,7 +63,8 @@ export class WorkerHost {
       const launch = workerLaunch(this.spec, process.pid);
       // `detached` makes the worker the leader of its own session and group: a terminal's Ctrl-C reaches only
       // this process, and the whole group can be killed without touching anything else.
-      const child = this.child = spawn(launch.command, launch.args, { cwd: launch.cwd, env: launch.env, detached: true, stdio: ['pipe', 'pipe', 'inherit', LAUNCH_FD] });
+      const stdio = this.tree ? ['pipe', 'pipe', 'inherit', LAUNCH_FD, 'pipe', 'pipe'] as const : ['pipe', 'pipe', 'inherit', LAUNCH_FD] as const;
+      const child = this.child = spawn(launch.command, launch.args, { cwd: launch.cwd, env: launch.env, detached: true, stdio: [...stdio] });
       // Only the worker keeps the launch record's read end.
       closeSync(LAUNCH_FD);
       child.once('error', () => { if (child.pid === undefined) resolve({ code: EXIT.spawnFailed, reason: 'worker_not_started' }); });
@@ -66,11 +75,27 @@ export class WorkerHost {
       child.once('exit', (code, signal) => {
         // Anything the worker left in its group dies with it. This runs in the same turn that learned of the exit.
         this.killGroup();
-        child.stdin!.destroy();
-        child.stdout!.destroy();
+        for (const stream of child.stdio) stream?.destroy();
         resolve(this.outcome(code, signal));
       });
-      if (child.pid !== undefined) this.send('worker.hello');
+      if (child.pid !== undefined) {
+        this.send('worker.hello');
+        if (this.tree) this.serveTree(child, this.tree);
+      }
+    });
+  }
+
+  /** The tree's end of the channel. A tree that fails while the worker lives is lost: the worker is told the
+   * orderly way, by parent loss, and this process ends with `treeLost` once the worker has gone. */
+  private serveTree(child: ChildProcess, tree: TreeServer): void {
+    const toWorker = child.stdio[TREE_FDS.toWorker] as Writable, fromWorker = child.stdio[TREE_FDS.fromWorker] as Readable;
+    // A worker that is already gone reports itself through `exit`.
+    toWorker.on('error', () => {});
+    fromWorker.on('error', () => {});
+    let served: Promise<void>;
+    try { served = tree(fromWorker, toWorker); } catch (error) { served = Promise.reject(error); }
+    served.then(() => {}, () => {
+      if (child.exitCode === null && child.signalCode === null) this.abandon('plugin_tree_lost', EXIT.treeLost);
     });
   }
 

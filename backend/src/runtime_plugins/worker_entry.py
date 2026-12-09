@@ -21,7 +21,8 @@ Order, which the design review fixes (items 2, 3, 4 and 7 on #1026):
    Linux sends PDEATHSIG when the forking thread exits.
 4. The frame pipes move off fds 0 and 1 to private non-inheritable
    descriptors, so a later grandchild can neither inject frames nor keep the
-   parent-loss pipe open.
+   parent-loss pipe open. In serving mode the plugin tree's channel on fds 4
+   and 5 (#1211, ``tree_channel``) moves the same way.
 5. Only now are settings (and with them the env file) loaded. The composition
    profile is validated, the worker takes the workspace owner lock and
    activates the mandatory providers first (``ProviderWorker``, #1024).
@@ -817,6 +818,9 @@ def main() -> int:
         parent_watch = _arm_parent_death(parent_pid, hardening)
         try:
             frames_in, frames_out = _detach_stdio()
+            if LAUNCH_FD_ENV in os.environ:
+                from .tree_channel import detach_tree_descriptors
+                detach_tree_descriptors()
             env_names = sorted(os.environ)  # what the parent passed; never the launch record's names
             launch, loop_factory = None, None
             if LAUNCH_FD_ENV in os.environ:

@@ -1,6 +1,8 @@
-"""Python owns one trusted child, bounded anonymous pipes and positive cleanup.
+"""Python owns one session on the plugin tree's channel, bounded frames and positive cleanup.
 
-This is a lifecycle host, not a policy engine, agent loop, sandbox or second lane.
+This is a lifecycle host, not a policy engine, agent loop, sandbox or second lane. Since #1211 it starts no
+process: the managed supervisor runs the plugin tree and hands the worker its channel (``tree_channel``). A boot
+is one session on that channel. ``process`` below is that session; its names are kept from the child it replaced.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from src.utils.clock import get_clock
 from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async, scoped_composition
 from .contracts import SERVICE_METHODS, validate_request, validate_result
 from .protocol import MAX_PENDING, ProtocolError, encode_frame, read_frame, rpc_deadline
+from .tree_channel import TreeChannel, TreeChannelUnavailable, TreeSession, inherited_channel
 
 STDERR_LIMIT = 65_536
 # Finite callbacks one original invocation's providers may make. Guardian
@@ -153,7 +156,7 @@ class Pending:
 
 class CordisHost:
     def __init__(self, *, node_path: Path | None = None, service_dispatch: Any = None, native_services: bool = False,
-                 package_root: Path | None = None):
+                 package_root: Path | None = None, channel: TreeChannel | None = None):
         # Only the fixed native owner may resolve/dispatch canonical invocations.
         self.service_dispatch = service_dispatch
         self._native_services = native_services
@@ -161,10 +164,12 @@ class CordisHost:
         self.node_path = node_path
         # A separately reviewed package copy (e.g. an alternative profile); None is the checked-in package.
         self.package_root = package_root
+        # Where the plugin tree is (#1211): None is the managed supervisor's channel, when there is one.
+        self.channel = channel
         self.state = "stopped"
         self.reason: str | None = "not_started"
         self.reviewed: ReviewedComposition | None = None
-        self.process: asyncio.subprocess.Process | None = None
+        self.process: TreeSession | None = None
         self.boot_nonce: str | None = None
         self._out_seq = 0
         self._in_seq = 0
@@ -319,6 +324,12 @@ class CordisHost:
         from .profiles import booted_profile
         booted = booted_profile()
         self.reviewed = scoped_composition(self.reviewed, None if booted is None else booted.profile.bundles)
+        channel = self.channel if self.channel is not None else inherited_channel()
+        if channel is None:
+            # Not under the managed supervisor (#1211): there is no tree, and this host never starts one.
+            self.state, self.reason = "blocked", "cordis_channel_unavailable"
+            self._plugins = []
+            return False
         if self._native_services and self.service_dispatch is None:
             # Construction has no DB/contact side effects. Resolve the fixed
             # owner only after the reviewed package preflight.
@@ -340,20 +351,18 @@ class CordisHost:
         self._cleanup_state, self._cordis_disposal = "pending", "not_started"
         self._reaped, self.stderr_bytes = False, 0
         self.process = None
-        # Reserve process ownership before subprocess creation. Shield creation
-        # so cancellation cannot lose the returned trusted child handle.
-        spawn = self._task("spawn", asyncio.create_subprocess_exec(
-            *self.reviewed.child_argv,
-            cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=1_048_580,
-        ))
+        # Reserve session ownership before the session opens. Shield the opening
+        # so cancellation cannot lose the returned session handle.
+        spawn = self._task("spawn", channel.open_session(self.reviewed.child_argv, cwd=str(self.reviewed.root),
+                                                         env=dict(CHILD_ENV)))
         try:
             self.process = await asyncio.shield(spawn)
             # The loop that owns the child's pipes; other loops must hop onto it (#1020).
             self.owner_loop = asyncio.get_running_loop()
             self._task("stdout", self._read_loop())
-            self._task("stderr", self._stderr_loop())
+            if self.process.stderr is not None:
+                # Only a separately run tree has its own stderr; the supervisor's tree logs to the supervisor's.
+                self._task("stderr", self._stderr_loop())
             response = await self._rpc("bootstrap.hello", internal=True)
             self._plugins = response["payload"]["plugins"]
             self._verify_plugins(self._plugins)
@@ -394,6 +403,10 @@ class CordisHost:
         except HostBlocked as exc:
             self.state, self.reason = "blocked", self.reason or (
                 exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
+            await self._stop_owned(preserve_blocked=True)
+            return False
+        except TreeChannelUnavailable:
+            self.state, self.reason = "blocked", self.reason or "cordis_channel_unavailable"
             await self._stop_owned(preserve_blocked=True)
             return False
         except (OSError, ProtocolError, asyncio.TimeoutError):
@@ -732,7 +745,12 @@ class CordisHost:
         original_boot = self.boot_nonce
         now = int(get_clock().time() * 1000)
         drain_deadline = min([now + 10_000, *[pending.frame["deadline_at"] for pending in self._pending.values()]])
-        if process.returncode is None and not preserve_blocked:
+        # A session on the supervisor's channel cannot be ended any other provable way (#1211): while its frames
+        # are still in step, even a blocked boot (a deferred handshake, #1344) ends it with the orderly shutdown.
+        reader = self._tasks.get("stdout")
+        orderly = (not preserve_blocked or (getattr(process, "orderly_only", False)
+                                            and reader is not None and not reader.done()))
+        if process.returncode is None and orderly:
             try:
                 for domain, activation in list(self._facade_activations.items()):
                     # Best effort: the facade stops forwarding before the child quiesces.
@@ -814,4 +832,5 @@ class CordisHost:
             self._plugins = [{**plugin, "state": "stopped", "reason": None} for plugin in self._plugins]
 
 
+# The application's host: it attaches to the managed supervisor's channel, and is blocked without one.
 cordis_host = CordisHost(native_services=True)

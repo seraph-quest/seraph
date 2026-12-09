@@ -22,7 +22,7 @@ from sqlmodel import SQLModel
 from src.db.models import RuntimeCompositionState
 from src.runtime_plugins import external_adapters, inventory
 from src.runtime_plugins.capability_seams import seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.external_adapters import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, UNAVAILABLE_CODE,
                                                    ExternalAdaptersSeam, MCPCapabilityUnavailable, MCPPreclaimHeld,
                                                    external_adapters_seam)
@@ -77,7 +77,7 @@ def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
 def test_boot_never_cuts_the_seam_over_and_nothing_depends_on_it():
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
     assert entry.prerequisites == ()
-    assert DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
+    assert DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(DOMAIN in item.prerequisites for item in cutover_manifest())
 
 

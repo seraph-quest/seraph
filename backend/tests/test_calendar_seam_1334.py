@@ -24,7 +24,7 @@ from src.runtime_plugins import calendar_seam as seam_module, inventory
 from src.runtime_plugins.calendar_seam import (ADAPTER_OPERATIONS, EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES,
                                                UNAVAILABLE_CODE, calendar_seam)
 from src.runtime_plugins.capability_seams import CapabilitySeam, seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CALENDAR_DOMAIN, CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            introduce_optional_domains_sync, legacy_composition_digest)
@@ -71,7 +71,7 @@ def test_the_calendar_row_is_an_optional_capability_seam_in_the_capabilities_bun
 def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == CALENDAR_DOMAIN)
     assert entry.prerequisites == ()
-    assert CALENDAR_DOMAIN in OPERATOR_ONLY_DOMAINS and CALENDAR_DOMAIN not in PROOF_GATED_DOMAINS
+    assert CALENDAR_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(CALENDAR_DOMAIN in item.prerequisites for item in cutover_manifest())
 
 

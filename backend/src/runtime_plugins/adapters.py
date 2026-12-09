@@ -30,9 +30,10 @@ interface gate:
   reviewed digest, checked on every request and job. A lost child blocks only
   this domain; there is no cached proof and no timer.
 
-The boot cutover never moves these domains (``cutover.OPERATOR_ONLY_DOMAINS``,
-the #1351 review lesson): only an explicit operator transition does, so a lost
-Cordis child can never take a core surface down with them.
+The boot cutover moves these domains only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211): without
+the running tree's proof they stay on the legacy owner. A lost tree cannot take
+a core surface down with them: the tree runs in the managed supervisor, whose
+loss ends the worker too (the #1351 review lesson).
 
 **An adapter is active** while its domain is active *and* its own durable
 consent is current. Consent is only ever read here, never granted or

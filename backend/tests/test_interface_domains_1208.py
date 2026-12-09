@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 
 from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import interfaces
-from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+from src.runtime_plugins.cutover import (PROOF_GATED_DOMAINS, cutover_manifest,
                                          register_cutover_domain, run_boot_cutover, transition_domain)
 from src.runtime_plugins.interfaces import InterfaceGate, interface_gate, route_domain
 from src.runtime_plugins.ownership import (DOMAIN_PROVIDERS, DOMAINS, HTTP_DOMAIN, INTERFACE_DOMAINS,
@@ -49,8 +49,8 @@ def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_hos
     # Exactly the interfaces plus the optional capability seams (#1327) and adapter interfaces (#1209);
     # nothing else is operator-only.
     from src.runtime_plugins.ownership import ADAPTER_DOMAINS, CAPABILITY_SEAM_DOMAINS
-    assert OPERATOR_ONLY_DOMAINS == {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS, *ADAPTER_DOMAINS}
-    assert not OPERATOR_ONLY_DOMAINS & PROOF_GATED_DOMAINS
+    # #1211 PR B: no operator-only domain is left; boot cuts these over on its own proof.
+    assert {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS, *ADAPTER_DOMAINS} <= PROOF_GATED_DOMAINS
     assert PYTHON_HOST_DOMAIN not in order
     with pytest.raises(CompositionBindingError) as refused:
         register_cutover_domain(PYTHON_HOST_DOMAIN)

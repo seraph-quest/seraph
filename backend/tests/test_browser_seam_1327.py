@@ -22,7 +22,7 @@ from src.runtime_plugins.browser_seam import ROUTE_PREFIXES, UNAVAILABLE_CODE, b
 from src.runtime_plugins.capability_seams import (ACTIVATED_EVENT, BLOCKED_EVENT, DEACTIVATED_EVENT,
                                                   CapabilitySeam, CapabilityUnavailable, SeamBlock, register_seam,
                                                   seam_for_path)
-from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+from src.runtime_plugins.cutover import (PROOF_GATED_DOMAINS, cutover_manifest,
                                          run_boot_cutover)
 from src.runtime_plugins.ownership import (BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
@@ -40,7 +40,7 @@ def test_the_browser_seam_is_an_optional_capability_domain_moved_only_by_an_oper
     assert not is_pinned_domain(BROWSER_DOMAIN)
     entry = next(item for item in cutover_manifest() if item.domain == BROWSER_DOMAIN)
     assert entry.prerequisites == ()
-    assert BROWSER_DOMAIN in OPERATOR_ONLY_DOMAINS and BROWSER_DOMAIN not in PROOF_GATED_DOMAINS
+    assert BROWSER_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     from src.runtime_plugins.composition import KNOWN_PLUGINS
     assert BROWSER_DOMAIN in KNOWN_PLUGINS
     reviewed = json.loads((Path(__file__).resolve().parents[2] / "runtime/cordis/profile.json").read_text())

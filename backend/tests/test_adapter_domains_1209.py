@@ -19,7 +19,7 @@ from sqlmodel import SQLModel
 from src.db.models import AuditEvent, RuntimeCompositionState, TelegramTransportState
 from src.runtime_plugins import adapters
 from src.runtime_plugins.adapters import ADAPTER_IDS, AdapterGate, adapter_gate, route_adapter_domain
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAINS, CHANNELS_DOMAIN,
                                            DOMAIN_PROVIDERS, DOMAINS, OBSERVER_DOMAIN, OPTIONAL_DOMAIN_INTRODUCTIONS,
                                            OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
@@ -50,7 +50,7 @@ def test_the_adapter_rows_are_optional_domains_and_operator_only():
     # Review lesson on #1351: boot never moves an optional adapter domain, so a lost child can't take core down.
     manifest = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert all(manifest[domain] == () for domain in ADAPTER_DOMAINS)
-    assert set(ADAPTER_DOMAINS) <= OPERATOR_ONLY_DOMAINS and not set(ADAPTER_DOMAINS) & PROOF_GATED_DOMAINS
+    assert set(ADAPTER_DOMAINS) <= PROOF_GATED_DOMAINS  # #1211: boot cuts them over on its own proof
 
 
 def test_the_reviewed_cordis_profile_lists_both_plugins_as_optional():

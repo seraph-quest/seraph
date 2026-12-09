@@ -25,7 +25,7 @@ from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import capability_seams
 from src.runtime_plugins.capability_seams import (ACTIVATED_EVENT, BLOCKED_EVENT, DEACTIVATED_EVENT,
                                                   CapabilitySeam, SeamBlock, register_seam, seam_for_path)
-from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+from src.runtime_plugins.cutover import (PROOF_GATED_DOMAINS, cutover_manifest,
                                          run_boot_cutover)
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
@@ -53,7 +53,7 @@ def test_the_repository_seam_is_an_optional_capability_domain_moved_only_by_an_o
     assert not is_pinned_domain(REPOSITORY_DOMAIN)
     entry = next(item for item in cutover_manifest() if item.domain == REPOSITORY_DOMAIN)
     assert entry.prerequisites == ()
-    assert REPOSITORY_DOMAIN in OPERATOR_ONLY_DOMAINS and REPOSITORY_DOMAIN not in PROOF_GATED_DOMAINS
+    assert REPOSITORY_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     from src.runtime_plugins.composition import KNOWN_PLUGINS
     assert REPOSITORY_DOMAIN in KNOWN_PLUGINS
     reviewed = json.loads((Path(__file__).resolve().parents[2] / "runtime/cordis/profile.json").read_text())

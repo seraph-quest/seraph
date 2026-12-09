@@ -19,8 +19,9 @@ A route is served only while its domain is **activated**:
   every request. Losing the child blocks the routes at once; there is no
   cache of an older proof and no timer.
 
-The boot cutover never moves an interface domain (``cutover.OPERATOR_ONLY_DOMAINS``):
-they stay on the legacy Python owner unless an operator moves one explicitly.
+The boot cutover moves an interface domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211):
+without the running tree's proof of the plugin (or with a profile that does not compose it) the
+domain stays on the legacy Python owner.
 
 **The settings interface is never closed by its owner row (D3).** Every
 ``/api/settings/*``, ``/api/user/*`` and ``/api/vault/*`` route, the

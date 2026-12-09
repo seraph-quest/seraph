@@ -1,12 +1,15 @@
 /** The managed entry (#1210, design #1026 §7 phase 2): `manage.sh` and Compose start this program.
  *
- *   launcher (backend/managed_entry.py) -> this process -> one Python worker (the backend)
+ *   launcher (backend/managed_entry.py) -> this process (and its plugin tree) -> one Python worker (the backend)
  *
  * It validates its own invocation and the reviewed package, starts the worker, reports readiness, passes a stop on
- * and waits for it. It holds no state, no setting and no secret, runs no plugin and opens no socket. The plugin
- * tree still runs in the child that the worker starts; #1211 moves it here. */
+ * and waits for it. It also runs the plugin tree (#1211) and serves it to the worker over two inherited pipes
+ * (`bootstrap.ts`): the worker composes nothing in Node itself. It reads no setting and no secret and opens no
+ * socket, but it holds the tree's in-memory call data while a call runs. If the tree fails, the worker is told by
+ * parent loss and this process ends with `treeLost`; if this process dies, the worker sees the same parent loss. */
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { serveTree } from './bootstrap.js';
 import { packageIdentity } from './composition.js';
 import { EXIT, WorkerHost, type WorkerSpec } from './worker_host.js';
 
@@ -52,7 +55,7 @@ async function main(): Promise<number> {
   if (process.pid === 1) return refuse('managed_init_required');
   try { packageIdentity(); } catch { return refuse('managed_package_not_reviewed'); }
 
-  const host = new WorkerHost(options, worker => { writeReady(options.readyFile, worker); report('ready', { pid: process.pid, worker }); });
+  const host = new WorkerHost(options, worker => { writeReady(options.readyFile, worker); report('ready', { pid: process.pid, worker }); }, serveTree);
   // Handlers first, then the worker, in one synchronous turn: no signal can fall between them.
   let interrupts = 0;
   process.on('SIGTERM', () => host.stop());

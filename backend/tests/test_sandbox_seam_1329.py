@@ -24,7 +24,7 @@ from config.settings import settings
 from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import capability_seams
 from src.runtime_plugins.capability_seams import ACTIVATED_EVENT, DEACTIVATED_EVENT, CapabilitySeam, SeamBlock
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, OPTIONAL_DOMAIN_INTRODUCTIONS,
                                            OPTIONAL_DOMAINS, SANDBOX_DOMAIN, legacy_composition_digest)
 from src.runtime_plugins.sandbox_seam import (SPAWNING_TOOLS, UNAVAILABLE_CODE, SandboxCapabilityUnavailable,
@@ -103,7 +103,7 @@ def test_the_sandbox_seam_is_an_optional_capability_domain_moved_only_by_an_oper
     assert not is_pinned_domain(SANDBOX_DOMAIN)
     entry = next(item for item in cutover_manifest() if item.domain == SANDBOX_DOMAIN)
     assert entry.prerequisites == ()
-    assert SANDBOX_DOMAIN in OPERATOR_ONLY_DOMAINS and SANDBOX_DOMAIN not in PROOF_GATED_DOMAINS
+    assert SANDBOX_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     from src.runtime_plugins.composition import BUILD_FILES, KNOWN_PLUGINS
     assert SANDBOX_DOMAIN in KNOWN_PLUGINS
     assert {"src/plugins/sandbox/index.ts", "dist/src/plugins/sandbox/index.js"} <= set(BUILD_FILES)

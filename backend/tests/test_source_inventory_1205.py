@@ -41,7 +41,9 @@ def test_no_inventory_row_is_stale(scan):
 def test_every_row_passes_row_problems():
     rows = inventory.rows()
     assert len(rows) == len(inventory.OWNERS) + len(inventory.GAPS) + len(inventory.EXCLUSIONS)
-    assert inventory.OWNERS and inventory.GAPS and inventory.EXCLUSIONS
+    assert inventory.OWNERS and inventory.EXCLUSIONS
+    # #1211 PR B closed the last gap: no runtime owner remains outside composition.
+    assert inventory.GAPS == () and not inventory.GAP_OWNERS
     bad = {key: problems for key, row in rows.items() if (problems := inventory.row_problems(row))}
     assert not bad, f"inventory rows that contradict the domain, bundle or owner catalogues: {bad}"
     for target, bundle in inventory.PLANNED_SEAMS.items():

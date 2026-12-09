@@ -80,6 +80,7 @@ from types import MappingProxyType
 import uuid
 from typing import Callable, Iterable, Literal, Mapping, Sequence
 
+from src.execution import process_seatbelt as _seatbelt
 from src.execution.repo_isolation import (
     IsolationRuntime,
     _digest,
@@ -145,10 +146,9 @@ _REMEDIES = {
     "agent_network_changed": ("this session's private network was built for a different internet setting and its "
                               "background processes still run; stop this session's background processes, then run "
                               "the command again"),
+    # #1129: the macOS adapter's reasons.
+    **_seatbelt.REMEDIES,
 }
-# #1129: the macOS adapter's reasons and remedies.
-from src.execution import process_seatbelt as _seatbelt  # noqa: E402
-_REMEDIES.update(_seatbelt.REMEDIES)
 NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only /usr, /etc and the command "
                     "runtime, a fresh /proc and /dev, a private /tmp and its own worker folder; "
                     "your home directory and other host files are not visible.")

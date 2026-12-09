@@ -58,16 +58,6 @@ CLAIM = "seatbelt_workspace_view"
 
 # Host reasons this adapter adds to ``process_isolation.HOST_REASONS``.
 HOST_REASONS = frozenset({"sandbox_exec_missing", "seatbelt_api_unavailable"})
-REMEDIES = {
-    "sandbox_exec_missing": "macOS agent commands need /usr/bin/sandbox-exec, which this system does not have",
-    "seatbelt_api_unavailable": ("this macOS lacks the process or sandbox functions Seraph uses to find and stop "
-                                 "a command's processes"),
-    "loopback_ports_unavailable": ("no block of free loopback ports was found for this session's agent commands; "
-                                   "stop programs listening on ports %d-%d and try again"),
-    "loopback_port_in_use": ("a program outside this session's agent commands is listening on one of the "
-                             "session's agent ports, so its commands could reach it; stop that program or end the "
-                             "session to get a new block"),
-}
 
 # Ports for session blocks: below macOS's ephemeral range (49152-65535), so
 # outgoing connections never take them.
@@ -76,7 +66,16 @@ PORT_RANGE_END = 48999
 PORT_BLOCK_SIZE = 8
 PORT_BLOCK_ATTEMPTS = 64
 PORTS_ENV = "SERAPH_AGENT_PORTS"
-REMEDIES["loopback_ports_unavailable"] %= (PORT_RANGE_START, PORT_RANGE_END)
+REMEDIES = {
+    "sandbox_exec_missing": "macOS agent commands need /usr/bin/sandbox-exec, which this system does not have",
+    "seatbelt_api_unavailable": ("this macOS lacks the process or sandbox functions Seraph uses to find and stop "
+                                 "a command's processes"),
+    "loopback_ports_unavailable": ("no block of free loopback ports was found for this session's agent commands; "
+                                   f"stop programs listening on ports {PORT_RANGE_START}-{PORT_RANGE_END} and try again"),
+    "loopback_port_in_use": ("a program outside this session's agent commands is listening on one of the "
+                             "session's agent ports, so its commands could reach it; stop that program or end the "
+                             "session to get a new block"),
+}
 
 # A command may read these system trees; everything else outside the
 # workspace, the runtime and its worker folder is hidden.

@@ -549,6 +549,15 @@ OWNERS = (*OWNERS,
         # stopped with it.
         "src.execution.process_isolation:AgentNetwork.attach_pasta": "subprocess",
         "src.execution.process_isolation:AgentNetwork._setup": "subprocess",
+        # #1129: the macOS Seatbelt adapter. Agent commands fork the bootstrap
+        # -> supervisor -> sandbox-exec on the launcher thread; the probe runs a
+        # fixed program in a synthetic view; a session's loopback port block is
+        # stopped (its token's processes killed) at session teardown, fences and
+        # shutdown, like an agent network.
+        "src.tools.process_tools:_fork_seatbelt": "subprocess",
+        "src.execution.seatbelt_supervisor:main": "subprocess",
+        "src.execution.process_seatbelt:_probe_launch": "subprocess",
+        "src.execution.process_seatbelt:PortBlock": "lifecycle_method",
         "src.app:_stop_agent_processes": "thread",
         f"{_PW}_stop_agent_processes]": "lifespan_step",
         f"{_PW}_log_agent_command_host]": "lifespan_step",

@@ -275,7 +275,8 @@ def test_host_paths_are_absent_not_merely_denied(workspace, tmp_path):
     """``(deny file* (with errno ENOENT))``: no existence oracle for ~/.ssh or any host path."""
     outside = tmp_path / "host-only"
     outside.mkdir()
-    paths = [str(outside), str(Path.home()), str(Path.home() / ".ssh"), "/Users", "/Applications", "/Volumes"]
+    # Folders above allowed paths (/Users, the home folder) answer stat by design; ~/.ssh does not.
+    paths = [str(outside), str(Path.home() / ".ssh"), str(Path.home() / "Documents"), "/Applications", "/Volumes"]
     worker = tmp_path / "worker"
     worker.mkdir()
     hidden = _raw_sandbox(workspace, worker, _HIDDEN, args=tuple(paths))
@@ -298,9 +299,13 @@ def procargs(pid):
     size = ctypes.c_size_t(65536)
     buffer = ctypes.create_string_buffer(65536)
     return libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) == 0
-ps = subprocess.run(["/bin/ps", "-ax", "-o", "pid="], capture_output=True, text=True)
+try:
+    ps = subprocess.run(["/bin/ps", "-ax", "-o", "pid="], capture_output=True, text=True)
+    ps_lines = len(ps.stdout.splitlines()) if ps.returncode == 0 else 0
+except PermissionError:
+    ps_lines = 0  # setuid /bin/ps cannot even start
 print(json.dumps({"listed": pids, "parent_args": procargs(os.getppid()), "host_args": procargs(int(sys.argv[1])),
-                  "ps_lines": len(ps.stdout.splitlines()) if ps.returncode == 0 else 0}))
+                  "ps_lines": ps_lines}))
 """
 
 
@@ -368,21 +373,28 @@ def test_external_connects_are_refused_with_eperm(workspace, tmp_path):
     remote = " ".join(f'(remote ip "localhost:{port}")' for port in block.ports)
     separate = f"(allow network-bind network-inbound {local})\n(allow network-outbound {remote})\n"
     assert separate in text
-    combined = text.replace(separate, f"(allow network* {local} {remote})\n")
+    combined = text.replace(separate, f"(allow network-bind network-inbound network-outbound {local} {remote})\n")
+    # A socket bound to a block port, then connected out: the combined rule matches its local address.
     code = """
-import errno, json, socket
+import errno, json, socket, sys
 client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 client.setblocking(False)
 try:
+    client.bind(("127.0.0.1", int(sys.argv[1])))
     client.connect(("192.0.2.1", 9))
     print(json.dumps("connected"))
 except OSError as exc:
     print(json.dumps(errno.errorcode.get(exc.errno, str(exc.errno))))
 """
-    completed = subprocess.run([process_seatbelt.SANDBOX_EXEC, "-p", combined, str(runtime.interpreter), "-I", "-S",
-                                "-B", "-c", code], cwd=workspace, capture_output=True, text=True, timeout=60,
-                               env={"PATH": "/usr/bin:/bin", "TMPDIR": str(worker)})
-    assert json.loads(completed.stdout) != "EPERM"
+
+    def attempt(profile_text: str) -> str:
+        completed = subprocess.run([process_seatbelt.SANDBOX_EXEC, "-p", profile_text, str(runtime.interpreter), "-I",
+                                    "-S", "-B", "-c", code, str(block.ports[1])], cwd=workspace, capture_output=True,
+                                   text=True, timeout=60, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(worker)})
+        return json.loads(completed.stdout)
+
+    assert attempt(text) == "EPERM"
+    assert attempt(combined) != "EPERM"
 
 
 def test_session_ports_reach_each_other_and_nothing_else(workspace):

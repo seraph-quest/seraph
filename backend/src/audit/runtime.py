@@ -13,7 +13,7 @@ from typing import Any, Iterator
 from sqlalchemy.exc import OperationalError
 
 from src.audit.repository import audit_repository
-from src.db.engine import is_database_locked
+from src.db.engine import current_task_holds_write, is_database_locked, wait_for_write_to_end
 from src.utils.background import start_tracked_thread, track_task
 
 logger = logging.getLogger(__name__)
@@ -233,9 +233,28 @@ async def log_integration_event(
     ``lock_wait_ms`` is for read and poll paths only: a busy database defers
     the event to one retry at the normal wait (``False`` is returned), so it
     is delayed rather than dropped.
+
+    A caller whose own task holds SQLite's writer lock (vault redaction inside
+    a Board write, for one) would wait out the busy timeout behind itself and
+    then lose the event. Its event is deferred to a detached task that writes
+    it once that task's write transaction has ended, or the task has finished,
+    at the normal busy wait (``False`` is returned). The caller must not drain
+    tracked tasks without a timeout while it still holds that write: the
+    deferred task waits for it.
     """
     summary = f"{integration_type.replace('_', ' ').capitalize()} {name} {outcome.replace('_', ' ')}"
     try:
+        if current_task_holds_write():
+            # Never inline (``_retry_inline``): that would wait on our own lock.
+            track_task(
+                _write_after_callers_transaction(
+                    asyncio.current_task(),
+                    integration_type=integration_type, name=name, outcome=outcome, details=details,
+                    session_id=session_id, actor=actor, policy_mode=policy_mode, principal_id=principal_id,
+                ),
+                name=f"runtime_audit:deferred:{integration_type}:{name}",
+            )
+            return False
         event_details: dict[str, Any] = {
             "integration_type": integration_type,
             "name": name,
@@ -285,6 +304,11 @@ async def log_integration_event(
     finally:
         if _attempted is not None:
             _attempted.set()
+
+
+async def _write_after_callers_transaction(holder: asyncio.Task, **kwargs: Any) -> None:
+    await wait_for_write_to_end(holder)
+    await _retry_deferred_integration_event(**kwargs)
 
 
 async def _retry_deferred_integration_event(*, integration_type: str, name: str, **kwargs: Any) -> None:

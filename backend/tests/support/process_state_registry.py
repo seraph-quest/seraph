@@ -41,6 +41,12 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.connectors.credentials:_REFRESH_LOCKS": Entry("container", RESTORE),
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),
     "src.db.engine:_MAINTENANCE_CONTROL_OPEN": Entry("container", RESTORE),
+    "src.db.engine:_write_end_waiters": Entry("container", Shared(
+        "keyed weakly by a task holding a write; each future is popped and resolved when that task's "
+        "write ends or the task finishes, so no test waits on another test's entry")),
+    "src.db.engine:_tasks_holding_write": Entry("container", Shared(
+        "keyed weakly by the asyncio task holding an open write transaction; an entry ends with that "
+        "transaction's commit, rollback or checkin, or with its task, so no test sees another test's entry")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS": Entry("container", RESTORE),
     "src.execution.process_isolation:_cache": Entry("container", Shared(
         "#1103 probe posture keyed by the bwrap digest, runtime identity and hidden paths; a test that needs "
@@ -49,14 +55,19 @@ PROCESS_STATE: dict[str, Entry] = {
         "#1103 bwrap --help flag set per resolved binary path; a pure function of that binary")),
     "src.execution.repo_isolation:_cache": Entry("container", RESTORE),
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_COMMANDS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_OWNERS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_READIES": Entry("container", RESTORE),
+    # The original producer's weak maps hold each other's keys in their values
+    # (a ready holds its owner, an owner its service, a service its jobs), so
+    # their entries never die with a test: before this reset every test's
+    # engine and compiled-statement cache stayed alive, and a single-process
+    # shard's full collections grew to several seconds (#1217).
+    "src.execution.repo_original_producer:_COMMANDS": Entry("container", Reset("src.execution.repo_original_producer:_COMMANDS.clear")),
+    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", Reset("src.execution.repo_original_producer:_ENABLED_SERVICES.clear")),
+    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", Reset("src.execution.repo_original_producer:_LIVE_COMPLETIONS.clear")),
+    "src.execution.repo_original_producer:_OWNERS": Entry("container", Reset("src.execution.repo_original_producer:_OWNERS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_GROUPS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_SCOPES.clear")),
+    "src.execution.repo_original_producer:_READIES": Entry("container", Reset("src.execution.repo_original_producer:_READIES.clear")),
     "src.extensions.capability_execution:_JOURNAL_LOCKS": Entry("container", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts": Entry("container", RESTORE),
     "src.guardian.opportunity_runtime:_executions": Entry("container", RESTORE),

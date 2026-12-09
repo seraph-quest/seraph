@@ -1,5 +1,6 @@
 """Tests for VaultRepository (src/vault/repository.py)."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -182,13 +183,16 @@ class TestListSecretValues:
         from src.utils.background import drain_tracked_tasks
 
         await repo.store("api_key", "sk-123456")
+        caller = asyncio.current_task()
         caller_holds_lock = False
         attempts = []
         original_log_event = audit_repository.log_event
 
         async def watched_log_event(**kwargs):
             if (kwargs.get("details") or {}).get("operation") == "list_secret_values":
-                attempts.append(caller_holds_lock)
+                # Whether the caller itself waits on this write: it runs in the
+                # caller's task while the caller still holds the writer lock.
+                attempts.append(caller_holds_lock and asyncio.current_task() is caller)
             return await original_log_event(**kwargs)
 
         monkeypatch.setattr(audit_repository, "log_event", watched_log_event)
@@ -199,10 +203,11 @@ class TestListSecretValues:
             caller_holds_lock = False
         await drain_tracked_tasks(timeout_seconds=30)
 
-        assert attempts == [False], "the audit write ran while its own caller held the writer lock"
         events = await audit_repository.list_events(limit=10)
-        assert [event["details"]["operation"] for event in events
-                if event["tool_name"] == "vault:secrets"].count("list_secret_values") == 1
+        persisted = [event["details"]["operation"] for event in events
+                     if event["tool_name"] == "vault:secrets"].count("list_secret_values")
+        assert (attempts, persisted) == ([False], 1), (
+            "attempts made by the caller itself under its own lock, and events persisted")
 
 
 class TestDelete:

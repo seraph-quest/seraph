@@ -339,6 +339,44 @@ enforcement coverage record) are updated in the same change.
 - Own-server receipts use the cost kind `no_charge` (zero, with the pricing
   basis "operator's own server, no charge"), not an estimate.
 
+### Implementation notes (PR 4, vision and embedding slots)
+
+- Vision and embedding are implemented own-server slots. The embedding slot
+  has no temperature and an optional batch size (1 to 64 inputs per
+  `/embeddings` request, default 16); the vision slot sends one image per
+  request as a base64 data URL.
+- Test results are kept in `own-server-tests.json` in the workspace (cache
+  state, beside the endpoint record): the embedding Test's measured dimension
+  and the vision structured-output check's outcome, each bound to the slot's
+  profile hash, endpoint revision and model. They never expire by age. A
+  restored workspace has none, so the embedding slot asks for its Test again.
+- The embedding slot is blocked with `own_server_embedding_test_required`
+  until a passing Test exists for its current binding. The consent gate and
+  the Test gate are separate: the Test itself only needs consent.
+- The namespace provider part is `own_server:r<endpoint revision>`; with the
+  model, the measured dimension and the schema version it keys the LanceDB
+  table. A namespace of another revision, model, dimension or provider is
+  never queried; recall is lexical until the current namespace is complete.
+- The re-index job keeps its route
+  (`/api/settings/model-fabric/near-tee/embedding-reindex`, now provider
+  neutral in behaviour) and its job kind. With the embedding slot on the own
+  server its status carries `provider: "own_server"` and a `destination`
+  (host, port and endpoint revision, with the honest label). A start must
+  repeat that destination as `memory_egress_destination`; a missing one is
+  refused with `own_server_memory_egress_destination_required`, a stale one
+  with `own_server_memory_egress_destination_changed`. The destination is
+  recorded in the job's declared authority (`own_server_embedding_egress`).
+  The NEAR path is unchanged.
+- Screen analysis keeps one choice, "the vision slot": a stored `near_tee` or
+  `own_server` both analyse on the vision slot, and the route follows the
+  slot's provider. With no passing structured-output check of the exact
+  vision profile, requests use the prompt's strict JSON and Seraph validates
+  the answer; a later failing check switches back to prompt JSON. A failed
+  request fails the analysis; there is no fallback to NEAR.
+- `/api/runtime/status` (`model_fabric.own_server`) and the settings payload
+  report every own-server slot with its plain state, Test result
+  (`test`, `test_required`) and, for vision, `structured_output.mode`.
+
 ## Verification
 
 **The no-model rule stays.** Workers, tests and acceptance never call a model,

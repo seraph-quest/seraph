@@ -4217,15 +4217,15 @@ NEAR not answering. The WebSocket error frame carries `code`,
 `recovery_action` and `settings_section: "model"`; the chat shows an **Open
 Settings** button that opens the Model tab with the card in view.
 
-### Run the text slot on your own server (ADR-040, #1452 PR 2 and PR 3)
+### Run the text slot on your own server (ADR-040, #1452 PR 2 to PR 4)
 
 Status: **Partial** until live operator use; nothing is enabled by default.
 In **Settings → Model → Where models run** (below the Model card):
 
-1. Each slot shows **NEAR AI** or **Your own server**. NEAR AI is selected for
-   every slot. Only text can move; Screenshots and Memory search show the
-   own-server choice as "coming soon". Choosing Your own server saves nothing
-   by itself.
+1. Each slot (text, screenshots, memory search) shows **NEAR AI** or **Your
+   own server**. NEAR AI is selected for every slot. Choosing Your own server
+   saves nothing by itself. Screenshots and memory search are described in
+   the next section.
 2. Enter the server address (for example `http://gpu-host:18081/v1`) and, if
    the server wants one, an API key. The key is write-only: afterwards the
    panel shows only "API key saved (fingerprint …)", with **Replace key** and
@@ -4292,8 +4292,8 @@ The same steps through the API (authenticated operator):
 2. `PUT /api/settings/model-fabric` with `own_server`: `base_url`, optional
    write-only `api_key` (or `clear_api_key`), `slot_providers.text =
    "own_server"` and `slots.text` (`model_id` from the list, limits, timeout up
-   to 600 s, optional temperature, `data_egress_acknowledged: true`). Vision
-   and embedding cannot be moved yet (`own_server_slot_not_implemented`).
+   to 600 s, optional temperature, `data_egress_acknowledged: true`). The
+   same shape moves `vision` and `embedding` (see the next section).
 3. `GET /api/settings/model-fabric` returns `own_server` with the honest label
    ("Your own server — text is sent unencrypted to `<host>`" for `http`, "…
    over HTTPS to `<host>`" for `https`), the slot status and a plain reason
@@ -4315,6 +4315,56 @@ allow sending the source to your own server at `<host>`. A chat that cannot
 reach the server says so with the host and opens Settings → Model. A Mail
 or Calendar draft whose request to your server fails is blocked with that
 reason, and nothing is adopted. Every call is recorded at no charge.
+
+### Screenshots and memory search on your own server (ADR-040, #1452 PR 4)
+
+Status: **Partial** until live operator use; nothing is enabled by default.
+After **Check server** (above), the Screenshots and Memory search slots can
+be set to **Your own server** in the same panel: pick the model from the
+server's list, set the limits and timeout, and tick the box under the honest
+label ("Your own server — screenshots are sent …" / "… memory text is sent
+…", unencrypted for `http`, over HTTPS for `https`). Each slot has its own
+consent.
+
+- **Screenshots.** To analyse screenshots there, choose the vision slot under
+  Screenshot analysis (`PUT /api/settings/screen-analysis` with `provider:
+  "own_server"`; a stored `near_tee` choice also follows the slot to your
+  server). **Test** sends one tiny fixed image. **Check structured output**
+  sends one fixed request asking for an answer in a JSON schema: if your
+  server follows it, screenshot analysis asks for that schema; if not, or
+  until you check, it asks for JSON in the prompt and checks every answer
+  strictly. An answer that is not valid fails that screenshot's analysis.
+- **Memory search.** The slot has no temperature and a batch size (1 to 64
+  memories per request, default 16). It stays blocked ("Run Test for memory
+  search first") until **Test** embeds one fixed sentence and records the
+  size of the vectors your server returns. That result is kept until the
+  model, the server's endpoint revision or the slot settings change; it never
+  expires by age. Memory search then uses a new index that belongs to that
+  server, model and vector size; it never searches vectors from NEAR or from
+  another server or model. Until the index is complete, recall matches words,
+  not meaning. Under **Memory re-index**, tick the box that names your server
+  (the host and endpoint revision memory text goes to) and **Start
+  re-index**. It runs in the background after chat, shows its progress,
+  **Cancel re-index** stops it, and starting again resumes where it stopped.
+
+Through the API: `PUT /api/settings/model-fabric` with
+`own_server.slot_providers.vision` / `.embedding = "own_server"` and the
+slot (`max_batch_size` is for `embedding` only; `temperature` must be empty
+there). `POST /api/settings/model-fabric/canary` with `profile_id`
+`own_server.vision` (`capability` `vision` or `structured_output`) or
+`own_server.embedding` (`capability` `embedding`; the reply's
+`own_server_test.dimension` is the measured size). The re-index uses the
+existing `GET`/`POST /api/settings/model-fabric/near-tee/embedding-reindex`
+and `/cancel`: with memory search on your own server the status has
+`provider: "own_server"` and a `destination`, and a start must send
+`memory_egress_destination` equal to `destination.id` (otherwise
+`own_server_memory_egress_destination_required` or
+`own_server_memory_egress_destination_changed`). `GET /api/runtime/status`
+reports every own-server slot under `model_fabric.own_server`.
+
+If the server is down or its address changed, screenshot analysis and memory
+search fail with the plain reason; nothing goes to NEAR. Every call is
+recorded at no charge.
 
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 

@@ -41,7 +41,17 @@ OWN_SERVER_REQUEST_CAP = 4 * 1024 * 1024
 OWN_SERVER_STREAM_CAP = 2 * 1024 * 1024
 # The capability Test: one fixed request, no operator data (ADR-040 "Test").
 OWN_SERVER_TEST_CAPABILITIES = frozenset({"text"})
+# Per slot: text answers a fixed prompt; vision answers a fixed one-pixel
+# image (``vision``) or runs the json_schema structured-output check
+# (``structured_output``); embedding embeds one fixed text and measures the
+# vector dimension (``embedding``).
+OWN_SERVER_SLOT_TEST_CAPABILITIES: dict[str, frozenset[str]] = {
+    "text": OWN_SERVER_TEST_CAPABILITIES,
+    "vision": frozenset({"vision", "structured_output"}),
+    "embedding": frozenset({"embedding"}),
+}
 OWN_SERVER_TEST_PROMPT = "Reply with the single word: ready"
+OWN_SERVER_EMBEDDING_RESPONSE_CAP = 8 * 1024 * 1024
 
 
 class OwnServerDenied(NoCompliantModelRouteError):
@@ -72,6 +82,9 @@ class OwnServerCall:
     stream: bool = False
     tool_names: tuple[str, ...] = ()
     tool_choice: object = None
+    # Embedding calls: inputs sent and the dimension the slot's Test measured.
+    expected_count: int = 0
+    dimension: int = 0
 
 
 @dataclass(frozen=True)
@@ -158,6 +171,10 @@ async def prepare_own_server_call(
         raise OwnServerDenied(str(exc)) from None
     if slot_name not in OWN_SERVER_IMPLEMENTED_SLOTS:
         raise OwnServerDenied("own_server_slot_not_implemented")
+    if slot_name != "text":
+        # Vision and embedding have their own adapters (own_server_vision,
+        # own_server_embeddings); this is the text-slot request shape only.
+        raise OwnServerDenied("own_server_slot_adapter_mismatch")
     capabilities = set(context.requirements.capabilities)
     if (ModelCapability.STREAMING.value in capabilities) != bool(stream):
         raise OwnServerDenied("own_server_streaming_mismatch")
@@ -393,13 +410,53 @@ async def own_server_stream_transport(call: OwnServerCall, state: OwnServerStrea
     state.response_model = reader.response_model
 
 
-def own_server_test_body(profile, *, max_tokens: int) -> dict[str, object]:
-    """The fixed Test request: no operator data (ADR-040 "Test")."""
+def own_server_slot_of(profile) -> str:
+    from .configuration import own_server_slot_for_profile
+    return own_server_slot_for_profile(getattr(profile, "id", None)) or "text"
+
+
+def own_server_test_body(profile, *, max_tokens: int, capability: str = "text") -> dict[str, object]:
+    """The fixed Test request of ``capability``: no operator data (ADR-040 "Test")."""
+    slot = own_server_slot_of(profile)
+    if slot == "embedding":
+        from .near_tee_embeddings import EMBEDDING_CANARY_TEXT
+        return {"model": profile.model, "input": EMBEDDING_CANARY_TEXT}
     controls = (profile.options or {}).get("_seraph_own_server", {})
     temperature = controls.get("temperature")
-    return {"model": profile.model, "messages": [{"role": "user", "content": OWN_SERVER_TEST_PROMPT}],
-        "max_tokens": max(1, min(int(max_tokens), int(profile.max_output_tokens or 1))),
-        "temperature": float(0.0 if temperature is None else temperature), "n": 1, "stream": False}
+    tokens = max(1, min(int(max_tokens), int(profile.max_output_tokens or 1)))
+    if slot == "vision":
+        from .near_tee_vision import structured_check_body
+        body = structured_check_body(model=profile.model, structured=capability == "structured_output",
+            max_tokens=tokens)
+        if capability == "vision":
+            body["messages"][0]["content"][0]["text"] = OWN_SERVER_TEST_PROMPT
+    else:
+        body = {"model": profile.model, "messages": [{"role": "user", "content": OWN_SERVER_TEST_PROMPT}],
+            "max_tokens": tokens}
+    body.update({"temperature": float(0.0 if temperature is None else temperature), "n": 1, "stream": False})
+    return body
+
+
+def _structured_check_passed(text: str | None) -> bool:
+    from .near_client import strict_json_object
+    try:
+        value = strict_json_object((text or "").strip().encode())
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
+    return isinstance(value, dict) and set(value) == {"ok"} and type(value["ok"]) is bool
+
+
+def own_server_embedding_vectors(payload: object, *, model: str, expected_count: int,
+                                 dimension: int | None) -> tuple[list[list[float]] | None, str | None, str | None]:
+    """(unit vectors, failure, response model): the NEAR shape rules, but the
+    response model is recorded rather than enforced (ADR-040)."""
+    from .near_tee_embeddings import near_tee_embedding_vectors
+    named, response_model, failure = _named_model(payload)
+    if failure is not None:
+        return None, failure, None
+    vectors, failure = near_tee_embedding_vectors({**named, "model": model}, model=model,
+        expected_count=expected_count, dimension=dimension)
+    return vectors, (_own_code(failure) if failure else None), response_model
 
 
 async def own_server_capability_check_transport(*, profile, capability: str, body: dict[str, object],
@@ -407,14 +464,17 @@ async def own_server_capability_check_transport(*, profile, capability: str, bod
     """Operator-triggered "Test" of an own-server slot (mechanics only, never an eval).
 
     Runs inside the probe's broker lease, over the pinned client only. Puts the
-    elapsed milliseconds and the response model into ``observed``.
+    elapsed milliseconds, the response model and, for the embedding slot, the
+    measured dimension (vision structured output: the mode) into ``observed``.
     """
     from .configuration import own_server_endpoint_for, read_model_fabric_configuration
     from .near_client import strict_json_object
     from .own_server_endpoint import own_server_http_client, parse_base_url, read_pinned_response
     from .probe import CapabilityProbeObservation
 
-    if capability not in OWN_SERVER_TEST_CAPABILITIES or body.get("model") != profile.model or body.get("stream"):
+    slot = own_server_slot_of(profile)
+    if (capability not in OWN_SERVER_SLOT_TEST_CAPABILITIES.get(slot, frozenset()) or body.get("model") != profile.model
+            or body.get("stream")):
         raise OwnServerError("own_server_capability_check_unsupported")
     configured = read_model_fabric_configuration()
     record = own_server_endpoint_for(configured)
@@ -429,11 +489,13 @@ async def own_server_capability_check_transport(*, profile, capability: str, bod
     window = deadline_at - get_clock().time()
     if window <= 0:
         return CapabilityProbeObservation(False, error_code="own_server_deadline_insufficient")
+    embedding = slot == "embedding"
     started = get_clock().monotonic()
     try:
         async with own_server_http_client() as client:
-            raw = await read_pinned_response(client, target, "/chat/completions", body=encoded, key=key,
-                timeout=window, cap=OWN_SERVER_RESPONSE_CAP)
+            raw = await read_pinned_response(client, target, "/embeddings" if embedding else "/chat/completions",
+                body=encoded, key=key, timeout=window,
+                cap=OWN_SERVER_EMBEDDING_RESPONSE_CAP if embedding else OWN_SERVER_RESPONSE_CAP)
     except OwnServerError as exc:
         observed["elapsed_ms"] = max(int((get_clock().monotonic() - started) * 1000), 0)
         return CapabilityProbeObservation(False, error_code=exc.code)
@@ -442,12 +504,50 @@ async def own_server_capability_check_transport(*, profile, capability: str, bod
         payload = strict_json_object(raw)
     except (ValueError, UnicodeDecodeError, RecursionError):
         return CapabilityProbeObservation(False, error_code="own_server_response_invalid")
+    if embedding:
+        vectors, failure, response_model = own_server_embedding_vectors(payload, model=profile.model,
+            expected_count=1, dimension=None)
+        observed["response_model"] = response_model
+        del raw, payload
+        if failure is not None:
+            return CapabilityProbeObservation(False, error_code=failure)
+        observed["dimension"] = len(vectors[0])
+        return CapabilityProbeObservation(True, proven_value=len(vectors[0]))
     text, failure, response_model = own_server_answer(payload, profile.model)
     observed["response_model"] = response_model
-    del raw, payload, text
+    del raw, payload
     if failure is not None:
         return CapabilityProbeObservation(False, error_code=failure)
+    if capability == "structured_output":
+        from .near_tee_vision import STRUCTURED_MODE_JSON_SCHEMA
+        observed["structured_mode"] = STRUCTURED_MODE_JSON_SCHEMA
+        if not _structured_check_passed(text):
+            return CapabilityProbeObservation(False, error_code="own_server_structured_output_invalid")
+        return CapabilityProbeObservation(True, proven_value=STRUCTURED_MODE_JSON_SCHEMA)
     return CapabilityProbeObservation(True, proven_value="verified")
+
+
+def record_own_server_test_result(profile, capability: str, *, passed: bool, observed: dict) -> None:
+    """Keep the embedding Test's measured dimension, or the vision
+    structured-output check's outcome, bound to the exact profile (ADR-040).
+
+    The text and vision ``vision`` Tests need no record (they gate nothing).
+    A failed check replaces an earlier pass of the same key.
+    """
+    from datetime import datetime, timezone
+    from .configuration import record_own_server_test
+    slot = own_server_slot_of(profile)
+    key = {("embedding", "embedding"): "embedding",
+        ("vision", "structured_output"): "vision_structured_output"}.get((slot, capability))
+    if key is None:
+        return
+    controls = (profile.options or {}).get("_seraph_own_server", {})
+    entry = {"passed": bool(passed), "profile_hash": profile.contract_hash, "model": profile.model,
+        "endpoint_revision": controls.get("endpoint_revision"), "checked_at": datetime.now(timezone.utc).isoformat(),
+        "response_model": observed.get("response_model"), "latency_ms": observed.get("elapsed_ms")}
+    if key == "embedding":
+        entry["dimension"] = observed.get("dimension") if passed else None
+    record_own_server_test(key, entry)
 
 
 async def check_own_server(base_url: str, *, key: str | None, timeout: float = 30.0):

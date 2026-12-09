@@ -1052,12 +1052,16 @@ export type OwnServerSlotName = "text" | "vision" | "embedding";
 export type OwnServerProviderChoice = "near_tee" | "own_server";
 export const OWN_SERVER_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
 /** Slots the backend can move to the operator's server today (`OWN_SERVER_IMPLEMENTED_SLOTS`). */
-export const OWN_SERVER_IMPLEMENTED_SLOTS: readonly OwnServerSlotName[] = ["text"];
+export const OWN_SERVER_IMPLEMENTED_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
+/** What a slot's own-server Test can ask for (the canary `capability`). */
+export type OwnServerTestCapability = "text" | "vision" | "structured_output" | "embedding";
 
 /** `OwnServerSlotInput` bounds. */
 export const OWN_SERVER_LIMITS = {
   maxInputTokens: 2_097_152, maxOutputTokens: 131_072, minTimeoutSeconds: 1, maxTimeoutSeconds: 600,
   defaultTimeoutSeconds: 120, maxTemperature: 2, maxBaseUrlLength: 512, maxKeyLength: 512,
+  /** Embedding slot: inputs per request (`max_batch_size`). */
+  maxBatchSize: 64, defaultBatchSize: 16,
 } as const;
 /** The canary endpoint's own timeout cap (`_MAX_CANARY_TIMEOUT_SECONDS`): Test waits at most this long. */
 export const OWN_SERVER_TEST_MAX_SECONDS = 180;
@@ -1077,6 +1081,44 @@ export interface OwnServerSlotStatus {
   consent_current: boolean;
   /** The honest label for this slot, or null when it did not read as one. */
   label: string | null;
+  /** Embedding slot: inputs per request; null for the other slots. */
+  max_batch_size: number | null;
+  /** Embedding slot: the current passing Test (bound to endpoint revision, model and profile; never expires by age). */
+  test: OwnServerSlotTest | null;
+  /** True for the embedding slot until a passing Test exists for its current binding. */
+  test_required: boolean;
+  /** Vision slot: how structured answers are asked for; null for the other slots. */
+  structured_output: OwnServerStructuredOutput | null;
+}
+
+export interface OwnServerSlotTest {
+  dimension: number | null;
+  checked_at: string;
+  response_model: string | null;
+}
+
+export interface OwnServerStructuredOutput {
+  /** json_schema only after a passing structured-output check for the exact profile; otherwise strictly validated prompt JSON. */
+  mode: "json_schema" | "prompt_json";
+  checked_at: string | null;
+}
+
+/** Where a re-index sends memory text (`destination` of the own-server re-index status). */
+export interface OwnServerEmbeddingDestination {
+  provider: "own_server";
+  host: string;
+  endpoint_revision: number;
+  /** Sent back as `memory_egress_destination` when the operator starts a re-index. */
+  id: string;
+  /** The honest embedding label, e.g. "Your own server — memory text is sent unencrypted to gpu-host". */
+  label: string;
+}
+
+/** The re-index status when the embedding slot runs on the operator's server. */
+export interface OwnServerEmbeddingIndexStatus extends NearTeeEmbeddingIndexStatus {
+  provider: "own_server";
+  /** Null when the destination could not be read as an honest one; no re-index can then start. */
+  destination: OwnServerEmbeddingDestination | null;
 }
 
 export interface OwnServerEndpointStatus {
@@ -1103,6 +1145,8 @@ export interface OwnServerSetupStatus {
   /** The checked record of the saved address, or null when it has none. */
   endpoint: OwnServerEndpointStatus | null;
   cost_label: string | null;
+  /** Present when the embedding slot is set to the own server. */
+  embedding_index: OwnServerEmbeddingIndexStatus | null;
 }
 
 /** `own_server_check` in the "Check server" reply. */
@@ -1127,6 +1171,10 @@ export interface OwnServerTestResult {
   response_model: string | null;
   cost_label: string | null;
   message: string | null;
+  /** Embedding Test: the vector size the server returned. Absent for other Tests. */
+  dimension?: number | null;
+  /** Vision structured-output check: the mode the slot now uses. Absent for other Tests. */
+  structured_mode?: "json_schema" | "prompt_json" | null;
 }
 
 const OWN_SERVER_LABEL = /^Your own server — (text|screenshots|memory text) is sent (unencrypted|over HTTPS) to (\S+)$/;
@@ -1153,6 +1201,17 @@ export function honestOwnServerLabel(value: unknown, baseUrl: string | null | un
   const host = ownServerUrlHost(baseUrl);
   if (host === null || match[3].replace(/^\[|\]$/g, "").toLowerCase() !== host) return null;
   return value;
+}
+
+/**
+ * The honest label for `slot`, read from the text label of the same address
+ * (the check reply and the top-level label name text). Only the slot's word
+ * changes; scheme and host are re-checked against the base URL.
+ */
+export function ownServerSlotLabelFrom(textLabel: string | null | undefined, baseUrl: string | null | undefined, slot: OwnServerSlotName): string | null {
+  const honest = honestOwnServerLabel(textLabel, baseUrl, "text");
+  if (honest === null) return null;
+  return honestOwnServerLabel(honest.replace(/^Your own server — text is/, `Your own server — ${OWN_SERVER_SLOT_WORD[slot]} is`), baseUrl, slot);
 }
 
 /** The host of a base URL, lower-case and without IPv6 brackets; null when it does not parse. */
@@ -1197,7 +1256,53 @@ function normalizeOwnServerSlot(value: unknown, name: OwnServerSlotName, baseUrl
     status: row.status as OwnServerSlotStatus["status"],
     reason_code: nullableText(row.reason_code), reason_label: nullableText(row.reason_label),
     consent_current: row.consent_current, label: honestOwnServerLabel(row.label, baseUrl, name),
+    max_batch_size: name === "embedding" && safeInt(row.max_batch_size, 1, OWN_SERVER_LIMITS.maxBatchSize) ? row.max_batch_size : null,
+    test: name === "embedding" ? normalizeOwnServerSlotTest(row.test) : null,
+    // Fail closed: an embedding slot without a readable answer needs a Test.
+    test_required: name === "embedding" ? row.test_required !== false : row.test_required === true,
+    structured_output: name === "vision" ? normalizeStructuredOutput(row.structured_output) : null,
   };
+}
+
+function normalizeOwnServerSlotTest(value: unknown): OwnServerSlotTest | null {
+  const row = recordOf(value);
+  if (!row || typeof row.checked_at !== "string") return null;
+  return {
+    dimension: safeInt(row.dimension, 1, Number.MAX_SAFE_INTEGER) ? row.dimension : null,
+    checked_at: row.checked_at,
+    response_model: boundedOwnServerModelId(row.response_model) ? row.response_model : null,
+  };
+}
+
+/** Never claims json_schema unless the backend says so; anything else is strictly validated prompt JSON. */
+function normalizeStructuredOutput(value: unknown): OwnServerStructuredOutput {
+  const row = recordOf(value);
+  return { mode: row?.mode === "json_schema" ? "json_schema" : "prompt_json", checked_at: nullableText(row?.checked_at) };
+}
+
+const DESTINATION_ID = /^[\x21-\x7e]{1,256}$/;
+
+/**
+ * The own-server re-index status. The destination is kept only when its label
+ * is the honest embedding label for the saved address and names the same host;
+ * otherwise it is null and the UI offers no consent and no Start.
+ */
+function normalizeOwnServerEmbeddingIndex(value: unknown, baseUrl: string | null): OwnServerEmbeddingIndexStatus | null {
+  const row = recordOf(value);
+  if (!row || row.provider !== "own_server") return null;
+  const base = normalizeEmbeddingIndex(row);
+  if (!base) return null;
+  const raw = recordOf(row.destination);
+  let destination: OwnServerEmbeddingDestination | null = null;
+  if (raw && raw.provider === "own_server" && typeof raw.host === "string"
+    && safeInt(raw.endpoint_revision, 1, Number.MAX_SAFE_INTEGER) && typeof raw.id === "string" && DESTINATION_ID.test(raw.id)) {
+    const label = honestOwnServerLabel(raw.label, baseUrl, "embedding");
+    const host = ownServerUrlHost(baseUrl);
+    if (label !== null && host !== null && raw.host.replace(/^\[|\]$/g, "").toLowerCase() === host) {
+      destination = { provider: "own_server", host: raw.host, endpoint_revision: raw.endpoint_revision, id: raw.id, label };
+    }
+  }
+  return { ...base, provider: "own_server", destination };
 }
 
 function normalizeOwnServerEndpoint(value: unknown): OwnServerEndpointStatus | null {
@@ -1245,6 +1350,7 @@ export function normalizeOwnServerSetup(value: unknown): OwnServerSetupStatus | 
     key_present: row.key_present, credential_fingerprint: row.credential_fingerprint as string | null,
     slot_providers, slots, endpoint: normalizeOwnServerEndpoint(row.endpoint),
     cost_label: nullableText(row.cost_label),
+    embedding_index: normalizeOwnServerEmbeddingIndex(row.embedding_index, baseUrl),
   };
 }
 
@@ -1271,6 +1377,11 @@ export function normalizeOwnServerTest(value: unknown): OwnServerTestResult | nu
     latency_ms: safeInt(test?.latency_ms, 0, Number.MAX_SAFE_INTEGER) ? test?.latency_ms as number : null,
     response_model: boundedOwnServerModelId(test?.response_model) ? test?.response_model as string : null,
     cost_label: nullableText(test?.cost_label), message: nullableText(test?.message),
+    // Only present when the backend sent them, so a text Test reads exactly as before.
+    ...(test && "dimension" in test ? { dimension: safeInt(test.dimension, 1, Number.MAX_SAFE_INTEGER) ? test.dimension : null } : {}),
+    ...(test && "structured_mode" in test ? {
+      structured_mode: test.structured_mode === "json_schema" || test.structured_mode === "prompt_json" ? test.structured_mode : null,
+    } : {}),
   };
 }
 
@@ -1291,6 +1402,8 @@ const OWN_SERVER_CODE_TEXT: Record<string, string> = {
   own_server_address_changed: "The address of {server} changed since you checked it. Check the server again in Settings → Model.",
   own_server_model_not_listed: "{Server} no longer lists the model chosen for this slot. Pick another model or check the server again in Settings → Model.",
   own_server_purpose_consent_required: "Confirm in Settings → Model that this slot may send data to {server}.",
+  own_server_embedding_test_required: "Run Test for memory search on {server} in Settings → Model, so Seraph knows the size of its vectors.",
+  own_server_embedding_dimension_mismatch: "{Server} returned vectors of another size than the last Test. Run Test again in Settings → Model, then re-index memory.",
   // Request failures (retirement.py).
   own_server_unreachable: "{Server} did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.",
   own_server_timeout: "{Server} did not answer in time. A model that is still loading can be slow; try again, or raise the timeout in Settings → Model.",
@@ -1311,6 +1424,9 @@ const OWN_SERVER_CODE_TEXT: Record<string, string> = {
   own_server_response_too_large: "{Server} sent more than Seraph reads. Check the server and its model in Settings → Model.",
   own_server_empty_output: "{Server} answered with no text. Check the model in Settings → Model.",
   own_server_transport_failed: "{Server} did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.",
+  // Re-index refusals (the embedding re-index routes).
+  own_server_memory_egress_destination_required: "Tick the box naming {server} before re-indexing memory in Settings → Model.",
+  own_server_memory_egress_destination_changed: "Where memory text would go changed since this page loaded. Look at the destination again and tick the box in Settings → Model.",
   // Address checks (own_server_endpoint.py).
   own_server_url_invalid: "That address is not a valid server address. Use something like http://gpu-host:18081/v1 in Settings → Model.",
   own_server_url_scheme_invalid: "The address must start with http:// or https://. Fix it in Settings → Model.",
@@ -1373,6 +1489,8 @@ export interface OwnServerSlotFields {
   max_output_tokens: number;
   timeout_seconds: number;
   temperature?: number | null;
+  /** Embedding slot only. */
+  max_batch_size?: number;
 }
 
 export interface OwnServerSaveOptions {
@@ -1381,8 +1499,10 @@ export interface OwnServerSaveOptions {
   base_url?: string;
   /** Per-slot "Where models run" choices to change; omitted slots keep theirs. */
   providers?: Partial<Record<OwnServerSlotName, OwnServerProviderChoice>>;
-  /** The text slot to store; omitted keeps the stored slot. */
+  /** The text slot to store; omitted keeps the stored slot. Same as `slots.text`. */
   text?: OwnServerSlotFields;
+  /** Slots to store (one per save in the UI); omitted slots keep theirs. */
+  slots?: Partial<Record<OwnServerSlotName, OwnServerSlotFields>>;
   /** Only ever true from the operator's own tick in the same render. */
   acknowledged?: boolean;
   /** A new key (write-only); blank keeps the stored one. */
@@ -1391,19 +1511,31 @@ export interface OwnServerSaveOptions {
 }
 
 /** The PUT /api/settings/model-fabric body for the own server (its own mutation). */
-export function ownServerSavePayload({ revision, base_url, providers, text, acknowledged, api_key, clear_api_key }: OwnServerSaveOptions): Record<string, unknown> {
+export function ownServerSavePayload({ revision, base_url, providers, text, slots, acknowledged, api_key, clear_api_key }: OwnServerSaveOptions): Record<string, unknown> {
   const own: Record<string, unknown> = { schema_version: "seraph.own_server.setup.v1" };
   if (base_url !== undefined) own.base_url = base_url;
   if (providers && Object.keys(providers).length) own.slot_providers = { ...providers };
-  if (text) {
-    own.slots = { text: {
-      model_id: text.model_id, enabled: text.enabled,
-      max_input_tokens: text.max_input_tokens, max_output_tokens: text.max_output_tokens,
-      timeout_seconds: text.timeout_seconds,
-      ...(text.temperature != null ? { temperature: text.temperature } : {}),
-      data_egress_acknowledged: Boolean(text.enabled && acknowledged === true),
-    } };
+  const chosen: Partial<Record<OwnServerSlotName, OwnServerSlotFields>> = { ...(text ? { text } : {}), ...slots };
+  const sent: Record<string, unknown> = {};
+  for (const name of OWN_SERVER_SLOTS) {
+    const fields = chosen[name];
+    if (!fields) continue;
+    sent[name] = name === "embedding" ? {
+      // Embeddings take no temperature and produce no text: one output token, as the backend requires.
+      model_id: fields.model_id, enabled: fields.enabled,
+      max_input_tokens: fields.max_input_tokens, max_output_tokens: 1,
+      timeout_seconds: fields.timeout_seconds, temperature: null,
+      max_batch_size: fields.max_batch_size ?? OWN_SERVER_LIMITS.defaultBatchSize,
+      data_egress_acknowledged: Boolean(fields.enabled && acknowledged === true),
+    } : {
+      model_id: fields.model_id, enabled: fields.enabled,
+      max_input_tokens: fields.max_input_tokens, max_output_tokens: fields.max_output_tokens,
+      timeout_seconds: fields.timeout_seconds,
+      ...(fields.temperature != null ? { temperature: fields.temperature } : {}),
+      data_egress_acknowledged: Boolean(fields.enabled && acknowledged === true),
+    };
   }
+  if (Object.keys(sent).length) own.slots = sent;
   if (api_key?.trim()) own.api_key = api_key;
   if (clear_api_key) own.clear_api_key = true;
   return { expected_policy_revision: revision, own_server: own };

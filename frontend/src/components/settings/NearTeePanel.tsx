@@ -110,8 +110,12 @@ export function NearTeePanel({ setup, stale, policyRevision, policyRevoked = fal
     <div className="mt-2 flex flex-wrap gap-2 text-[10px]">
       <button type="button" disabled={busy !== null || !anyEnabled} onClick={() => void catalogCheck()}>{busy === "catalog" ? "Checking catalog…" : "Run catalog check"}</button>
     </div>
-    <NearTeeEmbeddingSection setup={setup} stale={stale} revision={revision} policyRevoked={policyRevoked}
-      onSave={onSave} onRefreshed={onRefreshed} />
+    {ownServerSlots.includes("embedding")
+      ? <div className="mt-3 border-t border-retro-text/10 pt-2 text-[10px]" data-testid="near-tee-embedding-own-server">
+          NEAR TEE · embedding slot · memory recall: memory search runs on your own server, so its NEAR controls and NEAR re-index are hidden. Re-indexing for your own server is under Where models run in Settings → Model.
+        </div>
+      : <NearTeeEmbeddingSection setup={setup} stale={stale} revision={revision} policyRevoked={policyRevoked}
+          onSave={onSave} onRefreshed={onRefreshed} />}
   </section>;
 }
 

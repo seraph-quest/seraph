@@ -1733,11 +1733,12 @@ Readiness remains specific to the selected profile. The CPU core, canonical
 workspace and operator controls work without a local model, GPU, VLM service or
 optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
 accepts the operator's own OpenAI-compatible server as a per-slot choice. The
-text slot on the operator's own server is **Partial** (PR 2 backend, PR 3
-Settings → Model controls): the operator can check the server, pick a listed
-model, consent under the honest label, save the slot and run Test from
-Settings → Model, and text routes, the Work verticals and repository repair
-dispatch to it; vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+text, vision and embedding slots on the operator's own server are **Partial**
+(PR 2 backend, PR 3 Settings → Model controls, PR 4 vision and embeddings):
+the operator can check the server, pick a listed model, consent under the
+honest label, save each slot and run Test from Settings → Model; text routes,
+the Work verticals and repository repair, screenshot analysis and memory
+embeddings dispatch to it. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator
@@ -1845,7 +1846,7 @@ text request, inference and billing readback, also sends
 `x-no-aliasing: true`; the response model echo check is unchanged. The ADR-035
 catalog-receipt gate for `near.text` is not implemented yet.
 
-## Text slot on the operator's own server (ADR-040, #1452 PR 2 and PR 3)
+## Text, vision and embedding slots on the operator's own server (ADR-040, #1452 PR 2 to PR 4)
 
 **Partial** until live operator use. PR 3 adds the Settings → Model
 controls ("Where models run": NEAR AI or Your own server per slot, text only;
@@ -1887,8 +1888,24 @@ helper without an own-server journey test yet); repository repair consents to
 the exact own-server body and target and its code-egress consent names the own
 server and its host. A check
 of an unsaved address never replaces the saved slot's record, and a saved key
-is dropped when the scheme, host or port changes without a new key. Vision
-and embeddings on the operator's server are not part of PR 2.
+is dropped when the scheme, host or port changes without a new key.
+
+PR 4 adds the vision and embedding slots (still **Partial** until live
+operator use). The embedding slot is blocked with
+`own_server_embedding_test_required` until its Test measures the vector
+dimension, kept in `own-server-tests.json` and bound to the endpoint
+revision, model and profile hash (it never expires by age). The vector
+namespace carries the provider with the endpoint revision
+(`own_server:r<n>`), the model, the dimension and the schema version; other
+namespaces are never queried and recall is lexical until the current one is
+complete. The re-index job follows the slot's provider: operator-started,
+checkpointed, resumable, cancellable, at background priority, with a
+memory-egress consent that names the destination host and endpoint
+revision. Screenshot analysis on the own server uses json_schema only after a
+passing structured-output check of the exact profile, else strictly validated
+prompt JSON. Every call runs in the shared broker at zero cost; a failure
+never falls back to NEAR. Covered by `backend/tests/test_own_server_vision_embedding.py`
+against a fake server.
 
 ## NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 

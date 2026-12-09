@@ -779,16 +779,25 @@ OWN_SERVER_PROVIDER_KIND = "own_server"
 OWN_SERVER_CREDENTIAL_REF = "vault:own_server_api_key"
 OWN_SERVER_VAULT_KEY = "own_server_api_key"
 OWN_SERVER_SECRET_REF = "OWN_SERVER_API_KEY"
-# The configuration holds all three slots; only ``text`` dispatches in this
-# release (ADR-040 PR 2). Vision and embedding own-server slot settings may be
-# stored disabled, but neither slot can be switched to the operator's server
-# yet (``own_server_slot_not_implemented``).
+# Every slot can run on the operator's own server: ``text`` since ADR-040
+# PR 2, ``vision`` and ``embedding`` since PR 4.
 OWN_SERVER_SLOTS = ("text", "vision", "embedding")
-OWN_SERVER_IMPLEMENTED_SLOTS = ("text",)
+OWN_SERVER_IMPLEMENTED_SLOTS = ("text", "vision", "embedding")
 SLOT_PROVIDER_KINDS = (NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND)
 OWN_SERVER_SLOT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "text": ("text", "structured_output", "streaming", "tool_use"),
+    # One screenshot per request; structured output is requested only when a
+    # passing structured-output check exists for the exact profile.
+    "vision": ("vision", "structured_output"),
+    "embedding": ("embedding",),
 }
+OWN_SERVER_EMBEDDING_MAX_BATCH = 64
+OWN_SERVER_EMBEDDING_DEFAULT_BATCH = 16
+# ADR-040 "Test": the embedding slot needs one passing Test for its current
+# binding (endpoint revision, model, profile hash) because the measured
+# dimension keys the vector namespace. It never expires by age.
+OWN_SERVER_EMBEDDING_TEST_REQUIRED = "own_server_embedding_test_required"
+OWN_SERVER_TESTS_SCHEMA_VERSION = "seraph.own_server.tests.v1"
 OWN_SERVER_MAX_INPUT_TOKENS = 2_097_152
 OWN_SERVER_MAX_OUTPUT_TOKENS = 131_072
 OWN_SERVER_MAX_TIMEOUT_SECONDS = 600.0
@@ -813,6 +822,8 @@ class OwnServerSlot:
     temperature: float | None = None
     purpose_consent_revision: int | None = None
     consent_endpoint_revision: int | None = None
+    # Embedding slot only: inputs per ``/embeddings`` request (None: the default).
+    max_batch_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -912,6 +923,17 @@ def validate_own_server_slot(slot_name: str, slot: OwnServerSlot) -> None:
         raise ValueError("disabled own server slot has consent")
     if slot_name not in OWN_SERVER_IMPLEMENTED_SLOTS and (slot.enabled or slot.purpose_consent_revision is not None):
         raise ValueError("own_server_slot_not_implemented")
+    batch = slot.max_batch_size
+    if slot_name == "embedding":
+        if batch is not None and (type(batch) is not int or not 1 <= batch <= OWN_SERVER_EMBEDDING_MAX_BATCH):
+            raise ValueError("invalid own server max_batch_size")
+    elif batch is not None:
+        raise ValueError("max_batch_size is embedding-only")
+
+
+def own_server_batch_size(slot: OwnServerSlot) -> int:
+    """Inputs per embeddings request for an own-server embedding slot."""
+    return int(slot.max_batch_size or OWN_SERVER_EMBEDDING_DEFAULT_BATCH)
 
 
 def validate_own_server_setup(setup: OwnServerSetup) -> None:
@@ -980,7 +1002,17 @@ def _own_server_from_payload(raw: object) -> OwnServerSetup:
 
 def _own_server_payload(setup: OwnServerSetup) -> dict[str, object]:
     payload = asdict(setup)
-    payload["slots"] = {name: (None if slot is None else asdict(slot)) for name, slot in (setup.slots or {}).items()}
+    payload["slots"] = {name: (None if slot is None else _own_server_slot_payload(slot))
+        for name, slot in (setup.slots or {}).items()}
+    return payload
+
+
+def _own_server_slot_payload(slot: OwnServerSlot) -> dict[str, object]:
+    payload = asdict(slot)
+    if payload.get("max_batch_size") is None:
+        # Absent unless set, so a stored text slot (and its policy digest)
+        # reads back exactly as before PR 4.
+        payload.pop("max_batch_size", None)
     return payload
 
 
@@ -1161,9 +1193,14 @@ def own_server_profile_for_slot(slot_name: str, slot: OwnServerSlot, setup: OwnS
         raise ValueError("own_server_base_url_required")
     tasks = tuple(task for task in ("interactive_chat", "agent_reasoning", "report_synthesis", "memory_synthesis",
         "vision_analysis", "memory_embedding") if route_slot_for_task_class(task) == slot_name)
-    controls = {"temperature": slot.temperature, "output_limit": slot.max_output_tokens,
+    embedding = slot_name == "embedding"
+    controls = {"temperature": None if embedding else slot.temperature, "output_limit": slot.max_output_tokens,
         "timeout_seconds": float(slot.timeout_seconds), "input_limit": slot.max_input_tokens,
         "endpoint_revision": endpoint.revision if endpoint is not None else None}
+    if embedding:
+        controls["max_batch_size"] = own_server_batch_size(slot)
+    if slot_name == "vision":
+        controls["max_images_per_request"] = NEAR_TEE_VISION_MAX_IMAGES_PER_REQUEST
     keyed = setup.credential_fingerprint is not None
     timeout_ms = int(slot.timeout_seconds * 1000)
     return ProviderProfile(id=own_server_profile_id(slot_name), provider_kind=OWN_SERVER_PROVIDER_KIND,
@@ -1171,7 +1208,8 @@ def own_server_profile_for_slot(slot_name: str, slot: OwnServerSlot, setup: OwnS
         secret_env=OWN_SERVER_SECRET_REF if keyed else "", keyless=not keyed,
         options={"_seraph_own_server": controls}, capabilities=OWN_SERVER_SLOT_CAPABILITIES[slot_name],
         task_class=tasks[0], task_classes=tasks, budget_class="medium", enabled=slot.enabled,
-        transport_adapter="openai_compatible_chat", context_window_tokens=slot.max_input_tokens,
+        transport_adapter="openai_compatible_embeddings" if embedding else "openai_compatible_chat",
+        context_window_tokens=slot.max_input_tokens,
         max_output_tokens=slot.max_output_tokens, max_latency_ms=timeout_ms, local_resource_ms=timeout_ms,
         safety_notes=own_server_label(setup.base_url, slot_name))
 
@@ -1229,6 +1267,26 @@ def own_server_slot_block_reason(configuration: "ModelFabricConfiguration", slot
     return None
 
 
+def own_server_route_block_reason(configuration: "ModelFabricConfiguration", slot_name: str,
+                                  endpoint: OwnServerEndpoint | None = None) -> str | None:
+    """The slot's block reason, plus the embedding slot's one-time Test gate.
+
+    ``own_server_slot_block_reason`` stays the gate of the Test itself (the
+    Test is what clears ``own_server_embedding_test_required``).
+    """
+    if reason := own_server_slot_block_reason(configuration, slot_name, endpoint):
+        return reason
+    if slot_name == "embedding" and own_server_embedding_test(configuration, endpoint) is None:
+        return OWN_SERVER_EMBEDDING_TEST_REQUIRED
+    return None
+
+
+def own_server_slot_policy(runtime_path: str, slot_name: str) -> WorkloadPolicy:
+    return WorkloadPolicy(runtime_path=runtime_path, egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+        cloud_egress_acknowledged=True, allowed_profile_ids=(own_server_profile_id(slot_name),),
+        allowed_provider_kinds=(OWN_SERVER_PROVIDER_KIND,), fallback_allowed=False)
+
+
 def own_server_policy_for_runtime(configuration: "ModelFabricConfiguration", runtime_path: str) -> WorkloadPolicy | None:
     """The own-server route for a canonical runtime path, when usable."""
     from .caller_context import canonical_route_spec
@@ -1236,11 +1294,96 @@ def own_server_policy_for_runtime(configuration: "ModelFabricConfiguration", run
         slot_name = route_slot_for_task_class(canonical_route_spec(runtime_path).task_class)
     except ValueError:
         return None
-    if own_server_slot_block_reason(configuration, slot_name):
+    if own_server_route_block_reason(configuration, slot_name):
         return None
-    return WorkloadPolicy(runtime_path=runtime_path, egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True, allowed_profile_ids=(own_server_profile_id(slot_name),),
-        allowed_provider_kinds=(OWN_SERVER_PROVIDER_KIND,), fallback_allowed=False)
+    return own_server_slot_policy(runtime_path, slot_name)
+
+
+# ── Own-server Test results (ADR-040 "Test") ─────────────────────────────
+# One small workspace file beside the endpoint record. Each entry is bound to
+# the exact profile (its contract hash carries the endpoint revision, model
+# and slot settings), the endpoint revision and the model, so any of those
+# changing makes the entry stale; nothing expires by age.
+
+
+def own_server_tests_path() -> Path:
+    return Path(settings.workspace_dir).expanduser().resolve() / "own-server-tests.json"
+
+
+def read_own_server_tests() -> dict[str, dict]:
+    try:
+        payload = json.loads(own_server_tests_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("schema_version") != OWN_SERVER_TESTS_SCHEMA_VERSION:
+        return {}
+    entries = payload.get("entries")
+    return {key: value for key, value in entries.items() if isinstance(value, dict)} if isinstance(entries, dict) else {}
+
+
+def record_own_server_test(key: str, entry: dict[str, object]) -> None:
+    """Store the latest Test of ``key`` (``embedding`` or ``vision_structured_output``)."""
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        entries = read_own_server_tests()
+        entries[key] = dict(entry)
+        path = own_server_tests_path()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}{threading.get_ident()}{secrets.randbelow(10**9):09d}.tmp")
+        try:
+            descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(descriptor, "w") as handle:
+                json.dump({"schema_version": OWN_SERVER_TESTS_SCHEMA_VERSION, "entries": entries}, handle,
+                    sort_keys=True, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _current_test_entry(configuration: "ModelFabricConfiguration", slot_name: str, key: str,
+                        endpoint: OwnServerEndpoint | None = None) -> dict | None:
+    """The stored Test entry when it is bound to the slot's current profile."""
+    setup = getattr(configuration, "own_server", None)
+    slot = own_server_slot(configuration, slot_name)
+    record = own_server_endpoint_for(configuration, endpoint)
+    if setup is None or slot is None or record is None or setup.base_url is None:
+        return None
+    entry = read_own_server_tests().get(key)
+    if entry is None:
+        return None
+    try:
+        profile = own_server_profile_for_slot(slot_name, slot, setup, record)
+    except ValueError:
+        return None
+    if (entry.get("profile_hash") != profile.contract_hash or entry.get("endpoint_revision") != record.revision
+            or entry.get("model") != slot.model_id):
+        return None
+    return entry
+
+
+def own_server_embedding_test(configuration: "ModelFabricConfiguration",
+                              endpoint: OwnServerEndpoint | None = None) -> dict | None:
+    """The passing embedding Test of the current binding (with its measured dimension), or None."""
+    entry = _current_test_entry(configuration, "embedding", "embedding", endpoint)
+    if entry is None or entry.get("passed") is not True:
+        return None
+    dimension = entry.get("dimension")
+    if type(dimension) is not int or not 1 <= dimension <= 65_536:
+        return None
+    return entry
+
+
+def own_server_vision_structured(configuration: "ModelFabricConfiguration",
+                                 endpoint: OwnServerEndpoint | None = None) -> dict | None:
+    """The passing structured-output check of the exact vision profile, or None.
+
+    Without one the vision slot uses strictly validated prompt JSON (ADR-040).
+    A later failed check of the same profile replaces it.
+    """
+    entry = _current_test_entry(configuration, "vision", "vision_structured_output", endpoint)
+    return entry if entry is not None and entry.get("passed") is True else None
 
 
 def carry_own_server_consents(setup: OwnServerSetup | None, persisted: "ModelFabricConfiguration",

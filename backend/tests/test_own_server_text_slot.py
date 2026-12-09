@@ -245,13 +245,17 @@ def _slot(**changes):
     return OwnServerSlot(**values)
 
 
-def test_setup_is_closed_and_vision_embedding_not_implemented():
+def test_setup_is_closed_and_batch_size_is_embedding_only():
     validate_own_server_setup(OwnServerSetup())
     validate_own_server_setup(OwnServerSetup(base_url=BASE_URL, slot_providers={"text": "own_server"},
         slots={"text": _slot()}))
+    # ADR-040 PR 4: vision and embedding are implemented own-server slots.
+    validate_own_server_setup(OwnServerSetup(base_url=BASE_URL, slot_providers={"vision": "own_server",
+        "embedding": "own_server"}, slots={"vision": _slot(), "embedding": _slot(max_batch_size=8)}))
     for bad in (
-        OwnServerSetup(base_url=BASE_URL, slot_providers={"vision": "own_server"}),
-        OwnServerSetup(slots={"embedding": _slot()}),
+        OwnServerSetup(slots={"text": _slot(max_batch_size=4)}),  # batch size is embedding-only
+        OwnServerSetup(slots={"embedding": _slot(max_batch_size=65)}),
+        OwnServerSetup(slots={"embedding": _slot(max_batch_size=0)}),
         OwnServerSetup(base_url="http://gpu:18081"),  # not normalized
         OwnServerSetup(slots={"text": _slot(timeout_seconds=601)}),
         OwnServerSetup(slots={"text": _slot(purpose_consent_revision=3)}),  # consent needs its endpoint
@@ -451,9 +455,13 @@ async def test_settings_save_consent_binding_and_key_never_returned(client, mode
     unacknowledged = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
         "own_server": {**own, "slots": {"text": slot_payload(data_egress_acknowledged=False)}}})
     assert unacknowledged.status_code == 403
-    vision = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
-        "own_server": {"slot_providers": {"vision": "own_server"}}})
-    assert vision.status_code == 422 and vision.json()["detail"] == "own_server_slot_not_implemented"
+    batch = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
+        "own_server": {**own, "slots": {"text": slot_payload(max_batch_size=4)}}})
+    assert batch.status_code == 422 and batch.json()["detail"] == "own_server_batch_size_embedding_only"
+    warm = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
+        "own_server": {**own, "slot_providers": {"embedding": "own_server"},
+            "slots": {"embedding": slot_payload(temperature=0.5)}}})
+    assert warm.status_code == 422 and warm.json()["detail"] == "own_server_embedding_temperature_unsupported"
     saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3, "own_server": own})
     assert saved.status_code == 200, saved.text
     assert SERVER_KEY not in saved.text

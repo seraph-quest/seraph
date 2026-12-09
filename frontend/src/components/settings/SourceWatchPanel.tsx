@@ -34,7 +34,10 @@ function flattenGoals(goals: GoalInfo[]): SourceWatchFormGoal[] {
 
 /** One watch on the card: its goal and when it runs next, in plain words. */
 export function goalWatchLine(watch: SourceWatchRecord, goals: SourceWatchFormGoal[], now: Date): string {
-  const goal = goals.find((item) => item.id === watch.goal_id)?.title ?? "A goal";
+  // Two watches on one goal differ by what they watch, so name the source too.
+  const title = goals.find((item) => item.id === watch.goal_id)?.title ?? "A goal";
+  const target = watch.sources?.length === 1 ? watch.sources[0].target : undefined;
+  const goal = target ? `${title}, watching ${target}` : title;
   if (sourceWatchBlocked(watch)) return `${goal}: blocked.`;
   if (watch.schedule?.enabled === false) {
     return `${goal}: ${watch.schedule.configured_enabled === false ? "runs only when you start it" : "paused"}.`;

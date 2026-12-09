@@ -66,13 +66,16 @@ function WorkflowRow({
   workflow: WorkflowInfo;
   onToggle: (name: string, enabled: boolean) => void;
 }) {
-  const statusColor = workflow.enabled ? "bg-green-400" : "bg-retro-text/30";
+  // An enabled workflow that can't run shows amber, matching the card line.
+  const cannotRun = workflow.enabled && workflow.is_available === false;
+  const statusColor = cannotRun ? "bg-yellow-400" : workflow.enabled ? "bg-green-400" : "bg-retro-text/30";
   return (
     <div className="flex items-start gap-1 px-1 py-0.5 border-b border-retro-text/10 last:border-b-0">
       <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 mt-1 ${statusColor}`} />
       <div className="flex-1 min-w-0">
         <div className="text-[10px] font-bold text-retro-text truncate">{workflow.name}</div>
         <div className="text-[9px] text-retro-text/40">{workflow.description}</div>
+        {cannotRun && <div className="text-[9px] text-yellow-400">Can't run right now.</div>}
       </div>
       <button
         onClick={() => onToggle(workflow.name, !workflow.enabled)}

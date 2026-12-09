@@ -108,6 +108,8 @@ describe("Workflows card", () => {
     const toggle = screen.getByRole("button", { name: "on" });
     expect(details.contains(toggle)).toBe(false);
     expect(details.contains(screen.getByText("brief description"))).toBe(false);
+    // The row on top says it can't run, too.
+    expect(details.contains(screen.getByText("Can't run right now."))).toBe(false);
   });
 
   it("shows the last list when a read after a switch fails, and Try again reads again", async () => {
@@ -167,10 +169,11 @@ describe("Goal watches card", () => {
   it("works out the next run from the watch's schedule, in plain words", () => {
     const now = new Date("2026-12-09T10:30:00Z");
     const format = (iso: string) => new Intl.DateTimeFormat(undefined, { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" }).format(new Date(iso));
-    expect(goalWatchLine(watch() as never, goals, now)).toBe(`Ship the report: next run ${format("2026-12-09T11:00:00Z")}.`);
+    expect(goalWatchLine(watch() as never, goals, now)).toBe(`Ship the report, watching notes/plan.md: next run ${format("2026-12-09T11:00:00Z")}.`);
     expect(goalWatchLine(watch({ schedule: { cron: "0 8 * * *", timezone: "UTC", enabled: false, configured_enabled: false } }) as never, goals, now))
-      .toBe("Ship the report: runs only when you start it.");
-    expect(goalWatchLine(watch({ goal_id: "gone", state: "blocked" }) as never, goals, now)).toBe("A goal: blocked.");
+      .toBe("Ship the report, watching notes/plan.md: runs only when you start it.");
+    expect(goalWatchLine(watch({ goal_id: "gone", state: "blocked" }) as never, goals, now)).toBe("A goal, watching notes/plan.md: blocked.");
+    expect(goalWatchLine(watch({ sources: [] }) as never, goals, now)).toBe(`Ship the report: next run ${format("2026-12-09T11:00:00Z")}.`);
     expect(nextCronRun("0 */6 * * *", "UTC", now)?.toISOString()).toBe("2026-12-09T12:00:00.000Z");
     expect(nextCronRun("0 8 * * *", "UTC", now)?.toISOString()).toBe("2026-12-10T08:00:00.000Z");
     expect(nextCronRun("*/15 * * * *", "UTC", now)?.toISOString()).toBe("2026-12-09T10:45:00.000Z");
@@ -180,7 +183,7 @@ describe("Goal watches card", () => {
   it("lists watches with their next run on top; New watch opens Details on the source field", async () => {
     vi.stubGlobal("fetch", routes({ "/api/goals/tree": goalTree, "/api/capabilities/source-watches": [watch()] }));
     const view = render(<SourceWatchPanel />);
-    expect(await screen.findByText(/^Ship the report: next run /)).toBeInTheDocument();
+    expect(await screen.findByText(/^Ship the report, watching notes\/plan.md: next run /)).toBeInTheDocument();
     await revealsOnto(view, "1 goal watch.", "New watch", () => screen.getByLabelText("Guardian source"));
   });
 

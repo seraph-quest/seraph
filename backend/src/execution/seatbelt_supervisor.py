@@ -21,6 +21,16 @@ and when that child exits, or the backend that started it exits, it kills
 every member of the launch before it exits itself, as the end of a bwrap pid
 namespace does on Linux. A supervisor killed with SIGKILL cannot clean up; the
 backend then runs ``kill_members`` itself.
+
+``kill_members`` freezes before it kills: it sends SIGSTOP to every running
+member, newest PID first, and rescans until a full scan finds no member that
+is not stopped. A stopped process cannot fork, so a command that re-forks
+faster than a scan (each generation forks and exits) is caught, and the scan
+ends when nothing new appears, never after a round count or a time. Only then
+is every member sent SIGKILL; none is ever continued. A fork already inside
+the kernel when its parent is stopped (or killed) still completes, so its
+child can appear after the last scan: freeze-then-kill repeats until a scan
+finds no member at all.
 """
 
 import ctypes
@@ -37,22 +47,13 @@ SANDBOX_FILTER_PATH = 1
 SANDBOX_CHECK_NO_REPORT = 0x40000000
 _MEMBER_OPERATION = b"file-read-metadata"
 PROC_PIDTBSDINFO = 3
-PROC_PIDLISTFDS = 1
-PROC_PIDFDSOCKETINFO = 3
-PROX_FDTYPE_SOCKET = 2
 _BSDINFO_SIZE = 136
-_SOCKET_FDINFO_SIZE = 792
-_PROC_FDINFO_SIZE = 8
-# struct socket_fdinfo (sys/proc_info.h): psi.soi_family, psi.soi_kind and
-# psi.soi_proto.pri_in.insi_lport (network byte order; the same offset for
-# SOCKINFO_IN and SOCKINFO_TCP). The probe proves them on this host.
-_SOI_FAMILY, _SOI_KIND, _INSI_LPORT = 184, 256, 268
-SOCKINFO_IN, SOCKINFO_TCP = 1, 2
+# struct kinfo_proc (sys/sysctl.h) for sysctl {CTL_KERN, KERN_PROC,
+# KERN_PROC_UID, uid}: kp_proc.p_stat and kp_proc.p_pid. A test proves them.
+CTL_KERN, KERN_PROC, KERN_PROC_UID = 1, 14, 5
+_KINFO_PROC_SIZE, _P_STAT, _P_PID = 648, 36, 40
+SSTOP = 4
 SZOMB = 5
-# How many scan-and-kill rounds ``kill_members`` makes. A round finds
-# processes forked since the last one; a command that out-forks this many
-# rounds is reported, never assumed gone.
-KILL_ROUNDS = 64
 # Liveness bound (seconds) on waiting for the exit event of a killed member,
 # like ``process_reap.KILL_REAP_LIVENESS_SECONDS``: it only keeps an unkillable
 # process from hanging its owner and is reported, never a feature gate.
@@ -70,8 +71,9 @@ def _lib():
         library.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
         library.proc_pidinfo.restype = ctypes.c_int
         library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-        library.proc_pidfdinfo.restype = ctypes.c_int
-        library.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        library.sysctl.restype = ctypes.c_int
+        library.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
         _libc = library
     return _libc
 
@@ -118,6 +120,26 @@ def list_pids():
             raise OSError(ctypes.get_errno() or errno.EPERM, "proc_listallpids")
         if count < capacity:
             return [pid for pid in buffer[:count] if pid > 0]
+
+
+def user_processes():
+    """{pid: state} of every process of this user, zombies included, from one sysctl listing."""
+    library = _lib()
+    mib = (ctypes.c_int * 4)(CTL_KERN, KERN_PROC, KERN_PROC_UID, os.geteuid())
+    while True:
+        size = ctypes.c_size_t(0)
+        if library.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0:
+            raise OSError(ctypes.get_errno() or errno.EPERM, "sysctl kern.proc.uid")
+        capacity = size.value + 64 * _KINFO_PROC_SIZE
+        buffer = ctypes.create_string_buffer(capacity)
+        size = ctypes.c_size_t(capacity)
+        if library.sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) != 0:
+            if ctypes.get_errno() == errno.ENOMEM:
+                continue  # more processes than room: list again
+            raise OSError(ctypes.get_errno() or errno.EPERM, "sysctl kern.proc.uid")
+        raw = buffer.raw
+        return {struct.unpack_from("=i", raw, offset + _P_PID)[0]: raw[offset + _P_STAT]
+                for offset in range(0, size.value - size.value % _KINFO_PROC_SIZE, _KINFO_PROC_SIZE)}
 
 
 def bsd_info(pid):
@@ -185,20 +207,65 @@ def _await_exits(pids, liveness_seconds):
         queue.close()
 
 
-def kill_members(token, canary, *, rounds=KILL_ROUNDS, liveness_seconds=EXIT_LIVENESS_SECONDS):
-    """SIGKILL every member of ``token`` until a scan finds none; the number still found at the end.
+def freeze_members(token, canary):
+    """SIGSTOP every member until a full round finds none still running; (frozen pids, all stoppable).
 
-    Each round re-checks a process's membership right before signalling it,
-    then waits for the exit events of the processes it killed. A process
-    forked during a round is found by the next scan.
+    Each round lists this user's processes with their state (one sysctl),
+    newest PID first (macOS hands out PIDs in increasing order), so the
+    newest generation of a re-forking command is signalled within
+    microseconds of the listing. A process that was alive in the listing and
+    has exited (or become a zombie) by its check may have forked a member
+    the listing does not hold, so that round is not final either. A PID that
+    stopped being a member between the check and the signal (reused by an
+    unrelated process) is continued again at once; a member is never
+    continued.
     """
-    remaining = []
-    for _ in range(rounds):
-        remaining = members(token, canary)
-        if not remaining:
-            return 0
+    me = os.getpid()
+    frozen = set()
+    while True:
+        settled = True
+        listing = user_processes()
+        for pid in sorted(listing, reverse=True):
+            if pid == me or listing[pid] == SZOMB:
+                continue
+            info = bsd_info(pid)
+            if info is None:
+                settled = False  # exited since the listing, perhaps after a fork
+                continue
+            if info[2] == SSTOP and pid in frozen:
+                continue
+            if not is_member(pid, token, canary):
+                continue
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                settled = False
+                continue
+            except PermissionError:
+                return frozen, False
+            if not is_member(pid, token, canary):
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except OSError:
+                    pass
+                continue
+            frozen.add(pid)
+            settled = False  # signalled, or not yet observed stopped: list again
+        if settled:
+            return frozen, True
+
+
+def kill_members(token, canary, *, liveness_seconds=EXIT_LIVENESS_SECONDS):
+    """Freeze every member of ``token``, SIGKILL them all, and repeat while any is found.
+
+    Returns 0 when a scan finds no member, else the number still found when
+    a member could not be stopped or killed (EPERM, or one that outlived the
+    exit wait): then cleanup is ``unknown``.
+    """
+    while True:
+        _frozen, stoppable = freeze_members(token, canary)
         killed = []
-        for pid in remaining:
+        for pid in members(token, canary):
             if not is_member(pid, token, canary):
                 continue
             try:
@@ -206,38 +273,15 @@ def kill_members(token, canary, *, rounds=KILL_ROUNDS, liveness_seconds=EXIT_LIV
                 killed.append(pid)
             except ProcessLookupError:
                 continue
-        if killed and not _await_exits(killed, liveness_seconds):
-            break
-    return len(members(token, canary))
-
-
-def listening_ports(pids):
-    """The local ports of every IPv4/IPv6 socket held by ``pids``."""
-    library = _lib()
-    ports = set()
-    for pid in pids:
-        size = library.proc_pidinfo(pid, PROC_PIDLISTFDS, 0, None, 0)
-        if size <= 0:
-            continue
-        buffer = ctypes.create_string_buffer(size + 32 * _PROC_FDINFO_SIZE)
-        size = library.proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buffer, len(buffer.raw))
-        if size <= 0:
-            continue
-        for offset in range(0, size, _PROC_FDINFO_SIZE):
-            fd, kind = struct.unpack_from("=iI", buffer.raw, offset)
-            if kind != PROX_FDTYPE_SOCKET:
-                continue
-            info = ctypes.create_string_buffer(_SOCKET_FDINFO_SIZE)
-            if library.proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, info, _SOCKET_FDINFO_SIZE) != _SOCKET_FDINFO_SIZE:
-                continue
-            family, = struct.unpack_from("=i", info.raw, _SOI_FAMILY)
-            sock_kind, = struct.unpack_from("=i", info.raw, _SOI_KIND)
-            if family not in (2, 30) or sock_kind not in (SOCKINFO_IN, SOCKINFO_TCP):  # AF_INET, AF_INET6
-                continue
-            port = int.from_bytes(info.raw[_INSI_LPORT:_INSI_LPORT + 2], "big")
-            if port:
-                ports.add(port)
-    return ports
+            except PermissionError:
+                stoppable = False
+        exited = _await_exits(killed, liveness_seconds) if killed else True
+        remaining = len(members(token, canary))
+        if remaining == 0:
+            return 0
+        if not stoppable or not exited:
+            return remaining
+        # Only children of forks that were in flight at the freeze are left: again.
 
 
 # ------------------------------------------------------------- supervisor

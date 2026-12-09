@@ -1272,11 +1272,7 @@ def _sandbox_runtime() -> tuple[Any, dict[str, Path]]:
 
 
 def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
-    """The probed sandbox posture (cached per sandbox binary and runtime); never raises a block.
-
-    On macOS (#1129) the posture also names the current session's loopback
-    port block, allocated on its first need.
-    """
+    """The probed sandbox posture (cached per sandbox binary and runtime); never raises a block."""
     if sys.platform not in ("linux", "darwin"):
         # Decided before resolving any runtime: nothing to probe here.
         return process_sandbox.ProcessIsolationPosture(
@@ -1289,15 +1285,7 @@ def _sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
     posture = process_sandbox.probe(runtime, hidden_paths=hidden, forbidden_ancestors=ancestors,
                                     forbidden_trees=trees, interrupted=process_runtime_manager.launches_refused)
     if posture.seatbelt:
-        try:
-            block = process_runtime_manager.seatbelt_port_block(get_current_session_id())
-        except process_sandbox.ProcessIsolationBlocked as exc:
-            return process_sandbox.ProcessIsolationPosture(
-                "unavailable", reason=exc.code.split(":", 1)[1], mechanism="seatbelt")
-        except ValueError:
-            # The session's teardown began: its launch is refused at the fence.
-            return posture
-        return process_sandbox.with_port_block(posture, block.ports)
+        return posture  # no network, so no operator allow-list (#1129)
     return _with_operator_allowlist(posture)
 
 
@@ -1340,11 +1328,27 @@ def _approved_posture_digest() -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _require_sandbox_posture() -> process_sandbox.ProcessIsolationPosture:
-    """Fail closed unless the OS sandbox is available and matches the approval."""
+# #1129: Seatbelt cannot keep a listener on loopback only, so macOS commands
+# have no IP network and background processes (servers) are refused until a
+# backend-owned loopback forwarder exists.
+_SEATBELT_START_PROCESS_REASON = "macos_listeners_not_supported"
+
+
+def _tool_refusal(posture: process_sandbox.ProcessIsolationPosture, tool: str) -> str | None:
+    """The typed reason this tool cannot run under an isolated posture, or None."""
+    if tool == "start_process" and getattr(posture, "seatbelt", False):
+        return _SEATBELT_START_PROCESS_REASON
+    return None
+
+
+def _require_sandbox_posture(tool: str = "run_command") -> process_sandbox.ProcessIsolationPosture:
+    """Fail closed unless the OS sandbox is available, runs ``tool`` and matches the approval."""
     posture = _sandbox_posture()
     if not posture.isolated:
         raise process_sandbox.blocked(posture.reason or "probe_failed")
+    refusal = _tool_refusal(posture, tool)
+    if refusal is not None:
+        raise process_sandbox.blocked(refusal)
     approved = _approved_posture_digest()
     if approved is not None and approved != posture.digest:
         raise process_sandbox.ProcessIsolationBlocked(
@@ -1412,8 +1416,8 @@ def _prepare_sandbox(
     the launcher thread right before the fork, which then joins it.
     """
     if posture.seatbelt:
-        return _prepare_seatbelt(executable, args, cwd, worker_root, network=network,
-                                 session_scoped=session_scoped, posture=posture)
+        return _prepare_seatbelt(executable, args, cwd, worker_root, session_scoped=session_scoped,
+                                 posture=posture)
     root, protected, access_for = _sandbox_view_policy()
     # Only the probed runtime is bound read-only. Nothing is derived from
     # agent-writable state (a workspace .venv's pyvenv.cfg, a worker root):
@@ -1453,36 +1457,29 @@ def _prepare_seatbelt(
     cwd: Path,
     worker_root: Path,
     *,
-    network: Callable[[], Any],
     session_scoped: bool,
     posture: process_sandbox.ProcessIsolationPosture,
 ) -> _PreparedSandbox:
     """macOS (#1129): this launch's Seatbelt profile and argv (bootstrap -> supervisor -> sandbox-exec -> guard).
 
-    ``network`` resolves the session's loopback port block, which must be the
-    block the posture (and so the approval) names, with no port taken by a
-    program outside the session.
+    There is no network to resolve: macOS commands have no IP network.
     """
     root, protected, access_for = _sandbox_view_policy()
     runtime, executables = _sandbox_runtime()
     view = process_seatbelt.build_seatbelt_view(root, protected, access_for)
-    block = network()
-    if tuple(block.ports) != posture.port_block:
-        raise process_sandbox.ProcessIsolationBlocked(
-            process_sandbox.POSTURE_CHANGED,
-            "this session's loopback ports changed after approval; request the command again",
-        )
-    block.check_free()
     try:
         launch = process_seatbelt.launch([executable, *args], interpreter=runtime.interpreter,
-                                         runtime=runtime.read_only_paths, view=view, worker_root=worker_root,
-                                         block=block)
+                                         runtime=runtime.read_only_paths, view=view, worker_root=worker_root)
     except process_seatbelt.SeatbeltUnrepresentable:
         raise process_sandbox.blocked("workspace_view_unsafe:path_unrepresentable") from None
-    launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
-    launch.network = lambda: block
-    env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
-    env[process_seatbelt.PORTS_ENV] = block.env_value()
+    try:
+        launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
+        env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
+    except BaseException:
+        # Nothing was forked: the launch's token goes with it.
+        launch.close()
+        launch.token.remove()
+        raise
     summary = {
         **view.summary(),
         "process_isolation": process_seatbelt.CLAIM,
@@ -1559,7 +1556,7 @@ def _spawn_sandboxed(
 
 def _fork_seatbelt(
     argv: list[str],
-    block: Any,
+    _network: None,
     pass_fds: list[int],
     token: Any,
     kwargs: dict[str, Any],
@@ -1569,7 +1566,6 @@ def _fork_seatbelt(
         raise ValueError("a sandbox launch starts with the process bootstrap")
     process = subprocess.Popen(argv, pass_fds=pass_fds, **kwargs)
     process._seraph_seatbelt_token = token  # type: ignore[attr-defined]
-    block.members.append(process)
     return process
 
 
@@ -1747,8 +1743,7 @@ def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
         "approval_notes": process_sandbox.approval_lines(tool_name, counts, session_scoped=session_scoped,
                                                          internet_note=posture.internet_note,
                                                          allowlist_note=posture.allowlist_note,
-                                                         seatbelt_ports=(posture.port_block if posture.seatbelt
-                                                                         else None)),
+                                                         seatbelt=posture.seatbelt),
     }
 
 
@@ -1758,7 +1753,7 @@ def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
 _ADMITTED_KEY = "process_sandbox_admitted"
 
 
-def process_call_admission(arguments: dict[str, Any]) -> Callable[[], None]:
+def process_call_admission(arguments: dict[str, Any], tool: str = "run_command") -> Callable[[], None]:
     """The admission of one ``run_command``/``start_process`` call (``get_capability_admission``).
 
     Runs every refusal that can be decided before the child: argument
@@ -1780,7 +1775,7 @@ def process_call_admission(arguments: dict[str, Any]) -> Callable[[], None]:
             cwd=str(arguments.get("cwd", "") or ""),
         )
         del cwd
-        _require_sandbox_posture()
+        _require_sandbox_posture(tool)
         if process_runtime_manager.launches_refused():
             raise ValueError("workspace maintenance is in progress; agent commands are temporarily unavailable.")
         root, protected, access_for = _sandbox_view_policy()
@@ -1804,11 +1799,12 @@ def _require_sandbox_unless_admitted() -> None:
     require_sandbox()
 
 
-def _sandbox_preflight_error() -> str | None:
+def _sandbox_preflight_error(tool: str = "run_command") -> str | None:
     """The typed block to answer before any approval is created, or None."""
     posture = _sandbox_posture()
     if posture.isolated:
-        return None
+        refusal = _tool_refusal(posture, tool)
+        return None if refusal is None else f"Error: {process_sandbox.blocked(refusal)}"
     return f"Error: {process_sandbox.blocked(posture.reason or 'probe_failed')}"
 
 
@@ -3026,10 +3022,6 @@ class ProcessRuntimeManager:
         # with no session). Created and stopped only on the launcher thread,
         # so a network's fds stay valid from its lookup to the fork.
         self._networks: dict[str | None, process_sandbox.AgentNetwork] = {}
-        # macOS (#1129): each session's loopback port block, kept until the
-        # session is torn down (not released when idle, so the block an
-        # approval names stays the session's block).
-        self._port_blocks: dict[str | None, process_seatbelt.PortBlock] = {}
 
     @property
     def last_session_cleanup_receipt(self) -> dict[str, Any] | None:
@@ -3294,35 +3286,14 @@ class ProcessRuntimeManager:
         # #1130: then every agent network (anchors stopped by identity).
         networks = self._stop_agent_networks()
         network_unknown = sum(status != "stopped" for status in networks.values())
+        if sys.platform == "darwin":
+            # #1129: token files (and processes) a crashed backend left behind.
+            process_seatbelt.sweep_stale_tokens()
         return {"requested": len(claimed) + len(inflight) + conflicts, "stopped": stopped,
                 "unknown": unknown + network_unknown, "failed": failed, "conflict": conflicts,
                 "agent_networks": len(networks), "agent_networks_unknown": network_unknown}
 
     # ------------------------------------------------- agent networks (#1130)
-
-    def seatbelt_port_block(self, key: str | None) -> process_seatbelt.PortBlock:
-        """macOS (#1129): ``key``'s loopback port block, allocated (ports checked free) on its first need.
-
-        A session whose teardown began gets none (``ValueError``).
-        """
-        with self._lock:
-            if key is not None and key in self._stopping_sessions:
-                raise ValueError("session cleanup is in progress; agent commands are temporarily unavailable.")
-            block = self._port_blocks.get(key)
-            if block is not None:
-                return block
-            taken = [port for existing in self._port_blocks.values() for port in existing.ports]
-        block = process_seatbelt.allocate_block(taken)
-        with self._lock:
-            existing = self._port_blocks.get(key)
-            stopping = key is not None and key in self._stopping_sessions
-            if existing is None and not stopping:
-                self._port_blocks[key] = block
-                return block
-        block.token.remove()
-        if stopping:
-            raise ValueError("session cleanup is in progress; agent commands are temporarily unavailable.")
-        return existing
 
     def _agent_network(
         self, key: str | None, posture: process_sandbox.ProcessIsolationPosture
@@ -3457,8 +3428,8 @@ class ProcessRuntimeManager:
         self, key: str | None, posture: process_sandbox.ProcessIsolationPosture
     ) -> Callable[[], process_sandbox.AgentNetwork]:
         if posture.seatbelt:
-            # #1129: the session's loopback port block stands for its network.
-            return lambda: self.seatbelt_port_block(key)
+            # #1129: macOS commands have no network to resolve.
+            return lambda: None
         return lambda: self._agent_network(key, posture)
 
     def _release_idle_network(self, key: str | None) -> str:
@@ -3511,9 +3482,6 @@ class ProcessRuntimeManager:
             with self._lock:
                 wanted = list(self._networks) if keys is None else keys
                 taken = {key: self._networks.pop(key, None) for key in wanted}
-                # #1129: macOS port blocks end with their session the same way.
-                wanted_blocks = list(self._port_blocks) if keys is None else keys
-                blocks = {key: self._port_blocks.pop(key, None) for key in wanted_blocks}
             results: dict[str | None, str] = {}
             for key, network in taken.items():
                 try:
@@ -3521,17 +3489,6 @@ class ProcessRuntimeManager:
                 except Exception:
                     logger.exception("Agent network stop failed")
                     results[key] = "unknown"
-            for key, block in blocks.items():
-                if block is None:
-                    results.setdefault(key, "none")
-                    continue
-                try:
-                    status = block.stop()
-                except Exception:
-                    logger.exception("Agent port block stop failed")
-                    status = "unknown"
-                if results.get(key, "none") in ("none", "stopped"):
-                    results[key] = status
             return results
 
         try:
@@ -3705,7 +3662,8 @@ class ProcessRuntimeManager:
             cwd=cwd,
         )
         # #1103: no OS sandbox, no process; decided before any state exists.
-        posture = _require_sandbox_posture()
+        # #1129: refused on macOS (macos_listeners_not_supported).
+        posture = _require_sandbox_posture("start_process")
         owner_session_id = get_current_session_id()
         # The sandbox is built and started outside the manager lock (startup
         # reads the guard's report); the launch fence and the registration
@@ -4307,10 +4265,10 @@ class StartProcessTool(Tool):
         )
 
     def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
-        return _sandbox_preflight_error()
+        return _sandbox_preflight_error("start_process")
 
     def get_capability_admission(self, arguments: dict[str, Any]) -> Callable[[], None]:
-        return process_call_admission(arguments)
+        return process_call_admission(arguments, "start_process")
 
     def _normalize_invocation(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
         if len(args) == 1 and not kwargs and isinstance(args[0], dict):

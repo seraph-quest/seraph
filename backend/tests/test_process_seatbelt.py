@@ -5,8 +5,8 @@ posture contract as Linux bubblewrap (``test_process_isolation.py``): the
 same workspace view, typed ``process_isolation_unavailable`` refusals and
 approval binding. These tests pin what differs on macOS: exact errnos, the
 hardening rules (each with a control run showing the leak without its rule),
-the session's loopback port block, and teardown by the launch's sandbox
-token. Linux CI skips this module.
+no IP network (and so no ``start_process``) on macOS, and teardown by the
+launch's sandbox token (freeze, then kill). Linux CI skips this module.
 """
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ from tests.test_process_isolation import (
     READ_ONLY_FILES,
     SEED,
     _daemon_alive,
-    _daemon_script,
     _host_listeners,
     _liveness,
     _pending,
@@ -43,8 +42,6 @@ from tests.test_process_isolation import (
     _script,
     _session,
     _snapshot,
-    _start_connect,
-    _wait_for,
     run_command_raw,
 )
 
@@ -202,6 +199,7 @@ def test_aliases_of_a_denied_file_hit_the_same_rule(workspace):
     observed = json.loads(result["stdout"])
     assert all(value != "ok" for value in observed.values()), observed
     assert observed["case"] == observed["symlink"] == errno.EACCES
+    assert observed["volume"] == errno.EACCES  # /.vol resolves to the real file: the same DENIED rule
     assert not (workspace / "notes" / "vault-hard").exists()
     assert not (workspace / "notes" / "state-hard").exists()
 
@@ -240,7 +238,7 @@ def _raw_sandbox(workspace: Path, worker: Path, code: str, *, edit=lambda text: 
     token = process_seatbelt.new_token("launch")
     try:
         text = process_seatbelt.profile(view=view, runtime=runtime.read_only_paths, worker_root=worker,
-                                        tokens=[token], ports=())
+                                        tokens=[token])
         completed = subprocess.run(
             [process_seatbelt.SANDBOX_EXEC, "-p", edit(text), str(runtime.interpreter), "-I", "-S", "-B", "-c", code,
              *args],
@@ -340,155 +338,121 @@ def test_a_command_cannot_start_its_own_sandbox(workspace):
     assert result["stdout"].strip() != "0"
 
 
-# ------------------------------------------------------- loopback port block
+# ---------------------------------------------------------- no IP network
 
-def test_neither_tool_reaches_host_loopback_services(workspace):
-    """#1129 port of the #1130 test: a live host listener (standing in for Seraph's API) outside the
-    session's port block is refused with EPERM from both tools, and nothing reaches it."""
+def test_run_command_cannot_reach_host_loopback_services(workspace, tmp_path):
+    """#1129 port of the #1130 test: a live host listener (standing in for Seraph's API) is refused
+    with EPERM, and nothing reaches it. Control: one loopback outbound rule lets it through."""
     listeners = _host_listeners(2)
     targets = [("inet", list(listener.getsockname()), False) for listener in listeners]
     try:
         with _session("session-loopback"):
-            assert _start_connect(workspace, "loopback_bg.py", targets) == ["EPERM", "EPERM"]
             assert _run_connect(workspace, "loopback_fg.py", targets) == ["EPERM", "EPERM"]
         assert not any(_pending(listener) for listener in listeners)
+        worker = tmp_path / "worker"
+        worker.mkdir()
+        code = """
+import errno, json, socket, sys
+client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    client.connect(("127.0.0.1", int(sys.argv[1])))
+    print(json.dumps("connected"))
+except OSError as exc:
+    print(json.dumps(errno.errorcode.get(exc.errno, str(exc.errno))))
+"""
+        port = str(listeners[0].getsockname()[1])
+        assert _raw_sandbox(workspace, worker, code, args=(port,)) == "EPERM"
+        opened = _raw_sandbox(workspace, worker, code, args=(port,),
+                              edit=lambda text: text + '(allow network-outbound (remote ip "localhost:*"))\n')
+        assert opened == "connected"
     finally:
         for listener in listeners:
             listener.close()
 
 
-def test_external_connects_are_refused_with_eperm(workspace, tmp_path):
+def test_external_connects_are_refused_with_eperm(workspace):
     targets = [("inet", ["192.0.2.1", 9], False), ("inet", ["1.1.1.1", 443], False)]
     assert _run_connect(workspace, "external.py", targets) == ["EPERM", "EPERM"]
-    # Control: one rule naming both local and remote ports lets an outbound connect through.
-    worker = tmp_path / "worker"
-    worker.mkdir()
-    block = process_runtime_manager.seatbelt_port_block(None)
-    root, protected, access_for = process_tools_module._sandbox_view_policy()
-    runtime, _executables = process_tools_module._sandbox_runtime()
-    view = process_seatbelt.build_seatbelt_view(root, protected, access_for)
-    text = process_seatbelt.profile(view=view, runtime=runtime.read_only_paths, worker_root=worker,
-                                    tokens=[block.token], ports=block.ports)
-    local = " ".join(f'(local ip "localhost:{port}")' for port in block.ports)
-    remote = " ".join(f'(remote ip "localhost:{port}")' for port in block.ports)
-    separate = f"(allow network-bind network-inbound {local})\n(allow network-outbound {remote})\n"
-    assert separate in text
-    combined = text.replace(separate, f"(allow network-bind network-inbound network-outbound {local} {remote})\n")
-    # A socket bound to a block port, then connected out: the combined rule matches its local address.
-    code = """
-import errno, json, socket, sys
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-client.setblocking(False)
-try:
-    client.bind(("127.0.0.1", int(sys.argv[1])))
-    client.connect(("192.0.2.1", 9))
-    print(json.dumps("connected"))
-except OSError as exc:
-    print(json.dumps(errno.errorcode.get(exc.errno, str(exc.errno))))
+
+
+_BINDS = """
+import errno, json, os, socket
+def bind(family, address):
+    server = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        server.bind(address)
+        server.listen(1)
+        return "listening"
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+    finally:
+        server.close()
+os.chdir(os.environ["TMPDIR"])  # a relative name: AF_UNIX paths are limited to 104 bytes
+unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+unix.bind("s.sock")
+unix.listen(1)
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.connect("s.sock")
+client.close()
+unix.close()
+print(json.dumps({"loopback": bind(socket.AF_INET, ("127.0.0.1", 0)),
+                  "wildcard": bind(socket.AF_INET, ("0.0.0.0", 0)),
+                  "wildcard6": bind(socket.AF_INET6, ("::", 0)),
+                  "unix_in_worker": "connected"}))
 """
 
-    def attempt(profile_text: str) -> str:
-        completed = subprocess.run([process_seatbelt.SANDBOX_EXEC, "-p", profile_text, str(runtime.interpreter), "-I",
-                                    "-S", "-B", "-c", code, str(block.ports[1])], cwd=workspace, capture_output=True,
-                                   text=True, timeout=60, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(worker)})
-        return json.loads(completed.stdout)
 
-    assert attempt(text) == "EPERM"
-    assert attempt(combined) != "EPERM"
+def test_commands_cannot_bind_or_listen_on_any_ip_address(workspace, tmp_path):
+    """No IP listener at all; a Unix socket in the worker folder works. Control: a rule for
+    localhost ports also admits a wildcard bind, reachable from the network (why there is none)."""
+    result = _python(workspace, _BINDS)
+    assert result["exit_code"] == 0, result["stderr"]
+    assert json.loads(result["stdout"]) == {"loopback": "EPERM", "wildcard": "EPERM", "wildcard6": "EPERM",
+                                            "unix_in_worker": "connected"}
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    opened = _raw_sandbox(workspace, worker, _BINDS,
+                          edit=lambda text: text + '(allow network-bind network-inbound (local ip "localhost:*"))\n')
+    assert opened["loopback"] == "listening" and opened["wildcard"] == "listening"
 
 
-def test_session_ports_reach_each_other_and_nothing_else(workspace):
-    """Commands get the session's block in $SERAPH_AGENT_PORTS; a server on one is reachable from the
-    same session, another session's block and unlisted ports are not."""
-    with _session("session-ports-a"):
-        posture = process_tools_module._sandbox_posture()
-        ports = list(posture.port_block)
-        relative = _script(workspace, "serve.py", """
-            import os, socket
-            ports = [int(port) for port in os.environ["SERAPH_AGENT_PORTS"].split(",")]
-            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            server.bind(("127.0.0.1", ports[0]))
-            server.listen(4)
-            open("notes/serving", "w").close()
-            while True:
-                connection, _ = server.accept()
-                connection.sendall(b"hello")
-                connection.close()
-        """)
-        served = process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
-        _wait_for(workspace / "notes" / "serving")
-        same = _run_connect(workspace, "same_session.py", [("inet", ["127.0.0.1", ports[0]], True)])
-        assert same == ["connected:hello"]
-        unlisted = _python(workspace, """
+def test_unix_sockets_outside_the_view_are_unreachable(workspace, tmp_path_factory):
+    import tempfile
+
+    # A short folder under pytest's base: AF_UNIX paths are limited to 104 bytes.
+    host = Path(tempfile.mkdtemp(prefix="u", dir=tmp_path_factory.getbasetemp())) / "h"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(host))
+        server.listen(1)
+        result = _python(workspace, f"""
             import errno, json, socket
-            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                server.bind(("127.0.0.1", 0))
-                print(json.dumps("bound"))
+                client.connect({str(host)!r})
+                print(json.dumps("connected"))
             except OSError as exc:
                 print(json.dumps(errno.errorcode[exc.errno]))
         """)
-        assert json.loads(unlisted["stdout"]) == "EPERM"
-        env = run_command_raw("python3", _script(workspace, "env.py", "import os; print(os.environ['SERAPH_AGENT_PORTS'])"))
-        assert env["stdout"].strip() == ",".join(map(str, ports))
-    with _session("session-ports-b"):
-        other = process_tools_module._sandbox_posture().port_block
-        assert other and not set(other) & set(ports)
-        assert _run_connect(workspace, "other_session.py", [("inet", ["127.0.0.1", ports[0]], False)]) == ["EPERM"]
-    process_runtime_manager.stop_process(served["process_id"])
-
-
-def test_a_busy_block_port_refuses_the_launch_with_a_typed_reason(workspace, monkeypatch):
-    block = process_runtime_manager.seatbelt_port_block(None)
-    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    squatter.bind(("127.0.0.1", block.ports[3]))
-    squatter.listen(1)
-    try:
-        monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", lambda *a, **k: pytest.fail("launched"))
-        with pytest.raises(ValueError, match=f"^process_isolation_unavailable:loopback_port_in_use:{block.ports[3]}"):
-            run_command_raw("git", "--version")
-        with pytest.raises(ValueError, match=f"^process_isolation_unavailable:loopback_port_in_use:{block.ports[3]}"):
-            process_runtime_manager.start_process(command="git", args_json='["--version"]')
+        assert json.loads(result["stdout"]) in ("ENOENT", "EPERM", "EACCES")
+        assert not _pending(server)
     finally:
-        squatter.close()
+        server.close()
 
 
-def test_allocation_skips_taken_and_busy_ports():
-    busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    start = process_seatbelt.PORT_RANGE_START
-    busy.bind(("127.0.0.1", start + process_seatbelt.PORT_BLOCK_SIZE + 2))
-    busy.listen(1)
-    try:
-        # Block 0 has taken ports, block 1 a busy one: block 2 is chosen.
-        choices = iter([0, 1, 2])
-        block = process_seatbelt.allocate_block(range(start, start + 2), choose=lambda _n: next(choices))
-    finally:
-        busy.close()
-    try:
-        assert block.ports[0] == start + 2 * process_seatbelt.PORT_BLOCK_SIZE
-    finally:
-        block.stop()
-    with pytest.raises(process_isolation.ProcessIsolationBlocked, match="loopback_ports_unavailable"):
-        process_seatbelt.allocate_block(range(start, process_seatbelt.PORT_RANGE_END + 1))
+def test_start_process_is_refused_on_macos_with_a_typed_reason(workspace, monkeypatch):
+    monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", lambda *a, **k: pytest.fail("launched"))
+    reason = "process_isolation_unavailable:macos_listeners_not_supported"
+    with pytest.raises(ValueError, match=f"^{reason}"):
+        process_runtime_manager.start_process(command="git", args_json='["--version"]')
+    assert start_process.get_approval_preflight_error({"command": "git"}).startswith(f"Error: {reason}")
+    assert run_command.get_approval_preflight_error({"command": "git"}) is None
+    with pytest.raises(ValueError, match=f"^{reason}"):
+        start_process.get_capability_admission({"command": "git", "args_json": '["--version"]'})()
+    assert process_runtime_manager.list_all_processes() == []
 
 
 # ------------------------------------------------------------------ teardown
-
-@pytest.mark.parametrize("ignore_term", [False, True], ids=["sigterm", "sigterm-then-sigkill"])
-def test_stop_tears_down_a_double_forked_setsid_daemon(workspace, ignore_term):
-    relative = _daemon_script(workspace, ignore_term=ignore_term)
-    payload = process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
-    _wait_for(workspace / "notes" / "ready")
-    reader = _liveness(workspace)
-    try:
-        assert _daemon_alive(reader)
-        stopped = process_runtime_manager.stop_process(payload["process_id"])
-        assert stopped["cleanup_status"] == "stopped" and stopped["registry_removed"] is True
-        assert not _daemon_alive(reader), "the setsid daemon outlived the stop"
-    finally:
-        os.close(reader)
-
 
 def _escaping_command(root: Path, *, leader_waits: bool) -> str:
     os.mkfifo(root / "notes" / "liveness")
@@ -513,10 +477,24 @@ def _escaping_command(root: Path, *, leader_waits: bool) -> str:
     """)
 
 
+def _captured_tokens(monkeypatch) -> list:
+    tokens = []
+    original = process_seatbelt.new_token
+
+    def capture(kind="launch"):
+        token = original(kind)
+        tokens.append(token)
+        return token
+
+    monkeypatch.setattr(process_seatbelt, "new_token", capture)
+    return tokens
+
+
 @pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "timeout"])
-def test_run_command_reaps_a_setsid_escapee(workspace, leader_waits):
+def test_run_command_reaps_a_setsid_escapee(workspace, leader_waits, monkeypatch):
     """The leader exits (or times out) while a double-forked setsid daemon lives on: the
     supervisor's token kill ends it before run_command returns."""
+    tokens = _captured_tokens(monkeypatch)
     relative = _escaping_command(workspace, leader_waits=leader_waits)
     result = run_command_raw("python3", relative, timeout=5 if leader_waits else 30)
     reader = os.open(workspace / "notes" / "liveness", os.O_RDONLY | os.O_NONBLOCK)
@@ -525,27 +503,102 @@ def test_run_command_reaps_a_setsid_escapee(workspace, leader_waits):
         assert not _daemon_alive(reader), "the setsid daemon outlived run_command"
         assert result["cleanup_status"] in {"not_requested", "stopped"}, result
         assert result["timed_out"] is leader_waits
+        assert [token.members() for token in tokens] == [[]]
+        assert not any(Path(item).exists() for token in tokens for item in (token.path, token.canary))
     finally:
         os.close(reader)
 
 
+def _reforking_chain(root: Path, *, leader_waits: bool) -> str:
+    """A setsid chain where every generation forks its successor and exits at once, forever:
+    a scan-then-kill loop always finds a process that has already forked the next one."""
+    os.mkfifo(root / "notes" / "liveness")
+    return _script(root, f"chain_{int(leader_waits)}.py", f"""
+        import os, signal
+        ready_read, ready_write = os.pipe()
+        if os.fork() == 0:
+            os.setsid()
+            os.open("notes/liveness", os.O_RDWR)
+            open("notes/daemon-ready", "w").close()
+            os.write(ready_write, b"r")
+            os.close(ready_write)
+            while True:
+                try:
+                    if os.fork() != 0:
+                        os._exit(0)
+                except OSError:
+                    pass
+        os.close(ready_write)
+        os.read(ready_read, 1)
+        if {leader_waits!r}:
+            while True:
+                signal.pause()
+    """)
+
+
+@pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "timeout"])
+def test_freeze_then_kill_ends_a_reforking_chain(workspace, leader_waits, monkeypatch):
+    """The reviewer's escape: a chain that re-forks faster than a scan. Freezing every member
+    (a stopped process cannot fork) ends with zero members in a real launch."""
+    tokens = _captured_tokens(monkeypatch)
+    relative = _reforking_chain(workspace, leader_waits=leader_waits)
+    result = run_command_raw("python3", relative, timeout=5 if leader_waits else 30)
+    reader = os.open(workspace / "notes" / "liveness", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert (workspace / "notes" / "daemon-ready").exists()
+        assert not _daemon_alive(reader), "a chain member outlived run_command"
+        assert result["cleanup_status"] in {"not_requested", "stopped"}, result
+        assert [token.members() for token in tokens] == [[]]
+    finally:
+        os.close(reader)
+
+
+def test_kill_members_freezes_a_reforking_chain_directly(workspace, tmp_path):
+    """The same chain under a raw launch, ended by ``kill_members`` alone (no supervisor)."""
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    root, protected, access_for = process_tools_module._sandbox_view_policy()
+    runtime, _executables = process_tools_module._sandbox_runtime()
+    view = process_seatbelt.build_seatbelt_view(root, protected, access_for)
+    token = process_seatbelt.new_token("launch")
+    relative = _reforking_chain(workspace, leader_waits=False)
+    try:
+        text = process_seatbelt.profile(view=view, runtime=runtime.read_only_paths, worker_root=worker,
+                                        tokens=[token])
+        subprocess.run([process_seatbelt.SANDBOX_EXEC, "-p", text, str(runtime.interpreter), "-I", "-S", "-B",
+                        relative], cwd=workspace, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(worker)},
+                       check=True, timeout=60)
+        reader = _liveness(workspace)
+        try:
+            # (A single members() scan may miss a chain mid-fork; that is why kill_members freezes.)
+            assert _daemon_alive(reader)
+            assert token.kill_members() == 0
+            assert token.members() == []
+            assert not _daemon_alive(reader)
+        finally:
+            os.close(reader)
+    finally:
+        token.kill_members()
+        token.remove()
+
+
 _BACKEND_STAND_IN = """
-import json, os, signal, sys
+import json, os, sys
 from config.settings import settings
 settings.workspace_dir = sys.argv[1]
 from src.tools.process_tools import process_runtime_manager
-process_runtime_manager.start_process(command="python3", args_json=json.dumps([sys.argv[2]]))
 os.write(int(sys.argv[3]), b"r")
-signal.pause()
+# Blocks here (the command waits forever) until the test kills this process.
+process_runtime_manager.run_command(command="python3", args_json=json.dumps([sys.argv[2]]), timeout_seconds=3600)
 """
 
 
 def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
-    """A stand-in backend starts a setsid daemon and is killed with SIGKILL: the supervisor
-    sees its parent exit (kqueue) and kills every process of the launch's token."""
+    """A stand-in backend runs a command that leaves a setsid daemon and is killed with SIGKILL:
+    the supervisor sees its parent exit (kqueue) and kills every process of the launch's token."""
     import select
 
-    relative = _daemon_script(workspace, ignore_term=True)
+    relative = _escaping_command(workspace, leader_waits=True)
     ready = spawned.ready_pipe()
     backend = spawned.popen(
         [sys.executable, "-c", _BACKEND_STAND_IN, str(workspace), relative, str(ready.child_fd)],
@@ -565,23 +618,13 @@ def test_sandboxes_die_with_a_killed_backend(workspace, spawned):
         os.close(reader)
 
 
-def test_a_workspace_fence_reaps_setsid_children_and_ends_every_port_block(workspace):
-    relative = _daemon_script(workspace, ignore_term=True)
-    process_runtime_manager.start_process(command="python3", args_json=json.dumps([relative]))
-    reader = _liveness(workspace)
+def test_a_workspace_fence_refuses_and_then_admits_commands(workspace):
     from src.workspace import lifecycle
 
-    block = process_runtime_manager._port_blocks[None]
-    try:
-        with lifecycle._agent_processes_fenced(strict=True):
-            assert process_runtime_manager.list_all_processes() == []
-            assert not _daemon_alive(reader)
-            assert process_runtime_manager._port_blocks == {}
-            assert not Path(block.token.path).exists()
-            with pytest.raises(ValueError, match="workspace maintenance is in progress"):
-                run_command_raw("git", "--version")
-    finally:
-        os.close(reader)
+    with lifecycle._agent_processes_fenced(strict=True):
+        assert process_runtime_manager.list_all_processes() == []
+        with pytest.raises(ValueError, match="workspace maintenance is in progress"):
+            run_command_raw("git", "--version")
     assert run_command_raw("git", "--version")["exit_code"] == 0
 
 
@@ -594,45 +637,73 @@ def test_the_token_finds_only_its_launch(workspace):
         other.remove()
 
 
+def test_a_failed_launch_preparation_removes_its_token(workspace, monkeypatch):
+    tokens = _captured_tokens(monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("environment unavailable")
+
+    monkeypatch.setattr(process_tools_module, "_process_launch_argv", broken)
+    with pytest.raises(RuntimeError, match="environment unavailable"):
+        run_command_raw("git", "--version")
+    assert len(tokens) == 1
+    assert not any(Path(item).exists() for item in (tokens[0].path, tokens[0].canary))
+
+
+def test_stale_tokens_of_a_dead_backend_are_swept(workspace):
+    dead = 4_194_304  # above macOS's largest PID (99998): no process has it
+    with pytest.raises(ProcessLookupError):
+        os.kill(dead, 0)
+    directory = process_seatbelt._token_directory()
+    stale = [directory / f"launch-{dead}-{'0' * 32}", directory / f"launch-{dead}-{'0' * 32}.canary"]
+    live = [directory / f"launch-{os.getppid()}-{'1' * 32}", directory / f"launch-{os.getppid()}-{'1' * 32}.canary"]
+    for path in (*stale, *live):
+        path.touch()
+    try:
+        assert process_seatbelt.sweep_stale_tokens() >= 1
+        assert not any(path.exists() for path in stale)
+        assert all(path.exists() for path in live), "a live backend's token was removed"
+    finally:
+        for path in (*stale, *live):
+            path.unlink(missing_ok=True)
+
+
 # ----------------------------------------------------------- posture, approval
 
-def test_posture_names_seatbelt_and_binds_the_port_block(workspace):
+def test_posture_names_seatbelt_and_its_approval_says_there_is_no_network(workspace):
     with _session("session-digest-a"):
         first = process_tools_module._sandbox_posture()
         context = run_command.get_approval_context({"command": "git", "args_json": '["status"]'})
     with _session("session-digest-b"):
         second = process_tools_module._sandbox_posture()
-    assert first.seatbelt and first.mechanism == "seatbelt" and first.port_block
-    assert first.port_block != second.port_block and first.digest != second.digest
+    assert first.seatbelt and first.mechanism == "seatbelt" and first.digest == second.digest
     assert context["process_isolation_posture_sha256"] == first.digest
     assert context["process_isolation_claim"] == "seatbelt_workspace_view"
-    assert context["network_loopback_ports"] == list(first.port_block)
-    assert context["network_egress"] == "none"
+    assert context["network_egress"] == "none" and context["network_listeners"] == "none"
+    assert context["host_loopback_reachable"] is False
     notes = context["approval_notes"]
     assert notes[0] == "Runs in an OS sandbox (macOS Seatbelt)."
-    assert process_isolation.SEATBELT_MEMORY_NOTE in notes
-    assert any(str(first.port_block[0]) in note for note in notes)
-    start_notes = start_process.get_approval_context({"command": "python3"})["approval_notes"]
-    assert process_isolation.SEATBELT_BROWSER_NOTE in start_notes
+    for note in (process_isolation.SEATBELT_MEMORY_NOTE, process_isolation.SEATBELT_NETWORK_NOTE,
+                 process_isolation.SEATBELT_NOT_VISIBLE_NOTE):
+        assert note in notes
+    assert "test whether a name exists" in process_isolation.SEATBELT_NOT_VISIBLE_NOTE
 
 
-def test_a_changed_port_block_between_approval_and_launch_is_blocked(workspace, monkeypatch):
-    with _session("session-change"):
-        approved = process_tools_module._sandbox_posture()
-        token = capability_execution._APPROVED_CONTEXT.set({"process_isolation_posture_sha256": approved.digest})
-        try:
-            process_runtime_manager._stop_agent_networks(["session-change"])
-            monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", lambda *a, **k: pytest.fail("launched"))
-            with pytest.raises(ValueError, match="^process_isolation_posture_changed"):
-                run_command_raw("git", "--version")
-        finally:
-            capability_execution._APPROVED_CONTEXT.reset(token)
+def test_a_posture_change_between_approval_and_launch_is_blocked(workspace, monkeypatch):
+    token = capability_execution._APPROVED_CONTEXT.set({"process_isolation_posture_sha256": "0" * 64})
+    try:
+        monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", lambda *a, **k: pytest.fail("launched"))
+        with pytest.raises(ValueError, match="^process_isolation_posture_changed"):
+            run_command_raw("git", "--version")
+    finally:
+        capability_execution._APPROVED_CONTEXT.reset(token)
 
 
 def test_host_report_names_the_seatbelt_view(workspace):
     report = process_tools_module.process_sandbox_report()
     assert report["isolation"] == "seatbelt_workspace_view" and report["platform"] == "darwin"
-    assert report["agent_network"]["egress_reason"] == "seatbelt_loopback_only"
+    assert report["agent_network"]["egress_reason"] == "seatbelt_no_ip_network"
+    assert report["agent_network"]["background_processes"].endswith("macos_listeners_not_supported")
 
 
 @pytest.mark.parametrize("reason,patch", [
@@ -709,4 +780,33 @@ def test_libproc_layout_matches_this_host():
     assert (parent, group, uid) == (os.getppid(), os.getpgid(0), os.getuid())
     assert status != seatbelt_supervisor.SZOMB
     assert os.getpid() in seatbelt_supervisor.list_pids()
+    listing = seatbelt_supervisor.user_processes()
+    assert os.getpid() in listing and os.getppid() in listing
+    assert listing[os.getpid()] not in (seatbelt_supervisor.SSTOP, seatbelt_supervisor.SZOMB)
     assert ctypes.sizeof(ctypes.c_int) == 4
+
+
+def test_stdio_device_paths_are_writable(workspace):
+    result = _python(workspace, """
+        import os
+        for path, text in (("/dev/stdout", "out\\n"), ("/dev/stderr", "err\\n"), ("/dev/fd/1", "fd\\n")):
+            with open(path, "w") as handle:
+                handle.write(text)
+    """)
+    assert result["exit_code"] == 0, result
+    assert result["stdout"] == "out\nfd\n" and "err" in result["stderr"]
+
+
+def test_no_install_folder_under_home_is_granted(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    tool = home / ".cargo" / "bin" / "tool"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("")
+    outside = tmp_path / "opt" / "keg" / "bin" / "tool"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert process_seatbelt._keg(tool) is None
+    assert process_seatbelt._keg(outside) == (tmp_path / "opt" / "keg").resolve()
+    paths = process_seatbelt.runtime_paths({"tool": tool}, outside)
+    assert not any(path == home / ".cargo" or path == home for path in paths)

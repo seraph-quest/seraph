@@ -247,7 +247,8 @@ object, as before.
   - `container_unsupported` inside any container (see Deployment posture).
 - **Blocked hosts.** Hosts that cannot provide the sandbox, including
   Windows (`platform_unsupported`, decided without probing; macOS was in
-  this list until the Seatbelt adapter of #1129), block
+  this list until the Seatbelt adapter of #1129, which runs `run_command`
+  only: `start_process` on macOS answers `macos_listeners_not_supported`), block
   `run_command` and `start_process` with
   `process_isolation_unavailable:<reason>` before any approval is created:
   the approval wrapper asks the tool's `get_approval_preflight_error` first.

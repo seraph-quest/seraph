@@ -1,7 +1,6 @@
 """macOS Seatbelt adapter for the agent command sandbox (#1129).
 
-``run_command`` and ``start_process`` run every command under
-``sandbox-exec`` with a profile built per launch from the same #1102
+``run_command`` runs every command under ``sandbox-exec`` with a profile built per launch from the same #1102
 registry view as the Linux bubblewrap sandbox (#1103), behind the same
 posture contract (``process_isolation``):
 
@@ -11,15 +10,19 @@ posture contract (``process_isolation``):
   synthetic levels) refuse creating, renaming and deleting entries, with
   EROFS;
 - every path outside the workspace, the command runtime and the worker folder
-  answers ENOENT, as if absent (``(deny file* (with errno ENOENT))``), so a
-  command cannot learn whether ``~/.ssh`` exists;
+  answers ENOENT, as if absent (``(deny file* (with errno ENOENT))``). The
+  folders above allowed paths answer ``stat``, and because Seatbelt checks
+  where a lookup ends, a name beneath them can be tested for existence
+  (``<name>/..``) but never read;
 - other processes are not visible (``process-info`` only for itself, a
   closed sysctl allow-list, signals only within the sandbox);
-- the network is loopback only, and only on the session's *port block*:
-  ports chosen and checked free when the session first needs them, named in
-  the profile, the posture digest and ``$SERAPH_AGENT_PORTS``. Every other
-  loopback port (Seraph's API included) and every other address is refused
-  with EPERM.
+- no IP network at all: every bind, listen and connect on an IP address
+  (loopback included, so Seraph's API too) fails with EPERM. Seatbelt cannot
+  limit a bind to 127.0.0.1 (a rule for ``localhost:P`` also admits
+  ``0.0.0.0:P``), so commands cannot run servers; only Unix sockets inside
+  the workspace or the worker folder work. ``start_process`` is refused on
+  macOS (``macos_listeners_not_supported``) until a backend-owned loopback
+  forwarder exists.
 
 Seatbelt matches rules on paths when the access happens, so the view is
 evaluated live: nothing is bound by inode, and a protected name the runtime
@@ -59,22 +62,13 @@ CLAIM = "seatbelt_workspace_view"
 # Host reasons this adapter adds to ``process_isolation.HOST_REASONS``.
 HOST_REASONS = frozenset({"sandbox_exec_missing", "seatbelt_api_unavailable"})
 
-# Ports for session blocks: below macOS's ephemeral range (49152-65535), so
-# outgoing connections never take them.
-PORT_RANGE_START = 41000
-PORT_RANGE_END = 48999
-PORT_BLOCK_SIZE = 8
-PORT_BLOCK_ATTEMPTS = 64
-PORTS_ENV = "SERAPH_AGENT_PORTS"
 REMEDIES = {
     "sandbox_exec_missing": "macOS agent commands need /usr/bin/sandbox-exec, which this system does not have",
     "seatbelt_api_unavailable": ("this macOS lacks the process or sandbox functions Seraph uses to find and stop "
                                  "a command's processes"),
-    "loopback_ports_unavailable": ("no block of free loopback ports was found for this session's agent commands; "
-                                   f"stop programs listening on ports {PORT_RANGE_START}-{PORT_RANGE_END} and try again"),
-    "loopback_port_in_use": ("a program outside this session's agent commands is listening on one of the "
-                             "session's agent ports, so its commands could reach it; stop that program or end the "
-                             "session to get a new block"),
+    "macos_listeners_not_supported": ("background processes (start_process) are not available on macOS yet: the "
+                                      "macOS sandbox cannot keep a server's port on this computer only; run_command "
+                                      "works"),
 }
 
 # A command may read these system trees; everything else outside the
@@ -87,6 +81,7 @@ SYSTEM_READ_LITERALS = ("/private/var/select/sh", "/private/var/select/developer
 SYSTEM_LINKS = ("/etc", "/var", "/tmp")
 DEVICE_READ_WRITE = ("/dev/null", "/dev/zero")
 DEVICE_READ = ("/dev/random", "/dev/urandom")
+DEVICE_STDIO = ("/dev/stdin", "/dev/stdout", "/dev/stderr")
 # A closed sysctl allow-list: hardware and OS identity only. Never
 # ``kern.proc*`` (other processes and their arguments and environment).
 SYSCTL_NAMES = ("kern.ostype", "kern.osrelease", "kern.osversion", "kern.osproductversion", "kern.version",
@@ -488,7 +483,11 @@ def _keg(path: Path) -> Path | None:
     if real.parent.name not in ("bin", "lib", "sbin", "libexec"):
         return None
     keg = real.parent.parent
-    if str(keg) in _FORBIDDEN_KEGS or str(keg) == str(Path.home()):
+    home = Path.home()
+    if str(keg) in _FORBIDDEN_KEGS or keg == home or home in keg.parents:
+        # Never a whole install folder under $HOME (~/.cargo holds a
+        # registry token, ~/.local everything): such a tool gets its own
+        # files, its dylibs and the paths the Linux runtime rules name.
         return None
     return keg
 
@@ -591,12 +590,54 @@ def _token_directory() -> Path:
 
 def new_token(kind: str = "launch") -> LaunchToken:
     directory = _token_directory()
-    name = f"{kind}-{secrets.token_hex(16)}"
+    # The creating backend's pid is in the name, so a later sweep can tell a
+    # crashed backend's tokens from a running one's.
+    name = f"{kind}-{os.getpid()}-{secrets.token_hex(16)}"
     token, canary = directory / name, directory / f"{name}.canary"
     for path in (token, canary):
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
     real = Path(on_disk_path_of(token))
     return LaunchToken(str(real), str(real.parent / canary.name))
+
+
+def sweep_stale_tokens() -> int:
+    """Remove token files whose creating backend is gone, killing their processes first.
+
+    A backend that crashed leaves its tokens (and, if its supervisors died
+    too, their processes). Run at the first probe of a backend and at
+    cleanup. A token of a live backend (another Seraph, a test run) is kept.
+    A token whose processes cannot all be ended is kept for the next sweep.
+    Returns the number of tokens removed.
+    """
+    try:
+        directory = _token_directory()
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        parts = name.split("-")
+        if name.endswith(".canary") or len(parts) != 3 or not parts[1].isdigit():
+            continue
+        creator = int(parts[1])
+        if creator == os.getpid():
+            continue
+        try:
+            os.kill(creator, 0)
+            continue  # its backend still runs (or the pid was reused: kept, never wrongly removed)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        token = LaunchToken(str(directory / name), str(directory / f"{name}.canary"))
+        try:
+            if token.kill_members():
+                continue
+        except OSError:
+            continue
+        token.remove()
+        removed += 1
+    return removed
 
 
 def on_disk_path_of(path: Path) -> str:
@@ -607,8 +648,8 @@ def on_disk_path_of(path: Path) -> str:
         os.close(fd)
 
 
-def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | None, tokens: Sequence[LaunchToken],
-            ports: Sequence[int]) -> str:
+def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | None,
+            tokens: Sequence[LaunchToken]) -> str:
     """The SBPL profile of one launch. Rules later in the text win."""
     read_dirs: set[str] = set(SYSTEM_READ_SUBPATHS)
     read_files: set[str] = set(SYSTEM_READ_LITERALS)
@@ -650,8 +691,10 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
         '(allow file-read-data file-read-metadata (literal "/"))',
         f"(allow file-read-metadata {literals(metadata)})",
         f"(allow file-read* {subpaths(read_dirs)} {literals(read_files)})",
-        f"(allow file-read* {literals([*DEVICE_READ, *DEVICE_READ_WRITE])} (subpath \"/dev/fd\"))",
-        f"(allow file-write-data {literals(DEVICE_READ_WRITE)})",
+        f"(allow file-read* {literals([*DEVICE_READ, *DEVICE_READ_WRITE, *DEVICE_STDIO])} (subpath \"/dev/fd\"))",
+        # /dev/fd/N, /dev/stdout and /dev/stderr reach only descriptors the
+        # process already holds.
+        f"(allow file-write-data {literals([*DEVICE_READ_WRITE, *DEVICE_STDIO])} (subpath \"/dev/fd\"))",
         f"(allow file-read* file-write* {subpaths(writable)})",
         "(allow file-read-metadata " + " ".join(f"(literal {_sbpl_string(token.path)})" for token in tokens) + ")",
     ]
@@ -665,113 +708,13 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
         lines.append(f"(deny file-write* {subpaths(path for path, _ in view.read_only)} (with errno EROFS))")
     if view.denied:
         lines.append(f"(deny file-read* file-write* {subpaths(view.denied)} (with errno EACCES))")
-    if ports:
-        local = " ".join(f'(local ip "localhost:{port}")' for port in ports)
-        remote = " ".join(f'(remote ip "localhost:{port}")' for port in ports)
-        # Separate rules: one rule naming both local and remote would let any
-        # outbound connection through (its local address matches).
-        lines.append(f"(allow network-bind network-inbound {local})")
-        lines.append(f"(allow network-outbound {remote})")
-    sockets = " ".join(f"(subpath {_sbpl_string(path)})" for path in writable)
-    lines.append(f"(allow network-bind network-outbound (local unix-socket {sockets}) (remote unix-socket {sockets}))")
+    # The only network: Unix sockets whose path is in the workspace or the
+    # worker folder (no IP bind, listen or connect at all; #1129).
+    # One rule per folder: a unix-socket filter honours only its first path.
+    for path in writable:
+        lines.append(f"(allow network-bind network-inbound (local unix-socket (subpath {_sbpl_string(path)})))")
+        lines.append(f"(allow network-outbound (remote unix-socket (subpath {_sbpl_string(path)})))")
     return "\n".join(lines) + "\n"
-
-
-# --------------------------------------------------------------- ports
-
-@dataclass
-class PortBlock:
-    """A session's loopback ports and the token shared by every launch of that session.
-
-    Stands where an agent network stands on Linux (``ProcessRuntimeManager``'s
-    per-session network): created on the session's first need, checked at
-    every launch, stopped with the session.
-    """
-    ports: tuple[int, ...]
-    token: LaunchToken
-    members: list = field(default_factory=list)
-    egress: str = "none"
-
-    def __post_init__(self) -> None:
-        from src.execution import process_isolation as base
-
-        self.allowlist = base.EMPTY_ALLOWLIST
-        self.host_blocks: tuple[str, ...] = ()
-
-    def alive(self) -> bool:
-        return True
-
-    def has_live_members(self) -> bool:
-        return bool(self.token.members())
-
-    def refresh_host_blocks(self, *_args, **_kwargs) -> None:
-        return None
-
-    def env_value(self) -> str:
-        return ",".join(str(port) for port in self.ports)
-
-    def stop(self) -> str:
-        remaining = self.token.kill_members()
-        if remaining:
-            return "unknown"
-        self.token.remove()
-        return "stopped"
-
-    def check_free(self) -> None:
-        """Refuse when a process outside this session listens on a block port (it would be reachable)."""
-        from src.execution import process_isolation as base
-
-        busy = [port for port in self.ports if not port_free(port)]
-        if not busy:
-            return
-        held = members_api.listening_ports(self.token.members())
-        foreign = [port for port in busy if port not in held]
-        if foreign:
-            raise base.blocked(f"loopback_port_in_use:{foreign[0]}")
-
-
-def port_free(port: int) -> bool:
-    """No TCP listener answers on 127.0.0.1/::1:``port`` and no UDP socket holds it.
-
-    A connect, not a bind: a bind is refused by TIME_WAIT leftovers, while a
-    listener on the wildcard address also answers on loopback.
-    """
-    for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-        probe = socket.socket(family, socket.SOCK_STREAM)
-        try:
-            probe.settimeout(1.0)
-            probe.connect((address, port))
-            return False
-        except ConnectionRefusedError:
-            pass
-        except OSError as exc:
-            if exc.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.ENETUNREACH):
-                return False
-        finally:
-            probe.close()
-    datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        datagram.bind(("127.0.0.1", port))
-    except OSError:
-        return False
-    finally:
-        datagram.close()
-    return True
-
-
-def allocate_block(taken: Iterable[int] = (), *, choose: Callable[[int], int] = secrets.randbelow) -> PortBlock:
-    """A new session block of free ports (none of ``taken``), or ``loopback_ports_unavailable``."""
-    from src.execution import process_isolation as base
-
-    taken = set(taken)
-    blocks = (PORT_RANGE_END - PORT_RANGE_START + 1) // PORT_BLOCK_SIZE
-    for _ in range(PORT_BLOCK_ATTEMPTS):
-        start = PORT_RANGE_START + choose(blocks) * PORT_BLOCK_SIZE
-        ports = tuple(range(start, start + PORT_BLOCK_SIZE))
-        if taken.intersection(ports) or not all(port_free(port) for port in ports):
-            continue
-        return PortBlock(ports, new_token("session"))
-    raise base.blocked("loopback_ports_unavailable")
 
 
 # --------------------------------------------------------------- guard
@@ -832,14 +775,17 @@ def connect_errno(family, address):
 for host, port in spec["refused"]:
     if connect_errno(socket.AF_INET, (host, port)) != errno.EPERM:
         fail("network:reachable:%s:%d" % (host, port))
-listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    listener.bind(("127.0.0.1", 0))
-    fail("network:any_port_bindable")
-except PermissionError:
-    pass
-finally:
-    listener.close()
+# No IP listener at all (#1129): Seatbelt cannot limit a bind to loopback.
+for family, address in ((socket.AF_INET, ("127.0.0.1", 0)), (socket.AF_INET, ("0.0.0.0", 0)),
+                        (socket.AF_INET6, ("::", 0))):
+    listener = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        listener.bind(address)
+        fail("network:bindable:%s" % address[0])
+    except PermissionError:
+        pass
+    finally:
+        listener.close()
 for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ", "SIGTERM"):
     if hasattr(signal, name):
         signal.signal(getattr(signal, name), signal.SIG_DFL)
@@ -859,8 +805,8 @@ except OSError:
 """
 
 # Connections the guard requires to fail with EPERM: a host loopback port
-# outside every block (the discard port) and a TEST-NET-1 address. Neither
-# sends a packet when refused.
+# (the discard port) and a TEST-NET-1 address. Neither sends a packet when
+# refused.
 GUARD_REFUSED = (("127.0.0.1", 9), ("192.0.2.1", 9))
 SUPERVISOR = Path(__file__).resolve().with_name("seatbelt_supervisor.py")
 
@@ -873,9 +819,9 @@ class SeatbeltLaunch:
     status_read_fd: int
     view: SeatbeltView
     token: LaunchToken
-    block: PortBlock | None
     _owned: list[int] = field(default_factory=list)
-    network: Callable[[], PortBlock] | None = None
+    # Stands where the agent network is on Linux; macOS commands have none.
+    network: Callable[[], None] | None = None
 
     def close_child_fds(self) -> None:
         for fd in self._owned:
@@ -894,16 +840,13 @@ class SeatbeltLaunch:
 
 
 def launch(target: Sequence[str], *, interpreter: str | os.PathLike, runtime: Iterable[Path], view: SeatbeltView,
-           worker_root: Path | None, block: PortBlock | None, parent: int | None = None,
-           ports: Sequence[int] | None = None) -> SeatbeltLaunch:
+           worker_root: Path | None, parent: int | None = None) -> SeatbeltLaunch:
     """``supervisor -> sandbox-exec -> guard -> target`` for one launch (the caller adds the bootstrap)."""
     if not target or any(type(item) is not str or "\x00" in item for item in target):
         raise ValueError("argv must be non-empty strings")
     token = new_token("launch")
     try:
-        tokens = [token, *([block.token] if block is not None else [])]
-        text = profile(view=view, runtime=runtime, worker_root=worker_root, tokens=tokens,
-                       ports=block.ports if block is not None else (ports or ()))
+        text = profile(view=view, runtime=runtime, worker_root=worker_root, tokens=[token])
     except BaseException:
         token.remove()
         raise
@@ -917,7 +860,7 @@ def launch(target: Sequence[str], *, interpreter: str | os.PathLike, runtime: It
     argv = [sys.executable, "-I", "-S", "-B", str(SUPERVISOR), json.dumps(supervisor_spec), "--",
             SANDBOX_EXEC, "-p", text, str(interpreter), "-I", "-S", "-B", "-c", GUARD_SOURCE, json.dumps(spec),
             *target]
-    return SeatbeltLaunch(argv, [status_write], status_read, view, token, block, [status_write])
+    return SeatbeltLaunch(argv, [status_write], status_read, view, token, [status_write], lambda: None)
 
 
 # --------------------------------------------------------------- probe
@@ -957,9 +900,15 @@ buffer = ctypes.create_string_buffer(4096)
 procargs = libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0)
 nested = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
                         capture_output=True).returncode
-server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-server.bind(("127.0.0.1", checks["block_port"]))
-server.listen(1)
+def bind_errno(family, address):
+    server = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        server.bind(address)
+        return 0
+    except OSError as exc:
+        return exc.errno
+    finally:
+        server.close()
 result = {
     "rw": attempt(checks["rw"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
     "ro": attempt(checks["ro"], os.O_WRONLY),
@@ -971,10 +920,12 @@ result = {
     "nested_sandbox": "allowed" if nested == 0 else "denied",
     "host_loopback": errno.errorcode.get(connect_errno(("127.0.0.1", checks["host_port"])), "connected"),
     "external": errno.errorcode.get(connect_errno(("192.0.2.1", 9)), "connected"),
+    "bind_loopback": errno.errorcode.get(bind_errno(socket.AF_INET, ("127.0.0.1", 0)), "bound"),
+    "bind_wildcard": errno.errorcode.get(bind_errno(socket.AF_INET, ("0.0.0.0", 0)), "bound"),
+    "bind_wildcard6": errno.errorcode.get(bind_errno(socket.AF_INET6, ("::", 0)), "bound"),
 }
 print("ready", flush=True)
 sys.stdin.readline()
-server.close()
 print(json.dumps(result), flush=True)
 """
 
@@ -995,8 +946,8 @@ def probe(runtime, *, hidden_paths: Sequence[str] = (), forbidden_ancestors: Seq
     EACCES, a level EROFS; no hidden host path visible (not even as EPERM);
     process listing and another process's arguments denied; no nested
     sandbox; a host loopback listener and an external address refused with
-    EPERM. Seraph must find the probe's process by its token, and the
-    block port it listens on by socket scan.
+    EPERM; no IP bind (loopback or wildcard). Seraph must find the probe's
+    process by its token. Token files a crashed backend left are swept first.
     """
     from src.execution import process_isolation as base
 
@@ -1016,6 +967,7 @@ def probe(runtime, *, hidden_paths: Sequence[str] = (), forbidden_ancestors: Seq
         with _probe_lock:
             if key in _probe_cache:
                 return _probe_cache[key]
+    sweep_stale_tokens()
     observed = _run_probe(runtime, hidden)
     if isinstance(observed, str):
         return base._unavailable(observed)
@@ -1033,7 +985,8 @@ def probe(runtime, *, hidden_paths: Sequence[str] = (), forbidden_ancestors: Seq
 
 _EXPECTED = {"rw": "ok", "ro": errno.EROFS, "denied": errno.EACCES, "level": errno.EROFS, "visible": [],
              "process_list": "denied", "process_arguments": "denied", "nested_sandbox": "denied",
-             "host_loopback": "EPERM", "external": "EPERM"}
+             "host_loopback": "EPERM", "external": "EPERM", "bind_loopback": "EPERM", "bind_wildcard": "EPERM",
+             "bind_wildcard6": "EPERM"}
 
 
 def _run_probe(runtime, hidden: Sequence[str]) -> dict | str:
@@ -1042,11 +995,6 @@ def _run_probe(runtime, hidden: Sequence[str]) -> dict | str:
     host = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     host.bind(("127.0.0.1", 0))
     host.listen(1)
-    try:
-        block = allocate_block()
-    except base.ProcessIsolationBlocked:
-        host.close()
-        return "probe_failed"
     try:
         with tempfile.TemporaryDirectory(prefix="seraph-seatbelt-probe-") as scratch:
             root = Path(scratch).resolve() / "view"
@@ -1063,12 +1011,11 @@ def _run_probe(runtime, hidden: Sequence[str]) -> dict | str:
             worker.mkdir()
             checks = {"hidden": list(hidden), "rw": str(view.root / "rw" / "probe.txt"),
                       "ro": str(view.root / "ro.txt"), "denied": str(view.root / "denied.txt"),
-                      "level": str(view.root / "created.txt"), "host_port": host.getsockname()[1],
-                      "block_port": block.ports[0]}
+                      "level": str(view.root / "created.txt"), "host_port": host.getsockname()[1]}
             try:
                 prepared = launch([str(runtime.interpreter), "-I", "-S", "-c", PROBE_SOURCE, json.dumps(checks)],
                                   interpreter=runtime.interpreter, runtime=runtime.read_only_paths, view=view,
-                                  worker_root=worker, block=block)
+                                  worker_root=worker)
             except (OSError, ValueError):
                 return "probe_failed"
             try:
@@ -1079,7 +1026,6 @@ def _run_probe(runtime, hidden: Sequence[str]) -> dict | str:
                 prepared.token.remove()
     finally:
         host.close()
-        block.stop()
 
 
 def _probe_launch(prepared: SeatbeltLaunch, cwd: Path, worker: Path) -> dict | str:
@@ -1106,7 +1052,6 @@ def _probe_launch(prepared: SeatbeltLaunch, cwd: Path, worker: Path) -> dict | s
             process.communicate()
             return "probe_failed"
         found = prepared.token.members()
-        held = members_api.listening_ports(found)
         stdout, _stderr = process.communicate(b"\n")
     finally:
         if process.poll() is None:
@@ -1119,8 +1064,7 @@ def _probe_launch(prepared: SeatbeltLaunch, cwd: Path, worker: Path) -> dict | s
     except (UnicodeDecodeError, ValueError, IndexError):
         return "probe_failed"
     result["members_found"] = bool(found) and process.pid not in found
-    result["block_port_found"] = prepared.block is not None and prepared.block.ports[0] in held
-    expected = {**_EXPECTED, "members_found": True, "block_port_found": True}
+    expected = {**_EXPECTED, "members_found": True}
     if any(result.get(name) != value for name, value in expected.items()):
         return "probe_mismatch"
     return result

@@ -41,6 +41,9 @@ from tests.support.sync import wait_until_blocking
 # test_process_seatbelt.py (#1129).
 _BWRAP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason=(
     "bubblewrap-specific; the macOS Seatbelt equivalent is in test_process_seatbelt.py (#1129)"))
+_START_PROCESS = pytest.mark.skipif(sys.platform == "darwin", reason=(
+    "start_process is refused on macOS (macos_listeners_not_supported, #1129); "
+    "test_process_seatbelt.py checks the refusal"))
 
 SEED = {
     ".vault-key": "vault-secret\n",
@@ -661,6 +664,7 @@ def _daemon_alive(reader: int) -> bool:
         return True
 
 
+@_START_PROCESS
 @pytest.mark.parametrize("ignore_term", [False, True], ids=["sigterm", "sigterm-then-sigkill"])
 def test_stop_tears_down_a_double_forked_daemon(workspace, ignore_term):
     relative = _daemon_script(workspace, ignore_term=ignore_term)
@@ -677,6 +681,7 @@ def test_stop_tears_down_a_double_forked_daemon(workspace, ignore_term):
         os.close(reader)
 
 
+@_START_PROCESS
 def test_start_process_outlives_its_short_lived_launching_thread(workspace, monkeypatch):
     """--die-with-parent is a thread-scoped PDEATHSIG (#1103 review).
 
@@ -1347,30 +1352,27 @@ def test_network_fields_are_part_of_the_posture_digest(monkeypatch):
         assert posture.digest == baseline
 
 
-def test_a_seatbelt_posture_binds_its_own_claim_and_port_block():
-    """#1129 (runs on every platform): the macOS posture names Seatbelt, not bwrap, and its
-    session port block is in the digest; adding the mechanism left Linux postures as they were."""
+def test_a_seatbelt_posture_binds_its_own_claim_and_says_it_has_no_network():
+    """#1129 (runs on every platform): the macOS posture names Seatbelt, not bwrap, and has no
+    network in its digest; adding the mechanism left Linux postures as they were."""
     linux = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap", bwrap_sha256="b",
                                                       probe_sha256="p")
-    assert not any("seatbelt" in str(value) or "sandbox_exec" in name or "loopback_ports" in name
+    assert not any("seatbelt" in str(value) or "sandbox_exec" in name or "listeners" in name
                    for name, value in linux.approval_fields().items())
     seatbelt = process_isolation.ProcessIsolationPosture("isolated", mechanism="seatbelt", sandbox_exec_sha256="s",
                                                          probe_sha256="p")
-    with_block = process_isolation.with_port_block(seatbelt, (41000, 41001))
-    fields = with_block.approval_fields()
+    fields = seatbelt.approval_fields()
     assert fields["process_isolation_claim"] == "seatbelt_workspace_view"
     assert fields["process_isolation_sandbox_exec_sha256"] == "s" and "process_isolation_bwrap_sha256" not in fields
-    assert fields["network_loopback_ports"] == [41000, 41001] and fields["network_egress"] == "none"
-    assert with_block.digest != seatbelt.digest
-    assert process_isolation.with_port_block(seatbelt, (41008, 41009)).digest != with_block.digest
-    assert process_isolation.with_port_block(linux, (41000,)) is linux
-    assert with_block.internet_note == process_isolation.SEATBELT_INTERNET_NOTE
-    notes = process_isolation.approval_lines("start_process", {"denied": 2}, seatbelt_ports=(41000, 41001))
+    assert fields["network_egress"] == "none" and fields["network_listeners"] == "none"
+    assert fields["host_loopback_reachable"] is False and fields["local_network_reachable"] is False
+    assert seatbelt.digest != linux.digest
+    assert seatbelt.internet_note == process_isolation.SEATBELT_INTERNET_NOTE
+    notes = process_isolation.approval_lines("run_command", {"denied": 2}, seatbelt=True)
     assert notes[0] == "Runs in an OS sandbox (macOS Seatbelt)."
-    assert "41000-41001" in " ".join(notes) and process_isolation.SEATBELT_BROWSER_NOTE in notes
-    assert process_isolation.SEATBELT_MEMORY_NOTE in notes
-    assert process_isolation.SEATBELT_BROWSER_NOTE not in process_isolation.approval_lines(
-        "run_command", seatbelt_ports=(41000,))
+    assert process_isolation.SEATBELT_NETWORK_NOTE in notes and process_isolation.SEATBELT_MEMORY_NOTE in notes
+    assert "but not read it" in process_isolation.SEATBELT_NOT_VISIBLE_NOTE
+    assert "start_process" in process_isolation._REMEDIES["macos_listeners_not_supported"]
 
 
 def test_startup_waits_on_the_guard_or_eof_never_on_a_clock():

@@ -2610,7 +2610,7 @@ tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
 Inside a container, internet for agent commands will also need `/dev/net/tun`
 ([#1135](https://github.com/seraph-quest/seraph/issues/1135)).
 
-**macOS: the Seatbelt sandbox (#1129).** On macOS both tools run under
+**macOS: the Seatbelt sandbox (#1129).** On macOS `run_command` runs under
 `sandbox-exec` with a profile built for each launch
 (`backend/src/execution/process_seatbelt.py`). The launch is
 `process_limit_bootstrap` → a small supervisor
@@ -2619,54 +2619,68 @@ contract is the same as on Linux: the host is probed at the first command
 inside a real Seatbelt launch, any failure returns
 `process_isolation_unavailable:<reason>` before any approval (there is no
 unsandboxed fallback), and the approval binds the posture digest. The
-macOS reasons are `sandbox_exec_missing`, `seatbelt_api_unavailable`,
-`loopback_ports_unavailable` and `loopback_port_in_use:<port>`, plus the
-shared `probe_failed`, `probe_mismatch` and `runtime_root_unsafe`.
+macOS reasons are `sandbox_exec_missing` and `seatbelt_api_unavailable`,
+plus the shared `probe_failed`, `probe_mismatch` and `runtime_root_unsafe`.
+
+`start_process` is refused on macOS with
+`process_isolation_unavailable:macos_listeners_not_supported`, before any
+approval. Seatbelt cannot keep a listening port on this computer only (a
+rule for `localhost:<port>` also admits a bind on `0.0.0.0:<port>`, which
+the local network can reach), so macOS commands cannot run servers yet. A
+backend-owned forwarder from 127.0.0.1 to a Unix socket in the worker
+folder is the planned follow-up.
 
 - **Workspace view.** The same DENIED, READ_ONLY and read-only-level rules
   as on Linux, with the same errors: DENIED paths fail with `EACCES`,
   READ_ONLY paths and the levels with `EROFS`. Seatbelt checks the real file,
-  so case variants (`.VAULT-KEY`), symlinks, `/.vol/<dev>/<ino>` paths and new
-  hard links reach the same rule; a DENIED file with another hard link
-  blocks the launch, as on Linux.
-- **Host files are absent.** Outside the workspace a command sees read-only
-  `/usr`, `/System`, `/bin`, `/sbin`, `/etc`, the command runtime (including
-  Homebrew and asdf install folders and their libraries) and its own worker
-  folder. Everything else fails as if it did not exist (`ENOENT`), so a
-  command cannot even learn whether `~/.ssh` exists. There is no `/tmp`:
+  so case variants (`.VAULT-KEY`), symlinks, `/.vol/<dev>/<ino>` paths and
+  new hard links reach the same rule (a DENIED file read through any of them
+  fails with `EACCES`). A DENIED file with another hard link blocks the
+  launch, as on Linux.
+- **Host files cannot be read.** Outside the workspace a command sees
+  read-only `/usr`, `/System`, `/bin`, `/sbin`, `/etc`, the command runtime
+  and its own worker folder. A runtime installed under your home folder is
+  never granted as a whole folder: only the tool's own files, its libraries
+  and the paths the runtime rules name. Everything else fails as if it did
+  not exist (`ENOENT`). The folders above allowed paths (such as
+  `/Users/<you>`) answer `stat`, and because Seatbelt checks where a lookup
+  ends, a command can test whether a name exists beneath them (for example
+  `~/.ssh/..`), but it cannot read, list or open it. There is no `/tmp`:
   `$TMPDIR` is the worker folder.
 - **Processes.** A command sees only its own process: listing processes,
   reading another process's arguments or environment, and `ps` are refused,
   and only an allow-list of `sysctl` names (OS version, CPU and memory
   facts) can be read. It can signal only processes of its own sandbox and
   cannot start a nested sandbox.
-- **Network: loopback ports only.** Seatbelt has no private network. Each
-  session gets a block of 8 loopback ports (41000–48999), chosen and checked
-  free on its first command and kept until the session is torn down; launches
-  with no session share one block. The ports are in the profile, the posture
-  digest and `$SERAPH_AGENT_PORTS`. Commands may listen on and connect to
-  those ports only: Seraph's API, other services on this computer, other
-  sessions' ports and the internet are refused with `EPERM`. If a program
-  outside the session listens on a block port at launch, the launch is
-  refused with `loopback_port_in_use:<port>`; nothing is picked around it.
+- **Network: none.** Every IP bind, listen and connect fails with `EPERM`,
+  loopback included, so commands cannot reach Seraph's API, other services
+  on this computer or the internet, and cannot listen. The only sockets are
+  Unix sockets inside the workspace or the command's worker folder.
 - **Teardown.** Every launch has a token file that only its sandbox can see.
   Seraph finds the launch's processes by asking the system which processes
   may see the token, so a command that double-forks and calls `setsid` is
-  still found. When the command exits, times out, is cancelled or stopped,
-  the supervisor and Seraph kill every process of the token and check that
-  none is left; otherwise the cleanup status is `unknown`. The supervisor also
-  kills the launch if the backend dies.
+  still found. When the command exits, times out or is cancelled, the
+  supervisor (and then Seraph) freezes the launch: it sends `SIGSTOP` to
+  every running member and scans again until a full scan finds none still
+  running. A stopped process cannot fork, so a chain that keeps forking new
+  processes is caught; the scan ends when nothing new appears, never after a
+  count or a time. Then every member gets `SIGKILL` and none is continued.
+  If a member cannot be stopped or one is left, the cleanup status is
+  `unknown`. The supervisor also kills the launch if the backend dies, and
+  token files a crashed backend left are removed (their processes killed
+  first) at the next probe or full cleanup.
 - **Limits.** These are known and stated in the approval where they matter:
+  - no IP network and no `start_process` (above);
   - no memory limit (macOS refuses address-space limits); CPU time and file
     size limits apply;
-  - `ls /` lists the top-level names, and a command can `stat` the folders
-    above allowed paths (such as `/Users/<you>`), but not list them;
+  - `ls /` lists the top-level names, and names beneath the folders above
+    allowed paths can be tested for existence, though not read;
   - top-level files are matched by path, not bound by inode: if Seraph
     replaces one by rename while a command runs, the command sees the new
     file under the same rule;
-  - a server on a session port can be reached from this computer, including
-    the browser; a host program that starts listening on a block port after
-    the launch check would be reachable by the session's commands;
+  - a command that daemonizes is ended with its launch: nothing a command
+    starts outlives `run_command`, so a server it starts for later commands
+    will not survive (and could not listen anyway);
   - `/usr/bin/sed` (BSD sed) has no `--sandbox`; its `w` and `r` files are
     confined by the view like any other open;
   - the Xcode shims in `/usr/bin` (`python3`, `clang`, `make`) cannot reach

@@ -5,13 +5,14 @@ title: "ADR-040: The operator's own model server as a per-slot choice"
 
 # ADR-040: The operator's own model server as a per-slot choice
 
-**Status:** Accepted on the operator's approval of 2026-12-09 (plan given to
-the lead in chat; the tracking issue is linked from the pull request that
-merges this ADR), effective on the independently reviewed merge to
+**Status:** Accepted under [#1452](https://github.com/seraph-quest/seraph/issues/1452) on the operator's approval of 2026-12-09
+(plan given to the lead in chat), effective on the independently reviewed merge to
 `develop`. Runtime capability **Planned**: the pull requests that follow this
 one build it. [Development Status](../STATUS.md) owns what is shipped. This
 decision authorizes no contact with any model server during implementation or
 acceptance (see [Verification](#verification)).
+
+**Tracked work:** [#1452](https://github.com/seraph-quest/seraph/issues/1452).
 
 **Decision class:** Superseding provider target. Supersedes the "NEAR AI
 TEE-hosted models only" clause of

@@ -205,7 +205,7 @@ rest of its changes.
 
 ## Decisions
 
-- **Run model slots on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md)).
+- **Run model slots on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
   Each of the text, vision and embedding slots will be able to use either NEAR
   AI or your own OpenAI-compatible server, chosen in Settings → Model. This
   release records the decision only; the feature is Planned and nothing

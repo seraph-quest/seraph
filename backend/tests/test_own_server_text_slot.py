@@ -1,0 +1,658 @@
+"""ADR-040 PR 2: the operator's own model server as the text-slot provider.
+
+Provider-free: every own-server request is answered by an httpx MockTransport
+that only accepts the pinned test address, every name lookup goes through an
+injected resolver, and any real DNS lookup or real network transport fails
+the test. No NEAR, Hangar or other model server is ever contacted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import ipaddress
+import json
+import socket
+
+import httpx
+import pytest
+
+from config.settings import settings
+from src.model_fabric import own_server_endpoint
+from src.model_fabric.configuration import (
+    OwnServerSetup,
+    OwnServerSlot,
+    _configuration_payload,
+    effective_workload_policy,
+    own_server_profile_for_slot,
+    read_model_fabric_configuration,
+    read_own_server_endpoint,
+    validate_own_server_setup,
+    write_model_fabric_configuration,
+)
+from src.model_fabric.contracts import provider_uncertain_on_error
+from src.model_fabric.own_server_endpoint import (
+    OwnServerError,
+    address_refusal,
+    own_server_http_client,
+    parse_base_url,
+    parse_models,
+)
+from src.vault.repository import vault_repository
+from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.support.brokers import use_inference_broker
+
+
+HOST = "gpu.tail1234.ts.net"
+PORT = 18081
+ADDRESS = "100.101.102.103"
+BASE_URL = f"http://{HOST}:{PORT}/v1"
+MODEL = "qwen3-coder-parked"
+OTHER_MODEL = "llama-4-scout"
+SERVER_KEY = "private-intercepted-own-server-key"
+REASONING = "PRIVATE-REASONING-MUST-NOT-LEAK"
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+class _Body(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+
+def _json(value, status=200, **kwargs):
+    return httpx.Response(status, stream=_Body([json.dumps(value, separators=(",", ":")).encode()]), **kwargs)
+
+
+class OwnServer:
+    """The intercepted operator server; refuses every other destination."""
+
+    def __init__(self):
+        self.requests: list[httpx.Request] = []
+        self.addresses = [ADDRESS]
+        self.allowed = {ADDRESS}
+        self.models = [{"id": MODEL, "status": {"value": "unloaded"}}, {"id": OTHER_MODEL},
+            {"id": "has space"}, {"id": "x" * 300}]
+        self.mode = "ok"
+        self.answer = {"role": "assistant", "content": "Answer from your own server.", "reasoning_content": REASONING}
+        self.response_model = "/models/qwen3-coder.gguf"
+        self.tool_calls: list[list[dict]] = []
+        self.stream_parts = ["Hello ", "from your server"]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        assert request.url.host in self.allowed, f"unexpected destination {request.url.host}"
+        assert request.url.port == PORT
+        if self.mode == "down":
+            raise httpx.ConnectError("connection refused", request=request)
+        if self.mode == "redirect":
+            return httpx.Response(302, headers={"location": "http://203.0.113.9/v1/models"})
+        if self.mode == "error":
+            return _json({"error": "boom"}, status=500)
+        path = request.url.raw_path.decode()
+        if request.method == "GET" and path == "/v1/models":
+            return _json({"object": "list", "data": self.models})
+        assert request.method == "POST" and path == "/v1/chat/completions", path
+        body = json.loads(request.content)
+        if body.get("stream"):
+            events = []
+            for index, part in enumerate(self.stream_parts):
+                delta = {"role": "assistant", "content": part} if index == 0 else {"content": part,
+                    "reasoning_content": REASONING}
+                events.append({"id": "c1", "model": self.response_model, "choices": [{"index": 0, "delta": delta}]})
+            events.append({"id": "c1", "model": self.response_model, "choices": [{"index": 0, "delta": {},
+                "finish_reason": "stop"}]})
+            chunks = [("data: " + json.dumps(event) + "\n\n").encode() for event in events] + [b"data: [DONE]\n\n"]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Body(chunks))
+        if body.get("tools"):
+            calls = self.tool_calls.pop(0)
+            return _json({"id": "c2", "model": self.response_model, "choices": [{"index": 0,
+                "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
+                "reasoning_content": REASONING, "tool_calls": calls}}]})
+        return _json({"id": "c3", "model": self.response_model, "choices": [{"index": 0, "finish_reason": "stop",
+            "message": dict(self.answer)}]})
+
+    async def resolve(self, host, port):
+        assert host == HOST and port == PORT, f"unexpected lookup {host}:{port}"
+        return list(self.addresses)
+
+    def install(self, monkeypatch):
+        def clients(**kwargs):
+            if "transport" not in kwargs:
+                kwargs["transport"] = httpx.MockTransport(self.handler)
+            return _REAL_ASYNC_CLIENT(**kwargs)
+        monkeypatch.setattr(httpx, "AsyncClient", clients)
+        monkeypatch.setattr(own_server_endpoint, "system_resolver", self.resolve)
+        return self
+
+
+@pytest.fixture(autouse=True)
+def no_real_network(monkeypatch):
+    """Real DNS and every real transport fail the test; litellm is refused."""
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("real network or provider transport used")
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host in (None, "localhost", "127.0.0.1", "::1"):
+            return real_getaddrinfo(host, *args, **kwargs)
+        raise AssertionError(f"real DNS lookup of {host}")
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    from src.security import http_transport
+    monkeypatch.setattr(http_transport, "default_resolver", forbidden)
+
+    async def unresolved(_host, _port):
+        raise AssertionError("own-server resolver not injected")
+    monkeypatch.setattr(own_server_endpoint, "system_resolver", unresolved)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbidden)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbidden)
+    monkeypatch.setattr(httpx.Client, "post", forbidden)
+    monkeypatch.setattr(httpx.Client, "stream", forbidden)
+    import litellm
+    monkeypatch.setattr(litellm, "completion", forbidden)
+    monkeypatch.setattr(litellm, "acompletion", forbidden)
+
+
+@pytest.fixture(autouse=True)
+def isolated_broker(monkeypatch):
+    from src.model_fabric import remote_inference_admission
+    broker = remote_inference_admission.RemoteInferenceAdmissionBroker(durable_accounting=True)
+    use_inference_broker(monkeypatch, broker)
+    return broker
+
+
+# ── Pure contract checks ─────────────────────────────────────────
+
+
+def test_base_url_normalizes_and_refuses_ambiguous_forms():
+    assert parse_base_url(f"http://{HOST}:{PORT}").base_url == BASE_URL  # /v1 appended
+    assert parse_base_url(f"http://{HOST}:{PORT}/v1/").base_url == BASE_URL
+    assert parse_base_url("https://GPU.example.lan/v1").base_url == "https://gpu.example.lan/v1"
+    for raw, code in (
+        (f"http://{HOST}:{PORT}/api", "own_server_url_path_not_v1"),
+        (f"http://{HOST}:{PORT}/v1/../v1", "own_server_url_dot_segment"),
+        (f"http://{HOST}:{PORT}/./v1", "own_server_url_dot_segment"),
+        (f"http://{HOST}:{PORT}/v1%2fx", "own_server_url_encoded_separator"),
+        (f"http://{HOST}:{PORT}/%2e%2e/v1", "own_server_url_encoded_separator"),
+        (f"http://{HOST}:{PORT}\\v1", "own_server_url_encoded_separator"),
+        ("http://[fe80::1%25eth0]:8080/v1", "own_server_url_zone_id_forbidden"),
+        (f"http://user:pw@{HOST}:{PORT}/v1", "own_server_url_credentials_forbidden"),
+        (f"http://{HOST}:{PORT}/v1?x=1", "own_server_url_query_forbidden"),
+        (f"ftp://{HOST}/v1", "own_server_url_scheme_invalid"),
+    ):
+        with pytest.raises(OwnServerError) as raised:
+            parse_base_url(raw)
+        assert raised.value.code == code, raw
+
+
+@pytest.mark.parametrize("address, reason", [
+    ("100.101.102.103", None),
+    ("10.0.0.5", None),
+    ("192.168.1.20", None),
+    ("::ffff:10.0.0.5", None),  # IPv4-mapped is judged by its IPv4 address
+    ("::ffff:8.8.8.8", "own_server_address_public"),
+    ("8.8.8.8", "own_server_address_public"),
+    ("169.254.169.254", "own_server_address_link_local"),
+    ("fe80::1", "own_server_address_link_local"),
+    ("100.100.100.100", "own_server_address_tailscale_service"),
+    ("fd7a:115c:a1e0::53", "own_server_address_tailscale_service"),
+    ("64:ff9b::808:808", "own_server_address_translated"),
+    ("0.0.0.0", "own_server_address_unspecified"),
+])
+def test_address_judgement(address, reason):
+    assert address_refusal(address, PORT, seraph_ports=frozenset()) == reason
+
+
+def test_seraph_loopback_port_is_refused():
+    from src.execution.agent_network_allowlist import seraph_ports
+    port = sorted(seraph_ports())[0]
+    assert address_refusal("127.0.0.1", port) == "own_server_address_seraph_port"
+    assert address_refusal("127.0.0.1", 18081, seraph_ports=frozenset({port})) is None
+
+
+def test_model_list_is_bounded_and_counts_dropped():
+    listed, dropped = parse_models(json.dumps({"data": [{"id": MODEL}, {"id": MODEL}, {"id": "a b"},
+        {"id": "y" * 257}, {"nope": 1}, {"id": OTHER_MODEL}]}).encode())
+    assert listed == (MODEL, OTHER_MODEL) and dropped == 4
+    with pytest.raises(OwnServerError):
+        parse_models(b'{"data": 5}')
+
+
+def test_client_ignores_environment_and_never_follows_redirects():
+    client = own_server_http_client()
+    try:
+        assert client.trust_env is False and client.follow_redirects is False
+    finally:
+        asyncio.run(client.aclose())
+
+
+def test_own_server_errors_are_failures_not_unknown_liability():
+    assert provider_uncertain_on_error("own_server") is False
+
+
+def _slot(**changes):
+    values = dict(model_id=MODEL, max_input_tokens=32768, max_output_tokens=2048, enabled=True)
+    values.update(changes)
+    return OwnServerSlot(**values)
+
+
+def test_setup_is_closed_and_vision_embedding_not_implemented():
+    validate_own_server_setup(OwnServerSetup())
+    validate_own_server_setup(OwnServerSetup(base_url=BASE_URL, slot_providers={"text": "own_server"},
+        slots={"text": _slot()}))
+    for bad in (
+        OwnServerSetup(base_url=BASE_URL, slot_providers={"vision": "own_server"}),
+        OwnServerSetup(slots={"embedding": _slot()}),
+        OwnServerSetup(base_url="http://gpu:18081"),  # not normalized
+        OwnServerSetup(slots={"text": _slot(timeout_seconds=601)}),
+        OwnServerSetup(slots={"text": _slot(purpose_consent_revision=3)}),  # consent needs its endpoint
+        OwnServerSetup(slot_providers={"text": "openrouter"}),
+    ):
+        with pytest.raises(ValueError):
+            validate_own_server_setup(bad)
+
+
+def test_profile_is_exact_and_labelled_honestly():
+    setup = OwnServerSetup(base_url=BASE_URL, slot_providers={"text": "own_server"}, slots={"text": _slot()})
+    profile = own_server_profile_for_slot("text", _slot(), setup)
+    assert profile.id == "own_server.text" and profile.provider_kind == "own_server"
+    assert profile.api_base == BASE_URL and profile.keyless and profile.secret_env == ""
+    assert not profile.fallback_models and not profile.follow_redirects
+    assert profile.safety_notes == f"Your own server — text is sent unencrypted to {HOST}"
+    https = replace(setup, base_url="https://gpu.example.lan/v1")
+    assert own_server_profile_for_slot("text", _slot(), https).safety_notes == (
+        "Your own server — text is sent over HTTPS to gpu.example.lan")
+    for word in ("private", "local-only", "TEE", "verified"):
+        assert word not in profile.safety_notes
+
+
+# ── Settings, check, dispatch: real vault/accounting/witness ─────
+
+
+async def _login(client, monkeypatch):
+    monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-auth-password")
+    client.headers["origin"] = "http://localhost:3001"
+    login = await client.post("/api/auth/login", json={"password": "fixture-auth-password"})
+    assert login.status_code == 200, login.text
+    return login.json()
+
+
+def slot_payload(**changes):
+    body = {"model_id": MODEL, "enabled": True, "max_input_tokens": 32768, "max_output_tokens": 2048,
+        "timeout_seconds": 120, "data_egress_acknowledged": True}
+    body.update(changes)
+    return body
+
+
+async def _check(client, revision, **body):
+    return await client.post("/api/settings/model-fabric/own-server/check",
+        json={"expected_policy_revision": revision, **body})
+
+
+async def _configure(client, server, *, key=None):
+    lane = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1, "inference_lane": {}})
+    assert lane.status_code == 200, lane.text
+    checked = await _check(client, 3, base_url=BASE_URL, **({"api_key": key} if key else {}))
+    assert checked.status_code == 200, checked.text
+    own = {"base_url": BASE_URL, "slot_providers": {"text": "own_server"}, "slots": {"text": slot_payload()}}
+    if key:
+        own["api_key"] = key
+    saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3, "own_server": own})
+    assert saved.status_code == 200, saved.text
+    return saved.json()
+
+
+def _report(operator, runtime_path="end_of_day_goal_report"):
+    from src.llm_runtime import completion_with_fallback
+    from src.model_fabric.caller_context import build_canonical_inference_context
+    messages = [{"role": "user", "content": "Summarize today's fixture activity."}]
+
+    async def call():
+        context = build_canonical_inference_context(runtime_path, payload=messages, output_tokens=900,
+            timeout_seconds=60, principal=operator.principal, session_id=operator.session_id)
+        return await completion_with_fallback(messages=messages, temperature=0.4, max_tokens=900,
+            runtime_path=runtime_path, request_context=context)
+    return call
+
+
+async def _ready(client, monkeypatch, *, key=None):
+    from src.auth.service import authenticate_session
+    server = OwnServer().install(monkeypatch)
+    owner = await _login(client, monkeypatch)
+    payload = await _configure(client, server, key=key)
+    operator = await authenticate_session(owner["session_id"], touch=False)
+    return server, operator, payload
+
+
+def _bind(operator):
+    from src.approval.runtime import set_runtime_context
+    return set_runtime_context(operator.session_id, "high_risk", trust_principal=operator.principal)
+
+
+async def _rows(runtime_path):
+    from src.workflows.job_runtime import durable_job_repository
+    snapshot = await durable_job_repository.inference_accounting_snapshot()
+    return snapshot, [row for row in snapshot["operations"] if row["runtime_path"] == runtime_path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_existing_settings_file_reads_back_unchanged(client, model_fabric_workspace, keyless_openrouter):
+    lane = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1, "inference_lane": {}})
+    assert lane.status_code == 200, lane.text
+    raw = json.loads((model_fabric_workspace / "model-fabric-settings.json").read_text())
+    configured = read_model_fabric_configuration()
+    assert configured.own_server is None and "own_server" not in raw
+    assert _configuration_payload(configured) == raw
+    from src.model_fabric.effective_policy import _policy_digest
+    digest = _policy_digest(configured)
+    status = (await client.get("/api/settings/model-fabric")).json()
+    assert status["own_server"]["status"] == "not_configured"
+    assert _policy_digest(read_model_fabric_configuration()) == digest
+    assert json.loads((model_fabric_workspace / "model-fabric-settings.json").read_text()) == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_check_pins_magicdns_name_and_lists_parked_models(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch):
+    server = OwnServer().install(monkeypatch)
+    await _login(client, monkeypatch)
+    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
+        "inference_lane": {}})).status_code == 200
+    stale = await _check(client, 2, base_url=BASE_URL)
+    assert stale.status_code == 409 and server.requests == []
+    checked = await _check(client, 3, base_url=f"http://{HOST}:{PORT}")
+    assert checked.status_code == 200, checked.text
+    result = checked.json()["own_server_check"]
+    assert result["models"] == [MODEL, OTHER_MODEL] and result["models_dropped"] == 2
+    assert result["endpoint_revision"] == 1 and result["base_url"] == BASE_URL
+    (request,) = server.requests
+    assert request.url.host == ADDRESS and request.headers["host"] == f"{HOST}:{PORT}"
+    assert request.method == "GET" and request.url.raw_path == b"/v1/models"
+    assert "authorization" not in request.headers
+    record = read_own_server_endpoint()
+    assert record.addresses == (ADDRESS,) and record.models == (MODEL, OTHER_MODEL) and record.revision == 1
+    # Re-check, same address set: the endpoint revision stays.
+    assert (await _check(client, 3, base_url=BASE_URL)).json()["own_server_check"]["endpoint_revision"] == 1
+    # The configuration revision is untouched by a check.
+    assert read_model_fabric_configuration().egress_revision == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+@pytest.mark.parametrize("addresses, code", [
+    (["8.8.8.8"], "own_server_address_public"),
+    ([ADDRESS, "8.8.8.8"], "own_server_address_public"),
+    (["169.254.169.254"], "own_server_address_link_local"),
+    (["100.100.100.100"], "own_server_address_tailscale_service"),
+    (["fd7a:115c:a1e0::53"], "own_server_address_tailscale_service"),
+])
+async def test_check_refuses_unsafe_addresses_and_stores_nothing(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch, addresses, code):
+    server = OwnServer().install(monkeypatch)
+    server.addresses = addresses
+    await _login(client, monkeypatch)
+    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
+        "inference_lane": {}})).status_code == 200
+    refused = await _check(client, 3, base_url=BASE_URL)
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == code
+    assert server.requests == [] and read_own_server_endpoint() is None
+    # http to a public IP literal is refused the same way, before contact.
+    literal = await _check(client, 3, base_url="http://8.8.8.8:18081/v1")
+    assert literal.status_code == 422 and server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_failed_check_keeps_the_earlier_list(client, model_fabric_workspace, keyless_openrouter, monkeypatch):
+    server = OwnServer().install(monkeypatch)
+    await _login(client, monkeypatch)
+    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
+        "inference_lane": {}})).status_code == 200
+    assert (await _check(client, 3, base_url=BASE_URL)).status_code == 200
+    before = read_own_server_endpoint()
+    for mode, code in (("down", "own_server_unreachable"), ("redirect", "own_server_redirect_refused"),
+            ("error", "own_server_http_error")):
+        server.mode = mode
+        failed = await _check(client, 3, base_url=BASE_URL)
+        assert failed.status_code == 502 and failed.json()["detail"]["code"] == code
+        assert read_own_server_endpoint() == before
+    # A redirect is never followed: only the original address was contacted.
+    assert {request.url.host for request in server.requests} == {ADDRESS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_settings_save_consent_binding_and_key_never_returned(client, model_fabric_workspace,
+        keyless_openrouter, monkeypatch):
+    server = OwnServer().install(monkeypatch)
+    await _login(client, monkeypatch)
+    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
+        "inference_lane": {}})).status_code == 200
+    own = {"base_url": BASE_URL, "slot_providers": {"text": "own_server"}, "slots": {"text": slot_payload()},
+        "api_key": SERVER_KEY}
+    not_checked = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3, "own_server": own})
+    assert not_checked.status_code == 409 and not_checked.json()["detail"] == "own_server_not_checked"
+    assert (await _check(client, 3, base_url=BASE_URL)).status_code == 200
+    unlisted = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3, "own_server": {
+        **own, "slots": {"text": slot_payload(model_id="not-listed")}}})
+    assert unlisted.status_code == 422 and unlisted.json()["detail"] == "own_server_model_not_listed"
+    unacknowledged = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
+        "own_server": {**own, "slots": {"text": slot_payload(data_egress_acknowledged=False)}}})
+    assert unacknowledged.status_code == 403
+    vision = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
+        "own_server": {"slot_providers": {"vision": "own_server"}}})
+    assert vision.status_code == 422 and vision.json()["detail"] == "own_server_slot_not_implemented"
+    saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3, "own_server": own})
+    assert saved.status_code == 200, saved.text
+    assert SERVER_KEY not in saved.text
+    status = saved.json()["own_server"]
+    assert status["status"] == "ready" and status["key_present"] is True
+    assert status["label"] == f"Your own server — text is sent unencrypted to {HOST}"
+    assert status["slots"]["text"]["consent_current"] is True
+    assert saved.json()["active_inference_provider"] == "own_server"
+    assert await vault_repository.get("own_server_api_key") == SERVER_KEY
+    got = await client.get("/api/settings/model-fabric")
+    assert SERVER_KEY not in got.text
+    policy = effective_workload_policy("end_of_day_goal_report")
+    assert policy.allowed_provider_kinds == ("own_server",) and policy.allowed_profile_ids == ("own_server.text",)
+    assert not policy.fallback_allowed
+    # GET, PUT and the stored check never sent inference.
+    assert all(request.method == "GET" for request in server.requests)
+
+    # An unchanged re-save carries consent without a new acknowledgement.
+    resaved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 5, "own_server": {
+        "slots": {"text": slot_payload(data_egress_acknowledged=False)}}})
+    assert resaved.status_code == 200 and resaved.json()["own_server"]["slots"]["text"]["consent_current"] is True
+    # Another model withdraws it.
+    other = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 7, "own_server": {
+        "slots": {"text": slot_payload(model_id=OTHER_MODEL, data_egress_acknowledged=False)}}})
+    assert other.status_code == 403
+    # Switching the provider withdraws it; switching back needs a new acknowledgement.
+    switched = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 7, "own_server": {
+        "slot_providers": {"text": "near_tee"}}})
+    assert switched.status_code == 200
+    assert switched.json()["own_server"]["slots"]["text"]["status"] == "not_selected"
+    assert effective_workload_policy("end_of_day_goal_report").allowed_provider_kinds != ("own_server",)
+    back = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 9, "own_server": {
+        "slot_providers": {"text": "own_server"}, "slots": {"text": slot_payload(data_egress_acknowledged=False)}}})
+    assert back.status_code == 403
+    back = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 9, "own_server": {
+        "slot_providers": {"text": "own_server"}, "slots": {"text": slot_payload()}}})
+    assert back.status_code == 200 and back.json()["own_server"]["status"] == "ready"
+    # A new endpoint revision (another address set) withdraws it.
+    server.addresses = ["100.101.102.104"]
+    server.allowed = {"100.101.102.104"}
+    rechecked = await _check(client, 11, base_url=BASE_URL)
+    assert rechecked.status_code == 200 and rechecked.json()["own_server_check"]["endpoint_revision"] == 2
+    slot = rechecked.json()["own_server"]["slots"]["text"]
+    assert slot["reason_code"] == "own_server_purpose_consent_required"
+    assert "Settings → Model" in slot["reason_label"]
+    # Global revoke blocks it, and no save resurrects the revoked consent.
+    current = read_model_fabric_configuration()
+    write_model_fabric_configuration(replace(current, egress_revision=12, egress_revoked=True), expected_revision=11)
+    assert effective_workload_policy("end_of_day_goal_report").allowed_provider_kinds == ()
+    resurrect = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 12, "own_server": {
+        "slots": {"text": slot_payload(data_egress_acknowledged=False)}}})
+    assert resurrect.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_report_reaches_pinned_server_zero_cost_receipts(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch, isolated_broker):
+    from src.approval.runtime import reset_runtime_context
+    server, operator, _ = await _ready(client, monkeypatch, key=SERVER_KEY)
+    tokens = _bind(operator)
+    try:
+        before = len(server.requests)
+        response = await _report(operator)()
+        assert response.choices[0].message.content == "Answer from your own server."
+        assert REASONING not in json.dumps(str(response.choices[0].message))
+        (sent,) = server.requests[before:]
+        assert sent.url.host == ADDRESS and sent.headers["host"] == f"{HOST}:{PORT}"
+        assert sent.url.raw_path == b"/v1/chat/completions"
+        assert sent.headers["authorization"] == f"Bearer {SERVER_KEY}"
+        assert sent.headers["accept-encoding"] == "identity" and "x-no-aliasing" not in sent.headers
+        body = json.loads(sent.content)
+        assert body["model"] == MODEL and body["stream"] is False and body["max_tokens"] == 900
+        snapshot, rows = await _rows("end_of_day_goal_report")
+        assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["actual_cost_microusd"] == 0
+        assert rows[0]["profile_id"] == "own_server.text" and snapshot["unpriced_requests"] == 0
+        assert isolated_broker._active_operation_id is None
+        from src.model_fabric.repository import model_fabric_repository
+        receipt = (await model_fabric_repository.latest_routes_for_runtime_paths(
+            ("end_of_day_goal_report",)))["end_of_day_goal_report"]
+        assert receipt.outcome == "succeeded"
+        dumped = json.dumps(receipt.__dict__, default=str)
+        assert "own_server.text" in dumped and "own_server_no_charge" in dumped and REASONING not in dumped
+
+        # Server down: the request fails, nothing goes to NEAR, no fallback,
+        # and the contact error is a failed request at zero cost.
+        server.mode = "down"
+        from src.model_fabric.own_server import OwnServerError as AdapterError
+        with pytest.raises(AdapterError) as down:
+            await _report(operator)()
+        assert down.value.code == "own_server_unreachable"
+        snapshot, rows = await _rows("end_of_day_goal_report")
+        assert [row["state"] for row in rows] == ["settled", "settled"]
+        assert all(row["actual_cost_microusd"] == 0 for row in rows) and snapshot["unpriced_requests"] == 0
+        assert isolated_broker._active_operation_id is None
+        assert {request.url.host for request in server.requests} == {ADDRESS}
+        server.mode = "ok"
+
+        # Address change after the check: refused before anything is sent,
+        # and the slot stays blocked until the next check.
+        server.addresses = ["100.101.102.104"]
+        before = len(server.requests)
+        from src.model_fabric.contracts import NoCompliantModelRouteError
+        with pytest.raises(NoCompliantModelRouteError) as moved:
+            await _report(operator)()
+        assert "own_server_address_changed" in repr(moved.value.reason_codes)
+        assert len(server.requests) == before
+        server.addresses = [ADDRESS]
+        status = (await client.get("/api/settings/model-fabric")).json()["own_server"]
+        assert status["slots"]["text"]["reason_code"] == "own_server_address_changed"
+        assert read_own_server_endpoint().address_changed is True
+    finally:
+        reset_runtime_context(tokens)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_streaming_and_tool_turns_use_the_own_server_slot(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch, isolated_broker):
+    from src.approval.runtime import reset_runtime_context
+    from src.llm_runtime import FallbackLiteLLMModel, stream_completion_with_fallback
+    from src.model_fabric.caller_context import build_canonical_inference_context
+    from tests.test_near_tee_streaming_tools import _tools
+
+    server, operator, _ = await _ready(client, monkeypatch)
+    tokens = _bind(operator)
+    try:
+        messages = [{"role": "user", "content": "Say hello."}]
+        context = build_canonical_inference_context("chat_agent", payload=messages, output_tokens=64,
+            timeout_seconds=60, principal=operator.principal, session_id=operator.session_id, streaming=True)
+        parts = [delta async for delta in stream_completion_with_fallback(messages, 0.3, 64, "chat_agent", context)]
+        assert parts == ["Hello ", "from your server"]
+        streamed = json.loads(server.requests[-1].content)
+        assert streamed["stream"] is True and server.requests[-1].headers["accept"] == "text/event-stream"
+        assert "authorization" not in server.requests[-1].headers  # keyless setup sends no key
+
+        model = FallbackLiteLLMModel(model_id="openrouter/retired-placeholder",
+            api_base="https://openrouter.ai/api/v1", api_key=None, runtime_path="chat_agent", max_tokens=256)
+        server.tool_calls = [[{"id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}]]
+        first = await asyncio.to_thread(model.generate, [{"role": "user", "content": "Weather in Paris?"}],
+            tools_to_call_from=_tools())
+        assert first.tool_calls[0].function.name == "get_weather"
+        assert first.tool_calls[0].function.arguments == {"city": "Paris"}
+        assert REASONING not in repr(first)
+        body = json.loads(server.requests[-1].content)
+        assert body["tool_choice"] == "required" and body["model"] == MODEL
+        snapshot, rows = await _rows("chat_agent")
+        assert [row["state"] for row in rows] == ["settled", "settled"]
+        assert all(row["actual_cost_microusd"] == 0 and row["profile_id"] == "own_server.text" for row in rows)
+        assert isolated_broker._active_operation_id is None
+    finally:
+        reset_runtime_context(tokens)
+    assert {request.url.host for request in server.requests} == {ADDRESS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_credential_binding_both_directions(client, model_fabric_workspace, keyless_openrouter, monkeypatch):
+    from src.model_fabric.configuration import NearTeeSlot, near_tee_profile_for_slot
+    from src.model_fabric.selector import _credential_destination_reason, candidate_from_profile
+    await _ready(client, monkeypatch, key=SERVER_KEY)
+    configured = read_model_fabric_configuration()
+    own = own_server_profile_for_slot("text", configured.own_server.slots["text"], configured.own_server)
+    assert own.secret_env == "OWN_SERVER_API_KEY"
+    assert _credential_destination_reason(candidate_from_profile(own)) is None
+    # NEAR_API_KEY never to the own server.
+    assert _credential_destination_reason(candidate_from_profile(replace(own, secret_env="NEAR_API_KEY"))) == (
+        "credential_destination_mismatch")
+    # The own-server key never to another host or port, nor to NEAR.
+    for moved in (replace(own, api_base="http://gpu.tail1234.ts.net:18082/v1"),
+            replace(own, api_base="http://other.tail1234.ts.net:18081/v1")):
+        assert _credential_destination_reason(candidate_from_profile(moved)) == "credential_destination_mismatch"
+    near = near_tee_profile_for_slot("text", NearTeeSlot(model_id="Qwen/Qwen3.8-27B", max_input_tokens=8192,
+        max_output_tokens=1024, enabled=True))
+    assert _credential_destination_reason(candidate_from_profile(replace(near, secret_env="OWN_SERVER_API_KEY"))) == (
+        "credential_destination_mismatch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_test_button_runs_one_fixed_request_through_broker(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch, isolated_broker):
+    server, _operator, _ = await _ready(client, monkeypatch)
+    before = len(server.requests)
+    response = await client.post("/api/settings/model-fabric/canary", json={"profile_id": "own_server.text",
+        "capability": "text", "timeout_seconds": 40})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["outcome"] == "passed", result
+    assert result["own_server_test"]["response_model"] == server.response_model
+    assert result["own_server_test"]["message"].startswith("Your server answered in ")
+    (sent,) = server.requests[before:]
+    body = json.loads(sent.content)
+    assert sent.url.host == ADDRESS and body["messages"] == [{"role": "user",
+        "content": "Reply with the single word: ready"}]
+    snapshot, rows = await _rows("capability_probe")
+    assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["actual_cost_microusd"] == 0
+    unsupported = await client.post("/api/settings/model-fabric/canary", json={"profile_id": "own_server.text",
+        "capability": "vision", "timeout_seconds": 40})
+    assert unsupported.status_code == 422
+
+
+def test_ipv6_literal_unique_local_is_accepted():
+    base = parse_base_url("http://[fd00::5]:18081/v1")
+    assert base.ip_literal and ipaddress.ip_address(base.host) == ipaddress.ip_address("fd00::5")
+    assert address_refusal(base.host, base.port, seraph_ports=frozenset()) is None

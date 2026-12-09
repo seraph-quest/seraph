@@ -969,6 +969,30 @@ async def _prepare_native_flow(
     }
 
 
+def test_fixture_repository_receipt_follows_its_last_git_process(tmp_path: Path, monkeypatch):
+    """No fixture git process may still be alive to change the tree after the receipt.
+
+    git's own trace2 log records every process it starts. If ``git commit``
+    starts the detached ``git maintenance run --auto``, that child can hold the
+    empty ``.git/objects/maintenance.lock`` after the commit returns and delete
+    it after ``source_before`` was taken (git >= 2.55; CI on PR #1455).
+    """
+
+    trace = tmp_path / "git-trace2.jsonl"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    repository, source_before, git_before = _init_repository(workspace)
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert [event["name"] for event in events if event["event"] == "cmd_name"] == [
+        "init", "config", "config", "add", "commit",
+    ]
+    assert [event["argv"] for event in events if event["event"] == "child_start"] == []
+    assert not (repository / ".git" / "objects" / "maintenance.lock").exists()
+    assert _tree_receipt(repository) == source_before
+    assert _tree_receipt(repository / ".git") == git_before
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_local_native_repo_repair_api_vertical(client, async_db, tmp_path: Path, monkeypatch):

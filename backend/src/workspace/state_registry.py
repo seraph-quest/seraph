@@ -1679,6 +1679,13 @@ _RUNTIME_PATH_SPECS = (
     # to (#1178). Canonical beside seraph.db proofs and the model-fabric
     # settings so a restore keeps the pairing; written only by settings saves.
     ("near-tee-credential-binding.json", WorkspaceStateClass.CANONICAL),
+    # The operator's own server (ADR-040): the last "Check server" result
+    # (pinned addresses, model list, endpoint revision). Re-acquirable by
+    # checking again, so cache state: never archived, read-only to agents (a
+    # forged record would pin another address). A restored workspace holds no
+    # record and the slot fails closed (own_server_not_checked) until the
+    # operator checks again; the policy keeps the revision floor.
+    ("own-server-endpoint.json", WorkspaceStateClass.CACHE),
     ("local-runtime-profile-receipts", WorkspaceStateClass.DERIVED),
     ("lance", WorkspaceStateClass.DERIVED),
     # Audio documentation source objects (ADR-033). Re-acquirable evidence, so
@@ -1739,6 +1746,8 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     # Written by the first NEAR TEE catalog check / background catalog read.
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
+    # Written by the first own-server check (ADR-040).
+    "own-server-endpoint.json",
     # Written by the first NEAR TEE embedding re-index.
     "near-tee-embedding-index.json",
     ".near-tee-embedding-index.json.lock",
@@ -1754,6 +1763,8 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "near-tee-catalog-observations.json",
     "near-tee-embedding-index.json",
     "near-tee-credential-binding.json",
+    # configuration.write_own_server_endpoint (ADR-040).
+    "own-server-endpoint.json",
     # agent_network_allowlist.write (#1130 slice 3).
     "agent-network-settings.json",
     # #1141: background inference toggles, the legacy model-fabric settings

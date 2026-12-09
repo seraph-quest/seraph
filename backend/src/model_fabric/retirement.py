@@ -105,7 +105,7 @@ NEAR_TEE_ROUTE_UNSUPPORTED_LABEL = ("This capability is not yet available on NEA
 # closed set a vertical route block can carry.
 NEAR_TEE_SLOT_BLOCK_REASONS = frozenset({
     "near_tee_slot_unconfigured", "near_tee_slot_disabled", "near_tee_embedding_evidence_required",
-    "near_tee_purpose_consent_required", "near_tee_credential_required", "near_tee_slot_not_selected",
+    "near_tee_purpose_consent_required", "near_tee_credential_required",
 })
 # ADR-040: local reasons ``own_server_slot_block_reason`` returns for a slot
 # the operator moved to their own server, and the request failures a ready
@@ -133,9 +133,10 @@ OWN_SERVER_SLOT_LABELS = {
 OWN_SERVER_SLOT_BLOCK_REASONS = frozenset({"own_server_slot_unconfigured", "own_server_slot_disabled",
     "own_server_slot_not_implemented", "own_server_base_url_required", "own_server_not_checked",
     "own_server_address_changed", "own_server_model_not_listed", "own_server_purpose_consent_required"})
+# The own-server codes join the Work Board route-block set with their cockpit
+# text in ADR-040 PR 3 (frontend); until then they stay out of it.
 ROUTE_BLOCK_REASONS = frozenset({OPENROUTER_RETIRED_REASON, NO_ACTIVE_PROVIDER_REASON,
-    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS \
-    | OWN_SERVER_SLOT_BLOCK_REASONS
+    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS
 
 
 def inference_block_reason(configured, *, near_tee_ready: bool, near_tee_reason: str | None) -> str | None:

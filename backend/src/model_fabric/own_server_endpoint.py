@@ -215,6 +215,8 @@ async def system_resolver(host: str, port: int) -> list[str]:
 
 
 OWN_SERVER_DEADLINE_CODE = "own_server_deadline_insufficient"
+# The bounded wait of a name lookup (a seam for deterministic tests).
+_wait_for = asyncio.wait_for
 
 
 def _remaining(deadline: float | None) -> float | None:
@@ -241,7 +243,7 @@ async def resolve_addresses(base: OwnServerBase, *, deadline: float | None = Non
         remaining = _remaining(deadline)
         try:
             lookup = system_resolver(base.host, base.port)
-            raw = await (lookup if remaining is None else asyncio.wait_for(lookup, remaining))
+            raw = await (lookup if remaining is None else _wait_for(lookup, remaining))
         except asyncio.TimeoutError:
             raise OwnServerError(OWN_SERVER_DEADLINE_CODE) from None
         except (OSError, UnicodeError, ValueError):

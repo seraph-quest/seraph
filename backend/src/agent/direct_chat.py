@@ -99,7 +99,9 @@ def own_server_failure_code(error: BaseException) -> str | None:
         if isinstance(current, OwnServerError) and str(current.code).startswith("own_server_"):
             return current.code
         seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        # Explicit causes only, like ``route_error_from``: an implicit
+        # context can be an earlier, already handled failure.
+        current = current.__cause__
     return None
 
 

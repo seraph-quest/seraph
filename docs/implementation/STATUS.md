@@ -1868,8 +1868,11 @@ zero cost (receipt cost kind `no_charge`, "operator's own server, no
 charge"). The model-fabric canary endpoint runs the own-server Test over the
 pinned client. The Work verticals (planning, Work Board proposals, Mail,
 Calendar, research, guardian opportunities) reach the slot through the shared
-vertical helper; repository repair consents to the exact own-server body and
-target and its code-egress consent names the own server and its host. A check
+vertical helper (journey tests cover planning, proposals, Mail, research and
+repository repair; Calendar meeting prep and guardian opportunities share the
+helper without an own-server journey test yet); repository repair consents to
+the exact own-server body and target and its code-egress consent names the own
+server and its host. A check
 of an unsaved address never replaces the saved slot's record, and a saved key
 is dropped when the scheme, host or port changes without a new key. Vision
 and embeddings on the operator's server are not part of PR 2.

@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
+
+from config.settings import settings
 
 from src.model_fabric import retirement
 from src.model_fabric.configuration import (
@@ -39,6 +42,7 @@ from tests.test_own_server_text_slot import (  # noqa: F401
     PORT,
     REASONING,
     OwnServer,
+    _json,
     no_real_network,
 )
 
@@ -51,15 +55,16 @@ def isolated_broker(monkeypatch):
     return broker
 
 
-async def own_server_text_slot(monkeypatch, jobs, *, egress_revision: int = 2):
+async def own_server_text_slot(monkeypatch, jobs, *, egress_revision: int = 2, server=None,
+        max_input_tokens: int = 8192):
     """A ready, consented own-server text slot (keyless) behind a checked endpoint; no contact."""
-    server = OwnServer().install(monkeypatch)
+    server = (server or OwnServer()).install(monkeypatch)
     write_own_server_endpoint(OwnServerEndpoint(base_url=BASE_URL, scheme="http", host=HOST, port=PORT,
         path="/v1", addresses=(ADDRESS,), checked_at="2026-12-09T00:00:00+00:00", revision=1, models=(MODEL,),
         last_revision=1))
     write_model_fabric_configuration(ModelFabricConfiguration(status="ready", egress_revision=egress_revision,
         own_server=OwnServerSetup(base_url=BASE_URL, slot_providers={"text": "own_server"},
-            endpoint_revision_floor=1, slots={"text": OwnServerSlot(model_id=MODEL, max_input_tokens=8192,
+            endpoint_revision_floor=1, slots={"text": OwnServerSlot(model_id=MODEL, max_input_tokens=max_input_tokens,
                 max_output_tokens=1024, enabled=True, timeout_seconds=30.0,
                 purpose_consent_revision=egress_revision, consent_endpoint_revision=1)})))
     await jobs.ensure_inference_ledger()
@@ -223,3 +228,333 @@ async def test_repository_repair_consents_to_the_exact_own_server_body_and_targe
         egress_revision=configured.egress_revision + 1), expected_revision=configured.egress_revision)
     assert repository_repair_model(consented_route_digest=prepared["route_digest"]) is None
     assert server.requests == []
+
+
+# ── Mail reply draft ─────────────────────────────────────────────
+
+
+async def _own_server_mail_world(accounting_db, monkeypatch, key):
+    from src.work_board.dispatcher import WorkBoardDispatcher
+    from src.work_board.repository import WorkBoardRepository
+    from src.workflows.job_runtime import DurableJobRepository
+    from tests import test_mail_reply_vertical as mail
+    from tests.test_near_tee_vertical_journeys import MAIL_OUTPUT
+    monkeypatch.setattr(mail.vault_crypto, "_fernet", None)
+    sessions = accounting_db[2].accounting_sessions
+    await mail._seed(sessions, monkeypatch)
+    jobs = DurableJobRepository()
+    server = await own_server_text_slot(monkeypatch, jobs)
+    assert retirement.inactive_route_reason("strategist_agent") is None
+    server.answer = {"role": "assistant", "content": json.dumps(MAIL_OUTPUT)}
+    created = await mail.mail_api.create_reply_task(mail._request(mail._reply_body(key)))
+    assert created.status_code == 201, created.body
+    task_id = json.loads(created.body)["task_id"]
+
+    class SourceAdapter:
+        reads = 0
+
+        def __init__(self, _connection, *, contact_observer=None, **_kwargs):
+            self.contact_observer = contact_observer
+
+        async def get_message_full(self, _provider_message_id):
+            type(self).reads += 1
+            if self.contact_observer:
+                self.contact_observer()
+            return mail._body(type(self).reads)
+    monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", SourceAdapter)
+    dispatcher = WorkBoardDispatcher(repository=WorkBoardRepository(), jobs=jobs, session_provider=sessions,
+        runner_id="service:work-board")
+    return sessions, jobs, server, task_id, dispatcher
+
+
+def _strategist_rows(snapshot):
+    return [row for row in snapshot["operations"] if row["runtime_path"] == "strategist_agent"]
+
+
+@pytest.mark.asyncio
+async def test_mail_reply_reaches_own_server_and_settles_at_zero(accounting_db, monkeypatch, isolated_broker):
+    from src.db.models import WorkBoardStatus
+    from tests.test_near_tee_vertical_journeys import _task
+    sessions, jobs, server, task_id, dispatcher = await _own_server_mail_world(accounting_db, monkeypatch,
+        "reply-own-server")
+    receipt = await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    assert receipt["completed"] == 1 and task.status is WorkBoardStatus.done, (receipt, task.block_reason)
+    (sent,) = _posts(server)
+    assert sent.url.host == ADDRESS and sent.headers["host"] == f"{HOST}:{PORT}"
+    body = json.loads(sent.content)
+    assert body["model"] == MODEL and body["response_format"] == {"type": "json_object"}
+    assert "Draft a safe email reply" in body["messages"][0]["content"]
+    rows = _strategist_rows(await jobs.inference_accounting_snapshot())
+    assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "own_server.text"
+    assert rows[0]["actual_cost_microusd"] == 0
+    job = await jobs.get_job(rows[0]["job_id"])
+    assert job["job_kind"] == "mail_reply_draft" and job["status"] == "succeeded"
+    assert isolated_broker._active_operation_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "finish", "code"), [
+    ("error", "stop", "own_server_http_error"),
+    ("ok", "length", "own_server_output_truncated"),
+])
+async def test_mail_reply_own_server_failure_blocks_the_card_with_its_code(accounting_db, monkeypatch,
+        isolated_broker, mode, finish, code):
+    """A settled own-server failure closes the draft blocked under its own code
+    (zero cost, nothing adopted) instead of leaving it to reconciliation."""
+    from src.db.models import WorkBoardStatus
+    from tests.test_near_tee_vertical_journeys import _task
+    sessions, jobs, server, task_id, dispatcher = await _own_server_mail_world(accounting_db, monkeypatch,
+        f"reply-own-server-{finish}-{mode}")
+    server.mode = mode
+    if finish == "length":
+        real = server.handler
+
+        def truncated(request):
+            if request.method != "POST":
+                return real(request)
+            server.requests.append(request)
+            return _json({"id": "c3", "model": server.response_model, "choices": [{"index": 0,
+                "finish_reason": "length", "message": {"role": "assistant", "content": '{"subject": "Re: Archi'}}]})
+        server.handler = truncated
+    await dispatcher.run_pass()
+    task = await _task(sessions, task_id)
+    rows = _strategist_rows(await jobs.inference_accounting_snapshot())
+    assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["actual_cost_microusd"] == 0, rows
+    assert task.status is WorkBoardStatus.blocked and task.block_reason == code, (task.status, task.block_reason)
+    job = await jobs.get_job(rows[0]["job_id"])
+    assert job["status"] == "blocked" and job["failure_reason"] == code, job
+    assert "NEAR" not in json.dumps(job, default=str)
+    assert isolated_broker._active_operation_id is None
+
+
+# ── Research dossier children ────────────────────────────────────
+
+
+class ResearchOwnServer(OwnServer):
+    """The own server plus the one named public source behind its pin."""
+
+    def __init__(self):
+        super().__init__()
+        from tests.test_research_native_vertical import SOURCE_PIN
+        self.allowed = {ADDRESS, SOURCE_PIN}
+        self.source_reads: list[str] = []
+        self.sent_bodies: list[dict] = []
+
+    def handler(self, request):
+        from tests.test_research_native_vertical import SOURCE_FIXTURE, SOURCE_HOST, SOURCE_PATH, SOURCE_PIN
+        if request.url.host == SOURCE_PIN:
+            assert request.method == "GET" and request.url.path == SOURCE_PATH
+            assert request.headers["host"] == SOURCE_HOST
+            self.source_reads.append(str(request.url))
+            return httpx.Response(200, headers={"content-type": "text/plain;charset=utf-8"}, content=SOURCE_FIXTURE)
+        if request.method == "POST":
+            body = json.loads(request.content)
+            self.sent_bodies.append(body)
+            supplied = json.loads(body["messages"][1]["content"])
+            source = supplied["untrusted_quoted_sources"][0]
+            self.answer = {"role": "assistant", "content": json.dumps({"schema_version": 1,
+                "perspective": supplied["perspective_instruction"],
+                "claims": [{"text": "The selected public text establishes this attributed evidence.",
+                    "citations": [{key: source[key] for key in
+                        ("source_id", "first_line", "last_line", "span_sha256")}]}],
+                "uncertainty": ["Mechanical citation validation does not establish semantic truth."],
+                "contradictions": [], "no_learning": True})}
+        return super().handler(request)
+
+
+@pytest.mark.asyncio
+async def test_research_dossier_children_reach_own_server_with_the_stored_body(accounting_db, monkeypatch,
+        isolated_broker):
+    """Each child sends exactly its stored prompt body (the ``call.body != body``
+    gate in research_provider), settles at zero, and the dossier is adopted."""
+    from src.db.models import WorkBoardStatus, WorkBoardTask, WorkflowRunState
+    from src.security.trust_contract import canonical_digest
+    from src.work_board.dispatcher import WorkBoardDispatcher
+    from src.work_board.repository import WorkBoardRepository
+    from src.workflows.job_runtime import DurableJobRepository, _serialize
+    from src.workflows.research_native import checkpoint
+    from sqlmodel import select
+    from tests.test_near_tee_vertical_journeys import install_research_source
+    from tests.test_vertical_no_provider_journeys import _seed_research, _todo_capability_task
+    install_research_source(monkeypatch)
+    # The site policy's DNS check sees only the source's fixed public pin.
+    import socket
+    from tests.test_research_native_vertical import SOURCE_HOST, SOURCE_PIN
+    guarded = socket.getaddrinfo
+
+    def source_dns(host, *args, **kwargs):
+        if host == SOURCE_HOST:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (SOURCE_PIN, 443))]
+        return guarded(host, *args, **kwargs)
+    monkeypatch.setattr(socket, "getaddrinfo", source_dns)
+    sessions = accounting_db[2].accounting_sessions
+    _operator, owner = await operator_owner(monkeypatch, secret="own-server-research-auth")
+    jobs = DurableJobRepository()
+    server = await own_server_text_slot(monkeypatch, jobs, server=ResearchOwnServer())
+    assert retirement.inactive_route_reason("readonly_research_child") is None
+    goal_id, typed_input = await _seed_research(sessions, owner)
+    task_id = await _todo_capability_task(sessions, owner, capability="work.research-dossier.v1",
+        goal_id=goal_id, typed_input=typed_input, key="research-own-server")
+    dispatcher = WorkBoardDispatcher(repository=WorkBoardRepository(), jobs=jobs, session_provider=sessions,
+        runner_id="service:work-board")
+    receipt = await dispatcher.run_pass()
+    async with sessions() as db:
+        task = (await db.execute(select(WorkBoardTask).where(WorkBoardTask.task_id == task_id))).scalar_one()
+        runs = list((await db.execute(select(WorkflowRunState))).scalars())
+    assert server.source_reads, "the public source was read through its pin"
+    posts = _posts(server)
+    assert len(posts) == 2, (receipt, task.status, task.block_reason)
+    assert all(sent.url.host == ADDRESS and sent.headers["host"] == f"{HOST}:{PORT}" for sent in posts)
+    bodies = server.sent_bodies
+    assert all(body["model"] == MODEL and body["max_tokens"] == 1024 and "response_format" not in body
+        for body in bodies)
+    snapshot = await jobs.inference_accounting_snapshot()
+    rows = [row for row in snapshot["operations"] if row["runtime_path"] == "readonly_research_child"]
+    assert len(rows) == 2 and {row["state"] for row in rows} == {"settled"}, rows
+    assert all(row["profile_id"] == "own_server.text" and row["actual_cost_microusd"] == 0 for row in rows)
+    children = [run for run in runs if run.job_kind == "readonly_research_child"]
+    # Each stored prompt digest is the canonical digest of the exact body sent.
+    sent = {canonical_digest(body) for body in bodies}
+    ready = [checkpoint(_serialize(child), "research:prompt-ready") for child in children]
+    assert {item["payload_digest"] for item in ready} == sent and len(sent) == 2
+    assert {row["payload_digest"] for row in rows} == sent
+    assert [run.status for run in children] == ["succeeded", "succeeded"]
+    assert receipt.get("completed", 0) == 1 and task.status is WorkBoardStatus.done, (receipt, task.status)
+    assert isolated_broker._active_operation_id is None
+
+
+# ── Repository repair: one full generation through the runtime ───
+
+
+@pytest.mark.asyncio
+async def test_repository_repair_generation_sends_only_the_consented_own_server_body(async_db, tmp_path,
+        monkeypatch, isolated_broker):
+    """Consent → ``generate_proposal`` → ``FallbackLiteLLMModel.generate`` → the
+    own-server adapter: the one request sent is byte-for-byte the consented,
+    pinned body (its temperature and output bound, no stop sequence)."""
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import uuid
+    from src.auth.service import _principal
+    from src.db.models import RepoRepairEgressConsent
+    from src.execution.repo_sandbox import RootlessDockerRepoSandbox
+    from src.security.trust_contract import canonical_digest
+    from src.work_board.contracts import WorkBoardOwner
+    from src.workflows.job_runtime import DurableJobRepository
+    from src.workflows.repo_repair import (REPO_REPAIR_MAX_OUTPUT_TOKENS, RepoRepairInput, RepoRepairService,
+        single_shot_transport)
+    from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
+    from tests.test_repo_repair import _repair_input, _seed_canonical_repair
+    from tests.test_repo_repair_near_egress import _proposal
+    key = "own-server-exact"
+    workspace = tmp_path / "workspace"
+    (workspace / "repo" / "src").mkdir(parents=True)
+    (workspace / "repo" / "tests").mkdir()
+    (workspace / "repo" / "src" / "app.py").write_text("VALUE = 1\n")
+    (workspace / "repo" / "tests" / "test_app.py").write_text("def test_value():\n    assert True\n")
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(tmp_path / "deployment-lifecycle"))
+    prepare_lifecycle_directory(ProductionWorkspace(host_root=workspace))
+    server = await own_server_text_slot(monkeypatch, DurableJobRepository(), max_input_tokens=32768)
+    real = server.handler
+
+    def proposing(request):
+        if request.method == "POST":
+            server.answer = {"role": "assistant", "content": _proposal(json.loads(request.content))}
+        return real(request)
+    server.handler = proposing
+    now = datetime.now(timezone.utc)
+    sandbox = RootlessDockerRepoSandbox()
+    sandbox.preflight = lambda: SimpleNamespace(ok=True, status="verified", reason="",
+        as_receipt=lambda: {"ok": True, "status": "verified", "reason": "", "operator_visible": True})
+    service = RepoRepairService(sandbox=sandbox, secret_scanner=lambda value: value, session_factory=async_db,
+        workspace_dir=str(workspace), clock=lambda: now)
+    owner = WorkBoardOwner(principal_id="operator:root:" + uuid.uuid4().hex, session_id=f"session-{key}")
+    request = _repair_input()
+    async with async_db() as db:
+        await _seed_canonical_repair(db, workspace, request, owner=owner, task_id=f"task:{key}",
+            attempt_id=f"attempt:{key}", run_id=f"job:{key}", goal_id=f"goal:{key}", now=now)
+        packet = await service.inspect_and_prepare(request, owner=owner, work_board_task_id=f"task:{key}",
+            work_board_attempt_id=f"attempt:{key}", workflow_run_id=f"job:{key}", goal_id=f"goal:{key}",
+            goal_revision=1, db=db)
+        await db.commit()
+        consent = await service.grant_egress_consent(owner=owner, work_board_task_id=f"task:{key}",
+            work_board_attempt_id=f"attempt:{key}", workflow_run_id=f"job:{key}", packet=packet,
+            effective_profile_id="own_server.text", effective_upstream="own_server", request_key=f"request:{key}",
+            expires_at=now + timedelta(minutes=5), db=db)
+        await db.commit()
+    expected = single_shot_transport(service, packet, RepoRepairInput.model_validate(request))
+    assert expected["body"]["model"] == MODEL and expected["body"]["temperature"] == 0.2
+    # The repair asks for its output bound; the slot's own bound (1024) caps it.
+    assert REPO_REPAIR_MAX_OUTPUT_TOKENS > 1024 and expected["body"]["max_tokens"] == 1024
+    assert "stop" not in expected["body"]
+    async with async_db() as db:
+        row = await db.get(RepoRepairEgressConsent, consent.id)
+    assert row.serialized_request_sha256 == expected["body_digest"]
+    assert row.request_route_digest == expected["route_digest"]
+    assert (row.effective_profile_id, row.effective_upstream) == ("own_server.text", "own_server")
+    principal = replace(_principal(owner.session_id, owner.principal_id), job_id=f"job:{key}")
+    async with async_db() as db:
+        await service.generate_proposal(packet, request, owner=owner, principal=principal,
+            lease_owner="worker:repo-repair", fencing_token=1, consent=consent, db=db)
+    (sent,) = _posts(server)
+    assert sent.url.host == ADDRESS and sent.headers["host"] == f"{HOST}:{PORT}"
+    body = json.loads(sent.content)
+    assert body == expected["body"] and canonical_digest(body) == row.serialized_request_sha256
+    assert "x-no-aliasing" not in sent.headers
+    assert isolated_broker._active_operation_id is None
+
+
+# ── Work-board proposal (triage) ─────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_work_board_card_proposal_reaches_own_server_and_settles_at_zero(accounting_db, monkeypatch,
+        isolated_broker):
+    """The triage proposal path (``completion_with_fallback``) follows the text
+    slot to the own server: one request, settled at zero, advisory only."""
+    from sqlmodel import select
+    from src.db.models import WorkBoardProposal, WorkBoardStatus, WorkBoardTask
+    from src.work_board import triage as triage_service
+    from src.work_board.contracts import WorkBoardProposalRequest, WorkBoardTaskCreate
+    from src.work_board.repository import WorkBoardRepository
+    from src.workflows.job_runtime import DurableJobRepository
+    from tests.test_near_tee_vertical_journeys import specify_answer
+    from tests.test_work_board_m6_provider_free_journey import _goal
+    sessions = accounting_db[2].accounting_sessions
+    operator, owner = await operator_owner(monkeypatch, secret="own-server-proposal-auth")
+    jobs = DurableJobRepository()
+    server = await own_server_text_slot(monkeypatch, jobs)
+    assert retirement.inactive_route_reason("strategist_agent") is None
+    goal = _goal("goal-card-own-server", "Specify a card on the own server")
+    goal.owner_principal_id, goal.owner_session_id = owner.principal_id, owner.session_id
+    async with sessions() as db:
+        db.add(goal)
+    async with sessions() as db:
+        created = await WorkBoardRepository().create_task(db, owner, WorkBoardTaskCreate(
+            title="Card awaiting a specification", goal_id=goal.id, goal_revision=1,
+            status=WorkBoardStatus.triage, idempotency_key="card-own-server"))
+        task = created.task
+    server.answer = {"role": "assistant", "content": json.dumps(specify_answer())}
+    request = WorkBoardProposalRequest(expected_revision=task.task_revision, idempotency_key="own-server-specify")
+    result = await triage_service.create_proposal(owner, task.task_id, kind="specify", request=request,
+        operator=operator)
+    assert result["status"] == "proposed", result
+    assert result["proposed_tasks"][0]["title"] == "Specified operator task"
+    (sent,) = _posts(server)
+    assert sent.url.host == ADDRESS and sent.headers["host"] == f"{HOST}:{PORT}"
+    body = json.loads(sent.content)
+    assert body["model"] == MODEL and body["max_tokens"] == 1024
+    assert "Seraph work-board proposal" in body["messages"][0]["content"]
+    snapshot = await jobs.inference_accounting_snapshot()
+    rows = _strategist_rows(snapshot)
+    assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "own_server.text"
+    assert rows[0]["actual_cost_microusd"] == 0 and snapshot["unpriced_requests"] == 0
+    async with sessions() as db:
+        proposal = (await db.execute(select(WorkBoardProposal))).scalar_one()
+        cards = list((await db.execute(select(WorkBoardTask))).scalars())
+    assert proposal.status == "proposed" and rows[0]["job_id"] == proposal.admission_job_id
+    assert [(card.task_id, card.status) for card in cards] == [(task.task_id, WorkBoardStatus.triage)]
+    assert isolated_broker._active_operation_id is None

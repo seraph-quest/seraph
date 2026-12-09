@@ -133,7 +133,7 @@ async def prepare_prompt(jobs, *, child_id, owner, fence, sources):
         except NearTeeDenied as denied:
             raise PermissionError("research fixed route denied: " + denied.code) from denied
         if call.body != body:
-            raise ValueError("research NEAR TEE request body differs from the stored prompt")
+            raise ValueError("research text-slot request body differs from the stored prompt")
     else:
         decision, _proofs = await _governed_preflight_target_async(target, context)
         if decision is None or not decision.allowed:
@@ -405,7 +405,7 @@ async def execute_discovery_request(jobs, *, job_id, owner, fence, slot, instruc
         except NearTeeDenied as denied:
             raise PermissionError("programme fixed route denied: " + denied.code) from denied
         if near_call.body != body:
-            raise ValueError("programme NEAR TEE request body differs from the staged prompt")
+            raise ValueError("programme text-slot request body differs from the staged prompt")
         context, decision, proofs = near_call.context, near_call.decision, near_call.proof_hashes
     else:
         decision, proofs = await _governed_preflight_target_async(target, context)

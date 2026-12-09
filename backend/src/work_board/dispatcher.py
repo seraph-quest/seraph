@@ -1498,14 +1498,26 @@ def holds_goal_slot(task: WorkBoardTask, attempt: WorkBoardAttempt | None) -> bo
     )
 
 
+# The model answer was settled (NEAR billing, or zero on the operator's own
+# server) and not used.
+_NOT_ADOPTED_SUMMARY = "Model answer not adopted; its request was settled"
+
+
 def _near_known_cost_failure(exc: BaseException) -> str | None:
-    """The NEAR TEE code of a completed provider failure in ``exc``'s chain."""
+    """The slot code of a settled provider failure in ``exc``'s chain.
+
+    A NEAR TEE known-cost failure (settled from NEAR billing) or an
+    own-server failure (ADR-040, settled at zero cost). Precontact denials
+    are not settled failures and keep their own handling.
+    """
     from src.model_fabric.near_tee import NearTeeError
+    from src.model_fabric.near_tee_vertical import near_tee_failure_code
+    from src.model_fabric.own_server_endpoint import OwnServerError
     seen = 0
     current: BaseException | None = exc
     while current is not None and seen < 4:
-        if isinstance(current, NearTeeError):
-            return current.code
+        if isinstance(current, (NearTeeError, OwnServerError)):
+            return near_tee_failure_code(current)
         current = current.__cause__ or current.__context__
         seen += 1
     return None
@@ -2964,7 +2976,7 @@ class WorkBoardDispatcher:
                 job_id, "blocked", owner=self.runner_id, fencing_token=int(lease.get("fencing_token") or 0),
                 expected_state="running", expected_revision=int((current or {}).get("revision") or 0), reason=code,
                 result={"memory_status": "no_learning"},
-                result_summary="NEAR TEE answer not adopted; its cost settled from NEAR billing")
+                result_summary=_NOT_ADOPTED_SUMMARY)
             result = {"job_id": job_id, "status": "blocked", "reason_code": code, "memory_status": "no_learning"}
         latest = await self.jobs.get_job(job_id)
         await self._validate_procedure_child_binding(binding, projection=latest if isinstance(latest, Mapping) else None)
@@ -7036,7 +7048,7 @@ class WorkBoardDispatcher:
                                 expected_revision=int(current_projection.get("revision") or 0),
                                 reason=near_known_cost or _safe_error_code(exc),
                                 result={"memory_status": "no_learning"},
-                                result_summary=("NEAR TEE answer not adopted; its cost settled from NEAR billing"
+                                result_summary=(_NOT_ADOPTED_SUMMARY
                                     if near_known_cost else "Mail reply authority changed before draft publication"),
                             )
                     except Exception:

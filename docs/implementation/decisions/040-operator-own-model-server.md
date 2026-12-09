@@ -326,9 +326,14 @@ enforcement coverage record) are updated in the same change.
 - The Work verticals (planning, Work Board proposals, Mail, Calendar,
   research, guardian opportunities) and repository repair reach the text slot
   through the shared vertical helper, which picks the NEAR TEE or own-server
-  adapter by the slot's provider. Repository repair consents to the exact
-  own-server body and target (base URL and slot profile), and its code-egress
-  consent names the own server and its host.
+  adapter by the slot's provider. Tests against the fake own server cover
+  planning, Work Board proposals, Mail drafts (including a failure, which
+  blocks the card under its `own_server_*` code), research children and one
+  full repository-repair generation; Calendar meeting prep and guardian
+  opportunities share the same helper and failure handling but have no
+  own-server journey test yet. Repository repair consents to the exact
+  own-server body and target (base URL and slot profile), sends exactly that
+  body, and its code-egress consent names the own server and its host.
 - A saved key belongs to the scheme, host and port it was entered for; a save
   that changes any of them without a new key drops the stored key.
 - Own-server receipts use the cost kind `no_charge` (zero, with the pricing

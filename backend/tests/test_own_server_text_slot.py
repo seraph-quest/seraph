@@ -720,15 +720,24 @@ async def test_resolver_failure_and_deadline_before_contact(monkeypatch):
     with pytest.raises(OwnServerError) as late:
         await own_server_endpoint.confirm_pinned_addresses(base, (ADDRESS,), deadline=get_clock().time() - 1)
     assert late.value.code == "own_server_deadline_insufficient"
-    # A lookup still running at the deadline is cut there, not waited for.
-    stalled = asyncio.Event()
+    # A lookup still running at the deadline is cut there: the lookup is
+    # bounded by the time left, and its timeout is the stable code.
+    bounds: list[float] = []
 
-    async def hanging(_host, _port):
-        await stalled.wait()
-    monkeypatch.setattr(own_server_endpoint, "system_resolver", hanging)
+    async def never(_host, _port):
+        raise AssertionError("the bounded lookup is not awaited past its deadline")
+
+    async def expired_wait(awaitable, timeout):
+        bounds.append(timeout)
+        awaitable.close()
+        raise asyncio.TimeoutError()
+    monkeypatch.setattr(own_server_endpoint, "system_resolver", never)
+    monkeypatch.setattr(own_server_endpoint, "_wait_for", expired_wait)
+    deadline = get_clock().time() + 5
     with pytest.raises(OwnServerError) as cut:
-        await own_server_endpoint.resolve_addresses(base, deadline=get_clock().time() + 0.05)
+        await own_server_endpoint.resolve_addresses(base, deadline=deadline)
     assert cut.value.code == "own_server_deadline_insufficient"
+    assert len(bounds) == 1 and 0 < bounds[0] <= 5
 
 
 @pytest.mark.asyncio

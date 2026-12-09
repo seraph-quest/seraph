@@ -4221,8 +4221,9 @@ While the text slot is on your own server, chat, reports and the Work
 verticals (planning, Work Board proposals, Mail and Calendar drafts,
 research, guardian opportunities) use it, and repository repair asks you to
 allow sending the source to your own server at `<host>`. A chat that cannot
-reach the server says so with the host and opens Settings → Model. Every
-call is recorded at no charge.
+reach the server says so with the host and opens Settings → Model. A Mail
+or Calendar draft whose request to your server fails is blocked with that
+reason, and nothing is adopted. Every call is recorded at no charge.
 
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 

@@ -66,9 +66,9 @@ transition) each open socket is closed with the same 1013
 at once (its pending read is woken), a socket running a chat turn after that
 turn sent its final frame. The endpoint sees an ordinary
 ``websocket.disconnect`` and runs its own disconnect path; frames it sends
-after the close have no recipient and are not written. A Cordis child lost
-without a refresh is noticed at the socket's next client message (that
-message is refused by the close, never processed): there is no timer.
+after the close have no recipient and are not written. A lost plugin tree or
+Cordis session stops the worker (#1211), so its sockets close with the process:
+there is no timer.
 
 **A live owner transition drains its domain first (#1353).**
 ``InterfaceGate.transition`` closes admission (new requests answer the typed

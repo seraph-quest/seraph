@@ -1789,8 +1789,15 @@ running plugin tree proves its plugin (`cutover.PROOF_GATED_DOMAINS`, like the
 does not compose the plugin (`headless`), the domain stays on the legacy owner. The
 interfaces used to be operator-only, because a crashed Cordis child could close the
 cockpit while the worker kept running (review B1 on #1351). The tree now runs in the
-supervisor, and a worker whose admitted Cordis session is lost or fenced stops with
-exit 77, so the whole tree restarts instead of serving a blocked cockpit.
+supervisor, and a worker whose Cordis session is lost or fenced, or whose channel to
+the tree had to close, stops with exit 77, so the whole tree restarts.
+A boot that ends blocked is different: its session ended in order (a provider report
+or activation failed, a required plugin was not ready, the Node or package check
+failed), so the worker keeps serving rather than restarting in a loop. Management,
+settings and the repair routes stay up. An interface already cut over to Cordis
+answers `cordis_boot_proof_missing` until a start proves the tree again, or until the
+operator rolls it back with `POST /api/runtime/composition/domains/{domain}/owner`
+(`target: legacy`; WebSocket, then HTTP, then settings).
 The capability seams and the observer and channel adapters follow the same rule.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
@@ -1999,7 +2006,7 @@ whole process tree and that group.
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
 | The supervisor is killed (and with it the plugin tree) | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
 | The plugin tree fails (a protocol error, a failed cleanup or a plugin crash) | the tree closes its channel at once. The worker sees that and exits 77, or the supervisor tells it by parent loss first; either way the worker shuts down in order and the supervisor exits 76 (`plugin_tree_lost`) |
-| The worker loses or fences its Cordis session (the channel ends, a frame is wrong, a call runs past its deadline), or has to close the channel because a session's shutdown could not be confirmed, admitted or not | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor exits 76; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its Cordis session gone |
+| The worker loses or fences its Cordis session (the channel ends, a frame is wrong, a call runs past its deadline), or has to close the channel because a session's shutdown could not be confirmed, admitted or not | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor exits 76; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its session lost; a boot that ends blocked is not a lost session (see Proof-gated cutover) |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
 | The launch record is unusable | exit 67 |

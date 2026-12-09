@@ -189,6 +189,24 @@ async def test_a_boot_that_loses_its_tree_before_admission_stops_the_worker(tree
         await _stop(host)
 
 
+async def test_a_channel_that_cannot_attach_stops_the_worker(tree):
+    """Second review of #1211 PR B: a channel closed for good (here before it ever attached) blocks every
+    later boot, so the worker is told to stop instead of serving without a tree."""
+    channel = tree.channel()
+    channel.close()
+    host = CordisHost(node_path=_node(), channel=channel)
+    lost = []
+    host.on_session_lost = lost.append
+    try:
+        assert not await host.start()
+        assert (host.state, host.reason) == ("blocked", "cordis_channel_unavailable")
+        assert lost == ["plugin_tree_channel_closed"]
+    finally:
+        # The channel never took the descriptors over.
+        os.close(tree.from_tree)
+        os.close(tree.to_tree)
+
+
 async def test_a_deferred_boot_restarts_on_the_same_channel(tree):
     """#1344 on the supervisor's channel: the deferred boot ends its session in order, and the restart is a
     new hello on the same tree."""

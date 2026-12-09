@@ -135,16 +135,18 @@ class InheritedChannel:
             raise TreeChannelUnavailable("cordis_channel_unavailable")
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=READ_LIMIT)
-        self._read_transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader),
-                                                               os.fdopen(self.read_fd, "rb", 0))
         try:
+            self._read_transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader),
+                                                                   os.fdopen(self.read_fd, "rb", 0))
             transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin,
                                                                 os.fdopen(self.write_fd, "wb", 0))
         except BaseException:
-            # The read side owns its descriptor now: close it, and never attach again.
+            # A descriptor may already belong to a closed file object, and its number may be reused: never
+            # attach again.
             self.closed = True
-            self._read_transport.close()
-            self._read_transport = None
+            if self._read_transport is not None:
+                self._read_transport.close()
+                self._read_transport = None
             raise
         self.reader, self.writer = reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 

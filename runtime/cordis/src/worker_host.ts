@@ -21,11 +21,11 @@ export const WORKER_BOOTSTRAP = "import runpy,sys\nsys.path.insert(0,sys.argv[1]
 export const LAUNCH_FD = 3;
 /** The plugin tree's channel, as the worker sees it: it reads frames on the first and writes them on the second. */
 export const TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 });
-/** Exits of the managed entry itself; every other code is the worker's own (worker_entry.EXIT_CODES). */
 /** worker_entry.EXIT_CODES.parent_lost: how a worker that was abandoned stops. */
 const PARENT_LOST = 71;
 /** worker_entry.EXIT_CODES.plugin_tree_lost: the worker saw its session on the tree channel lost or fenced. */
 const WORKER_TREE_LOST = 77;
+/** Exits of the managed entry itself; every other code is the worker's own (worker_entry.EXIT_CODES). */
 export const EXIT = Object.freeze({ stopped: 0, refused: 64, protocol: 65, spawnFailed: 70, workerLost: 71, treeLost: 76 });
 
 export interface WorkerSpec { interpreter: string; backendRoot: string; }

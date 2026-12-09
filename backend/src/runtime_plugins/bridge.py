@@ -423,6 +423,10 @@ class CordisHost:
         except TreeChannelUnavailable as exc:
             self.state, self.reason = "blocked", str(exc) or "cordis_channel_unavailable"
             await self._stop_owned(preserve_blocked=True)
+            channel = self.channel if self.channel is not None else inherited_channel()
+            if getattr(channel, "closed", False) and self.on_session_lost is not None:
+                # The supervisor's channel is gone for good (#1211): the worker stops, as for a lost session.
+                self.on_session_lost("plugin_tree_channel_closed")
             return False
         except (OSError, ProtocolError, asyncio.TimeoutError):
             self.state, self.reason = "blocked", self.reason or "child_failed"

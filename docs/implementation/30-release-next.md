@@ -50,8 +50,8 @@ rest of its changes.
   Node process. Commands are unchanged. The supervisor's environment is still only
   `LANG` and `TZ`, but it now holds the plugins' in-memory call data while a call
   runs, as the old child did. If the plugin tree fails, or the backend loses its
-  Cordis session, the backend stops in order (exit 76 or 77) instead of serving with
-  Cordis blocked; systemd or you start it again. Plugin code that blocks also delays
+  Cordis session, the backend stops in order (exit 76 or 77) and systemd or you start
+  it again. Plugin code that blocks also delays
   the supervisor's own stop handling until then.
 - **The interfaces, adapters and capability seams move to Cordis at boot**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Settings, HTTP,
@@ -61,7 +61,10 @@ rest of its changes.
   Without that proof, or with a profile that does not compose the plugin
   (`headless`), a domain stays on its Python owner. Its owner row gets a higher
   epoch, so a durable job that is Unknown and bound to the old epoch stays Unknown
-  and is never replayed.
+  and is never replayed. If a later start ends with Cordis blocked (for example a
+  provider report fails), the backend keeps serving settings and repair, but the
+  cut-over cockpit API answers `cordis_boot_proof_missing` until a start proves the
+  tree again or you roll the interfaces back to the legacy owner.
 
 ### Details
 

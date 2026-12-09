@@ -124,7 +124,7 @@ EXIT_CODES: Mapping[str, int] = MappingProxyType({
     "workspace_owner_busy": 73,       # another process holds the workspace owner lock
     "workspace_lock_unavailable": 74,  # the lock path is unsafe, unavailable or the root moved
     "hangup": 75,                     # an unrequested SIGHUP that is not PDEATHSIG; orderly, but worker loss
-    "plugin_tree_lost": 77,           # serving mode: the admitted Cordis session on the supervisor's tree was lost (#1211); orderly
+    "plugin_tree_lost": 77,           # serving mode: the Cordis session on the supervisor's tree was lost, or its channel closed (#1211); orderly
     "mandatory_provider_failed": 78,  # state, authority, audit, tasks or vault failed to activate
 })
 EXIT_EVENT = "seraph_worker_exit"

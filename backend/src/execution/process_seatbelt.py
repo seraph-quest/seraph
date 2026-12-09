@@ -702,9 +702,14 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
         "(allow signal (target same-sandbox))",
         "(deny process-info*)",
         "(allow process-info* (target self))",
-        # fsgetpath turns any inode number into its host path and openbyid_np
-        # opens by id: both would bypass the path rules (names of every file).
-        "(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np))",
+        # fsgetpath turns any inode number into its host path, openbyid_np
+        # opens by id, and getattrlist(at) asked for ATTR_CMN_FULLPATH alone is
+        # not checked against the path rules (through /.vol it names any
+        # inode): all would bypass the path rules. fgetattrlist and
+        # getattrlistbulk stay: they need an open descriptor, already checked.
+        # gethostuuid returns the hardware UUID.
+        ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_getattrlist "
+         "SYS_getattrlistat SYS_gethostuuid))"),
         # The IORegistry holds the serial number, hardware UUID and device tree.
         "(deny iokit-get-properties)",
         "(allow sysctl-read " + " ".join([*(f'(sysctl-name "{name}")' for name in SYSCTL_NAMES),

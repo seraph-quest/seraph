@@ -686,7 +686,7 @@ def test_posture_names_seatbelt_and_its_approval_says_there_is_no_network(worksp
     for note in (process_isolation.SEATBELT_MEMORY_NOTE, process_isolation.SEATBELT_NETWORK_NOTE,
                  process_isolation.SEATBELT_NOT_VISIBLE_NOTE):
         assert note in notes
-    assert "test whether a name exists" in process_isolation.SEATBELT_NOT_VISIBLE_NOTE
+    assert "test whether a path" in process_isolation.SEATBELT_NOT_VISIBLE_NOTE
 
 
 def test_a_posture_change_between_approval_and_launch_is_blocked(workspace, monkeypatch):
@@ -863,7 +863,8 @@ def test_host_paths_cannot_be_named_by_inode(workspace, tmp_path):
     worker.mkdir()
     args = (str(metadata.st_ino), str(metadata.st_dev))
     assert _raw_sandbox(workspace, worker, _FSGETPATH, args=args) == errno.EPERM
-    rule = "(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np))\n"
+    rule = ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_getattrlist "
+            "SYS_getattrlistat SYS_gethostuuid))\n")
     leaked = _raw_sandbox(workspace, worker, _FSGETPATH, args=args, edit=lambda text: text.replace(rule, ""))
     assert leaked == os.path.realpath(secret)
 
@@ -904,3 +905,61 @@ def test_usr_local_is_not_visible_and_level_entries_keep_their_flags(workspace):
     assert observed["usr_local"] == ("ENOENT" if os.path.isdir("/usr/local") else observed["usr_local"])
     assert observed["usr_local"] != "ok" and observed["chflags"] == "EROFS"
     assert not (os.stat(workspace / "notes").st_flags & 0x8000)  # UF_HIDDEN not set
+
+
+_FULLPATH = """
+import ctypes, json, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+class AttrList(ctypes.Structure):
+    _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_ushort), ("commonattr", ctypes.c_uint),
+                ("volattr", ctypes.c_uint), ("dirattr", ctypes.c_uint), ("fileattr", ctypes.c_uint),
+                ("forkattr", ctypes.c_uint)]
+request = AttrList(5, 0, 0x08000000)  # ATTR_BIT_MAP_COUNT, ATTR_CMN_FULLPATH
+buffer = ctypes.create_string_buffer(2048)
+def full_path(path):
+    if libc.getattrlist(os.fsencode(path), ctypes.byref(request), buffer, 2048, 0) != 0:
+        return ctypes.get_errno()
+    offset, _length = ctypes.c_int32.from_buffer(buffer, 4).value, 0
+    return ctypes.string_at(ctypes.addressof(buffer) + 4 + offset).decode()
+uuid = (ctypes.c_ubyte * 16)()
+timeout = (ctypes.c_long * 2)(0, 0)
+print(json.dumps({"volfs": full_path(sys.argv[1]), "direct": full_path(sys.argv[2]),
+                  "hostuuid": "read" if libc.gethostuuid(uuid, timeout) == 0 else ctypes.get_errno()}))
+"""
+
+
+def test_getattrlist_fullpath_and_the_host_uuid_are_refused(workspace, tmp_path):
+    """Re-review: getattrlist(ATTR_CMN_FULLPATH) on /.vol named any inode, and gethostuuid gave the hardware
+    UUID. Control: without the syscall rule both leak."""
+    secret = tmp_path / "host" / "secret.txt"
+    secret.parent.mkdir()
+    secret.write_text("s3cret")
+    metadata = secret.stat()
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    args = (f"/.vol/{metadata.st_dev}/{metadata.st_ino}", str(secret))
+    assert _raw_sandbox(workspace, worker, _FULLPATH, args=args) == {
+        "volfs": errno.EPERM, "direct": errno.EPERM, "hostuuid": errno.EPERM}
+    rule = ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_getattrlist "
+            "SYS_getattrlistat SYS_gethostuuid))\n")
+    leaked = _raw_sandbox(workspace, worker, _FULLPATH, args=args, edit=lambda text: text.replace(rule, ""))
+    assert leaked["volfs"] == os.path.realpath(secret) and leaked["hostuuid"] == "read"
+
+
+def test_git_works_in_a_real_repository(workspace):
+    """getattrlist is denied: git (status, add, commit, log) must still work in a real repository."""
+    result = _python(workspace, """
+        import json, os, subprocess
+        os.chdir("notes")
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_NOSYSTEM": "1",
+               "HOME": os.environ["TMPDIR"]}
+        def git(*args):
+            completed = subprocess.run(["git", *args], capture_output=True, text=True, env=env)
+            return completed.returncode, completed.stderr[-200:]
+        steps = [git("init", "-q"), git("add", "a.txt"), git("commit", "-qm", "first"), git("status", "--short"),
+                 git("log", "--oneline"), git("rev-parse", "--show-toplevel")]
+        print(json.dumps({"codes": [code for code, _ in steps], "errors": [err for _, err in steps]}))
+    """)
+    observed = json.loads(result["stdout"])
+    assert observed["codes"] == [0, 0, 0, 0, 0, 0], (observed, result["stderr"])

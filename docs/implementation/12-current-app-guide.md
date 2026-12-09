@@ -2642,11 +2642,13 @@ folder is the planned follow-up.
   `/sbin`, `/etc`), the command runtime and its own worker folder. A runtime installed under your home folder is
   never granted as a whole folder: only the tool's own files, its libraries
   and the paths the runtime rules name. Everything else fails as if it did
-  not exist (`ENOENT`). The folders above allowed paths (such as
-  `/Users/<you>`) answer `stat`, and because Seatbelt checks where a lookup
-  ends, a command can test whether a name exists beneath them (for example
-  `~/.ssh/..`), but it cannot read, list or open it. Naming a file by its
-  inode (`fsgetpath`, `openbyid_np`) is refused. There is no `/tmp`:
+  not exist (`ENOENT`) when read, listed, opened or `stat`ed. It can still
+  test whether any host path it guesses exists, at any depth (`access`
+  with `F_OK` and `statvfs` answer for hidden paths, and the folders above
+  allowed paths answer `stat`), but it cannot read or list it. Naming a
+  file by its inode or asking the system for a file's full path
+  (`fsgetpath`, `openbyid_np`, `getattrlist`) is refused, and so is the
+  hardware UUID (`gethostuuid`). There is no `/tmp`:
   `$TMPDIR` is the worker folder.
 - **Workspace and runtime names created during a run.** Seatbelt checks
   paths live, so every protected name has its rule from the launch, present
@@ -2659,7 +2661,7 @@ folder is the planned follow-up.
   session and group IDs and priority (`getsid`, `getpgid`, `getpriority`),
   but nothing else about it. Only an allow-list of `sysctl` names (OS
   version, CPU and memory facts) can be read, and the IORegistry (serial
-  number, hardware UUID, device tree) cannot. It can signal only processes
+  number, hardware UUID) cannot; device class names are visible. It can signal only processes
   of its own sandbox and cannot start a nested sandbox.
 - **Network: none.** Every IP bind, listen and connect fails with `EPERM`,
   loopback included, so commands cannot reach Seraph's API, other services
@@ -2687,8 +2689,8 @@ folder is the planned follow-up.
   - no IP network and no `start_process` (above);
   - no memory limit (macOS refuses address-space limits); CPU time and file
     size limits apply;
-  - `ls /` lists the top-level names, and names beneath the folders above
-    allowed paths can be tested for existence, though not read;
+  - `ls /` lists the top-level names, the mount points can be listed, and
+    any host path can be tested for existence, though not read or listed;
   - `/System/Volumes` lists its volumes' top-level names; paths through it
     resolve to the same rules (a host file is still absent, a DENIED file
     still `EACCES`);

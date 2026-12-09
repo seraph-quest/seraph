@@ -172,7 +172,7 @@ Proof and limits:
 runs under a Seatbelt (`sandbox-exec`) profile behind the same posture
 contract: the same DENIED, READ_ONLY and read-only-level rules with the same
 errors, host files outside the workspace and runtime unreadable (`ENOENT`;
-names beneath the folders above allowed paths can be tested for existence),
+any host path can still be tested for existence),
 no process listing or reading other processes' arguments, no IP network at
 all (every bind and connect `EPERM`; Unix sockets in the workspace or worker
 folder only), and teardown that finds double-forked `setsid` children by a

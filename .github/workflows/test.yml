@@ -60,7 +60,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        # About 16 minutes of tests per shard on a median hosted runner, so one
+        # nearly twice as slow still ends inside the 40-minute step limit.
+        # Keep --shard-count below equal to this list's length.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     defaults:
       run:
         working-directory: backend
@@ -74,14 +77,14 @@ jobs:
         uses: ./.github/actions/backend-test-env
 
       - name: List backend shard
-        run: uv run python scripts/backend_test_shards.py --shard-count 10 --shard-index ${{ matrix.shard }}
+        run: uv run python scripts/backend_test_shards.py --shard-count 16 --shard-index ${{ matrix.shard }}
 
       - name: Run ordinary backend tests (cancelled eval harness excluded)
         id: shard
         env:
           OPENROUTER_API_KEY: test-key
         timeout-minutes: 40
-        run: uv run python scripts/run_backend_test_shard.py --shard-count 10 --shard-index ${{ matrix.shard }} --file-timeout-seconds 900 --exclude-cancelled-eval-harness --keep-going --quarantine exclude --junit-dir test-results/junit
+        run: uv run python scripts/run_backend_test_shard.py --shard-count 16 --shard-index ${{ matrix.shard }} --file-timeout-seconds 900 --exclude-cancelled-eval-harness --keep-going --quarantine exclude --junit-dir test-results/junit
 
       - name: Upload JUnit report
         # Whenever the shard step ran, pass or fail; not after a setup failure.

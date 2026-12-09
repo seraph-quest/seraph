@@ -12,6 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import paired_edge
 from paired_edge import DurableEdgeSpool, PairedEdgeTransport, validate_edge_origin
 
 
@@ -114,9 +115,11 @@ async def _retryable_response_and_blocklist(tmp_path):
     await transport.close()
 
 
-def test_spool_bounds_dedupe_and_retry_backoff_are_durable(tmp_path):
+def test_spool_bounds_dedupe_and_retry_backoff_are_durable(tmp_path, monkeypatch):
     path = tmp_path / "spool.json"
     now = datetime(2026, 9, 11, tzinfo=timezone.utc)
+    # A restarted spool prunes by age on load, where no ``now`` can be passed.
+    monkeypatch.setattr(paired_edge, "_utc_now", lambda: now)
     spool = DurableEdgeSpool(path, max_count=1, max_bytes=5, backoff_seconds=2)
     assert spool.enqueue({"content": "a"}, request_id="r1", sequence=1, content_size=1, now=now)
     assert not spool.enqueue({"content": "a"}, request_id="r1", sequence=1, content_size=1, now=now)

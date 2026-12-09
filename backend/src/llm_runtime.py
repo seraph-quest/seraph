@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 from dataclasses import dataclass, replace
 import hashlib
@@ -35,6 +34,7 @@ from smolagents.models import (
 from config.settings import settings
 from src.agent.prompt_compaction import compact_messages_for_local_runtime
 from src.utils.clock import get_clock
+from src.utils.http_body import closing_body
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.audit.repository import audit_repository
@@ -1755,7 +1755,7 @@ async def _governed_bounded_chat_transfer(
                         raise RuntimeError(f"{envelope}_response_envelope_exceeded")
                 content = bytearray()
                 # Closed on every exit (the bound raises mid-stream), not by the collector.
-                async with contextlib.aclosing(incoming.aiter_raw(chunk_size=8192)) as chunks:
+                async with closing_body(incoming.aiter_raw(chunk_size=8192)) as chunks:
                     async for chunk in chunks:
                         if len(content) + len(chunk) > response_limit:
                             raise RuntimeError(f"{envelope}_response_envelope_exceeded")
@@ -5340,7 +5340,7 @@ async def stream_completion_with_fallback(
                 response.raise_for_status()
                 # Closed here, not by the collector: breaking at [DONE] would
                 # otherwise leave the line iterator for a GC-time aclose task.
-                async with contextlib.aclosing(response.aiter_lines()) as lines:
+                async with closing_body(response.aiter_lines()) as lines:
                     async for line in lines:
                         if not line.startswith("data:"):
                             continue

@@ -32,6 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         lane: ${{ fromJSON(github.event.inputs.lanes || '["random-order","single-process","single-process-reversed","timezone"]') }}
+        # Fewer, larger shards than test.yml: one process sees more files
+        # together, and the 70-minute lane step has the room.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     defaults:
       run:

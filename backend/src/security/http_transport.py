@@ -7,7 +7,6 @@ while retaining the original hostname for Host and TLS SNI.
 
 from __future__ import annotations
 
-import contextlib
 import asyncio
 import ipaddress
 import json
@@ -21,6 +20,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping
 import httpx
 
 from src.utils.clock import get_clock
+from src.utils.http_body import closing_body
 
 
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -462,7 +462,7 @@ async def _request_pinned_https(
                         )
                     content = bytearray()
                     # Closed on every exit (a bound raises mid-stream), not by the collector.
-                    async with contextlib.aclosing(response.aiter_bytes()) as chunks:
+                    async with closing_body(response.aiter_bytes()) as chunks:
                         async for chunk in chunks:
                             if handoff_check is not None:
                                 await handoff_check()

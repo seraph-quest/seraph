@@ -407,7 +407,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "browser/downloads.py",
-        636,
+        638,
         "OwnedDownloadTransport._fetch",
         "client.stream",
         "non_model_transport",

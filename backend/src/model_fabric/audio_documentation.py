@@ -6,7 +6,6 @@ as execution authority. This is an explicit source-completeness boundary.
 """
 from __future__ import annotations
 
-import contextlib
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -29,6 +28,7 @@ from config.settings import settings
 from src.db.models import (OperatorSession, ModelAudioDocumentationAttestationRecord as Bundle,
     ModelAudioDocumentationSourceRecord as Source)
 from src.workspace.state_registry import canonical_workspace_root
+from src.utils.http_body import closing_body
 
 SHA = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 MISSING_FACTS = ('exact_codec_container_media_type', 'audio_context_rounding_and_template',
@@ -302,7 +302,7 @@ async def metadata_get(url, credential, maximum):
                     raise DocumentationError('audio_metadata_response_oversized')
                 raw = bytearray()
                 # Closed on every exit (a bound raises mid-stream), not by the collector.
-                async with contextlib.aclosing(response.aiter_raw()) as chunks:
+                async with closing_body(response.aiter_raw()) as chunks:
                     async for chunk in chunks:
                         if len(raw)+len(chunk)>maximum:
                             raise DocumentationError('audio_metadata_response_oversized')

@@ -14,7 +14,6 @@ callers keep those inside their admitted broker lease.
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable
 import json
 from typing import Any
@@ -22,6 +21,7 @@ from typing import Any
 import httpx
 
 from src.utils.clock import get_clock
+from src.utils.http_body import close_body, closing_body
 
 
 NEAR_API_BASE = "https://cloud-api.near.ai/v1"
@@ -104,7 +104,7 @@ async def read_near_response(
                     raise error(prefix + "_http_error")
                 raw = bytearray()
                 # Closed on every exit (a bound raises mid-stream), not by the collector.
-                async with contextlib.aclosing(response.aiter_raw()) as chunks:
+                async with closing_body(response.aiter_raw()) as chunks:
                     async for chunk in chunks:
                         if len(raw) + len(chunk) > cap:
                             raise error(prefix + "_response_too_large")
@@ -218,7 +218,7 @@ async def stream_near_events(
         try:
             # Closed on every exit, not by the collector (#1223).
             if iterator is not None:
-                await iterator.aclose()
+                await close_body(iterator)
         finally:
             await response.aclose()
 

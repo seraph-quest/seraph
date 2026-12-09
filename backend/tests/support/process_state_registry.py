@@ -41,6 +41,9 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.connectors.credentials:_REFRESH_LOCKS": Entry("container", RESTORE),
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),
     "src.db.engine:_MAINTENANCE_CONTROL_OPEN": Entry("container", RESTORE),
+    "src.db.engine:_tasks_holding_write": Entry("container", Shared(
+        "keyed weakly by the asyncio task holding an open write transaction; an entry ends with that "
+        "transaction's commit, rollback or checkin, or with its task, so no test sees another test's entry")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS": Entry("container", RESTORE),
     "src.execution.process_isolation:_cache": Entry("container", Shared(
         "#1103 probe posture keyed by the bwrap digest, runtime identity and hidden paths; a test that needs "

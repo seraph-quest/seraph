@@ -259,3 +259,24 @@ export function cardButton(card: CardState, details: CardDetails, onRetry: () =>
   if (details.open) return null;
   return <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.reveal)}>{card.action}</button>;
 }
+
+/**
+ * One old tab's content inside a merged tab (#1280 PR 2). The anchor keeps the
+ * old deep link working; the heading is added only where the moved panel does
+ * not already carry the old tab's name. A deep link to the anchor opens the
+ * Details of the cards inside.
+ */
+export function SettingsGroup({ anchor, title, children }: { anchor: string; title?: string; children: ReactNode }) {
+  const target = useContext(SettingsAnchorTargetContext);
+  const deepLink = target?.elementId === settingsAnchorId(anchor) ? target.count : null;
+  return (
+    <SettingsDeepLinkContext.Provider value={deepLink}>
+    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4 empty:hidden">
+      {title && (
+        <div className="px-1 text-[10px] uppercase tracking-wider text-retro-border font-bold">{title}</div>
+      )}
+      {children}
+    </section>
+    </SettingsDeepLinkContext.Provider>
+  );
+}

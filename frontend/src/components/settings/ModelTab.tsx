@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ModelCard, dollars, modelName } from "./ModelCard";
+import { OwnServerPanel, scrollToOwnServerPanel } from "./OwnServerPanel";
 import { NEAR_TEE_VISION_MODELS } from "../../lib/modelFabric";
 import type { ModelFabricSettingsStatus, NearTeeSlotStatus } from "../../lib/modelFabric";
 import {
@@ -14,7 +15,8 @@ import { useArtifactStorageSettings, useModelFabric } from "./settingsData";
 import type { ArtifactSettingsSource, ArtifactStorageSettings } from "./settingsData";
 
 /**
- * The Model tab (#1280 PR 3): the Model card, then one row each for screenshot
+ * The Model tab (#1280 PR 3): the Model card, "Where models run" (ADR-040:
+ * NEAR AI or your own server per slot), then one row each for screenshot
  * analysis and memory search. Each row says one plain thing and offers at most
  * one action. Everything raw moved to the Diagnostics tab. Seraph keeps no
  * spending limit (ADR-037), so there is no budget row.
@@ -310,6 +312,14 @@ export function ModelTab() {
         onSettings={fabric.publish}
         onRefresh={refresh}
         onOpenDiagnostics={() => openSettingsSection("near-slots")}
+        onOpenOwnServer={scrollToOwnServerPanel}
+      />
+      <OwnServerPanel
+        settings={fabric.modelFabric}
+        stale={fabric.stale}
+        onSave={fabric.save}
+        onSettings={fabric.publish}
+        onRefresh={refresh}
       />
       <ScreenshotAnalysisRow
         screen={artifacts.settings?.screen ?? null}

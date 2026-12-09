@@ -383,6 +383,10 @@ export interface ModelFabricSettingsStatus {
   near_text_metadata_unavailable?: boolean;
   near_tee?: NearTeeSetupStatus | null;
   near_tee_metadata_unavailable?: boolean;
+  /** ADR-040: the operator's own server; absent on a backend without it. */
+  own_server?: OwnServerSetupStatus | null;
+  /** The backend sent an own-server block this client could not read. */
+  own_server_metadata_unavailable?: boolean;
   active_inference_provider?: string | null;
   inference_accounting?: InferenceAccountingStatus | null;
   egress_revision?: number;
@@ -870,6 +874,7 @@ export function normalizeModelFabricSettings(value: unknown): ModelFabricSetting
   const policies = Array.isArray(record.workload_policies) ? record.workload_policies : [];
   const nearText = normalizeNearTextSetup(record.near_text);
   const nearTee = normalizeNearTeeSetup(record.near_tee);
+  const ownServer = normalizeOwnServerSetup(record.own_server);
   return {
     schema_version: record.schema_version,
     status: record.status,
@@ -908,6 +913,8 @@ export function normalizeModelFabricSettings(value: unknown): ModelFabricSetting
     near_text_metadata_unavailable: record.near_text_metadata_unavailable === true || (record.near_text != null && !nearText),
     near_tee: nearTee,
     near_tee_metadata_unavailable: record.near_tee != null && !nearTee,
+    own_server: ownServer,
+    own_server_metadata_unavailable: record.own_server != null && !ownServer,
     active_inference_provider: typeof record.active_inference_provider === "string" ? record.active_inference_provider : null,
     inference_accounting: normalizeInferenceAccounting(record.inference_accounting),
     egress_revision: typeof record.egress_revision === "number" ? record.egress_revision : undefined,
@@ -1031,4 +1038,360 @@ export function catalogBasisText(slot: NearTeeSlotStatus | null | undefined): st
     ? ` · latest background read failed (${readable(slot.catalog_background_read.last_attempt_error ?? "unknown")}); the last confirmation stays in force`
     : "";
   return setup + confirmed + read + ". Stays valid until the model or slot settings change.";
+}
+
+// ---- ADR-040: the operator's own model server
+//
+// Mirrors backend/src/api/model_fabric_settings.py (`_own_server_setup_status`,
+// `run_own_server_check`, the own-server canary reply, `OwnServerSetupInput`)
+// and backend/src/model_fabric/retirement.py (`OWN_SERVER_SLOT_LABELS`). No
+// field is invented here: anything else the backend sends is dropped, so a
+// secret it might return by mistake never enters the retained cache.
+
+export type OwnServerSlotName = "text" | "vision" | "embedding";
+export type OwnServerProviderChoice = "near_tee" | "own_server";
+export const OWN_SERVER_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
+/** Slots the backend can move to the operator's server today (`OWN_SERVER_IMPLEMENTED_SLOTS`). */
+export const OWN_SERVER_IMPLEMENTED_SLOTS: readonly OwnServerSlotName[] = ["text"];
+
+/** `OwnServerSlotInput` bounds. */
+export const OWN_SERVER_LIMITS = {
+  maxInputTokens: 2_097_152, maxOutputTokens: 131_072, minTimeoutSeconds: 1, maxTimeoutSeconds: 600,
+  defaultTimeoutSeconds: 120, maxTemperature: 2, maxBaseUrlLength: 512, maxKeyLength: 512,
+} as const;
+/** The canary endpoint's own timeout cap (`_MAX_CANARY_TIMEOUT_SECONDS`): Test waits at most this long. */
+export const OWN_SERVER_TEST_MAX_SECONDS = 180;
+
+export interface OwnServerSlotStatus {
+  model_id: string;
+  enabled: boolean;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  timeout_seconds: number;
+  temperature: number | null;
+  provider: OwnServerProviderChoice;
+  profile_id: string;
+  status: "not_selected" | "ready" | "blocked";
+  reason_code: string | null;
+  reason_label: string | null;
+  consent_current: boolean;
+  /** The honest label for this slot, or null when it did not read as one. */
+  label: string | null;
+}
+
+export interface OwnServerEndpointStatus {
+  revision: number;
+  checked_at: string;
+  addresses: string[];
+  models: string[];
+  models_dropped: number;
+  address_changed: boolean;
+}
+
+export interface OwnServerSetupStatus {
+  status: "not_configured" | "configured" | "ready" | "blocked";
+  reason_code: string | null;
+  reason_label: string | null;
+  base_url: string | null;
+  host: string | null;
+  scheme: "http" | "https" | null;
+  label: string | null;
+  key_present: boolean;
+  credential_fingerprint: string | null;
+  slot_providers: Record<OwnServerSlotName, OwnServerProviderChoice>;
+  slots: Partial<Record<OwnServerSlotName, OwnServerSlotStatus>>;
+  /** The checked record of the saved address, or null when it has none. */
+  endpoint: OwnServerEndpointStatus | null;
+  cost_label: string | null;
+}
+
+/** `own_server_check` in the "Check server" reply. */
+export interface OwnServerCheckResult {
+  outcome: "passed";
+  base_url: string;
+  endpoint_revision: number;
+  revision_changed: boolean;
+  models: string[];
+  /** False when the checked address is not the saved one yet: a save adopts it. */
+  saved: boolean;
+  models_dropped: number;
+  latency_ms: number;
+  label: string | null;
+}
+
+/** `own_server_test` in the canary reply. */
+export interface OwnServerTestResult {
+  outcome: string;
+  error_code: string | null;
+  latency_ms: number | null;
+  response_model: string | null;
+  cost_label: string | null;
+  message: string | null;
+}
+
+const OWN_SERVER_LABEL = /^Your own server — (text|screenshots|memory text) is sent (unencrypted|over HTTPS) to (\S+)$/;
+const OWN_SERVER_SLOT_WORD: Record<OwnServerSlotName, string> = { text: "text", vision: "screenshots", embedding: "memory text" };
+
+function schemeOf(baseUrl: string | null | undefined): "http" | "https" | null {
+  const match = /^(https?):\/\//i.exec(baseUrl ?? "");
+  return match ? (match[1].toLowerCase() as "http" | "https") : null;
+}
+
+/**
+ * The backend's honest label, kept only when it says exactly what ADR-040
+ * says: the slot's data, sent unencrypted (http) or over HTTPS (https) to the
+ * host. Anything else (a label that does not match the scheme, or any other
+ * wording) is dropped, and the UI then offers no consent.
+ */
+export function honestOwnServerLabel(value: unknown, baseUrl: string | null | undefined, slot: OwnServerSlotName = "text"): string | null {
+  if (typeof value !== "string") return null;
+  const match = OWN_SERVER_LABEL.exec(value);
+  if (!match || match[1] !== OWN_SERVER_SLOT_WORD[slot]) return null;
+  const scheme = schemeOf(baseUrl);
+  if (scheme === null || (match[2] === "over HTTPS") !== (scheme === "https")) return null;
+  return value;
+}
+
+/** A listed model id within the ADR-040 bound: 1-256 printable ASCII characters, no whitespace. */
+export function boundedOwnServerModelId(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 256 && /^[\x21-\x7e]+$/.test(value);
+}
+
+function ownServerModels(value: unknown): string[] {
+  return Array.isArray(value) ? Array.from(new Set(value.filter(boundedOwnServerModelId))).slice(0, 256) : [];
+}
+
+function safeInt(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function nullableText(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function normalizeOwnServerSlot(value: unknown, name: OwnServerSlotName, baseUrl: string | null): OwnServerSlotStatus | null {
+  const row = recordOf(value);
+  if (!row || typeof row.model_id !== "string" || typeof row.enabled !== "boolean"
+    || !safeInt(row.max_input_tokens, 1, OWN_SERVER_LIMITS.maxInputTokens)
+    || !safeInt(row.max_output_tokens, 1, OWN_SERVER_LIMITS.maxOutputTokens)
+    || typeof row.timeout_seconds !== "number" || !Number.isFinite(row.timeout_seconds)
+    || row.timeout_seconds < OWN_SERVER_LIMITS.minTimeoutSeconds || row.timeout_seconds > OWN_SERVER_LIMITS.maxTimeoutSeconds
+    || !(row.temperature === null || row.temperature === undefined
+      || (typeof row.temperature === "number" && row.temperature >= 0 && row.temperature <= OWN_SERVER_LIMITS.maxTemperature))
+    || (row.provider !== "near_tee" && row.provider !== "own_server")
+    || !["not_selected", "ready", "blocked"].includes(String(row.status))
+    || typeof row.consent_current !== "boolean") return null;
+  return {
+    model_id: row.model_id, enabled: row.enabled,
+    max_input_tokens: row.max_input_tokens, max_output_tokens: row.max_output_tokens,
+    timeout_seconds: row.timeout_seconds, temperature: typeof row.temperature === "number" ? row.temperature : null,
+    provider: row.provider, profile_id: `own_server.${name}`,
+    status: row.status as OwnServerSlotStatus["status"],
+    reason_code: nullableText(row.reason_code), reason_label: nullableText(row.reason_label),
+    consent_current: row.consent_current, label: honestOwnServerLabel(row.label, baseUrl, name),
+  };
+}
+
+function normalizeOwnServerEndpoint(value: unknown): OwnServerEndpointStatus | null {
+  const row = recordOf(value);
+  if (!row || !safeInt(row.revision, 1, Number.MAX_SAFE_INTEGER) || typeof row.checked_at !== "string"
+    || !Array.isArray(row.models) || typeof row.address_changed !== "boolean") return null;
+  return {
+    revision: row.revision, checked_at: row.checked_at, addresses: stringArray(row.addresses),
+    models: ownServerModels(row.models),
+    models_dropped: safeInt(row.models_dropped, 0, Number.MAX_SAFE_INTEGER) ? row.models_dropped : 0,
+    address_changed: row.address_changed,
+  };
+}
+
+export function normalizeOwnServerSetup(value: unknown): OwnServerSetupStatus | null {
+  const row = recordOf(value);
+  if (!row || !["not_configured", "configured", "ready", "blocked"].includes(String(row.status))
+    || typeof row.key_present !== "boolean"
+    || !(row.base_url === null || typeof row.base_url === "string")
+    || !(row.credential_fingerprint === null || typeof row.credential_fingerprint === "string")) return null;
+  const rawProviders = recordOf(row.slot_providers);
+  if (!rawProviders) return null;
+  const slot_providers = {} as Record<OwnServerSlotName, OwnServerProviderChoice>;
+  for (const name of OWN_SERVER_SLOTS) {
+    const choice = rawProviders[name] ?? "near_tee";
+    if (choice !== "near_tee" && choice !== "own_server") return null;
+    slot_providers[name] = choice;
+  }
+  const baseUrl = row.base_url as string | null;
+  const rawSlots = recordOf(row.slots) ?? {};
+  const slots: Partial<Record<OwnServerSlotName, OwnServerSlotStatus>> = {};
+  for (const name of OWN_SERVER_SLOTS) {
+    if (rawSlots[name] == null) continue;
+    const slot = normalizeOwnServerSlot(rawSlots[name], name, baseUrl);
+    // A slot the client cannot read is never shown as anything but unreadable.
+    if (!slot) return null;
+    slots[name] = slot;
+  }
+  const scheme = row.scheme === "http" || row.scheme === "https" ? row.scheme : schemeOf(baseUrl);
+  return {
+    status: row.status as OwnServerSetupStatus["status"],
+    reason_code: nullableText(row.reason_code), reason_label: nullableText(row.reason_label),
+    base_url: baseUrl, host: nullableText(row.host), scheme,
+    label: honestOwnServerLabel(row.label, baseUrl),
+    key_present: row.key_present, credential_fingerprint: row.credential_fingerprint as string | null,
+    slot_providers, slots, endpoint: normalizeOwnServerEndpoint(row.endpoint),
+    cost_label: nullableText(row.cost_label),
+  };
+}
+
+export function normalizeOwnServerCheck(value: unknown): OwnServerCheckResult | null {
+  const row = recordOf(value);
+  if (!row || row.outcome !== "passed" || typeof row.base_url !== "string"
+    || !safeInt(row.endpoint_revision, 1, Number.MAX_SAFE_INTEGER) || !Array.isArray(row.models)
+    || typeof row.saved !== "boolean") return null;
+  return {
+    outcome: "passed", base_url: row.base_url, endpoint_revision: row.endpoint_revision,
+    revision_changed: row.revision_changed === true, models: ownServerModels(row.models), saved: row.saved,
+    models_dropped: safeInt(row.models_dropped, 0, Number.MAX_SAFE_INTEGER) ? row.models_dropped : 0,
+    latency_ms: safeInt(row.latency_ms, 0, Number.MAX_SAFE_INTEGER) ? row.latency_ms : 0,
+    label: honestOwnServerLabel(row.label, row.base_url),
+  };
+}
+
+export function normalizeOwnServerTest(value: unknown): OwnServerTestResult | null {
+  const row = recordOf(value);
+  if (!row || typeof row.outcome !== "string") return null;
+  const test = recordOf(row.own_server_test);
+  return {
+    outcome: row.outcome, error_code: nullableText(row.error_code),
+    latency_ms: safeInt(test?.latency_ms, 0, Number.MAX_SAFE_INTEGER) ? test?.latency_ms as number : null,
+    response_model: boundedOwnServerModelId(test?.response_model) ? test?.response_model as string : null,
+    cost_label: nullableText(test?.cost_label), message: nullableText(test?.message),
+  };
+}
+
+/**
+ * Plain text for every own-server code the backend can return. The
+ * `{server}` wording mirrors `OWN_SERVER_SLOT_LABELS` in
+ * backend/src/model_fabric/retirement.py; the address and URL codes (which the
+ * backend reports without their own label) are worded here. Every text
+ * points at Settings → Model.
+ */
+const OWN_SERVER_CODE_TEXT: Record<string, string> = {
+  // Slot block reasons (retirement.py).
+  own_server_slot_unconfigured: "This slot is set to {server} but has no model yet. Pick one in Settings → Model.",
+  own_server_slot_disabled: "This slot is set to {server} but is turned off in Settings → Model.",
+  own_server_slot_not_implemented: "{Server} cannot serve this slot yet. Choose NEAR AI for it in Settings → Model.",
+  own_server_base_url_required: "Enter your server's address in Settings → Model.",
+  own_server_not_checked: "Check {server} in Settings → Model before using it.",
+  own_server_address_changed: "The address of {server} changed since you checked it. Check the server again in Settings → Model.",
+  own_server_model_not_listed: "{Server} no longer lists the model chosen for this slot. Pick another model or check the server again in Settings → Model.",
+  own_server_purpose_consent_required: "Confirm in Settings → Model that this slot may send data to {server}.",
+  // Request failures (retirement.py).
+  own_server_unreachable: "{Server} did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.",
+  own_server_timeout: "{Server} did not answer in time. A model that is still loading can be slow; try again, or raise the timeout in Settings → Model.",
+  own_server_deadline_insufficient: "There was not enough time left to ask {server}. Try again, or raise the timeout in Settings → Model.",
+  own_server_http_error: "{Server} refused the request. Check the server and its model in Settings → Model.",
+  own_server_redirect_refused: "{Server} answered with a redirect, which Seraph never follows. Check the address in Settings → Model.",
+  own_server_input_too_large: "The request is larger than this slot's input limit in Settings → Model.",
+  own_server_credential_unavailable: "The API key for {server} could not be read. Enter it again in Settings → Model.",
+  // Save refusals (model_fabric_settings.py).
+  own_server_acknowledgement_required: "Tick the box in Settings → Model to allow sending this slot's data to {server}.",
+  own_server_api_key_invalid: "That API key can't be used: it is too long or has control characters. Enter it again in Settings → Model.",
+  own_server_api_key_conflict: "Replace the key or remove it, not both at once, in Settings → Model.",
+  own_server_endpoint_record_unavailable: "Seraph checked {server} but could not store the result. Check the server again in Settings → Model.",
+  own_server_credential_revision_changed: "Settings changed while the API key was read. Check the server again in Settings → Model.",
+  own_server_capability_check_unsupported: "That test is not available for {server}. Use Test in Settings → Model.",
+  own_server_models_invalid: "{Server} answered, but its model list could not be read. Check that it speaks the OpenAI API at this address in Settings → Model.",
+  own_server_response_invalid: "{Server} gave an answer Seraph could not read. Check the server and its model in Settings → Model.",
+  own_server_response_too_large: "{Server} sent more than Seraph reads. Check the server and its model in Settings → Model.",
+  own_server_empty_output: "{Server} answered with no text. Check the model in Settings → Model.",
+  own_server_transport_failed: "{Server} did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.",
+  // Address checks (own_server_endpoint.py).
+  own_server_url_invalid: "That address is not a valid server address. Use something like http://gpu-host:18081/v1 in Settings → Model.",
+  own_server_url_scheme_invalid: "The address must start with http:// or https://. Fix it in Settings → Model.",
+  own_server_url_path_invalid: "The address must end in /v1 (or have no path). Fix it in Settings → Model.",
+  own_server_url_dot_segment: "The address may not contain . or .. path parts. Fix it in Settings → Model.",
+  own_server_url_empty_segment: "The address may not contain //. Fix it in Settings → Model.",
+  own_server_url_encoded_separator: "The address may not contain encoded /, \\ or . characters. Fix it in Settings → Model.",
+  own_server_url_credentials_forbidden: "Put the API key in its own field, not in the address. Fix it in Settings → Model.",
+  own_server_url_query_forbidden: "The address may not have a ?query or #fragment. Fix it in Settings → Model.",
+  own_server_url_zone_id_forbidden: "The address may not carry an IPv6 zone id (%…). Fix it in Settings → Model.",
+  own_server_address_unresolved: "Seraph could not find {server}. Check the name in Settings → Model.",
+  own_server_address_public: "{Server} is on a public address. Seraph only uses a server on this computer, your local network or Tailscale. Use another address in Settings → Model.",
+  own_server_address_link_local: "{Server} is on a link-local address, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_address_multicast: "{Server} is on a multicast address, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_address_unspecified: "{Server} is on an unspecified address. Use another address in Settings → Model.",
+  own_server_address_tailscale_service: "That is a Tailscale service address, not a model server. Use your server's own address in Settings → Model.",
+  own_server_address_seraph_port: "That port belongs to Seraph itself. Use your model server's port in Settings → Model.",
+  own_server_address_translated: "{Server} is on a translated IPv6 address, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_address_set_too_large: "{Server} resolves to too many addresses. Use a name with fewer addresses in Settings → Model.",
+  own_server_address_invalid: "{Server} resolved to an address Seraph could not read. Check the name in Settings → Model.",
+  own_server_address_zone_id_forbidden: "{Server} resolved to an address with a zone id, which Seraph never uses. Use another address in Settings → Model.",
+  // Shared refusals.
+  provider_policy_revision_changed: "Model settings changed somewhere else. Nothing was saved; look at the settings again and retry.",
+  provider_policy_publication_unavailable: "Seraph could not save model settings right now. Nothing was changed; try again.",
+};
+const OWN_SERVER_FALLBACK_TEXT = "{Server} could not answer this request. Check the server in Settings → Model.";
+
+/**
+ * Plain text for an own-server code, naming the server's host. Unknown
+ * own-server codes read as the backend's fallback; other unknown codes get a
+ * neutral line with the code itself.
+ */
+export function ownServerCodeText(code: string | null | undefined, host?: string | null): string {
+  const template = OWN_SERVER_CODE_TEXT[code ?? ""]
+    ?? (String(code ?? "").startsWith("own_server_") ? OWN_SERVER_FALLBACK_TEXT : null);
+  const server = host ? `your own server at ${host}` : "your own server";
+  if (template === null) return `That did not work (${code || "unknown"}). See Settings → Model.`;
+  return template.replace(/\{server\}/g, server).replace(/\{Server\}/g, server.charAt(0).toUpperCase() + server.slice(1));
+}
+
+/** Every code `ownServerCodeText` words itself (for tests and docs checks). */
+export const OWN_SERVER_WORDED_CODES: readonly string[] = Object.keys(OWN_SERVER_CODE_TEXT);
+
+/** The first own-server or policy code in an error message, if any. */
+export function ownServerErrorCode(message: string | null | undefined): string | null {
+  const match = /\b(own_server_[a-z0-9_]+|provider_policy_[a-z_]+)\b/.exec(message ?? "");
+  return match ? match[1] : null;
+}
+
+/** One own-server slot as a save sends it (`OwnServerSlotInput`). */
+export interface OwnServerSlotFields {
+  model_id: string;
+  enabled: boolean;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  timeout_seconds: number;
+  temperature?: number | null;
+}
+
+export interface OwnServerSaveOptions {
+  revision: number;
+  /** Sent only when it changes the saved address. */
+  base_url?: string;
+  /** Per-slot "Where models run" choices to change; omitted slots keep theirs. */
+  providers?: Partial<Record<OwnServerSlotName, OwnServerProviderChoice>>;
+  /** The text slot to store; omitted keeps the stored slot. */
+  text?: OwnServerSlotFields;
+  /** Only ever true from the operator's own tick in the same render. */
+  acknowledged?: boolean;
+  /** A new key (write-only); blank keeps the stored one. */
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+
+/** The PUT /api/settings/model-fabric body for the own server (its own mutation). */
+export function ownServerSavePayload({ revision, base_url, providers, text, acknowledged, api_key, clear_api_key }: OwnServerSaveOptions): Record<string, unknown> {
+  const own: Record<string, unknown> = { schema_version: "seraph.own_server.setup.v1" };
+  if (base_url !== undefined) own.base_url = base_url;
+  if (providers && Object.keys(providers).length) own.slot_providers = { ...providers };
+  if (text) {
+    own.slots = { text: {
+      model_id: text.model_id, enabled: text.enabled,
+      max_input_tokens: text.max_input_tokens, max_output_tokens: text.max_output_tokens,
+      timeout_seconds: text.timeout_seconds,
+      ...(text.temperature != null ? { temperature: text.temperature } : {}),
+      data_egress_acknowledged: Boolean(text.enabled && acknowledged === true),
+    } };
+  }
+  if (api_key?.trim()) own.api_key = api_key;
+  if (clear_api_key) own.clear_api_key = true;
+  return { expected_policy_revision: revision, own_server: own };
 }

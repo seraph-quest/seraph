@@ -263,3 +263,10 @@ it("shows the receipt basis, last confirmation and a non-blocking catalog warnin
   expect(screen.queryByText(/expires|lifetime/i)).toBeNull();
   expect(screen.queryByText(/^Blocked:/)).toBeNull();
 });
+
+it("hides the NEAR controls of a slot that runs on the operator's own server (ADR-040)", () => {
+  render(<NearTeePanel setup={null} stale={false} policyRevision={3} onSave={vi.fn()} ownServerSlots={["text"]} />);
+  expect(screen.queryByLabelText("Enable NEAR TEE text slot")).toBeNull();
+  expect(screen.getByTestId("near-tee-text-own-server")).toHaveTextContent("runs on your own server");
+  expect(screen.getByTestId("near-tee-text-own-server")).toHaveTextContent("Settings → Model");
+});

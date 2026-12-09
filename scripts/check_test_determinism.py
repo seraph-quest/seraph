@@ -25,6 +25,7 @@ code inside child-script strings is not counted) and counts these hazards:
 ``get-session-patch``
     ``patch(...)`` / ``patch.object(...)`` / ``monkeypatch.setattr(...)`` of a
     ``get_session`` target (a string or f-string), outside ``backend/tests/support/``.
+    ``NOT_THE_DATABASE`` names same-named methods that open no database session.
 ``popen``
     Raw ``subprocess.Popen(...)``, outside ``backend/tests/support/``.
 ``realtime``
@@ -99,6 +100,8 @@ CATEGORIES = (
     "realtime",
 )
 SUPPORT_EXEMPT = frozenset({"get-session-patch", "popen"})
+# The browser runtime's lookup of one of its own browser sessions (#1241).
+NOT_THE_DATABASE = frozenset({"src.api.browser.browser_session_runtime.get_session"})
 REALTIME_EXEMPT = frozenset({"sleep", "clock-compare"})
 _REAL_TIME = ("Synchronise on a cause (event, gate, notification) instead, or mark a test that must "
               "use real time with @pytest.mark.realtime(reason=...).")
@@ -748,7 +751,8 @@ class Scanner(ast.NodeVisitor):
         if isinstance(value, ast.JoinedStr) and value.values:
             value = value.values[-1]
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            return value.value == "get_session" or value.value.endswith(".get_session")
+            return (value.value == "get_session" or value.value.endswith(".get_session")) \
+                and value.value not in NOT_THE_DATABASE
         return False
 
     def _is_settings(self, node: ast.AST) -> bool:

@@ -36,8 +36,7 @@
       "sleep": 1
     },
     "backend/tests/test_browser_api.py": {
-      "sleep": 3,
-      "get-session-patch": 4
+      "sleep": 3
     },
     "backend/tests/test_browser_downloads.py": {
       "sleep": 1
@@ -87,9 +86,6 @@
     },
     "backend/tests/test_document_pairs.py": {
       "sleep": 1
-    },
-    "backend/tests/test_durable_workflow_remediation.py": {
-      "timeout-skip": 2
     },
     "backend/tests/test_eval_harness.py": {
       "sleep": 1
@@ -157,12 +153,9 @@
       "popen": 1
     },
     "backend/tests/test_repo_publication_process_vertical.py": {
-      "sleep": 3,
-      "clock-compare": 2
+      "sleep": 1
     },
     "backend/tests/test_repo_publication_supervisor.py": {
-      "sleep": 2,
-      "clock-compare": 2,
       "popen": 1
     },
     "backend/tests/test_repo_repair_executors.py": {

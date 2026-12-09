@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 from sqlalchemy import MetaData, Table, event, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from src.db.engine import create_database_engine
 from sqlmodel import SQLModel, select
 
 from src.db.models import InferenceCostReservation as Row, InferenceAccountingOwner
@@ -168,7 +169,7 @@ async def test_failed_serialized_migration_rolls_back_column_and_financial_rows(
 @pytest.mark.parametrize("blocker", [None, "invalid", "overflow", "ordinal", "foreign_group", "deadline", "unknown_version"])
 async def test_indexed_inventory_blocks_ambiguity_and_keeps_unknown_released(tmp_path, blocker):
     group = original_group()
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rows.db'}")
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'rows.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     statements = []
@@ -226,7 +227,7 @@ async def test_scoped_reservation_rows_match_the_full_table_read_without_loading
     """#1114/#1121: the bounded reader returns exactly the full-table rows, in table order."""
     from src.workflows import inference_ledger
     group = original_group()
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rows.db'}")
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'rows.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     statements = []
@@ -425,7 +426,7 @@ async def test_actual_retention_old_new_columns_preserves_financial_wire_and_blo
     assert after_account == before_account and after_rows == before_rows
     assert lifecycle_receipt_path(workspace).read_bytes() == witness_before
     assert all("group_lookup_key" not in ledger_record(row) for row in after_rows)
-    target_engine = create_async_engine(f"sqlite+aiosqlite:///{target / 'seraph.db'}")
+    target_engine = create_database_engine(f"sqlite+aiosqlite:///{target / 'seraph.db'}")
     if target_new:
         async with AsyncSession(target_engine) as db:
             selected = list((await db.execute(select(Row))).scalars())

@@ -4,12 +4,12 @@ import pytest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 
 import src.db.engine as db_engine
+from src.db.engine import create_database_engine
 from src.db.models import Goal, WorkBoardAttempt, WorkBoardStatus, WorkBoardTask
 from src.scheduler.connection_manager import ws_manager
 from src.work_board.contracts import WorkBoardOwner, WorkBoardTaskCreate
@@ -19,12 +19,8 @@ from src.work_board.tools import WorkBoardWorkerComment, WorkBoardWorkerTools
 
 
 @pytest.mark.asyncio
-async def test_canonical_commit_publishes_redacted_events_only_after_commit(monkeypatch):
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+async def test_canonical_commit_publishes_redacted_events_only_after_commit(monkeypatch, tmp_path):
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'events.db'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(db_engine, "async_session_factory", factory)
 
@@ -151,12 +147,8 @@ async def test_canonical_commit_publishes_redacted_events_only_after_commit(monk
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_and_worker_producers_publish_through_canonical_sessions(monkeypatch):
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+async def test_dispatcher_and_worker_producers_publish_through_canonical_sessions(monkeypatch, tmp_path):
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'events.db'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(db_engine, "async_session_factory", factory)
 

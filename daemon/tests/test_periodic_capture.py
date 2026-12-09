@@ -1,12 +1,8 @@
 """Tests for periodic capture loop and fetch_capture_mode helper.
-
-These tests depend on macOS-specific packages (PyObjC, Quartz) via seraph_daemon.
-They are automatically skipped on non-macOS platforms.
 """
 
 import asyncio
 import json
-import platform
 import stat
 import sys
 import os
@@ -15,11 +11,6 @@ from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS (PyObjC, Quartz)",
-)
 
 httpx = pytest.importorskip("httpx")
 

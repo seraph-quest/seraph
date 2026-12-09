@@ -4,7 +4,7 @@ import shutil
 import sqlite3
 
 import pytest
-from sqlalchemy.ext.asyncio import create_async_engine
+from src.db.engine import create_database_engine
 
 from config.settings import settings
 from tests.test_inference_accounting import accounting_db, request, setup_configuration
@@ -50,7 +50,7 @@ def database_dump(root):
 
 
 def bind_target_sessions(monkeypatch, target):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{target / 'seraph.db'}", connect_args={"timeout": 5})
+    engine = create_database_engine(f"sqlite+aiosqlite:///{target / 'seraph.db'}")
     # The rebound root's database becomes the default for every get_session
     # caller (#1241).
     install_database(monkeypatch, engine)

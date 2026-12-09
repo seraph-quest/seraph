@@ -2,16 +2,10 @@
 
 import asyncio
 import os
-import platform
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS (PyObjC, Quartz)",
-)
 
 httpx = pytest.importorskip("httpx")
 

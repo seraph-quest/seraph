@@ -11,9 +11,10 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
+from src.db.engine import create_database_engine
 from src.db.models import (
     CalendarReadConsent,
     Goal,
@@ -241,10 +242,7 @@ async def test_schedule_control_corrupt_receipt_fails_closed(async_db):
 async def test_schedule_control_concurrent_same_key_has_one_canonical_receipt(tmp_path):
     """A SQLite writer race returns one identical durable response to both callers."""
 
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'scheduler-control-race.sqlite'}",
-        connect_args={"timeout": 5},
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'scheduler-control-race.sqlite'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     now = datetime.now(timezone.utc)
     try:
@@ -1407,10 +1405,7 @@ async def test_governed_schedule_orphan_cleanup_failure_stays_unknown_and_visibl
 async def test_two_sqlite_workers_share_one_slot_without_duplicate_reservation(tmp_path):
     """A real file-backed SQLite writer race returns one reservation and one replay."""
 
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'scheduler-race.sqlite'}",
-        connect_args={"timeout": 5},
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'scheduler-race.sqlite'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     try:

@@ -17,15 +17,14 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
 from src.app import create_app
 from src.auth import service as auth_service
-from src.db.engine import _configure_sqlite_connection, _ensure_search_indexes, override_session_factory
+from src.db.engine import _ensure_search_indexes, create_database_engine, override_session_factory
 from src.utils.background import drain_tracked_tasks, join_tracked_threads
 from tests.support.sqlite_locks import assert_only_bounded_writes, bounded_write_watch
 
@@ -56,15 +55,7 @@ async def _cockpit(tmp_path, monkeypatch):
     from src.auth.service import create_session
 
     path = tmp_path / "cockpit.sqlite3"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{path}",
-        connect_args={"check_same_thread": False},
-        pool_size=20,
-        max_overflow=0,
-        pool_timeout=3,
-        pool_pre_ping=True,
-    )
-    event.listen(engine.sync_engine, "connect", _configure_sqlite_connection)
+    engine = create_database_engine(f"sqlite+aiosqlite:///{path}")
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         await _ensure_search_indexes(conn)

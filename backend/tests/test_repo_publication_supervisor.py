@@ -1,11 +1,9 @@
 """Actual fixed Git supervision lifetime tests, no account/provider contacts."""
 import json
-import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -27,19 +25,24 @@ def wait_file(path, timeout=LIVENESS_SECONDS):
     return json.loads(path.read_text())
 
 
-def recovered_terminal(checkpoint):
-    deadline = time.monotonic() + 5
-    while True:
+def under_released_guard(checkpoint, read):
+    """``read()`` under the stage guard, once the helper that still holds it lets go."""
+    def attempt():
         try:
             with supervisor.guard(Path(checkpoint["stage"])):
-                return supervisor.terminal(checkpoint)
+                return (read(),)
         except ValueError as exc:
-            if str(exc) != "publication_producer_still_live" or time.monotonic() >= deadline:
+            if str(exc) != "publication_producer_still_live":
                 raise
-            # The fsynced proof is intentionally published before the helper
-            # releases its guard. Wait for that actual protocol step; absence
-            # of the lock itself is never accepted as terminal evidence.
-            time.sleep(.005)
+            return None
+    return wait_until_blocking(attempt, what="the publication helper released its guard")[0]
+
+
+def recovered_terminal(checkpoint):
+    # The fsynced proof is intentionally published before the helper
+    # releases its guard. Wait for that actual protocol step; absence
+    # of the lock itself is never accepted as terminal evidence.
+    return under_released_guard(checkpoint, lambda: supervisor.terminal(checkpoint))
 
 
 def test_actual_fixed_git_supervisor_reaps_drains_and_seals_output(tmp_path):
@@ -74,7 +77,7 @@ def test_admission_never_extends_original_producer_deadline(tmp_path, seconds):
 
 
 PARENT = r'''
-import json, os, sys, time
+import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from src.execution.repo_publication import SourceGit, posture
@@ -87,33 +90,46 @@ def observed(message):
     global counter
     counter += 1
     if counter == 3:
-        Path(request['observed']).write_text(json.dumps(message))
+        print(json.dumps(message), flush=True)
         # Test interception pauses the parent notification only. The actual
         # fixed Git child and trusted helper own their guard and input pipes.
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not Path(request['continue']).exists():
-            time.sleep(.005)
+        # Parked until the test kills this parent or closes its input.
+        sys.stdin.read()
 with supervisor.guard(stage) as (_, directory, descriptor):
     admission = supervisor.admit(stage, SourceGit(Path(request['source'])), preview,
                                  bytes.fromhex(request['patch']), request['binding'],
                                  directory=directory, guard_fd=descriptor)
-    Path(request['checkpoint']).write_text(json.dumps(admission.checkpoint()))
+    print(json.dumps(admission.checkpoint()), flush=True)
     supervisor.run(admission, lambda: None, process_observer=observed)
 '''
+
+
+def read_message(process, what):
+    line = process.stdout.readline()
+    assert line, f"the parent exited ({process.poll()}) before it reported {what}"
+    return json.loads(line)
+
+
+def stop_parent(process):
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+    process.stdin.close()
+    process.stdout.close()
 
 
 def start_parent(tmp_path):
     root, _, preview, patch = fixture_repo(tmp_path)
     request = {"source": str(root), "stage": str(tmp_path / "producer"), "preview": preview,
-               "patch": patch.hex(), "binding": binding(), "observed": str(tmp_path / "actual-child-started.json"),
-               "checkpoint": str(tmp_path / "canonical-admission-input.json"), "continue": str(tmp_path / "continue")}
+               "patch": patch.hex(), "binding": binding()}
     path = tmp_path / "parent-input.json"
     path.write_text(json.dumps(request)); path.chmod(0o600)
     process = subprocess.Popen([sys.executable, "-I", "-c", PARENT, str(Path(__file__).resolve().parents[1]), str(path)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, start_new_session=True)
     try:
-        checkpoint = wait_file(Path(request["checkpoint"]))
-        child = wait_file(Path(request["observed"]))
+        checkpoint = read_message(process, "its admission checkpoint")
+        child = read_message(process, "the third child start")
         assert start_identity(child["pid"]) == child["start"]
         with pytest.raises(ValueError, match="publication_producer_still_live"):
             with supervisor.guard(Path(request["stage"])):
@@ -122,7 +138,7 @@ def start_parent(tmp_path):
         progress = wait_file(Path(checkpoint["admission_path"]).parent / (admission["token"] + ".progress.json"))
         return process, checkpoint, child, progress, admission
     except BaseException:
-        process.kill(); process.wait(timeout=5)
+        stop_parent(process)
         raise
 
 
@@ -144,8 +160,7 @@ def test_actual_parent_kill_child_natural_exit_retains_positive_terminal_proof(t
         durable.write_text(json.dumps(proof, sort_keys=True))
         print("ACTUAL_PARENT_CRASH_TERMINAL=" + str(durable))
     finally:
-        if parent.poll() is None:
-            parent.kill(); parent.wait(timeout=5)
+        stop_parent(parent)
 
 
 def test_actual_supervisor_death_has_no_terminal_proof_even_after_lock_releases(tmp_path):
@@ -155,18 +170,9 @@ def test_actual_supervisor_death_has_no_terminal_proof_even_after_lock_releases(
         # killed deliberately to test the accepted failure boundary.
         assert exact_signal(progress["supervisor"]["pid"], progress["supervisor"]["start"], signal.SIGKILL)
         parent.kill(); parent.wait(timeout=5)
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                with supervisor.guard(Path(checkpoint["stage"])):
-                    with pytest.raises(ValueError, match="publication_supervisor_terminal_missing"):
-                        supervisor.terminal(checkpoint)
-                break
-            except ValueError as exc:
-                assert "publication_producer_still_live" in str(exc)
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.005)
+        def no_proof():
+            with pytest.raises(ValueError, match="publication_supervisor_terminal_missing"):
+                supervisor.terminal(checkpoint)
+        under_released_guard(checkpoint, no_proof)
     finally:
-        if parent.poll() is None:
-            parent.kill(); parent.wait(timeout=5)
+        stop_parent(parent)

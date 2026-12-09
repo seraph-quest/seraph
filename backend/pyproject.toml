@@ -80,12 +80,6 @@ filterwarnings = [
     # (#1223 removed the two ignores for the event loop pytest-asyncio's
     # runner made implicitly: tests/support/leaks.py marks the main thread's
     # loop as explicitly unset at configure time, so none is created.)
-    # #1222: seen in test_cordis_governed_services under the per-file
-    # accounting_db engine. Per-file engines are also reached through sync
-    # bridges that run asyncio.run() on a helper thread, so a pooled aiosqlite
-    # connection can outlive its loop. The single database seam removes the
-    # per-file engines; this entry goes with them.
-    "ignore:<(aiosqlite.core.Connection|src.db.connection._OwnedConnection) object at 0x[0-9a-f]+> was deleted before being closed:ResourceWarning",
 ]
 # Liveness watchdogs, not bounds (#1218): a test still running after
 # faulthandler_timeout dumps every thread's stack and keeps going; one still

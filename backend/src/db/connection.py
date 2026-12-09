@@ -15,6 +15,12 @@ With the stock driver that close does not end the transaction:
 
 ``open_connection`` gives both layers one owner for the close. It is the
 ``async_creator_fn`` of every engine in ``src``.
+
+A pool sets a new connection up (SQL functions, pragmas) before it records it.
+If a setup step fails or is cancelled, SQLAlchemy drops the connection without
+closing it, and its worker thread lives until garbage collection.
+``open_pooled_connection`` closes itself in that case; the engine calls
+``setup_finished`` after its last setup step (#1241).
 """
 from __future__ import annotations
 
@@ -68,6 +74,19 @@ class _OwnedConnection(aiosqlite.Connection):
     """One close, queued once behind the running query, that every closer waits for."""
 
     _closed: concurrent.futures.Future[None] | None = None
+    _in_setup = False
+
+    async def _execute(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await super()._execute(fn, *args, **kwargs)
+        except BaseException:
+            if self._in_setup:
+                self.stop()
+            raise
+
+    def setup_finished(self) -> None:
+        """From here the pool owns this connection and closes it."""
+        self._in_setup = False
 
     def _request_close(self) -> concurrent.futures.Future[None]:
         if self._closed is None:
@@ -116,4 +135,11 @@ def open_connection(database: str, *, iter_chunk_size: int = 64, **kwargs: Any) 
     connection = _OwnedConnection(lambda: sqlite3.connect(database, **kwargs), iter_chunk_size)
     # As SQLAlchemy does for its own aiosqlite connections: never block interpreter exit.
     connection._thread.daemon = True
+    return connection
+
+
+def open_pooled_connection(database: str, **kwargs: Any) -> aiosqlite.Connection:
+    """``open_connection`` for a pool: closes itself if its setup does not finish."""
+    connection = open_connection(database, **kwargs)
+    connection._in_setup = True
     return connection

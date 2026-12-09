@@ -1,24 +1,14 @@
 """Daemon offline backend resilience — verify daemon handles unreachable backend gracefully.
-
-These tests depend on macOS-specific packages (PyObjC, Quartz) via seraph_daemon.
-They are automatically skipped on non-macOS platforms (e.g., GitHub CI on Linux).
 """
 
 import asyncio
 import json
-import platform
 import sys
 import os
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
-
-# Skip entire module on non-macOS (daemon uses PyObjC / Quartz)
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS (PyObjC, Quartz)",
-)
 
 httpx = pytest.importorskip("httpx")
 

@@ -31,6 +31,7 @@ from tests.support.sync import LIVENESS_SECONDS, settle, within
 
 _LISTENERS = (
     ("connect", db_engine._configure_sqlite_connection),
+    ("connect", db_engine._finish_connection_setup),
     ("checkout", db_engine._restore_sqlite_busy_timeout),
     ("before_cursor_execute", db_engine._note_write_start),
     ("commit", db_engine._report_write_hold),
@@ -71,7 +72,8 @@ async def test_canonical_engine_keeps_its_production_configuration(tmp_path):
     assert canonical == expected
     # Seraph's own listeners, in the order production registered them.
     assert [fn for fn in canonical["pool_events"]["connect"] if fn.startswith("_")] == [
-        "_configure_sqlite_connection"]
+        "_configure_sqlite_connection", "_finish_connection_setup"]
+    assert canonical["pool_events"]["connect"][-1] == "_finish_connection_setup"
     assert canonical["pool_events"]["checkout"] == ["_restore_sqlite_busy_timeout"]
     assert canonical["pool_events"]["checkin"] == ["_forget_write_start"]
     assert canonical["engine_events"]["commit"] == canonical["engine_events"]["rollback"] == [
@@ -484,10 +486,58 @@ async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_
     await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
     assert not worker.is_alive()
     (message,) = [text for text in raised if "was deleted before being closed" in text]
-    # The suite's one ignore for a connection that outlives its loop names this class.
+    # No ignore in the suite hides a connection that nobody closed (#1241).
     ignored = [entry.split(":")[1] for entry in request.config.getini("filterwarnings")
                if entry.startswith("ignore:") and entry.endswith(":ResourceWarning")]
-    assert any(re.match(pattern, message) for pattern in ignored)
+    assert not any(re.match(pattern, message) for pattern in ignored)
+
+
+@pytest.mark.parametrize("interruption", [asyncio.CancelledError, sqlite3.OperationalError])
+async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monkeypatch, interruption):
+    """Whatever setup step is cut short, the new connection's worker ends and the pool still works."""
+    real_execute = aiosqlite.Connection._execute
+    seen, steps, interrupt_at = [], 0, None
+
+    async def interrupted(self, fn, *args, **kwargs):
+        nonlocal steps
+        if self not in seen:
+            seen.append(self)
+        steps += 1
+        if steps == interrupt_at:
+            raise interruption("interrupted setup step")
+        return await real_execute(self, fn, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "_execute", interrupted)
+    url = f"sqlite+aiosqlite:///{tmp_path / 'setup.db'}"
+
+    async def use(database_engine):
+        async with database_engine.connect() as connection:
+            return (await connection.execute(text("SELECT 1"))).scalar_one()
+
+    setup_ended = []
+    monkeypatch.setattr(db_engine, "_finish_connection_setup",
+                        lambda dbapi, _record: (setup_ended.append(steps), dbapi.driver_connection.setup_finished()))
+    probe = db_engine.create_database_engine(url)
+    assert await use(probe) == 1
+    await probe.dispose()
+    setup_steps = setup_ended[0]
+    assert setup_steps >= 5  # two SQL functions and three pragmas
+
+    for step in range(1, setup_steps + 1):
+        database_engine = db_engine.create_database_engine(url)
+        seen.clear()
+        steps, interrupt_at = 0, step
+        try:
+            with pytest.raises((interruption, db_engine.OperationalError)):
+                await use(database_engine)
+            (dropped,) = seen
+            await asyncio.to_thread(dropped._thread.join, LIVENESS_SECONDS)
+            assert not dropped._thread.is_alive(), f"setup step {step} left its worker running"
+            assert dropped._connection is None
+            interrupt_at = None
+            assert await use(database_engine) == 1
+        finally:
+            await database_engine.dispose()
 
 
 async def test_aiosqlite_still_has_the_internals_the_owned_close_uses(tmp_path):

@@ -91,10 +91,12 @@ None yet.
 ### Fixes
 
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
-  you open the card.** Opening the Mail card reads the saved labels in the
-  background. If that read finished after you had already pressed **Verify** or
-  **Refresh labels**, its "Cached labels loaded" line replaced your result. The
-  background read now leaves the line alone once you have acted.
+  you open the card** ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
+  Opening the Mail card, or switching to another connection, reads that
+  connection's saved labels in the background. If that read finished after you
+  had pressed **Verify** or **Refresh labels**, its "Cached labels loaded" line
+  and its older label list replaced your result. Once you act on a connection,
+  that background read now leaves its line and labels alone.
 
 ### Internal
 

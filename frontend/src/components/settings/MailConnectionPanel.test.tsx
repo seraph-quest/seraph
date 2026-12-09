@@ -240,21 +240,23 @@ describe("MailConnectionPanel", () => {
   });
 
   it("keeps the Verify result when the cached-labels read from opening lands after it", async () => {
-    // The first labels read belongs to the metadata load and answers at once,
-    // so the panel is usable. The second is the selected connection's cached
-    // read; hold it until Verify has answered, then let it land with a label
-    // the test can see.
+    // The first labels and consents reads belong to the metadata load and
+    // answer at once, so the panel is usable. The second pair is the selected
+    // connection's cached read; hold it until Verify has answered, then let it
+    // land with a label and a consent the test can tell apart.
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const base = fetchMock.getMockImplementation()!;
     let labelReads = 0;
+    let consentReads = 0;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/api/capabilities/mail/labels") && (init?.method ?? "GET") === "GET") {
-        labelReads += 1;
-        if (labelReads === 2) {
-          return held.then(() => response({ connection_id: "connection-1", connection_revision: 2, labels: [{ ...label, name: "Later label" }], provider_contact: false }));
-        }
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/capabilities/mail/labels") && method === "GET" && ++labelReads === 2) {
+        return held.then(() => response({ connection_id: "connection-1", connection_revision: 2, labels: [{ ...label, name: "Later label" }], provider_contact: false }));
+      }
+      if (url.includes("/api/capabilities/mail/read-consents") && method === "GET" && ++consentReads === 2) {
+        return held.then(() => response({ consents: [{ ...consent, consent_id: "consent-later" }], provider_contact: false }));
       }
       return base(input, init);
     });
@@ -264,10 +266,12 @@ describe("MailConnectionPanel", () => {
     expect(await screen.findByText(/Provider verification completed/)).toBeInTheDocument();
     expect(labelReads).toBe(2);
     act(() => release());
-    // The held read has landed once its label shows.
-    expect(await screen.findByRole("checkbox", { name: /Later label/ })).toBeInTheDocument();
+    // The held read has landed once its consent shows.
+    expect(await screen.findByText("consent-later")).toBeInTheDocument();
+    // The line and the labels the operator's action owns stay as they were.
     expect(screen.getByText(/Provider verification completed/)).toBeInTheDocument();
     expect(screen.queryByText("Cached labels loaded; no provider contact.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Later label/ })).not.toBeInTheDocument();
   });
 
   it("renders active saved watches and verifies pause through the exact CAS receipt and readback", async () => {

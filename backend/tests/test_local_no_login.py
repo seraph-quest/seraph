@@ -26,7 +26,11 @@ from starlette.testclient import TestClient
 import src.db.engine as db_engine
 import src.db.models  # noqa: F401
 from config.settings import settings
-from src.auth.middleware import authenticate_websocket, validate_request_boundary
+from src.auth.middleware import (
+    _is_localhost_subdomain,
+    authenticate_websocket,
+    validate_request_boundary,
+)
 from src.auth.service import (
     LOCAL_ROOT_TOKEN_MARKER,
     AuthFailure,
@@ -665,6 +669,148 @@ async def test_websocket_handshake_resolves_local_root(local_mode, async_db):
     operator = await authenticate_websocket(_FakeWebSocket())
     assert operator.principal.principal_id.startswith("operator:root:")
     assert operator.principal.principal_id != "operator:test-bypass"
+
+
+# ── Opt-in *.localhost names (RFC 6761) ─────────────────────────────────
+
+FRIENDLY_ORIGIN = "http://seraph.localhost"
+FRIENDLY_HOST = "seraph.localhost"
+LOOKALIKES = [
+    "localhost.evil.com",
+    "seraph.localhost.evil.com",
+    "evil-localhost",
+    "evillocalhost",
+    ".localhost",
+    "seraph..localhost",
+    "-seraph.localhost",
+    "seraph_x.localhost",
+]
+
+
+def _list_friendly_name(monkeypatch) -> None:
+    monkeypatch.setattr(
+        settings, "operator_auth_allowed_hosts", f"localhost,127.0.0.1,test,{FRIENDLY_HOST}",
+    )
+    monkeypatch.setattr(
+        settings,
+        "operator_auth_allowed_origins",
+        f"http://127.0.0.1:3001,http://localhost:3001,{FRIENDLY_ORIGIN}",
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["seraph.localhost", "SERAPH.LocalHost", "seraph.localhost.", "a.b-c.localhost", "xn--bcher-kva.localhost"],
+)
+def test_localhost_subdomain_shape_is_accepted(name):
+    assert _is_localhost_subdomain(name) is True
+
+
+@pytest.mark.parametrize("name", [*LOOKALIKES, "localhost", "", None, "seraph.localhost..", "127.0.0.1"])
+def test_localhost_subdomain_lookalikes_are_refused(name):
+    assert _is_localhost_subdomain(name) is False
+
+
+def test_defaults_do_not_list_a_localhost_subdomain():
+    from config.settings import Settings
+
+    defaults = Settings.model_fields
+    assert defaults["operator_auth_allowed_hosts"].default == "localhost,127.0.0.1,test"
+    assert defaults["operator_auth_allowed_origins"].default == "http://localhost:3001,http://127.0.0.1:3001"
+
+
+def test_unlisted_localhost_subdomain_is_refused_with_default_lists(local_mode):
+    # The fixture's lists are the shipped loopback defaults: nothing new opens.
+    assert validate_request_boundary(host=FRIENDLY_HOST, origin=None, method="GET") == "origin_forbidden"
+    assert validate_request_boundary(host=HOST, origin=FRIENDLY_ORIGIN, method="POST") == "origin_forbidden"
+    assert validate_request_boundary(host=HOST, origin=FRIENDLY_ORIGIN, method="GET") == "origin_forbidden"
+
+
+def test_listed_localhost_subdomain_passes_the_boundary(local_mode, monkeypatch):
+    _list_friendly_name(monkeypatch)
+    assert validate_request_boundary(host=FRIENDLY_HOST, origin=FRIENDLY_ORIGIN, method="POST") is None
+    assert validate_request_boundary(host=HOST, origin=FRIENDLY_ORIGIN, method="POST") is None
+    assert validate_request_boundary(host=FRIENDLY_HOST, origin=None, method="GET") is None
+    # Listing one name never admits another *.localhost name.
+    assert validate_request_boundary(host="other.localhost", origin=None, method="GET") == "origin_forbidden"
+    assert (
+        validate_request_boundary(host=HOST, origin="http://other.localhost", method="POST")
+        == "origin_forbidden"
+    )
+    # An origin is matched exactly: a different port or a trailing dot is a different origin.
+    for origin in ("http://seraph.localhost:3001", "http://seraph.localhost.", "https://seraph.localhost"):
+        assert validate_request_boundary(host=HOST, origin=origin, method="POST") == "origin_forbidden"
+
+
+@pytest.mark.parametrize("name", LOOKALIKES)
+def test_listed_lookalike_names_stay_refused(local_mode, monkeypatch, name):
+    """Even an operator who lists a lookalike gets no no-login authority for it."""
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", f"localhost,127.0.0.1,{name}")
+    monkeypatch.setattr(
+        settings, "operator_auth_allowed_origins", f"http://127.0.0.1:3001,http://{name}",
+    )
+    assert validate_request_boundary(host=HOST, origin=f"http://{name}", method="POST") == "origin_forbidden"
+    assert validate_request_boundary(host=HOST, origin=f"http://{name}", method="GET") == "origin_forbidden"
+    assert validate_request_boundary(host=name, origin=None, method="GET") == "origin_forbidden"
+
+
+def test_localhost_subdomain_alone_does_not_satisfy_startup(local_mode, monkeypatch):
+    """Startup still needs a plain loopback Host and Origin entry."""
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", FRIENDLY_ORIGIN)
+    with pytest.raises(RuntimeError, match="loopback origin"):
+        validate_auth_configuration()
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", FRIENDLY_HOST)
+    with pytest.raises(RuntimeError, match="loopback host"):
+        validate_auth_configuration()
+
+
+@pytest.mark.asyncio
+async def test_listed_localhost_subdomain_is_accepted_over_http(local_mode, monkeypatch, app, async_db):
+    _list_friendly_name(monkeypatch)
+    friendly = {"host": FRIENDLY_HOST, "origin": FRIENDLY_ORIGIN}
+    async with _client(app) as client:
+        read = await client.get("/api/auth/session", headers=friendly)
+        baseline = await client.post("/api/sessions", json={}, headers={"origin": ORIGIN})
+        mutation = await client.post("/api/sessions", json={}, headers=friendly)
+        other = await client.post(
+            "/api/sessions", json={}, headers={"host": FRIENDLY_HOST, "origin": "http://other.localhost"},
+        )
+        peer = await client.post("/api/sessions", json={}, headers={**friendly, "x-forwarded-for": "192.168.1.9"})
+    assert read.status_code == 200
+    assert read.json()["local_no_login"] is True
+    # The listed name gets exactly what the plain loopback origin gets.
+    assert baseline.status_code != 403
+    assert mutation.status_code == baseline.status_code
+    assert other.status_code == 403
+    assert other.json()["detail"]["code"] == "origin_forbidden"
+    # The loopback-peer rule is unchanged for the friendly name.
+    assert peer.status_code == 403
+    assert peer.json()["detail"]["code"] == "local_peer_forbidden"
+
+
+@pytest.mark.asyncio
+async def test_listed_localhost_subdomain_websocket_handshake(local_mode, monkeypatch, async_db):
+    _list_friendly_name(monkeypatch)
+    operator = await authenticate_websocket(_FakeWebSocket(host=FRIENDLY_HOST, origin=FRIENDLY_ORIGIN))
+    assert operator.principal.principal_id.startswith("operator:root:")
+    for socket in (
+        _FakeWebSocket(origin="http://other.localhost"),
+        _FakeWebSocket(origin="http://seraph.localhost.evil.com"),
+        _FakeWebSocket(host="other.localhost", origin=FRIENDLY_ORIGIN),
+    ):
+        with pytest.raises(AuthFailure) as excinfo:
+            await authenticate_websocket(socket)
+        assert excinfo.value.code == "origin_forbidden"
+
+
+@pytest.mark.asyncio
+async def test_unlisted_localhost_subdomain_websocket_is_refused(local_mode, async_db):
+    with pytest.raises(AuthFailure) as excinfo:
+        await authenticate_websocket(_FakeWebSocket(host=FRIENDLY_HOST, origin=FRIENDLY_ORIGIN))
+    assert excinfo.value.code == "origin_forbidden"
+    with pytest.raises(AuthFailure) as excinfo:
+        await authenticate_websocket(_FakeWebSocket(origin=FRIENDLY_ORIGIN))
+    assert excinfo.value.code == "origin_forbidden"
 
 
 # ── Local operator principal ────────────────────────────────────────────

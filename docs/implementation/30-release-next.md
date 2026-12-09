@@ -17,7 +17,9 @@ None yet.
 
 ### What you will notice
 
-None yet.
+- The **Native** card in Settings → Accounts is now called **Desktop**, and
+  links and labels that pointed to "Settings → Accounts → Native" now say
+  Desktop. Its controls are under the card's **Details**.
 
 ### Details
 
@@ -30,9 +32,10 @@ None yet.
   shows its name, one line saying how it is, and at most one button, such as
   **Pair Telegram**, **Connect Gmail** or **Choose repository**. The forms,
   consent text and history are unchanged under a closed **Details**. No card
-  button saves anything or gives consent. When a read or action fails, the card
-  turns amber and says it may be out of date. A link to a card opens its
-  Details, and the desktop card is now called **Desktop**.
+  button saves anything or gives consent. When a later read fails, Calendar,
+  Mail and Desktop turn amber and say they show the last state seen; when a
+  read or action fails on GitHub, Forgejo or Moltbook, the card turns amber and
+  says it may be out of date. A link to a card opens its Details.
 
 ### Fixes
 

@@ -13,7 +13,8 @@ A session looks to ``CordisHost`` like the child it used to own (``stdin``, ``st
 * Nothing else can end a session in a way the worker can check. ``terminate`` closes the worker's end, so the
   tree sees the end of its input and disposes, but the worker cannot see that happen: ``wait`` then raises, the
   host reports ``cleanup_unknown``, and only a restart of the whole tree gets Cordis back.
-* If the supervisor's tree fails, the supervisor ends and the worker sees parent loss (``worker_entry``).
+* If the supervisor's tree fails, the channel closes and the supervisor closes the worker's stdin; the worker stops
+  in order on whichever it sees first (``plugin_tree_lost`` or ``parent_lost``), and the supervisor ends after it.
 
 ``SpawnedTree`` runs ``bootstrap.js`` as a separate program for one session. Only the ``cli.py probe`` diagnostic
 and the tests use it; the application never does.
@@ -152,6 +153,12 @@ class InheritedChannel:
             for file in (read_file, write_file):
                 if file is not None and not file.closed:
                     file.close()
+            for fd, file in ((self.read_fd, read_file), (self.write_fd, write_file)):
+                if file is None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass  # already gone
             raise TreeChannelUnavailable("cordis_channel_unavailable") from exc
         self.reader, self.writer = reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 
@@ -170,6 +177,13 @@ class InheritedChannel:
 
     def close(self) -> None:
         """Both directions. The tree sees the end of its input and disposes; nothing can use the channel again."""
+        if not self.closed and self.reader is None and self._read_transport is None:
+            # Never attached: the descriptors are still this channel's own.
+            for fd in (self.read_fd, self.write_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass  # already gone
         self.closed = True
         if self.writer is not None:
             self.writer.close()
@@ -188,7 +202,12 @@ def detach_tree_descriptors() -> bool:
     global _inherited
     if not tree_descriptors_valid():
         return False
-    read_fd, write_fd = os.dup(TREE_READ_FD), os.dup(TREE_WRITE_FD)
+    read_fd = os.dup(TREE_READ_FD)
+    try:
+        write_fd = os.dup(TREE_WRITE_FD)
+    except OSError:
+        os.close(read_fd)
+        raise
     for fd in (TREE_READ_FD, TREE_WRITE_FD):
         os.close(fd)
     _inherited = InheritedChannel(read_fd, write_fd)

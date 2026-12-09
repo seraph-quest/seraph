@@ -113,6 +113,19 @@ export class WorkerHost {
     if (this.child?.pid !== undefined) this.send('worker.shutdown');
   }
 
+  /** A plugin threw outside any call (#1211). The worker is told by parent loss and stops in order; this process
+   * ends with `treeLost` once it has gone. Returns false when there is no live worker to wait for. */
+  treeCrashed(): boolean {
+    const child = this.child;
+    if (child === undefined || child.exitCode !== null || child.signalCode !== null) return false;
+    const streams = child.stdio as unknown as readonly ({ destroy(): void } | null | undefined)[];
+    streams[TREE_FDS.toWorker]?.destroy();
+    streams[TREE_FDS.fromWorker]?.destroy();
+    this.abandoned = { code: EXIT.treeLost, reason: 'plugin_tree_crashed' };
+    child.stdin?.destroy();
+    return true;
+  }
+
   /** The operator's explicit second interrupt: kill the worker and its group now. */
   force(): void {
     this.forced = true;
@@ -131,7 +144,9 @@ export class WorkerHost {
     if (this.abandoned && signal === null && (code === 0 || code === PARENT_LOST)) return this.abandoned;
     // The tree closes the channel before this process learns it failed, so the worker usually reports the loss
     // first. Either order is the same event.
-    if (signal === null && code === WORKER_TREE_LOST) return { code: EXIT.treeLost, reason: 'plugin_tree_lost' };
+    if (signal === null && code === WORKER_TREE_LOST) {
+      return this.abandoned?.code === EXIT.treeLost ? this.abandoned : { code: EXIT.treeLost, reason: 'plugin_tree_lost' };
+    }
     if (signal !== null) return { code: 128 + constants.signals[signal], reason: this.forced ? 'worker_force_killed' : 'worker_killed' };
     if (code !== 0) return { code: code ?? EXIT.workerLost, reason: 'worker_failed' };
     // Exit 0 is a clean stop only when this process asked for it.

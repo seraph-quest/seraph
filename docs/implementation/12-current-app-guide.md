@@ -1792,8 +1792,8 @@ cockpit while the worker kept running (review B1 on #1351). The tree now runs in
 supervisor, and a worker whose Cordis session is lost or fenced, or whose channel to
 the tree had to close, stops with exit 77, so the whole tree restarts.
 A boot that ends blocked is different: its session ended in order (a provider report
-or activation failed, or the Node or package check failed), so the worker keeps
-serving rather than restarting in a loop. Management,
+or activation failed), or it never opened one (the Node or package check failed), so
+the worker keeps serving rather than restarting in a loop. Management,
 settings and the repair routes stay up. An interface already cut over to Cordis
 answers `cordis_boot_proof_missing` until a start proves the tree again, or until the
 operator rolls it back with `POST /api/runtime/composition/domains/{domain}/owner`
@@ -1970,7 +1970,7 @@ launcher step (backend/managed_entry.py)  checks Node and the package, then beco
 ```
 
 **Plugin tree (#1211).** The supervisor runs the Cordis plugin tree itself and serves
-it to the worker over two inherited pipes, one per direction (descriptors 4 and 5 of
+it to the worker over two inherited descriptors (socket pairs), one per direction (descriptors 4 and 5 of
 the worker). The frames, digests, nonces and fencing are the ones the old Cordis
 child used; only the transport changed. The worker starts no tree; its only Node process
 is the `node --version` check that the reviewed composition records. A boot is

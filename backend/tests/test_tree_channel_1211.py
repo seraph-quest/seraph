@@ -201,10 +201,12 @@ async def test_a_channel_that_cannot_attach_stops_the_worker(tree):
         assert not await host.start()
         assert (host.state, host.reason) == ("blocked", "cordis_channel_unavailable")
         assert lost == ["plugin_tree_channel_closed"]
+        # Closing a channel that never attached gives its descriptors up too.
+        for descriptor in (tree.from_tree, tree.to_tree):
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
     finally:
-        # The channel never took the descriptors over.
-        os.close(tree.from_tree)
-        os.close(tree.to_tree)
+        await _stop(host)
 
 
 async def test_a_failed_attach_closes_the_channel_and_stops_the_worker(tree, monkeypatch):

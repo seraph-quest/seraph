@@ -3,7 +3,7 @@
  *   launcher (backend/managed_entry.py) -> this process (and its plugin tree) -> one Python worker (the backend)
  *
  * It validates its own invocation and the reviewed package, starts the worker, reports readiness, passes a stop on
- * and waits for it. It also runs the plugin tree (#1211) and serves it to the worker over two inherited pipes
+ * and waits for it. It also runs the plugin tree (#1211) and serves it to the worker over two inherited descriptors
  * (`bootstrap.ts`): the worker composes nothing in Node itself. It reads no setting and no secret and opens no
  * socket, but it holds the tree's in-memory call data while a call runs. If the tree fails, the worker is told by
  * parent loss and this process ends with `treeLost`; if this process dies, the worker sees the same parent loss. */
@@ -61,9 +61,11 @@ async function main(): Promise<number> {
   process.on('SIGTERM', () => host.stop());
   process.on('SIGINT', () => { if (++interrupts > 1) host.force(); else host.stop(); });
   process.on('SIGHUP', () => { if (options.hangup === 'stop') host.stop(); });
-  // A plugin that throws outside any call ends this process; say so, and leave no ready file behind. The
-  // worker sees parent loss and stops in order.
+  // A plugin that throws outside any call ends this process. The tree's channel and the worker's stdin close at
+  // once, the worker stops in order, and this process ends after it with plugin_tree_crashed (76). With no live
+  // worker it ends now, leaving no ready file behind.
   const crashed = (): void => {
+    if (host.treeCrashed()) return;
     removeReady(options.readyFile);
     report('exit', { code: EXIT.treeLost, reason: 'plugin_tree_crashed' });
     process.exit(EXIT.treeLost);

@@ -6,8 +6,8 @@
  *
  * One channel carries successive sessions. A session starts with `bootstrap.hello` at sequence 1 and a fresh boot
  * nonce, composes a fresh tree, and ends with `runtime.shutdown`; the next hello may then start the next session
- * (the #1344 maintenance restart). Anything else that breaks the protocol fences the tree: `serveTree` rejects, and
- * the supervisor ends, which its worker sees as parent loss. */
+ * (the #1344 maintenance restart). Anything else that breaks the protocol fences the tree: both directions close at
+ * once and `serveTree` rejects; the supervisor closes its worker's stdin (parent loss) and ends after the worker. */
 import type { Readable, Writable } from 'node:stream';
 import { Composition, DROPPABLE_BUNDLES, packageIdentity, PACKAGE_ROOT, parseDropped } from './composition.js';
 import { InputEnded, MAX_PENDING, ProtocolError, readFrames, writeFrame, validateFacadeRequest, validateIncomingDeadline, validateProviderReport, type FacadeActivate, type Frame, type Json, type Method } from './protocol.js';

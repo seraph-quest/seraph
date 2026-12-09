@@ -232,6 +232,20 @@ describe("Saved own server", () => {
     expect(dotOf()).not.toContain("green");
   });
 
+  it.each(["own_server_purpose_consent_required", "provider_policy_revoked"])(
+    "a route waiting on the operator's OK (%s) is amber, not red", (code) => {
+      renderPanel(settingsOf(raw(ownReady())), { route: { inference_ready: false, reasons: [code], policy: "own_server_only",
+        reason_label: "Seraph needs your OK before sending text to your own server." } });
+      expect(screen.getByTestId("own-server-reason")).toHaveTextContent("Seraph needs your OK before sending text to your own server.");
+      expect(dotOf()).toContain("yellow");
+    });
+
+  it("a blocked route that is not about consent is red", () => {
+    renderPanel(settingsOf(raw(ownReady())), { route: { inference_ready: false, reasons: ["own_server_route_inactive"],
+      policy: "own_server_only", reason_label: null } });
+    expect(dotOf()).toContain("red");
+  });
+
   it("without the chat route it says it can't confirm it, and is not green", () => {
     renderPanel(settingsOf(raw(ownReady())), { route: null });
     expect(statusLine()).toHaveTextContent("Text is set to your own server at gpu-host.");

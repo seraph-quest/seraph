@@ -8,7 +8,7 @@ import type {
   ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerProviderChoice, OwnServerSlotName, OwnServerTestResult,
 } from "../../lib/modelFabric";
 import { CLIENT_STOPPED_WAITING, OwnServerRequestError, postOwnServerCheck, postOwnServerTest } from "../../lib/ownServerActions";
-import { isOwnServerRoute } from "./ModelCard";
+import { OWN_SERVER_CONSENT_CODES, isOwnServerRoute } from "./ModelCard";
 import type { ChatRouteReadiness } from "./ModelCard";
 import { SettingsRow, settingsActionClass, settingsLinkClass } from "./settingsLayout";
 import type { SettingsTone } from "./settingsLayout";
@@ -277,7 +277,8 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh,
     status = `Text is set to your own server${own?.host ? ` at ${own.host}` : ""}.`;
     if (ownRoute && ownRoute.inference_ready) { tone = "good"; detail = own?.cost_label ?? null; }
     else if (ownRoute) {
-      tone = "bad";
+      // Waiting on the operator's OK is amber, as on the Model card; anything else is blocked.
+      tone = ownRoute.reasons.some(code => OWN_SERVER_CONSENT_CODES.has(code)) ? "warn" : "bad";
       detail = <p className="text-[10px] text-retro-text/80" data-testid="own-server-reason">{ownRoute.reason_label
         ?? ownServerCodeText(ownRoute.reasons[0] ?? null, own?.host)}</p>;
     } else { tone = "warn"; detail = "Seraph can't confirm the chat route right now."; }

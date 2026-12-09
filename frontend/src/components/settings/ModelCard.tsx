@@ -32,7 +32,7 @@ export function isOwnServerRoute(route: ChatRouteReadiness | null | undefined): 
   return route?.policy === "own_server_only";
 }
 
-const OWN_SERVER_CONSENT_CODES = new Set(["own_server_purpose_consent_required", "provider_policy_revoked"]);
+export const OWN_SERVER_CONSENT_CODES: ReadonlySet<string> = new Set(["own_server_purpose_consent_required", "provider_policy_revoked"]);
 
 export type ModelCardState =
   | "loading" | "unreadable" | "missing_key" | "not_set_up" | "needs_ok"

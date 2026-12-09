@@ -383,7 +383,7 @@ async function boundedJsonRequest(
   }
 }
 
-/** DOM id of the status re-read under Details, where Check sandbox lands. */
+/** DOM id of the status re-read under Details. */
 export const REPO_SANDBOX_CHECK_ID = "repo-sandbox-check";
 
 type RepoSandboxCard = CardState<"checking" | "unreadable" | "off" | "ready" | "blocked">;
@@ -417,7 +417,7 @@ function savedSandboxCard(saved: RepoSandboxPayload): RepoSandboxCard {
     return { kind: "ready", status: "Ready. Each job asks for your OK before it runs on this computer.", tone: "good", detail: backend };
   }
   if (saved.execution_ready) return { kind: "ready", status: "Ready.", tone: "good", detail: backend };
-  return { kind: "blocked", status: "Blocked: not verified yet.", tone: "warn", detail: backend, action: "Check sandbox", reveal: REPO_SANDBOX_CHECK_ID };
+  return { kind: "blocked", status: "Blocked: not verified yet.", tone: "warn", detail: backend, action: "Check sandbox", retry: true };
 }
 
 export function RepoSandboxPanel() {

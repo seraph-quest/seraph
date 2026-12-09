@@ -157,9 +157,9 @@ describe("Goal watches card", () => {
     checkWording(card);
   });
 
-  it("offers Add watch only as a way into Details, and Try again after a failed read", () => {
+  it("offers New watch only as a way into Details, and Try again after a failed read", () => {
     expect(goalWatchesCard({ goals, goalsLoaded: true, goalsFailed: false, watches: watchState([watch()]) }))
-      .toMatchObject({ action: "Add watch", reveal: "source-watch-source" });
+      .toMatchObject({ action: "New watch", reveal: "source-watch-source" });
     expect(goalWatchesCard({ goals, goalsLoaded: true, goalsFailed: false, watches: watchState([watch()], true, true) }))
       .toMatchObject({ status: "1 goal watch.", tone: "warn", detail: CARD_LAST_SEEN, action: "Try again", retry: true });
   });
@@ -177,11 +177,11 @@ describe("Goal watches card", () => {
     expect(nextCronRun("0 8 * * 1", "UTC", now)).toBeNull();
   });
 
-  it("lists watches with their next run on top; Add watch opens Details on the source field", async () => {
+  it("lists watches with their next run on top; New watch opens Details on the source field", async () => {
     vi.stubGlobal("fetch", routes({ "/api/goals/tree": goalTree, "/api/capabilities/source-watches": [watch()] }));
     const view = render(<SourceWatchPanel />);
     expect(await screen.findByText(/^Ship the report: next run /)).toBeInTheDocument();
-    await revealsOnto(view, "1 goal watch.", "Add watch", () => screen.getByLabelText("Guardian source"));
+    await revealsOnto(view, "1 goal watch.", "New watch", () => screen.getByLabelText("Guardian source"));
   });
 
   it("Review opens Details on the blocked watch", async () => {
@@ -234,18 +234,21 @@ describe("Repo sandbox card", () => {
   });
 
   it("only re-reads or opens Details, and marks the last state after a failed read or save", () => {
-    expect(repoSandboxCard(saved({}), false, false)).toMatchObject({ action: "Check sandbox", reveal: "repo-sandbox-check" });
+    // Check sandbox re-reads the status; it never saves.
+    expect(repoSandboxCard(saved({}), false, false)).toMatchObject({ action: "Check sandbox", retry: true });
     expect(repoSandboxCard(saved({ execution_ready: true }), false, true)).toMatchObject({ status: "Ready.", tone: "warn", detail: CARD_LAST_SEEN, retry: true });
     expect(repoSandboxCard(saved({ execution_ready: true }), false, false, true)).toMatchObject({ status: "Ready.", tone: "warn", detail: CARD_MAYBE_STALE });
   });
 
-  it("Check sandbox opens Details on the status check, and sends nothing", async () => {
-    vi.stubGlobal("fetch", routes({ "/api/settings/repo-sandbox": sandboxPayload }));
-    const view = render(<RepoSandboxPanel />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "refresh status" })).toBeEnabled());
-    const details = await revealsOnto(view, "Blocked: not verified yet.", "Check sandbox", () => screen.getByRole("button", { name: "refresh status" }));
-    expect(details).toContainElement(screen.getByLabelText("Repository execution backend"));
-    expect(details).toContainElement(screen.getByText(/Choose the server-owned executor/));
+  it("Check sandbox reads the status again and sends nothing else", async () => {
+    vi.stubGlobal("fetch", routes({ "/api/settings/repo-sandbox": inTurn(() => ok(sandboxPayload), () => ok({ ...sandboxPayload, execution_ready: true, preparation_ready: true })) }));
+    render(<RepoSandboxPanel />);
+    expect(await screen.findByText("Blocked: not verified yet.")).toBeInTheDocument();
+    const check = screen.getByRole("button", { name: "Check sandbox" });
+    await waitFor(() => expect(check).toBeEnabled());
+    fireEvent.click(check);
+    expect(await screen.findByText("Ready.")).toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
   });
 
   it("keeps the last state seen when a refresh fails, and Try again reads again", async () => {

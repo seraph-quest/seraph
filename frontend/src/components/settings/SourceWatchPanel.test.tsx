@@ -38,10 +38,6 @@ describe("SourceWatchPanel", () => {
     expect(screen.queryByLabelText("Guardian goal revision")).not.toBeInTheDocument();
     expect(screen.getByText(/Ship the report · revision 6/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Guardian source"), { target: { value: "notes/plan.md" } });
-    // The card's Add watch only opens Details; the form's Add watch is then the only one.
-    await screen.findByText("No goal watches yet.");
-    fireEvent.click(screen.getAllByRole("button", { name: "Add watch" })[0]);
-    expect(screen.getAllByRole("button", { name: "Add watch" })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Add watch" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "POST")).toBe(true));
     const postCall = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "POST");

@@ -82,7 +82,7 @@ export function goalWatchesCard({ goals, goalsLoaded, goalsFailed, watches }: Go
 
 function watchListCard(watches: SourceWatchRecord[]): GoalWatchesCard {
   if (watches.length === 0) {
-    return { kind: "none", status: "No goal watches yet.", tone: "off", action: "Add watch", reveal: SOURCE_WATCH_SOURCE_ID };
+    return { kind: "none", status: "No goal watches yet.", tone: "off", action: "New watch", reveal: SOURCE_WATCH_SOURCE_ID };
   }
   const blocked = watches.filter(sourceWatchBlocked);
   if (blocked.length > 0) {
@@ -101,7 +101,7 @@ function watchListCard(watches: SourceWatchRecord[]): GoalWatchesCard {
     kind: "on",
     status: watches.length === 1 ? "1 goal watch." : `${watches.length} goal watches.`,
     tone: "good",
-    action: "Add watch",
+    action: "New watch",
     reveal: SOURCE_WATCH_SOURCE_ID,
   };
 }

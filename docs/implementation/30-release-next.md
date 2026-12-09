@@ -19,7 +19,10 @@ None yet.
 
 - The **Native** card in Settings → Accounts is now called **Desktop**, and
   links and labels that pointed to "Settings → Accounts → Native" now say
-  Desktop. Its controls are under the card's **Details**.
+  Desktop. Its controls are under the card's **Details**. Delivery routing
+  now says "via desktop notification", and when the desktop helper is
+  switched off the card says "The desktop link is turned off
+  (DAEMON_ENABLED=false)."
 
 ### Details
 

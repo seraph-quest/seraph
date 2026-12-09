@@ -99,6 +99,9 @@ interface ContinuitySnapshot {
 }
 
 function formatSurfaceLabel(value: string): string {
+  // The settings card calls the macOS helper "Desktop", so its notifications
+  // are desktop notifications here too.
+  if (value === "native_notification") return "desktop notification";
   return value.replace(/_/g, " ");
 }
 

@@ -272,7 +272,7 @@ class TestObserverAPI:
         assert daemon["connected"] is False
         assert daemon["daemon_state"] == "disabled"
         assert daemon["last_error_kind"] == "configured_off"
-        assert "DAEMON_ENABLED=false" in daemon["status_reason"]
+        assert daemon["status_reason"] == "The desktop link is turned off (DAEMON_ENABLED=false)."
         assert "DAEMON_ENABLED=true" in daemon["recovery_hint"]
         native_transport = next(
             item for item in payload["reach"]["transport_statuses"] if item["transport"] == "native_notification"

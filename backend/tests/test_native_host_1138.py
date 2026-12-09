@@ -83,6 +83,8 @@ def _manage(tmp_path: Path, body: str, *, env_file: Path | None = None, env: str
         f"PID_DIR={shlex.quote(str(tmp_path / 'pids'))}",
         f"LOG_DIR={shlex.quote(str(tmp_path / 'run-logs'))}",
         f"HOST_BACKEND_PID_FILE={shlex.quote(str(tmp_path / 'pids' / 'host.pid'))}",
+        f"HOST_BACKEND_READY_FILE={shlex.quote(str(tmp_path / 'pids' / 'host.ready'))}",
+        f"HOST_MANAGEMENT_ONLY_FILE={shlex.quote(str(tmp_path / 'pids' / 'host-management-only'))}",
         f"HOST_BACKEND_LOG_FILE={shlex.quote(str(tmp_path / 'run-logs' / 'host.log'))}",
         f"HOST_VENV_PYTHON={shlex.quote(sys.executable)}",
         # No systemd user unit, no Docker, not in a container unless a test says so.
@@ -138,10 +140,19 @@ def test_host_up_refuses_before_starting_anything(tmp_path, stub, message):
 def test_server_argv_is_loopback_single_worker_with_loopback_proxy_trust_and_no_reload(tmp_path):
     result = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [
+    direct = [
         sys.executable, "-B", "-m", "uvicorn", "src.app:create_app", "--factory",
         "--host", "127.0.0.1", "--port", "8123", "--workers", "1", "--no-server-header",
         "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,::1"]
+    # #1210: the managed entry, which trusts FORWARDED_ALLOW_IPS from the environment; the direct
+    # server is only its management-only answer.
+    assert result.stdout.splitlines() == [
+        sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", "8123",
+        "--ready-file", str(tmp_path / "pids" / "host.ready"),
+        "--management-only-file", str(tmp_path / "pids" / "host-management-only"), "--otherwise", *direct]
+    management_only = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123 MANAGEMENT_ONLY_REASON=node_missing\n"
+                              "host_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
+    assert management_only.stdout.splitlines() == direct
     manage = (ROOT / "manage.sh").read_text()
     host_block = manage[manage.index("function host_backend_argv()"):manage.index("function host_backend_running()")]
     assert "--reload" not in host_block and "0.0.0.0" not in host_block
@@ -162,11 +173,13 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
         "print(json.dumps({k: (\"<set>\" if k == \"OPERATOR_AUTH_SECRET\" else x) for k, x in v.items()}))'",
     ))
     # Names that are no shell identifiers cannot be un-exported by bash.
-    result = _manage(tmp_path, body, env_file=env_file, ambient={"npm_config_//registry/:_authToken": "leak", "a.b": "leak"})
+    result = _manage(tmp_path, body, env_file=env_file, ambient={
+        "npm_config_//registry/:_authToken": "leak", "a.b": "leak", "CORDIS_NODE_PATH": "/opt/node"})
     assert result.returncode == 0, result.stderr
     assert SENTINEL not in result.stdout + result.stderr
     environment = json.loads(result.stdout)
-    assert "AMBIENT_SHELL_ONLY" not in environment
+    assert "AMBIENT_SHELL_ONLY" not in environment and "leak" not in environment.values()
+    assert environment["CORDIS_NODE_PATH"] == "/opt/node"  # the Node this launcher checked, also from the shell
     assert "LD_PRELOAD" not in environment and "PYTHONPATH" not in environment
     assert "NODE_OPTIONS" not in environment and "GCONV_PATH" not in environment
     assert environment["OPERATOR_AUTH_SECRET"] == "<set>"
@@ -181,7 +194,7 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
     assert environment["LOCAL_LLM_API_BASE"] == ""
     assert environment["BACKEND_BIND_HOST"] == "127.0.0.1"
     assert environment["OPERATOR_AUTH_TRUSTED_PROXY_IPS"] == environment["FORWARDED_ALLOW_IPS"] == "127.0.0.1,::1"
-    base = {"PATH", "HOME", "USER", "LANG", "TZ"}
+    base = {"PATH", "HOME", "USER", "LANG", "TZ", "CORDIS_NODE_PATH"}
     file_keys = {line.split("=", 1)[0] for line in env_file.read_text().splitlines()}
     overrides = set(_native_overrides())
     assert set(environment) <= base | file_keys | overrides
@@ -220,7 +233,18 @@ def test_every_compose_forced_key_has_a_native_override_or_is_named_container_on
 _FAKE_SERVER = r'''
 import os, signal, subprocess, sys
 marker = sys.argv[1]
-child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+# "sessions": the managed shape (#1210), a worker in its own session with a tool in yet another one.
+PAUSE = "import signal; signal.pause()"
+WORKER = ("import subprocess, sys; tool = subprocess.Popen([sys.executable, '-c', sys.argv[1]], start_new_session=True); "
+          "print(tool.pid, flush=True); tool.wait()")
+tool = None
+if sys.argv[3] == "sessions":
+    child = subprocess.Popen([sys.executable, "-c", WORKER, PAUSE], start_new_session=True, stdout=subprocess.PIPE)
+    tool = int(child.stdout.readline())
+    with open(os.path.join(marker, "tool.pid"), "w") as out:
+        out.write(str(tool))
+else:
+    child = subprocess.Popen([sys.executable, "-c", PAUSE])
 def on_term(_signum, _frame):
     # The launcher must signal only the server: its child is still running now.
     with open(os.path.join(marker, "term"), "w") as out:
@@ -285,6 +309,15 @@ def test_host_down_force_kills_the_whole_tree(tmp_path):
     # The child was KILLed with its parent; init reaps it once it is reparented.
     wait_until_blocking(lambda: _gone(child), what="the killed server's child to be gone")
     assert not (tmp_path / "pids" / "host.pid").exists()
+
+
+@POSIX_ONLY
+def test_host_down_force_reaches_what_the_worker_started_in_another_session(tmp_path):
+    result = _manage(tmp_path, _fake_server_script(tmp_path, "sessions") + "\nhost_command down --force")
+    assert result.returncode == 0, result.stderr
+    for name in ("child.pid", "tool.pid"):
+        pid = int((tmp_path / name).read_text())
+        wait_until_blocking(lambda: _gone(pid), what=f"{name} to be gone")
 
 
 @POSIX_ONLY

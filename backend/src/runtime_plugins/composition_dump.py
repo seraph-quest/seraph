@@ -251,7 +251,7 @@ def offline_profile(workspace: Path, *, requested: str | None,
 def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, profile: str | None = None,
                              deployment_environment: str = "development") -> dict[str, Any]:
     """The same dump from a stopped or running workspace, opened read-only; no child is started."""
-    from .composition import CORDIS_VERSION, CompositionBlocked, reviewed_composition
+    from .composition import CORDIS_VERSION, CompositionBlocked, reviewed_composition, scoped_composition
     database = workspace / "seraph.db"
     rows: dict[str, Any] | None = None
     if not database.is_file():
@@ -272,8 +272,11 @@ def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, 
         except sqlite3.Error:
             state, reason = "unavailable", "composition_inventory_unavailable"
     facts: dict[str, Any] = {"cordis_version": CORDIS_VERSION}
+    selected = offline_profile(workspace, requested=profile, deployment_environment=deployment_environment)
     try:
-        reviewed = reviewed_composition(node_path=node_path)
+        # Scoped like the running child (#1210); an invalid profile starts nothing, so it scopes nothing.
+        reviewed = scoped_composition(reviewed_composition(node_path=node_path), selected.profile.bundles
+                                      if isinstance(selected, ComposedProfile) else None)
         facts.update(profile_id=reviewed.profile["profile_id"], state="available", reason=None,
                      package_digest=reviewed.package_digest, composition_digest=reviewed.composition_digest,
                      plugin_digests=dict(reviewed.plugin_digests or {}),
@@ -282,8 +285,7 @@ def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, 
         facts.update(state="blocked", reason=exc.reason)
     return build_composition_dump(rows, inventory_state=state, inventory_reason=reason, cordis=facts,
                                   plugins=None, source="offline",
-                                  profile=offline_profile(workspace, requested=profile,
-                                                          deployment_environment=deployment_environment))
+                                  profile=selected)
 
 
 def main(argv: list[str] | None = None) -> int:

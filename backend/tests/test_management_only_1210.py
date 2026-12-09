@@ -156,6 +156,7 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     from src.runtime_plugins.adapters import adapter_gate
     from src.runtime_plugins.lifecycle import runtime_lifecycle
     from src.runtime_plugins.mail_seam import mail_seam
+    from src.workspace.production import runtime_workspace_owner_held
 
     _enable_local_mode(monkeypatch)
     monkeypatch.setattr(settings, "seraph_management_only", CAUSE)
@@ -172,6 +173,7 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     monkeypatch.setattr("src.integrations.disconnected_reads.remove_stored_reads", removed)
     client, stack, _factory = _make_local_sync_client(monkeypatch)
     try:
+        assert runtime_workspace_owner_held()  # in development too: a second start on the workspace is refused
         app_module.init_scheduler.assert_called_once_with(retention_only=True)
         removed.assert_awaited_once_with()  # what disconnected accounts left goes without Node too
         assert client.get("/api/auth/session").status_code == 200
@@ -191,9 +193,45 @@ def test_a_management_only_boot_starts_no_agent_service_and_leaves_nothing_behin
     finally:
         stack.close()
     started.assert_not_called()
+    assert not runtime_workspace_owner_held()
     assert (cordis_host.state, cordis_host.reason) == ("stopped", "not_started")
     assert interface_gate.management_only is None and interface_gate.attached is False
     assert management_only_status()["active"] is False
+
+
+def test_a_ledger_check_still_running_at_the_stop_ends_before_the_lease_is_released(monkeypatch):
+    """The application's shutdown, which the managed worker runs too, waits for the off-lock ledger pass (#1095)."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    import src.app as app_module
+    from src.workflows.inference_ledger import start_due_full_pass
+    from src.workspace.production import runtime_workspace_owner_held
+
+    _enable_local_mode(monkeypatch)
+    monkeypatch.setattr(settings, "seraph_management_only", CAUSE)
+    stopping, held_at_end = threading.Event(), []
+    join = app_module.join_tracked_threads
+
+    def observed(**options):
+        stopping.set()  # only the join lets the pass go on: without one it never ends
+        return join(**options)
+
+    monkeypatch.setattr(app_module, "join_tracked_threads", observed)
+
+    async def ledger_pass():
+        await asyncio.to_thread(stopping.wait)
+        held_at_end.append(runtime_workspace_owner_held())
+
+    _client, stack, _factory = _make_local_sync_client(monkeypatch)
+    try:
+        start_due_full_pass(SimpleNamespace(host_root="fixture-1210"),
+                            SimpleNamespace(deployment_id="fixture-1210", revision=1), ledger_pass)
+        stack.close()
+        assert held_at_end == [True] and not runtime_workspace_owner_held()
+    finally:
+        stopping.set()
+        stack.close()
 
 
 @pytest.mark.asyncio
@@ -237,7 +275,7 @@ def _receipt(reason: str) -> str:
 CHECKS = [(_receipt("node_missing"), 1, "node_missing"), (_receipt("node_unsupported"), 1, "node_unsupported"),
           (_receipt("runtime_package_missing"), 1, "runtime_package_missing"),
           (_receipt("build_dependencies_missing"), 1, "build_dependencies_missing"),
-          # Present but slow, or a check that could not run: the backend starts in full and decides itself.
+          # Present but slow, or a check that could not run: the managed entry checks again and waits.
           (_receipt("node_probe_unresponsive"), 1, ""), ("", 1, ""),
           ('{"state": "available", "reason": null}', 0, "")]
 

@@ -737,11 +737,16 @@ async def _provider_worker_lifespan(app: FastAPI):
     # /app/data bind, and the same lock inode is held for the whole backend
     # lifetime so host backup/restore cannot observe or replace a live
     # generation), then activates state, authority, audit and tasks or aborts.
+    from src.runtime_plugins.managed_serving import managed_listener
+    from src.runtime_plugins.management_only import management_only_cause
     from src.runtime_plugins.worker import ProviderWorker, attach
 
     _log_agent_command_host()
-    worker = attach(ProviderWorker(
-        hold_workspace_lock=settings.deployment_environment.strip().lower() in {"prod", "production"}))
+    # #1210: without the reviewed Cordis runtime the launcher asks for the management-only boot.
+    cause = management_only_cause()
+    # #1210: a backend a managed launcher started owns its workspace in every deployment environment.
+    worker = attach(ProviderWorker(hold_workspace_lock=managed_listener() is not None or cause is not None
+                                   or settings.deployment_environment.strip().lower() in {"prod", "production"}))
     app.state.provider_worker = worker
     shutdown_error: Exception | None = None
     try:
@@ -753,9 +758,6 @@ async def _provider_worker_lifespan(app: FastAPI):
     # disposes the engine and disconnects MCP.
     try:
         await worker.activate()
-        # #1210: without the reviewed Cordis runtime the launcher asks for the management-only boot.
-        from src.runtime_plugins.management_only import management_only_cause
-        cause = management_only_cause()
         await _create_workspace_defaults()
         if cause is None:
             services = _lifespan_services(app)

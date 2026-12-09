@@ -12,7 +12,7 @@ from typing import Any
 
 from src.utils.clock import get_clock
 
-from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async
+from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async, scoped_composition
 from .contracts import SERVICE_METHODS, validate_request, validate_result
 from .protocol import MAX_PENDING, ProtocolError, encode_frame, read_frame, rpc_deadline
 
@@ -301,6 +301,10 @@ class CordisHost:
             self.state, self.reason = "blocked", exc.reason
             self._plugins = []
             return False
+        # #1210: the child composes only what the booted profile selects (headless drops the cockpit and edge).
+        from .profiles import booted_profile
+        booted = booted_profile()
+        self.reviewed = scoped_composition(self.reviewed, None if booted is None else booted.profile.bundles)
         if self._native_services and self.service_dispatch is None:
             # Construction has no DB/contact side effects. Resolve the fixed
             # owner only after the reviewed package preflight.
@@ -325,7 +329,7 @@ class CordisHost:
         # Reserve process ownership before subprocess creation. Shield creation
         # so cancellation cannot lose the returned trusted child handle.
         spawn = self._task("spawn", asyncio.create_subprocess_exec(
-            str(self.reviewed.node), str(self.reviewed.entrypoint),
+            *self.reviewed.child_argv,
             cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=1_048_580,

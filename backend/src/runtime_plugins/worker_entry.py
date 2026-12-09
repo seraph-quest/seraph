@@ -1,7 +1,7 @@
 """The passive provider-worker entry, ``python -m src.runtime_plugins.worker`` (#1207, #1026 §7 phase 1).
 
-A supervising parent (the ``python-provider-host`` plugin from #1208/#1210;
-tests until then) spawns this process with ``worker_launch``: a fixed
+A supervising parent (the managed entry, ``runtime/cordis/src/worker_host.ts``,
+#1210) spawns this process with ``worker_launch``: a fixed
 absolute interpreter, ``-I -B``, a closed argv and a closed environment. The
 worker then serves one length-framed stdio channel. It is passive: it answers
 the parent's requests and never asks the parent for anything.
@@ -25,6 +25,9 @@ Order, which the design review fixes (items 2, 3, 4 and 7 on #1026):
 5. Only now are settings (and with them the env file) loaded. The composition
    profile is validated, the worker takes the workspace owner lock and
    activates the mandatory providers first (``ProviderWorker``, #1024).
+   In serving mode (``SERAPH_WORKER_LAUNCH_FD``, #1210) the worker first takes
+   its environment from the launch record and then runs the application, whose
+   lifespan does all of this; see ``managed_serving``.
 6. Frames are served until ``worker.shutdown``, a signal or parent loss, then
    the #1024 shutdown order runs and the lock is released last.
 
@@ -48,6 +51,7 @@ import signal
 import stat
 import struct
 import sys
+import time
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -79,6 +83,7 @@ PROVIDER_STATES = frozenset({"inactive", "active", "awaiting_facade", "degraded"
 PARENT_PID_ENV = "SERAPH_WORKER_PARENT_PID"
 SETTINGS_ENV_FILE_ENV = "SERAPH_SETTINGS_ENV_FILE"
 WORKSPACE_ENV = "WORKSPACE_DIR"
+LAUNCH_FD_ENV = "SERAPH_WORKER_LAUNCH_FD"
 # The closed environment, classified in the source inventory's vocabulary
 # (``inventory.ENV_READ_KINDS``). Never a credential and never a composition
 # flag: Python reads its env file itself, so the env file is the only source
@@ -87,6 +92,7 @@ WORKER_ENV: Mapping[str, tuple[str, str]] = MappingProxyType({
     PARENT_PID_ENV: ("server_process", "the supervising parent's pid, checked once parent-death is armed"),
     SETTINGS_ENV_FILE_ENV: ("path", "the env file the worker's settings read; empty loads none"),
     WORKSPACE_ENV: ("path", "the workspace root"),
+    LAUNCH_FD_ENV: ("server_process", "fd 3 holds the launch record: serve the application (#1210)"),
     "PATH": ("platform", "a fixed system search path"),
     "LANG": ("platform", "locale"),
     "LC_ALL": ("platform", "locale"),
@@ -108,9 +114,11 @@ EXIT_CODES: Mapping[str, int] = MappingProxyType({
     "invocation_refused": 64,         # interpreter flags, argv, env or stdio not closed
     "protocol_violation": 65,         # malformed, unknown or out-of-order frame; slots exhausted
     "composition_refused": 66,        # the composition profile or a patch layer was refused
+    "launch_record_invalid": 67,      # serving mode: fd 3 is not a complete launch record
     "hardening_unavailable": 69,      # prctl failed on Linux; never runs unhardened
     "internal_error": 70,             # an unexpected exception
     "parent_lost": 71,                # stdin EOF, broken stdout, PDEATHSIG, kqueue NOTE_EXIT, wrong parent at start
+    "listener_unavailable": 72,       # serving mode: the address cannot be bound
     "workspace_owner_busy": 73,       # another process holds the workspace owner lock
     "workspace_lock_unavailable": 74,  # the lock path is unsafe, unavailable or the root moved
     "hangup": 75,                     # an unrequested SIGHUP that is not PDEATHSIG; orderly, but worker loss
@@ -122,8 +130,8 @@ _PR_SET_PDEATHSIG, _PR_GET_PDEATHSIG, _PR_GET_DUMPABLE, _PR_SET_DUMPABLE = 1, 2,
 PARENT_DEATH_SIGNAL = signal.SIGHUP
 _STOP_SIGNALS = ((signal.SIGTERM, "stopped", "worker_signal_terminate"),
                  (signal.SIGINT, "stopped", "worker_signal_interrupt"))
-# SIGHUP is parent death only when it is Linux's PDEATHSIG: the kernel
-# reparents the worker before delivering it, so the parent no longer matches.
+# SIGHUP is parent death only when it is Linux's PDEATHSIG: the parent is then
+# already another one, or its main thread is marked as ending (``_linux_exiting``).
 # Any other SIGHUP (macOS, a terminal hangup, or one sent by a process) is an
 # unrequested stop: orderly shutdown, but its own non-zero exit (``hangup``).
 
@@ -207,6 +215,9 @@ def _env_problem(env: Mapping[str, str], *, platform: str | None) -> tuple[str, 
         elif name in {SETTINGS_ENV_FILE_ENV, WORKSPACE_ENV}:
             if (value or name == WORKSPACE_ENV) and not os.path.isabs(value):
                 bad.append(name)
+        elif name == LAUNCH_FD_ENV:
+            if value != "3":
+                bad.append(name)
         elif name == "PATH":
             if value != WORKER_PATH:
                 bad.append(name)
@@ -263,7 +274,7 @@ def _validate_response(method: str, payload: Any) -> None:
                          "env_names", "hardening"})
         integer(payload["pid"], 2)
         order, names = payload["activation_order"], payload["env_names"]
-        if (payload["state"] != "ready" or payload["workspace_lock"] != "held" or payload["mandatory_ready"] is not True
+        if (payload["state"] != "ready" or payload["workspace_lock"] != "held" or type(payload["mandatory_ready"]) is not bool
                 or type(order) is not list or not all(type(item) is str and TOKEN.fullmatch(item) for item in order)
                 or type(names) is not list or not all(type(item) is str and TOKEN.fullmatch(item) for item in names)):
             raise ProtocolError("invalid hello")
@@ -615,6 +626,9 @@ class _Session:
         encode(response, kind="response")  # validate now: a bad payload fails its own request, not the writer
         self.outbox.put(lambda seq: encode({**response, "seq": seq}, kind="response"), control=control)
 
+    def acknowledge_shutdown(self, request: dict[str, Any]) -> None:
+        self._respond(request, {"state": "stopped", "workspace_lock": "released"}, control=True)
+
     async def drain(self) -> None:
         """Finish every admitted ordinary request; none is abandoned mid-way."""
         while self.tasks:
@@ -628,8 +642,25 @@ def _projection(snapshot: dict[str, Any]) -> dict[str, Any]:
             "mandatory_ready": bool(snapshot["mandatory_ready"])}
 
 
+def _linux_exiting(pid: int) -> bool:
+    """Whether the process ``pid`` (its main thread) is ending or gone.
+
+    The parent-death signal is sent when the thread that started this process
+    ends. A killed Node supervisor has other threads, and until they are gone
+    too ``getppid`` still names it. The kernel marks a thread as exiting
+    before it sends that signal, so this never depends on timing.
+    """
+    try:
+        line = Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:  # unreadable: the worker still stops, as an ordinary hangup
+        return False
+    return bool(int(line.rpartition(b")")[2].split()[6]) & 0x4)  # field 9, flags: PF_EXITING
+
+
 async def _run(frames_in: int, frames_out: int, parent_pid: int, parent_watch, hardening: dict[str, Any],
-               report: dict[str, Any]) -> _Outcome:
+               report: dict[str, Any], env_names: list[str], launch=None) -> _Outcome:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     stop_reason: list[tuple[str, str]] = []
@@ -643,7 +674,7 @@ async def _run(frames_in: int, frames_out: int, parent_pid: int, parent_watch, h
         loop.add_signal_handler(signum, request_stop, name, reason_code)
 
     def hangup() -> None:
-        if sys.platform == "linux" and os.getppid() != parent_pid:
+        if sys.platform == "linux" and (os.getppid() != parent_pid or _linux_exiting(parent_pid)):
             request_stop("parent_lost", "worker_parent_death_signal")
         else:
             request_stop("hangup", "worker_signal_hangup")
@@ -671,7 +702,14 @@ async def _run(frames_in: int, frames_out: int, parent_pid: int, parent_watch, h
                          on_error=lambda: request_stop("internal_error", "worker_frame_encode_failed"))
     writer = asyncio.create_task(outbox.run(), name="worker-entry-writer")
     try:
-        return await _host(reader, outbox, stop, stop_reason, request_stop, hardening, report)
+        def open_session(provider_worker) -> _Session:
+            return _Session(provider_worker, reader, outbox, hardening=hardening, env_names=env_names,
+                            request_stop=request_stop)
+        if launch is not None:
+            from .managed_serving import serve_application
+            return await serve_application(launch, open_session=open_session, stop=stop, stop_reason=stop_reason,
+                                           request_stop=request_stop, outbox=outbox, report=report)
+        return await _host(open_session, outbox, stop, stop_reason, report)
     finally:
         outbox.close()
         await asyncio.gather(writer, return_exceptions=True)
@@ -683,9 +721,8 @@ async def _run(frames_in: int, frames_out: int, parent_pid: int, parent_watch, h
             loop.remove_reader(parent_watch.fileno())
 
 
-async def _host(reader, outbox: FrameOutbox, stop: asyncio.Event, stop_reason: list[tuple[str, str]],
-                request_stop: Callable[[str, str], None], hardening: dict[str, Any],
-                report: dict[str, Any]) -> _Outcome:
+async def _host(open_session: Callable[[Any], _Session], outbox: FrameOutbox, stop: asyncio.Event,
+                stop_reason: list[tuple[str, str]], report: dict[str, Any]) -> _Outcome:
     """Step 5 and 6: settings load from here; composition, lock, mandatory-first activation, serve, shutdown."""
     from src.workspace.production import DuplicateWorkspaceOwnerError, ProductionWorkspaceError
     from . import worker as worker_module
@@ -707,8 +744,7 @@ async def _host(reader, outbox: FrameOutbox, stop: asyncio.Event, stop_reason: l
             provider_worker.detach()
             raise WorkerExit("workspace_lock_unavailable", getattr(exc, "reason_code", "workspace_lock_unavailable")) from exc
         report["workspace_lock"] = "held"
-        session = _Session(provider_worker, reader, outbox, hardening=hardening, env_names=sorted(os.environ),
-                           request_stop=request_stop)
+        session = open_session(provider_worker)
         outcome: _Outcome | None = None
         try:
             try:
@@ -738,7 +774,7 @@ async def _host(reader, outbox: FrameOutbox, stop: asyncio.Event, stop_reason: l
                             report["providers"] = _projection(provider_worker.snapshot())["providers"]
                             provider_worker.detach()
         if outcome.ack is not None:
-            session._respond(outcome.ack, {"state": "stopped", "workspace_lock": "released"}, control=True)
+            session.acknowledge_shutdown(outcome.ack)
         await outbox.flush()
         return outcome
     finally:
@@ -756,8 +792,21 @@ def _emit(report: dict[str, Any]) -> None:
         pass
 
 
+def _take_launch_record():
+    """Serving mode: the launch record becomes this process's whole environment, before any setting loads."""
+    from .managed_serving import LaunchRecordInvalid, read_record
+    try:
+        record = read_record()
+    except LaunchRecordInvalid as exc:
+        raise WorkerExit("launch_record_invalid", str(exc)) from exc
+    os.environ.clear()
+    os.environ.update(record.env)
+    time.tzset()
+    return record
+
+
 def main() -> int:
-    """Run the passive worker until shutdown or parent loss; return its ``EXIT_CODES`` value."""
+    """Run the worker until shutdown or parent loss; return its ``EXIT_CODES`` value."""
     report: dict[str, Any] = {"event": EXIT_EVENT, "exit": "internal_error", "exit_code": EXIT_CODES["internal_error"],
                               "reason_code": "worker_internal_error", "details": {}, "providers": None,
                               "workspace_lock": "never_held"}
@@ -767,7 +816,15 @@ def main() -> int:
         parent_watch = _arm_parent_death(parent_pid, hardening)
         try:
             frames_in, frames_out = _detach_stdio()
-            outcome = asyncio.run(_run(frames_in, frames_out, parent_pid, parent_watch, hardening, report))
+            env_names = sorted(os.environ)  # what the parent passed; never the launch record's names
+            launch, loop_factory = None, None
+            if LAUNCH_FD_ENV in os.environ:
+                launch = _take_launch_record()
+                from .managed_serving import loop_factory as serving_loop_factory
+                loop_factory = serving_loop_factory()
+            with asyncio.Runner(loop_factory=loop_factory) as runner:
+                outcome = runner.run(_run(frames_in, frames_out, parent_pid, parent_watch, hardening, report,
+                                          env_names, launch))
         finally:
             if parent_watch is not None:
                 parent_watch.close()
@@ -783,6 +840,6 @@ def main() -> int:
 
 
 __all__ = ["BACKEND_ROOT", "CONTROL_METHODS", "CONTROL_RESERVED", "EXIT_CODES", "EXIT_EVENT", "FrameOutbox",
-           "INTERPRETER_FLAGS", "METHODS", "ORDINARY_LIMIT", "ORDINARY_METHODS", "REQUIRED_ENV", "SlotAdmission",
+           "INTERPRETER_FLAGS", "LAUNCH_FD_ENV", "METHODS", "ORDINARY_LIMIT", "ORDINARY_METHODS", "REQUIRED_ENV", "SlotAdmission",
            "WORKER_BOOTSTRAP", "WORKER_ENV", "WorkerExit", "WorkerLaunch", "encode", "main", "read_frame",
            "validate_frame", "worker_launch"]

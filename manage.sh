@@ -266,10 +266,29 @@ function pids_listening_on_port() {
     lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk '!seen[$0]++'
 }
 
+# Whether the managed supervisor with this PID reported its worker ready (#1210). It writes
+# the ready file (beside the PID file) once the worker listens, and removes it when the worker
+# is gone; only a file that names the running PID counts. On Linux the worker is not dumpable,
+# so lsof cannot show which process owns its listener and this is the answer instead.
+function managed_worker_ready() {
+    local pid="$1" ready_file="$2"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -q "^{\"supervisor\":$pid," "$ready_file" 2>/dev/null
+}
+
+# Something accepts connections on this loopback port, whoever owns it.
+function port_answers() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
 function seraph_local_port_owner() {
     local pid="$1"
     local service="$2"
-    process_command_with_env "$pid" | grep -F "SERAPH_LOCAL_SERVICE=$service" >/dev/null 2>&1
+    if process_command_with_env "$pid" | grep -F "SERAPH_LOCAL_SERVICE=$service" >/dev/null 2>&1; then
+        return 0
+    fi
+    # The managed worker starts with a closed environment; its supervisor's ready file names it.
+    [ "$service" = backend ] && grep -q "\"worker\":$pid," "${LOCAL_BACKEND_PID_FILE%.pid}.ready" 2>/dev/null \
+        && process_command "$pid" | grep -F "src.runtime_plugins.worker" >/dev/null 2>&1
 }
 
 function pid_is_descendant_of() {
@@ -333,7 +352,7 @@ function stop_port_listeners() {
 function require_free_port() {
     local port="$1"
     local label="$2"
-    if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 || port_answers "$port"; then
         error_exit "$label port $port is already in use"
     fi
 }
@@ -367,7 +386,7 @@ function wait_for_pid_and_port() {
                 return 1
             fi
         done
-        if [ "$owned_listener_found" = true ]; then
+        if [ "$owned_listener_found" = true ] || managed_worker_ready "$supervisor_pid" "${pid_file%.pid}.ready"; then
             echo "$label is listening on http://127.0.0.1:$port"
             return 0
         fi
@@ -402,6 +421,10 @@ function service_readiness() {
             break
         fi
     done
+
+    if [ "$pid_ready" = true ] && managed_worker_ready "$supervisor_pid" "${pid_file%.pid}.ready"; then
+        port_ready=true
+    fi
 
     if [ "$pid_ready" = true ] && [ "$port_ready" = true ]; then
         echo "ready"
@@ -693,6 +716,7 @@ function refresh_production_bind_identity() {
 # env file, so a value in .env.prod can never redirect them.
 function host_constants() {
     HOST_BACKEND_PID_FILE="$SCRIPT_DIR/pids/seraph-host-backend.pid"
+    HOST_BACKEND_READY_FILE="$SCRIPT_DIR/pids/seraph-host-backend.ready"
     HOST_BACKEND_LOG_FILE="$SCRIPT_DIR/logs/seraph-host-backend.log"
     HOST_VENV_PYTHON="$SCRIPT_DIR/backend/.venv/bin/python"
     HOST_FRONTEND_DIST="$SCRIPT_DIR/frontend/dist"
@@ -713,8 +737,8 @@ function cordis_status_reason() {
 
 # Sets MANAGEMENT_ONLY_REASON for a runtime that is known to be missing or not
 # the reviewed one. An unknown reason (the check itself could not run) and a
-# Node that only answered slowly are not that: the backend starts in full and
-# its own checks decide.
+# Node that only answered slowly are not that: the managed entry checks again and
+# waits for Node's answer.
 function set_management_only_reason() {
     case "$1" in
         ""|node_probe_unresponsive) MANAGEMENT_ONLY_REASON="" ;;
@@ -789,6 +813,8 @@ function host_backend_env() {
     port="$(host_backend_port)"
     HOST_BACKEND_ENV=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
     [ -n "${TZ:-}" ] && HOST_BACKEND_ENV+=("TZ=$TZ")
+    # The Node this launcher checked, also when only the shell names it.
+    [ -n "${CORDIS_NODE_PATH:-}" ] && HOST_BACKEND_ENV+=("CORDIS_NODE_PATH=$CORDIS_NODE_PATH")
     while IFS= read -r name; do
         case "$name" in
             # Loader and interpreter injection, and the base set above, never come from the env file.
@@ -830,15 +856,27 @@ function host_backend_env() {
     )
 }
 
-# The one place the server command line is decided (#1210 replaces it with
-# its bootstrap entry). Fixed loopback bind, one worker, forwarded headers
-# trusted from loopback only, no --reload.
+# The one place the server command line is decided: the managed entry (#1210),
+# which becomes the Node supervisor of the Python worker and keeps the PID. The
+# direct server runs only management-only: when the runtime check above said so,
+# or when the managed entry finds the runtime unavailable after all
+# (--otherwise). Either way: fixed loopback bind, one worker, forwarded headers
+# trusted from loopback only (FORWARDED_ALLOW_IPS for the managed worker).
 function host_backend_argv() {
-    HOST_BACKEND_ARGV=(
+    local direct=(
         "$HOST_VENV_PYTHON" -B -m uvicorn src.app:create_app --factory
         --host 127.0.0.1 --port "$(host_backend_port)"
         --workers 1 --no-server-header
         --proxy-headers --forwarded-allow-ips "$HOST_LOOPBACK_TRUST"
+    )
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        HOST_BACKEND_ARGV=("${direct[@]}")
+        return 0
+    fi
+    HOST_BACKEND_ARGV=(
+        "$HOST_VENV_PYTHON" -I -B "$SCRIPT_DIR/backend/managed_entry.py"
+        --host 127.0.0.1 --port "$(host_backend_port)" --ready-file "$HOST_BACKEND_READY_FILE"
+        --management-only-file "$HOST_MANAGEMENT_ONLY_FILE" --otherwise "${direct[@]}"
     )
 }
 
@@ -862,11 +900,14 @@ os.execvpe(command[0], command, {name: os.environ[name] for name in names})
 ' "${#names[@]}" "${names[@]}" "$@"
 }
 
-# The flags name this launcher's server: the development backend has others,
-# so a reused PID is never taken for it.
+# The ready file or the flags name this launcher's server: the development backend
+# has others, so a reused PID is never taken for it.
 function host_backend_running() {
-    local directory
-    pid_is_running "$HOST_BACKEND_PID_FILE" "--workers 1 --no-server-header --proxy-headers --forwarded-allow-ips $HOST_LOOPBACK_TRUST" || return 1
+    local directory marker
+    # Two lines, either of which may match (grep -F): the managed entry, or the direct server.
+    marker="/pids/seraph-host-backend.ready
+--workers 1 --no-server-header --proxy-headers --forwarded-allow-ips $HOST_LOOPBACK_TRUST"
+    pid_is_running "$HOST_BACKEND_PID_FILE" "$marker" || return 1
     # Nor is the backend of another checkout (where lsof can tell).
     directory="$(process_cwd "$(cat "$HOST_BACKEND_PID_FILE")")"
     # lsof may escape a name it cannot print; then the flags above decide alone.
@@ -1035,6 +1076,8 @@ function host_up() {
     exec 9>&-
     echo "Native production backend started (PID $pid), logging to $HOST_BACKEND_LOG_FILE"
     host_print_origins
+    # The managed entry may have found the runtime unavailable after the check above.
+    MANAGEMENT_ONLY_REASON="$(cat "$HOST_MANAGEMENT_ONLY_FILE" 2>/dev/null || true)"
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Screen daemon and stdio proxy not started: Seraph is management-only"
         return 0
@@ -1086,12 +1129,14 @@ except BlockingIOError:
 }
 
 # Waits for one of two real events: /health answers, or the process exits.
-# Only the recorded process may answer: it must own the listening socket.
+# Only the recorded process may answer: it must own the listening socket, or be
+# the supervisor whose own worker reported ready.
 # The pause between probes only paces polling; it never decides the outcome.
 function host_wait_ready() {
     local pid="$1"
     while kill -0 "$pid" 2>/dev/null; do
-        if pids_listening_on_port "$(host_backend_port)" | grep -qx "$pid" && host_health_ok; then
+        if { managed_worker_ready "$pid" "$HOST_BACKEND_READY_FILE" || pids_listening_on_port "$(host_backend_port)" | grep -qx "$pid"; } \
+                && host_health_ok; then
             return 0
         fi
         sleep 1
@@ -1123,25 +1168,38 @@ function host_run() {
 
 # SIGTERM to the server only, so the backend's own shutdown stops sandboxed
 # commands and releases the owner lease in order; then wait, with no deadline,
-# for it to exit. --force is the operator's explicit SIGKILL of the tree.
+# for it to exit. --force is the operator's explicit SIGKILL of the tree; it waits
+# for every process of it, because the worker holds the lease, not its supervisor.
 function host_down() {
     reject_non_prod_host || return 1
     local force=false
     [ "${1:-}" = "--force" ] && force=true
     host_refuse_when_unit_active stop || return 1
     if host_backend_running; then
-        local pid
+        local pid child children pids
         pid="$(cat "$HOST_BACKEND_PID_FILE")"
+        pids="$pid"
         if [ "$force" = true ]; then
-            kill_process_tree "$pid" "Native production backend" KILL
+            children="$(pgrep -P "$pid" 2>/dev/null || true)"
+            # Everything waited for below is killed first: once the worker is dead, what it
+            # started in other sessions is no longer in the tree.
+            pids="$(collect_process_tree "$pid")"
+            # shellcheck disable=SC2086
+            kill -KILL $pids 2>/dev/null || true
+            # The managed worker leads its own process group: take what had left the tree too.
+            for child in $children; do
+                kill -KILL -- "-$child" 2>/dev/null || true
+            done
+            echo "Native production backend process tree force-killed: $(echo "$pids" | tr '\n' ' ')"
         else
             echo "Stopping the native production backend (PID $pid); waiting for its shutdown to finish ..."
             kill -TERM "$pid" 2>/dev/null || true
         fi
-        while kill -0 "$pid" 2>/dev/null; do
+        # shellcheck disable=SC2086
+        while any_pid_running $pids; do
             sleep 1
         done
-        rm -f "$HOST_BACKEND_PID_FILE" "$HOST_MANAGEMENT_ONLY_FILE"
+        rm -f "$HOST_BACKEND_PID_FILE" "$HOST_BACKEND_READY_FILE" "$HOST_MANAGEMENT_ONLY_FILE"
         echo "Native production backend stopped"
     else
         echo "Native production backend is not running"
@@ -1358,8 +1416,8 @@ function local_workspace_lifecycle() {
     fi
     if [ "$lifecycle_command" != "status" ]; then
         # identity prepares the lifecycle descriptor and accounting-rebind
-        # rewrites it. The local backend does not hold the maintenance lease,
-        # so refuse while any part of it is still up.
+        # rewrites it. A running backend holds the workspace lease, which would
+        # refuse them too; this names the command that stops it.
         local backend_state
         backend_state="$(service_readiness "$LOCAL_BACKEND_PID_FILE" "$LOCAL_BACKEND_PORT" backend)"
         if [ "$backend_state" != "stopped" ]; then
@@ -1384,6 +1442,63 @@ function check_local_accounting_binding() {
     local receipt
     receipt="$(local_workspace_cli identity 2>/dev/null)" || return 0
     printf '%s' "$receipt" | print_local_accounting_binding_hint
+}
+
+# The local backend's complete environment, built like host_backend_env and passed the
+# same way (host_exec): a small base, the keys the env file defines and this launcher's
+# own values. Other variables of the operator's shell do not reach the backend (#1210).
+function local_backend_env() {
+    local name venv="$SCRIPT_DIR/backend/.venv"
+    HOST_BACKEND_ENV=("PATH=$venv/bin:$PATH" "VIRTUAL_ENV=$venv" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
+    # The last three were already read by this launcher's own checks and by `composition dump`.
+    for name in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR CORDIS_NODE_PATH COMPOSITION_PROFILE DEPLOYMENT_ENVIRONMENT; do
+        [ -n "${!name:-}" ] && HOST_BACKEND_ENV+=("$name=${!name}")
+    done
+    while IFS= read -r name; do
+        case "$name" in
+            # Loader and interpreter injection, and the base set above, never come from the env file.
+            PATH|VIRTUAL_ENV|HOME|USER|LANG|TZ|TMPDIR|ENV|BASH_ENV|IFS|LD_*|DYLD_*|PYTHON*|NODE_OPTIONS|GCONV_PATH) continue ;;
+        esac
+        HOST_BACKEND_ENV+=("$name=${!name-}")
+    done < <(host_env_file_keys)
+    HOST_BACKEND_ENV+=(
+        # The env file sourced above; the backend refuses a profile that names another (#1417).
+        "SERAPH_LAUNCHER_ENV_FILE=$(basename "$ENV_FILE")"
+        "WORKSPACE_DIR=$LOCAL_WORKSPACE_DIR"
+        "SERAPH_WORKSPACE_LIFECYCLE_PATH=${SERAPH_WORKSPACE_LIFECYCLE_PATH:-}"
+        "LLM_LOG_DIR=$LOCAL_LLM_LOG_DIR"
+        "UV_CACHE_DIR=$LOCAL_UV_CACHE_DIR"
+        "DEFAULT_MODEL=$LOCAL_DEFAULT_MODEL"
+        "SCREEN_CAPTURE_ARCHIVE_DIR=${SCREEN_CAPTURE_ARCHIVE_DIR:-}"
+        "SERAPH_SCREEN_CAPTURE_ARCHIVE_DIR=${SERAPH_SCREEN_CAPTURE_ARCHIVE_DIR:-}"
+        "SERAPH_DAEMON_STATUS_FILE=${SERAPH_DAEMON_STATUS_FILE:-}"
+        "REPORT_ARCHIVE_DIR=${REPORT_ARCHIVE_DIR:-}"
+        "SERAPH_LOCAL_SERVICE=backend"
+        # BACKEND_BIND_HOST states the listener below; local no-login mode
+        # (OPERATOR_AUTH_LOCAL_NO_LOGIN) refuses to start unless it is loopback.
+        "BACKEND_BIND_HOST=127.0.0.1"
+        # The ports that reach this backend (the Vite dev server proxies /api and /ws to
+        # it): the agent-network allow-list always refuses them (#1130 slice 3).
+        "LOCAL_BACKEND_PORT=$LOCAL_BACKEND_PORT"
+        "LOCAL_FRONTEND_PORT=$LOCAL_FRONTEND_PORT"
+        # Empty for a full start; only prepare_local_cordis decides it (#1210).
+        "SERAPH_MANAGEMENT_ONLY=$MANAGEMENT_ONLY_REASON"
+    )
+}
+
+# The managed entry, or the direct server for a management-only start (see host_backend_argv).
+function local_backend_argv() {
+    local python="$SCRIPT_DIR/backend/.venv/bin/python"
+    local direct=("$python" -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT")
+    if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
+        HOST_BACKEND_ARGV=("${direct[@]}")
+        return 0
+    fi
+    HOST_BACKEND_ARGV=(
+        "$python" -I -B "$SCRIPT_DIR/backend/managed_entry.py" --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT"
+        --ready-file "${LOCAL_BACKEND_PID_FILE%.pid}.ready" --management-only-file "$LOCAL_MANAGEMENT_ONLY_FILE"
+        --otherwise "${direct[@]}"
+    )
 }
 
 function start_local_backend() {
@@ -1414,23 +1529,24 @@ function start_local_backend() {
         "$LOCAL_WORKSPACE_DIR" || echo "Accounting continuity unavailable; inference stays off until the workspace binding is restored." >&2
     check_local_accounting_binding
     echo "Starting local backend on http://127.0.0.1:$LOCAL_BACKEND_PORT ..."
-    # The env file sourced above; the backend refuses a profile that names another (#1417).
-    # SERAPH_MANAGEMENT_ONLY is empty for a full start; only prepare_local_cordis decides it (#1210).
-    SERAPH_MANAGEMENT_ONLY="$MANAGEMENT_ONLY_REASON" SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup /bin/bash -c '
-        cd "$1" || exit 1
-        # BACKEND_BIND_HOST states the listener below; local no-login mode
-        # (OPERATOR_AUTH_LOCAL_NO_LOGIN) refuses to start unless it is loopback.
-        # LOCAL_BACKEND_PORT and LOCAL_FRONTEND_PORT name the ports that reach
-        # this backend (the Vite dev server proxies /api and /ws to it): the
-        # agent-network allow-list always refuses them (#1130 slice 3).
-        export WORKSPACE_DIR="$2" LLM_LOG_DIR="$3" UV_CACHE_DIR="$4" DEFAULT_MODEL="$5" SERAPH_LOCAL_SERVICE=backend BACKEND_BIND_HOST=127.0.0.1 LOCAL_BACKEND_PORT="$6" LOCAL_FRONTEND_PORT="$7"
-        exec uv run python -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port "$6"
-    ' seraph-local-backend "$SCRIPT_DIR/backend" "$LOCAL_WORKSPACE_DIR" "$LOCAL_LLM_LOG_DIR" "$LOCAL_UV_CACHE_DIR" "$LOCAL_DEFAULT_MODEL" "$LOCAL_BACKEND_PORT" "$LOCAL_FRONTEND_PORT" </dev/null >> "$LOCAL_BACKEND_LOG_FILE" 2>&1 &
+    # `uv run` did this itself; the managed entry starts the environment's own Python.
+    if ! (cd "$SCRIPT_DIR/backend" && UV_CACHE_DIR="$LOCAL_UV_CACHE_DIR" uv sync --inexact) >>"$LOCAL_BACKEND_LOG_FILE" 2>&1; then
+        echo "The backend's Python environment could not be prepared (uv sync). Last log lines:" >&2
+        tail -n 20 "$LOCAL_BACKEND_LOG_FILE" >&2
+        return 1
+    fi
+    local_backend_env
+    local_backend_argv
+    # HUP is ignored like under nohup.
+    (trap '' HUP; cd "$SCRIPT_DIR/backend" && host_exec "${HOST_BACKEND_ARGV[@]}") \
+        </dev/null >>"$LOCAL_BACKEND_LOG_FILE" 2>&1 &
     local pid=$!
     echo "$pid" > "$LOCAL_BACKEND_PID_FILE"
     disown "$pid" 2>/dev/null || true
     if wait_for_pid_and_port "$LOCAL_BACKEND_PID_FILE" "$LOCAL_BACKEND_PORT" "Local backend" "$LOCAL_BACKEND_LOG_FILE" "" backend 75; then
         echo "Local backend started (PID $pid), logging to $LOCAL_BACKEND_LOG_FILE"
+        # The managed entry may have found the runtime unavailable after the check above.
+        MANAGEMENT_ONLY_REASON="$(cat "$LOCAL_MANAGEMENT_ONLY_FILE" 2>/dev/null || true)"
         return 0
     fi
     stop_pid "$LOCAL_BACKEND_PID_FILE" "Local backend"
@@ -1523,7 +1639,7 @@ function prepare_local_cordis() {
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($reason); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
     else
-        echo "Cordis runtime check did not finish (${reason:-unknown}); the backend starts and checks it again, and the cockpit shows the result." >&2
+        echo "Cordis runtime check did not finish (${reason:-unknown}); the start checks it again and waits for Node's answer." >&2
     fi
     # `local up` leaves a running backend as it is, so it is stopped first.
     local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."

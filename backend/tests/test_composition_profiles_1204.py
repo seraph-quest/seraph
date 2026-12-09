@@ -438,7 +438,7 @@ def test_a_profile_refuses_a_launcher_that_read_another_env_file(tmp_path, monke
 
 def test_every_managed_launcher_names_the_env_file_it_read():
     manage = (REPO / "manage.sh").read_text()
-    assert 'SERAPH_LAUNCHER_ENV_FILE="$(basename "$ENV_FILE")" nohup' in manage  # local run
+    assert '"SERAPH_LAUNCHER_ENV_FILE=$(basename "$ENV_FILE")"' in manage  # local run
     assert '"SERAPH_LAUNCHER_ENV_FILE=.env.prod"' in manage  # native production host
     for compose, env_file in (("docker-compose.dev.yaml", ".env.dev"), ("docker-compose.prod.yaml", ".env.prod")):
         text = (REPO / compose).read_text()

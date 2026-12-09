@@ -29,6 +29,7 @@ import pytest
 
 from src.auth.service import encode_secret
 from tests.repo_isolation_support import isolation_unavailable
+from tests.support.managed_entry_1210 import group_members, processes
 from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
@@ -139,6 +140,20 @@ class Install:
     def receipt(self, *arguments: str) -> dict:
         return json.loads(self.ok(*arguments).strip().splitlines()[-1])
 
+    def backend_environment(self) -> dict[str, str]:
+        """The environment the launcher hands to the backend. Neither process shows it: the Node
+        supervisor has two variables and the worker's is private (#1210)."""
+        body = "\n".join((
+            "export SERAPH_MANAGE_SOURCE_ONLY=true", "source ./manage.sh", "ENV=prod COMMAND=host",
+            'ENV_FILE="$SCRIPT_DIR/.env.prod"', 'set -a; source "$ENV_FILE"; set +a', "host_constants",
+            "refresh_production_bind_identity >&2", "host_backend_env",
+            'host_exec "$HOST_VENV_PYTHON" -I -c "import json, os; print(json.dumps(dict(os.environ)))"'))
+        made = subprocess.run(["bash", "-c", body], cwd=self.root, text=True, capture_output=True, check=False,
+                              env={"PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                                   "HOME": str(self.root.parent), "LANG": "C.UTF-8"})
+        assert made.returncode == 0, made.stderr
+        return json.loads(made.stdout.strip().splitlines()[-1])
+
     def pid(self) -> int:
         return int(self.pid_file.read_text())
 
@@ -197,6 +212,21 @@ def _check_served_only_through_the_ingress(install: Install) -> None:
         assert browser.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
 
 
+def _check_managed_processes(install: Install) -> int:
+    """The PID file names the Node supervisor, whose environment is closed; returns its one worker (#1210)."""
+    supervisor = install.pid()
+    table = processes()
+    assert "dist/src/managed.js" in table[supervisor][2]
+    (worker,) = [pid for pid, row in table.items() if row[0] == supervisor]
+    assert table[worker][1] == worker and "src.runtime_plugins.worker" in table[worker][2]
+    if sys.platform == "linux":
+        names = {item.split(b"=", 1)[0] for item in Path(f"/proc/{supervisor}/environ").read_bytes().split(b"\0") if item}
+        assert names == {b"LANG", b"TZ"}
+        with pytest.raises(PermissionError):
+            Path(f"/proc/{worker}/environ").read_bytes()
+    return worker
+
+
 def _check_chat_socket(install: Install, cookie: str) -> None:
     from websockets.exceptions import InvalidStatus
     from websockets.sync.client import connect
@@ -217,9 +247,9 @@ def _check_chat_socket(install: Install, cookie: str) -> None:
 
 
 def _check_sandboxed_command(install: Install) -> None:
-    """One agent command, in the running backend's exact environment, code and workspace (Linux)."""
-    environment = dict(item.split("=", 1) for item in
-                       Path(f"/proc/{install.pid()}/environ").read_text().split("\0") if "=" in item)
+    """One agent command, with the environment the launcher builds for the backend, its code and workspace, and
+    hardened like it (Linux). The running worker's own environment is private, so it is not read here."""
+    environment = install.backend_environment()
     assert environment["SERAPH_HOST_MODE"] == "native" and environment["SERAPH_SETTINGS_ENV_FILE"] == ""
     (install.workspace / "notes").mkdir(exist_ok=True)
     (install.workspace / "notes" / "probe.py").write_text(
@@ -228,7 +258,8 @@ def _check_sandboxed_command(install: Install) -> None:
         "    try:\n        open(name, 'rb').read(1)\n        print('readable', name)\n"
         "    except OSError:\n        print('denied', name)\n"
         "print('secrets', [k for k in os.environ if k.startswith('OPERATOR_AUTH')])\n")
-    code = ("import json; from src.tools.process_tools import process_sandbox_report as report, "
+    code = ("from src.runtime_plugins.worker_entry import _harden; _harden()\n"
+            "import json; from src.tools.process_tools import process_sandbox_report as report, "
             "process_runtime_manager as manager\n"
             "state = report()\n"
             "result = manager.run_command(command='python3', args_json='[\"notes/probe.py\"]', timeout_seconds=120) "
@@ -271,6 +302,7 @@ def test_native_install_builds_serves_stops_and_restores(install):
         _set_mode(operator, "focus")
         if FULL_RUNTIME:
             _check_chat_socket(install, operator.headers["Cookie"])
+            worker = _check_managed_processes(install)
         # No schema or docs pages in production, with or without a sign-in.
         assert [operator.get(path).status_code for path in ("/docs", "/redoc", "/openapi.json")] == [404, 404, 404]
 
@@ -283,7 +315,9 @@ def test_native_install_builds_serves_stops_and_restores(install):
     assert f"Backend: running (PID {first})" in status_text and "Health: ok" in status_text, status_text
 
     assert "Workspace owner lease: free" in install.ok("host", "down")
-    assert not install.pid_file.exists()
+    assert not install.pid_file.exists() and not install.pid_file.with_suffix(".ready").exists()
+    if FULL_RUNTIME:
+        assert group_members(worker) == []
     assert "Backend: stopped" in install.ok("host", "status")
     archive = install.receipt("backup", "--archive", "before.zip")
     assert archive["status"] == "created", archive
@@ -293,8 +327,14 @@ def test_native_install_builds_serves_stops_and_restores(install):
     with install.signed_in() as operator:
         assert _mode(operator) == "focus"
         _set_mode(operator, "active")
+        if FULL_RUNTIME:
+            worker = _check_managed_processes(install)
     # Killed, not stopped: the last writes are still only in the database's log.
-    assert "force-killed" in install.ok("host", "down", "--force")
+    assert "force-killed" in (killed := install.ok("host", "down", "--force"))
+    # The worker owns the workspace, so `down` waited for it too.
+    assert "Workspace owner lease: free" in killed
+    if FULL_RUNTIME:
+        assert group_members(worker) == []
     assert (install.workspace / "seraph.db-wal").stat().st_size > 0
     for name in ("after-kill.zip", "again.zip"):
         assert install.receipt("backup", "--archive", name)["status"] == "created"
@@ -354,6 +394,8 @@ def test_a_new_install_can_be_backed_up_and_restored_after_its_first_start(insta
 
 _STAND_IN = """
 import json, os, signal, sys
+from src.runtime_plugins.worker_entry import _harden
+_harden()
 from config.settings import settings
 settings.workspace_dir = sys.argv[1]
 from src.tools.process_tools import process_runtime_manager
@@ -372,8 +414,7 @@ def test_agent_commands_are_sandboxed_and_end_with_a_killed_workspace_owner(inst
     command ends with it, and nothing keeps the workspace from a restore."""
     install.run("host", "build")
     install.ok("host", "up")
-    environment = dict(item.split("=", 1) for item in
-                       Path(f"/proc/{install.pid()}/environ").read_text().split("\0") if "=" in item)
+    environment = install.backend_environment()
     _check_sandboxed_command(install)
     install.ok("host", "down")
     install.receipt("backup", "--archive", "before.zip")

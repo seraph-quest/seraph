@@ -98,8 +98,9 @@ def test_manage_sh_passes_the_local_ports_to_the_backend():
     from pathlib import Path
 
     script = (Path(__file__).resolve().parents[2] / "manage.sh").read_text()
-    assert 'LOCAL_BACKEND_PORT="$6" LOCAL_FRONTEND_PORT="$7"' in script
-    assert '"$LOCAL_DEFAULT_MODEL" "$LOCAL_BACKEND_PORT" "$LOCAL_FRONTEND_PORT" </dev/null' in script
+    environment = script[script.index("function local_backend_env()"):script.index("function local_backend_argv()")]
+    assert '"LOCAL_BACKEND_PORT=$LOCAL_BACKEND_PORT"' in environment
+    assert '"LOCAL_FRONTEND_PORT=$LOCAL_FRONTEND_PORT"' in environment
 
 
 def test_unreadable_host_addresses_make_every_lan_entry_inactive(allowlist_workspace, monkeypatch):

@@ -710,7 +710,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
         f"{_LS}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
-        "src.runtime_plugins.cli:_run_build": ("subprocess", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build)"),
+        "src.runtime_plugins.cli:_run_build": ("subprocess process_hook", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build); its SIGTERM/SIGHUP stop the build group"),
         "src.runtime_plugins.cli:reviewed_npm": ("subprocess", _BOOTSTRAP + "reviewed npm invocation for that build"),
         "src.runtime_plugins.composition:reviewed_node": ("subprocess", _BOOTSTRAP + "reviewed Node version probe"),
         "src.runtime_plugins.composition:_probe_node_version": (

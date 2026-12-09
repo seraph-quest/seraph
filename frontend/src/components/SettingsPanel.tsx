@@ -892,7 +892,7 @@ export function SettingsPanel() {
           <SettingsGroup anchor="workflows">
             <WorkflowPanel />
           </SettingsGroup>
-          <SettingsGroup anchor="guardian" title="Guardian">
+          <SettingsGroup anchor="guardian">
             <SourceWatchPanel />
           </SettingsGroup>
           <SettingsGroup anchor="repo-sandbox">
@@ -910,7 +910,7 @@ export function SettingsPanel() {
           <SettingsGroup anchor="background-jobs">
             <BackgroundInferencePanel />
           </SettingsGroup>
-          <SettingsGroup anchor="reports" title="Reports">
+          <SettingsGroup anchor="reports">
             <ReportDeliveryPanel storage={storage} />
           </SettingsGroup>
           </>

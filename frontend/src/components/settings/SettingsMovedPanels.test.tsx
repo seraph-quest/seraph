@@ -785,7 +785,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     // The plain first line (#1280 PR 3); the counters moved under Details.
     expect(await screen.findByTestId("screenshot-folder-status")).toHaveTextContent(/^On\. 15 images, \d+ waiting for analysis\.$/);
     expect(screen.getByTestId("screenshot-folder-details")).not.toHaveAttribute("open");
-    expect(screen.getByText("Screenshot Folder")).toBeInTheDocument();
+    expect(screen.getByText("Screenshot folder")).toBeInTheDocument();
     expect(screen.getByText("scans a local screenshot folder; reports stay in Seraph")).toBeInTheDocument();
     expect(screen.getByText("Local screenshot images")).toBeInTheDocument();
     expect(screen.getByText("every 5m · up to 100 images")).toBeInTheDocument();

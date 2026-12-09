@@ -658,6 +658,9 @@ export function useArtifactStorageSettings() {
     "Settings metadata is loading; folder controls will unlock when real metadata arrives.",
   );
   const [saving, setSaving] = useState(false);
+  // The latest read failed outright (#1280 cards), and the latest save did not go through.
+  const [readFailed, setReadFailed] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
 
   const fetchSettings = useCallback(async function fetchSettings(isCancelled: () => boolean = () => !mountedRef.current): Promise<void> {
     const generation = fetchGenerationRef.current + 1;
@@ -672,6 +675,7 @@ export function useArtifactStorageSettings() {
             setSource("full");
             setMetadataWarning(null);
             setFailed(false);
+            setReadFailed(false);
           }
           return;
         } else {
@@ -692,12 +696,14 @@ export function useArtifactStorageSettings() {
         setSettings(screenSettings);
         setSource(isArtifactStorageSettings(screenData) ? "full" : "screen");
         setFailed(false);
+        setReadFailed(false);
         setMetadataWarning("Folder metadata is unavailable; analysis controls are live.");
       }
     } catch {
       if (canPublish()) {
         setSettings((current) => current ?? settingsFromScreenAnalysis(FALLBACK_SCREEN_ANALYSIS_SETTINGS));
         setFailed(false);
+        setReadFailed(true);
         setMetadataWarning("Settings metadata is unavailable; folder controls are disabled.");
       }
     }
@@ -716,6 +722,7 @@ export function useArtifactStorageSettings() {
   const updateScreenAnalysis = async (patch: Record<string, unknown>): Promise<boolean> => {
     if (settings === null || saving) return false;
     setSaving(true);
+    setSaveFailed(false);
     try {
       await fetchJsonWithTimeout("/api/settings/screen-analysis", 20_000, {
         method: "PUT",
@@ -726,14 +733,17 @@ export function useArtifactStorageSettings() {
       await fetchSettings(() => !mountedRef.current);
       return true;
     } catch {
-      if (mountedRef.current) setMetadataWarning("Save failed; screenshot analysis settings were not updated.");
+      if (mountedRef.current) {
+        setMetadataWarning("Save failed; screenshot analysis settings were not updated.");
+        setSaveFailed(true);
+      }
       return false;
     } finally {
       if (mountedRef.current) setSaving(false);
     }
   };
 
-  return { settings, source, failed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis };
+  return { settings, source, failed, readFailed, saveFailed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis };
 }
 
 export type ArtifactStorageState = ReturnType<typeof useArtifactStorageSettings>;

@@ -698,7 +698,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
     }),
     *_excluded("bootstrap", {
         # #1211 PR B: the managed supervisor runs the plugin tree; the worker's host only opens sessions on its channel.
-        "src.runtime_plugins.bridge:CordisHost": ("lifecycle_method", _BOOTSTRAP + "the worker's session on the supervisor's plugin tree; it starts no process"),
+        "src.runtime_plugins.bridge:CordisHost": ("lifecycle_method", _BOOTSTRAP + "the worker's session on the supervisor's plugin tree; it starts no tree"),
         "src.runtime_plugins.bridge:CordisHost._task": ("background_task", _BOOTSTRAP + "that session's frame reader, opening, native callbacks and cleanup"),
         f"{_LS}cordis_host.start]": ("lifespan_step", _BOOTSTRAP + "opens the session on the supervisor's channel"),
         f"{_LS}cordis_host.stop]": ("lifespan_step", _BOOTSTRAP + "ends that session with the orderly shutdown"),

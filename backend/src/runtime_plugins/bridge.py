@@ -801,6 +801,10 @@ class CordisHost:
             except (HostBlocked, ProtocolError, asyncio.TimeoutError, OSError):
                 self._cordis_disposal = "unconfirmed"
         if not self._reaped:
+            if getattr(process, "orderly_only", False) and self.on_session_lost is not None:
+                # Closing the supervisor's channel is final (#1211): no later session can start while this
+                # worker runs, admitted or not, so the worker stops and the launcher restarts it.
+                self.on_session_lost("plugin_tree_channel_closed")
             try:
                 if process.returncode is None:
                     process.terminate()

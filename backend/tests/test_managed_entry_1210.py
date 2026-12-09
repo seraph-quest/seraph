@@ -214,6 +214,10 @@ def test_the_supervisor_refuses_to_be_pid_1(tmp_path):
     # the end of its stdin (parent loss) and ends with treeLost once the worker has stopped.
     ("import os, sys\nos.write(5, b'\\0\\0\\0\\2{}')\nsys.stdin.buffer.read()\n"
      "open(os.path.join(sys.argv[-1], 'stopped'), 'w')", 76, "plugin_tree_lost"),
+    # A real worker usually sees the fenced tree close its channel first and stops with its own
+    # plugin_tree_lost (77) before the supervisor learns why: the same event, reported the same way.
+    ("import os, sys\nos.write(5, b'\\0\\0\\0\\2{}')\nassert os.read(4, 1) == b''\n"
+     "open(os.path.join(sys.argv[-1], 'stopped'), 'w')\nsys.exit(77)", 76, "plugin_tree_lost"),
     # Exit 0 without being asked is a lost worker, so systemd restarts it.
     ("import os, sys\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')", 71, "worker_stopped_unasked"),
     ("import os, sys\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')\nsys.exit(78)", 78, "worker_failed"),

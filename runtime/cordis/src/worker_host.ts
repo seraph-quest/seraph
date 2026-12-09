@@ -24,6 +24,8 @@ export const TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 });
 /** Exits of the managed entry itself; every other code is the worker's own (worker_entry.EXIT_CODES). */
 /** worker_entry.EXIT_CODES.parent_lost: how a worker that was abandoned stops. */
 const PARENT_LOST = 71;
+/** worker_entry.EXIT_CODES.plugin_tree_lost: the worker saw its session on the tree channel lost or fenced. */
+const WORKER_TREE_LOST = 77;
 export const EXIT = Object.freeze({ stopped: 0, refused: 64, protocol: 65, spawnFailed: 70, workerLost: 71, treeLost: 76 });
 
 export interface WorkerSpec { interpreter: string; backendRoot: string; }
@@ -127,6 +129,9 @@ export class WorkerHost {
     // The abandonment explains the exit only when the worker stopped because of it (orderly, or on parent loss).
     // A worker that crashed or stopped for its own reason meanwhile reports that instead.
     if (this.abandoned && signal === null && (code === 0 || code === PARENT_LOST)) return this.abandoned;
+    // The tree closes the channel before this process learns it failed, so the worker usually reports the loss
+    // first. Either order is the same event.
+    if (signal === null && code === WORKER_TREE_LOST) return { code: EXIT.treeLost, reason: 'plugin_tree_lost' };
     if (signal !== null) return { code: 128 + constants.signals[signal], reason: this.forced ? 'worker_force_killed' : 'worker_killed' };
     if (code !== 0) return { code: code ?? EXIT.workerLost, reason: 'worker_failed' };
     // Exit 0 is a clean stop only when this process asked for it.

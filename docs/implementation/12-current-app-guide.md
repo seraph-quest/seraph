@@ -1628,7 +1628,7 @@ or an exclusion. How the former gaps were closed:
   (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
   both `required: false`;
 - since #1211 the Cordis plugin tree runs in the managed supervisor; `CordisHost`
-  starts no process and only opens sessions on the supervisor's channel, so it and
+  starts no tree and only opens sessions on the supervisor's channel, so it and
   its composition steps are `bootstrap` exclusions. `tree_channel.SpawnedTree`, which
   runs `bootstrap.js` as its own program for `cordis probe` and the tests, is a
   `test_helper` exclusion;
@@ -1960,7 +1960,8 @@ launcher step (backend/managed_entry.py)  checks Node and the package, then beco
 **Plugin tree (#1211).** The supervisor runs the Cordis plugin tree itself and serves
 it to the worker over two inherited pipes, one per direction (descriptors 4 and 5 of
 the worker). The frames, digests, nonces and fencing are the ones the old Cordis
-child used; only the transport changed. The worker starts no Node process. A boot is
+child used; only the transport changed. The worker starts no tree; its only Node process
+is the `node --version` check that the reviewed composition records. A boot is
 one session on that channel: it starts with `bootstrap.hello` and ends with
 `runtime.shutdown`, so the #1344 maintenance restart is a new hello on the same
 channel. The hello names its composition by digest, and the tree composes the
@@ -1997,8 +1998,8 @@ whole process tree and that group.
 | The worker exits or is killed | the rest of its process group is killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
 | The supervisor is killed (and with it the plugin tree) | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
-| The plugin tree fails (a protocol error, a failed cleanup or a plugin crash) | the tree closes its channel and the supervisor tells the worker by parent loss; the worker shuts down in order and the supervisor exits 76 |
-| The worker loses or fences its admitted Cordis session (the channel ends, a frame is wrong, a call runs past its deadline) | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor with it; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its Cordis session gone |
+| The plugin tree fails (a protocol error, a failed cleanup or a plugin crash) | the tree closes its channel at once. The worker sees that and exits 77, or the supervisor tells it by parent loss first; either way the worker shuts down in order and the supervisor exits 76 (`plugin_tree_lost`) |
+| The worker loses or fences its Cordis session (the channel ends, a frame is wrong, a call runs past its deadline), or has to close the channel because a session's shutdown could not be confirmed, admitted or not | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor exits 76; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its Cordis session gone |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
 | The launch record is unusable | exit 67 |

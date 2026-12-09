@@ -116,7 +116,9 @@ async def test_losing_the_tree_fences_effects_and_readback(tree):
         # worker is told once, so it stops in order and the tree restarts with it.
         assert not await host.start()
         assert host.state == "cleanup_unknown"
-        assert lost == ["protocol_rejected_or_pipe_lost"]
+        # The fence comes first; closing the channel afterwards repeats it (the worker keeps the first reason).
+        assert lost[0] == "protocol_rejected_or_pipe_lost"
+        assert set(lost[1:]) <= {"plugin_tree_channel_closed"}
     finally:
         await _stop(host)
 
@@ -158,6 +160,31 @@ async def test_a_fenced_session_stops_the_worker_even_when_its_cleanup_is_clean(
         assert await host.start(), host.snapshot()
         await host.stop()
         assert lost == ["rpc_failed_or_deadline_expired"] and tree.process.poll() is None
+    finally:
+        await _stop(host)
+
+
+async def test_a_boot_that_loses_its_tree_before_admission_stops_the_worker(tree):
+    """Second review of #1211 PR B: a session lost before it was admitted (here the tree dies while the boot
+    waits for its provider reports) closes the channel for good. The worker must be told, or it would keep
+    serving with Cordis-owned interfaces blocked and nothing left to restart them."""
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost = []
+    host.on_session_lost = lost.append
+
+    async def tree_dies(_host):
+        tree.process.send_signal(signal.SIGKILL)
+        tree.process.wait(timeout=60)  # a hang guard, never the synchronisation
+        raise RuntimeError("reports unavailable")
+
+    host.provider_reports_source = tree_dies
+    try:
+        assert not await host.start()
+        if host._cleanup_task is not None:
+            await host._cleanup_task
+        assert lost and set(lost) <= {"plugin_tree_channel_closed", "protocol_rejected_or_pipe_lost"}
+        assert host.snapshot()["cleanup"]["state"] == "unknown"
+        assert not await host.start()
     finally:
         await _stop(host)
 

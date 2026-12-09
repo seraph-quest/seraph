@@ -43,6 +43,8 @@ test('a hello that names no reviewed scope fences the tree', async () => {
   const identity = { ...packageIdentity(PACKAGE_ROOT, []), composition_digest: 'b'.repeat(64) };
   input.write(encodeFrame(request(identity, 'a'.repeat(64), 1, 'bootstrap.hello')));
   await assert.rejects(served, /identity/);
+  // Refused before the session began, the tree still closes both directions.
+  assert.ok(input.destroyed && output.destroyed);
 });
 
 test('a session repeats no hello and a fenced tree closes its output at once', async () => {

@@ -43,9 +43,14 @@ export async function serveTree(input: Readable, output: Writable, scopes: reado
   const channel = new Resources();
   channel.track("owned-input", () => { input.destroy(); });
   const frames = readFrames(input)[Symbol.asyncIterator]();
+  // A fenced tree closes both directions at once, so its worker learns at its next read, not after cleanup.
+  const closeBoth = (): void => { input.destroy(); output.destroy(); };
   try {
-    // A fenced tree closes both directions at once, so its worker learns at its next read, not after cleanup.
-    while (await serveSession(frames, output, identities, () => { input.destroy(); output.destroy(); }) && !once) { /* the next session */ }
+    while (await serveSession(frames, output, identities, closeBoth) && !once) { /* the next session */ }
+  } catch (error) {
+    // Also a failure before the session's own fence exists: a malformed first frame or an unknown hello.
+    closeBoth();
+    throw error;
   } finally {
     await channel.dispose();
   }

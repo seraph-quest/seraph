@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
@@ -137,7 +137,10 @@ export function SourceWatchPanel() {
   const [status, setStatus] = useState<string | null>(null);
   const [watchState, setWatchState] = useState<SourceWatchListState>({ watches: [], loaded: false, failed: false });
   const [reloadSignal, setReloadSignal] = useState(0);
+  // Cleared once the form has applied it, so a remounted form can't apply it again.
   const [selectGoal, setSelectGoal] = useState<{ goalId: string; signal: number } | null>(null);
+  const selectSignal = useRef(0);
+  const goalSelected = useCallback(() => setSelectGoal(null), []);
   // Next runs move on with the clock: work them out again each minute.
   const [minuteTick, setMinuteTick] = useState(0);
   useEffect(() => {
@@ -190,7 +193,10 @@ export function SourceWatchPanel() {
   // Review on a blocked watch first selects its goal, so its record is listed under Details.
   const blockedGoalId = card.goalId;
   const beforeReveal = blockedGoalId
-    ? () => setSelectGoal((current) => ({ goalId: blockedGoalId, signal: (current?.signal ?? 0) + 1 }))
+    ? () => {
+      selectSignal.current += 1;
+      setSelectGoal({ goalId: blockedGoalId, signal: selectSignal.current });
+    }
     : undefined;
   const body = watchState.loaded && lines.length > 0 ? (
     <ul className="flex flex-col gap-0.5 px-1 text-[10px] text-retro-text/80" aria-label="Goal watches">
@@ -214,7 +220,7 @@ export function SourceWatchPanel() {
         </div>
         {status ? <div className="text-[9px] text-retro-highlight mb-1" role="status">{status}</div> : null}
         {goals.length > 0 ? (
-          <SourceWatchForm goal={null} goalOptions={goals} onWatchesChange={setWatchState} reloadSignal={reloadSignal} selectGoal={selectGoal} />
+          <SourceWatchForm goal={null} goalOptions={goals} onWatchesChange={setWatchState} reloadSignal={reloadSignal} selectGoal={selectGoal} onGoalSelected={goalSelected} />
         ) : (
           <div className="text-[9px] text-retro-text/30">No goal revisions are available for a source watch.</div>
         )}

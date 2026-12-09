@@ -79,8 +79,9 @@ function WorkflowRow({
       </div>
       <button
         onClick={() => onToggle(workflow.name, !workflow.enabled)}
-        aria-label={`Turn ${workflow.name} ${workflow.enabled ? "off" : "on"}`}
-        aria-pressed={workflow.enabled}
+        role="switch"
+        aria-checked={workflow.enabled}
+        aria-label={workflow.name}
         className={`text-[9px] px-0.5 ${workflow.enabled ? "text-green-400 hover:text-red-400" : "text-retro-text/40 hover:text-green-400"}`}
       >
         {workflow.enabled ? "on" : "off"}
@@ -137,7 +138,7 @@ function WorkflowDetails({
           onClick={() => onDraft(workflow)}
           className="text-[9px] text-retro-highlight hover:text-retro-text px-0.5"
           title="Draft a workflow command in the command bar"
-          aria-label={`Draft ${workflow.name}`}
+          aria-label={`draft for ${workflow.name}`}
         >
           draft
         </button>

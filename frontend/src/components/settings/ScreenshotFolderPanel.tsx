@@ -83,6 +83,9 @@ function folderCard(folder: FolderSource, lockedByEnv: boolean): ScreenshotFolde
  * and scan buttons sit under Details. Saves go to
  * /api/settings/screen-analysis exactly as before.
  */
+/** Shown while the folder settings can't be read, so Choose and Save wait. */
+export const SCREENSHOT_FOLDER_STALE_HINT = "Seraph can't read the folder settings right now. Try again before you change the folder.";
+
 export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageState }) {
   const { settings, source, readFailed, saveFailed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis } = storage;
   const details = useCardDetails();
@@ -237,7 +240,7 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                     <button
                       type="button"
                       id={SCREENSHOT_FOLDER_CHOOSE_ID}
-                      disabled={saving || screenshotFolderLockedByEnv || screenshotFolderPicking}
+                      disabled={saving || readFailed || screenshotFolderLockedByEnv || screenshotFolderPicking}
                       onClick={() => void pickScreenshotFolder()}
                       className="border border-retro-text/20 px-2 py-1 uppercase tracking-wider text-retro-text/70 hover:text-retro-text disabled:opacity-40"
                     >
@@ -247,6 +250,7 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                       type="button"
                       disabled={
                         saving ||
+                        readFailed ||
                         screenshotFolderLockedByEnv ||
                         !screenshotFolderMetadataLoaded ||
                         screenshotFolderDraft.trim() === (screenshotFolderPath ?? "")
@@ -261,7 +265,10 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                 <div className="text-[9px] text-retro-text/40">
                   {screenshotFolderLockedByEnv
                     ? "locked by SERAPH_SCREENSHOT_FOLDER"
-                    : "Choose opens the local folder picker; typing the path is the fallback."}
+                    : readFailed
+                      // Only the last folder seen is shown, so changing it now could undo a newer choice.
+                      ? SCREENSHOT_FOLDER_STALE_HINT
+                      : "Choose opens the local folder picker; typing the path is the fallback."}
                 </div>
                   <div className="mt-2 flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2">

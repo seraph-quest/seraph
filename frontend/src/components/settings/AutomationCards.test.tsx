@@ -7,7 +7,7 @@ import { AgentNetworkAllowListPanel, agentNetworkCard, normalizeAgentNetworkAllo
 import { BackgroundInferencePanel, backgroundJobsCard, normalizeBackgroundInference } from "./BackgroundInferencePanel";
 import { ReportDeliveryPanel, reportsCard } from "./ReportDeliveryPanel";
 import { RepoSandboxPanel, repoSandboxCard, type RepoSandboxPayload } from "./RepoSandboxPanel";
-import { ScreenshotFolderPanel, screenshotFolderCard } from "./ScreenshotFolderPanel";
+import { SCREENSHOT_FOLDER_STALE_HINT, ScreenshotFolderPanel, screenshotFolderCard } from "./ScreenshotFolderPanel";
 import { goalWatchesCard, goalWatchLine, SourceWatchPanel, watchTargetLabel } from "./SourceWatchPanel";
 import { ArtifactStorageScope, settingsFromScreenAnalysis, type ArtifactStorageSettings, type ArtifactStorageState } from "./settingsData";
 import { CARD_LAST_SEEN, CARD_MAYBE_STALE, SettingsDeepLinkContext } from "./settingsLayout";
@@ -105,7 +105,8 @@ describe("Workflows card", () => {
     expect(details).toContainElement(screen.getByText(/missing tools: write_file/));
     expect(details).toContainElement(screen.getByText(/2 steps · medium risk/));
     expect(details).toContainElement(screen.getByRole("button", { name: "Reload" }));
-    const toggle = screen.getByRole("button", { name: "Turn brief off" });
+    const toggle = screen.getByRole("switch", { name: "brief" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(details.contains(toggle)).toBe(false);
     expect(details.contains(screen.getByText("brief description"))).toBe(false);
     // The row on top says it can't run, too.
@@ -120,7 +121,7 @@ describe("Workflows card", () => {
     ));
     render(<WorkflowPanel />);
     expect(await screen.findByText("The workflow is on.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Turn brief off" }));
+    fireEvent.click(screen.getByRole("switch", { name: "brief" }));
     expect(await screen.findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(screen.getByText("The workflow is on.")).toBeInTheDocument();
     const before = writes().length;
@@ -221,6 +222,36 @@ describe("Goal watches card", () => {
     expect(document.getElementById("source-watch-record-w2")).toBeNull();
     await revealsOnto(view, "1 of 2 goal watches is blocked.", "Review Goal watches", () => document.getElementById("source-watch-record-w2")!);
     expect(document.getElementById("source-watch-record-w1")).toBeNull();
+  });
+
+  it("a form that mounts again later does not select the Review goal again unasked", async () => {
+    const twoGoals = [...goalTree, { id: "goal-2", title: "Read the news", revision: 3, status: "active", children: [] }];
+    vi.stubGlobal("fetch", routes({
+      "/api/goals/tree": inTurn(() => ok(twoGoals), () => ok([]), () => ok(twoGoals)),
+      "/api/capabilities/source-watches": [watch(), watch({ id: "w2", goal_id: "goal-2", last_error_code: "source_unreachable" })],
+    }));
+    const view = render(<SourceWatchPanel />);
+    await revealsOnto(view, "1 of 2 goal watches is blocked.", "Review Goal watches", () => document.getElementById("source-watch-record-w2")!);
+    // No goals for a moment takes the form away; when they come back, it starts on the first goal.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh goal labels" }));
+    expect(await screen.findByText("No goal revisions are available for a source watch.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh goal labels" }));
+    expect(await screen.findByRole("combobox", { name: "Guardian goal" })).toHaveValue("goal-1");
+    await waitFor(() => expect(document.getElementById("source-watch-record-w1")).not.toBeNull());
+    expect(document.getElementById("source-watch-record-w2")).toBeNull();
+  });
+
+  it("Review on a blocked watch whose goal is gone lands on the Details toggle", async () => {
+    vi.stubGlobal("fetch", routes({
+      "/api/goals/tree": goalTree,
+      "/api/capabilities/source-watches": [watch(), watch({ id: "w2", goal_id: "gone", last_error_code: "source_unreachable" })],
+    }));
+    const view = render(<SourceWatchPanel />);
+    await waitFor(() => expect(document.getElementById("source-watch-record-w1")).not.toBeNull());
+    await revealsOnto(view, "1 of 2 goal watches is blocked.", "Review Goal watches", () => screen.getByLabelText("Goal watches details"));
+    // The goal can't be chosen, so the form stays where it was.
+    expect(screen.getByRole("combobox", { name: "Guardian goal" })).toHaveValue("goal-1");
+    expect(document.getElementById("source-watch-record-w2")).toBeNull();
   });
 
   it("shows the last list when a later read fails, and Try again reads goals and watches again", async () => {
@@ -377,6 +408,35 @@ describe("Agent network card", () => {
     expect(await screen.findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
   });
 
+  it("a refused entry after a server error keeps the mark; a save that goes through clears it", async () => {
+    let answer = down;
+    vi.stubGlobal("fetch", routes({ "/api/settings/agent-network-allowlist": allowList([TCP]) }, (_url, init) => (init.method === "PUT" ? answer() : undefined)));
+    render(<AgentNetworkAllowListPanel />);
+    expect(await screen.findByText("1 local service allowed.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Allow-list entry value"), { target: { value: "8004" } });
+    const add = screen.getByRole("button", { name: "Add" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    expect(await screen.findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("It may not have saved (503); refresh before retrying.");
+    answer = () => new Response(JSON.stringify({ detail: { code: "agent_network_allowlist_invalid", message: "port 8004 is Seraph's own" } }), { status: 422 });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not saved: port 8004 is Seraph's own");
+    // The refused entry changed nothing, so whatever the 503 left stays marked.
+    expect(screen.getByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    answer = () => new Response(JSON.stringify({ detail: "nope" }), { status: 409 });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not saved (409).");
+    expect(screen.getByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    answer = () => ok(allowList([TCP]));
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    await waitFor(() => expect(screen.queryByText(CARD_MAYBE_STALE)).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("Try again reads again after a failed read, and sends nothing", async () => {
     vi.stubGlobal("fetch", routes({ "/api/settings/agent-network-allowlist": inTurn(down, () => ok(allowList([TCP]))) }));
     render(<AgentNetworkAllowListPanel />);
@@ -424,9 +484,9 @@ describe("Background jobs card", () => {
     const details = await revealsOnto(view, "1 job is blocked.", "Review Background jobs", () => screen.getByText(/blocked: cordis host unavailable/));
     expect(details.contains(screen.getByLabelText("Background inference: daily briefing"))).toBe(false);
     expect(details).toContainElement(screen.getByText(/fix: Start the Cordis runtime\./));
-    // The job's name is on top once; under Details it is "About …", not the same words again.
+    // The job's name is on top once; under Details it reads "<name>: details", not the bare name again.
     expect(details.contains(screen.getByText("daily briefing"))).toBe(false);
-    expect(details).toContainElement(screen.getByText("About daily briefing"));
+    expect(details).toContainElement(screen.getByText("daily briefing: details"));
   });
 
   it("Review opens Details on the confirm tick when the saved choices can't be read", async () => {
@@ -499,6 +559,29 @@ describe("Screenshot folder card", () => {
     const details = await revealsOnto(view, "No folder chosen.", "Choose folder", () => screen.getByRole("button", { name: "Choose" }));
     expect(details).toContainElement(screen.getByRole("textbox", { name: "Screenshot folder" }));
     expect(details).toContainElement(screen.getByRole("button", { name: "Scan folder" }));
+  });
+
+  it("holds Choose and Save while only the last folder seen is shown", async () => {
+    let fullReads = 0;
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if ((init?.method ?? "GET") !== "GET") return Promise.resolve(ok({ scanned: 0 }));
+      if (url.endsWith("/api/settings/artifact-storage") && fullReads++ === 0) return Promise.resolve(ok(storage({})));
+      return Promise.reject(new Error("offline"));
+    }));
+    render(<ArtifactStorageScope>{(value) => <ScreenshotFolderPanel storage={value} />}</ArtifactStorageScope>);
+    expect(await screen.findByText("On. 15 images, 3 waiting for analysis.")).toBeInTheDocument();
+    const choose = screen.getByRole("button", { name: "Choose" });
+    await waitFor(() => expect(choose).toBeEnabled());
+    expect(screen.queryByText(SCREENSHOT_FOLDER_STALE_HINT)).not.toBeInTheDocument();
+    // A scan reads the settings again; that read fails, so the card shows the last folder seen.
+    const scan = screen.getByRole("button", { name: "Scan folder" });
+    await waitFor(() => expect(scan).toBeEnabled());
+    fireEvent.click(scan);
+    expect(await screen.findByText(CARD_LAST_SEEN)).toBeInTheDocument();
+    expect(choose).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByText(SCREENSHOT_FOLDER_STALE_HINT)).toBeInTheDocument();
   });
 
   it("Try again reads again after a failed read, and sends nothing", async () => {

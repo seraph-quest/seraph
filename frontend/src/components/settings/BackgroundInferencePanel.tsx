@@ -245,7 +245,7 @@ export function BackgroundInferencePanel() {
       {status?.error_code && <div role="status" className="mb-1 text-yellow-400">{status.error_code.replace(/_/g, " ")} · every scheduled model call is paused. Your earlier choices are unknown: set every job above, then confirm replacing the stored toggles.</div>}
       {status?.jobs.map((job) => (
         <div key={job.job_id} className="flex flex-wrap items-center gap-1 py-0.5 text-retro-text/70">
-          <span className="text-retro-text">{`About ${job.label}`}</span>
+          <span className="text-retro-text">{`${job.label}: details`}</span>
           <span className="text-retro-text/50">{callsLabel(job.approx_calls_per_day)} · {job.estimate_basis}</span>
           {!unreadable && !job.enabled && <span className="text-yellow-400">{job.last_skip && job.last_skip.status === "skipped" ? `skipped: ${job.last_skip.reason.replace(/_/g, " ")} · ${job.last_skip.at}` : "off: skipped: disabled by operator"}</span>}
           {!unreadable && job.enabled && job.blocked && job.last_skip && (

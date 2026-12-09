@@ -310,8 +310,9 @@ function SkillsCardView({ read, refresh }: { read: Read<SkillInfo[]>; refresh: (
           </div>
           <button
             onClick={() => void handleToggle(skill.name, !skill.enabled)}
-            aria-label={`Turn ${skill.name} ${skill.enabled ? "off" : "on"}`}
-            aria-pressed={skill.enabled}
+            role="switch"
+            aria-checked={skill.enabled}
+            aria-label={skill.name}
             className={`text-[9px] px-0.5 ${skill.enabled ? "text-green-400 hover:text-red-400" : "text-retro-text/40 hover:text-green-400"}`}
           >
             {skill.enabled ? "on" : "off"}
@@ -408,7 +409,7 @@ function FindMoreCardView({ read, refresh, afterInstall }: {
               <button
                 onClick={() => void handleInstall(item)}
                 disabled={installing === key}
-                aria-label={`${installLabel === "update" ? "Update" : "Install"} ${item.name}`}
+                aria-label={`${installLabel} for ${item.name}`}
                 className="text-[9px] text-retro-highlight hover:text-retro-text px-0.5 disabled:text-retro-text/20"
               >
                 {installing === key ? "..." : installLabel}
@@ -480,7 +481,16 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
   const [configuring, setConfiguring] = useState<string | null>(null);
   const [actionFailed, setActionFailed] = useState(false);
   const testTimer = useRef<number | null>(null);
-  useEffect(() => () => { if (testTimer.current !== null) window.clearTimeout(testTimer.current); }, []);
+  // A test can answer after the tab has closed; then no timer may start.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (testTimer.current !== null) window.clearTimeout(testTimer.current);
+      testTimer.current = null;
+    };
+  }, []);
 
   const afterChange = () => {
     void refresh();
@@ -537,7 +547,9 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
     } catch {
       result = `${name}: connection failed`;
     }
+    if (!mounted.current) return;
     setTestResult(result);
+    if (testTimer.current !== null) window.clearTimeout(testTimer.current);
     testTimer.current = window.setTimeout(() => { testTimer.current = null; setTestResult(null); }, 5000);
   };
 
@@ -560,8 +572,9 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
             </div>
             <button
               onClick={() => void handleToggle(server.name, !server.enabled)}
-              aria-label={`Turn ${server.name} ${server.enabled ? "off" : "on"}`}
-              aria-pressed={server.enabled}
+              role="switch"
+              aria-checked={server.enabled}
+              aria-label={server.name}
               className={`text-[9px] px-0.5 ${!server.enabled ? "text-retro-text/40 hover:text-green-400" : server.status === "connected" ? "text-green-400 hover:text-red-400" : server.status === "auth_required" ? "text-yellow-400 hover:text-red-400" : server.status === "error" ? "text-red-400 hover:text-red-400" : "text-retro-text/40 hover:text-red-400"}`}
             >
               {server.enabled ? "on" : "off"}
@@ -601,7 +614,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
                       onClick={() => setConfiguring(server.name)}
                       className="text-[9px] text-yellow-400 hover:text-retro-highlight px-0.5"
                       title="Set the server's token"
-                      aria-label={`Set token for ${server.name}`}
+                      aria-label={`${server.status === "auth_required" ? "setup" : "key"} for ${server.name}`}
                     >
                       {server.status === "auth_required" ? "setup" : "key"}
                     </button>
@@ -610,7 +623,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
                     onClick={() => void handleTest(server.name)}
                     className="text-[9px] text-retro-text/40 hover:text-retro-highlight px-0.5"
                     title="Test connection"
-                    aria-label={`Test ${server.name}`}
+                    aria-label={`test for ${server.name}`}
                   >
                     test
                   </button>
@@ -633,7 +646,7 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
         {message && <div className="text-[9px] text-retro-highlight px-1">{message}</div>}
         {testResult && <div className="text-[9px] text-retro-highlight px-1">{testResult}</div>}
         <AddServerForm
-          onAdd={() => { setActionFailed(false); afterChange(); }}
+          onAdd={() => { setActionFailed(false); setMessage(null); afterChange(); }}
           onFailed={() => setActionFailed(true)}
         />
       </div>

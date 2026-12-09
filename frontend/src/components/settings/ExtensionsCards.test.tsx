@@ -114,7 +114,10 @@ describe("Skills card", () => {
     const details = detailsOf("Skills");
     expect(details.open).toBe(false);
     expect(details.contains(within(card("Skills")).getByText("research description"))).toBe(false);
-    expect(details.contains(within(card("Skills")).getByRole("button", { name: "Turn research off" }))).toBe(false);
+    expect(details.contains(within(card("Skills")).getByRole("switch", { name: "research" }))).toBe(false);
+    // A switch is named for its item and says its state apart, so the name never flips.
+    expect(within(card("Skills")).getByRole("switch", { name: "research" })).toHaveAttribute("aria-checked", "true");
+    expect(within(card("Skills")).getByRole("switch", { name: "research" })).toHaveTextContent("on");
     expect(details).toContainElement(within(card("Skills")).getByText(/needs: web_search/));
     expect(details).toContainElement(within(card("Skills")).getByRole("button", { name: "Reload skills" }));
     // Nothing needs doing, so there is no card button.
@@ -129,7 +132,7 @@ describe("Skills card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("Skills")).findByText("1 skill, 1 on.")).toBeInTheDocument();
-    fireEvent.click(within(card("Skills")).getByRole("button", { name: "Turn research off" }));
+    fireEvent.click(within(card("Skills")).getByRole("switch", { name: "research" }));
     expect(await within(card("Skills")).findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(within(card("Skills")).getByText("1 skill, 1 on.")).toBeInTheDocument();
     const before = writes().length;
@@ -143,7 +146,7 @@ describe("Skills card", () => {
     vi.stubGlobal("fetch", routes({ ...empty, "/api/skills": { skills: [skill("research")] } }, (url) => (url.endsWith("/api/skills/research") ? down() : undefined)));
     render(<ExtensionsTab />);
     expect(await within(card("Skills")).findByText("1 skill, 1 on.")).toBeInTheDocument();
-    fireEvent.click(within(card("Skills")).getByRole("button", { name: "Turn research off" }));
+    fireEvent.click(within(card("Skills")).getByRole("switch", { name: "research" }));
     expect(await within(card("Skills")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
     expect(within(card("Skills")).getByText("Couldn't turn research off.")).toBeInTheDocument();
   });
@@ -187,7 +190,7 @@ describe("Find more card", () => {
     render(<ExtensionsTab />);
     expect(await within(card("Find more")).findByText("1 extension, 0 installed.")).toBeInTheDocument();
     const details = detailsOf("Find more");
-    expect(details.contains(within(card("Find more")).getByRole("button", { name: "Install notes" }))).toBe(false);
+    expect(details.contains(within(card("Find more")).getByRole("button", { name: "install for notes" }))).toBe(false);
     expect(details.contains(within(card("Find more")).getByText("notes description"))).toBe(false);
     expect(details).toContainElement(within(card("Find more")).getByText(/needs: read_file/));
   });
@@ -211,11 +214,11 @@ describe("Find more card", () => {
     render(<ExtensionsTab />);
     expect(await within(card("Find more")).findByText("1 extension, 0 installed.")).toBeInTheDocument();
     const skillReads = reads("/api/skills");
-    fireEvent.click(within(card("Find more")).getByRole("button", { name: "Install notes" }));
+    fireEvent.click(within(card("Find more")).getByRole("button", { name: "install for notes" }));
     await waitFor(() => expect(reads("/api/skills")).toBe(skillReads + 1));
     expect(writes().map(([input]) => String(input))).toEqual([expect.stringContaining("/api/catalog/install/skill%3Anotes")]);
     fail = true;
-    const button = within(card("Find more")).getByRole("button", { name: "Install notes" });
+    const button = within(card("Find more")).getByRole("button", { name: "install for notes" });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     expect(await within(card("Find more")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
@@ -229,7 +232,7 @@ describe("Find more card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("Find more")).findByText("1 extension, 0 installed.")).toBeInTheDocument();
-    fireEvent.click(within(card("Find more")).getByRole("button", { name: "Install notes" }));
+    fireEvent.click(within(card("Find more")).getByRole("button", { name: "install for notes" }));
     expect(await within(card("Find more")).findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(within(card("Find more")).getByText("1 extension, 0 installed.")).toBeInTheDocument();
     const before = writes().length;
@@ -282,6 +285,9 @@ describe("MCP servers card", () => {
     vi.stubGlobal("fetch", routes({ ...empty, "/api/mcp/servers": { servers: [server("github", { status: "auth_required" })] } }));
     render(<ExtensionsTab />);
     await revealsOnto("MCP servers", "1 server needs a token.", "Set up MCP servers", () => document.getElementById(mcpSetupId("github"))!);
+    // Its name starts with the word it shows.
+    expect(document.getElementById(mcpSetupId("github"))).toHaveAccessibleName("setup for github");
+    expect(document.getElementById(mcpSetupId("github"))).toHaveTextContent("setup");
   });
 
   it("Review opens Details on the server that can't connect, with its reason", async () => {
@@ -296,8 +302,8 @@ describe("MCP servers card", () => {
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
     const details = detailsOf("MCP servers");
-    expect(details.contains(within(card("MCP servers")).getByRole("button", { name: "Turn files off" }))).toBe(false);
-    for (const name of ["Test files", "Set token for files", "Remove files"]) {
+    expect(details.contains(within(card("MCP servers")).getByRole("switch", { name: "files" }))).toBe(false);
+    for (const name of ["test for files", "key for files", "Remove files"]) {
       expect(details).toContainElement(within(card("MCP servers")).getByRole("button", { name }));
     }
     const url = within(card("MCP servers")).getByText(/host\.docker\.internal/);
@@ -311,7 +317,7 @@ describe("MCP servers card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Test files" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "test for files" }));
     expect(await within(card("MCP servers")).findByText("files: Server did not answer")).toBeInTheDocument();
     expect(detailsOf("MCP servers")).toContainElement(within(card("MCP servers")).getByText("files: Server did not answer"));
     // The test's answer goes away on its own; the card must not stay amber after it.
@@ -326,10 +332,10 @@ describe("MCP servers card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Turn files off" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("switch", { name: "files" }));
     expect(await within(card("MCP servers")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
     expect(within(card("MCP servers")).getByText("Couldn't turn files off.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Test files" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "test for files" }));
     expect(await within(card("MCP servers")).findByText("files: OK — 3 tools")).toBeInTheDocument();
     // The switch's reason has its own line, so the test's timer can't wipe it.
     expect(within(card("MCP servers")).getByText("Couldn't turn files off.")).toBeInTheDocument();
@@ -345,6 +351,25 @@ describe("MCP servers card", () => {
     expect(within(card("MCP servers")).getByText("Couldn't remove files.")).toBeInTheDocument();
   });
 
+  it("a server added after a failed remove clears the mark and the remove's reason", async () => {
+    vi.stubGlobal("fetch", routes(
+      { ...empty, "/api/mcp/servers": { servers: [server("files")] } },
+      (url, init) => (init.method === "DELETE" ? down() : url.endsWith("/api/mcp/servers") && init.method === "POST" ? ok({}) : undefined),
+    ));
+    render(<ExtensionsTab />);
+    expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Remove files" }));
+    expect(await within(card("MCP servers")).findByText("Couldn't remove files.")).toBeInTheDocument();
+    expect(within(card("MCP servers")).getByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Server name"), { target: { value: "notes" } });
+    fireEvent.change(screen.getByLabelText("Server URL"), { target: { value: "http://127.0.0.1:9101/mcp" } });
+    const save = screen.getByRole("button", { name: "Save server" });
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(within(card("MCP servers")).queryByText("Couldn't remove files.")).not.toBeInTheDocument());
+    expect(within(card("MCP servers")).queryByText(CARD_MAYBE_STALE)).not.toBeInTheDocument();
+  });
+
   it("keeps the last list when a later read fails, and Try again reads again", async () => {
     let enabled = true;
     vi.stubGlobal("fetch", routes(
@@ -353,7 +378,7 @@ describe("MCP servers card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Turn files off" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("switch", { name: "files" }));
     expect(await within(card("MCP servers")).findByText(CARD_LAST_SEEN)).toBeInTheDocument();
     expect(within(card("MCP servers")).getByText("1 server, 1 connected.")).toBeInTheDocument();
     const before = writes().length;

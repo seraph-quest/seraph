@@ -71,6 +71,11 @@ export interface SourceWatchFormProps {
    * changes the view; it saves nothing.
    */
   selectGoal?: { goalId: string; signal: number } | null;
+  /**
+   * Called once the form has seen a `selectGoal`, so the caller can clear it
+   * and a later remount of the form doesn't select that goal again unasked.
+   */
+  onGoalSelected?: () => void;
 }
 
 /** DOM id of a watch's record, so a card button can land on it. */
@@ -200,7 +205,7 @@ function detailFromPayload(payload: unknown): string {
   return "request failed";
 }
 
-export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesChange, reloadSignal = 0, selectGoal = null }: SourceWatchFormProps) {
+export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesChange, reloadSignal = 0, selectGoal = null, onGoalSelected }: SourceWatchFormProps) {
   const [watches, setWatches] = useState<SourceWatchRecord[]>([]);
   const [watchesLoaded, setWatchesLoaded] = useState(false);
   const [watchesFailed, setWatchesFailed] = useState(false);
@@ -226,6 +231,9 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesC
       setSelectedGoalId(selectGoal.goalId);
     }
   }
+  useEffect(() => {
+    if (selectGoalSeen !== null) onGoalSelected?.();
+  }, [selectGoalSeen, onGoalSelected]);
 
   const loadWatches = useCallback(async () => {
     try {

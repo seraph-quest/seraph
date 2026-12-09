@@ -75,7 +75,10 @@ def _note_write_start(conn, _cursor, statement, _parameters, _context, _executem
     if _WRITE_STARTED_AT not in conn.info and statement.lstrip()[:15].upper().startswith(_WRITE_STATEMENTS):
         conn.info[_WRITE_STARTED_AT] = time.monotonic()
         task = _running_task()
-        if task is not None:
+        # The task stays marked until checkin, not just to the COMMIT event:
+        # that event fires before the DBAPI commit, while SQLite still holds
+        # the lock. One mark per connection, however many transactions it runs.
+        if task is not None and _WRITE_TASK not in conn.info:
             conn.info[_WRITE_TASK] = task
             _tasks_holding_write[task] = _tasks_holding_write.get(task, 0) + 1
 
@@ -106,6 +109,8 @@ def _resolve_waiter(waiter: asyncio.Future) -> None:
 
 def current_task_holds_write() -> bool:
     """Whether the running task has a write transaction open on some connection.
+
+    Counted from the first write statement until the connection is checked in.
 
     A write on another connection would then wait for a lock its own caller
     holds: the full busy timeout, and then fail.
@@ -163,7 +168,6 @@ def _report_write_hold(conn) -> None:
     # (``_forget_write_start``, #1408).
     if conn.invalidated:
         return
-    _release_write_task(conn.info)
     started = conn.info.pop(_WRITE_STARTED_AT, None)
     if started is not None:
         _warn_if_long_hold(started)

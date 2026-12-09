@@ -222,6 +222,10 @@ describe("AccountsConnectorCard", () => {
     const details = container.querySelector("details") as HTMLElement;
     fireEvent.click(within(details).getByRole("button", { name: "Disconnect the older connection" }));
     await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("older-connection-id", 5));
+    // The card holds every button while one change runs, so a click before the first
+    // disconnect has answered is dropped. Wait for its answer, not just its call.
+    await screen.findByText("Disconnected. Seraph deleted its key.");
+    expect(within(details).getByRole("button", { name: "Disconnect" })).toBeEnabled();
     fireEvent.click(within(details).getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("newer-connection-id", 2));
   });

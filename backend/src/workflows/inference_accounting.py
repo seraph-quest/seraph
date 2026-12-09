@@ -1242,7 +1242,7 @@ class InferenceAccountingRepositoryMixin:
                                 )
                             except (BoardError, ValueError, PermissionError) as exc:
                                 opportunity_denial = getattr(exc, "code", "near_contact_authority_changed")
-                    from src.model_fabric.accounting import is_near_operation, near_tee_profile_slot
+                    from src.model_fabric.accounting import is_slot_operation, near_tee_profile_slot, own_server_profile_slot
                     try:
                         if row.runtime_path == "near_text_native":
                             from src.model_fabric.effective_policy import current_near_text_policy
@@ -1250,6 +1250,9 @@ class InferenceAccountingRepositoryMixin:
                         elif (tee_slot := near_tee_profile_slot(row.runtime_path, row.profile_id)) is not None:
                             from src.model_fabric.effective_policy import current_near_tee_policy
                             configured, current_digest = current_near_tee_policy(tee_slot)
+                        elif (own_slot := own_server_profile_slot(row.runtime_path, row.profile_id)) is not None:
+                            from src.model_fabric.effective_policy import current_own_server_policy
+                            configured, current_digest = current_own_server_policy(own_slot)
                         else:
                             configured, current_digest = current_inference_policy()
                     except PermissionError:
@@ -1257,7 +1260,7 @@ class InferenceAccountingRepositoryMixin:
                     from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
                     # ADR-035: narrowed to OpenRouter (every non-NEAR) rows.
                     retired_denial = (OPENROUTER_RETIRED_REASON
-                        if not is_near_operation(row.runtime_path, row.profile_id) and openrouter_retired() else None)
+                        if not is_slot_operation(row.runtime_path, row.profile_id) and openrouter_retired() else None)
                     # A caller precontact guard (e.g. the NEAR TEE billing
                     # window) denies here, durably, before contact is recorded.
                     guard_denial = (precontact_denial if isinstance(precontact_denial, str)
@@ -1315,6 +1318,10 @@ class InferenceAccountingRepositoryMixin:
                                     job_id: str | None = None,
                                     idempotency_key: str | None = None,
                                     reason: str = "provider_account_usage") -> dict[str, object]:
+        # Imported here: loading src.model_fabric reaches model_fabric/accounting.py,
+        # which imports this module, so a top-level import is circular for any
+        # process that imports job_runtime first (the provider worker).
+        from src.model_fabric.receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS
         actual, provider_id = account_charge_microusd(payload)
         if actual_cost_microusd is not None:
             actual = integer_amount(actual_cost_microusd)
@@ -1328,9 +1335,13 @@ class InferenceAccountingRepositoryMixin:
                 row = await self._ledger_row(db, ledger, operation_id)
                 if row is None:
                     raise InferenceAccountingError("accounting_operation_not_found")
-                from src.model_fabric.accounting import near_tee_profile_slot
+                from src.model_fabric.accounting import near_tee_profile_slot, own_server_profile_slot
                 near_tee_row = near_tee_profile_slot(row.runtime_path, row.profile_id) is not None
                 near = row.runtime_path == "near_text_native" or near_tee_row
+                # ADR-040: the operator's own server never charges. Every
+                # contacted call settles at zero, a failed one included (a
+                # contact error is a failed request, not an unknown liability).
+                own_server_row = own_server_profile_slot(row.runtime_path, row.profile_id) is not None
                 billing = None
                 if near_billing_evidence is not None:
                     from src.model_fabric.near_text_billing import validate_near_billing_evidence
@@ -1350,6 +1361,12 @@ class InferenceAccountingRepositoryMixin:
                 elif near and actual_cost_microusd is None:
                     # OpenRouter-shaped usage can never settle a NEAR call.
                     actual, provider_id = None, None
+                elif own_server_row:
+                    if actual_cost_microusd is not None and actual_cost_microusd != 0:
+                        raise InferenceAccountingError("own_server_charge_invalid")
+                    # Zero once contacted; a never-contacted row keeps the
+                    # ordinary release/denial handling below.
+                    actual, provider_id = (None if row.state == "reserved" else 0), None
                 if job_id is not None and row.job_id != job_id:
                     raise InferenceAccountingError("accounting_job_binding_invalid")
                 if actual_cost_microusd is not None:
@@ -1394,7 +1411,8 @@ class InferenceAccountingRepositoryMixin:
                     row.provider_operation_id = provider_id or row.provider_operation_id
                     # "Not priced yet" when NEAR reported no charge; nothing waits
                     # on it. A call that failed after contact says so (#1284).
-                    row.recovery_reason = (None if actual is not None else "provider_call_failed"
+                    row.recovery_reason = ("provider_call_failed" if own_server_row and reason == "provider_call_failed"
+                        else None if actual is not None else "provider_call_failed"
                         if reason == "provider_call_failed" else "provider_cost_readback_required")
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
                 history = json.loads(row.evidence_json)
@@ -1404,10 +1422,11 @@ class InferenceAccountingRepositoryMixin:
                     await accounting_pair(db, audio_run, require_current=False,
                         changes={"transport_status": row.state})
                 history.append({"kind": row.state, "reason": reason, "actual_cost_microusd": actual,
-                    "provenance": "manual_externally_unverified" if operator_id else "near_billing_costs" if billing is not None else "provider_account_usage" if actual is not None else "unresolved_provider_contact",
+                    "provenance": "manual_externally_unverified" if operator_id else "near_billing_costs" if billing is not None else OWN_SERVER_COST_SOURCE if own_server_row else "provider_account_usage" if actual is not None else "unresolved_provider_contact",
+                    **({"pricing_basis": OWN_SERVER_PRICING_BASIS} if own_server_row else {}),
                     **({"billing_response_sha256": billing.response_sha256,
                         "cost_nano_usd": billing.cost_nano_usd} if billing is not None else {}),
-                    "provider_charge_verified": actual is not None and operator_id is None,
+                    "provider_charge_verified": actual is not None and operator_id is None and not own_server_row,
                     "upstream_cost_evidence": (str(payload.get("usage", {}).get("cost_details", {}).get("upstream_inference_cost"))[:64]
                         if isinstance(payload, Mapping) and isinstance(payload.get("usage"), Mapping)
                         and isinstance(payload["usage"].get("cost_details"), Mapping) else None),
@@ -1645,11 +1664,14 @@ def _current_policy_digest_for(row) -> str | None:
     any other row against the retained OpenRouter projection. ``None`` when
     that policy is not current (never equal to a stored digest).
     """
-    from src.model_fabric.accounting import near_tee_profile_slot
-    from src.model_fabric.effective_policy import current_inference_policy, current_near_tee_policy
+    from src.model_fabric.accounting import near_tee_profile_slot, own_server_profile_slot
+    from src.model_fabric.effective_policy import (current_inference_policy, current_near_tee_policy,
+        current_own_server_policy)
     try:
         if (slot := near_tee_profile_slot(row.runtime_path, row.profile_id)) is not None:
             return current_near_tee_policy(slot)[1]
+        if (slot := own_server_profile_slot(row.runtime_path, row.profile_id)) is not None:
+            return current_own_server_policy(slot)[1]
         return current_inference_policy()[1]
     except PermissionError:
         return None

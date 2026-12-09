@@ -3493,6 +3493,253 @@ async def _near_tee_stream(
             request_id=request_id)
 
 
+def _own_server_context(request_context: Any | None) -> bool:
+    """True when the caller's canonical context resolved to an own-server slot (ADR-040)."""
+    from src.model_fabric.contracts import OWN_SERVER_PROVIDER_KIND
+
+    return tuple(getattr(request_context, "allowed_provider_kinds", ()) or ()) == (OWN_SERVER_PROVIDER_KIND,)
+
+
+def _own_server_runtime_controls(runtime_path: str) -> dict[str, Any] | None:
+    """The usable own-server slot's output/timeout bounds for a canonical route."""
+    try:
+        from src.model_fabric.caller_context import canonical_route_spec
+        from src.model_fabric.configuration import (
+            own_server_policy_for_runtime, own_server_slot, read_model_fabric_configuration, route_slot_for_task_class,
+        )
+
+        configured = read_model_fabric_configuration()
+        if configured.egress_revoked or own_server_policy_for_runtime(configured, runtime_path) is None:
+            return None
+        slot = own_server_slot(configured, route_slot_for_task_class(canonical_route_spec(runtime_path).task_class))
+    except Exception:
+        return None
+    if slot is None:
+        return None
+    return {"output_limit": int(slot.max_output_tokens), "timeout_seconds": float(slot.timeout_seconds)}
+
+
+def _own_server_completion_sync(
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    request_context: Any,
+    request_id: str | None,
+    runtime_path: str,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    stop: list[str] | None = None,
+    response_format: dict[str, Any] | None = None,
+    agent: bool = False,
+) -> Any:
+    """ADR-040 own-server text slot through the existing governed sync path.
+
+    Precontact gates (slot policy, consent, checked endpoint, listed model,
+    unchanged addresses, input bound, selector) run before admission; the
+    transport runs inside the one shared broker lease with its accounting
+    reservation and settles at zero cost. A failure fails the request; no
+    fallback to NEAR, another slot or another model exists.
+    """
+    from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.execution import _run_awaitable_sync
+    from src.model_fabric.own_server import (
+        OwnServerDenied, OwnServerError, own_server_precontact_reason, own_server_transport, prepare_own_server_call,
+    )
+
+    from src.model_fabric.near_tee_egress import slot_egress_reason
+
+    assert_runtime_not_revoked()
+    receipt_session = _new_route_receipt_session(request_context)
+    try:
+        call = _run_receipt_hook_sync(prepare_own_server_call(
+            context=request_context, messages=messages, temperature=temperature, max_tokens=max_tokens,
+            tools=tools, tool_choice=tool_choice, stop=stop, response_format=response_format))
+        if reason := slot_egress_reason(call):
+            # #1184: consented code egress leaves only as its exact body to
+            # the consented own-server target; refused before admission.
+            raise OwnServerDenied(reason, call.decision)
+    except OwnServerDenied as denied:
+        _persist_denied_route_sync(request_context, denied.decision, (denied.code,))
+        if _can_log_request(request_id):
+            _log_llm_runtime_event_sync(event_type="llm_target_policy_denied",
+                summary="Own-server route denied before contact",
+                details={"runtime_path": runtime_path, "provider": "own_server", "reason": denied.code},
+                request_id=request_id)
+        raise
+    # #1184: a repository iteration sends only its consented exact body to
+    # the consented own-server target; anything else is refused before admission.
+    from src.workflows.repo_repair_source import verify_repository_iteration_near_call
+    verify_repository_iteration_near_call(call, runtime_path=runtime_path)
+    started = False
+
+    def operation():
+        nonlocal started
+        receipt_session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
+        started = True
+        _note_provider_contact()
+        return _run_awaitable_sync(own_server_transport(call))
+
+    try:
+        with bind_precontact_guard(lambda: own_server_precontact_reason(call)):
+            outcome = _execute_sync_with_gpu_admission(
+                context=call.context,
+                decision=call.decision,
+                operation_id=str(call.decision.attempt_id or f"{call.context.request_id}:own_server"),
+                operation=operation,
+            )
+    except BaseException as error:
+        if started:
+            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
+            receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                decision=call.decision, degradation_code="transport_failed")
+            _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
+                degradation_codes=("own_server_transport_failed",))
+        raise
+    if outcome.failure_code is not None or (outcome.text is None and outcome.message is None):
+        code = outcome.failure_code or "own_server_empty_output"
+        receipt_session.attempt_finished(outcome="failed", error_code=code, decision=call.decision,
+            degradation_code="own_server_output_not_adopted")
+        _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
+            degradation_codes=(code,))
+        raise OwnServerError(code)
+    receipt_session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
+    _finalize_route_receipt_sync(receipt_session, outcome="succeeded", request_id=request_id)
+    if _can_log_request(request_id):
+        _log_llm_runtime_event_sync(event_type="llm_primary_success",
+            summary=f"Own-server completion succeeded via {call.body['model']}",
+            details={"runtime_path": runtime_path, "runtime_profile": call.decision.selected.profile.id,
+                "primary_model": str(call.body["model"]), "response_model": outcome.response_model,
+                "used_fallback": False, "provider": "own_server"},
+            request_id=request_id)
+    if agent:
+        payload = dict(outcome.message or {"role": "assistant", "content": outcome.text})
+        if isinstance(payload.get("content"), str):
+            payload["content"] = _trim_after_stop_sequences(payload["content"], stop)
+        return ChatMessage.from_dict(payload)
+    message = ChatMessage.from_dict({"role": "assistant", "content": outcome.text})
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)], model=str(call.body["model"]))
+
+
+async def _own_server_stream(
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    request_context: Any,
+    request_id: str | None,
+    runtime_path: str,
+):
+    """ADR-040 own-server text-slot streaming through the one shared broker.
+
+    The same precontact gates as the non-streaming slot run before admission.
+    The stream runs inside the admitted lease; deltas already yielded are
+    never retracted; a failure fails the request at zero cost. No fallback.
+    """
+    from src.model_fabric import persist_denied_route
+    from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.execution import _persist_bound_admission_receipt
+    from src.model_fabric.hooks import RouteReceiptSession
+    from src.model_fabric.own_server import (
+        OwnServerDenied, OwnServerError, OwnServerStreamState, own_server_precontact_reason,
+        own_server_stream_transport, prepare_own_server_call,
+    )
+
+    assert_runtime_not_revoked()
+    _refuse_bound_near_tee_egress()
+    try:
+        call = await prepare_own_server_call(context=request_context, messages=messages, temperature=temperature,
+            max_tokens=max_tokens, stream=True)
+    except OwnServerDenied as denied:
+        await persist_denied_route(context=request_context, decision=denied.decision, reason_codes=(denied.code,))
+        if _can_log_request(request_id):
+            await _log_llm_runtime_event(event_type="llm_target_policy_denied",
+                summary="Own-server streaming route denied before contact",
+                details={"runtime_path": runtime_path, "provider": "own_server", "reason": denied.code},
+                request_id=request_id)
+        raise
+    session = RouteReceiptSession(context=call.context)
+    profile_id = call.decision.selected.profile.id
+    request = GpuAdmissionRequest.from_inference_context(
+        call.context,
+        operation_id=stable_remote_inference_operation_id(call.context, profile_id=profile_id,
+            fallback=str(call.decision.attempt_id or f"{call.context.request_id}:own_server")),
+        uncertain_on_error=provider_uncertain_on_error(call.decision.selected.profile.provider_kind),
+    )
+    bind_accounting_profile(request.operation_id, profile_id)
+    await prepare_bound_remote_inference(request, profile_id=profile_id)
+    state = OwnServerStreamState()
+    started = False
+
+    async def admitted():
+        nonlocal started
+        session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
+        started = True
+        _note_provider_contact()
+        async for delta in own_server_stream_transport(call, state):
+            yield delta
+
+    error_receipt = None
+    broker_stream = get_remote_inference_admission_broker().stream(request, admitted)
+    try:
+        with bind_precontact_guard(lambda: own_server_precontact_reason(call)):
+            try:
+                async for delta in broker_stream:
+                    yield delta
+            except GeneratorExit:
+                if not started:
+                    raise
+                # The consumer stopped reading: end the server stream and
+                # drain it in this task so the lease releases normally.
+                state.stop_requested = True
+                try:
+                    async for _delta in broker_stream:
+                        pass
+                except Exception as drained:
+                    error_receipt = getattr(drained, "receipt", None)
+                outcome_code = state.failure_code or "own_server_stream_cancelled"
+                session.attempt_finished(outcome="failed", error_code=outcome_code, decision=call.decision,
+                    degradation_code="own_server_output_not_adopted")
+                await session.finalize(outcome="failed", degradation_codes=(outcome_code,))
+                raise
+    except GeneratorExit:
+        raise
+    except BaseException as error:
+        if state.caller_cancelled and not isinstance(error, asyncio.CancelledError):
+            error_receipt = getattr(error, "receipt", None)
+            session.attempt_finished(outcome="failed", error_code="own_server_stream_cancelled",
+                decision=call.decision, degradation_code="own_server_output_not_adopted")
+            await session.finalize(outcome="failed", degradation_codes=("own_server_stream_cancelled",))
+            raise asyncio.CancelledError() from error
+        error_receipt = getattr(error, "receipt", None)
+        if started:
+            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
+            session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                decision=call.decision, degradation_code="transport_failed")
+            await session.finalize(outcome="failed", degradation_codes=("own_server_transport_failed",))
+        elif isinstance(error, Exception):
+            await session.finalize_denied(decision=call.decision,
+                reason_codes=("gpu_admission_rejected", f"gpu_admission_{getattr(error, 'code', 'failed')}"),
+                fallback_reason_code="gpu_admission_rejected")
+        raise
+    finally:
+        await _persist_bound_admission_receipt(request.operation_id, receipt=error_receipt, readback=True)
+    if state.failure_code is not None:
+        session.attempt_finished(outcome="failed", error_code=state.failure_code, decision=call.decision,
+            degradation_code="own_server_output_not_adopted")
+        await session.finalize(outcome="failed", degradation_codes=(state.failure_code,))
+        raise OwnServerError(state.failure_code)
+    session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
+    await session.finalize(outcome="succeeded")
+    if _can_log_request(request_id):
+        await _log_llm_runtime_event(event_type="llm_primary_success",
+            summary=f"Own-server stream succeeded via {call.body['model']}",
+            details={"runtime_path": runtime_path, "runtime_profile": profile_id,
+                "primary_model": str(call.body["model"]), "response_model": state.response_model,
+                "used_fallback": False, "provider": "own_server", "streaming": True},
+            request_id=request_id)
+
+
 def _governed_preflight_target(
     target: dict[str, Any],
     request_context: Any | None,
@@ -4034,7 +4281,10 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         if (self._runtime_path != "strategist_agent"
                 or type(max_tokens) is not int or not 1 <= max_tokens <= 4096):
             raise PermissionError("fixed governed repository strategist route required")
-        near_controls = _near_tee_runtime_controls("strategist_agent")
+        # The governed text slot serving the route: NEAR TEE or, under
+        # ADR-040, the operator's own server (same body, its own target).
+        near_controls = (_near_tee_runtime_controls("strategist_agent")
+            or _own_server_runtime_controls("strategist_agent"))
         if not near_controls:
             from src.model_fabric.near_tee_vertical import repository_repair_route_block
             raise PermissionError(repository_repair_route_block() or "near_tee_slot_unconfigured")
@@ -4071,6 +4321,15 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         # supplied its context; retired OpenRouter controls never do.
         near_controls = (_near_tee_runtime_controls(runtime_path)
             if request_context is None or _near_tee_context(request_context) else None)
+        # ADR-040: a usable own-server slot shapes the turn the same way.
+        own_controls = (_own_server_runtime_controls(runtime_path)
+            if not near_controls and (request_context is None or _own_server_context(request_context)) else None)
+        # The context timeout: the NEAR TEE slot timeout plus its reserved
+        # billing window, or the own-server slot timeout alone (no billing).
+        slot_timeout_seconds = (float(own_controls["timeout_seconds"]) if own_controls
+            else float(near_controls["timeout_seconds"]) + 16.0 if near_controls else None)
+        if own_controls:
+            near_controls = own_controls
         # A usable NEAR TEE slot owns the route; retired OpenRouter controls never apply.
         runtime_controls = {} if near_controls else _openrouter_runtime_controls(self._runtime_profile)
         if runtime_controls:
@@ -4118,9 +4377,8 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                     timeout_seconds=(
                         float(runtime_controls["timeout_seconds"])
                         if runtime_controls
-                        # The slot timeout plus the reserved NEAR billing window.
-                        else near_controls["timeout_seconds"] + 16.0
-                        if near_controls
+                        else slot_timeout_seconds
+                        if slot_timeout_seconds is not None
                         else float(settings.agent_chat_timeout)
                     ),
                     principal=principal,
@@ -4137,6 +4395,24 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                         "active OpenRouter-only inference requires a registered canonical runtime path"
                     )
         request_id = _current_llm_request_id()
+        if _own_server_context(request_context):
+            # ADR-040: the chat agent's tool turns on the operator's own
+            # server; no other provider, slot or model is consulted.
+            temperature = kwargs.get("temperature", dict(getattr(self, "kwargs", {}) or {}).get("temperature"))
+            tools = _transport_json_value(tools_to_call_from) if tools_to_call_from else None
+            return _own_server_completion_sync(
+                messages=self._provider_messages(messages),
+                temperature=float(settings.model_temperature if temperature is None else temperature),
+                max_tokens=reserved_output_tokens,
+                request_context=request_context,
+                request_id=request_id,
+                runtime_path=runtime_path,
+                tools=tools,
+                tool_choice="required" if tools else None,
+                stop=list(stop_sequences) if stop_sequences else None,
+                response_format=_transport_json_value(response_format) if response_format is not None else None,
+                agent=True,
+            )
         if _near_tee_context(request_context):
             # ADR-035 PR3c: the chat agent's tool turns use the NEAR TEE text
             # slot only; no OpenRouter target and no fallback is consulted.
@@ -4704,6 +4980,20 @@ def completion_with_fallback_sync(
                     "active OpenRouter-only inference requires a registered canonical runtime path"
                 )
 
+    if _own_server_context(request_context):
+        try:
+            return _own_server_completion_sync(
+                messages=messages,
+                temperature=float(temperature),
+                max_tokens=int(max_tokens),
+                request_context=request_context,
+                request_id=request_id,
+                runtime_path=runtime_path,
+            )
+        finally:
+            if request_id is not None:
+                _finish_request(request_id)
+
     if _near_tee_context(request_context):
         try:
             return _near_tee_completion_sync(
@@ -5263,6 +5553,16 @@ async def stream_completion_with_fallback(
         raise ProviderProfileConfigurationError("governed streaming requires explicit request context")
     if request_id is not None and request_id != request_context.request_id:
         raise ProviderProfileConfigurationError("request id does not match inference context")
+    if _own_server_context(request_context):
+        # ADR-040: the operator's own server streams through the same broker.
+        from contextlib import aclosing
+
+        async with aclosing(_own_server_stream(messages=messages, temperature=float(temperature),
+                max_tokens=int(max_tokens), request_context=request_context, request_id=request_id,
+                runtime_path=runtime_path)) as stream:
+            async for delta in stream:
+                yield delta
+        return
     if _near_tee_context(request_context):
         # ADR-035 PR3c: the NEAR TEE text slot streams through the same broker.
         from contextlib import aclosing

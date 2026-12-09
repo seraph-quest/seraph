@@ -2270,7 +2270,7 @@ async def create_proposal(
                 await prepare_near_tee_vertical_call(prepared_prompt[2], messages=prepared_prompt[0],
                     temperature=0.1, max_tokens=1_024)
             except NearTeeDenied as denied:
-                raise BoardError(denied.code, "The NEAR TEE proposal route was denied before provider contact",
+                raise BoardError(denied.code, "The proposal model route was denied before provider contact",
                     status_code=409) from denied
             preflight_reason = None
         else:

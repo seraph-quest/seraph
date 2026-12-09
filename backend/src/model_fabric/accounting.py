@@ -139,6 +139,20 @@ def is_near_operation(runtime_path, profile_id) -> bool:
     return runtime_path == "near_text_native" or near_tee_profile_slot(runtime_path, profile_id) is not None
 
 
+def own_server_profile_slot(runtime_path, profile_id):
+    """The own-server slot of an accounting operation, or None (ADR-040)."""
+    if runtime_path == "near_text_native":
+        return None
+    from .configuration import own_server_slot_for_profile
+    return own_server_slot_for_profile(profile_id)
+
+
+def is_slot_operation(runtime_path, profile_id) -> bool:
+    """An operation of an active slot provider (NEAR or the operator's own
+    server); every other broker path is retired OpenRouter (ADR-035)."""
+    return is_near_operation(runtime_path, profile_id) or own_server_profile_slot(runtime_path, profile_id) is not None
+
+
 def _policy_for_runtime(runtime_path, profile_id=None):
     if runtime_path == "near_text_native":
         from .effective_policy import current_near_text_policy
@@ -146,6 +160,9 @@ def _policy_for_runtime(runtime_path, profile_id=None):
     if (slot := near_tee_profile_slot(runtime_path, profile_id)) is not None:
         from .effective_policy import current_near_tee_policy
         return current_near_tee_policy(slot)
+    if (slot := own_server_profile_slot(runtime_path, profile_id)) is not None:
+        from .effective_policy import current_own_server_policy
+        return current_own_server_policy(slot)
     return current_inference_policy()
 
 
@@ -207,7 +224,7 @@ def assert_current_inference_policy() -> None:
         from .retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
         # ADR-035: the retirement fence covers OpenRouter (every non-NEAR
         # broker path); NEAR text and NEAR TEE operations are not fenced.
-        if not is_near_operation(_current_runtime.get(), _current_profile.get()) and openrouter_retired():
+        if not is_slot_operation(_current_runtime.get(), _current_profile.get()) and openrouter_retired():
             raise InferenceAccountingError(OPENROUTER_RETIRED_REASON)
         _configured, actual = _policy_for_runtime(_current_runtime.get(), _current_profile.get())
         if expected != actual:
@@ -359,7 +376,8 @@ class DurableInferenceBrokerMixin:
             from .retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
             bound_profile = _profile_bindings.get().get(request.operation_id)
             tee_slot = near_tee_profile_slot(request.runtime_path, bound_profile)
-            if request.runtime_path != "near_text_native" and tee_slot is None and openrouter_retired():
+            own_slot = own_server_profile_slot(request.runtime_path, bound_profile)
+            if request.runtime_path != "near_text_native" and tee_slot is None and own_slot is None and openrouter_retired():
                 # ADR-035: every non-NEAR broker path is an OpenRouter route.
                 # Deny before any reservation, so no Unknown liability arises.
                 raise InferenceAccountingError(OPENROUTER_RETIRED_REASON)
@@ -370,11 +388,28 @@ class DurableInferenceBrokerMixin:
             try:
                 configured, policy_digest = _policy_for_runtime(request.runtime_path, bound_profile)
             except PermissionError as exc:
+                if own_slot is not None:
+                    raise InferenceAccountingError(str(exc) or "own_server_policy_unavailable") from None
                 if tee_slot is None:
                     raise
                 raise InferenceAccountingError(str(exc) or "near_tee_policy_unavailable") from None
             near = request.runtime_path == "near_text_native"
-            if tee_slot is not None:
+            if own_slot is not None:
+                # Exact own-server slot binding (ADR-040): the canonical
+                # route's slot, or the Test's exact profile.
+                from .configuration import own_server_slot, route_slot_for_task_class
+                from .caller_context import canonical_route_spec
+                if request.runtime_path != "capability_probe":
+                    try:
+                        route_slot = route_slot_for_task_class(canonical_route_spec(request.runtime_path).task_class)
+                    except ValueError:
+                        route_slot = None
+                    if route_slot != own_slot:
+                        raise InferenceAccountingError("accounting_profile_binding_invalid")
+                setup = configured.own_server
+                if own_server_slot(configured, own_slot) is None:
+                    raise InferenceAccountingError("accounting_profile_binding_invalid")
+            elif tee_slot is not None:
                 # Exact NEAR TEE slot binding: the canonical route's slot (or
                 # the capability check's exact profile). No amount (#1284).
                 from .configuration import near_tee_slot, route_slot_for_task_class
@@ -392,7 +427,7 @@ class DurableInferenceBrokerMixin:
             else:
                 setup = configured.near_text if near else configured.openrouter_setup
             from .configuration import OPENROUTER_SETUP_V2_SCHEMA_VERSION, OPENROUTER_SETUP_V3_SCHEMA_VERSION, route_slot_for_task_class
-            if tee_slot is not None:
+            if tee_slot is not None or own_slot is not None:
                 pass
             elif near:
                 if _profile_bindings.get().get(request.operation_id) != "near.text":

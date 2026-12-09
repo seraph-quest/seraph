@@ -92,6 +92,24 @@ describe("deriveChatRuntimeIdentity", () => {
     expect(identity.reason).toBe("Chat inference is blocked: credential missing, proof missing health.");
   });
 
+  it("names the own server as the chat route, and its plain blocked reason (ADR-040)", () => {
+    const ownRoute = {
+      runtime_path: "chat_agent", active_profile: "own_server.text", provider_label: "your own server",
+      model: "qwen3-32b", model_label: "qwen3-32b", route_label: "Your own server (gpu-host)", inference_ready: true,
+      inference_readiness: { status: "ready", reasons: [], reason_label: null },
+    };
+    const ready = deriveChatRuntimeIdentity({ build_id: "x", effective_runtime: ownRoute }, "runtime_status");
+    expect(ready.tone).toBe("ok");
+    expect(ready.label).toBe("Your own server (gpu-host) · qwen3-32b");
+    const blocked = deriveChatRuntimeIdentity({ build_id: "x", effective_runtime: { ...ownRoute, active_profile: "",
+      provider_label: "none", model: "", model_label: "", route_label: "blocked", inference_ready: false,
+      inference_readiness: { status: "blocked", reasons: ["own_server_address_changed"],
+        reason_label: "The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model." } } },
+    "runtime_status");
+    expect(blocked.tone).toBe("error");
+    expect(blocked.reason).toBe("Chat inference is blocked. The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model.");
+  });
+
   it("says why it cannot name a route rather than falling back to the default", () => {
     const identity = deriveChatRuntimeIdentity({ build_id: "x" }, "runtime_status");
     expect(identity.tone).toBe("unknown");

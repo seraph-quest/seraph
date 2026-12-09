@@ -40,19 +40,22 @@ from .contracts import (
     OPENROUTER_PROVIDER_KIND,
     NEAR_TEE_API_BASE,
     NEAR_TEE_PROVIDER_KIND,
+    OWN_SERVER_PROVIDER_KIND,
     transport_model_for_provider,
 )
 from .retirement import OPENROUTER_RETIRED_REASON, provider_retirement_reason
 
 
-SUPPORTED_PROVIDER_KINDS = frozenset({"local", "ollama", "openrouter", "openai", "openai_compatible", NEAR_TEE_PROVIDER_KIND})
+SUPPORTED_PROVIDER_KINDS = frozenset({"local", "ollama", "openrouter", "openai", "openai_compatible", NEAR_TEE_PROVIDER_KIND,
+    OWN_SERVER_PROVIDER_KIND})
 # The provider kinds whose structural contract this selector knows how to
 # admit. ADR-035 retires OpenRouter by policy, so membership here is not
 # activity: ``active_provider_exclusion_reason`` denies it with
 # ``openrouter_retired`` before the structural contract is consulted.
 ACTIVE_PROVIDER_KINDS = frozenset({OPENROUTER_PROVIDER_KIND})
-# ADR-035: NEAR TEE is active only for exact NEAR TEE slot profiles.
-ACTIVE_CONTEXT_PROVIDER_KINDS = frozenset({OPENROUTER_PROVIDER_KIND, NEAR_TEE_PROVIDER_KIND})
+# ADR-035: NEAR TEE is active only for exact NEAR TEE slot profiles; ADR-040:
+# the operator's own server only for exact own-server slot profiles.
+ACTIVE_CONTEXT_PROVIDER_KINDS = frozenset({OPENROUTER_PROVIDER_KIND, NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND})
 SYNTHETIC_PROBE_CAPABILITIES = frozenset({"health", "latency_ms"})
 
 OPENROUTER_POLICY_REASON = "provider_kind_not_allowed"
@@ -99,7 +102,41 @@ def active_provider_exclusion_reason(profile: ProviderProfile) -> str | None:
         return reason
     if profile.provider_kind == NEAR_TEE_PROVIDER_KIND:
         return near_tee_contract_exclusion_reason(profile)
+    if profile.provider_kind == OWN_SERVER_PROVIDER_KIND:
+        return own_server_contract_exclusion_reason(profile)
     return openrouter_contract_exclusion_reason(profile)
+
+
+def own_server_contract_exclusion_reason(profile: ProviderProfile) -> str | None:
+    """Structural own-server slot profile contract (ADR-040): an exact slot
+    profile whose base URL is the configured, checked endpoint; the optional
+    vault key only; no fallback, no redirects, no extra options."""
+    from .configuration import (OWN_SERVER_SECRET_REF, own_server_endpoint_for, own_server_slot_for_profile,
+        read_model_fabric_configuration)
+    if profile.provider_kind != OWN_SERVER_PROVIDER_KIND:
+        return OPENROUTER_POLICY_REASON
+    slot = own_server_slot_for_profile(profile.id)
+    if slot is None:
+        return "own_server_profile_not_slot"
+    configured = read_model_fabric_configuration()
+    setup = configured.own_server
+    if setup is None or setup.base_url is None or profile.api_base != setup.base_url:
+        return "own_server_endpoint_not_configured"
+    if own_server_endpoint_for(configured) is None:
+        return "own_server_not_checked"
+    if profile.follow_redirects:
+        return "redirects_forbidden"
+    if profile.transport_adapter != "openai_compatible_chat":
+        return "own_server_transport_adapter_not_allowed"
+    if profile.secret_env not in ("", OWN_SERVER_SECRET_REF) or profile.keyless != (profile.secret_env == ""):
+        return "own_server_credential_invalid"
+    if profile.fallback_models:
+        return "own_server_fallbacks_forbidden"
+    if profile.routing_model not in ("", profile.model):
+        return "own_server_model_invalid"
+    if set((profile.options or {})) - {"_seraph_own_server"}:
+        return "own_server_options_forbidden"
+    return None
 
 
 def near_tee_contract_exclusion_reason(profile: ProviderProfile) -> str | None:
@@ -280,6 +317,11 @@ def _credential_destination_reason(candidate: ModelRouteCandidate) -> str | None
         return None if profile.provider_kind == "openai" and host == "api.openai.com" else "credential_destination_mismatch"
     if secret_ref == "NEAR_API_KEY":
         return None if profile.provider_kind == NEAR_TEE_PROVIDER_KIND and host == "cloud-api.near.ai" else "credential_destination_mismatch"
+    if secret_ref == "OWN_SERVER_API_KEY":
+        # ADR-040: only to the own-server provider kind at the checked host
+        # and port; never to NEAR or any other destination.
+        return None if profile.provider_kind == OWN_SERVER_PROVIDER_KIND and _own_server_checked_destination(
+            candidate.endpoint) else "credential_destination_mismatch"
     if secret_ref == "OPENROUTER_API_KEY":
         trusted_host = host == "openrouter.ai" or host.endswith(".openrouter.ai")
         return None if profile.provider_kind == "openrouter" and trusted_host else "credential_destination_mismatch"
@@ -292,6 +334,19 @@ def _credential_destination_reason(candidate: ModelRouteCandidate) -> str | None
     if secret_ref == "LLM_API_KEY":
         return None if profile.provider_kind == "openai_compatible" else "credential_destination_mismatch"
     return "credential_destination_mismatch"
+
+
+def _own_server_checked_destination(endpoint: str) -> bool:
+    from .configuration import own_server_endpoint_for, read_model_fabric_configuration
+    record = own_server_endpoint_for(read_model_fabric_configuration())
+    if record is None:
+        return False
+    parsed = urlparse(endpoint)
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    return (parsed.scheme, (parsed.hostname or "").lower(), port) == (record.scheme, record.host, record.port)
 
 
 def preflight_candidate(
@@ -318,7 +373,10 @@ def preflight_candidate(
     # creating an executable production route.
     active_context = bool(ACTIVE_CONTEXT_PROVIDER_KINDS.intersection(context.allowed_provider_kinds))
     near_tee = profile.provider_kind == NEAR_TEE_PROVIDER_KIND
+    own_server = profile.provider_kind == OWN_SERVER_PROVIDER_KIND
     if near_tee and NEAR_TEE_PROVIDER_KIND not in context.allowed_provider_kinds:
+        return None, None, "provider_kind_not_allowed"
+    if own_server and OWN_SERVER_PROVIDER_KIND not in context.allowed_provider_kinds:
         return None, None, "provider_kind_not_allowed"
     exclusion = active_provider_exclusion_reason if active_context else profile_exclusion_reason
     if reason := exclusion(profile):
@@ -331,7 +389,7 @@ def preflight_candidate(
             )
             if requested_model != profile.model:
                 return None, None, OPENROUTER_TARGET_MODEL_REASON
-        if target_api_key is not _TARGET_API_KEY_UNSET and not near_tee:
+        if target_api_key is not _TARGET_API_KEY_UNSET and not near_tee and not own_server:
             configured_key = profile.api_key if not profile.keyless else ""
             supplied_key = "" if target_api_key is None else str(target_api_key)
             if supplied_key != configured_key:
@@ -362,6 +420,16 @@ def preflight_candidate(
                 return None, None, "credential_missing"
         elif not target_api_key:
             return None, None, "credential_missing"
+    elif own_server:
+        # The optional key is captured by the caller before admission; a
+        # keyless profile sends no Authorization header at all.
+        if not profile.keyless and target_api_key is not _TARGET_API_KEY_UNSET and not target_api_key:
+            return None, None, "credential_missing"
+        if profile.keyless and target_api_key not in (_TARGET_API_KEY_UNSET, None, ""):
+            return None, None, "credential_destination_mismatch"
+        if (not profile.keyless and target_api_key is _TARGET_API_KEY_UNSET
+                and context.workload is not InferenceWorkload.CAPABILITY_PROBE):
+            return None, None, "credential_missing"
     elif not profile.keyless and not profile.api_key:
         return None, None, "credential_missing"
     if profile.schema_version != "seraph.model-fabric.v1":
@@ -370,7 +438,17 @@ def preflight_candidate(
         return None, None, "endpoint_invalid"
     if profile.follow_redirects:
         return None, None, "redirects_forbidden"
-    if context.workload is InferenceWorkload.CAPABILITY_PROBE:
+    if own_server:
+        # ADR-040: no capability is gated on a proof for the operator's own
+        # server (it serves it or the request fails visibly), and its slot
+        # timeout never outlives the caller's own deadline.
+        if context.workload is InferenceWorkload.CAPABILITY_PROBE and (
+                not context.requested_profile_id or profile.id != context.requested_profile_id
+                or candidate.source != "primary"):
+            return None, None, "probe_route_not_exact"
+        if reason := _own_server_requirement_reason(context, candidate):
+            return None, None, reason
+    elif context.workload is InferenceWorkload.CAPABILITY_PROBE:
         if not context.requested_profile_id or profile.id != context.requested_profile_id or candidate.source != "primary":
             return None, None, "probe_route_not_exact"
         proof_reason = _proof_reason(context, candidate, (), now=checked_at, require_proofs=False)
@@ -499,6 +577,23 @@ def select_route(
         f"route:{hashlib.sha256((context.request_id + rejection_digest).encode()).hexdigest()}",
         (),
     )
+
+
+def _own_server_requirement_reason(context: InferenceRequestContext, candidate: ModelRouteCandidate) -> str | None:
+    profile = candidate.profile
+    undeclared = {capability for capability in context.requirements.capabilities
+        if capability not in profile.capabilities and not (
+            context.workload is InferenceWorkload.CAPABILITY_PROBE and capability in SYNTHETIC_PROBE_CAPABILITIES)}
+    if undeclared:
+        return "capability_not_declared"
+    if profile.context_window_tokens is None or profile.context_window_tokens < context.requirements.context_tokens:
+        return "own_server_input_too_large"
+    if profile.max_output_tokens is None or profile.max_output_tokens < context.requirements.output_tokens:
+        return "profile_limit_unknown_or_insufficient:output_tokens"
+    declared_tasks = profile.task_classes or ((profile.task_class,) if profile.task_class else ())
+    if context.requirements.task_class not in declared_tasks:
+        return "profile_task_unknown_or_mismatch"
+    return None
 
 
 def _proof_reason(

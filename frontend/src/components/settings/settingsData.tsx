@@ -639,6 +639,8 @@ export function chatRouteReadiness(value: unknown): ChatRouteReadiness | null {
   return {
     inference_ready: route.inference_ready === true,
     reasons: Array.isArray(readiness?.reasons) ? readiness.reasons.filter((item): item is string => typeof item === "string") : [],
+    policy: typeof route.active_provider_policy === "string" ? route.active_provider_policy : null,
+    reason_label: typeof readiness?.reason_label === "string" ? readiness.reason_label.slice(0, 512) : null,
   };
 }
 

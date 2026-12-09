@@ -273,7 +273,9 @@ class GeneralTaskPlanner:
             body = {"model": near_route.model_id, "messages": messages, "temperature": 0,
                 "max_tokens": min(4096, near_route.max_output_tokens), "stream": False,
                 "response_format": near_response_format}
-            timeout_seconds = min(45, near_route.timeout_seconds + 16, task_input.limits.wall_seconds)
+            # NEAR adds its billing readback window; the own server (ADR-040) has none.
+            billing_window = 16 if near_route.provider_kind == "near_tee" else 0
+            timeout_seconds = min(45, near_route.timeout_seconds + billing_window, task_input.limits.wall_seconds)
         else:
             body = finalized_openai_compatible_body(model_id=profile.model,
                 messages=messages,

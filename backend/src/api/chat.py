@@ -28,6 +28,7 @@ from src.agent.direct_chat import (
     direct_chat_turn_timeout,
     openrouter_route_block_reason,
     openrouter_route_block_recovery,
+    own_server_failure_fields,
     route_error_from,
     run_direct_local_chat,
     should_use_direct_local_chat,
@@ -890,7 +891,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             except Exception as e:
                 await cordis_blocked("agent_turn_failed")
                 logger.exception("Direct OpenRouter chat failed")
-                safe_detail = await redact_secrets_in_text(f"Agent error: {e}")
+                own_fields = own_server_failure_fields(e)
+                safe_detail = await redact_secrets_in_text(
+                    own_fields["content"] if own_fields else f"Agent error: {e}")
                 await log_agent_run_event(
                     session_id=session.id,
                     transport="rest",
@@ -1166,8 +1169,10 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             turn_reason = turn_failure_reason(e) if cordis_turn is not None else None
             await cordis_blocked(turn_reason or "agent_turn_failed")
             logger.exception("Agent execution failed")
+            own_fields = None if turn_reason else own_server_failure_fields(e)
             safe_detail = await redact_secrets_in_text(
-                turn_blocked_message(turn_reason, cordis_turn) if turn_reason else f"Agent error: {e}")
+                turn_blocked_message(turn_reason, cordis_turn) if turn_reason
+                else own_fields["content"] if own_fields else f"Agent error: {e}")
             await log_agent_run_event(
                 session_id=session.id,
                 transport="rest",

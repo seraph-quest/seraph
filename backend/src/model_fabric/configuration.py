@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 from threading import RLock
+import secrets
+import threading
 from urllib.parse import urlsplit
 
 from config.settings import settings
@@ -447,6 +449,9 @@ def near_tee_slot_block_reason(configuration: "ModelFabricConfiguration", slot_n
     slot = near_tee_slot(configuration, slot_name)
     if setup is None or slot is None:
         return "near_tee_slot_unconfigured"
+    if slot_provider(configuration, slot_name) != NEAR_TEE_PROVIDER_KIND:
+        # ADR-040: the operator moved this slot to their own server.
+        return "near_tee_slot_not_selected"
     if not slot.enabled:
         return "near_tee_slot_disabled"
     if slot_name == "embedding" and NEAR_TEE_EMBEDDING_ALIASING_EVIDENCE is None:
@@ -767,6 +772,529 @@ def _near_credential_fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
+# ── ADR-040: the operator's own model server ─────────────────────────────
+OWN_SERVER_SCHEMA_VERSION = "seraph.own_server.setup.v1"
+OWN_SERVER_ENDPOINT_SCHEMA_VERSION = "seraph.own_server.endpoint.v1"
+OWN_SERVER_PROVIDER_KIND = "own_server"
+OWN_SERVER_CREDENTIAL_REF = "vault:own_server_api_key"
+OWN_SERVER_VAULT_KEY = "own_server_api_key"
+OWN_SERVER_SECRET_REF = "OWN_SERVER_API_KEY"
+# The configuration holds all three slots; only ``text`` dispatches in this
+# release (ADR-040 PR 2). Vision and embedding own-server slot settings may be
+# stored disabled, but neither slot can be switched to the operator's server
+# yet (``own_server_slot_not_implemented``).
+OWN_SERVER_SLOTS = ("text", "vision", "embedding")
+OWN_SERVER_IMPLEMENTED_SLOTS = ("text",)
+SLOT_PROVIDER_KINDS = (NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND)
+OWN_SERVER_SLOT_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "text": ("text", "structured_output", "streaming", "tool_use"),
+}
+OWN_SERVER_MAX_INPUT_TOKENS = 2_097_152
+OWN_SERVER_MAX_OUTPUT_TOKENS = 131_072
+OWN_SERVER_MAX_TIMEOUT_SECONDS = 600.0
+from .receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS  # noqa: E402,F401  (one definition)
+
+
+@dataclass(frozen=True)
+class OwnServerSlot:
+    """One slot served by the operator's own server (ADR-040).
+
+    ``purpose_consent_revision`` is the revision-bound purpose consent;
+    ``consent_endpoint_revision`` binds it to the checked endpoint revision.
+    Consent is also bound to the provider and model: switching the slot's
+    provider, a new endpoint revision or another model withdraws it.
+    """
+
+    model_id: str
+    max_input_tokens: int
+    max_output_tokens: int
+    enabled: bool = False
+    timeout_seconds: float = 120.0
+    temperature: float | None = None
+    purpose_consent_revision: int | None = None
+    consent_endpoint_revision: int | None = None
+
+
+@dataclass(frozen=True)
+class OwnServerSetup:
+    """Closed, versioned own-server policy. Absent (all slots NEAR AI) by default.
+
+    ``slot_providers`` is the per-slot "Where models run" choice; an absent
+    slot is NEAR AI. The checked endpoint record (resolved addresses, model
+    list, endpoint revision) lives beside this policy in
+    ``own-server-endpoint.json`` so a "Check server" click never republishes
+    the provider policy. ``endpoint_revision_floor`` keeps the highest
+    endpoint revision a save has seen, so a lost or deleted record never lets
+    a revision repeat for the workspace.
+    """
+
+    schema_version: str = OWN_SERVER_SCHEMA_VERSION
+    base_url: str | None = None
+    credential_ref: str | None = None
+    credential_fingerprint: str | None = None
+    slot_providers: dict[str, str] | None = None
+    slots: dict[str, OwnServerSlot | None] | None = None
+    endpoint_revision_floor: int = 0
+
+
+@dataclass(frozen=True)
+class OwnServerEndpoint:
+    """The stored result of the last successful "Check server" (ADR-040)."""
+
+    base_url: str
+    scheme: str
+    host: str
+    port: int
+    path: str
+    addresses: tuple[str, ...]
+    checked_at: str
+    revision: int
+    models: tuple[str, ...] = ()
+    models_dropped: int = 0
+    # Highest revision ever issued here (>= ``revision``).
+    last_revision: int = 0
+    # Set when a request found another address set; cleared only by a check.
+    address_changed: bool = False
+    schema_version: str = OWN_SERVER_ENDPOINT_SCHEMA_VERSION
+
+
+def own_server_profile_id(slot: str) -> str:
+    return f"own_server.{slot}"
+
+
+def own_server_slot_for_profile(profile_id: object) -> str | None:
+    if not isinstance(profile_id, str) or not profile_id.startswith("own_server."):
+        return None
+    slot = profile_id.removeprefix("own_server.")
+    return slot if slot in OWN_SERVER_IMPLEMENTED_SLOTS else None
+
+
+def slot_provider(configuration: "ModelFabricConfiguration", slot: str) -> str:
+    """The operator's provider choice for ``slot`` (NEAR AI unless chosen)."""
+    setup = getattr(configuration, "own_server", None)
+    return ((setup.slot_providers or {}).get(slot, NEAR_TEE_PROVIDER_KIND) if setup is not None
+        else NEAR_TEE_PROVIDER_KIND)
+
+
+def _fingerprint_ok(value: object) -> bool:
+    return value is None or (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12}", value) is not None)
+
+
+def validate_own_server_slot(slot_name: str, slot: OwnServerSlot) -> None:
+    from .own_server_endpoint import bounded_model_id
+    if slot_name not in OWN_SERVER_SLOTS:
+        raise ValueError("unsupported own server slot")
+    if not isinstance(slot, OwnServerSlot):
+        raise ValueError("invalid own server slot")
+    if bounded_model_id(slot.model_id) is None:
+        raise ValueError("invalid own server model_id")
+    if type(slot.enabled) is not bool:
+        raise ValueError("invalid own server enabled")
+    for field, upper in (("max_input_tokens", OWN_SERVER_MAX_INPUT_TOKENS),
+            ("max_output_tokens", OWN_SERVER_MAX_OUTPUT_TOKENS)):
+        value = getattr(slot, field)
+        if type(value) is not int or not 1 <= value <= upper:
+            raise ValueError(f"invalid own server {field}")
+    timeout = slot.timeout_seconds
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1 <= timeout <= OWN_SERVER_MAX_TIMEOUT_SECONDS:
+        raise ValueError("invalid own server timeout_seconds")
+    temperature = slot.temperature
+    if temperature is not None and (type(temperature) not in (int, float) or not math.isfinite(temperature)
+            or not 0 <= temperature <= 2):
+        raise ValueError("invalid own server temperature")
+    for field in ("purpose_consent_revision", "consent_endpoint_revision"):
+        value = getattr(slot, field)
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"invalid own server {field}")
+    if (slot.purpose_consent_revision is None) != (slot.consent_endpoint_revision is None):
+        raise ValueError("own server consent must name its endpoint revision")
+    if not slot.enabled and slot.purpose_consent_revision is not None:
+        raise ValueError("disabled own server slot has consent")
+    if slot_name not in OWN_SERVER_IMPLEMENTED_SLOTS and (slot.enabled or slot.purpose_consent_revision is not None):
+        raise ValueError("own_server_slot_not_implemented")
+
+
+def validate_own_server_setup(setup: OwnServerSetup) -> None:
+    from .own_server_endpoint import OwnServerError, address_refusal, parse_base_url
+    if not isinstance(setup, OwnServerSetup) or setup.schema_version != OWN_SERVER_SCHEMA_VERSION:
+        raise ValueError("invalid own server setup")
+    if setup.base_url is not None:
+        try:
+            base = parse_base_url(setup.base_url)
+        except OwnServerError as exc:
+            raise ValueError(exc.code) from None
+        if base.base_url != setup.base_url:
+            raise ValueError("own server base_url is not normalized")
+        if base.ip_literal and (reason := address_refusal(base.host, base.port, seraph_ports=frozenset())):
+            # Seraph's own loopback ports are judged again at check time.
+            raise ValueError(reason)
+    if (setup.credential_ref is None) != (setup.credential_fingerprint is None):
+        raise ValueError("own server credential reference and fingerprint go together")
+    if setup.credential_ref not in (None, OWN_SERVER_CREDENTIAL_REF) or not _fingerprint_ok(setup.credential_fingerprint):
+        raise ValueError("invalid own server credential")
+    if type(setup.endpoint_revision_floor) is not int or setup.endpoint_revision_floor < 0:
+        raise ValueError("invalid own server endpoint revision floor")
+    providers = setup.slot_providers or {}
+    if not isinstance(providers, dict) or set(providers) - set(OWN_SERVER_SLOTS):
+        raise ValueError("unsupported own server slot provider")
+    for name, provider in providers.items():
+        if provider not in SLOT_PROVIDER_KINDS:
+            raise ValueError("unsupported slot provider")
+        if provider == OWN_SERVER_PROVIDER_KIND and name not in OWN_SERVER_IMPLEMENTED_SLOTS:
+            raise ValueError("own_server_slot_not_implemented")
+    slots = setup.slots or {}
+    if not isinstance(slots, dict) or set(slots) - set(OWN_SERVER_SLOTS):
+        raise ValueError("unsupported own server slot")
+    for name, slot in slots.items():
+        if slot is not None:
+            validate_own_server_slot(name, slot)
+            if slot.purpose_consent_revision is not None and providers.get(name) != OWN_SERVER_PROVIDER_KIND:
+                raise ValueError("own server consent requires the own server provider")
+
+
+def _own_server_slot_from_payload(raw: object) -> OwnServerSlot:
+    declared = set(OwnServerSlot.__dataclass_fields__)
+    required = {"model_id", "max_input_tokens", "max_output_tokens"}
+    if not isinstance(raw, dict) or not required <= set(raw) <= declared:
+        raise ValueError("own server slot must contain exactly the declared fields")
+    return OwnServerSlot(**raw)
+
+
+def _own_server_from_payload(raw: object) -> OwnServerSetup:
+    if not isinstance(raw, dict) or set(raw) - set(OwnServerSetup.__dataclass_fields__):
+        raise ValueError("invalid own server setup fields")
+    values = dict(raw)
+    slots = values.get("slots")
+    if slots is not None:
+        if not isinstance(slots, dict):
+            raise ValueError("invalid own server slots")
+        values["slots"] = {name: (None if item is None else _own_server_slot_from_payload(item))
+            for name, item in slots.items()}
+    try:
+        setup = OwnServerSetup(**values)
+    except TypeError as exc:
+        raise ValueError("invalid own server setup") from exc
+    validate_own_server_setup(setup)
+    return setup
+
+
+def _own_server_payload(setup: OwnServerSetup) -> dict[str, object]:
+    payload = asdict(setup)
+    payload["slots"] = {name: (None if slot is None else asdict(slot)) for name, slot in (setup.slots or {}).items()}
+    return payload
+
+
+def own_server_endpoint_path() -> Path:
+    return Path(settings.workspace_dir).expanduser().resolve() / "own-server-endpoint.json"
+
+
+def _endpoint_from_payload(payload: object) -> OwnServerEndpoint | None:
+    from .own_server_endpoint import OwnServerError, bounded_model_id, parse_base_url, sorted_addresses
+    if not isinstance(payload, dict) or set(payload) - set(OwnServerEndpoint.__dataclass_fields__):
+        return None
+    try:
+        values = dict(payload)
+        values["addresses"] = tuple(values.get("addresses") or ())
+        values["models"] = tuple(values.get("models") or ())
+        record = OwnServerEndpoint(**values)
+        base = parse_base_url(record.base_url)
+    except (TypeError, ValueError, OwnServerError):
+        return None
+    if (record.schema_version != OWN_SERVER_ENDPOINT_SCHEMA_VERSION or base.base_url != record.base_url
+            or (base.scheme, base.host, base.port, base.path) != (record.scheme, record.host, record.port, record.path)
+            or type(record.revision) is not int or record.revision < 1
+            or type(record.last_revision) is not int or record.last_revision < record.revision
+            or type(record.models_dropped) is not int or record.models_dropped < 0
+            or type(record.address_changed) is not bool or not isinstance(record.checked_at, str)
+            or len(record.models) > 256 or any(bounded_model_id(model) != model for model in record.models)):
+        return None
+    try:
+        if not record.addresses or sorted_addresses(record.addresses) != record.addresses:
+            return None
+    except ValueError:
+        return None
+    return record
+
+
+# One process-wide lock around every endpoint-record read-modify-write: a
+# check (event loop) and an address-change marker (worker threads) compare
+# under it, so a newer record is never overwritten by an older one.
+_OWN_SERVER_ENDPOINT_LOCK = RLock()
+
+
+def own_server_candidate_path() -> Path:
+    return Path(settings.workspace_dir).expanduser().resolve() / "own-server-endpoint-candidate.json"
+
+
+def _read_endpoint_file(path: Path) -> OwnServerEndpoint | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _endpoint_from_payload(payload)
+
+
+def read_own_server_endpoint() -> OwnServerEndpoint | None:
+    """The stored endpoint record, or None (missing or unreadable: not checked)."""
+    return _read_endpoint_file(own_server_endpoint_path())
+
+
+def read_own_server_candidate() -> OwnServerEndpoint | None:
+    """The last check of an address that is not the saved one, or None."""
+    return _read_endpoint_file(own_server_candidate_path())
+
+
+def own_server_last_revision() -> int:
+    """The highest endpoint revision on disk (saved and candidate), even when unusable."""
+    highest = 0
+    for path in (own_server_endpoint_path(), own_server_candidate_path()):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        value = payload.get("last_revision") if isinstance(payload, dict) else None
+        if type(value) is int and value > highest:
+            highest = value
+    return highest
+
+
+def _write_endpoint_file(path: Path, record: OwnServerEndpoint) -> None:
+    if _endpoint_from_payload(_endpoint_payload(record)) != record:
+        raise ValueError("invalid own server endpoint record")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Unique per process, thread and write; the declared ``.<name>.<digits>.tmp`` staging shape.
+    temporary = path.with_name(f".{path.name}.{os.getpid()}{threading.get_ident()}{secrets.randbelow(10**9):09d}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump(_endpoint_payload(record), handle, sort_keys=True, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_own_server_endpoint(record: OwnServerEndpoint, *, candidate: bool = False) -> None:
+    """Store a checked endpoint record; never replaces a newer one.
+
+    ``candidate`` stores the check of an address that is not saved yet, so a
+    working saved slot keeps its own record until the save (ADR-040).
+    Raises ``ValueError`` when the stored record is newer.
+    """
+    path = own_server_candidate_path() if candidate else own_server_endpoint_path()
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        if record.last_revision < own_server_last_revision():
+            raise ValueError("own_server_endpoint_record_newer")
+        current = _read_endpoint_file(path)
+        if current is not None and current.revision > record.revision:
+            raise ValueError("own_server_endpoint_record_newer")
+        _write_endpoint_file(path, record)
+
+
+def promote_own_server_candidate(base_url: str) -> OwnServerEndpoint | None:
+    """Make the candidate check of ``base_url`` the saved record (after the save).
+
+    None when there is no candidate for ``base_url`` (nothing changes).
+    """
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        candidate = read_own_server_candidate()
+        if candidate is None or candidate.base_url != base_url:
+            return None
+        current = read_own_server_endpoint()
+        if current is not None and current.base_url == base_url and current.revision >= candidate.revision:
+            return current
+        record = replace(candidate, last_revision=max(candidate.last_revision, own_server_last_revision()))
+        _write_endpoint_file(own_server_endpoint_path(), record)
+        own_server_candidate_path().unlink(missing_ok=True)
+        return record
+
+
+def _endpoint_payload(record: OwnServerEndpoint) -> dict[str, object]:
+    payload = asdict(record)
+    payload["addresses"] = list(record.addresses)
+    payload["models"] = list(record.models)
+    return payload
+
+
+def mark_own_server_address_changed(record: OwnServerEndpoint) -> None:
+    """Block the slot with ``own_server_address_changed`` until the next check.
+
+    Compared and written under the endpoint lock, and only while the stored
+    record is still the one the request pinned, so a concurrent check is
+    never overwritten by a stale marker.
+    """
+    with _OWN_SERVER_ENDPOINT_LOCK:
+        current = read_own_server_endpoint()
+        if current is None or current.address_changed or (current.revision, current.addresses, current.base_url) != (
+                record.revision, record.addresses, record.base_url):
+            return
+        try:
+            _write_endpoint_file(own_server_endpoint_path(), replace(current, address_changed=True))
+        except (OSError, ValueError):
+            # The request itself is refused either way; the marker only keeps it so.
+            pass
+
+
+def own_server_slot(configuration: "ModelFabricConfiguration", slot: str) -> OwnServerSlot | None:
+    setup = getattr(configuration, "own_server", None)
+    return None if setup is None else (setup.slots or {}).get(slot)
+
+
+def own_server_endpoint_for(configuration: "ModelFabricConfiguration",
+                            record: OwnServerEndpoint | None = None) -> OwnServerEndpoint | None:
+    """The stored record when it belongs to the configured base URL."""
+    setup = getattr(configuration, "own_server", None)
+    if setup is None or setup.base_url is None:
+        return None
+    record = read_own_server_endpoint() if record is None else record
+    return record if record is not None and record.base_url == setup.base_url else None
+
+
+def own_server_profile_for_slot(slot_name: str, slot: OwnServerSlot, setup: OwnServerSetup,
+                                endpoint: OwnServerEndpoint | None = None) -> ProviderProfile:
+    """Deterministic profile for one own-server slot (no contact)."""
+    validate_own_server_slot(slot_name, slot)
+    if slot_name not in OWN_SERVER_IMPLEMENTED_SLOTS:
+        raise ValueError("own_server_slot_not_implemented")
+    if setup.base_url is None:
+        raise ValueError("own_server_base_url_required")
+    tasks = tuple(task for task in ("interactive_chat", "agent_reasoning", "report_synthesis", "memory_synthesis",
+        "vision_analysis", "memory_embedding") if route_slot_for_task_class(task) == slot_name)
+    controls = {"temperature": slot.temperature, "output_limit": slot.max_output_tokens,
+        "timeout_seconds": float(slot.timeout_seconds), "input_limit": slot.max_input_tokens,
+        "endpoint_revision": endpoint.revision if endpoint is not None else None}
+    keyed = setup.credential_fingerprint is not None
+    timeout_ms = int(slot.timeout_seconds * 1000)
+    return ProviderProfile(id=own_server_profile_id(slot_name), provider_kind=OWN_SERVER_PROVIDER_KIND,
+        model=slot.model_id, routing_model=slot.model_id, api_base=setup.base_url,
+        secret_env=OWN_SERVER_SECRET_REF if keyed else "", keyless=not keyed,
+        options={"_seraph_own_server": controls}, capabilities=OWN_SERVER_SLOT_CAPABILITIES[slot_name],
+        task_class=tasks[0], task_classes=tasks, budget_class="medium", enabled=slot.enabled,
+        transport_adapter="openai_compatible_chat", context_window_tokens=slot.max_input_tokens,
+        max_output_tokens=slot.max_output_tokens, max_latency_ms=timeout_ms, local_resource_ms=timeout_ms,
+        safety_notes=own_server_label(setup.base_url, slot_name))
+
+
+def own_server_label(base_url: str | None, slot_name: str = "text") -> str | None:
+    """The honest label: what happens to the data, never what Seraph hopes."""
+    if base_url is None:
+        return None
+    from .own_server_endpoint import parse_base_url
+    base = parse_base_url(base_url)
+    what = {"vision": "screenshots", "embedding": "memory text"}.get(slot_name, "text")
+    how = "over HTTPS" if base.scheme == "https" else "unencrypted"
+    return f"Your own server — {what} is sent {how} to {base.host}"
+
+
+def own_server_profiles(configuration: "ModelFabricConfiguration") -> tuple[ProviderProfile, ...]:
+    setup = getattr(configuration, "own_server", None)
+    if setup is None or setup.base_url is None:
+        return ()
+    endpoint = own_server_endpoint_for(configuration)
+    return tuple(own_server_profile_for_slot(name, slot, setup, endpoint)
+        for name, slot in sorted((setup.slots or {}).items())
+        if slot is not None and name in OWN_SERVER_IMPLEMENTED_SLOTS)
+
+
+def own_server_slot_block_reason(configuration: "ModelFabricConfiguration", slot_name: str,
+                                 endpoint: OwnServerEndpoint | None = None) -> str | None:
+    """Local (no-contact) reason an own-server slot cannot dispatch, or None."""
+    if configuration.status != "ready":
+        return configuration.error_code or "configuration_unreadable"
+    if configuration.egress_revoked:
+        return "provider_policy_revoked"
+    setup = getattr(configuration, "own_server", None)
+    if setup is None or slot_provider(configuration, slot_name) != OWN_SERVER_PROVIDER_KIND:
+        return "own_server_slot_not_selected"
+    if slot_name not in OWN_SERVER_IMPLEMENTED_SLOTS:
+        return "own_server_slot_not_implemented"
+    slot = own_server_slot(configuration, slot_name)
+    if slot is None:
+        return "own_server_slot_unconfigured"
+    if not slot.enabled:
+        return "own_server_slot_disabled"
+    if setup.base_url is None:
+        return "own_server_base_url_required"
+    record = own_server_endpoint_for(configuration, endpoint)
+    if record is None:
+        return "own_server_not_checked"
+    if record.address_changed:
+        return "own_server_address_changed"
+    if slot.model_id not in record.models:
+        return "own_server_model_not_listed"
+    if (slot.purpose_consent_revision != configuration.egress_revision
+            or slot.consent_endpoint_revision != record.revision):
+        return "own_server_purpose_consent_required"
+    return None
+
+
+def own_server_policy_for_runtime(configuration: "ModelFabricConfiguration", runtime_path: str) -> WorkloadPolicy | None:
+    """The own-server route for a canonical runtime path, when usable."""
+    from .caller_context import canonical_route_spec
+    try:
+        slot_name = route_slot_for_task_class(canonical_route_spec(runtime_path).task_class)
+    except ValueError:
+        return None
+    if own_server_slot_block_reason(configuration, slot_name):
+        return None
+    return WorkloadPolicy(runtime_path=runtime_path, egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+        cloud_egress_acknowledged=True, allowed_profile_ids=(own_server_profile_id(slot_name),),
+        allowed_provider_kinds=(OWN_SERVER_PROVIDER_KIND,), fallback_allowed=False)
+
+
+def carry_own_server_consents(setup: OwnServerSetup | None, persisted: "ModelFabricConfiguration",
+                              revision: int) -> OwnServerSetup | None:
+    """Carry a current, unchanged own-server consent to ``revision``; never resurrect.
+
+    A slot keeps its consent only when it is enabled, identical to the
+    persisted slot apart from the consent revision, still served by the own
+    server on the same base URL, bound to the current endpoint revision, and
+    the persisted consent was current while egress was not revoked.
+    """
+    if setup is None:
+        return None
+    prior_setup = getattr(persisted, "own_server", None)
+    record = own_server_endpoint_for(replace(persisted, own_server=setup)) if setup.base_url is not None else None
+    slots = {}
+    for name, slot in (setup.slots or {}).items():
+        if slot is None:
+            slots[name] = None
+            continue
+        prior = (prior_setup.slots or {}).get(name) if prior_setup is not None else None
+        unchanged = prior is not None and replace(prior, purpose_consent_revision=None) == replace(
+            slot, purpose_consent_revision=None)
+        current = (prior is not None and prior.enabled and not persisted.egress_revoked
+            and prior.purpose_consent_revision == persisted.egress_revision)
+        same_route = (prior_setup is not None and prior_setup.base_url == setup.base_url
+            and (prior_setup.slot_providers or {}).get(name) == OWN_SERVER_PROVIDER_KIND
+            and (setup.slot_providers or {}).get(name) == OWN_SERVER_PROVIDER_KIND
+            and record is not None and slot.consent_endpoint_revision == record.revision)
+        keep = slot.enabled and unchanged and current and same_route
+        slots[name] = replace(slot, purpose_consent_revision=revision if keep else None,
+            consent_endpoint_revision=slot.consent_endpoint_revision if keep else None)
+    return replace(setup, slots=slots)
+
+
+async def capture_own_server_credential(*, expected_revision: int, expected_fingerprint: str | None) -> str | None:
+    """The write-only vault key with a fingerprint/revision fence (None: no key)."""
+    from src.vault.repository import vault_repository
+    configured = read_model_fabric_configuration()
+    setup = configured.own_server
+    if configured.egress_revision != expected_revision or setup is None or setup.credential_fingerprint != expected_fingerprint:
+        raise PermissionError("own_server_credential_revision_changed")
+    if expected_fingerprint is None:
+        return None
+    value = await vault_repository.get(OWN_SERVER_VAULT_KEY)
+    if not isinstance(value, str) or not value or len(value) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise PermissionError("own_server_credential_unavailable")
+    current = read_model_fabric_configuration()
+    if (current.egress_revision != expected_revision or current.own_server is None
+            or _near_credential_fingerprint(value) != expected_fingerprint):
+        raise PermissionError("own_server_credential_revision_changed")
+    return value
+
+
 @dataclass(frozen=True)
 class ModelFabricConfiguration:
     profiles: tuple[ProviderProfile, ...] = ()
@@ -783,6 +1311,8 @@ class ModelFabricConfiguration:
     audio_metadata_access: dict[str, object] | None = None
     inference_lane: InferenceLaneConfig | None = None
     near_tee: NearTeeSetup | None = None
+    # ADR-040: absent unless the operator configured their own server.
+    own_server: OwnServerSetup | None = None
 
 
 def openrouter_policy_for_setup(setup: OpenRouterSetup, runtime_path: str) -> WorkloadPolicy:
@@ -823,7 +1353,8 @@ def read_model_fabric_configuration() -> ModelFabricConfiguration:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         configured = _configuration_from_payload(payload)
-        if configured.openrouter_setup is not None or configured.near_text is not None or configured.inference_lane is not None or configured.near_tee is not None:
+        if (configured.openrouter_setup is not None or configured.near_text is not None or configured.inference_lane is not None
+                or configured.near_tee is not None or configured.own_server is not None):
             from src.workspace.accounting_witness import policy_continuity
             from src.workspace.production import ProductionWorkspace
             try:
@@ -889,7 +1420,8 @@ def write_model_fabric_configuration(configuration: ModelFabricConfiguration, *,
             generation = home_projection.begin_policy_publication()
             publication()
             home_projection.finish_policy_publication(generation,validated)
-    if validated.openrouter_setup is not None or validated.near_text is not None or validated.inference_lane is not None or validated.near_tee is not None:
+    if (validated.openrouter_setup is not None or validated.near_text is not None or validated.inference_lane is not None
+            or validated.near_tee is not None or validated.own_server is not None):
         from src.workspace.accounting_witness import _publish_policy_locked, maintenance_accounting_lock
         if publication_workspace is None:
             with maintenance_accounting_lock(path.parent) as workspace:
@@ -937,6 +1469,8 @@ def validate_active_model_fabric_configuration(
         validate_inference_lane(validated.inference_lane)
     if validated.near_tee is not None:
         validate_near_tee_setup(validated.near_tee)
+    if validated.own_server is not None:
+        validate_own_server_setup(validated.own_server)
 
 
 _openrouter_route_revoke_status: dict[str, object] = {"status": "not_run", "reason_code": None}
@@ -993,6 +1527,7 @@ def _boot_revoke_plan(configured: "ModelFabricConfiguration") -> tuple[str, "Mod
         near = replace(near, plaintext_egress_consent_revision=final_revision)
     final = replace(configured, openrouter_setup=retire_openrouter_setup(setup), profiles=profiles,
         near_text=near, near_tee=carry_near_tee_consents(configured.near_tee, configured, final_revision),
+        own_server=carry_own_server_consents(configured.own_server, configured, final_revision),
         inference_lane=effective_inference_lane(configured),
         egress_revision=final_revision, egress_revocation_key=None,
         updated_at=datetime.now(timezone.utc).isoformat())
@@ -1070,6 +1605,7 @@ def effective_provider_profiles(legacy_profiles: dict[str, ProviderProfile]) -> 
     if configured.status == "ready":
         profiles.update({profile.id: profile for profile in configured.profiles})
         profiles.update({profile.id: profile for profile in near_tee_profiles(configured)})
+        profiles.update({profile.id: profile for profile in own_server_profiles(configured)})
         lane = effective_inference_lane(configured)
         if lane is not None:
             # The admission broker is process-local by design, but its limits
@@ -1095,6 +1631,16 @@ def effective_workload_policy(runtime_path: str) -> WorkloadPolicy:
     configured = read_model_fabric_configuration()
     if configured.egress_revoked:
         return WorkloadPolicy(runtime_path=runtime_path)
+    if configured.own_server is not None:
+        # ADR-040: a slot the operator moved to their own server is served
+        # only by it. Unusable, it fails closed; it never falls back to NEAR.
+        from .caller_context import canonical_route_spec
+        try:
+            slot_name = route_slot_for_task_class(canonical_route_spec(runtime_path).task_class)
+        except ValueError:
+            slot_name = None
+        if slot_name is not None and slot_provider(configured, slot_name) == OWN_SERVER_PROVIDER_KIND:
+            return own_server_policy_for_runtime(configured, runtime_path) or WorkloadPolicy(runtime_path=runtime_path)
     if configured.near_tee is not None:
         # ADR-035: a configured NEAR TEE slot is the only active provider of
         # its canonical routes. Unusable slots fail closed, never fall back.
@@ -1150,6 +1696,8 @@ def _configuration_from_payload(payload: object) -> ModelFabricConfiguration:
     lane = _inference_lane_from_payload(raw_lane) if raw_lane is not None else None
     raw_tee = payload.get("near_tee")
     tee = _near_tee_from_payload(raw_tee) if raw_tee is not None else None
+    raw_own = payload.get("own_server")
+    own = _own_server_from_payload(raw_own) if raw_own is not None else None
     raw_setup = payload.get("openrouter_setup")
     setup = (_openrouter_setup_from_payload(raw_setup, allow_unconsented=near is not None or lane is not None)
         if raw_setup is not None else None)
@@ -1167,6 +1715,7 @@ def _configuration_from_payload(payload: object) -> ModelFabricConfiguration:
         audio_metadata_access=payload.get("audio_metadata_access"),
         inference_lane=lane,
         near_tee=tee,
+        own_server=own,
     )
     if tee is not None:
         validate_near_tee_setup(tee)
@@ -1290,6 +1839,8 @@ def _configuration_payload(configuration: ModelFabricConfiguration) -> dict[str,
         payload["inference_lane"] = _without_unset_legacy_amounts(asdict(configuration.inference_lane))
     if configuration.near_tee is not None:
         payload["near_tee"] = _near_tee_payload(configuration.near_tee)
+    if configuration.own_server is not None:
+        payload["own_server"] = _own_server_payload(configuration.own_server)
     return payload
 
 

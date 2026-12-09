@@ -250,6 +250,9 @@ def _effective_runtime_route_status(runtime: dict[str, str], vlm_status: dict[st
             "backend_health_endpoint": str(vlm_status.get("backend_health_endpoint") or ""),
         }
 
+    from src.model_fabric.own_server import own_server_chat_route_status  # ADR-040: text slot on own server
+    if (own_server_route := own_server_chat_route_status(vlm_status)) is not None:
+        return own_server_route
     near_tee_route = _near_tee_chat_route_status(vlm_status)
     if near_tee_route is not None:
         return near_tee_route
@@ -456,9 +459,9 @@ def _adr035_chat_identity(
     of the stale retired default. Readiness and reasons are left untouched.
     """
     policy = route_status.get("active_provider_policy")
-    if policy not in {"near_tee_only", "none_openrouter_retired"}:
+    if policy not in {"near_tee_only", "own_server_only", "none_openrouter_retired"}:
         return runtime, route_status
-    model = str(route_status.get("model") or "") if policy == "near_tee_only" else ""
+    model = str(route_status.get("model") or "") if policy in {"near_tee_only", "own_server_only"} else ""
     if model:
         return {
             **runtime,

@@ -562,15 +562,15 @@ def skip_agent_commands_without_the_process_sandbox(request, monkeypatch):
         if current == posture:
             isolation_unavailable(f"agent process sandbox: {posture.code}")
 
-    def require_or_skip():
+    def require_or_skip(*args):
         skip_on_the_host_posture()
-        return original()
+        return original(*args)
 
-    def preflight_or_skip():
+    def preflight_or_skip(*args):
         # The approval wrapper answers the typed block before any approval:
         # a test that reaches it on this host skips the same way.
         skip_on_the_host_posture()
-        return original_preflight()
+        return original_preflight(*args)
 
     monkeypatch.setattr(process_tools, "_require_sandbox_posture", require_or_skip)
     monkeypatch.setattr(process_tools, "_sandbox_preflight_error", preflight_or_skip)

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { NEAR_TEE_TEXT_MODELS } from "../../lib/modelFabric";
+import { NEAR_TEE_TEXT_MODELS, ownServerCodeText } from "../../lib/modelFabric";
 import type { ModelFabricSettingsStatus, NearTeeSlotStatus } from "../../lib/modelFabric";
 import {
   NearTeeRequestError, isNearUnavailable, nearTeeKeySavePayload, nearTeeSlotFields, nearTeeSlotSavePayload,
@@ -21,11 +21,26 @@ import { SETTINGS_MODEL_CARD_ID } from "../../lib/settingsNavigation";
 export interface ChatRouteReadiness {
   inference_ready: boolean;
   reasons: string[];
+  /** `active_provider_policy`, e.g. "near_tee_only" or (ADR-040) "own_server_only". */
+  policy?: string | null;
+  /** `inference_readiness.reason_label`: plain text for a blocked own-server route. */
+  reason_label?: string | null;
 }
+
+/** Whether the runtime chat route describes the operator's own server (ADR-040). */
+export function isOwnServerRoute(route: ChatRouteReadiness | null | undefined): route is ChatRouteReadiness {
+  return route?.policy === "own_server_only";
+}
+
+export const OWN_SERVER_CONSENT_CODES: ReadonlySet<string> = new Set(["own_server_purpose_consent_required", "provider_policy_revoked"]);
 
 export type ModelCardState =
   | "loading" | "unreadable" | "missing_key" | "not_set_up" | "needs_ok"
-  | "near_down" | "needs_test" | "route_unknown" | "ready" | "blocked";
+  | "near_down" | "needs_test" | "route_unknown" | "ready" | "blocked"
+  /** ADR-040: the text slot is set to the operator's own server. */
+  | "own_ready" | "own_needs_ok" | "own_blocked"
+  /** Own server, but only last-known settings could be read: never green. */
+  | "own_unknown";
 
 /** Chat checks in the order the Model card runs them; structured output is last and optional. */
 export const CHAT_REQUIRED_CHECKS = ["health", "latency_ms", "text", "streaming", "tool_use"] as const;
@@ -55,7 +70,19 @@ const CONSENT_CODES = new Set(["provider_policy_revoked", "near_tee_purpose_cons
 const UNREADABLE_CODES = new Set(["configuration_unreadable", "provider_policy_continuity_unavailable"]);
 const isProofGap = (value: string | null | undefined) => /^proof_(missing|expired)/.test(value ?? "");
 
+/** Whether the operator moved the text slot to their own server (ADR-040). */
+export function textOnOwnServer(settings: ModelFabricSettingsStatus | null): boolean {
+  return settings?.own_server?.slot_providers.text === "own_server";
+}
+
 function blockReasons(settings: ModelFabricSettingsStatus, route: ChatRouteReadiness | null): string[] {
+  if (textOnOwnServer(settings)) {
+    // The own-server chat route's reasons first, then the slot's own.
+    const own = settings.own_server;
+    return [...(isOwnServerRoute(route) ? route.reasons : []), own?.slots.text?.reason_code, own?.reason_code, settings.egress_revoked ? "provider_policy_revoked" : null,
+      settings.inference_block_reason]
+      .filter((item): item is string => typeof item === "string" && item.length > 0);
+  }
   const slot = settings.near_tee?.slots.text;
   return [...(route?.reasons ?? []), slot?.reason_code, settings.near_tee?.reason_code, settings.inference_block_reason]
     .filter((item): item is string => typeof item === "string" && item.length > 0);
@@ -75,13 +102,34 @@ export function missingChatChecks(slot: NearTeeSlotStatus | null | undefined): {
 }
 
 /** Appendix B of the #1280 design: the first state that applies. */
-export function modelCardState(settings: ModelFabricSettingsStatus | null, route: ChatRouteReadiness | null, nearDown = false): ModelCardState {
+export function modelCardState(settings: ModelFabricSettingsStatus | null, route: ChatRouteReadiness | null, nearDown = false,
+  stale = false): ModelCardState {
   if (!settings) return "loading";
   const reasons = blockReasons(settings, route);
   const near = settings.near_tee;
   const slot = near?.slots.text ?? null;
   if ((settings.configuration_status != null && settings.configuration_status !== "ready")
-    || UNREADABLE_CODES.has(settings.error_code ?? "") || settings.near_tee_metadata_unavailable) return "unreadable";
+    || UNREADABLE_CODES.has(settings.error_code ?? "") || settings.near_tee_metadata_unavailable
+    || settings.own_server_metadata_unavailable) return "unreadable";
+  if (textOnOwnServer(settings)) {
+    // ADR-040: the runtime chat route is authoritative, as for NEAR; NEAR's
+    // key, catalog and checks do not apply. Ready needs the route ready and
+    // the slot not contradicting it.
+    const own = settings.own_server?.slots.text ?? null;
+    const slotNeedsOk = settings.egress_revoked || OWN_SERVER_CONSENT_CODES.has(own?.reason_code ?? "");
+    // Last-known settings say nothing about now; the card never guesses green.
+    if (stale) return "own_unknown";
+    if (isOwnServerRoute(route)) {
+      if (route.inference_ready && own?.status === "ready" && own.consent_current && !settings.egress_revoked) return "own_ready";
+      if (slotNeedsOk || route.reasons.some(code => OWN_SERVER_CONSENT_CODES.has(code))) return "own_needs_ok";
+      return "own_blocked";
+    }
+    // Fallback without the own-server route (missing, or an older backend):
+    // the slot can say why it is blocked, but never that chat is on.
+    if (slotNeedsOk) return "own_needs_ok";
+    if (own?.status !== "ready") return "own_blocked";
+    return "own_unknown";
+  }
   if (!near?.key_present || reasons.includes("near_tee_credential_required")) return "missing_key";
   if (!slot || !slot.enabled) return "not_set_up";
   if (settings.egress_revoked || !slot.consent_current || reasons.some(code => CONSENT_CODES.has(code))) return "needs_ok";
@@ -124,6 +172,8 @@ interface Props {
   onSettings: (next: ModelFabricSettingsStatus) => void;
   onRefresh: () => Promise<void>;
   onOpenDiagnostics: () => void;
+  /** Bring the "Where models run" own-server settings into view. */
+  onOpenOwnServer?: () => void;
 }
 
 interface Step { label: string; done: boolean }
@@ -139,7 +189,7 @@ function errorText(reason: unknown): string {
   return (reason instanceof Error ? reason.message : String(reason ?? "unknown")).slice(0, 512);
 }
 
-export function ModelCard({ settings, route, stale, onSave, onSettings, onRefresh, onOpenDiagnostics }: Props) {
+export function ModelCard({ settings, route, stale, onSave, onSettings, onRefresh, onOpenDiagnostics, onOpenOwnServer }: Props) {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [steps, setSteps] = useState<Step[]>([]);
@@ -161,7 +211,7 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
   // A consent tick never outlives the settings it was given for.
   useEffect(() => { setAcknowledged(false); }, [revision, slot?.model_id, slot?.enabled, slot?.consent_current]);
 
-  const state = busy ? null : modelCardState(settings, route, nearDown);
+  const state = busy ? null : modelCardState(settings, route, nearDown, stale);
   const accounting = settings?.inference_accounting;
   /** NEAR's listed price for one capability check on this model, when the catalog gave one. */
   const checkPrice = slot?.catalog_receipt?.required_cost_microusd;
@@ -298,6 +348,18 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
   }
 
   // ---- what the card says
+  const own = settings?.own_server ?? null;
+  const ownSlot = own?.slots.text ?? null;
+  const ownHost = own?.host ?? null;
+  const ownLabel = ownSlot?.label ?? own?.label ?? null;
+  const ownReasonCode = ownSlot?.reason_code ?? own?.reason_code ?? (settings?.egress_revoked ? "provider_policy_revoked" : null);
+  const ownRoute = isOwnServerRoute(route) && !stale ? route : null;
+  const ownReason = (ownRoute && !ownRoute.inference_ready ? ownRoute.reason_label : null)
+    ?? (ownRoute && !ownRoute.inference_ready && ownRoute.reasons[0] ? ownServerCodeText(ownRoute.reasons[0], ownHost) : null)
+    ?? (ownSlot?.reason_code ? ownSlot.reason_label : null) ?? (own?.reason_code ? own.reason_label : null)
+    ?? ownServerCodeText(ownReasonCode, ownHost);
+  const ownButton = (text: string) => onOpenOwnServer
+    ? <button type="button" className={buttonClass} onClick={onOpenOwnServer}>{text}</button> : null;
   const plainModel = `${modelName(slot?.model_id)}, hosted by NEAR`;
   const consentChoice = (
     <label className="flex items-start gap-2 text-[10px]">
@@ -399,6 +461,30 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
       second = "The reason is under Details.";
       action = <button type="button" className={buttonClass} onClick={onOpenDiagnostics}>Open Diagnostics</button>;
       break;
+    case "own_ready":
+      tone = "good"; status = "Chat is on.";
+      second = <div className="flex flex-col gap-0.5 text-[10px] text-retro-text/70">
+        <p>{ownSlot?.model_id} on your own server{ownHost ? ` at ${ownHost}` : ""}. {own?.cost_label ?? "No charge — this is your own server."}</p>
+        {ownLabel && <p data-testid="model-card-own-label">{ownLabel}.</p>}
+      </div>;
+      action = ownButton("Server settings");
+      break;
+    case "own_unknown":
+      status = "Can't check chat on your own server right now.";
+      second = stale ? "Showing the last settings Seraph could read; they may be out of date."
+        : "Your settings were read; the chat route could not be.";
+      action = <button type="button" className={buttonClass} disabled={busy} onClick={recheck}>Try again</button>;
+      break;
+    case "own_needs_ok":
+      status = "Chat is paused. It needs your OK for your own server.";
+      second = ownReason;
+      action = ownButton("Open server settings");
+      break;
+    case "own_blocked":
+      tone = "bad"; status = "Chat is blocked.";
+      second = ownReason;
+      action = ownButton("Open server settings");
+      break;
   }
 
   const dot = tone === "good" ? "bg-green-400" : tone === "bad" ? "bg-red-400" : "bg-yellow-400";
@@ -420,7 +506,14 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
       <details className="text-[10px]">
         <summary className="cursor-pointer text-retro-text/60">Details</summary>
         <dl className="mt-2 grid grid-cols-[minmax(0,10rem)_minmax(0,1fr)] gap-x-2 gap-y-1 text-[9px]">
-          {slot && <>
+          {ownSlot && textOnOwnServer(settings) && <>
+            <dt>Text runs on</dt><dd className="break-all">your own server{own?.base_url ? ` (${own.base_url})` : ""}</dd>
+            <dt>Model id</dt><dd className="break-all">{ownSlot.model_id}</dd>
+            <dt>Input / output limit</dt><dd>{ownSlot.max_input_tokens} / {ownSlot.max_output_tokens} tokens</dd>
+            <dt>Timeout</dt><dd>{ownSlot.timeout_seconds} s</dd>
+            <dt>Server check</dt><dd>{own?.endpoint ? `${own.endpoint.checked_at} · ${own.endpoint.models.length} models` : "none"}</dd>
+          </>}
+          {slot && !textOnOwnServer(settings) && <>
             <dt>Model id</dt><dd className="break-all">{slot.model_id}</dd>
             <dt>Input / output limit</dt><dd>{slot.max_input_tokens} / {slot.max_output_tokens} tokens</dd>
             <dt>Timeout</dt><dd>{slot.timeout_seconds} s</dd>
@@ -429,13 +522,13 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
             <dt>Streaming / tool use</dt><dd>{slot.chat_capabilities?.streaming ?? "unknown"} / {slot.chat_capabilities?.tool_use ?? "unknown"}</dd>
             <dt>Structured output</dt><dd>{slot.structured_output_capability ?? "unknown"}</dd>
           </>}
-          <dt>Spending limits</dt><dd>Spending limits are set in your NEAR account.</dd>
+          {!textOnOwnServer(settings) && <><dt>Spending limits</dt><dd>Spending limits are set in your NEAR account.</dd></>}
           <dt>Reason codes</dt><dd className="break-all">{reasons.length ? Array.from(new Set(reasons)).join(", ") : "none"}</dd>
           {checks.length > 0 && <><dt>Checks this session</dt><dd>{checks.map(item =>
             `${item.capability}: ${item.outcome}${item.code ? " (" + item.code + ")" : ""}`).join("; ")}</dd></>}
           {failure && <><dt>Last error</dt><dd className="break-all" data-testid="model-card-failure">{failure}</dd></>}
         </dl>
-        {slot?.enabled && slot.catalog_receipt_current && <div className="mt-2 flex flex-col gap-1">
+        {!textOnOwnServer(settings) && slot?.enabled && slot.catalog_receipt_current && <div className="mt-2 flex flex-col gap-1">
           <p className="text-[9px] text-retro-text/60">Structured output check: one paid request{about(1, "")}.</p>
           <button type="button" className="w-fit border border-retro-text/20 px-2 py-0.5 text-[9px]" disabled={disabled}
             onClick={() => void run("Running check…", ["Testing structured output"], async () => {
@@ -444,7 +537,7 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
               markStep("Testing structured output");
             })}>Run structured output check</button>
         </div>}
-        {slot?.enabled && <button type="button" className="mt-2 text-[9px] underline" disabled={disabled} onClick={turnOff}>Turn off chat</button>}
+        {!textOnOwnServer(settings) && slot?.enabled && <button type="button" className="mt-2 text-[9px] underline" disabled={disabled} onClick={turnOff}>Turn off chat</button>}
       </details>
     </section>
   );

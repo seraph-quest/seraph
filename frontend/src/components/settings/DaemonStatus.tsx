@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 interface DaemonStatusData {
   connected: boolean;
@@ -101,7 +102,12 @@ function formatSurfaceLabel(value: string): string {
   return value.replace(/_/g, " ");
 }
 
-export function DaemonStatus() {
+export function DaemonStatus({ children }: {
+  /** More desktop controls, shown under the same Details. */
+  children?: ReactNode;
+} = {}) {
+  const details = useCardDetails();
+  const [readFailed, setReadFailed] = useState(false);
   const [status, setStatus] = useState<DaemonStatusData | null>(null);
   const [notifications, setNotifications] = useState<PendingNotification[]>([]);
   const [queuedInsights, setQueuedInsights] = useState<QueuedInsightItem[]>([]);
@@ -120,9 +126,12 @@ export function DaemonStatus() {
         setQueuedInsights(data.queued_insights ?? []);
         setRecentInterventions(data.recent_interventions ?? []);
         setRouteStatuses(data.reach?.route_statuses ?? []);
+        setReadFailed(false);
+      } else {
+        setReadFailed(true);
       }
     } catch {
-      // ignore
+      setReadFailed(true);
     }
   }
 
@@ -236,10 +245,60 @@ export function DaemonStatus() {
             ? "Desktop notification dismissed in browser"
           : "No desktop notification sent yet";
 
+  let cardStatus: string;
+  let tone: SettingsTone;
+  let cardDetail: string | undefined;
+  if (!status) {
+    cardStatus = readFailed ? "Seraph can't read the desktop app's status." : "Checking the desktop app…";
+    tone = readFailed ? "bad" : "off";
+  } else if (connected) {
+    cardStatus = "Desktop link is live.";
+    tone = "good";
+  } else if (isConfiguredOff) {
+    cardStatus = "The desktop app is turned off.";
+    tone = "off";
+  } else if (isPermissionBlocked) {
+    cardStatus = "The desktop app needs a permission.";
+    tone = "warn";
+  } else if (status.daemon_alive) {
+    cardStatus = "The desktop app is running and waiting for a window.";
+    tone = "warn";
+  } else {
+    cardStatus = "The desktop app isn't running.";
+    tone = "off";
+  }
+  const waitingLine = notifications.length === 0 ? undefined : notifications.length === 1
+    ? "1 desktop notification is waiting. It's under Details."
+    : `${notifications.length} desktop notifications are waiting. They're under Details.`;
+  if (status && needsRecovery) cardDetail = isConfiguredOff ? "How to turn it on is under Details." : "How to fix it is under Details.";
+  else if (status && waitingLine) cardDetail = waitingLine;
+  if (connected && testState !== "idle") {
+    const testLine = testState === "sent" ? "Test notification queued." : testState === "failed" ? "The test notification failed." : "Sending a test notification…";
+    // The test re-reads the status, so the waiting count stays current beside the result.
+    cardDetail = waitingLine ? `${testLine} ${waitingLine}` : testLine;
+  }
+  if (status && readFailed) {
+    // A later read failed: say the line may be out of date rather than show it as
+    // current. This wins over an earlier test result.
+    tone = "warn";
+    cardDetail = "Seraph can't refresh this right now. This is the last state it saw.";
+  }
+  const testButton = (
+    <button
+      type="button"
+      onClick={() => void handleSendTestNotification()}
+      disabled={testState === "sending"}
+      className={settingsActionClass}
+    >
+      {testState === "sending" ? "Sending..." : "Send test notification"}
+    </button>
+  );
+
   return (
+    <AccountCard label="Desktop" status={cardStatus} tone={tone} detail={cardDetail} action={connected ? testButton : null} details={details}>
     <div className="px-1">
       <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-2">
-        Native Presence
+        Desktop
       </div>
       <div className="border border-retro-text/10 rounded px-2 py-2 flex flex-col gap-2">
         <div className="flex items-center gap-1.5">
@@ -279,14 +338,15 @@ export function DaemonStatus() {
         )}
 
         <div className="text-[9px] text-retro-text/50">
-          <div className="text-retro-text/30 uppercase tracking-wider mb-0.5">Last native event</div>
+          <div className="text-retro-text/30 uppercase tracking-wider mb-0.5">Last desktop event</div>
           <div className="text-retro-text">{lastNativeLabel}</div>
           {lastNativeTitle && (
             <div className="text-retro-text/40 truncate">{lastNativeTitle}</div>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        {/* While the link is live, the card's own button sends the test. */}
+        {!connected && <div className="flex items-center gap-2">
           <button
             onClick={() => void handleSendTestNotification()}
             disabled={testState === "sending"}
@@ -299,7 +359,7 @@ export function DaemonStatus() {
               {testState === "sent" ? "Queued" : testState === "failed" ? "Failed" : "Sending"}
             </span>
           )}
-        </div>
+        </div>}
 
         <div className="text-[9px] text-retro-text/50">
           <div className="flex items-center justify-between gap-2 mb-1">
@@ -432,5 +492,7 @@ export function DaemonStatus() {
         </div>
       </div>
     </div>
+    {children}
+    </AccountCard>
   );
 }

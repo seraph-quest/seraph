@@ -269,6 +269,8 @@ describe("AccountsConnectorCard", () => {
     expect(screen.getByText("Seraph can't tell if this was sent. It won't try again on its own.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "It was not sent" }));
     await waitFor(() => expect(api.verdict).toHaveBeenCalledWith(unknown.job_id, "not_sent", 9));
+    // Buttons stay disabled until that answer has settled; a click before then is dropped.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(api.checkAgain).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "It was sent" })).toBeTruthy();

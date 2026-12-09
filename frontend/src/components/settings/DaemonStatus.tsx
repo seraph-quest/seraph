@@ -298,7 +298,7 @@ export function DaemonStatus({ children }: {
     <AccountCard label="Desktop" status={cardStatus} tone={tone} detail={cardDetail} action={connected ? testButton : null} details={details}>
     <div className="px-1">
       <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-2">
-        Native Presence
+        Desktop
       </div>
       <div className="border border-retro-text/10 rounded px-2 py-2 flex flex-col gap-2">
         <div className="flex items-center gap-1.5">
@@ -338,7 +338,7 @@ export function DaemonStatus({ children }: {
         )}
 
         <div className="text-[9px] text-retro-text/50">
-          <div className="text-retro-text/30 uppercase tracking-wider mb-0.5">Last native event</div>
+          <div className="text-retro-text/30 uppercase tracking-wider mb-0.5">Last desktop event</div>
           <div className="text-retro-text">{lastNativeLabel}</div>
           {lastNativeTitle && (
             <div className="text-retro-text/40 truncate">{lastNativeTitle}</div>

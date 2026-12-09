@@ -145,10 +145,12 @@ export function calendarCard(connections: CalendarConnectionMetadata[], loading:
   if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} calendars.`, tone: stale ? "warn" : "good", detail: stale ?? "Read-only." };
   const stuck = connections.find((connection) => connection.state !== "revoked");
   if (stuck) {
-    return { kind: "attention", status: "Calendar needs attention.", tone: "warn", detail: `${stuck.label} ${CALENDAR_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.` };
+    const words = `${stuck.label} ${CALENDAR_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.`;
+    return { kind: "attention", status: "Calendar needs attention.", tone: "warn", detail: stale ? `${words} ${stale}` : words };
   }
   if (signedOut) return { kind: "signed-out", status: "Sign in to connect a calendar.", tone: "off" };
-  return { kind: "none", status: "Not connected.", tone: "off" };
+  // Only revoked connections were seen last: still say the line may be old.
+  return stale ? { kind: "none", status: "Not connected.", tone: "warn", detail: stale } : { kind: "none", status: "Not connected.", tone: "off" };
 }
 
 type ConnectionControlRequest = {

@@ -237,9 +237,13 @@ export function mailCard(connections: MailConnectionMetadata[], loading: boolean
   if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: stale ? "warn" : "good", detail: stale };
   if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: stale ? "warn" : "good", detail: stale };
   const stuck = connections.find((connection) => connection.state !== "revoked");
-  if (stuck) return { kind: "attention", status: "Gmail needs attention.", tone: "warn", detail: `${stuck.label} ${MAIL_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.` };
+  if (stuck) {
+    const words = `${stuck.label} ${MAIL_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.`;
+    return { kind: "attention", status: "Gmail needs attention.", tone: "warn", detail: stale ? `${words} ${stale}` : words };
+  }
   if (signedOut) return { kind: "signed-out", status: "Sign in to connect Gmail.", tone: "off" };
-  return { kind: "none", status: "Not connected.", tone: "off" };
+  // Only revoked connections were seen last: still say the line may be old.
+  return stale ? { kind: "none", status: "Not connected.", tone: "warn", detail: stale } : { kind: "none", status: "Not connected.", tone: "off" };
 }
 
 export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailConnectionPanelProps) {

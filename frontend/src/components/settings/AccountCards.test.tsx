@@ -76,6 +76,18 @@ describe("Calendar card", () => {
     expect(`${card.status} ${card.detail ?? ""}`).not.toMatch(NO_JARGON);
   });
 
+  it("marks a stuck or revoked last state when a refresh fails, too", () => {
+    const stale = "Seraph can't refresh this right now. This is the last state it saw.";
+    expect(calendarCard([calendarConnection("expired")], false, "unavailable", false)).toMatchObject({ kind: "attention", tone: "warn" });
+    expect(calendarCard([calendarConnection("expired")], false, "unavailable", false).detail).toContain(stale);
+    expect(calendarCard([calendarConnection("revoked")], false, "unavailable", false)).toMatchObject({ kind: "none", tone: "warn", detail: stale });
+    expect(mailCard([mailConnection("expired")], false, "unavailable", false).detail).toContain(stale);
+    expect(mailCard([mailConnection("revoked")], false, "unavailable", false)).toMatchObject({ kind: "none", tone: "warn", detail: stale });
+    // Without a failed read, these stay as they were.
+    expect(calendarCard([calendarConnection("revoked")], false, null, false)).toMatchObject({ tone: "off" });
+    expect(mailCard([mailConnection("expired")], false, null, false).detail).not.toContain(stale);
+  });
+
   it("marks last-known connections when a refresh fails", () => {
     expect(calendarCard([calendarConnection("active")], false, "unavailable", false)).toMatchObject({
       kind: "connected", tone: "warn", detail: "Seraph can't refresh this right now. This is the last state it saw.",
@@ -277,6 +289,9 @@ describe("Desktop card", () => {
     const details = container.querySelector("details") as HTMLDetailsElement;
     expect(details.open).toBe(false);
     expect(details).toContainElement(screen.getByText("pairing"));
+    // Details uses the card's name, never the old "Native" wording.
+    expect(details).toHaveTextContent("Last desktop event");
+    expect(details.textContent).not.toMatch(/Native Presence|Last native event/);
     // Exactly one "Send test notification": the card's while live, the one under Details otherwise.
     const buttons = screen.getAllByRole("button", { name: "Send test notification" });
     expect(buttons).toHaveLength(1);

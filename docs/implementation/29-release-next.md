@@ -202,6 +202,8 @@ rest of its changes.
 - **Held calendar alerts now reach the cockpit.** Messages of Seraph's own checks that
   were held could only go out through the desktop daemon. Held goal states no longer
   show up as empty lines.
+## Decisions
+
 - **Decision: run model slots on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md)).
   Each of the text, vision and embedding slots will be able to use either NEAR
   AI or your own OpenAI-compatible server, chosen in Settings → Model. This

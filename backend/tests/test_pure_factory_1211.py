@@ -50,7 +50,9 @@ def test_importing_the_application_and_building_it_starts_no_thread(tmp_path):
     thread, and importing lancedb started its event-loop thread; the first test to import the module was
     charged with them. Importing and building start none."""
     # Every start is recorded, so a short-lived thread (the limiter's timer lived about 10 ms) is seen too.
-    probe = ("import threading\n"
+    # The command line of the hand-run server the factory serves: local no-login checks it at create_app().
+    probe = ("import sys, threading\n"
+             "sys.argv = ['uvicorn', 'src.app:create_app', '--factory', '--host', '127.0.0.1']\n"
              "started = []\n"
              "start = threading.Thread.start\n"
              "def recorded(thread):\n"

@@ -251,6 +251,10 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const ownerScope = ownerPrincipalId && ownerSessionId ? `${ownerPrincipalId}\u0000${ownerSessionId}` : null;
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
+  // Counts operator actions that write a connection's label status line. A
+  // background cached-labels read only writes that line if no action has
+  // written it since the read started.
+  const labelActionSeqRef = useRef(0);
   const ownerScopeRef = useRef<string | null>(ownerScope);
   ownerScopeRef.current = ownerScope;
   const requestControllerRef = useRef<AbortController | null>(null);
@@ -496,6 +500,7 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   useEffect(() => {
     if (!selectedConnectionId || !ownerScope) return;
     const generation = generationRef.current;
+    const actionSeq = labelActionSeqRef.current;
     const controller = new AbortController();
     void Promise.all([
       bounded((signal) => listMailLabels(selectedConnectionId, signal), controller.signal),
@@ -504,9 +509,10 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
       if (!mountedRef.current || generation !== generationRef.current || controller.signal.aborted) return;
       setLabels((current) => ({ ...current, [selectedConnectionId]: labelResult.labels }));
       setConsents(consentResult.consents);
-      setLabelStatus((current) => ({ ...current, [selectedConnectionId]: "Cached labels loaded; no provider contact." }));
+      // An action the operator took after this read began owns the line now.
+      if (actionSeq === labelActionSeqRef.current) setLabelStatus((current) => ({ ...current, [selectedConnectionId]: "Cached labels loaded; no provider contact." }));
     }).catch((error) => {
-      if (mountedRef.current && generation === generationRef.current && !isAbort(error)) setLabelStatus((current) => ({ ...current, [selectedConnectionId]: "Cached labels are unavailable; refresh metadata before creating consent." }));
+      if (mountedRef.current && generation === generationRef.current && !isAbort(error) && actionSeq === labelActionSeqRef.current) setLabelStatus((current) => ({ ...current, [selectedConnectionId]: "Cached labels are unavailable; refresh metadata before creating consent." }));
     });
     return () => controller.abort();
   }, [ownerScope, selectedConnectionId]);
@@ -608,6 +614,7 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
     const generation = generationRef.current;
     setConnectionBusy(connection.connection_id);
     setFormError(null);
+    labelActionSeqRef.current += 1;
     try {
       const result = await bounded((signal) => verifyMailConnection(connection.connection_id, { expected_revision: connection.revision, request_uuid: idempotencyKey("gmail-verify") }, signal));
       if (!mountedRef.current || generation !== generationRef.current) return;
@@ -624,6 +631,7 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const refreshLabelsFor = async (connection: MailConnectionMetadata) => {
     const generation = generationRef.current;
     setConnectionBusy(connection.connection_id);
+    labelActionSeqRef.current += 1;
     setLabelStatus((current) => ({ ...current, [connection.connection_id]: "Refreshing labels with explicit account-label acknowledgement…" }));
     try {
       await bounded((signal) => refreshMailLabels({ connection_id: connection.connection_id, expected_connection_revision: connection.revision, acknowledge_account_label_read: true, request_uuid: idempotencyKey("gmail-labels") }, signal));

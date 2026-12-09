@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -237,6 +237,37 @@ describe("MailConnectionPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify (provider read)" }));
     await waitFor(() => expect(screen.getByText(/Provider verification completed/)).toBeInTheDocument());
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/verify"))).toBe(true);
+  });
+
+  it("keeps the Verify result when the cached-labels read from opening lands after it", async () => {
+    // The first labels read belongs to the metadata load and answers at once,
+    // so the panel is usable. The second is the selected connection's cached
+    // read; hold it until Verify has answered, then let it land with a label
+    // the test can see.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const base = fetchMock.getMockImplementation()!;
+    let labelReads = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/capabilities/mail/labels") && (init?.method ?? "GET") === "GET") {
+        labelReads += 1;
+        if (labelReads === 2) {
+          return held.then(() => response({ connection_id: "connection-1", connection_revision: 2, labels: [{ ...label, name: "Later label" }], provider_contact: false }));
+        }
+      }
+      return base(input, init);
+    });
+    render(<MailConnectionPanel ownerPrincipalId="operator:single" ownerSessionId="session-1" />);
+    await screen.findByText("Personal read-only");
+    fireEvent.click(screen.getByRole("button", { name: "Verify (provider read)" }));
+    expect(await screen.findByText(/Provider verification completed/)).toBeInTheDocument();
+    expect(labelReads).toBe(2);
+    act(() => release());
+    // The held read has landed once its label shows.
+    expect(await screen.findByRole("checkbox", { name: /Later label/ })).toBeInTheDocument();
+    expect(screen.getByText(/Provider verification completed/)).toBeInTheDocument();
+    expect(screen.queryByText("Cached labels loaded; no provider contact.")).not.toBeInTheDocument();
   });
 
   it("renders active saved watches and verifies pause through the exact CAS receipt and readback", async () => {

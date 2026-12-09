@@ -90,7 +90,11 @@ None yet.
 
 ### Fixes
 
-None yet.
+- **Mail: a Verify or Refresh labels result no longer gets replaced right after
+  you open the card.** Opening the Mail card reads the saved labels in the
+  background. If that read finished after you had already pressed **Verify** or
+  **Refresh labels**, its "Cached labels loaded" line replaced your result. The
+  background read now leaves the line alone once you have acted.
 
 ### Internal
 

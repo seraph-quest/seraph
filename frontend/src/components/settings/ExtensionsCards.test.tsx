@@ -120,8 +120,9 @@ describe("Skills card", () => {
     expect(within(card("Skills")).getByRole("switch", { name: "research" })).toHaveTextContent("on");
     expect(details).toContainElement(within(card("Skills")).getByText(/needs: web_search/));
     expect(details).toContainElement(within(card("Skills")).getByRole("button", { name: "Reload skills" }));
-    // Nothing needs doing, so there is no card button.
-    expect(within(card("Skills")).getAllByRole("button").filter((node) => !details.contains(node)).map((node) => node.textContent)).toEqual(["on"]);
+    // Nothing needs doing, so the only control on top is the skill's own switch.
+    expect(within(card("Skills")).queryAllByRole("button").filter((node) => !details.contains(node))).toEqual([]);
+    expect(within(card("Skills")).getAllByRole("switch").filter((node) => !details.contains(node)).map((node) => node.textContent)).toEqual(["on"]);
   });
 
   it("shows the last list when the read after a switch fails, and Try again reads again", async () => {

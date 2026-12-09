@@ -4,6 +4,13 @@ import { MoltbookConnectionPanel } from "./MoltbookConnectionPanel";
 import { moltbookStorageKey, readMoltbookPending, retainMoltbookPending, pendingApplied } from "../../lib/moltbook";
 import type { MoltbookJob } from "../../lib/moltbook";
 
+// The refresh button stays disabled until this login's first read answers.
+// A click before then is dropped, so wait for it to be enabled.
+async function clickRefreshWhenEnabled() {
+  const button = screen.getByText("Refresh local metadata and original job");
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+}
 const response = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value), { status: 200 }));
 const connection = { configured: true, id: "connection-one", revision: 2, mode: "pending_claim", account_name: "",
   active_job_id: null, credential_is_consent: false, no_learning: true,
@@ -151,7 +158,7 @@ describe("fixed Moltbook owner controls", () => {
     vi.stubGlobal("fetch", fetch);
     render(<MoltbookConnectionPanel ownerPrincipalId="owner-one" ownerSessionId="root-one" />);
     await screen.findByText("Retry exact retained request");
-    fireEvent.click(screen.getByText("Refresh local metadata and original job"));
+    await clickRefreshWhenEnabled();
     await screen.findByText("<script>stealKey()</script>");
     await waitFor(() => expect(readMoltbookPending(key)).toBeNull());
     expect(document.querySelector("script")).toBeNull();
@@ -168,7 +175,7 @@ describe("fixed Moltbook owner controls", () => {
     vi.stubGlobal("fetch", vi.fn((url: unknown) => response(String(url).endsWith(`/jobs/${jobId}`) ? wrong : metadata(String(url)))));
     render(<MoltbookConnectionPanel ownerPrincipalId="owner-one" ownerSessionId="root-one" />);
     await screen.findByText("Retry exact retained request");
-    fireEvent.click(screen.getByText("Refresh local metadata and original job"));
+    await clickRefreshWhenEnabled();
     await screen.findByLabelText("Moltbook original job");
     expect(readMoltbookPending(key)).toEqual(pending);
   });
@@ -195,7 +202,7 @@ describe("fixed Moltbook owner controls", () => {
     const view = render(<MoltbookConnectionPanel ownerPrincipalId="owner-one" ownerSessionId="root-one" />);
     await screen.findByText(/pending claim/);
     expect(fetch.mock.calls.some(([url]) => String(url).includes(`/jobs/${jobId}`))).toBe(false);
-    fireEvent.click(screen.getByText("Refresh local metadata and original job"));
+    await clickRefreshWhenEnabled();
     await screen.findByLabelText("Moltbook literal private output");
     expect(document.querySelector("script")).toBeNull();
     expect(screen.getByLabelText("Canonical Moltbook public text").textContent).toBe("<script>quoted only</script>");
@@ -205,7 +212,7 @@ describe("fixed Moltbook owner controls", () => {
     view.rerender(<MoltbookConnectionPanel ownerPrincipalId="owner-one" ownerSessionId="root-two" />);
     await waitFor(() => expect(screen.queryByLabelText("Moltbook original job")).toBeNull());
     const before = fetch.mock.calls.length;
-    fireEvent.click(screen.getByText("Refresh local metadata and original job"));
+    await clickRefreshWhenEnabled();
     await waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThan(before));
     expect(fetch.mock.calls.slice(before).some(([url]) => String(url).includes(`/jobs/${jobId}`))).toBe(false);
   });

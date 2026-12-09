@@ -97,12 +97,19 @@ def _release_write_task(info) -> None:
 
 def _wake_write_end_waiter(task) -> None:
     waiter = _write_end_waiters.pop(task, None)
-    if waiter is not None and not waiter.done():
+    if waiter is None or waiter.done():
+        return
+    try:
         # A connection's checkin can run on another thread (garbage collection).
-        waiter.get_loop().call_soon_threadsafe(_resolve_waiter, waiter)
+        waiter.get_loop().call_soon_threadsafe(_resolve_waiter, waiter, task)
+    except RuntimeError:  # that loop has closed: nothing can still be waiting
+        pass
 
 
-def _resolve_waiter(waiter: asyncio.Future) -> None:
+def _resolve_waiter(waiter: asyncio.Future, task) -> None:
+    # Woken by a release: drop the done callback, or a long-lived holder that
+    # defers on every pass collects one per wait.
+    task.remove_done_callback(_wake_write_end_waiter)
     if not waiter.done():
         waiter.set_result(None)
 
@@ -111,6 +118,10 @@ def current_task_holds_write() -> bool:
     """Whether the running task has a write transaction open on some connection.
 
     Counted from the first write statement until the connection is checked in.
+    Sessions check in at commit and rollback. A connection kept checked out
+    past its commit (``engine.connect()`` with a mid-life commit) still counts
+    until it is returned, so a best-effort write deferred in that window is
+    written later, not lost.
 
     A write on another connection would then wait for a lock its own caller
     holds: the full busy timeout, and then fail.
@@ -124,6 +135,9 @@ async def wait_for_write_to_end(task: asyncio.Task) -> None:
 
     A connection the garbage collector reclaims without a checkin can keep a
     finished task's mark, so the task's end also releases the wait.
+
+    ``task`` itself must never await this (directly, or through an untimed
+    ``drain_tracked_tasks``) while it holds the write: it would wait on itself.
     """
     if task.done() or _tasks_holding_write.get(task, 0) <= 0:
         return

@@ -238,7 +238,9 @@ async def log_integration_event(
     a Board write, for one) would wait out the busy timeout behind itself and
     then lose the event. Its event is deferred to a detached task that writes
     it once that task's write transaction has ended, or the task has finished,
-    at the normal busy wait (``False`` is returned).
+    at the normal busy wait (``False`` is returned). The caller must not drain
+    tracked tasks without a timeout while it still holds that write: the
+    deferred task waits for it.
     """
     summary = f"{integration_type.replace('_', ' ').capitalize()} {name} {outcome.replace('_', ' ')}"
     try:

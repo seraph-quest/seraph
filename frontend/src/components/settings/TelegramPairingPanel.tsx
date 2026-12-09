@@ -134,7 +134,11 @@ export function TelegramPairingPanel() {
   } else if (!transitActive) {
     cardStatus = "Paired. Notices need your OK.";
     tone = "warn";
-    action = <button type="button" className={settingsActionClass} disabled={busy} onClick={allowNotices}>Allow notices</button>;
+    // Consent is given only under Details, next to its explanation.
+    if (!details.open) action = <button type="button" className={settingsActionClass} onClick={() => details.reveal("telegram-grant-transit")}>Allow notices</button>;
+  } else if (!status.live_transport) {
+    cardStatus = "Paired and allowed, but Telegram delivery isn't available yet.";
+    tone = "warn";
   } else {
     cardStatus = "Paired. Seraph may send you notices.";
     tone = "good";
@@ -178,7 +182,7 @@ export function TelegramPairingPanel() {
       </div>
       <div className="mt-2 flex flex-wrap gap-2">
         <button type="button" disabled={busy} onClick={pair} className={buttonClass}>{paired ? "Re-pair Telegram" : "Pair Telegram"}</button>
-        <button type="button" disabled={busy || !paired || transitActive} onClick={allowNotices} className={buttonClass}>Grant transit consent</button>
+        <button id="telegram-grant-transit" type="button" disabled={busy || !paired || transitActive} onClick={allowNotices} className={buttonClass}>Grant transit consent</button>
         <button type="button" disabled={busy || !transitActive} onClick={() => void act("/api/telegram/consent/telegram_transit/revoke", null, "Transit consent revoked.")} className={buttonClass}>Revoke transit consent</button>
         <button type="button" disabled={busy || !paired} onClick={() => void act("/api/telegram/revoke", null, "Telegram pairing revoked.")} className={buttonClass}>Unpair</button>
       </div>

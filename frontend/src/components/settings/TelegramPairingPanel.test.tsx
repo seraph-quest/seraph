@@ -84,21 +84,33 @@ describe("TelegramPairingPanel", () => {
     expect(details).toContainElement(screen.getByText(/Live Telegram delivery is not shipped yet/));
   });
 
-  it("asks for the OK to send notices, and the card's button grants it over the same API", async () => {
+  it("asks for the OK to send notices; the card's button opens Details on the consent control", async () => {
     let state: Record<string, unknown> = paired;
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).endsWith("/api/telegram/consent")) state = { ...paired, consent: { telegram_transit: { state: "active", expires_at: null } } };
       return response(init?.method === "POST" ? { ok: true } : state);
     });
     vi.stubGlobal("fetch", fetch);
-    render(<TelegramPairingPanel />);
+    const { container } = render(<TelegramPairingPanel />);
     expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Allow notices" }));
-    expect(await screen.findByText("Paired. Seraph may send you notices.")).toBeInTheDocument();
+    // The card's button gives no consent by itself.
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith("/api/telegram/consent"))).toHaveLength(0);
+    expect((container.querySelector("details") as HTMLDetailsElement).open).toBe(true);
+    expect(screen.getByRole("button", { name: "Grant transit consent" })).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Allow notices" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Grant transit consent" }));
+    // Delivery is recorded but not live yet, so the card does not claim notices reach Telegram.
+    expect(await screen.findByText("Paired and allowed, but Telegram delivery isn't available yet.")).toBeInTheDocument();
     const consent = fetch.mock.calls.filter(([url]) => String(url).endsWith("/api/telegram/consent"));
     expect(consent).toHaveLength(1);
     expect(JSON.parse(String(consent[0][1]?.body))).toEqual({ boundary: "telegram_transit" });
-    expect(screen.queryByRole("button", { name: "Allow notices" })).not.toBeInTheDocument();
+  });
+
+  it("says notices are on only when live delivery exists", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => response({ ...paired, live_transport: true, consent: { telegram_transit: { state: "active", expires_at: null } } })));
+    render(<TelegramPairingPanel />);
+    expect(await screen.findByText("Paired. Seraph may send you notices.")).toBeInTheDocument();
   });
 
   it("says when the status can't be read and offers Try again", async () => {

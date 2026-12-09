@@ -239,7 +239,8 @@ export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
   const pendingUnstartedExecution = !!job && job.status === "accepted" && job.attempt_count === 0
     && !job.forgejo.execution_request && pending?.path === `/jobs/${job.job_id}/execute`
     && pending.body.expected_revision === job.revision && pending.body.fencing_token === job.lease.fencing_token;
-  const card = forgejoCard(scope, connection, loadedScope === scope, error, !!pending);
+  // A request in flight is not "unconfirmed" yet.
+  const card = forgejoCard(scope, connection, loadedScope === scope, error, !!pending && !busy);
   const cardAction = details.open || !card.reveal ? null
     : <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.reveal)}>{card.action}</button>;
 
@@ -252,7 +253,7 @@ export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
     <p>Passwords and session cookies stay in backend Vault transport, outside the browser and receipts. Only selected identity, titles, digests, intent and readback are retained privately.</p>
     <p>Connection: {connection?.state ?? "metadata unavailable"} · account {connection?.provider_login || "unverified"} {connection?.provider_user_id ?? ""}</p>
     {error && <p role="alert">{error}</p>}
-    <button disabled={busy || !scope} onClick={() => void inspect()}>Read current state</button>
+    <button id="forgejo-read-state" disabled={busy || !scope} onClick={() => void inspect()}>Read current state</button>
     <label>Credential Vault key <select id="forgejo-vault-key" aria-label="Forgejo credential Vault key" value={vaultKey} onChange={event => setVaultKey(event.target.value)}><option value="">Select owned key</option>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
     <button disabled={!scope || !vaultKey || busy || !!pending} onClick={() => void act({ method: "PUT", path: "/connection", body: { vault_key: vaultKey, expected_revision: connection?.revision ?? 0 } })}>Configure fixed site</button>
     <label>Finite Goal <select aria-label="Forgejo finite Goal" value={goalId} onChange={event => setGoalId(event.target.value)}><option value="">Select active Goal</option>{goals.map(goal => <option key={goal.id} value={goal.id}>{goal.title}</option>)}</select></label>
@@ -279,7 +280,7 @@ export function ForgejoTitlePanel({ ownerPrincipalId, ownerSessionId }: {
     {target && <div aria-label="Verified Forgejo title preview"><p>Issue ID {target.issue_id} · repository ID {target.repository_id} · issue #{target.issue_index}</p><pre>Old title: {target.old_title}</pre><pre>Approved title: {target.new_title}</pre><p>Source revision: {target.updated_at}</p><p>{output?.no_change ? "No change: read-only preview" : "Exact saved preview; no atomic provider revision check"}</p><button disabled={!ready || !approvedTarget} onClick={() => prepare("title", {}, { preview_job_id: job?.job_id, preview_digest: job?.forgejo.plaintext_digest })}>Prepare independently approved title job</button></div>}
     {output?.readback_title && <p>Verified readback title: {output.readback_title} · no_learning</p>}
     {output?.observation_only && <p>GET-only observed title: {output.observed_current_title}. Original write remains Unknown; attribution is uncertain and original capacity is retained.</p>}
-    {pending && <div aria-label="Unconfirmed exact Forgejo request"><p>The exact request is retained. Reload performs reads only; no automatic POST or Save replay.</p><button disabled={busy} onClick={() => void act()}>Retry exact retained request</button></div>}
+    {pending && <div aria-label="Unconfirmed exact Forgejo request"><p>The exact request is retained. Reload performs reads only; no automatic POST or Save replay.</p><button id="forgejo-retry" disabled={busy} onClick={() => void act()}>Retry exact retained request</button></div>}
     <ForgejoFormsPanel connection={connection} goalId={goalId} goalRevision={selectedGoal?.revision}
       ownerPrincipalId={ownerPrincipalId} ownerSessionId={ownerSessionId}
       onConnection={value => setConnection(value as Connection)} />
@@ -293,13 +294,14 @@ type ForgejoCard = { status: string; tone: SettingsTone; detail?: string; action
 /** The card's plain status, from the same connection read the controls use. */
 export function forgejoCard(scope: string | null, connection: Connection | null, loaded: boolean, error: string | null, unconfirmed: boolean): ForgejoCard {
   if (!scope) return { status: "Sign in to set up Forgejo.", tone: "off" };
-  if (unconfirmed) return { status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review", reveal: "forgejo-vault-key" };
+  if (unconfirmed) return { status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review", reveal: "forgejo-retry" };
   if (!connection || !loaded) {
-    return error ? { status: "Seraph can't read Forgejo's status.", tone: "bad", detail: "Open Details for the reason.", action: "Review", reveal: "forgejo-vault-key" }
+    return error ? { status: "Seraph can't read Forgejo's status.", tone: "bad", detail: "Open Details for the reason.", action: "Review", reveal: "forgejo-read-state" }
       : { status: "Checking Forgejo…", tone: "off" };
   }
   if (!connection.configured) return { status: "Off (optional).", tone: "off", action: "Set up", reveal: "forgejo-vault-key" };
   if (!connection.provider_login) return { status: "Set up, account not verified.", tone: "warn", action: "Verify account", reveal: "forgejo-read-ack" };
   if (!connection.read_consent_active) return { status: `Signed in as ${connection.provider_login}. Reading needs your OK.`, tone: "warn", action: "Give your OK", reveal: "forgejo-read-ack" };
+  if (!connection.available || connection.state !== "active") return { status: `Signed in as ${connection.provider_login}, but Forgejo isn't available right now.`, tone: "warn", detail: "Open Details for the reason.", action: "Review", reveal: "forgejo-read-state" };
   return { status: `Connected as ${connection.provider_login}.`, tone: "good", detail: "Each title change still asks for your approval." };
 }

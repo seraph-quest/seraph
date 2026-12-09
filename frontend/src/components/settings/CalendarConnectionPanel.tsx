@@ -135,7 +135,7 @@ const CALENDAR_STATE_WORDS: Record<string, string> = {
 
 /** The card's plain status, from the same connection list the controls use. */
 export function calendarCard(connections: CalendarConnectionMetadata[], loading: boolean, metadataError: string | null, setupUnconfirmed: boolean): CalendarCard {
-  if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "Seraph didn't hear back after the last save. Open Details to retry it." };
+  if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "The last save needs a check. Open Details to retry it." };
   if (metadataError && connections.length === 0) return { kind: "unreadable", status: "Seraph can't read the calendar connection.", tone: "bad" };
   if (loading && connections.length === 0) return { kind: "checking", status: "Checking calendar…", tone: "off" };
   const active = connections.filter((connection) => connection.state === "active");
@@ -606,13 +606,14 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
     }
   };
 
-  const card = calendarCard(connections, loading, metadataError, Boolean(pending));
+  // A save in flight is not "unconfirmed" yet.
+  const card = calendarCard(connections, loading, metadataError, Boolean(pending) && !submitting);
   const reveal = (label: string, focusId: string) => details.open ? null
     : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{label}</button>;
   const action = card.kind === "unreadable"
     ? <button type="button" className={settingsActionClass} onClick={() => void loadConnections()} disabled={loading}>Try again</button>
     : card.kind === "none" ? reveal("Connect calendar", "calendar-connection-label")
-      : card.kind === "unconfirmed" ? reveal("Review setup", "calendar-connection-label")
+      : card.kind === "unconfirmed" ? reveal("Review setup", "calendar-setup-submit")
         : card.kind === "attention" ? reveal("Review", "calendar-saved-connections")
           : null;
 
@@ -633,7 +634,7 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
           {pending && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="status">The exact setup request has no confirmed receipt. Retry it to reconcile; editing the fields starts a new deliberate attempt.</div>}
           {formError && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="alert">{formError}</div>}
           <div className="sm:col-span-2 flex flex-wrap gap-2">
-            <button type="submit" className="cockpit-feedback-button" disabled={authBlocked || submitting}>{submitting ? "Saving…" : pending ? "Retry exact setup" : "Save connection"}</button>
+            <button id="calendar-setup-submit" type="submit" className="cockpit-feedback-button" disabled={authBlocked || submitting}>{submitting ? "Saving…" : pending ? "Retry exact setup" : "Save connection"}</button>
             <button type="button" className="cockpit-feedback-button" onClick={() => void loadConnections()} disabled={loading}>Refresh metadata</button>
           </div>
           </fieldset>

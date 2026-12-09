@@ -95,7 +95,8 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId, childr
   const action = card.kind === "unreadable"
     ? <button type="button" className={settingsActionClass} onClick={() => setReload(value => value + 1)}>Try again</button>
     : card.kind === "no-repository" ? reveal("Choose repository", "github-repository")
-      : card.kind === "needs-ok" ? reveal("Give your OK", `github-action-${GITHUB_ACTIONS[0][0]}`)
+      : card.kind === "no-credential" ? reveal("Choose credential", "github-credential")
+        : card.kind === "needs-ok" ? reveal("Give your OK", `github-action-${GITHUB_ACTIONS[0][0]}`)
         : null;
 
   return <AccountCard label="GitHub" status={card.status} tone={card.tone} detail={card.detail} action={action} details={details}>
@@ -106,7 +107,7 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId, childr
     {!!connection?.consent.actions.length && <p>Allowed: {connection.consent.actions.map(action => GITHUB_ACTIONS.find(item => item[0] === action)?.[1] ?? action).join(", ")}</p>}
     {connection?.active_job_id && <p>A publication holds this connection. Stop remains available; reconcile its uncertain effects before changing scope.</p>}
     <label className="block">Repository <input id="github-repository" aria-label="GitHub repository" value={repository} onChange={event => { setRepository(event.target.value); setAcknowledged(false); }} placeholder="owner/repository" /></label>
-    <label className="block">Vault credential <select aria-label="GitHub vault credential" value={key} onChange={event => { setKey(event.target.value); setAcknowledged(false); }}>
+    <label className="block">Vault credential <select id="github-credential" aria-label="GitHub vault credential" value={key} onChange={event => { setKey(event.target.value); setAcknowledged(false); }}>
       <option value="">Select an existing vault key</option>{keys.map(value => <option key={value}>{value}</option>)}
     </select></label>
     <p>The credential supplies access; it does not grant consent.</p>
@@ -122,7 +123,7 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId, childr
   </AccountCard>;
 }
 
-type GitHubCard = { kind: "checking" | "unreadable" | "no-repository" | "needs-ok" | "allowed"; status: string; tone: SettingsTone; detail?: string };
+type GitHubCard = { kind: "checking" | "unreadable" | "no-repository" | "no-credential" | "needs-ok" | "allowed"; status: string; tone: SettingsTone; detail?: string };
 
 /** The card's plain status, from the same connection read the controls use. */
 export function githubCard(connection: Connection | null, error: string | null): GitHubCard {
@@ -133,6 +134,7 @@ export function githubCard(connection: Connection | null, error: string | null):
   }
   const busy = connection.active_job_id ? "A publication is using this connection right now." : undefined;
   if (!connection.repository) return { kind: "no-repository", status: "Needs your OK. No repository chosen.", tone: "warn", detail: busy };
+  if (!connection.credential_configured) return { kind: "no-credential", status: `Needs a credential for ${connection.repository}.`, tone: "warn", detail: busy };
   if (connection.consent.state === "active" && connection.consent.root_bound) {
     return { kind: "allowed", status: `Allowed for ${connection.repository}.`, tone: "good", detail: busy ?? "Each change still asks for your approval." };
   }

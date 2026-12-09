@@ -228,12 +228,12 @@ const MAIL_STATE_WORDS: Record<string, string> = {
 
 /** The card's plain status, from the same connection list the controls use. */
 export function mailCard(connections: MailConnectionMetadata[], loading: boolean, connectionError: string | null, setupUnconfirmed: boolean): MailCard {
-  if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "Seraph didn't hear back after the last save. Open Details to check it." };
+  if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "The last save needs a check. Open Details to check it." };
   if (connectionError && connections.length === 0) return { kind: "unreadable", status: "Seraph can't read the Gmail connection.", tone: "bad" };
   if (loading && connections.length === 0) return { kind: "checking", status: "Checking Gmail…", tone: "off" };
   const active = connections.filter((connection) => connection.state === "active");
-  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: "good", detail: "Read-only. Seraph reads a message only when you ask." };
-  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: "good", detail: "Read-only. Seraph reads a message only when you ask." };
+  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: "good" };
+  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: "good" };
   const stuck = connections.find((connection) => connection.state !== "revoked");
   if (stuck) return { kind: "attention", status: "Gmail needs attention.", tone: "warn", detail: `${stuck.label} ${MAIL_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.` };
   return { kind: "none", status: "Not connected.", tone: "off" };
@@ -921,13 +921,14 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
     setScanError(null);
   };
 
-  const card = mailCard(connections, loading, connectionError, Boolean(pendingSetup));
+  // A save in flight is not "unconfirmed" yet.
+  const card = mailCard(connections, loading, connectionError, Boolean(pendingSetup) && !submitting);
   const reveal = (text: string, focusId: string) => details.open ? null
     : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{text}</button>;
   const cardAction = card.kind === "unreadable"
     ? <button type="button" className={settingsActionClass} onClick={() => void loadMetadata()} disabled={loading}>Try again</button>
     : card.kind === "none" ? reveal("Connect Gmail", "mail-connection-label")
-      : card.kind === "unconfirmed" ? reveal("Review setup", "mail-saved-connections")
+      : card.kind === "unconfirmed" ? reveal("Review setup", "mail-setup-submit")
         : card.kind === "attention" ? reveal("Review", "mail-saved-connections")
           : null;
 
@@ -948,7 +949,7 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
           <div className="sm:col-span-2 text-[9px] text-retro-text/45">Declared scope: <code>{GMAIL_SCOPE}</code></div>
           {pendingSetup && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="status">Setup key <span className="font-mono">{pendingSetup.idempotencyKey}</span> has no confirmed outcome. Refresh metadata to reconcile it; credentials were cleared.</div>}
           {formError && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="alert">{formError}</div>}
-          <div className="sm:col-span-2 flex flex-wrap gap-2"><button type={pendingSetup ? "button" : "submit"} className="cockpit-feedback-button" onClick={pendingSetup ? () => void reconcileSetup() : undefined} disabled={submitting || !ownerScope}>{submitting ? "Saving…" : pendingSetup ? "Reconcile with metadata" : "Save connection"}</button><button type="button" className="cockpit-feedback-button" onClick={() => void loadMetadata()} disabled={loading}>{loading ? "Refreshing…" : "Refresh metadata"}</button></div>
+          <div className="sm:col-span-2 flex flex-wrap gap-2"><button id="mail-setup-submit" type={pendingSetup ? "button" : "submit"} className="cockpit-feedback-button" onClick={pendingSetup ? () => void reconcileSetup() : undefined} disabled={submitting || !ownerScope}>{submitting ? "Saving…" : pendingSetup ? "Reconcile with metadata" : "Save connection"}</button><button type="button" className="cockpit-feedback-button" onClick={() => void loadMetadata()} disabled={loading}>{loading ? "Refreshing…" : "Refresh metadata"}</button></div>
         </form>
       </div>
 

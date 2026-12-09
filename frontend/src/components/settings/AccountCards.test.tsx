@@ -1,11 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { calendarCard } from "./CalendarConnectionPanel";
-import { mailCard } from "./MailConnectionPanel";
+import { CalendarConnectionPanel, calendarCard } from "./CalendarConnectionPanel";
+import { MailConnectionPanel, mailCard } from "./MailConnectionPanel";
 import { GitHubConnectionPanel, githubCard } from "./GitHubConnectionPanel";
-import { forgejoCard } from "./ForgejoTitlePanel";
-import { moltbookCard } from "./MoltbookConnectionPanel";
+import { ForgejoTitlePanel, forgejoCard } from "./ForgejoTitlePanel";
+import { MoltbookConnectionPanel, moltbookCard } from "./MoltbookConnectionPanel";
 import { DaemonStatus } from "./DaemonStatus";
 
 // #1280 PR 4: every Accounts card leads with one plain status line and at most
@@ -13,7 +13,34 @@ import { DaemonStatus } from "./DaemonStatus";
 
 const NO_JARGON = /_|revision|fingerprint|sha256|\/api\//i;
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); });
+
+/** Answer GETs by URL suffix; everything else is a 404 the panels already handle. */
+function routes(table: Record<string, unknown>, onPost?: (url: string) => Promise<Response> | undefined) {
+  return vi.fn((input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method && init.method !== "GET") {
+      const answer = onPost?.(url);
+      if (answer) return answer;
+    }
+    const hit = Object.keys(table).find((suffix) => url.endsWith(suffix));
+    return Promise.resolve(hit
+      ? new Response(JSON.stringify(table[hit]), { status: 200 })
+      : new Response(JSON.stringify({ detail: { code: "not_found" } }), { status: 404 }));
+  });
+}
+
+/** Render a card, check its Details starts closed, then press its one button and check where focus lands. */
+async function revealsOnto(view: ReturnType<typeof render>, status: string, button: string, focused: () => HTMLElement) {
+  expect(await screen.findByText(status)).toBeInTheDocument();
+  const details = view.container.querySelector("details") as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  fireEvent.click(screen.getAllByRole("button", { name: button })[0]);
+  expect(details.open).toBe(true);
+  expect(focused()).toHaveFocus();
+  expect(screen.queryAllByRole("button", { name: button }).filter((node) => !details.contains(node))).toHaveLength(0);
+  return details;
+}
 
 const calendarConnection = (state: string, label = "Work calendar") => ({
   connection_id: `c-${label}`, service: "calendar_readonly", label, credential_fingerprint: "f", state, revision: 2,
@@ -174,9 +201,111 @@ describe("Desktop card", () => {
     expect(details.contains(buttons[0])).toBe(!canTest);
   });
 
+  it("says how many desktop notifications wait under Details", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({
+      daemon: { connected: true, last_post: null, active_window: null, has_screen_context: false, pending_notification_count: 2,
+        last_native_notification_at: null, last_native_notification_title: null, last_native_notification_outcome: null },
+      notifications: [
+        { id: "n1", intervention_id: null, title: "One", body: "b", intervention_type: null, urgency: null, created_at: "2026-12-01T00:00:00Z" },
+        { id: "n2", intervention_id: null, title: "Two", body: "b", intervention_type: null, urgency: null, created_at: "2026-12-01T00:00:00Z" },
+      ],
+      queued_insights: [], recent_interventions: [],
+    }), { status: 200 }))));
+    render(<DaemonStatus />);
+    expect(await screen.findByText("2 desktop notifications are waiting. They're under Details.")).toBeInTheDocument();
+  });
+
+  it("marks the line as last-known when a later read fails", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const fetch = vi.fn()
+        .mockResolvedValueOnce(continuity({ connected: true }))
+        .mockResolvedValue(new Response("{}", { status: 503 }));
+      vi.stubGlobal("fetch", fetch);
+      render(<DaemonStatus />);
+      expect(await screen.findByText("Desktop link is live.")).toBeInTheDocument();
+      // The panel's existing poll runs again; advance the fake clock to it instead of waiting.
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      expect(await screen.findByText("Seraph can't refresh this right now. This is the last state it saw.")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says when the status can't be read instead of waiting forever", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { status: 503 }))));
     render(<DaemonStatus />);
     expect(await screen.findByText("Seraph can't read the desktop app's status.")).toBeInTheDocument();
+  });
+});
+
+describe("Cards rendered with their panels", () => {
+  it("Calendar: Connect calendar opens Details on the form; reschedule profiles live under Details", async () => {
+    vi.stubGlobal("fetch", routes({ "/api/calendar/connections": { connections: [] } }));
+    const view = render(<CalendarConnectionPanel ownerPrincipalId="p" ownerSessionId="s"><p>reschedule profiles</p></CalendarConnectionPanel>);
+    const details = await revealsOnto(view, "Not connected.", "Connect calendar", () => screen.getByLabelText("Label"));
+    expect(details).toContainElement(screen.getByText("reschedule profiles"));
+  });
+
+  it("Calendar: a save still in flight is not shown as unconfirmed", async () => {
+    let release: (value: Response) => void = () => undefined;
+    vi.stubGlobal("fetch", routes({ "/api/calendar/connections": { connections: [] } },
+      (url) => url.endsWith("/api/calendar/connections") ? new Promise<Response>((resolve) => { release = resolve; }) : undefined));
+    render(<CalendarConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    await screen.findByText("Not connected.");
+    fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Work" } });
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "client" } });
+    fireEvent.change(screen.getByLabelText("Refresh token"), { target: { value: "token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await screen.findByRole("button", { name: "Saving…" });
+    expect(screen.queryByText("Setup isn't confirmed yet.")).not.toBeInTheDocument();
+    release(new Response(JSON.stringify({ detail: { code: "calendar_setup_invalid", message: "Invalid." } }), { status: 422 }));
+    await screen.findByRole("button", { name: /Save connection|Retry exact setup/ });
+  });
+
+  it("Mail: Connect Gmail opens Details on the form; reply profiles live under Details", async () => {
+    vi.stubGlobal("fetch", routes({ "/api/capabilities/mail/connections": { connections: [] }, "/api/capabilities/mail/watches": { watches: [] }, "/api/goals/tree": [] }));
+    const view = render(<MailConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    const details = await revealsOnto(view, "Not connected.", "Connect Gmail", () => screen.getByLabelText("Label"));
+    expect(details).toContainElement(screen.getByText("Gmail read-only Mail"));
+  });
+
+  it("Forgejo: Set up opens Details on the credential picker", async () => {
+    vi.stubGlobal("fetch", routes({
+      "/api/capabilities/forgejo/connection": { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null, provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true },
+      "/api/goals/tree": [], "/api/vault/keys": [],
+    }));
+    const view = render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
+    await revealsOnto(view, "Off (optional).", "Set up", () => screen.getByLabelText("Forgejo credential Vault key"));
+  });
+
+  it("Moltbook: Set up opens Details on the credential picker", async () => {
+    vi.stubGlobal("fetch", routes({
+      "/api/capabilities/moltbook/connection": { configured: false, mode: "off", credential_is_consent: false, no_learning: true },
+      "/api/goals/tree": [], "/api/vault/keys": [],
+    }));
+    const view = render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    await revealsOnto(view, "Off (optional).", "Set up", () => screen.getByLabelText("Moltbook Vault credential"));
+  });
+});
+
+describe("Card wording", () => {
+  it("keeps internal codes out of every status line", () => {
+    const lines = [
+      githubCard({ id: "g", repository: "acme/example", revision: 1, mode: "active", credential_configured: false, active_job_id: "job", consent: { state: "github_consent_root_mismatch", actions: [], root_bound: false } } as never, null),
+      forgejoCard("scope", { configured: true, provider_login: "nat", read_consent_active: true, available: false, state: "blocked" } as never, true, null, false),
+      moltbookCard("key", { configured: true, mode: "needs_claim", credential_is_consent: false, no_learning: true } as never, null, false),
+    ];
+    for (const card of lines) expect(`${card.status} ${card.detail ?? ""}`).not.toMatch(NO_JARGON);
+  });
+
+  it("GitHub asks for a credential before calling the connection allowed", () => {
+    expect(githubCard({ id: "g", repository: "acme/example", revision: 1, mode: "active", credential_configured: false, active_job_id: null, consent: { state: "active", actions: ["github_issue_write"], root_bound: true } } as never, null))
+      .toMatchObject({ kind: "no-credential", status: "Needs a credential for acme/example." });
+  });
+
+  it("Forgejo is not green while the site is unavailable", () => {
+    expect(forgejoCard("scope", { configured: true, provider_login: "nat", read_consent_active: true, available: false, state: "active" } as never, true, null, false))
+      .toMatchObject({ tone: "warn", status: "Signed in as nat, but Forgejo isn't available right now." });
   });
 });

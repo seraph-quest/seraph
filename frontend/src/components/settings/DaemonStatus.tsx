@@ -268,6 +268,16 @@ export function DaemonStatus({ children }: {
     tone = "off";
   }
   if (status && needsRecovery) cardDetail = "How to fix it is under Details.";
+  else if (status && notifications.length > 0) {
+    cardDetail = notifications.length === 1
+      ? "1 desktop notification is waiting. It's under Details."
+      : `${notifications.length} desktop notifications are waiting. They're under Details.`;
+  }
+  if (status && readFailed) {
+    // A later read failed: say the line may be out of date rather than show it as current.
+    tone = "warn";
+    cardDetail = "Seraph can't refresh this right now. This is the last state it saw.";
+  }
   if (connected && testState !== "idle") {
     cardDetail = testState === "sent" ? "Test notification queued." : testState === "failed" ? "The test notification failed." : "Sending a test notification…";
   }

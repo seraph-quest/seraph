@@ -159,7 +159,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   const cardAction = card.kind === "unreadable"
     ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => void refresh()}>Try again</button>
     : details.open || !card.action ? null
-      : <button type="button" className={settingsActionClass} onClick={() => details.reveal("moltbook-vault-key")}>{card.action}</button>;
+      : <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.kind === "unconfirmed" ? "moltbook-retry" : "moltbook-vault-key")}>{card.action}</button>;
 
   return <AccountCard label="Moltbook" status={card.status} tone={card.tone} detail={card.detail} action={cardAction} details={details}>
   <section aria-label="Moltbook connection" className="space-y-3 px-1">
@@ -206,7 +206,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       <p>Response loss is Unknown; no Home replay, refresh or deadline renewal. Logout/revoke removes usable session authority. Original job inspection stays read-only; no_learning.</p>
     </section>
     <MoltbookWriteControls key={storageKey} connection={connection} goal={selectedGoal} job={job} busy={busy || !!pending} act={act} />
-    {pending && <div role="status"><p>An exact original request remains retained for this login. Inspect its outcome before continuing.</p><button disabled={busy} onClick={() => void act()}>Retry exact retained request</button></div>}
+    {pending && <div role="status"><p>An exact original request remains retained for this login. Inspect its outcome before continuing.</p><button id="moltbook-retry" disabled={busy} onClick={() => void act()}>Retry exact retained request</button></div>}
     {output && <pre aria-label="Moltbook literal private output" className="whitespace-pre-wrap">{output}</pre>}
     {error && <p role="alert">{error}</p>}
     <p>No model call, heartbeat, voting, follow, private message, export, or learning is performed.</p>

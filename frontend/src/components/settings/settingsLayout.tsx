@@ -93,15 +93,18 @@ export function SettingsFold({
  * reads; it is only folded away until the operator (or the card's primary
  * button) opens it.
  */
-export function SettingsDetails({ open, onToggle, children }: {
+export function SettingsDetails({ open, onToggle, label, children }: {
   open: boolean;
   onToggle: (open: boolean) => void;
+  /** Accessible name, so seven "Details" in one tab stay distinguishable. */
+  label?: string;
   children: ReactNode;
 }) {
   return (
     <details open={open} className="text-[10px]">
       <summary
         className="cursor-pointer text-retro-text/70"
+        aria-label={label}
         onClick={(event) => {
           event.preventDefault();
           onToggle(!open);
@@ -154,7 +157,7 @@ export function AccountCard({
 }) {
   return (
     <SettingsRow label={label} status={status} tone={tone} detail={detail} action={action}>
-      <SettingsDetails open={details.open} onToggle={details.setOpen}>{children}</SettingsDetails>
+      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`}>{children}</SettingsDetails>
     </SettingsRow>
   );
 }

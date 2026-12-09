@@ -249,7 +249,8 @@ describe("DaemonStatus", () => {
     await userEvent.click(screen.getByRole("button", { name: "Send test notification" }));
 
     // The card's own button sends the test while the link is live, and says so next to it.
-    await waitFor(() => expect(screen.getByText("Test notification queued.")).toBeInTheDocument());
+    // The status is read again, so the waiting count beside it is current without a reload.
+    await waitFor(() => expect(screen.getByText("Test notification queued. 1 desktop notification is waiting. It's under Details.")).toBeInTheDocument());
     expect(
       fetchMock.mock.calls.some(
         ([url, options]) =>

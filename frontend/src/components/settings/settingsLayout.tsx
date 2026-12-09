@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode, Ref, RefObject } from "react";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
 
@@ -36,7 +36,7 @@ export function SettingsRow({
     <section aria-label={label} className="flex flex-col gap-2 border border-retro-text/15 px-3 py-2">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2">
-          <span aria-hidden="true" className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
+          <span aria-hidden="true" data-tone={tone} className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="text-[10px] uppercase tracking-wider text-retro-text/60">{label}</div>
             <div role="status" className="text-[11px] text-retro-text">{status}</div>
@@ -181,6 +181,26 @@ export function useCardDetails(): CardDetails {
  * One Accounts card (#1280 PR 4, design section 3): the service name, one plain
  * status line, at most one button, and everything else under a closed Details.
  */
+/**
+ * Button words several cards share get the card's name, so a screen reader's
+ * button list says which card each one acts on ("Set up Forgejo"). The visible
+ * words stay first in the name.
+ */
+const SHARED_CARD_BUTTONS: Record<string, (label: string) => string> = {
+  "Try again": (label) => `Try again for ${label}`,
+  "Set up": (label) => `Set up ${label}`,
+  "Review": (label) => `Review ${label}`,
+  "Review setup": (label) => `Review setup for ${label}`,
+};
+
+function namedAction(action: ReactNode, label: string): ReactNode {
+  if (!isValidElement<{ children?: unknown; "aria-label"?: string }>(action)) return action;
+  const text = action.props.children;
+  const name = typeof text === "string" ? SHARED_CARD_BUTTONS[text] : undefined;
+  if (!name || action.props["aria-label"]) return action;
+  return cloneElement(action, { "aria-label": name(label) });
+}
+
 export function AccountCard({
   label, status, tone, detail, action, details, children,
 }: {
@@ -193,7 +213,7 @@ export function AccountCard({
   children: ReactNode;
 }) {
   return (
-    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={action}>
+    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={namedAction(action, label)}>
       <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef}>{children}</SettingsDetails>
     </SettingsRow>
   );

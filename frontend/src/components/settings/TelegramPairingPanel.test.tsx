@@ -118,7 +118,23 @@ describe("TelegramPairingPanel", () => {
     vi.stubGlobal("fetch", fetch);
     render(<TelegramPairingPanel />);
     expect(await screen.findByText("Seraph can't read Telegram's status.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again for Telegram" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  });
+
+  it("flags a failed action on the card, amber, with the reason kept under Details", async () => {
+    const live = { ...paired, consent: { telegram_transit: { state: "active", expires_at: null } }, live_transport: true };
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => (init?.method ?? "GET") === "GET"
+      ? response(live)
+      : response({ detail: { code: "telegram_unavailable" } }, false, 503)));
+    const { container } = render(<TelegramPairingPanel />);
+    expect(await screen.findByText("Paired. Seraph may send you notices.")).toBeInTheDocument();
+    expect(container.querySelector("[data-tone]")).toHaveAttribute("data-tone", "good");
+    fireEvent.click(screen.getByLabelText("Telegram details"));
+    fireEvent.click(screen.getByRole("button", { name: "Revoke transit consent" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Revoke transit consent" })).toBeEnabled());
+    fireEvent.click(screen.getByLabelText("Telegram details"));
+    expect(await screen.findByText("That didn't work. The reason is under Details.")).toBeInTheDocument();
+    expect(container.querySelector("[data-tone]")).toHaveAttribute("data-tone", "warn");
   });
 });

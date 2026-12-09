@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CalendarConnectionPanel, calendarCard } from "./CalendarConnectionPanel";
 import { MailConnectionPanel, mailCard } from "./MailConnectionPanel";
@@ -38,13 +39,14 @@ async function revealsOnto(view: ReturnType<typeof render>, status: string, butt
   expect(details.open).toBe(false);
   const fetchMock = vi.mocked(fetch);
   const callsBefore = fetchMock.mock.calls.length;
-  fireEvent.click(screen.getAllByRole("button", { name: button })[0]);
+  const named = new RegExp(`^${button.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
+  fireEvent.click(screen.getAllByRole("button", { name: named })[0]);
   expect(details.open).toBe(true);
   // The card's button only opens Details: it sends nothing.
   const sent = fetchMock.mock.calls.slice(callsBefore).filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET").toUpperCase() !== "GET");
   expect(sent).toEqual([]);
   expect(focused()).toHaveFocus();
-  expect(screen.queryAllByRole("button", { name: button }).filter((node) => !details.contains(node))).toHaveLength(0);
+  expect(screen.queryAllByRole("button", { name: named }).filter((node) => !details.contains(node))).toHaveLength(0);
   return details;
 }
 
@@ -156,7 +158,7 @@ describe("GitHub card", () => {
     render(<GitHubConnectionPanel ownerPrincipalId="owner-a" ownerSessionId="root-a" />);
     await screen.findByText("Seraph can't read GitHub's status.");
     const before = fetch.mock.calls.length;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again for GitHub" }));
     await waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThan(before));
   });
 });
@@ -411,7 +413,7 @@ describe("Cards rendered with their panels", () => {
     render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
     expect(await screen.findByText("Seraph can't read Forgejo's status.")).toBeInTheDocument();
     keysOk = true;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again for Forgejo" }));
     expect(await screen.findByText("Off (optional).")).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "forgejo-token" })).toBeInTheDocument();
   });
@@ -431,7 +433,7 @@ describe("Cards rendered with their panels", () => {
     render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
     expect(await screen.findByText("A request isn't confirmed yet. Try again, then check it under Details.")).toBeInTheDocument();
     keysOk = true;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again for Forgejo" }));
     expect(await screen.findByText("A request isn't confirmed yet.")).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET") !== "GET")).toEqual([]);
     expect(sessionStorage.getItem("seraph.forgejo.p.s.pending")).toBe(retained);
@@ -454,7 +456,7 @@ describe("Cards rendered with their panels", () => {
     render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
     expect(await screen.findByText("A request isn't confirmed yet. Try again, then check it under Details.")).toBeInTheDocument();
     goalsOk = true;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again for Moltbook" }));
     expect(await screen.findByText("A request isn't confirmed yet.")).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([, init]) => ((init as RequestInit | undefined)?.method ?? "GET") !== "GET")).toEqual([]);
     expect(sessionStorage.getItem(key)).toBe(retained);
@@ -473,7 +475,50 @@ describe("Cards rendered with their panels", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh local metadata and original job" }));
     expect(await screen.findByText(/^off · /)).toBeInTheDocument();
     expect(screen.getByText("Seraph can't read Moltbook's status.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again for Moltbook" })).toBeInTheDocument();
+  });
+
+  it("Moltbook: the Details refresh waits for the first read, so the card can't flash an error", async () => {
+    let release: (value: Response) => void = () => undefined;
+    const table = routes({ "/api/vault/keys": [], "/api/goals/tree": [] });
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/capabilities/moltbook/connection")
+      ? new Promise<Response>((resolve) => { release = resolve; }) : table(input, init)));
+    render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(screen.getByText("Checking Moltbook…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh local metadata and original job" })).toBeDisabled();
+    release(new Response(JSON.stringify({ configured: false, mode: "off", credential_is_consent: false, no_learning: true }), { status: 200 }));
+    expect(await screen.findByText("Off (optional).")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh local metadata and original job" })).toBeEnabled();
+  });
+
+  it("Mail: says Checking, not Not connected, until the first read answers", async () => {
+    // Hold every connections read until released; reads after that answer at once.
+    const held: (() => void)[] = [];
+    let released = false;
+    const answer = () => new Response(JSON.stringify({ connections: [] }), { status: 200 });
+    const release = () => { released = true; held.splice(0).forEach((resolve) => resolve()); };
+    const table = routes({ "/api/capabilities/mail/watches": { watches: [] }, "/api/goals/tree": [] });
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => !String(input).endsWith("/api/capabilities/mail/connections") ? table(input, init)
+      : released ? Promise.resolve(answer()) : new Promise<Response>((resolve) => { held.push(() => resolve(answer())); })));
+    // The first paint, before any effect runs, must already say Checking.
+    const firstPaint = renderToStaticMarkup(<MailConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(firstPaint).toContain("Checking Gmail…");
+    expect(firstPaint).not.toContain("Not connected.");
+    render(<MailConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(screen.getByText("Checking Gmail…")).toBeInTheDocument();
+    release();
+    expect(await screen.findByText("Not connected.")).toBeInTheDocument();
+  });
+
+  it("names shared card buttons after their card", async () => {
+    vi.stubGlobal("fetch", routes({
+      "/api/capabilities/forgejo/connection": { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null, provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true },
+      "/api/capabilities/moltbook/connection": { configured: false, mode: "off", credential_is_consent: false, no_learning: true },
+      "/api/goals/tree": [], "/api/vault/keys": [],
+    }));
+    render(<><ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" /><MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" /></>);
+    expect(await screen.findByRole("button", { name: "Set up Forgejo" })).toHaveTextContent(/^Set up$/);
+    expect(await screen.findByRole("button", { name: "Set up Moltbook" })).toHaveTextContent(/^Set up$/);
   });
 
   it("Moltbook: Try again re-runs the whole first load, so the pickers fill", async () => {
@@ -488,7 +533,7 @@ describe("Cards rendered with their panels", () => {
     render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
     expect(await screen.findByText("Seraph can't read Moltbook's status.")).toBeInTheDocument();
     goalsOk = true;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again for Moltbook" }));
     expect(await screen.findByText("Off (optional).")).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "moltbook-token" })).toBeInTheDocument();
   });

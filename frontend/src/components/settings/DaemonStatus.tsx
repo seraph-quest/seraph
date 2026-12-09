@@ -267,14 +267,15 @@ export function DaemonStatus({ children }: {
     cardStatus = "The desktop app isn't running.";
     tone = "off";
   }
+  const waitingLine = notifications.length === 0 ? undefined : notifications.length === 1
+    ? "1 desktop notification is waiting. It's under Details."
+    : `${notifications.length} desktop notifications are waiting. They're under Details.`;
   if (status && needsRecovery) cardDetail = isConfiguredOff ? "How to turn it on is under Details." : "How to fix it is under Details.";
-  else if (status && notifications.length > 0) {
-    cardDetail = notifications.length === 1
-      ? "1 desktop notification is waiting. It's under Details."
-      : `${notifications.length} desktop notifications are waiting. They're under Details.`;
-  }
+  else if (status && waitingLine) cardDetail = waitingLine;
   if (connected && testState !== "idle") {
-    cardDetail = testState === "sent" ? "Test notification queued." : testState === "failed" ? "The test notification failed." : "Sending a test notification…";
+    const testLine = testState === "sent" ? "Test notification queued." : testState === "failed" ? "The test notification failed." : "Sending a test notification…";
+    // The test re-reads the status, so the waiting count stays current beside the result.
+    cardDetail = waitingLine ? `${testLine} ${waitingLine}` : testLine;
   }
   if (status && readFailed) {
     // A later read failed: say the line may be out of date rather than show it as

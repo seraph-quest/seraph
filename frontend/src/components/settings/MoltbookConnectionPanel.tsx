@@ -158,6 +158,8 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       goal_id: selectedGoal.id, goal_revision: selectedGoal.revision, expected_revision: connection.revision,
     } });
   }
+  // While the first read runs, the Details refresh and retry wait, so the card can't flash "can't read".
+  const firstReadSettled = loaded || !!error;
   const card = moltbookCard(storageKey, connection, error, !!pending && !busy, loaded);
   const cardAction = card.kind === "unreadable"
     // Re-run the whole first load: keys and Goals failing also leave the card unreadable.
@@ -169,7 +171,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   <section aria-label="Moltbook connection" className="space-y-3 px-1">
     <p>Moltbook is optional. Imported credentials grant no read or write consent. Account claim remains a manual human action.</p>
     <p role="status">{connection ? `${connection.mode.replace(/_/g, " ")} · ${connection.account_name || "Account not yet inspected"}` : "Loading local metadata"}</p>
-    <button disabled={busy || !storageKey} onClick={() => void refresh()}>Refresh local metadata and original job</button>
+    <button disabled={busy || !storageKey || !firstReadSettled} onClick={() => void refresh()}>Refresh local metadata and original job</button>
     <label className="block">Private Vault credential <select id="moltbook-vault-key" aria-label="Moltbook Vault credential" value={vaultKey} onChange={event => setVaultKey(event.target.value)}>
       <option value="">Choose an owner Vault entry</option>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
     <button disabled={busy || !!pending || !vaultKey || !!connection?.active_job_id} onClick={() => void act({ method: "PUT", path: "/connection",
@@ -210,7 +212,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       <p>Response loss is Unknown; no Home replay, refresh or deadline renewal. Logout/revoke removes usable session authority. Original job inspection stays read-only; no_learning.</p>
     </section>
     <MoltbookWriteControls key={storageKey} connection={connection} goal={selectedGoal} job={job} busy={busy || !!pending} act={act} />
-    {pending && <div role="status"><p>An exact original request remains retained for this login. Inspect its outcome before continuing.</p><button id="moltbook-retry" disabled={busy} onClick={() => void act()}>Retry exact retained request</button></div>}
+    {pending && <div role="status"><p>An exact original request remains retained for this login. Inspect its outcome before continuing.</p><button id="moltbook-retry" disabled={busy || !firstReadSettled} onClick={() => void act()}>Retry exact retained request</button></div>}
     {output && <pre aria-label="Moltbook literal private output" className="whitespace-pre-wrap">{output}</pre>}
     {error && <p role="alert">{error}</p>}
     <p>No model call, heartbeat, voting, follow, private message, export, or learning is performed.</p>

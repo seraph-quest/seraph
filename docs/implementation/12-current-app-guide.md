@@ -4001,7 +4001,11 @@ is not shown as unconfirmed. When a later read or action fails, GitHub, Forgejo 
 their last line but turn amber and say it may be out of date. Calendar reschedule profiles sit under the Calendar card's
 Details, GitHub activity under GitHub's, and selected-text pairing under
 Desktop's. If the field to focus is disabled, focus stays on the card's
-Details control. A Settings deep link to an Accounts card (for example the
+Details control. Button words several cards share carry the card's name for
+screen readers ("Set up Forgejo", "Try again for Telegram", "Review Calendar").
+A card says Checking until its first read answers; Moltbook's Details refresh
+and retry wait for that read. After a desktop test notification the card shows
+the result beside the current waiting count. A Settings deep link to an Accounts card (for example the
 "Needs you" rail's **Open Settings → Accounts → Desktop**) opens that card's
 Details.
 

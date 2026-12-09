@@ -253,7 +253,8 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const [connections, setConnections] = useState<MailConnectionMetadata[]>([]);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [metadataStale, setMetadataStale] = useState(false);
-  const [loading, setLoading] = useState(false);
+  // Signed in, the first read starts on mount: say Checking rather than "Not connected" until it answers.
+  const [loading, setLoading] = useState(Boolean(ownerScope));
   const [submitting, setSubmitting] = useState(false);
   const [label, setLabel] = useState("");
   const [clientId, setClientId] = useState("");

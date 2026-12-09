@@ -25,7 +25,14 @@ None yet.
 
 ## Highlights
 
-None yet.
+- **Settings → Accounts is one short list**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Each account
+  shows its name, one line saying how it is, and at most one button, such as
+  **Pair Telegram**, **Connect Gmail** or **Choose repository**. The forms,
+  consent text and history are unchanged under a closed **Details**. No card
+  button saves anything or gives consent. When a read or action fails, the card
+  turns amber and says it may be out of date. A link to a card opens its
+  Details, and the desktop card is now called **Desktop**.
 
 ### Fixes
 

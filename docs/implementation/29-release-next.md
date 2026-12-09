@@ -213,6 +213,25 @@ rest of its changes.
 
 ## Fixes
 
+- **Chat works again when `node` on PATH is a version-manager shim.** An asdf,
+  mise, nodenv or volta shim cannot run in the closed environment of the Cordis
+  checks and the managed Node entry, so Seraph started management-only with the
+  unhelpful reason `node_unavailable`. When `CORDIS_NODE_PATH` is not set,
+  `manage.sh` now asks the version manager (for example `asdf which node`) for
+  the real Node in your shell and uses it; that Node still gets every usual
+  check. A shim that cannot be resolved is never run and is reported as
+  `node_is_version_manager_shim`, with the fix: set `CORDIS_NODE_PATH` to the
+  real binary. A Node that bundles an npm other than the exact reviewed 11.8.0
+  is reported as `npm_version_mismatch` with the version found and the fix
+  (Node 24.13.1 bundles npm 11.8.0). On a very busy machine, an npm check or a
+  Cordis build that outlives its bound is reported as `npm_check_timed_out` or
+  `build_timed_out` with the fix "rerun when the machine is less busy", instead
+  of `unreviewed_runtime_path` or a bare `build_failed`. The npm version check
+  now has the same liveness bound as the Node check (120 s, not 2 s): on a
+  normal Mac its first run already took about 1.6 s. A chat message refused because the Cordis
+  runtime is not available now says so, with an Open Settings link to the fix,
+  instead of "Message delivery failed".
+
 - **The Docker backend no longer fails audio documentary cleanup at start.** The
   image's SQLite (3.40.1) has no `octet_length` function, so the cleanup logged
   a traceback at every start and the audio credential read from the vault

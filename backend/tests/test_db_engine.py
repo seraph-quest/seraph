@@ -1194,3 +1194,60 @@ async def test_file_backed_sqlite_auth_touch_is_coalesced(
         ),
         timeout=60,
     )
+
+
+# ── Write-holding task bookkeeping (#1217) ───────────────
+
+async def _hold_write(release: asyncio.Event, *, holding: asyncio.Event, rollback: bool = False):
+    from sqlalchemy import text
+
+    async with db_engine.get_session() as session:
+        await session.execute(text("CREATE TABLE IF NOT EXISTS write_mark (id INTEGER)"))
+        await session.execute(text("INSERT INTO write_mark VALUES (1)"))
+        holding.set()
+        assert db_engine.current_task_holds_write()
+        await release.wait()
+        if rollback:
+            raise RuntimeError("roll the write back")
+
+
+@pytest.mark.parametrize("ending", ["commit", "rollback", "cancel"])
+async def test_a_write_holding_task_is_released_when_its_transaction_ends(db, ending):
+    release, holding = asyncio.Event(), asyncio.Event()
+    holder = asyncio.create_task(_hold_write(release, holding=holding, rollback=ending == "rollback"))
+    await holding.wait()
+    assert db_engine._tasks_holding_write.get(holder) == 1
+    assert not db_engine.current_task_holds_write()  # only the holder itself holds it
+
+    if ending == "cancel":
+        holder.cancel()
+    else:
+        release.set()
+    outcome = (await asyncio.gather(holder, return_exceptions=True))[0]
+    assert {"commit": type(None), "rollback": RuntimeError, "cancel": asyncio.CancelledError}[ending] is type(outcome)
+    assert holder not in db_engine._tasks_holding_write
+
+
+async def test_waiting_for_a_write_to_end_returns_only_after_the_holder_commits(db):
+    release, holding = asyncio.Event(), asyncio.Event()
+    holder = asyncio.create_task(_hold_write(release, holding=holding))
+    await holding.wait()
+    waiting = asyncio.create_task(db_engine.wait_for_write_to_end(holder))
+    for _ in range(5):
+        await asyncio.sleep(0)  # let the waiter run up to its await
+    assert not waiting.done(), "the wait ended while the holder still held its write"
+
+    release.set()
+    await waiting
+    await holder
+    assert holder not in db_engine._tasks_holding_write and holder not in db_engine._write_end_waiters
+
+
+async def test_waiting_for_a_finished_or_idle_task_returns_at_once(db):
+    async def idle():
+        return None
+
+    finished = asyncio.create_task(idle())
+    await finished
+    await db_engine.wait_for_write_to_end(finished)
+    await db_engine.wait_for_write_to_end(asyncio.current_task())

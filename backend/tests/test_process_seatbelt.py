@@ -428,8 +428,9 @@ def test_unix_sockets_outside_the_view_are_unreachable(workspace):
     # cannot break the test. /private/tmp is outside every launch's view.
     folder = Path(tempfile.mkdtemp(prefix="sb-", dir="/private/tmp"))
     host = folder / "h"
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server = None
     try:
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(host))
         server.listen(1)
         result = _python(workspace, f"""
@@ -444,7 +445,8 @@ def test_unix_sockets_outside_the_view_are_unreachable(workspace):
         assert json.loads(result["stdout"]) in ("ENOENT", "EPERM", "EACCES")
         assert not _pending(server)
     finally:
-        server.close()
+        if server is not None:
+            server.close()
         shutil.rmtree(folder)
 
 

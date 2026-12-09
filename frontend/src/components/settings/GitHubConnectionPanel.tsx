@@ -12,7 +12,7 @@ export const GITHUB_ACTIONS = [
 type Action = typeof GITHUB_ACTIONS[number][0];
 type Connection = { id: string | null; repository: string | null; revision: number;
   mode: string; credential_configured: boolean; active_job_id: string | null;
-  consent: { state: string; expires_at: string | null; actions: Action[]; root_bound: boolean } };
+  consent: { state: string; actions: Action[]; root_bound: boolean } };
 
 export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   ownerPrincipalId?: string | null; ownerSessionId?: string | null;
@@ -23,7 +23,6 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   const [repository, setRepository] = useState("");
   const [key, setKey] = useState("");
   const [actions, setActions] = useState<Action[]>([]);
-  const [duration, setDuration] = useState(900);
   const [acknowledged, setAcknowledged] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -68,7 +67,7 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
         method: stop ? "POST" : "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(stop ? { expected_revision: connection.revision } : {
           repository, vault_key: key, mode: "active", expected_revision: connection.revision,
-          consent: { acknowledged, duration_seconds: duration, actions },
+          consent: { acknowledged, actions },
         }),
       }, controller.signal);
       const { value, available } = await refresh(controller.signal);
@@ -88,7 +87,7 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   return <section className="space-y-3 px-1" aria-label="GitHub connection">
     <p>Allow named GitHub actions for this repository and current login. Every publication still requires its own exact approval.</p>
     <p role="status">{connection ? `${connection.consent.state.replace(/_/g, " ")} · ${connection.repository ?? "No repository"}` : "Loading GitHub connection"}</p>
-    {connection?.consent.expires_at && <p>Expires {new Date(connection.consent.expires_at).toLocaleString()} · {connection.consent.root_bound ? "Current login" : "Different login; consent required"}</p>}
+    {!!connection?.consent.actions.length && <p>{connection.consent.root_bound ? "Current login" : "Different login; consent required"}</p>}
     {!!connection?.consent.actions.length && <p>Allowed: {connection.consent.actions.map(action => GITHUB_ACTIONS.find(item => item[0] === action)?.[1] ?? action).join(", ")}</p>}
     {connection?.active_job_id && <p>A publication holds this connection. Stop remains available; reconcile its uncertain effects before changing scope.</p>}
     <label className="block">Repository <input aria-label="GitHub repository" value={repository} onChange={event => { setRepository(event.target.value); setAcknowledged(false); }} placeholder="owner/repository" /></label>
@@ -99,10 +98,7 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
     <fieldset><legend>Allowed actions</legend>{GITHUB_ACTIONS.map(([value, label]) => <label className="block" key={value}>
       <input type="checkbox" checked={actions.includes(value)} onChange={event => { setActions(old => event.target.checked ? [...old, value] : old.filter(item => item !== value)); setAcknowledged(false); }} /> {label}
     </label>)}</fieldset>
-    <label className="block">Duration <select aria-label="GitHub consent duration" value={duration} onChange={event => { setDuration(Number(event.target.value)); setAcknowledged(false); }}>
-      <option value={300}>5 minutes</option><option value={900}>15 minutes</option><option value={3600}>1 hour</option>
-    </select></label>
-    <label className="block"><input type="checkbox" checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /> I consent to these actions for this repository and current login until expiry.</label>
+    <label className="block"><input type="checkbox" checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /> I consent to these actions for this repository and current login until I stop them or change the connection.</label>
     <button disabled={pending || !connection || !!connection.active_job_id || !ownerSessionId || !acknowledged || !actions.length || !repository || !key} onClick={() => void mutate()}>Save explicit consent</button>
     <button disabled={pending || !connection?.id} onClick={() => void mutate(true)}>Stop GitHub writes</button>
     {error && <p role="alert">{error}</p>}

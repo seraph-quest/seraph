@@ -677,6 +677,12 @@ async def _actual_source_callback_journey(accounting_db, monkeypatch, three_iter
     preview = await repository_source_preview(service.repository_source_service, jobs,
         job_id=root_id, owner=owner)
     review, egress, packet = preview['repository_review'], preview['egress'], preview['source_packet']
+    # The cockpit accepts exactly these keys and shows the server's disclosure (#1195).
+    assert set(egress) == {'runtime_path', 'effective_profile_id', 'effective_upstream', 'provider_plaintext_disclosure',
+        'maximum_input_bytes', 'maximum_output_tokens', 'request_body', 'request_body_digest', 'request_route_digest',
+        'egress_envelope_digest', 'diagnostics_digest', 'diagnostics', 'redaction_version', 'combined_input_bytes',
+        'original_deadline_at', 'remaining_inference_calls', 'remaining_cost_microusd'}
+    assert 'plaintext; attestation is not verified' in egress['provider_plaintext_disclosure']
     request = RepoRepairEgressConsentRequest(expected_job_revision=preview['revision'],
         source_packet_digest=packet['artifact_sha256'],
         expected_source_manifest_digest=packet['source_manifest_sha256'],
@@ -894,16 +900,31 @@ async def _actual_source_callback_journey(accounting_db, monkeypatch, three_iter
         source_owner = service.repository_source_service
         executing = asyncio.create_task(execute_repository_iteration(source_owner, jobs, job_id=root_id,
             owner=owner, request=execution_request, principal=operator.principal))
+        def exec_d_child(pid):
+            # A supervisor child exists only after the parent registered the
+            # producer and committed the command's authorization (the ack the
+            # producer waits for). Once that child has exec'd (its command line
+            # is no longer the supervisor's), the supervisor's Popen has
+            # returned or is returning: Stop now lands beyond the Popen window,
+            # where startup ambiguity would leave the outcome Unknown.
+            from pathlib import Path
+            try:
+                own = Path(f'/proc/{pid}/cmdline').read_bytes()
+                children = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
+            except OSError:
+                return False
+            for child in children:
+                try:
+                    if Path(f'/proc/{child}/cmdline').read_bytes() not in (b'', own):
+                        return True
+                except OSError:
+                    continue
+            return False
         for _ in range(1000):
             marker = source_owner.sandbox._read_job_marker(root_id)
-            if marker and type(marker.get('pid')) is int and marker.get('pid_start_identity'):
-                from pathlib import Path
-                children = Path('/proc/' + str(marker['pid']) + '/task/' + str(marker['pid']) + '/children')
-                if children.exists() and children.read_text().strip():
-                    # Observe a real supervisor-owned child, beyond the parent
-                    # Popen/handshake window. Startup ambiguity remains Unknown.
-                    await asyncio.sleep(0.3)
-                    break
+            if (marker and type(marker.get('pid')) is int and marker.get('pid_start_identity')
+                    and exec_d_child(marker['pid'])):
+                break
             if executing.done():
                 await executing
                 raise AssertionError('Actual process did not reach owned supervisor')

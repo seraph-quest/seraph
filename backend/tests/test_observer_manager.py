@@ -488,6 +488,7 @@ class TestContextManagerRefresh:
     @pytest.mark.asyncio
     async def test_refresh_transition_logs_bundle_trigger(self, async_db):
         mgr = ContextManager()
+        mgr.update_last_interaction()
         mgr._context.user_state = "deep_work"
 
         with patch("src.observer.sources.time_source.gather_time", return_value={
@@ -707,9 +708,110 @@ class TestDataQualityReason:
         assert ctx.data_quality == "stale"
         assert ctx.data_quality_reason == "no_active_sources"
 
+    @pytest.mark.asyncio
+    async def test_only_a_left_out_source_means_no_active_source(self):
+        """Goals left out by design count as if they were not enabled, so nothing was observed."""
+        mgr = ContextManager()
+        with patch("src.observer.manager._active_observer_definitions", return_value=[("goals", "goals")]):
+            ctx = await mgr.refresh()
+        assert (ctx.data_quality, ctx.data_quality_reason, ctx.observer_confidence) == (
+            "stale", "no_active_sources", "degraded")
+
     def test_unscoped_fallback_is_named(self):
         mgr = ContextManager()
         ctx = mgr.get_context(owner_principal_id="operator", owner_session_id="root")
         assert ctx.data_quality == "degraded"
         assert ctx.data_quality_reason == "unscoped_fallback"
         assert ctx.active_goals_summary == ""
+
+
+_OWNER = {"owner_principal_id": "operator", "owner_session_id": "root"}
+
+
+def _set_everything_managed_outside_a_refresh(mgr):
+    """Call every setter; return the value each field must then have for every reader."""
+    mgr.update_approval_mode("high_risk")
+    mgr.update_tool_policy_mode("safe")
+    mgr.update_mcp_policy_mode("disabled")
+    mgr.update_capture_mode("detailed")
+    mgr.update_interruption_mode("focus")
+    mgr.decrement_attention_budget()
+    mgr.update_last_interaction()
+    mgr.update_screen_context("Terminal", "Running tests")
+    mgr.record_native_notification(title="Seraph alert", outcome="queued")
+    return {
+        "approval_mode": "high_risk", "tool_policy_mode": "safe", "mcp_policy_mode": "disabled",
+        "capture_mode": "detailed", "interruption_mode": "focus", "active_window": "Terminal",
+        "screen_context": "Running tests", "last_native_notification_title": "Seraph alert",
+        "last_native_notification_outcome": "queued",
+        **{name: getattr(mgr._context, name) for name in (
+            "attention_budget_remaining", "attention_budget_last_reset", "last_interaction", "last_daemon_post",
+            "last_native_notification_at")},
+    }
+
+
+def _managed(ctx, expected):
+    return {name: getattr(ctx, name) for name in expected}
+
+
+def _loose_manager():
+    mgr = ContextManager()
+    mgr.update_approval_mode("off")
+    mgr.update_interruption_mode("active")
+    return mgr
+
+
+class TestOneSourceForFieldsManagedOutsideARefresh:
+    """A mode change reaches the shared context and every scope at once, whatever refresh is running."""
+
+    @pytest.mark.asyncio
+    async def test_every_existing_context_follows_a_change(self):
+        mgr = _loose_manager()
+        with patch("src.observer.manager._active_observer_definitions", return_value=[]):
+            await mgr.refresh(**_OWNER)
+            expected = _set_everything_managed_outside_a_refresh(mgr)
+            assert expected["last_daemon_post"] and expected["last_interaction"]
+            assert _managed(mgr.get_context(), expected) == expected
+            assert _managed(mgr.get_context(**_OWNER), expected) == expected
+            assert mgr.is_daemon_connected(**_OWNER)
+            # Neither a scoped nor a shared refresh brings an old value back.
+            assert _managed(await mgr.refresh(**_OWNER), expected) == expected
+            assert _managed(await mgr.refresh(), expected) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", [{}, _OWNER], ids=["shared", "owner"])
+    @pytest.mark.parametrize("paused_in", ["source", "transition_episodes", "audit"])
+    async def test_a_running_refresh_never_writes_an_old_value_back(self, scope, paused_in):
+        mgr = _loose_manager()
+        paused, resume = asyncio.Event(), asyncio.Event()
+
+        def step(name, result):
+            async def run(**_kwargs):
+                if name == paused_in:
+                    paused.set()
+                    await resume.wait()
+                return result
+            return run
+
+        with patch("src.observer.manager._active_observer_definitions", return_value=[("time", "time")]), \
+             patch.dict("src.observer.manager._OBSERVER_SOURCE_RUNNERS", {"time": step("source", {})}), \
+             patch("src.memory.observer_episodes.record_observer_transition_episodes",
+                   step("transition_episodes", 0)), \
+             patch("src.observer.manager.log_background_task_event", step("audit", True)):
+            refresh = asyncio.create_task(mgr.refresh(**scope))
+            await paused.wait()
+            expected = _set_everything_managed_outside_a_refresh(mgr)
+            resume.set()
+            assert _managed(await refresh, expected) == expected
+        assert _managed(mgr.get_context(), expected) == expected
+        assert _managed(mgr.get_context(**scope), expected) == expected
+
+    @pytest.mark.asyncio
+    async def test_the_daily_budget_reset_is_shared_too(self):
+        """One budget: a scoped refresh that resets it resets it for delivery, which reads the shared context."""
+        mgr = ContextManager()
+        mgr._context.attention_budget_remaining = 0
+        with patch("src.observer.manager._active_observer_definitions", return_value=[]), \
+             patch.object(mgr, "_maybe_reset_budget", return_value=(5, datetime(2026, 1, 2, tzinfo=timezone.utc))):
+            ctx = await mgr.refresh(**_OWNER)
+        assert ctx.attention_budget_remaining == mgr.get_context().attention_budget_remaining == 5

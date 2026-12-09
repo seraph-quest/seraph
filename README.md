@@ -50,20 +50,26 @@ Inbox, follow progress on the Work board, and help Seraph learn what helps you.
 
 Available workflows depend on permissions, configuration, and host support.
 See [Development Status](docs/implementation/STATUS.md) for exact limits and
-[v2026.12.1 release notes](docs/implementation/28-release-2026-12-01.md) for the
-latest plugin capability seams, cockpit ease-of-use work and upgrade notes.
+[v2026.12.2 release notes](docs/implementation/29-release-2026-12-09.md) for the
+managed Node start, the native host install, sandboxed agent commands and
+upgrade notes.
 
 ## Quick Start
 
 **Python 3.12 · [uv](https://docs.astral.sh/uv/) · Node.js 24 · npm**
 
 The core runs on a CPU host. No GPU or local model server is required.
+Running a model slot on your own OpenAI-compatible server is an optional
+choice under [ADR-040](docs/implementation/decisions/040-operator-own-model-server.md)
+(Planned; see Development Status), never a prerequisite.
 
 For a fresh development checkout:
 
 ```bash
 git clone https://github.com/seraph-quest/seraph.git
 cd seraph
+# Linux: use an installed Python 3.12, not one that uv downloads (skip on macOS)
+uv venv --python-preference only-system --python 3.12 backend/.venv
 uv sync --project backend --locked --group dev
 npm ci --prefix frontend
 npm ci --prefix runtime/cordis --ignore-scripts
@@ -71,6 +77,12 @@ cp env.dev.example .env.dev
 ./manage.sh -e dev local up
 ./manage.sh -e dev local status
 ```
+
+The `uv venv` line matters on Linux: some Python builds that uv downloads lack
+functions the agent-command sandbox needs, and agent commands are then blocked
+(`python_build_unsupported`). It uses your system Python 3.12, or a python.org
+release built on this machine. To repair an existing install, stop Seraph,
+delete `backend/.venv`, then run the `uv venv` and `uv sync` lines again.
 
 Open the **[cockpit](http://127.0.0.1:3001)** or
 [API documentation](http://127.0.0.1:8004/docs). The core starts without a provider
@@ -83,18 +95,26 @@ diagnostics** on the same tab.
 **Upgrade note:** chat now runs on the Cordis agent loop by default, so chat
 requires the Cordis runtime (Docker images and `./manage.sh -e dev local up`
 already build it). On the first start after upgrading, Seraph moves chat to the
-Cordis loop once; if the runtime is missing, chat shows as blocked with the exact
-fix instead of falling back. Settings → Diagnostics → Runtime host can roll
+Cordis loop once. If the runtime is missing, Seraph starts management-only
+(sign-in, status, settings and the vault) and shows the exact fix instead of
+falling back. Settings → Diagnostics → Runtime host can roll
 chat back to
-the legacy loop (and cut it over again); a rollback is never undone by a restart.
+the legacy loop (and cut it over again); a rollback is never undone by a restart,
+but the legacy loop does not run in a management-only start either.
 
 Goal discovery (programme research) runs through the reviewed Cordis host. It
 needs Node 22.12+ or 24.x (npm 11.8.0, bundled with Node 24.13.1): put it on PATH
 or set `CORDIS_NODE_PATH` in `.env.dev`. After the `npm ci` above, `local up`
 builds `runtime/cordis` when needed (it never installs dependencies) and the
-backend starts the host. Without it, core startup continues and
-discovery shows as blocked with the exact fix in Settings and the discovery
-panel; `./manage.sh -e dev cordis build` repeats the build.
+backend starts the host. Without it, Seraph starts
+management-only: chat, scheduled work, channels and discovery are off, and the
+launcher and the cockpit show the exact fix;
+`./manage.sh -e dev cordis build` repeats the build.
+
+Agent commands (`run_command`, `start_process`) need this host install with
+[bubblewrap](https://github.com/containers/bubblewrap) on Linux. On macOS and
+in Docker they are blocked with a typed reason (`process_isolation_unavailable`;
+[ADR-038](docs/implementation/decisions/038-agent-process-sandbox.md)).
 
 Use `./manage.sh -e dev local run` for a foreground session, particularly in
 managed development shells. Stop with `./manage.sh -e dev local down`.
@@ -107,7 +127,9 @@ Local-first means Seraph owns your canonical goals, memory, jobs, artifacts,
 and history. It does not mean inference is offline. Ordinary text, vision,
 and embedding use NEAR TEE-hosted models (per NEAR's catalog, not verified by
 Seraph) under ADR-035; NEAR receives requests in plaintext and OpenRouter is
-retired. The optional NEAR HTTPS text
+retired. ADR-040 (Planned) adds a per-slot choice of your own
+OpenAI-compatible server instead of NEAR; it is off by default and never a
+fallback. The optional NEAR HTTPS text
 capability is disabled by default, requires separate setup and consent, and
 sends provider-readable plaintext.
 
@@ -115,6 +137,14 @@ The managed launcher owns environment loading and process lifecycle.
 This quick start is for local development; see the
 [Current App Guide](docs/implementation/12-current-app-guide.md) for
 authentication, optional adapters, recovery, and production requirements.
+
+For production, the recommended install is the native host
+(`./manage.sh -e prod host build`, then `./manage.sh -e prod host up`): the
+backend runs on loopback behind your own HTTPS ingress on the same host,
+serves the built cockpit, and runs agent commands in the bubblewrap sandbox
+on Linux. Docker (`./manage.sh -e prod up -d`) stays supported without agent
+commands until #1135. See
+[Native host production](docs/implementation/12-current-app-guide.md#native-host-production-1138).
 
 </details>
 

@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { apiFetch } from "../../lib/api";
 import type { WorkBoardTask } from "../../types";
@@ -81,4 +82,32 @@ it("drops reviewed stale CAS after a rejected action without auto-retry", async 
   fireEvent.click(screen.getByRole("button", { name: "Reject method" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Inspect again");
   expect(apiFetch).toHaveBeenCalledTimes(2);
+});
+it("keeps an inspection clicked after the review mounts but before its passive effects run (#1246)", async () => {
+  // A parent update outside act (a resolved request, as when a lesson
+  // candidate arrives) commits the review, and React runs its passive effects
+  // in a later task. A click in between, here from the MutationObserver
+  // microtask that sees the committed button, must not be discarded by the
+  // mount's effects.
+  vi.mocked(apiFetch).mockResolvedValueOnce(response(data));
+  let show!: () => void;
+  function Host() {
+    const [on, setOn] = useState(false); show = () => setOn(true);
+    return on ? <TaskMethodReview task={task} proposalId="proposal" owned /> : null;
+  }
+  const view = render(<Host />);
+  const clicked = new Promise<void>(resolve => {
+    const observer = new MutationObserver(() => {
+      const button = view.container.querySelector("button");
+      if (!button) return;
+      observer.disconnect(); button.click(); resolve();
+    });
+    observer.observe(view.container, { childList: true, subtree: true });
+  });
+  const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  environment.IS_REACT_ACT_ENVIRONMENT = false;
+  try { show(); await clicked; } finally { environment.IS_REACT_ACT_ENVIRONMENT = true; }
+  expect(apiFetch).toHaveBeenCalledTimes(1);
+  await screen.findByRole("region", { name: "Canonical method source provenance" });
+  expect(screen.getByRole("button", { name: "Inspect canonical method and scope" })).toBeEnabled();
 });

@@ -252,6 +252,10 @@ class ProjectSourceService:
                 "mode": row.mode if row else None, "limitations": connection_limitations(row)}
 
     async def sync(self, *, owner_principal_id: str, owner_session_id: str, scope: ProjectSourceScope) -> dict[str, Any]:
+        # #1335: a sync admits no durable work before its reads; the GitHub seam
+        # decides here, before the first GitHub read and before any snapshot.
+        from src.runtime_plugins.github_seam import require
+        require()
         row = await self._connection(owner_principal_id)
         if row is None or row.id != scope.connection_id:
             raise ProjectSourceError("project_source_connection_missing", status_code=409)
@@ -437,6 +441,11 @@ class ProjectSourceService:
         from src.extensions.github_followthrough import ACTION_CREATE_COMMENT, PrepareRequest as GitHubPrepareRequest
         if kind not in {"blocker", "review_request"}:
             raise ProjectSourceError("project_response_kind_invalid", status_code=422)
+        # #1335: the GitHub re-read below (``adapter.read_project_item``) is new
+        # GitHub work before the publication's own admission (inside ``prepare``);
+        # the seam decides before it, and before any stored-snapshot read.
+        from src.runtime_plugins.github_seam import require
+        require()
         item = await self.snapshot_item(owner_principal_id=owner_principal_id, source_ref=source_ref)
         packet = await self._watch_packet(owner_principal_id=owner_principal_id, owner_session_id=owner_session_id,
             source_ref=source_ref, packet_id=packet_id)
@@ -549,7 +558,8 @@ def _service() -> ProjectSourceService:
 
 
 def _http(exc: GitHubFollowthroughError) -> HTTPException:
-    return HTTPException(status_code=exc.status_code, detail={"code": exc.code})
+    from src.extensions.github_followthrough import _raise_http
+    return _raise_http(exc)
 
 
 @project_source_router.get("")

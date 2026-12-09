@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -373,6 +374,10 @@ def test_managed_cli_backup_restore_is_redacted_and_staged(tmp_path):
     environment = os.environ.copy()
     environment.update(_env(root))
     environment["PYTHONPATH"] = str(ROOT / "backend")
+    # #1141: a live daemon status file and a crash-left settings temp neither
+    # block the backup nor make it unrestorable.
+    (root / "daemon-status.json").write_text("{}", encoding="utf-8")
+    (root / "background-inference-settings.tmp").write_text("{}", encoding="utf-8")
 
     backup = subprocess.run(
         [sys.executable, str(CLI), "--base-dir", str(tmp_path), "backup", "--archive", "roundtrip.zip"],
@@ -467,6 +472,328 @@ def test_managed_backup_rejects_missing_required_canonical_path(tmp_path):
     assert blocked.returncode == 78
     assert json.loads(blocked.stdout)["reason_code"] == "workspace_state_invalid"
     assert not workspace_backup_dir_for(root).exists()
+
+
+FIRST_USE_PATHS = ("plans", "reports", "notes", "extensions-state.json", "starter-packs.json",
+                   "model-fabric-settings.json", "screen-analysis-settings.json")
+
+
+def _lifecycle_cli(root: Path, *arguments: str) -> subprocess.CompletedProcess:
+    environment = {**os.environ, **_env(root), "PYTHONPATH": str(ROOT / "backend")}
+    return subprocess.run([sys.executable, str(CLI), "--base-dir", str(root.parent), *arguments],
+                          env=environment, cwd=ROOT, capture_output=True, text=True, check=False)
+
+
+def test_a_new_install_can_back_up_restore_and_roll_back_before_first_use_files_exist(tmp_path):
+    """#1138: a started install has none of these until first use; its backup was refused."""
+    root = _workspace(tmp_path)
+    for name in FIRST_USE_PATHS:
+        path = root / name
+        path.rmdir() if path.is_dir() else path.unlink()
+    backup = _lifecycle_cli(root, "backup", "--archive", "new.zip")
+    assert backup.returncode == 0, backup.stdout
+    # Used since: the restore returns the state of the backup, the rollback the later one.
+    (root / "notes").mkdir()
+    (root / "notes" / "later.md").write_text("later\n", encoding="utf-8")
+    (root / "soul.md").write_text("changed\n", encoding="utf-8")
+    restore = _lifecycle_cli(root, "restore", "--archive", "new.zip", "--confirm")
+    assert restore.returncode == 0, restore.stdout
+    assert (root / "soul.md").read_text(encoding="utf-8") == "canonical\n" and not (root / "notes").exists()
+    rollback = _lifecycle_cli(root, "rollback", "--restore-id", json.loads(restore.stdout)["restore_id"], "--confirm")
+    assert rollback.returncode == 0, rollback.stdout
+    assert (root / "notes" / "later.md").read_text(encoding="utf-8") == "later\n"
+    assert (root / "soul.md").read_text(encoding="utf-8") == "changed\n"
+
+
+_KILLED_WRITER = """
+import os, sqlite3, sys
+database = sqlite3.connect(sys.argv[1])
+database.execute("PRAGMA journal_mode=WAL")
+database.execute("PRAGMA wal_autocheckpoint=0")
+database.execute("UPDATE records SET value = 'written-before-the-kill'")
+database.commit()
+os._exit(9)
+"""
+
+
+def _stored_value(root: Path) -> str:
+    with closing(sqlite3.connect(root / "seraph.db")) as database:
+        return database.execute("SELECT value FROM records").fetchone()[0]
+
+
+def test_a_backup_after_a_killed_backend_holds_its_last_writes(tmp_path):
+    """#1138: they are only in the write-ahead log, which no archive contains."""
+    root = _workspace(tmp_path)
+    assert subprocess.run([sys.executable, "-c", _KILLED_WRITER, str(root / "seraph.db")], check=False).returncode == 9
+    assert (root / "seraph.db-wal").stat().st_size > 0
+    # The second backup meets the sidecars the first one's read left behind.
+    for name in ("killed.zip", "again.zip"):
+        created = _lifecycle_cli(root, "backup", "--archive", name)
+        assert created.returncode == 0, created.stdout
+    for name in ("killed.zip", "again.zip"):
+        with closing(sqlite3.connect(root / "seraph.db")) as database:
+            database.execute("UPDATE records SET value = 'later'")
+            database.commit()
+        restored = _lifecycle_cli(root, "restore", "--archive", name, "--confirm")
+        assert restored.returncode == 0, restored.stdout
+        assert _stored_value(root) == "written-before-the-kill"
+
+
+@pytest.mark.parametrize("writing", [False, True])
+def test_a_backup_beside_another_database_connection(tmp_path, writing):
+    """An idle one leaves an empty log, which restores; an open transaction refuses the backup."""
+    root = _workspace(tmp_path)
+    with closing(sqlite3.connect(root / "seraph.db", isolation_level=None, timeout=0)) as other:
+        other.execute("PRAGMA journal_mode=WAL")
+        other.execute("UPDATE records SET value = 'committed'")
+        if writing:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE records SET value = 'uncommitted'")
+        created = _lifecycle_cli(root, "backup", "--archive", "beside.zip")
+        if writing:
+            other.execute("ROLLBACK")
+    if writing:
+        assert created.returncode == 78 and "database open" in json.loads(created.stdout)["detail"]
+        assert not (workspace_backup_dir_for(root) / "beside.zip").exists()
+        return
+    assert created.returncode == 0, created.stdout
+    restored = _lifecycle_cli(root, "restore", "--archive", "beside.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    assert _stored_value(root) == "committed"
+
+
+def test_model_settings_are_required_once_inference_was_set_up(tmp_path):
+    """A backup without them could not be restored, so it is refused; a new install's is not."""
+    from src.workspace.production import write_lifecycle_receipt
+
+    root = _workspace(tmp_path)
+    (root / "model-fabric-settings.json").unlink()
+    created = _lifecycle_cli(root, "backup", "--archive", "before.zip")
+    assert created.returncode == 0, created.stdout
+    assert "model-fabric-settings.json" in json.loads(created.stdout)["absent_optional_paths"]
+    workspace = resolve_production_workspace(_env(root), base_dir=tmp_path)
+    receipt = read_lifecycle_receipt(workspace) or {}
+    write_lifecycle_receipt(workspace, {**receipt, "provider_policy": {"revision": 1}})
+    refused = _lifecycle_cli(root, "backup", "--archive", "after.zip")
+    assert refused.returncode == 78 and "Nothing was archived" in json.loads(refused.stdout)["detail"], refused.stdout
+
+
+def _insert(database: sqlite3.Connection, table: str, **given) -> dict:
+    """A row of the real schema: the given values, and a filler for what else is required."""
+    row = {}
+    for _, name, kind, required, _, _ in database.execute(f"PRAGMA table_info({table})"):
+        filler = (0 if "INT" in kind or "BOOL" in kind else "2026-12-01T00:00:00" if "DATE" in kind
+                  else "{}" if name.endswith("_json") else f"{name}-x")
+        row[name] = given.get(name, filler if required else None)
+    database.execute(f"INSERT OR REPLACE INTO {table} ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                     tuple(row.values()))
+    return row
+
+
+def _real_schema(root: Path) -> None:
+    import sqlalchemy
+    import sqlmodel
+    import src.db.models  # noqa: F401 - registers the tables
+
+    engine = sqlalchemy.create_engine(f"sqlite:///{root / 'seraph.db'}")
+    sqlmodel.SQLModel.metadata.create_all(engine)
+    engine.dispose()
+
+
+def _record_inference(root: Path, operations: int) -> None:
+    """The ledger after that many settled requests, sealed and witnessed like the runtime does."""
+    from src.workspace import accounting_witness as codec
+    from src.workspace.production import write_lifecycle_receipt
+
+    with closing(sqlite3.connect(root / "seraph.db")) as database:
+        database.row_factory = sqlite3.Row
+        for index in range(operations):
+            if database.execute("SELECT 1 FROM workflow_run_states WHERE id = ?", (f"j{index}",)).fetchone():
+                continue
+            _insert(database, "workflow_run_states", id=f"j{index}", run_identity=f"job-{index}", run_fingerprint=f"f{index}",
+                    revision=1, fencing_token=1, status="succeeded")
+            row = _insert(database, "inference_cost_reservations", operation_id=f"op-{index}", deployment_id="deployment",
+                          job_id=f"job-{index}", owner_id="owner", period_id="2026-12", state="settled", sequence=index,
+                          actual_cost_microusd=5, bound_microusd=9, evidence_json="[]", revision=1)
+            database.execute("UPDATE inference_cost_reservations SET ledger_row_digest = ? WHERE operation_id = ?",
+                             (codec.row_digest(row), row["operation_id"]))
+        rows = [dict(row) for row in database.execute("SELECT * FROM inference_cost_reservations")]
+        sealed = dict(id="account", deployment_id="deployment", revision=operations, settings_history_json="[]",
+                      ledger_digest="v2:", ledger_totals_json=json.dumps(codec.ledger_totals(rows)))
+        account = _insert(database, "inference_accounting_owners", **sealed)
+        account = _insert(database, "inference_accounting_owners",
+                          **{**sealed, "ledger_digest": codec.ledger_digest(account, rows)})
+        database.commit()
+    workspace = ProductionWorkspace(host_root=root, lifecycle_path=root.parent / "docker-data/prod/workspace-lifecycle")
+    write_lifecycle_receipt(workspace, {**read_lifecycle_receipt(workspace), "inference_accounting": codec.witness(account)})
+
+
+_OLDER_LEDGERS = {
+    "current": (),
+    "before-v2": ("DROP INDEX ix_inference_cost_reservations_row_digest",
+                  "ALTER TABLE inference_cost_reservations DROP COLUMN ledger_row_digest",
+                  "ALTER TABLE inference_accounting_owners DROP COLUMN ledger_totals_json"),
+    "none": ("DROP TABLE inference_cost_reservations", "DROP TABLE inference_accounting_owners"),
+}
+
+
+@pytest.mark.parametrize("archived", list(_OLDER_LEDGERS))
+def test_a_backup_restores_and_rolls_back_after_more_inference(tmp_path, archived):
+    """#1138: the restore keeps the newer ledger, and that difference refused it."""
+    root = _workspace(tmp_path)
+    _real_schema(root)
+    assert _lifecycle_cli(root, "identity").returncode == 0
+    _record_inference(root, 1)
+    current = (root / "seraph.db").read_bytes()
+    with closing(sqlite3.connect(root / "seraph.db")) as database:
+        for statement in _OLDER_LEDGERS[archived]:
+            database.execute(statement)
+        database.commit()
+    created = _lifecycle_cli(root, "backup", "--archive", "used.zip")
+    assert created.returncode == 0, created.stdout
+    (root / "seraph.db").write_bytes(current)
+    _record_inference(root, 3)
+    with closing(sqlite3.connect(root / "seraph.db")) as database:
+        database.execute("UPDATE records SET value = 'later'")
+        database.commit()
+
+    def operations() -> list[tuple]:
+        with closing(sqlite3.connect(root / "seraph.db")) as database:
+            return database.execute("SELECT operation_id, job_id FROM inference_cost_reservations "
+                                    "JOIN workflow_run_states ON run_identity = job_id ORDER BY 1").fetchall()
+
+    restored = _lifecycle_cli(root, "restore", "--archive", "used.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    assert _stored_value(root) == "database-value"
+    assert operations() == [(f"op-{index}", f"job-{index}") for index in range(3)]
+    _record_inference(root, 4)
+    rolled_back = _lifecycle_cli(root, "rollback", "--restore-id", json.loads(restored.stdout)["restore_id"], "--confirm")
+    assert rolled_back.returncode == 0, rolled_back.stdout
+    assert _stored_value(root) == "later" and len(operations()) == 4
+    assert _lifecycle_cli(root, "backup").returncode == 0
+
+
+@pytest.mark.parametrize(("statement", "message"), [
+    ("INSERT INTO records VALUES ('r2', 'added')", "row_count mismatch: records"),
+    ("DELETE FROM records", "row_count mismatch: records"),
+    ("DELETE FROM workflow_run_states", "row_count mismatch: workflow_run_states"),
+    ("DELETE FROM inference_cost_reservations", "row_count mismatch: inference_cost_reservations"),
+    ("ALTER TABLE records ADD COLUMN extra TEXT", "schema_fingerprint mismatch: records"),
+    ("ALTER TABLE workflow_run_states ADD COLUMN extra TEXT", "schema_fingerprint mismatch: workflow_run_states"),
+    ("CREATE TABLE other (id TEXT)", "table_count mismatch"),
+    ("DROP TABLE records", "table_count mismatch"),
+    ("CREATE VIEW other AS SELECT 1", "schema_object_count mismatch"),
+])
+def test_reconciliation_may_change_nothing_but_the_ledger_and_its_jobs(tmp_path, statement, message):
+    from src.workspace import reconcile_production_restore, restore_workspace
+
+    root = _workspace(tmp_path)
+    _real_schema(root)
+    assert _lifecycle_cli(root, "identity").returncode == 0
+    _record_inference(root, 1)
+    created = _lifecycle_cli(root, "backup", "--archive", "used.zip")
+    assert created.returncode == 0, created.stdout
+
+    def reconcile(*, stage, **arguments):
+        receipt = reconcile_production_restore(stage=stage, **arguments)
+        with closing(sqlite3.connect(stage / "seraph.db")) as database:
+            database.execute(statement)
+            database.commit()
+        return receipt
+
+    workspace = resolve_production_workspace(_env(root), base_dir=tmp_path)
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in {**_env(root), "SERAPH_WORKSPACE_LIFECYCLE_PATH": str(workspace.lifecycle_directory)}.items():
+            patch.setenv(name, value)
+        with maintenance_fence(workspace), pytest.raises(WorkspaceLifecycleError, match=message):
+            restore_workspace(root, Path(json.loads(created.stdout)["archive_path"]), confirm=True,
+                              registry=canonical_workspace_registry(root), reconcile_restore=reconcile)
+    assert _stored_value(root) == "database-value"
+
+
+def test_more_rows_than_archive_members_do_not_block_a_restore(tmp_path):
+    """#1138: sessions and authority rows were counted against the limit for files in an archive."""
+    from src.workspace.lifecycle import MAX_ARCHIVE_MEMBERS
+
+    root = _workspace(tmp_path)
+    with closing(sqlite3.connect(root / "seraph.db")) as database:
+        database.execute("CREATE TABLE operator_sessions (id TEXT PRIMARY KEY, revoked_at TEXT)")
+        database.executemany("INSERT INTO operator_sessions VALUES (?, NULL)",
+                             ((str(index),) for index in range(MAX_ARCHIVE_MEMBERS + 1)))
+        database.commit()
+    created = _lifecycle_cli(root, "backup", "--archive", "many.zip")
+    assert created.returncode == 0, created.stdout
+    restored = _lifecycle_cli(root, "restore", "--archive", "many.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    assert _lifecycle_cli(root, "status").returncode == 0
+
+
+def test_settings_that_were_only_revoked_restore_again(tmp_path, monkeypatch, capsys):
+    """An abandoned restore can leave revoked settings without any provider setup."""
+    cli, arguments = _prepared(tmp_path, monkeypatch, capsys, "restore")
+    settings = cli.root / "model-fabric-settings.json"
+    settings.unlink()
+    cut = 1
+    while not settings.exists():
+        assert cli.run(*arguments, cut_after=cut) is None
+        assert cli.run("identity")["exit"] == 0
+        cut += 1
+    revoked = json.loads(settings.read_text())
+    assert revoked["egress_revoked"] is True and "near_tee" not in revoked
+    assert cli.run("backup", "--archive", "revoked.zip")["exit"] == 0
+    restored = cli.run("restore", "--archive", "revoked.zip", "--confirm")
+    assert restored["exit"] == 0, restored
+    assert json.loads(settings.read_text())["egress_revoked"] is True
+
+
+def test_lock_files_and_files_left_by_a_crashed_write_block_neither_a_backup_nor_the_next_write(tmp_path, monkeypatch):
+    from config.settings import settings
+    from src.browser.task_lane import BrowserTaskLane
+    from src.extensions.state import load_extension_state_payload, save_extension_state_payload
+    from src.workflows.repair_capacity import RepoRepairCapacityLane
+
+    root = _workspace(tmp_path)
+    monkeypatch.setattr(settings, "workspace_dir", str(root))
+    for name in ("extensions-state.json", ".seraph-workspace-maintenance.lock"):
+        for pid in (4242, os.getpid()):
+            (root / f".{name}.{pid}.tmp").write_text("torn", encoding="utf-8")
+    save_extension_state_payload({"extensions": {"example": {"enabled": True}}})
+    # The lock files the first browser task and repository repair leave behind.
+    BrowserTaskLane(root).acquire().release()
+    RepoRepairCapacityLane(root).acquire().release()
+    assert {"extensions-state.json.lock", ".browser-task-lane.lock", ".repo-repair-execution.lock"} <= set(os.listdir(root))
+    assert load_extension_state_payload()["extensions"] == {"example": {"enabled": True}}
+    assert not (root / f".extensions-state.json.{os.getpid()}.tmp").exists()
+    created = _lifecycle_cli(root, "backup", "--archive", "left.zip")
+    assert created.returncode == 0, created.stdout
+    restored = _lifecycle_cli(root, "restore", "--archive", "left.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    assert not list(root.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize(("path", "required", "accepted"), [
+    ("notes", True, True), ("starter-packs.json", True, True),  # as every archive made before #1138 records them
+    ("soul.md", False, False), (".vault-key", False, False)])
+def test_archives_made_before_first_use_paths_were_optional_still_restore(tmp_path, path, required, accepted):
+    from tests.test_workspace_lifecycle import _rewrite_archive_manifest
+
+    root = _workspace(tmp_path)
+    (root / "notes" / "kept.md").write_text("kept\n", encoding="utf-8")
+    created = _lifecycle_cli(root, "backup", "--archive", "current.zip")
+    assert created.returncode == 0, created.stdout
+    archive = Path(json.loads(created.stdout)["archive_path"])
+
+    def record(manifest):
+        for entries in (manifest["workspace_manifest"]["entries"], manifest["archive_entries"]):
+            for entry in entries:
+                if entry["logical_path"] == path or entry["logical_path"].startswith(path + "/"):
+                    entry["required"] = required
+
+    _rewrite_archive_manifest(archive, archive.with_name("older.zip"), record)
+    (root / "notes" / "kept.md").write_text("changed\n", encoding="utf-8")
+    restore = _lifecycle_cli(root, "restore", "--archive", "older.zip", "--confirm")
+    assert (restore.returncode == 0) is accepted, restore.stdout
+    assert (root / "notes" / "kept.md").read_text(encoding="utf-8") == ("kept\n" if accepted else "changed\n")
 
 
 def test_rollback_reconciliation_preserves_existing_safety_row(tmp_path, monkeypatch):
@@ -701,35 +1028,538 @@ def test_managed_restore_invalidates_authority_sessions_and_optional_tokens(tmp_
     assert not (root / "google_calendar_token.json").exists()
 
 
-def test_managed_restore_blocks_when_a_stored_derived_index_needs_rebuild(tmp_path):
-    root = _workspace(tmp_path)
-    (root / "lance").mkdir()
-    (root / "lance" / "index.bin").write_bytes(b"derived-index")
-    environment = os.environ.copy()
-    environment.update(_env(root))
-    environment["PYTHONPATH"] = str(ROOT / "backend")
-    backup = subprocess.run(
-        [sys.executable, str(CLI), "--base-dir", str(tmp_path), "backup", "--archive", "derived.zip"],
-        env=environment,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert backup.returncode == 0, backup.stderr
-    archive = json.loads(backup.stdout)["archive_path"]
-    restore = subprocess.run(
-        [sys.executable, str(CLI), "--base-dir", str(tmp_path), "restore", "--archive", archive, "--confirm"],
-        env=environment,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert restore.returncode == 78
-    assert json.loads(restore.stdout)["reason_code"] == "production_workspace_reconciliation_required"
-    assert (root / "lance" / "index.bin").read_bytes() == b"derived-index"
+def _used_install(tmp_path: Path) -> Path:
+    """A workspace with a real memory index, its state files and an extension rollback copy."""
+    import lancedb
 
+    root = _workspace(tmp_path)
+    lancedb.connect(str(root / "lance")).create_table("memories__test", data=[{"id": "m1", "vector": [0.0, 1.0]}])
+    for name in ("near-tee-embedding-index.json", ".near-tee-embedding-index.json.lock",
+                 ".near-tee-embedding-index.json.active", ".near-tee-embedding-index.json.4242.tmp"):
+        (root / name).write_text("{}", encoding="utf-8")
+    copy = root / ".seraph-extension-snapshots" / "example" / "example-1"
+    copy.mkdir(parents=True)
+    (copy / "manifest.yaml").write_text("id: example\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_an_install_with_a_memory_index_restores_without_it_and_rolls_back_with_it(tmp_path, monkeypatch, older):
+    """#1138: its backup or its restore was refused. The index is derived: recall is lexical until a re-index."""
+    import lancedb
+
+    root = _used_install(tmp_path)
+    if older:
+        # Archives from before this change also list the files below those directories.
+        monkeypatch.setattr("src.workspace.state_registry.REBUILT_DIRECTORIES", ())
+        workspace = resolve_production_workspace(_env(root), base_dir=tmp_path)
+        with maintenance_fence(workspace):
+            backup_workspace(root, registry=canonical_workspace_registry(root), archive_path=workspace.backup_root / "used.zip")
+    else:
+        created = _lifecycle_cli(root, "backup", "--archive", "used.zip")
+        assert created.returncode == 0, created.stdout
+    restored = _lifecycle_cli(root, "restore", "--archive", "used.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    receipt = json.loads(restored.stdout)
+    assert (receipt["stage_receipt"]["restore_reconciliation"]["derived_rebuild"]["stored_derived_files"] > 1) is older
+    assert _stored_value(root) == "database-value"
+    # Not even an empty table directory: that would look like a damaged index.
+    assert list((root / "lance").iterdir()) == list((root / ".seraph-extension-snapshots").iterdir()) == []
+    assert not list(root.glob("*near-tee-embedding-index*"))
+    database = lancedb.connect(str(root / "lance"))
+    assert database.create_table("memories__test", data=[{"id": "m2", "vector": [0.0, 1.0]}]).count_rows() == 1
+    rolled_back = _lifecycle_cli(root, "rollback", "--restore-id", receipt["restore_id"], "--confirm")
+    assert rolled_back.returncode == 0, rolled_back.stdout
+    assert lancedb.connect(str(root / "lance")).open_table("memories__test").to_arrow()["id"].to_pylist() == ["m1"]
+    assert (root / "near-tee-embedding-index.json").is_file()
+
+
+# Ends like a power cut right after the Nth rename of a workspace directory (0: before the journal).
+_CRASHING_CLI = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import workspace_cli
+from src.workspace import lifecycle
+remaining, replace = int(sys.argv[2]), lifecycle._replace_root
+def crash(*args, **kwargs):
+    global remaining
+    replace(*args, **kwargs)
+    remaining -= 1
+    if remaining == 0:
+        os._exit(9)
+lifecycle._replace_root = crash
+if remaining == 0:
+    lifecycle._write_journal = lambda *args, **kwargs: os._exit(9)
+raise SystemExit(workspace_cli.main(sys.argv[3:]))
+"""
+
+
+def _crash_cli(root: Path, renames: int, *arguments: str) -> None:
+    result = subprocess.run([sys.executable, "-c", _CRASHING_CLI, str(ROOT / "backend"), str(renames),
+                             "--base-dir", str(root.parent), *arguments],
+                            env={**os.environ, **_env(root)}, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert result.returncode == 9, result
+
+
+def test_restores_can_follow_each_other_and_keep_every_backup(tmp_path):
+    """#1138: the third one was refused, and older archives were deleted."""
+    root = _workspace(tmp_path)
+    archives = []
+    for number in range(5):
+        (root / "soul.md").write_text(f"{number}\n", encoding="utf-8")
+        archives.append(Path(json.loads(_lifecycle_cli(root, "backup").stdout)["archive_path"]))
+    restored = []
+    for number, archive in enumerate(archives):
+        result = _lifecycle_cli(root, "restore", "--archive", str(archive), "--confirm")
+        assert result.returncode == 0, result.stdout
+        restored.append(json.loads(result.stdout)["restore_id"])
+        assert (root / "soul.md").read_text() == f"{number}\n"
+        assert json.loads(_lifecycle_cli(root, "recover", "--confirm").stdout)["status"] == "clean"
+    assert all(archive.is_file() for archive in archives)
+    for number, restore_id in ((3, restored[4]), (2, restored[3])):
+        result = _lifecycle_cli(root, "rollback", "--restore-id", restore_id, "--confirm")
+        assert result.returncode == 0, result.stdout
+        assert (root / "soul.md").read_text() == f"{number}\n"
+
+
+@pytest.mark.parametrize("command", ["restore", "recover"])
+def test_a_restore_killed_while_unpacking_blocks_nothing(tmp_path, command):
+    root = _workspace(tmp_path)
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    (root / "soul.md").write_text("later\n", encoding="utf-8")
+    arguments = ["restore", "--archive", "a.zip", "--confirm"]
+    _crash_cli(root, 0, *arguments)
+    staging = root.with_name(root.name + ".restore-staging")
+    assert any(stage.is_dir() and any(stage.iterdir()) for stage in staging.iterdir())
+    assert _lifecycle_cli(root, "identity").returncode == 0  # nothing was moved: Seraph still starts
+    result = _lifecycle_cli(root, *(arguments if command == "restore" else ["recover", "--confirm"]))
+    assert result.returncode == 0, result.stdout
+    assert (root / "soul.md").read_text() == ("canonical\n" if command == "restore" else "later\n")
+    assert not any(staging.iterdir())
+
+
+@pytest.mark.parametrize("earlier", [0, 1, 2])
+@pytest.mark.parametrize("operation", ["restore", "rollback"])
+@pytest.mark.parametrize("renames", [1, 2])
+def test_recover_finishes_an_interrupted_restore_or_rollback(tmp_path, operation, renames, earlier):
+    """#1138: nothing starts, archives or replaces a half-moved workspace before ``recover``."""
+    root = _workspace(tmp_path)
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    arguments = ["restore", "--archive", "a.zip", "--confirm"]
+    for _ in range(earlier):
+        assert _lifecycle_cli(root, *arguments).returncode == 0
+    (root / "soul.md").write_text("later\n", encoding="utf-8")
+    if operation == "rollback":
+        restored = _lifecycle_cli(root, *arguments)
+        assert restored.returncode == 0, restored.stdout
+        arguments = ["rollback", "--restore-id", json.loads(restored.stdout)["restore_id"], "--confirm"]
+    _crash_cli(root, renames, *arguments)
+    assert root.exists() is (renames == 2)
+    if renames == 1:
+        # The operator may try an empty directory in its place: it is never adopted or overwritten.
+        root.mkdir(mode=0o700)
+        refused = _lifecycle_cli(root, "recover", "--confirm")
+        assert refused.returncode == 78 and "No generation was deleted" in json.loads(refused.stdout)["detail"]
+        assert _lifecycle_cli(root, "identity").returncode == 78
+        for left in root.iterdir():
+            left.unlink()
+        root.rmdir()
+    for command in (["identity"], ["backup"], arguments):
+        refused = _lifecycle_cli(root, *command)
+        assert refused.returncode == 78 and "recover --confirm" in json.loads(refused.stdout)["detail"], refused.stdout
+    assert _lifecycle_cli(root, "recover").returncode == 78
+    recovered = _lifecycle_cli(root, "recover", "--confirm")
+    assert recovered.returncode == 0 and json.loads(recovered.stdout)["status"] == "recovered", recovered.stdout
+    assert (root / "soul.md").read_text() == ("canonical\n" if operation == "restore" else "later\n")
+    assert json.loads(_lifecycle_cli(root, "status").stdout)["status"] == "ready"
+    assert _lifecycle_cli(root, "identity").returncode == 0
+    again = _lifecycle_cli(root, "recover", "--confirm")
+    assert again.returncode == 0 and json.loads(again.stdout)["status"] == "clean", again.stdout
+
+
+class _PowerCut(BaseException):
+    """Ends an operation where no handler of the code under test can react."""
+
+
+class _SteppedCli:
+    """The CLI in this process, cut off after the Nth durable step of one command."""
+
+    def __init__(self, tmp_path: Path, monkeypatch, capsys) -> None:
+        import workspace_cli
+        from src.workspace import accounting_witness, lifecycle, production
+
+        self.root, self.main, self.capsys, self.remaining = _workspace(tmp_path), workspace_cli.main, capsys, 0
+        for name, value in {**_env(self.root), "SERAPH_WORKSPACE_LIFECYCLE_PATH": str(tmp_path / "lifecycle")}.items():
+            monkeypatch.setenv(name, value)
+        for module, name in ((lifecycle, "_replace_root"), (lifecycle, "_write_journal"), (lifecycle, "_remove_tree"),
+                             (accounting_witness, "_write_configuration_file"), (production, "_write_private_checkpoint"),
+                             (production, "_write_lifecycle_receipt_locked")):
+            monkeypatch.setattr(module, name, self._step(getattr(module, name)))
+
+    def _step(self, function):
+        def stepped(*args, **kwargs):
+            result = function(*args, **kwargs)
+            self.remaining -= 1
+            if self.remaining == 0:
+                raise _PowerCut
+            return result
+        return stepped
+
+    def run(self, *arguments: str, cut_after: int = 0) -> dict | None:
+        """The receipt, or None when the power cut came first."""
+        self.remaining = cut_after
+        self.capsys.readouterr()
+        try:
+            code = self.main(["--base-dir", str(self.root.parent), *arguments])
+        except _PowerCut:
+            return None
+        finally:
+            self.remaining = 0
+        return {"exit": code, **json.loads(self.capsys.readouterr().out)}
+
+    def save(self, marker: str, *, configured: bool = True) -> None:
+        from src.workspace.accounting_witness import publish_policy_configuration
+
+        (self.root / "soul.md").write_text(marker, encoding="utf-8")
+        if configured:
+            current = json.loads((self.root / "model-fabric-settings.json").read_text())
+            publish_policy_configuration(self.root, {
+                "near_tee": {"api_base": "https://cloud-api.near.ai/v1"}, "marker": marker,
+                "egress_revision": current.get("egress_revision", 0) + 1})
+
+
+def _prepared(tmp_path: Path, monkeypatch, capsys, operation: str) -> tuple[_SteppedCli, list[str]]:
+    cli = _SteppedCli(tmp_path, monkeypatch, capsys)
+    assert cli.run("identity")["exit"] == 0
+    cli.save("archived")
+    assert cli.run("backup", "--archive", "a.zip")["exit"] == 0
+    cli.save("later")
+    arguments = ["restore", "--archive", "a.zip", "--confirm"]
+    if operation == "rollback":
+        arguments = ["rollback", "--restore-id", cli.run(*arguments)["restore_id"], "--confirm"]
+    return cli, arguments
+
+
+@pytest.mark.parametrize("operation", ["restore", "rollback"])
+def test_every_interruption_also_of_recover_leaves_one_whole_generation(tmp_path, monkeypatch, capsys, operation):
+    """#1138: after each durable step of the operation and then of ``recover``, with model settings in use."""
+    from src.workspace.accounting_witness import policy_continuity
+
+    seen, cut, finished = set(), 0, False
+    while not finished:
+        cut, again, recovered = cut + 1, 0, False
+        while not recovered:
+            again += 1
+            case = tmp_path / f"{cut}-{again}"
+            case.mkdir()
+            with monkeypatch.context() as patch:
+                cli, arguments = _prepared(case, patch, capsys, operation)
+                result = cli.run(*arguments, cut_after=cut)
+                if result is not None:
+                    assert result["exit"] == 0, result
+                    finished = True
+                    break
+                receipt = cli.run("recover", "--confirm", cut_after=again)
+                recovered = receipt is not None
+                if not recovered:
+                    receipt = cli.run("recover", "--confirm")
+                where = f"cut after step {cut}, recover cut after step {again}: {receipt}"
+                assert receipt["exit"] == 0, where
+                assert cli.run("identity")["exit"] == 0, where
+                settings = json.loads((cli.root / "model-fabric-settings.json").read_text())
+                generation = (cli.root / "soul.md").read_text()
+                assert settings["marker"] == generation, where
+                assert policy_continuity(ProductionWorkspace(host_root=cli.root), settings)[0], where
+                seen.add(generation)
+                assert cli.run("backup")["exit"] == 0, where
+                assert cli.run("restore", "--archive", "a.zip", "--confirm")["exit"] == 0, where
+    assert seen == {"archived", "later"} and cut > 5
+
+
+def test_an_abandoned_restore_keeps_the_settings_and_asks_for_consent_again(tmp_path, monkeypatch, capsys):
+    """Without ``recover``: the next start settles it, also where inference was never set up."""
+    from src.workspace.accounting_witness import publish_policy_configuration
+
+    cli, arguments = _prepared(tmp_path, monkeypatch, capsys, "restore")
+    settings = cli.root / "model-fabric-settings.json"
+    active = json.loads(settings.read_text())
+    cut = 1
+    while cli.run(*arguments, cut_after=cut) is None and not list(cli.root.parent.glob("*.backups/*/restore-journal.json")):
+        cut += 1
+        assert cli.run("identity")["exit"] == 0
+        current = json.loads(settings.read_text())
+        assert current["marker"] == "later" and current["near_tee"] == active["near_tee"]
+    assert current["egress_revoked"] is True and current["egress_revision"] > active["egress_revision"]
+    assert cli.run("recover", "--confirm")["exit"] == 0
+    assert cli.run("accounting-reconcile", "--policy", "--confirm")["status"] == "already_reconciled"
+    current = json.loads(settings.read_text())
+    assert current["marker"] == "later"
+    # Consent can be given again on top of it.
+    publish_policy_configuration(cli.root, {**current, "egress_revoked": False, "egress_revision": current["egress_revision"] + 1},
+                                 expected_revision=current["egress_revision"])
+
+
+def test_a_new_device_number_after_a_reboot_does_not_stop_recovery(tmp_path, monkeypatch, capsys):
+    cli, arguments = _prepared(tmp_path, monkeypatch, capsys, "restore")
+    assert cli.run(*arguments)["exit"] == 0
+    for journal in cli.root.parent.glob("*.backups/*/restore-journal.json"):
+        from src.workspace import lifecycle
+
+        record = json.loads(journal.read_text())
+        for name in ("workspace_root_identity", "stage_root_identity", "promoted_root_identity"):
+            record[name]["device"] += 1
+        lifecycle._write_journal(journal, record)
+    assert cli.run("recover", "--confirm")["status"] == "clean"
+    assert cli.run(*arguments)["exit"] == 0
+
+
+def test_retention_keeps_generations_that_can_be_rolled_back_and_survives_a_cut(tmp_path, monkeypatch, capsys):
+    cli, arguments = _prepared(tmp_path, monkeypatch, capsys, "restore")
+    first = cli.run(*arguments)["restore_id"]
+    for _ in range(4):
+        restored = cli.run(*arguments)
+        assert cli.run("rollback", "--restore-id", restored["restore_id"], "--confirm")["exit"] == 0
+    assert cli.run("rollback", "--restore-id", first, "--confirm")["exit"] == 0
+    assert (cli.root / "soul.md").read_text() == "later"
+    # A removal cut off half-way leaves a name that is no record.
+    half = cli.root.with_name(cli.root.name + ".backups") / ".removing-restore-half-removed-01"
+    (half / "previous-workspace").mkdir(parents=True)
+    assert cli.run("recover", "--confirm")["status"] == "clean"
+    assert cli.run(*arguments)["exit"] == 0 and not half.exists()
+
+
+def test_backup_holds_the_composition_patch_and_names_a_foreign_file(tmp_path):
+    root = _workspace(tmp_path)
+    patch = root / "composition.patch.json"
+    patch.write_text("[]\n", encoding="utf-8")
+    patch.chmod(0o600)
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    patch.unlink()
+    assert _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm").returncode == 0
+    assert patch.read_text() == "[]\n" and patch.stat().st_mode & 0o777 == 0o600
+    for name in ("hello.txt", "report (1), final.md"):
+        (root / name).write_text("x", encoding="utf-8")
+        refused = _lifecycle_cli(root, "backup")
+        assert refused.returncode == 78 and f"'{name}'" in json.loads(refused.stdout)["detail"]
+        (root / name).unlink()
+
+
+def test_a_configured_vault_key_needs_no_key_file(tmp_path, monkeypatch):
+    """#1138: such an install never has the file, so every backup was refused, without a reason."""
+    root = _workspace(tmp_path)
+    key = (root / ".vault-key").read_bytes()
+    assert _lifecycle_cli(root, "backup", "--archive", "with-file.zip").returncode == 0
+    (root / ".vault-key").unlink()
+    for command in (("backup",), ("restore", "--archive", "with-file.zip", "--confirm")):
+        refused = _lifecycle_cli(root, *command)
+        assert refused.returncode == 78 and "no vault key" in json.loads(refused.stdout)["detail"], refused.stdout
+    with monkeypatch.context() as patch:
+        patch.setenv("VAULT_ENCRYPTION_KEY", "configured")
+        assert _lifecycle_cli(root, "backup", "--archive", "configured.zip").returncode == 0
+        for archive in ("with-file.zip", "configured.zip"):
+            restored = _lifecycle_cli(root, "restore", "--archive", archive, "--confirm")
+            assert restored.returncode == 0, restored.stdout
+            assert not (root / ".vault-key").exists()
+        # A key file made since the backup stays.
+        (root / ".vault-key").write_bytes(key)
+        assert _lifecycle_cli(root, "restore", "--archive", "configured.zip", "--confirm").returncode == 0
+        assert (root / ".vault-key").read_bytes() == key
+    refused = _lifecycle_cli(root, "restore", "--archive", "configured.zip", "--confirm")
+    assert refused.returncode == 78 and "no vault key" in json.loads(refused.stdout)["detail"], refused.stdout
+
+
+def test_a_backup_names_missing_state(tmp_path):
+    root = _workspace(tmp_path)
+    (root / "soul.md").unlink()
+    (root / "mcp-servers.json").unlink()
+    refused = _lifecycle_cli(root, "backup")
+    assert refused.returncode == 78 and "mcp-servers.json, soul.md" in json.loads(refused.stdout)["detail"]
+
+
+def test_scratch_and_cached_files_never_stop_a_backup(tmp_path):
+    root = _workspace(tmp_path)
+    for name in ("tmp", "cache", ".model-fabric"):
+        (root / name / "env" / "a:b").mkdir(parents=True)
+        (root / name / "env" / "python").symlink_to(sys.executable)
+    created = _lifecycle_cli(root, "backup", "--archive", "a.zip")
+    assert created.returncode == 0, created.stdout
+    restored = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    assert not list((root / "tmp").iterdir()) and not list((root / "cache").iterdir())
+
+
+@pytest.mark.parametrize("settings", ["{", "[]", '{"near_tee": {"api_key": "x"}}', '{"egress_revision": "1"}'])
+def test_model_settings_that_no_restore_accepts_refuse_the_backup(tmp_path, settings):
+    root = _workspace(tmp_path)
+    (root / "model-fabric-settings.json").write_text(settings, encoding="utf-8")
+    refused = _lifecycle_cli(root, "backup")
+    assert refused.returncode == 78 and "model-fabric-settings.json" in json.loads(refused.stdout)["detail"]
+
+
+def test_model_settings_without_a_setup_restore_revoked(tmp_path, monkeypatch, capsys):
+    cli, _arguments = _prepared(tmp_path, monkeypatch, capsys, "restore")
+    settings = cli.root / "model-fabric-settings.json"
+    settings.write_text('{"egress_revision": 1}', encoding="utf-8")
+    assert cli.run("backup", "--archive", "empty.zip")["exit"] == 0
+    restored = cli.run("restore", "--archive", "empty.zip", "--confirm")
+    assert restored["exit"] == 0, restored
+    current = json.loads(settings.read_text())
+    assert current["egress_revoked"] is True and current["egress_revision"] > 2
+
+
+def test_turned_off_skills_and_workflows_and_project_views_are_backed_up(tmp_path):
+    """#1138: each of these features wrote a top-level path that refused every later backup."""
+    from src.integrations.project_source import ProjectSourceService
+    from src.skills.manager import SkillManager
+    from src.workflows.manager import WorkflowManager
+
+    root = _workspace(tmp_path)
+    for manager, directory in ((SkillManager(), "skills"), (WorkflowManager(), "workflows")):
+        manager.init(str(root / directory))
+        manager._disabled.add("example")
+        manager._save_config()
+    view = root / ProjectSourceService.watch_view_path("owner/project")
+    view.parent.mkdir(mode=0o700)
+    view.write_text("view\n", encoding="utf-8")
+    created = _lifecycle_cli(root, "backup", "--archive", "used.zip")
+    assert created.returncode == 0, created.stdout
+    for path in (root / "skills-config.json", root / "workflows-config.json", view):
+        path.unlink()
+    restored = _lifecycle_cli(root, "restore", "--archive", "used.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    for name in ("skills-config.json", "workflows-config.json"):
+        assert json.loads((root / name).read_text()) == {"disabled": ["example"]}
+    assert view.read_text() == "view\n"
+
+
+@pytest.mark.parametrize("names", [("Meeting 10:30.md",), ("back\\slash.md",), ("Todo.md", "todo.md")])
+def test_a_backup_names_a_file_that_no_restore_would_accept(tmp_path, names):
+    root = _workspace(tmp_path)
+    for name in names:
+        (root / "notes" / name).write_text(name, encoding="utf-8")
+    if len(set(os.listdir(root / "notes"))) < len(names):
+        pytest.skip("this disk does not tell the two names apart")
+    refused = _lifecycle_cli(root, "backup", "--archive", "a.zip")
+    assert refused.returncode == 78 and f"'notes/{names[-1]}' cannot be archived" in json.loads(refused.stdout)["detail"]
+    assert not (workspace_backup_dir_for(root) / "a.zip").exists()
+
+
+def test_an_archive_that_a_restore_would_refuse_is_never_published(tmp_path, monkeypatch):
+    from src.workspace import lifecycle
+
+    root = _workspace(tmp_path)
+    workspace = resolve_production_workspace(_env(root), base_dir=tmp_path)
+    monkeypatch.setattr(lifecycle, "MAX_ARCHIVE_MEMBERS", 1)
+    with maintenance_fence(workspace), pytest.raises(WorkspaceLifecycleError, match="too many members"):
+        backup_workspace(root, registry=canonical_workspace_registry(root), archive_path=workspace.backup_root / "a.zip")
+    assert not list(workspace.backup_root.iterdir())
+
+
+def test_the_longest_possible_file_name_restores(tmp_path):
+    root = _workspace(tmp_path)
+    longest = root / "notes" / ("n" * 255)
+    longest.write_text("kept", encoding="utf-8")
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    longest.unlink()
+    restored = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
+    assert longest.read_text(encoding="utf-8") == "kept"
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "missing", "replaced", "older"])
+def test_a_restore_without_the_installs_own_database_says_why_it_is_refused(tmp_path, damage):
+    """The current spending record would be lost, so nothing is changed."""
+    root = _workspace(tmp_path)
+    _real_schema(root)
+    assert _lifecycle_cli(root, "identity").returncode == 0
+    _record_inference(root, 1)
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    database = root / "seraph.db"
+    older = database.read_bytes()
+    _record_inference(root, 2)
+    database.unlink()
+    if damage == "older":
+        database.write_bytes(older)
+    elif damage == "corrupt":
+        database.write_bytes(b"not a database" * 400)
+    elif damage == "replaced":
+        _real_schema(root)
+    identity = root.stat().st_ino
+    refused = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
+    assert refused.returncode == 78 and "own readable seraph.db" in json.loads(refused.stdout)["detail"], refused.stdout
+    assert root.stat().st_ino == identity
+
+
+@pytest.mark.parametrize("command", [("backup",), ("restore", "--archive", "a.zip", "--confirm")])
+def test_a_locked_database_is_never_called_damaged(tmp_path, command):
+    root = _workspace(tmp_path)
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    with closing(sqlite3.connect(root / "seraph.db", isolation_level=None)) as other:
+        other.execute("BEGIN EXCLUSIVE")
+        refused = _lifecycle_cli(root, *command)
+        other.execute("ROLLBACK")
+    detail = json.loads(refused.stdout)["detail"]
+    assert refused.returncode == 78 and "nother program" in detail and "damaged" not in detail
+    assert _lifecycle_cli(root, *command).returncode == 0
+
+
+def test_a_backup_of_a_damaged_database_says_so(tmp_path):
+    root = _workspace(tmp_path)
+    (root / "seraph.db").write_bytes(b"not a database" * 400)
+    refused = _lifecycle_cli(root, "backup")
+    assert refused.returncode == 78 and "seraph.db is damaged" in json.loads(refused.stdout)["detail"], refused.stdout
+
+
+def test_a_read_only_directory_restores_rolls_back_and_is_cleaned_up(tmp_path):
+    root = _workspace(tmp_path)
+    closed = root / "artifacts" / "closed"
+    (closed / "inner").mkdir(parents=True)
+    (closed / "inner" / "kept.md").write_text("kept\n", encoding="utf-8")
+    for directory in (closed / "inner", closed):
+        directory.chmod(0o555)
+    created = _lifecycle_cli(root, "backup", "--archive", "a.zip")
+    assert created.returncode == 0, created.stdout
+    for _ in range(5):
+        restored = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
+        assert restored.returncode == 0, restored.stdout
+        assert json.loads(restored.stdout)["cleanup"]["status"] in {"clean", "cleaned"}
+    assert json.loads(restored.stdout)["cleanup"]["status"] == "cleaned"
+    assert not list(workspace_backup_dir_for(root).glob(".removing-*"))
+    rolled_back = _lifecycle_cli(root, "rollback", "--restore-id", json.loads(restored.stdout)["restore_id"], "--confirm")
+    assert rolled_back.returncode == 0, rolled_back.stdout
+    assert (closed / "inner" / "kept.md").read_text() == "kept\n"
+    assert closed.stat().st_mode & 0o777 == (closed / "inner").stat().st_mode & 0o777 == 0o555
+
+
+def test_a_failed_cleanup_does_not_hide_a_finished_restore(tmp_path, monkeypatch, capsys):
+    from src.workspace import lifecycle
+
+    cli, arguments = _prepared(tmp_path, monkeypatch, capsys, "restore")
+
+    def failing(*_args, **_kwargs):
+        raise WorkspaceLifecycleError("cannot remove old backup record")
+
+    monkeypatch.setattr(lifecycle, "cleanup_workspace_backups", failing)
+    restored = cli.run(*arguments)
+    assert restored["exit"] == 0 and restored["cleanup"]["status"] == "failed"
+    assert cli.run("rollback", "--restore-id", restored["restore_id"], "--confirm")["exit"] == 0
+
+
+def test_a_workspace_copied_from_another_disk_is_told_how_to_restore_again(tmp_path):
+    import shutil
+
+    root = _workspace(tmp_path)
+    assert _lifecycle_cli(root, "backup", "--archive", "a.zip").returncode == 0
+    assert _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm").returncode == 0
+    original = root.with_name("original")
+    root.rename(original)
+    shutil.copytree(original, root)
+    refused = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
+    assert refused.returncode == 78 and "copied here" in json.loads(refused.stdout)["detail"], refused.stdout
+    for record in workspace_backup_dir_for(root).glob("restore-*"):
+        record.rename(tmp_path / record.name)
+    restored = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
+    assert restored.returncode == 0, restored.stdout
 
 
 def test_managed_restore_succeeds_with_the_background_inference_status_file(tmp_path):

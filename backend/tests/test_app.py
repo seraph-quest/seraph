@@ -172,8 +172,8 @@ async def test_runtime_status_exposes_release_and_model(client):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["version"] == "2026.12.1"
-    assert payload["build_id"] == "SERAPH_PRIME_v2026.12.1"
+    assert payload["version"] == "2026.12.2"
+    assert payload["build_id"] == "SERAPH_PRIME_v2026.12.2"
     # ADR-035 (#1189): OpenRouter is retired and no NEAR TEE slot exists, so
     # no model serves chat; the env default is reported only as the default.
     assert payload["provider"] == "none"
@@ -365,7 +365,7 @@ async def test_optional_cordis_failure_preserves_health_and_redacted_runtime_sta
 
     monkeypatch.setattr(httpx.AsyncClient, "send", deny_external_transport)
     host = CordisHost()
-    with patch("src.runtime_plugins.bridge.reviewed_composition", side_effect=CompositionBlocked("node_unsupported")):
+    with patch("src.runtime_plugins.bridge.reviewed_composition_async", side_effect=CompositionBlocked("node_unsupported")):
         assert await host.start() is False
     monkeypatch.setattr("src.app.cordis_host", host)
     assert (await client.get("/health")).json() == {"status": "ok"}
@@ -434,6 +434,11 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
     host = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(app_module, "cordis_host", host)
     created, stopped, bound = [], [], []
+    recovery = Mock()
+    recovery.attach_mock(AsyncMock(return_value=[]), "recover")
+    recovery.attach_mock(AsyncMock(return_value=0), "remove")
+    monkeypatch.setattr("src.workflows.job_runtime.durable_job_repository.recover_stale_jobs", recovery.recover)
+    monkeypatch.setattr("src.integrations.disconnected_reads.remove_stored_reads", recovery.remove)
     real_type = continuity_module.TaskContinuityService
     real_start, real_stop = real_type.start, real_type.stop
     real_bind = session_manager.bind_task_continuity
@@ -483,6 +488,9 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
     with pytest.raises(StartupFailure, match=failure_point):
         async with app_module.lifespan(client._transport.app):
             pytest.fail("Failed startup must not yield a live application")
+    if failure_point == "goal_start":
+        # Stored reads of disconnected accounts are removed at startup, after job recovery.
+        assert [call[0] for call in recovery.mock_calls] == ["recover", "remove"]
     assert session_manager._task_continuity is None
     assert stopped == created
     assert all(not service._started for service in created)
@@ -496,6 +504,66 @@ async def test_pre_yield_startup_failure_stops_and_unbinds_owned_continuity(clie
     assert _dispatcher.general_tasks is None
     assert not client._transport.app.state.connection_sync_runtime.started
     assert _dispatcher.connection_sync_runtime is None
+
+
+@pytest.mark.asyncio
+async def test_the_lifespan_attaches_the_adapter_gate_before_any_scheduler_tick_and_detaches_it_last(
+        client, monkeypatch, tmp_path):
+    """#1209, made behavioural by #1417: the real lifespan runs; the steps are stubs that record order."""
+    from unittest.mock import Mock
+    import src.app as app_module
+    from src.runtime_plugins import cutover as cutover_module
+    from src.runtime_plugins.adapters import adapter_gate
+    from src.runtime_plugins.lifecycle import runtime_lifecycle
+    monkeypatch.setattr(app_module, "cordis_host", CordisHost(node_path=tmp_path / "absent-node"))
+    _isolate_unrelated_app_startup(app_module, monkeypatch, tmp_path)
+    adapter_gate.detach()  # the client fixture attached it; boot starts from a detached gate
+    order = []
+    real_begin, real_attach, real_detach = adapter_gate.begin, adapter_gate.attach, adapter_gate.detach
+
+    def gate_state():
+        return {"attached": adapter_gate.attached, "pending": adapter_gate.pending}
+
+    def begin():
+        real_begin()
+        order.append(("gate.begin", gate_state()))
+
+    async def attach(*args, **kwargs):
+        result = await real_attach(*args, **kwargs)
+        order.append(("gate.attach", gate_state()))
+        return result
+
+    def detach():
+        order.append(("gate.detach", gate_state()))
+        real_detach()
+
+    async def cutover(host):
+        order.append(("cutover", gate_state()))
+        return []
+
+    async def lifecycle_start(host, *, scheduler_enabled):
+        order.append(("lifecycle.start", gate_state()))
+        return []
+
+    async def lifecycle_stop():
+        order.append(("lifecycle.stop", gate_state()))
+
+    monkeypatch.setattr(adapter_gate, "begin", begin)
+    monkeypatch.setattr(adapter_gate, "attach", attach)
+    monkeypatch.setattr(adapter_gate, "detach", detach)
+    monkeypatch.setattr(cutover_module, "run_boot_cutover", cutover)
+    monkeypatch.setattr(app_module, "init_scheduler", Mock(side_effect=lambda: order.append(("init_scheduler", gate_state()))))
+    monkeypatch.setattr(runtime_lifecycle, "start", lifecycle_start)
+    monkeypatch.setattr(runtime_lifecycle, "stop", lifecycle_stop)
+    async with app_module.lifespan(client._transport.app):
+        pass
+    pending, attached = {"attached": False, "pending": True}, {"attached": True, "pending": False}
+    # Begun before anything starts; attached after the boot cutover and before the
+    # scheduler starts, so no tick meets an undecided gate.
+    assert order == [("gate.begin", pending), ("cutover", pending), ("gate.attach", attached),
+                     ("init_scheduler", attached), ("lifecycle.start", attached),
+                     # Detached only after the lifecycle stopped, so no tick ever meets a detached gate.
+                     ("lifecycle.stop", attached), ("gate.detach", attached)]
 
 
 @pytest.mark.asyncio
@@ -714,7 +782,18 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
             previous_boot = boot_nonce
             assert process.returncode == 0
             with pytest.raises(ProcessLookupError): os.kill(process.pid, 0)
-            assert (await client.get("/api/capabilities/browser-interactions/jobs")).json()["jobs"] == []
+            # The browser seam is detached after the lifespan: its routes answer the typed 503.
+            stopped = await client.get("/api/capabilities/browser-interactions/jobs")
+            assert stopped.status_code == 503, stopped.text
+            assert stopped.json()["detail"]["code"] == "runtime_stopped"
+            # No browser job was ever written (#1390: read through the repository, not the gated route).
+            from sqlmodel import select
+            from src.browser.interaction_contracts import JOB_KIND as BROWSER_JOB_KIND
+            from src.db.engine import get_session as _browser_jobs_session
+            from src.db.models import WorkflowRunState
+            async with _browser_jobs_session() as db:
+                assert (await db.execute(select(WorkflowRunState.run_identity).where(
+                    WorkflowRunState.job_kind == BROWSER_JOB_KIND))).scalars().all() == []
             lane = BrowserTaskLane(tmp_path).acquire()
             lane.release()
             receipts.append({"host_failure":"cancel", "process_exit_code":process.returncode,

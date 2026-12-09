@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import struct
 import tarfile
+import tempfile
 
 import pytest
 
@@ -81,8 +82,15 @@ def tool_archive(monkeypatch):
 
 
 @pytest.fixture
-def selected(monkeypatch, tmp_path):
-    prefix = tmp_path / 'selected'
+def selected(monkeypatch):
+    # The loader holds every directory from / and refuses any change to one, so the
+    # fixture lives in a private repository directory: under /tmp another process
+    # adding an entry to a shared ancestor failed the derivation as drift.
+    with tempfile.TemporaryDirectory(prefix='fixture-', dir=Path(__file__).parent) as directory:
+        yield _selected(monkeypatch, Path(directory) / 'selected')
+
+
+def _selected(monkeypatch, prefix):
     original = elf_fixture(str(prefix / 'lib'))
     files = {loader.shared.EXECUTABLE[0]: original,
              loader.shared.SHARED[0]: b'fixture genuine shared bytes',
@@ -276,3 +284,44 @@ def test_published_receipt_rejects_live_or_schema_tamper(selected, case):
         else: receipt['derived']['identity'][1] += 1
         sealed.chmod(0o600); sealed.write_text(json.dumps(receipt)); sealed.chmod(0o400)
     with pytest.raises(RuntimeError): loader.read_receipt(prefix)
+
+
+def test_cache_miss_downloads_authenticates_then_seals_cache_entry(tool_archive, monkeypatch, tmp_path):
+    raw, _ = tool_archive
+    fetched = []
+    monkeypatch.setattr(loader, 'download_tool', lambda: fetched.append(1) or raw)
+    cache = tmp_path / 'cache' / 'patchelf.tar.gz'
+    assert loader.obtain_tool(str(cache)) == TOOL
+    assert fetched == [1]
+    assert cache.read_bytes() == raw and stat.S_IMODE(cache.stat().st_mode) == 0o400
+
+
+def test_cache_hit_never_touches_network(tool_archive, tmp_path):
+    raw, _ = tool_archive
+    cache = tmp_path / 'patchelf.tar.gz'
+    cache.write_bytes(raw)
+    # The autouse fixture fails the test if download_tool is reached.
+    assert loader.obtain_tool(str(cache)) == TOOL
+
+
+def test_corrupt_cache_entry_fails_closed_without_download(tool_archive, tmp_path):
+    raw, _ = tool_archive
+    cache = tmp_path / 'patchelf.tar.gz'
+    cache.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    with pytest.raises(RuntimeError, match='authentication'):
+        loader.obtain_tool(str(cache))
+
+
+def test_tampered_download_is_never_cached(tool_archive, monkeypatch, tmp_path):
+    raw, _ = tool_archive
+    monkeypatch.setattr(loader, 'download_tool', lambda: raw[:-1] + bytes([raw[-1] ^ 1]))
+    cache = tmp_path / 'patchelf.tar.gz'
+    with pytest.raises(RuntimeError, match='authentication'):
+        loader.obtain_tool(str(cache))
+    assert not cache.exists()
+
+
+def test_ci_cache_key_names_the_pinned_archive_digest():
+    action = (BACKEND_ROOT.parent / '.github/actions/backend-test-env/action.yml').read_text()
+    assert f'key: patchelf-0.19.2-x86_64-{loader.TOOL_ARCHIVE[1]}' in action
+    assert 'SERAPH_CI_TOOL_ARCHIVE=' in action and loader.TOOL_CACHE_ENV == 'SERAPH_CI_TOOL_ARCHIVE'

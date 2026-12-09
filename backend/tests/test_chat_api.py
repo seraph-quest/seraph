@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -6,12 +7,14 @@ import pytest
 from config.settings import settings
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import should_use_direct_local_chat
+from src.agent.session import session_manager
 from src.approval.exceptions import ApprovalRequired
 from src.api.chat import _bind_chat_principal
 from src.audit.repository import audit_repository
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.vault.repository import vault_repository
 from src.model_fabric import NoCompliantModelRouteError
+from tests.support.sync import within
 
 
 @pytest.mark.asyncio
@@ -33,6 +36,24 @@ class TestChatAPI:
             "src.api.chat.should_use_direct_local_chat",
             lambda *args, **kwargs: False,
         )
+
+    @patch("src.memory.vector_store.search_formatted", return_value="")
+    @patch("src.api.chat.create_onboarding_agent")
+    async def test_an_approval_mode_change_reaches_the_next_turn_of_an_owner_with_a_context(
+        self, mock_onboarding, mock_search, client,
+    ):
+        """The owner's context was stored while approvals were off; chat then asks for approval again."""
+        from src.approval.runtime import get_current_approval_mode
+
+        seen = []
+        mock_onboarding.return_value.run.side_effect = lambda _message: seen.append(get_current_approval_mode()) or "ok"
+        assert (await client.put("/api/settings/approval-mode", json={"mode": "off"})).status_code == 200
+        assert (await client.post("/api/observer/refresh")).json()["approval_mode"] == "off"
+        assert (await client.post("/api/chat", json={"message": "Hello"})).status_code == 200
+        assert (await client.put("/api/settings/approval-mode", json={"mode": "high_risk"})).status_code == 200
+        assert (await client.post("/api/chat", json={"message": "Hello"})).status_code == 200
+        assert (await client.post("/api/observer/refresh")).json()["approval_mode"] == "high_risk"
+        assert seen == ["off", "high_risk"]
 
     @patch("src.memory.vector_store.search_formatted", return_value="")
     @patch("src.api.chat.build_agent")
@@ -375,6 +396,47 @@ class TestChatAPI:
             if event["event_type"] == "chat_message_ingress"
         }
         assert {"accepted", "duplicate_rejected"}.issubset(statuses)
+
+    @patch("src.memory.vector_store.search_formatted", return_value="")
+    @patch("src.api.chat.create_onboarding_agent")
+    async def test_concurrent_duplicates_reach_the_model_exactly_once(
+        self,
+        mock_onboarding,
+        mock_search,
+        client,
+        monkeypatch,
+    ):
+        """Every duplicate passes the "not seen yet" read before any row is written (#1137)."""
+        mock_agent = MagicMock()
+        mock_agent.run.return_value = "One response"
+        mock_onboarding.return_value = mock_agent
+        opened = await client.post("/api/chat", json={"message": "Open the session", "message_id": "open-1"})
+        assert opened.status_code == 200
+        mock_agent.run.reset_mock()
+        session_id = opened.json()["session_id"]
+        requests, arrived, all_arrived = 6, [], asyncio.Event()
+        add_message = session_manager.add_message
+
+        async def add_after_every_read(session, role, *args, **kwargs):
+            if role == "user":
+                arrived.append(session)
+                if len(arrived) == requests:
+                    all_arrived.set()
+                await within(all_arrived.wait(), what="every duplicate reaching the reservation")
+            return await add_message(session, role, *args, **kwargs)
+
+        monkeypatch.setattr(session_manager, "add_message", add_after_every_read)
+        payload = {"message": "Send once", "message_id": "concurrent-1", "session_id": session_id}
+        with patch("src.observer.manager.context_manager.update_last_interaction") as user_was_active:
+            responses = await asyncio.gather(*(client.post("/api/chat", json=payload) for _ in range(requests)))
+        user_was_active.assert_called_once_with()  # for the admitted request only
+
+        assert sorted(response.status_code for response in responses) == [200] + [409] * (requests - 1)
+        assert {response.json()["detail"]["code"] for response in responses if response.status_code == 409} == {
+            "chat_message_duplicate"}
+        mock_agent.run.assert_called_once_with("Send once")
+        history = (await client.get(f"/api/sessions/{session_id}/messages")).json()
+        assert [item["content"] for item in history if item["role"] == "user"] == ["Open the session", "Send once"]
 
     @patch("src.memory.vector_store.search_formatted", return_value="")
     @patch("src.api.chat.create_onboarding_agent")

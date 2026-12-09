@@ -16,6 +16,7 @@ import {
   useWebSocket,
   buildClarificationMessage,
   buildWsErrorMessage,
+  buildCordisUnavailableMessage,
   reconcileStreamedFinalAnswer,
   reduceAssistantDelta,
   resolveClarificationSessionId,
@@ -131,6 +132,95 @@ describe("onboarding acknowledgement", () => {
     } finally {
       store.useChatStore.setState({
         skipOnboarding: original.skipOnboarding,
+        fetchProfile: original.fetchProfile,
+        fetchToolRegistry: original.fetchToolRegistry,
+        restoreLastSession: original.restoreLastSession,
+      });
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("blocked interface close (#1352)", () => {
+  it("does not reconnect on its own after a 1013 interface_blocked close; Reconnect opens one connection", async () => {
+    vi.useFakeTimers();
+    const instances: MockWebSocket[] = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        instances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+    const { INTERFACE_DOMAIN_BLOCKED_EVENT, requestInterfaceDomainRetry } = await import("../lib/interfaceDomainBlock");
+    const announced: string[] = [];
+    const onBlock = (event: Event) => announced.push((event as CustomEvent<{ domain: string }>).detail.domain);
+    window.addEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+    const store = await import("../stores/chatStore");
+    const original = store.useChatStore.getState();
+    store.useChatStore.setState({
+      fetchProfile: vi.fn(async () => {}),
+      fetchToolRegistry: vi.fn(async () => {}),
+      restoreLastSession: vi.fn(async () => {}),
+    });
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      const { unmount } = renderHook(() => useWebSocket());
+      await act(async () => {
+        instances[0].readyState = MockWebSocket.OPEN;
+        instances[0].onopen?.();
+      });
+      // The open socket is closed because its interface domain left ready.
+      await act(async () => {
+        instances[0].readyState = MockWebSocket.CLOSED;
+        instances[0].onclose?.({ code: 1013, reason: "interface_blocked" });
+      });
+      expect(announced).toEqual(["seraph.websocket.v1"]);
+      await act(async () => {
+        vi.advanceTimersByTime(10 * 60_000);
+      });
+      expect(instances).toHaveLength(1);
+      // The operator's Reconnect: exactly one new connection.
+      await act(async () => {
+        requestInterfaceDomainRetry("seraph.websocket.v1");
+        requestInterfaceDomainRetry("seraph.websocket.v1");
+      });
+      expect(instances).toHaveLength(2);
+      // Still blocked: closed again, announced again, and again no automatic retry.
+      await act(async () => {
+        instances[1].readyState = MockWebSocket.OPEN;
+        instances[1].onopen?.();
+        instances[1].readyState = MockWebSocket.CLOSED;
+        instances[1].onclose?.({ code: 1013, reason: "interface_blocked" });
+        vi.advanceTimersByTime(10 * 60_000);
+      });
+      expect(announced).toEqual(["seraph.websocket.v1", "seraph.websocket.v1"]);
+      expect(instances).toHaveLength(2);
+      // Any other close keeps the bounded backoff reconnect.
+      await act(async () => {
+        requestInterfaceDomainRetry("seraph.websocket.v1");
+      });
+      expect(instances).toHaveLength(3);
+      await act(async () => {
+        instances[2].readyState = MockWebSocket.CLOSED;
+        instances[2].onclose?.({ code: 1006, reason: "" });
+        vi.advanceTimersByTime(WS_RECONNECT_DELAY_MS);
+      });
+      expect(instances).toHaveLength(4);
+      unmount();
+    } finally {
+      window.removeEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+      store.useChatStore.setState({
         fetchProfile: original.fetchProfile,
         fetchToolRegistry: original.fetchToolRegistry,
         restoreLastSession: original.restoreLastSession,
@@ -350,5 +440,38 @@ describe("route-block error frames (#1280)", () => {
   it("drops an unknown section and leaves plain errors unchanged", () => {
     expect(buildWsErrorMessage({ type: "error", content: "x", session_id: "s1", step: null, seq: 1, settings_section: "elsewhere" }, "id-2", 2))
       .toEqual({ id: "id-2", role: "error", content: "x", timestamp: 2, sessionId: "s1" });
+  });
+});
+
+describe("chat refused because Cordis is not available", () => {
+  const base: ChatMessage = { id: "e1", role: "error", content: "", timestamp: 1, sessionId: "s1" };
+  const blocked = (code: string, action: string) => ({
+    detail: { code, automatic_retry: false, recovery_action: action, domain: "seraph.http.v1", state: "blocked",
+      recovery: "Seraph is running management-only ... Fix: set CORDIS_NODE_PATH ..." },
+  });
+
+  it("says Cordis is unavailable in one sentence and links the runtime host fix", () => {
+    const message = buildCordisUnavailableMessage(
+      503, blocked("management_only_node_is_version_manager_shim", "restore_cordis_runtime"), base);
+    expect(message).toEqual({
+      ...base,
+      content: "Chat is off because Seraph's Cordis runtime is not available (node_is_version_manager_shim); Open Settings shows the fix.",
+      code: "management_only_node_is_version_manager_shim",
+      recoveryAction: "restore_cordis_runtime",
+      settingsSection: "runtime-host",
+    });
+    expect(message?.content).not.toContain("Message delivery failed");
+  });
+
+  it("covers a Cordis-owned interface whose child is not running", () => {
+    const message = buildCordisUnavailableMessage(503, blocked("cordis_plugin_not_running", "start_cordis_or_roll_back"), base);
+    expect(message?.content).toContain("Cordis runtime is not available (cordis_plugin_not_running)");
+    expect(message?.settingsSection).toBe("runtime-host");
+  });
+
+  it("leaves other answers to the generic error path", () => {
+    expect(buildCordisUnavailableMessage(503, blocked("interface_owner_draining", "finish_owner_transition"), base)).toBeNull();
+    expect(buildCordisUnavailableMessage(500, blocked("management_only_node_missing", "restore_cordis_runtime"), base)).toBeNull();
+    expect(buildCordisUnavailableMessage(503, { detail: "busy" }, base)).toBeNull();
   });
 });

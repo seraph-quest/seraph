@@ -13,6 +13,7 @@ const MODES: { value: ToolPolicyMode; label: string; desc: string }[] = [
 
 export function ToolPolicyModeToggle() {
   const [mode, setMode] = useState<ToolPolicyMode>("full");
+  const [reason, setReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -20,6 +21,7 @@ export function ToolPolicyModeToggle() {
       .then((r) => r.ok ? r.json() : null)
       .then((data) => {
         if (data?.mode) setMode(data.mode);
+        setReason(data?.reason ?? null);
       })
       .catch(() => {});
   }, []);
@@ -35,6 +37,7 @@ export function ToolPolicyModeToggle() {
       });
       if (res.ok) {
         setMode(m);
+        setReason(null);
         await useChatStore.getState().fetchToolRegistry();
       }
     } catch {
@@ -69,6 +72,7 @@ export function ToolPolicyModeToggle() {
           );
         })}
       </div>
+      {reason && <p role="status" className="text-[10px] mt-1 text-retro-text">{reason}</p>}
     </div>
   );
 }

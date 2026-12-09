@@ -1,5 +1,4 @@
 """Fixed Telegram getFile/file HTTPS boundary; no authority or retry policy."""
-import contextlib
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -8,6 +7,7 @@ import httpx
 
 from src.work_board.repository import BoardError
 from src.work_board.document_channel_ingest import validate_file_path
+from src.utils.http_body import closing_body
 
 
 class _TokenRedactingFilter(logging.Filter):
@@ -51,7 +51,7 @@ class TelegramDocumentHTTP:
                         raise BoardError("channel_document_provider_rejected", "Telegram rejected document metadata acquisition", status_code=409)
                     body = bytearray()
                     # Closed on every exit (the bound raises mid-stream), not by the collector.
-                    async with contextlib.aclosing(response.aiter_bytes(65536)) as chunks:
+                    async with closing_body(response.aiter_bytes(65536)) as chunks:
                         async for chunk in chunks:
                             if len(body) + len(chunk) > 8192:
                                 raise BoardError("channel_document_provider_metadata_bound", "Telegram document metadata exceeded its bound", status_code=409)
@@ -65,7 +65,8 @@ class TelegramDocumentHTTP:
                 async with client.stream("GET", byte_url) as response:
                     if response.status_code != 200:
                         raise BoardError("channel_document_provider_rejected", "Telegram rejected document byte acquisition", status_code=409)
-                    yield response.aiter_bytes(65536)
+                    async with closing_body(response.aiter_bytes(65536)) as chunks:
+                        yield chunks
         except BoardError:
             raise
         except Exception:

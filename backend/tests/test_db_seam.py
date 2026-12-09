@@ -1,12 +1,20 @@
 """The single database seam for tests (#1222) and the engine factory it shares
 with production."""
 import asyncio
+import gc
+import re
+import sqlite3
+import sys
 import threading
+import warnings
+from contextlib import asynccontextmanager
 
+import aiosqlite
 import pytest
 from sqlalchemy import event, select, text
 
 import src.db.engine as db_engine
+from src.db.connection import _OwnedConnection, open_connection
 from src.db.models import AuditEvent
 from sqlmodel import SQLModel
 
@@ -16,9 +24,11 @@ from tests.support.db import (
     create_test_database,
     install_database,
     install_session_factory,
+    park_query_until_cancelled,
     remove_test_database,
     take_canonical_engine_violations,
 )
+from tests.support.sync import LIVENESS_SECONDS, settle, within
 
 _LISTENERS = (
     ("connect", db_engine._configure_sqlite_connection),
@@ -55,7 +65,7 @@ def _name(listener) -> str:
 
 async def test_canonical_engine_keeps_its_production_configuration(tmp_path):
     canonical = _configuration(CANONICAL_ENGINE)
-    expected = {"pool": "AsyncAdaptedQueuePool", "size": 20, "max_overflow": 0, "timeout": 3,
+    expected = {"pool": "OwningQueuePool", "size": 20, "max_overflow": 0, "timeout": 3,
                 "pre_ping": True, "echo": db_engine.settings.database_echo,
                 "driver": "sqlite+aiosqlite", "listeners": [True] * len(_LISTENERS),
                 "pool_events": canonical["pool_events"], "engine_events": canonical["engine_events"]}
@@ -331,6 +341,37 @@ async def test_a_second_cancel_during_the_cancellation_rollback_keeps_the_cancel
     assert rows == []
 
 
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_query_cancelled_inside_a_write_transaction_releases_the_writer_lock(db, cancels):
+    """#1361: the cancelled connection's close ends its transaction, not the garbage collector."""
+
+    async def unit_of_work():
+        async with db_engine.get_session() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            await session.execute(text("SELECT name FROM sqlite_master"))
+
+    with park_query_until_cancelled(db.engine, lambda sql: "sqlite_master" in sql,
+                                    release_when_cancelled=False) as query:
+        task = asyncio.create_task(unit_of_work())
+        await query.parked.wait(task=task)
+        task.cancel()
+        await query.cancelled.wait(task=task)
+        await settle()  # the first close now waits behind the running query
+        if cancels == 2:
+            task.cancel()
+            await settle()
+        query.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await within(task, what="the cancelled unit of work ends")
+        # The cancellation's traceback is still alive here; the lock must not be.
+        async with db() as session:
+            session.add(AuditEvent(event_type="after_cancel", summary="next writer"))
+    async with db() as session:
+        rows = (await session.execute(
+            select(AuditEvent).where(AuditEvent.event_type == "after_cancel"))).scalars().all()
+    assert len(rows) == 1
+
+
 async def test_a_cancel_during_a_non_cancellation_rollback_propagates(db, monkeypatch):
     """Only a cancellation absorbs a second cancel; for KeyboardInterrupt it is new."""
     rollback_entered = asyncio.Event()
@@ -405,3 +446,193 @@ async def test_late_tables_get_the_template_schema_and_indexes(db, tmp_path, _db
     assert "zz_late_registered_probe" in support_db._template.tables
     assert not database.path.exists()
     assert not database.path.with_name(database.path.name + "-wal").exists()
+
+
+async def test_close_releases_the_lock_of_a_cursor_made_by_a_connection_shortcut(tmp_path):
+    path = tmp_path / "shortcut.db"
+    with sqlite3.connect(path) as setup:
+        setup.execute("CREATE TABLE t (n INTEGER)")
+        setup.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)])
+    setup.close()
+    connection = await open_connection(str(path))
+    # The raw connection's own ``execute``, held with rows left to read.
+    held = await connection._execute(connection._conn.execute, "SELECT n FROM t")
+    await connection.close()
+    writer = sqlite3.connect(path, timeout=0)
+    try:
+        with writer:
+            writer.execute("INSERT INTO t VALUES (3)")
+    finally:
+        writer.close()
+    del held
+
+
+async def test_closing_a_connection_that_never_connected_returns(tmp_path):
+    await within(open_connection(str(tmp_path / "unused.db")).close(), what="close without a worker returns")
+
+
+async def test_a_dropped_connection_ends_its_worker_even_when_the_warning_is_an_error(
+        tmp_path, monkeypatch, request):
+    gc.collect()  # connections earlier tests left are not this test's
+    raised = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda unraisable: raised.append(str(unraisable.exc_value)))
+    connection = await open_connection(str(tmp_path / "dropped.db"))
+    worker = connection._thread
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        del connection
+        gc.collect()
+    await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
+    assert not worker.is_alive()
+    (message,) = [text for text in raised if "was deleted before being closed" in text]
+    # No ignore in the suite hides a connection that nobody closed (#1241).
+    ignored = [entry.split(":")[1] for entry in request.config.getini("filterwarnings")
+               if entry.startswith("ignore:") and entry.endswith(":ResourceWarning")]
+    assert not any(re.match(pattern, message) for pattern in ignored)
+
+
+async def _use(database_engine):
+    async with database_engine.connect() as connection:
+        return (await connection.execute(text("SELECT 1"))).scalar_one()
+
+
+async def _worker_ended(connection, what):
+    await asyncio.to_thread(connection._thread.join, LIVENESS_SECONDS)
+    assert not connection._thread.is_alive(), f"{what} left its worker running"
+    assert connection._connection is None
+
+
+@pytest.mark.parametrize("interruption", ["cancelled", "cancelled twice", "failed"])
+@pytest.mark.parametrize("which", ["first", "later", "reconnect"])
+async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monkeypatch, which, interruption):
+    """Whatever setup step is cut short, the caller sees that cause, the worker ends and the pool still works."""
+    real_execute, real_close = aiosqlite.Connection._execute, _OwnedConnection.close
+    seen, steps, interrupt_at, user = [], 0, None, None
+
+    async def close(self):
+        if interruption == "cancelled twice" and user is not None and not user.done():
+            user.cancel()  # lands while the interrupted caller waits for this close, if it does
+        await real_close(self)
+
+    async def interrupted(self, fn, *args, **kwargs):
+        nonlocal steps
+        if self not in seen:
+            seen.append(self)
+        steps += 1
+        if steps == interrupt_at and interruption == "failed":
+            raise sqlite3.OperationalError("interrupted setup step")
+        if steps == interrupt_at:
+            asyncio.current_task().cancel()  # lands while this step is queued on the worker
+        return await real_execute(self, fn, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "_execute", interrupted)
+    monkeypatch.setattr(_OwnedConnection, "close", close)
+    setup_ended = []
+
+    @asynccontextmanager
+    async def prepared():
+        """An engine whose next connect opens a new connection of the kind ``which``."""
+        database_engine = db_engine.create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'setup.db'}")
+        event.listen(database_engine.sync_engine, "connect", lambda *_: setup_ended.append(steps))
+        try:
+            if which == "first":
+                yield database_engine
+            elif which == "later":
+                async with database_engine.connect():  # held, so the next connect opens another one
+                    yield database_engine
+            else:
+                async with database_engine.connect() as connection:
+                    await connection.invalidate()  # its pool record stays and reconnects
+                yield database_engine
+        finally:
+            await database_engine.dispose()
+
+    async with prepared() as database_engine:
+        steps = 0
+        setup_ended.clear()
+        assert await _use(database_engine) == 1
+        setup_steps = setup_ended[0]
+    assert setup_steps >= 5  # two SQL functions and three pragmas
+
+    for step in range(1, setup_steps + 1):
+        async with prepared() as database_engine:
+            seen.clear()
+            steps, interrupt_at = 0, step
+            pool = database_engine.sync_engine.pool
+            in_use = pool.checkedout()
+            user = asyncio.create_task(_use(database_engine))
+            (outcome,) = await asyncio.gather(user, return_exceptions=True)
+            interrupt_at = None
+            if interruption == "failed":
+                assert "interrupted setup step" in str(outcome), (step, outcome)
+            else:
+                assert type(outcome) is asyncio.CancelledError, (step, outcome)
+            assert pool.checkedout() == in_use, f"setup step {step} lost a place in the pool"
+            (dropped,) = seen
+            await _worker_ended(dropped, f"setup step {step}")
+            assert await _use(database_engine) == 1
+
+
+async def test_a_connection_cancelled_behind_another_tasks_first_setup_is_closed(tmp_path, monkeypatch):
+    """SQLAlchemy runs an engine's first setup under a lock; a second task waits there with an open connection."""
+    real_connect, real_execute = aiosqlite.Connection._connect, aiosqlite.Connection._execute
+    opened, second_open = [], asyncio.Event()
+    first_in_setup, release = asyncio.Event(), asyncio.Event()
+
+    async def connect(self):
+        result = await real_connect(self)
+        opened.append(self)
+        if len(opened) == 2:
+            second_open.set()
+        return result
+
+    async def execute(self, fn, *args, **kwargs):
+        if self is opened[0] and not release.is_set():
+            first_in_setup.set()
+            await release.wait()
+        return await real_execute(self, fn, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "_connect", connect)
+    monkeypatch.setattr(aiosqlite.Connection, "_execute", execute)
+    database_engine = db_engine.create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'first.db'}")
+    try:
+        first = asyncio.create_task(_use(database_engine))
+        await within(first_in_setup.wait(), what="the first task setting its connection up")
+        second = asyncio.create_task(_use(database_engine))
+        await within(second_open.wait(), what="the second task opening its connection")
+        await settle()
+        assert not second.done()
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        await _worker_ended(opened[1], "the cancelled wait")
+        release.set()
+        assert await first == 1
+        assert await _use(database_engine) == 1
+    finally:
+        release.set()
+        await database_engine.dispose()
+
+
+async def test_aiosqlite_still_has_the_internals_the_owned_close_uses(tmp_path):
+    """``src/db/connection.py`` depends on these private names; a driver upgrade that moves one fails here."""
+    from aiosqlite import core
+
+    connection = aiosqlite.connect(str(tmp_path / "stock.db"))
+    missing = [name for name in ("_running", "_connection", "_thread", "_tx") if name not in vars(connection)]
+    assert not missing, f"aiosqlite.Connection no longer sets {missing}; update src/db/connection.py"
+    assert connection._connection is None and connection._thread.ident is None  # no worker before the connect
+    await connection
+    raw, worker = connection._connection, connection._thread
+    assert isinstance(raw, sqlite3.Connection) and connection._running and worker.is_alive()
+    # Clearing either one refuses new queries, so nothing can queue behind the close.
+    connection._running = False
+    with pytest.raises(ValueError):
+        await within(connection.execute("SELECT 1"), what="a stopped connection refuses a query")
+    connection._running, connection._connection = True, None
+    with pytest.raises(ValueError):
+        await within(connection.execute("SELECT 1"), what="a connection without its database refuses a query")
+    # The worker runs a queued function without a future, and its sentinel result ends the thread.
+    connection._tx.put_nowait((None, lambda: (raw.close(), core._STOP_RUNNING_SENTINEL)[1]))
+    await asyncio.to_thread(worker.join, LIVENESS_SECONDS)
+    assert not worker.is_alive(), "the sentinel no longer ends the worker"

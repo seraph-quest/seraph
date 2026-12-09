@@ -202,20 +202,22 @@ Frontend tests use [Vitest](https://vitest.dev/) with jsdom, configured in `vite
 
 ## Writing New Tests
 
-### Backend: Using the `async_db` Fixture
+### Backend: Using the `db` Fixture
 
-All database-dependent tests use the shared `async_db` fixture from `conftest.py`. It creates an in-memory SQLite database and patches `get_session` across all modules.
+A test that touches the database uses the shared `db` fixture from `conftest.py` (`async_db` is its older name). It creates a SQLite file for that test with the production engine factory, and every `get_session` caller uses it. Do not patch `get_session`.
+
+A test that needs another database builds its engine with `create_database_engine` from `src.db.engine`, so foreign keys, WAL and the lock wait are the production ones. Use a plain SQLAlchemy engine only when the test needs something else: an old schema to migrate, a copied or closed database file, or a managed backup that refuses WAL files.
 
 ```python
 from src.agent.session import SessionManager
 
-async def test_example(async_db):
+async def test_example(db):
     sm = SessionManager()
     session = await sm.get_or_create("test-id")
     assert session.title == "New Conversation"
 ```
 
-For HTTP endpoint tests, use the `client` fixture (which depends on `async_db`):
+For HTTP endpoint tests, use the `client` fixture (which depends on `db`):
 
 ```python
 async def test_list_goals(client):
@@ -255,9 +257,10 @@ Tests run automatically on pushes to `develop` and `main`, plus pull requests ta
 
 Jobs:
 - **test-determinism**: the per-file hazard ratchet (`scripts/check_test_determinism.py`) and the quarantine list.
-- **backend-tests**: 10 shards, one pytest process per file, quarantined tests skipped, a JUnit report uploaded per shard; failed nodes are rerun alone only to classify them (the job stays red). The toolchain comes from `.github/actions/backend-test-env`.
+- **backend-tests**: 16 shards, one pytest process per file, quarantined tests skipped, a JUnit report uploaded per shard; failed nodes are rerun alone only to classify them (the job stays red). The toolchain comes from `.github/actions/backend-test-env`.
 - **stress-changed-tests** (pull requests): the backend test files the change adds or modifies, 20 runs under CPU contention in printed random orders.
 - **quarantine-lane**: quarantined tests only, non-blocking.
+- **daemon-tests**: every test in `daemon/tests`, on Linux with the macOS boundaries patched.
 - **frontend-tests** and **docs-contract**.
 
 `.github/workflows/test-determinism-scheduled.yml` runs daily on `develop`: random order, one process per shard, a UTC+14 pass and the realtime files under contention. The lane, triage and quarantine rules are in `AGENTS.md`.

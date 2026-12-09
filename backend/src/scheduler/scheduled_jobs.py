@@ -215,6 +215,72 @@ class _GovernedScheduleArtifactCleanupRequired(RuntimeError):
             self.__cause__ = cause
 
 
+# #1367/#1385: the ``background_job_status`` source of a capability-seam refusal.
+OCCURRENCE_SEAM_STATUS_SOURCE = "capability_seam"
+
+
+class _OccurrenceSeamRefused(RuntimeError):
+    """A mail or calendar seam refused a governed occurrence inside its admitting transaction."""
+
+    def __init__(self, code: str, block: Any) -> None:
+        super().__init__(code)
+        self.code = code
+        self.block = block
+
+
+def _require_occurrence_seam(seam_module: str) -> None:
+    """The occurrence's one seam check: synchronous, the last step before its admitting commit.
+
+    It asks the seam module's own ``CapabilitySeam`` (as its ``available()`` does),
+    never the process registry: the decision must not depend on registry state.
+    """
+    import importlib
+
+    module = importlib.import_module(seam_module)
+    item = module.mail_seam if module.DOMAIN == "seraph.mail.v1" else module.calendar_seam
+    block = item.evaluate()
+    if block is not None:
+        raise _OccurrenceSeamRefused(module.UNAVAILABLE_CODE, block)
+
+
+async def _record_occurrence_refusal(job: dict[str, Any], refused: _OccurrenceSeamRefused,
+                                     **counts: Any) -> dict[str, Any]:
+    """Make a refused occurrence visible; nothing was reserved, claimed or contacted.
+
+    The admitting transaction rolled back, so no occurrence row, claim or
+    provider contact exists. The refusal is the scheduled run's ``blocked``
+    outcome and this job's durable ``background_job_status`` block (one audit
+    event per transition into it); the next admitted occurrence clears it.
+    """
+    job_key = f"user_cron:{job.get('id')}"
+    block = refused.block
+    try:
+        from src.scheduler import job_status
+
+        state = await job_status.record_blocked(job_key, refused.code, block.recovery,
+                                                source=OCCURRENCE_SEAM_STATUS_SOURCE)
+        if state["notify"]:
+            await log_scheduler_job_event(job_name=job_key, outcome="blocked", details={
+                "reason": refused.code, "domain": block.domain, "state": block.state,
+                "recovery": block.recovery_action})
+    except Exception:  # noqa: BLE001 - the run's blocked outcome stays the visible record
+        logger.warning("Could not record the %s capability block", job_key, exc_info=True)
+    return {"status": "blocked", "occurrence_id": None, "replayed": False, "provider_contact": False,
+            "failure_code": refused.code, "recovery_action": block.recovery_action,
+            "memory_status": "no_learning", **counts}
+
+
+async def _clear_occurrence_refusal(job: dict[str, Any]) -> None:
+    """An admitted occurrence clears this job's earlier capability-seam block."""
+    try:
+        from src.scheduler import job_status
+
+        await job_status.clear_source(f"user_cron:{job.get('id')}", OCCURRENCE_SEAM_STATUS_SOURCE,
+                                      states=("blocked",))
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not clear the capability block of %s", job.get("id"), exc_info=True)
+
+
 class _ProcedureScheduleDeferred(RuntimeError):
     """A reviewed procedure schedule is currently ineligible without contact."""
 
@@ -1053,6 +1119,12 @@ async def _run_governed_calendar_observation(
             allowed_fields_json = consent.allowed_fields_json
             window_minutes_raw = consent.window_minutes
             max_events_raw = consent.max_events
+            # #1385: the due-event read contacts Google, so the calendar seam
+            # decides here, the last step before this transaction commits the
+            # reserved and claimed occurrence (nothing is awaited after it). A
+            # refusal rolls the reservation, claim and run binding back.
+            _require_occurrence_seam("src.runtime_plugins.calendar_seam")
+        await _clear_occurrence_refusal(job)
 
         calendar_id = decrypt(calendar_id_ciphertext)
         allowed_fields = set(json.loads(allowed_fields_json or "[]"))
@@ -1270,6 +1342,15 @@ async def _run_governed_calendar_observation(
                         "action_digest": current_binding.action_digest,
                     }
                 )
+                proposed = await db.scalar(sa_select(WorkBoardTask.task_id).where(
+                    WorkBoardTask.owner_principal_id == owner_principal_id,
+                    WorkBoardTask.owner_session_id == owner_session_id,
+                    WorkBoardTask.idempotency_scope == "calendar-observation",
+                    WorkBoardTask.idempotency_key == observation_key))
+                if proposed is not None:
+                    # This event revision already has its card, possibly one an earlier version put in Todo.
+                    task_ids.append(proposed)
+                    continue
                 typed_input = {
                     "schema_version": 1,
                     "consent_id": current_consent.consent_id,
@@ -1308,7 +1389,8 @@ async def _run_governed_calendar_observation(
                             body="Calendar observation selected a bounded event for operator review.",
                             goal_id=current_binding.goal_id,
                             goal_revision=int(current_binding.goal_revision),
-                            status="todo",
+                            # The dispatcher runs Todo cards, so a proposal waits for the operator in Triage.
+                            status="triage",
                             capability_id="calendar.meeting-prep.v1",
                             input_artifact_id=metadata.artifact_id,
                             priority=40,
@@ -1338,6 +1420,8 @@ async def _run_governed_calendar_observation(
             "task_ids": task_ids[:10],
             "calendar_list_revision": revision.digest,
         }
+    except _OccurrenceSeamRefused as refused:
+        return await _record_occurrence_refusal(job, refused, event_count=0)
     except (Exception, asyncio.CancelledError) as exc:
         await _persist_failure(exc)
         raise
@@ -1475,6 +1559,12 @@ async def _run_governed_mail_metadata_scan(
                     "failure_code": quiet_reason,
                     "recovery_action": "retry_next_occurrence",
                 }
+            # #1367: the metadata scan contacts Gmail, so the mail seam decides
+            # here, the last step before this transaction commits the reserved
+            # and claimed occurrence (nothing is awaited after it). A refusal
+            # rolls the reservation, claim and run binding back.
+            _require_occurrence_seam("src.runtime_plugins.mail_seam")
+        await _clear_occurrence_refusal(job)
 
         async def authority_check() -> None:
             async with get_session() as check_db:
@@ -1756,6 +1846,8 @@ async def _run_governed_mail_metadata_scan(
                 "provider_contact": True,
                 "memory_status": "no_learning",
             }
+    except _OccurrenceSeamRefused as refused:
+        return await _record_occurrence_refusal(job, refused, new_count=0, notice_count=0)
     except (Exception, asyncio.CancelledError) as exc:
         await settle_failure(exc)
         raise
@@ -2668,6 +2760,7 @@ async def execute_scheduled_job(job_id: str, *, scheduled_slot_utc: datetime | N
                     "occurrence_id": observation.get("occurrence_id"),
                     "event_count": observation.get("event_count", 0),
                     "replayed": bool(observation.get("replayed", False)),
+                    **({"failure_code": observation["failure_code"]} if observation.get("failure_code") else {}),
                 },
             )
             await log_scheduler_job_event(
@@ -2735,6 +2828,7 @@ async def execute_scheduled_job(job_id: str, *, scheduled_slot_utc: datetime | N
                     "baseline_complete": bool(observation.get("baseline_complete", False)),
                     "coverage": observation.get("coverage") or {},
                     "memory_status": "no_learning",
+                    **({"failure_code": observation["failure_code"]} if observation.get("failure_code") else {}),
                 },
             )
             await log_scheduler_job_event(

@@ -8,11 +8,17 @@ import { applyThemePreference } from "./lib/theme";
 import { useChatStore } from "./stores/chatStore";
 import { OperatorAuthGate } from "./components/auth/OperatorAuthGate";
 import { InterfaceDomainBlockBanner } from "./components/InterfaceDomainBlockBanner";
+import { handleConnectorCallback } from "./lib/connectorCallback";
 
 function AuthenticatedApp() {
   const { sendMessage, skipOnboarding } = useWebSocket();
   const themePreference = useChatStore((s) => s.themePreference);
   useKeyboardShortcuts();
+
+  useEffect(() => {
+    // #1309: a connector's sign-in comes back to /connectors/callback once.
+    if (typeof window !== "undefined") void handleConnectorCallback();
+  }, []);
 
   useEffect(() => {
     if (typeof document === "undefined") return;

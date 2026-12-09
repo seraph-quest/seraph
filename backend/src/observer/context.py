@@ -4,6 +4,10 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Optional
 
+# ``observer_source_status`` of a source this refresh did not read by design (goals without a
+# scope). It is neither a success nor a fault: quality and confidence are those of the other sources.
+SOURCE_LEFT_OUT = "left_out"
+
 
 @dataclass
 class CurrentContext:
@@ -60,6 +64,8 @@ class CurrentContext:
     # (the source raised or has no runner) or "source_degraded:<type>" (it
     # reported degraded).
     data_quality_reason: Optional[str] = None
+    # The calendar is the only source this refresh could not read; every other source is good.
+    only_calendar_unavailable: bool = False
     observer_confidence: str = "grounded"
     salience_level: str = "low"
     salience_reason: str = "background"
@@ -76,12 +82,36 @@ class CurrentContext:
             data["last_native_notification_at"] = data["last_native_notification_at"].isoformat()
         return data
 
+    @property
+    def decision_quality(self) -> str:
+        """``data_quality`` for deciding whether to act or speak (#1361).
+
+        The calendar is optional: failing to read it alone (an expired Google
+        login, say) is shown as degraded but never holds messages back.
+        """
+        if self.data_quality == "degraded" and self.only_calendar_unavailable:
+            return "good"
+        return self.data_quality
+
+    @property
+    def calendar_unavailable(self) -> bool:
+        """The calendar could not be read: no events here does not mean an empty calendar."""
+        reason = self.data_quality_reason or ""
+        return reason.startswith("observer_inactive:") or bool(
+            {"source_degraded:calendar", "source_error:calendar"} & set(reason.split(",")))
+
     def to_prompt_block(self) -> str:
         """Format as a text block for agent context injection."""
         lines = [
             f"Time: {self.time_of_day} ({self.day_of_week})",
             f"Working hours: {'yes' if self.is_working_hours else 'no'}",
         ]
+        if (self.data_quality_reason or "").startswith("observer_inactive:"):
+            # #1360: the observer is blocked, so there is no live time, calendar, git or screen context.
+            lines.append(
+                "Observer: inactive "
+                f"({self.data_quality_reason.split(':', 1)[1]}); no live time, calendar, git or screen context"
+            )
 
         if self.current_event:
             lines.append(f"Current event: {self.current_event}")

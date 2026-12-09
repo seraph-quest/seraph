@@ -23,14 +23,19 @@ def payload_checkpoint(run, identifier):
 
 
 async def fund_fixed_group(jobs, *, parent_id, owner, fencing_token):
-    """Both exact prompt-ready slot rows or neither; no independent counter."""
+    """Both exact prompt-ready slot rows or neither; no independent counter.
+
+    Bounded verification (#1095): the slot rows are read by their fixed ids,
+    each checked against its stored digest; nothing reads the whole ledger.
+    """
+    from src.db.models import InferenceAccountingOwner
     from src.workflows.job_runtime import _assert_canonical_goal_fence
     now = datetime.now(timezone.utc)
     async with jobs._session() as db:
         await jobs._accounting_begin(db)
-        account, rows = await jobs._accounting_rows(db)
+        account = await db.get(InferenceAccountingOwner, "deployment")
         with _continuity_lock(Path(settings.workspace_dir).resolve()) as workspace:
-            jobs._assert_accounting_continuity(workspace, account, rows, db=db)
+            ledger = await jobs._open_ledger(db, workspace, account)
             parent = await jobs._fetch(db, parent_id)
             jobs._assert_lease(parent, owner=owner, fencing_token=fencing_token)
             if parent.status != "running" or parent.job_kind != PARENT_KIND or _utc(parent.deadline_at) <= now:
@@ -74,7 +79,7 @@ async def fund_fixed_group(jobs, *, parent_id, owner, fencing_token):
                 group_binding = {"kind": "research_group_reservation", "parent_job_id": parent_id,
                     "creation_digest": creation["creation_digest"], "slot": slot,
                     "prompt_ready_fence": child.fencing_token, "group_call_ids": ["remote:"+item for item in creation["child_ids"]]}
-                existing = next((row for row in rows if row.operation_id == operation_id), None)
+                existing = await jobs._ledger_row(db, ledger, operation_id)
                 expected = {"job_id": child_id, "owner_id": child.owner_principal_id,
                     "goal_id": child.goal_id, "goal_revision": child.goal_revision,
                     "payload_digest": ready["payload_digest"], "policy_digest": policy_digest,
@@ -92,7 +97,7 @@ async def fund_fixed_group(jobs, *, parent_id, owner, fencing_token):
                     raise InferenceAccountingError("research_group_partial_reservation")
                 from src.workflows.inference_accounting import _RESEAL_PENDING_KEY
                 if db.info.get(_RESEAL_PENDING_KEY):
-                    await jobs._persist_accounting_witness(db, workspace, account, rows)
+                    await jobs._persist_accounting_witness(db, workspace, account)
                 return [_operation_payload(item[3]) for item in candidates]
             created = []
             for child, expected, group_binding, _existing in candidates:
@@ -103,9 +108,8 @@ async def fund_fixed_group(jobs, *, parent_id, owner, fencing_token):
                     created_at=now.replace(tzinfo=None), updated_at=now.replace(tzinfo=None),
                     evidence_json=_json([{"kind": "reservation", "memory_status": "no_learning"}, group_binding]), **expected)
                 db.add(row)
-                rows.append(row)
                 created.append(row)
-            await jobs._persist_accounting_witness(db, workspace, account, rows)
+            await jobs._persist_accounting_witness(db, workspace, account, created)
             return [_operation_payload(row) for row in created]
 
 
@@ -190,6 +194,35 @@ async def discovery_accounting_scope(jobs, *, job_id=None, operation_id=None):
         yield policy
 
 
+def _sealed_programme_binding(row):
+    """The programme binding a request record sealed at admission, if any.
+
+    Evidence is covered by the row digest, so this survives an edit to the
+    unsealed run row (#1098 review, #1095).
+    """
+    try:
+        entries = [entry for entry in json.loads(row.evidence_json or "[]")
+            if isinstance(entry, dict) and entry.get("kind") == "goal_programme_binding"]
+    except (TypeError, ValueError) as exc:
+        raise InferenceAccountingError("programme_cost_original_lineage_changed") from exc
+    if not entries:
+        return None
+    if len(entries) != 1:
+        raise InferenceAccountingError("programme_cost_original_lineage_changed")
+    return {"binding": entries[0].get("binding"), "native_job_id": entries[0].get("native_job_id")}
+
+
+def _sealed_binding_model(joined, sealed):
+    """The sealed binding as the current model, compared model to model.
+
+    A field later added with a default keeps earlier sealed rows equal.
+    """
+    try:
+        return type(joined).model_validate(sealed)
+    except (TypeError, ValueError) as exc:
+        raise InferenceAccountingError("programme_cost_original_lineage_changed") from exc
+
+
 async def discovery_generation_budget(jobs, db, run, rows, *, operation_id=None, payload_digest=None):
     """A programme's request lineage and prompt checks in the sole ledger writer.
 
@@ -223,13 +256,23 @@ async def discovery_generation_budget(jobs, db, run, rows, *, operation_id=None,
     parents = {parent.run_identity: parent for parent in runs}
     for row in rows:
         parent = parents.get(row.job_id)
+        # Membership also comes from the row's digest-covered programme
+        # evidence, not only the run row's unsealed job kind and authority: an
+        # edit to the run row makes the two disagree (refused), never hides a
+        # row from the programme's lineage checks (#1095).
+        sealed = _sealed_programme_binding(row)
         if parent is None:
-            if row.owner_id == DISCOVERY_SERVICE:
+            if row.owner_id == DISCOVERY_SERVICE or sealed is not None:
                 raise InferenceAccountingError("programme_cost_original_job_missing")
             continue
-        if parent.job_kind != DISCOVERY_KIND:
+        joined = (discovery_authority(parent.declared_authority_json).programme_binding
+            if parent.job_kind == DISCOVERY_KIND else None)
+        if sealed is not None and (joined is None or sealed["native_job_id"] != parent.run_identity
+                or _sealed_binding_model(joined, sealed["binding"]) != joined):
+            raise InferenceAccountingError("programme_cost_original_lineage_changed")
+        if joined is None:
             continue
-        original = discovery_authority(parent.declared_authority_json).programme_binding
+        original = joined
         if original.programme_id != binding.programme_id or original.owner_identity_id != binding.owner_identity_id:
             continue
         if original != binding:

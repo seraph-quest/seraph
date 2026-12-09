@@ -26,6 +26,8 @@ AI assistant backend powered by FastAPI, smolagents, and LiteLLM-compatible prov
 2. Install dependencies:
    ```bash
    cd backend
+   # On Linux first: a system or python.org Python 3.12 (see the root README)
+   # uv venv --python-preference only-system --python 3.12
    uv sync
    ```
 
@@ -86,16 +88,16 @@ Receive (streamed):
 | `AGENT_MAX_STEPS` | `10` | Max agent reasoning steps |
 | `DEBUG` | `false` | Enable debug mode |
 | `WORKSPACE_DIR` | `/app/data` | Agent file workspace |
-| `LOCAL_MODEL` | - | Model id for the local runtime profile |
-| `LOCAL_LLM_API_KEY` | - | Historical local-runtime credential; inactive while OpenRouter-only mode is enabled |
-| `LOCAL_LLM_API_BASE` | - | Historical local-runtime endpoint; inactive while OpenRouter-only mode is enabled |
+| `LOCAL_MODEL` | - | Historical local-runtime model id; creates no route. Being retired under ADR-040: use "Your own server" in Settings → Model |
+| `LOCAL_LLM_API_KEY` | - | Historical local-runtime credential; creates no route (retired under ADR-040) |
+| `LOCAL_LLM_API_BASE` | - | Historical local-runtime endpoint; creates no route (retired under ADR-040) |
 | `SCREEN_CAPTURE_ARCHIVE_DIR` | `~/Library/Application Support/Seraph/artifacts/screen-captures` | Durable local archive root for preserved screen capture images, redacted provider output, and normalized JSON served by localhost-only observer artifact endpoints |
 | `SCREEN_ANALYSIS_MIN_SECONDS_BETWEEN_CAPTURES` | `0` | Minimum seconds between screen-analysis captures; `0` disables this throttle |
 | `SCREEN_ANALYSIS_MAX_DAILY_CAPTURES` | `0` | Daily screen-analysis capture cap; `0` means unlimited |
 | `SCREEN_CAPTURE_ARCHIVE_RETENTION_DAYS` | `365` | Operator-visible retention posture for preserved captures |
 | `SCREEN_CAPTURE_ARCHIVE_MAX_MB` | `0` | Operator-visible archive size budget; `0` means unlimited |
 | `REPORT_ARCHIVE_DIR` | `$WORKSPACE_DIR/artifacts/reports` | Durable local archive root for stored report text/JSON artifacts used by future analysis |
-| `END_OF_DAY_REPORT_ENABLED` | `true` | Enables the stored end-of-day goal report scheduler job; base layer of the patch row `seraph.scheduler.v1#end_of_day_report` (#1206, removal #1341) |
+| `END_OF_DAY_REPORT_ENABLED` | `true` | Enables the stored end-of-day goal report scheduler job; deprecated base layer of the patch row `seraph.scheduler.v1#end_of_day_report` (still honoured; each boot that sets it logs and audits it; removal #1341) |
 | `END_OF_DAY_REPORT_HOUR` | `21` | Local hour for the end-of-day goal report |
 | `END_OF_DAY_REPORT_LLM_ENABLED` | `false` | Enables LLM drafting for the report; default deterministic mode avoids sending screen-derived summaries to a provider |
 | `EMAIL_REPORTS_ENABLED` | `false` | Enables email delivery for reports after local storage |
@@ -141,8 +143,11 @@ Receive (streamed):
 ## Historical profile recipes
 
 The following recipes document the pre-#775 configurable provider surface for
-rollback and migration review. They must not be enabled for the active
-OpenRouter-only phase.
+rollback and migration review. They create no route under ADR-035. The local
+profiles below (`LOCAL_MODEL`, `LOCAL_LLM_API_BASE`, `local-ollama`) are being
+retired: under [ADR-040](../docs/implementation/decisions/040-operator-own-model-server.md)
+the only way to run a slot on a model server you operate is the "Your own
+server" choice in Settings → Model, never these environment values.
 
 ```bash
 # Built-in named profiles:

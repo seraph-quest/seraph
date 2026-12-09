@@ -11,9 +11,9 @@ the test's own fixtures has been finalized:
     The check runs just before the runner closes the loop, after every async
     fixture on that loop (including the ``db`` fixture's tracked-task drain)
     has finished. A loop finalizer task closing an async generator nobody
-    closed counts too, unless the generator belongs to a package in
-    ``THIRD_PARTY_FINALIZED_GENERATORS`` (#1244). Only pytest-asyncio's runner
-    loop is checked: tasks left on a loop a test runs itself (``asyncio.run``,
+    closed counts too, whichever package the generator belongs to (src closes
+    httpx's nested ones with ``src.utils.http_body``, #1244). Only
+    pytest-asyncio's runner loop is checked: tasks left on a loop a test runs itself (``asyncio.run``,
     an anyio portal) are cancelled by that loop's own close and not reported.
 ``threads``
     A thread started during the test that is still running test or product
@@ -106,14 +106,6 @@ class ProcessLifetimeThread:
 # narrow as the evidence allows and delete it with the fix of its issue.
 LEAK_EXCEPTIONS: tuple[LeakException, ...] = ()
 
-# Third-party packages whose internal async generators a loop finalizer may
-# close after the owning code already closed what it holds (#1244): httpx
-# iterates nested generators per response (aiter_bytes -> aiter_raw -> the
-# transport stream) and closing the outer one does not close the inner ones.
-# src closes every generator it owns with contextlib.aclosing; an unclosed
-# generator from src or tests still fails the task check.
-THIRD_PARTY_FINALIZED_GENERATORS: tuple[str, ...] = ("httpx", "httpcore")
-
 PROCESS_LIFETIME_THREADS: tuple[ProcessLifetimeThread, ...] = (
     ProcessLifetimeThread(
         "LanceDBBackgroundEventLoop", "lancedb (src.memory.vector_store)",
@@ -123,6 +115,11 @@ PROCESS_LIFETIME_THREADS: tuple[ProcessLifetimeThread, ...] = (
         "seraph-browser-transport", "src.browser.pinned_transport._BLOCKING_TRANSPORT_EXECUTOR",
         "the two-slot process-wide blocking transport lane; its workers start on first use and live "
         "for the process by design",
+    ),
+    ProcessLifetimeThread(
+        "seraph-process-launcher", "src.tools.process_tools._launcher",
+        "#1103 the one thread that forks every agent-command sandbox; bwrap's --die-with-parent is "
+        "thread-scoped, so it must live for the process by design (started on the first sandboxed launch)",
     ),
     ProcessLifetimeThread(
         "DDGS_", "ddgs.DDGS.get_executor (src.tools.web_search_tool)",
@@ -423,7 +420,8 @@ def describe_task(task: asyncio.Task) -> str:
     if generator is not None:
         code = generator.ag_code
         return (f"task {task.get_name()!r} finalizing the unclosed async generator {code.co_qualname} "
-                f"({Path(code.co_filename).name}:{code.co_firstlineno}); close it with contextlib.aclosing")
+                f"({Path(code.co_filename).name}:{code.co_firstlineno}); close it with contextlib.aclosing "
+                "(an HTTP response body: src.utils.http_body.closing_body)")
     coro = task.get_coro()
     qualname = getattr(getattr(coro, "cr_code", None), "co_qualname", None) or repr(coro)
     return f"task {task.get_name()!r} running {qualname}"
@@ -445,18 +443,10 @@ def finalized_generator(task: asyncio.Task):
     return None
 
 
-def _excused_finalizer(task: asyncio.Task) -> bool:
-    generator = finalized_generator(task)
-    if generator is None:
-        return False
-    filename = Path(generator.ag_code.co_filename).parts
-    return any(package in filename for package in THIRD_PARTY_FINALIZED_GENERATORS)
-
-
 def pending_tasks(loop: asyncio.AbstractEventLoop) -> list[asyncio.Task]:
     if loop.is_closed():
         return []
-    return [task for task in asyncio.all_tasks(loop) if not task.done() and not _excused_finalizer(task)]
+    return [task for task in asyncio.all_tasks(loop) if not task.done()]
 
 
 # ── Plugin ──────────────────────────────────────────────

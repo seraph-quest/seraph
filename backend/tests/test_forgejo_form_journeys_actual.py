@@ -86,7 +86,7 @@ async def test_actual_signed_form_complete_journey(accounting_db, monkeypatch, p
         configured = await client.put(base+"/connection", json={"vault_key":"form-disposable-input","expected_revision":0})
         assert configured.status_code == 200, configured.text
         assert configured.json()["reviewed_form_profile_ids"] == []
-        assert (await client.put(base+"/connection/read-consent", json={"expected_revision":1,"duration_seconds":900,"read_ack":True})).status_code == 200
+        assert (await client.put(base+"/connection/read-consent", json={"expected_revision":1,"read_ack":True})).status_code == 200
         common = {"goal_id":goal["id"],"goal_revision":goal["revision"],"expected_revision":1}
         async def prepare(operation, **kwargs):
             response = await client.post(base+"/jobs", json={**common,"operation":operation,"request_key":str(uuid.uuid4()),**kwargs})
@@ -216,7 +216,7 @@ async def test_actual_approval_is_invalidated_by_site_account_profile_or_value_d
         for key in ("form-drift-input", "form-drift-other-input"):
             await vault_repository.store(key, json.dumps(credentials), owner_principal_id=principal)
         assert (await client.put(base+"/connection", json={"vault_key": "form-drift-input", "expected_revision": 0})).status_code == 200
-        assert (await client.put(base+"/connection/read-consent", json={"expected_revision": 1, "duration_seconds": 900, "read_ack": True})).status_code == 200
+        assert (await client.put(base+"/connection/read-consent", json={"expected_revision": 1, "read_ack": True})).status_code == 200
         common = {"goal_id": goal["id"], "goal_revision": goal["revision"], "expected_revision": 1}
 
         async def prepare(operation, **kwargs):

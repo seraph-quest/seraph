@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import os
@@ -34,8 +35,12 @@ import stat
 import uuid
 import zipfile
 from typing import Any, Callable
+from urllib.parse import quote
 
 from src.workspace.state_registry import (
+    REBUILT_DIRECTORIES,
+    UnarchivableNameError,
+    VAULT_KEY_PATH,
     WorkspaceStateError,
     WorkspaceStateClass,
     WorkspaceStateRegistry,
@@ -44,6 +49,7 @@ from src.workspace.state_registry import (
     WORK_BOARD_ROUTINE_BINDING_TABLE,
     canonical_workspace_root,
     canonical_workspace_root_identity,
+    secret_file_required,
     _canonical_json,
     _sha256_bytes,
     work_board_input_artifact_contract,
@@ -64,6 +70,8 @@ MAX_ARCHIVE_MEMBERS = 4096
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_JOURNAL_BYTES = 1024 * 1024
 _OWNER_LOCK_LOGICAL_PATH = ".seraph-workspace-maintenance.lock"
+# What ``retain_inference_accounting`` replaces in a staged database.
+_RETAINED_LEDGER_TABLES = frozenset({"inference_accounting_owners", "inference_cost_reservations"})
 _LIFECYCLE_FENCE_DEPTH: ContextVar[int] = ContextVar(
     "workspace_lifecycle_fence_depth",
     default=0,
@@ -87,14 +95,24 @@ _JOURNAL_STATUSES = frozenset(
     }
 )
 _RECOVERY_IN_FLIGHT_STATUSES = frozenset({"staged", "active_moved", "rollback_active_moved"})
-_TERMINAL_JOURNAL_STATUSES = frozenset(
-    {"promoted", "recovered_promoted", "recovered_rollback", "staging_discarded", "rolled_back"}
-)
+_REMOVING_PREFIX = ".removing-"
+_PROMOTED_STATUSES = frozenset({"promoted", "recovered_promoted"})
+_SETTLED_STATUSES = frozenset({"recovered_rollback", "staging_discarded", "rolled_back"})
 _RECEIPT_SECRET_PATTERN = re.compile(
     r"(?:secret|password|credential|api[_-]?key|private[_-]?key|authorization|bearer|cookie|token)",
     re.IGNORECASE,
 )
 _SAFE_RECEIPT_SECRET_IDENTIFIERS = frozenset({"google_calendar_token.json"})
+
+
+# Derived directories a restore leaves empty: the runtime rebuilds them or runs
+# without them. No archive holds their files, and an empty subdirectory would look
+# like a damaged index, so nothing below them is recreated (#1138).
+
+
+def reset_on_restore(logical_path: str) -> bool:
+    """Whether a path lies below a derived directory that a restore leaves empty."""
+    return logical_path.startswith(tuple(f"{name}/" for name in REBUILT_DIRECTORIES))
 
 
 class WorkspaceLifecycleError(WorkspaceStateError):
@@ -353,6 +371,54 @@ def _assert_root_identity(
     return actual_identity
 
 
+@contextmanager
+def _agent_processes_fenced(*, strict: bool):
+    """Hold workspace swaps under a launch-blocked, process-free runtime (#1103).
+
+    Process-tool commands see the workspace through binds taken at launch; a
+    command still running across a root swap would keep writing into the
+    replaced generation.  New launches are refused for the whole operation,
+    launches already past the fence are awaited until their leader is
+    registered (a window with no wait on the child), and every child is stopped and reaped
+    once, before the first rename.  A restore (``strict``) refuses to start
+    if that cannot be proven; recovery and rollback are the repair
+    primitives, so they log the failure and continue rather than strand a
+    half-moved workspace.  Only a process that has launched process tools
+    owns any (the module is imported lazily), so maintenance CLIs never
+    import the runtime.
+    """
+    import logging
+    import sys
+
+    module = sys.modules.get("src.tools.process_tools")
+    if module is None:
+        yield
+        return
+    manager = module.process_runtime_manager
+    with manager.launches_blocked():
+        receipt = manager.stop_all_processes()
+        if receipt.get("unknown") or receipt.get("failed") or receipt.get("conflict"):
+            if strict:
+                raise WorkspaceLifecycleError("agent processes could not be stopped before the workspace swap")
+            logging.getLogger(__name__).warning(
+                "Agent processes not proven stopped before a workspace recovery swap: receipt=%s",
+                receipt,
+            )
+        yield
+
+
+def _agent_process_fence(*, strict: bool):
+    def decorate(function):
+        @functools.wraps(function)
+        def fenced(*args, **kwargs):
+            with _agent_processes_fenced(strict=strict):
+                return function(*args, **kwargs)
+
+        return fenced
+
+    return decorate
+
+
 def _replace_root(
     source: Path,
     destination: Path,
@@ -410,6 +476,12 @@ def _bounded_identifier_list(value: object, *, label: str) -> None:
 def _bounded_receipt_count(value: object, *, label: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_ARCHIVE_MEMBERS:
         raise WorkspaceLifecycleError(f"{label} is outside the bounded receipt range")
+
+
+def _database_row_count(value: object, *, label: str) -> None:
+    """A number of database rows, which the archive member limit does not bound."""
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise WorkspaceLifecycleError(f"{label} is invalid")
 
 
 def _validate_stage_receipt(receipt: object) -> dict[str, Any]:
@@ -487,16 +559,16 @@ def _validate_stage_receipt(receipt: object) -> dict[str, Any]:
         "continuity_credentials_invalidated", "github_activity_sources_stopped",
     }:
         raise WorkspaceLifecycleError("authority invalidation receipt is invalid")
-    _bounded_receipt_count(authority.get("continuity_credentials_invalidated", 0), label="invalidated continuity count")
-    _bounded_receipt_count(authority.get("github_activity_sources_stopped", 0), label="stopped GitHub activity count")
+    _database_row_count(authority.get("continuity_credentials_invalidated", 0), label="invalidated continuity count")
+    _database_row_count(authority.get("github_activity_sources_stopped", 0), label="stopped GitHub activity count")
     if authority["status"] != "applied":
         raise WorkspaceLifecycleError("authority invalidation receipt is not applied")
     _bounded_identifier_list(authority["tables_present"], label="authority table list")
-    _bounded_receipt_count(
+    _database_row_count(
         authority["operator_sessions_invalidated"],
         label="invalidated session count",
     )
-    _bounded_receipt_count(
+    _database_row_count(
         authority["workflow_authority_rows_blocked"],
         label="blocked authority count",
     )
@@ -684,6 +756,23 @@ def _manifest_entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return entries
 
 
+def _assert_archivable_names(manifest: dict[str, Any]) -> None:
+    """Refuse at backup what ``_load_archive`` would refuse at restore (#1138)."""
+    archived: dict[str, str] = {}
+    for entry in manifest["entries"]:
+        logical_path = entry["logical_path"]
+        try:
+            unchanged = _safe_logical_path(logical_path, field="workspace path") == logical_path
+        except InvalidWorkspaceArchiveError:
+            unchanged = False
+        if not unchanged:
+            raise UnarchivableNameError(logical_path, "workspace name cannot be archived")
+        if entry.get("file_type") == "directory" or entry.get("state_class") not in _ARCHIVEABLE_STATE_CLASSES:
+            continue
+        if archived.setdefault(logical_path.casefold(), logical_path) != logical_path:
+            raise UnarchivableNameError(logical_path, "workspace names differ only by case")
+
+
 def _required_canonical_paths(registry: WorkspaceStateRegistry) -> set[str]:
     return {
         spec.logical_path
@@ -749,8 +838,11 @@ def _ensure_owner_lock_handoff(
         ):
             return
 
-    temporary = destination_lock.with_name(f".{destination_lock.name}.{uuid.uuid4().hex}.tmp")
+    # The declared staging name, so one left by a crash never blocks a backup. The
+    # fence is held, so a file of that name can only be such a leftover.
+    temporary = destination_lock.with_name(f".{destination_lock.name}.{os.getpid()}.tmp")
     try:
+        temporary.unlink(missing_ok=True)
         os.link(source_lock, temporary, follow_symlinks=False)
         os.replace(temporary, destination_lock)
         _fsync_directory(destination_root)
@@ -882,6 +974,55 @@ def _zip_info(name: str, mode: int) -> zipfile.ZipInfo:
     return info
 
 
+def _fold_database_log(root: Path, registry: WorkspaceStateRegistry) -> None:
+    """Fold committed SQLite transactions into the database file before it is copied.
+
+    A killed backend leaves them in ``<database>-wal``, which is never archived,
+    so a copy of the database file alone would silently miss them (#1138). The
+    caller holds the maintenance fence. An unfinished fold refuses the backup.
+    """
+    name = registry.config.database_path
+    if not name:
+        return
+    database = _safe_entry_path(root, name, registry)
+    log = database.with_name(database.name + "-wal")
+    if not database.is_file() or any(path.is_symlink() for path in (database, log)):
+        return  # the inventory below reports a missing or unsafe database itself
+    try:
+        connection = sqlite3.connect(f"file:{quote(str(database), safe='/')}?mode=rw", uri=True)
+        try:
+            row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            connection.close()
+        complete = row is not None and row[0] == 0 and (not log.exists() or log.stat().st_size == 0)
+    except (OSError, sqlite3.Error) as exc:
+        raise WorkspaceLifecycleError("workspace database log could not be folded before backup") from exc
+    if not complete:
+        raise WorkspaceLifecycleError("workspace database is in use; its log could not be folded before backup")
+
+
+def _absent_first_use_paths(root: Path, entries: dict[str, dict[str, Any]], registry: WorkspaceStateRegistry) -> list[str]:
+    """Optional canonical state this backup does not hold, so the receipt shows it.
+
+    Model settings are optional only until inference was set up: after that a
+    restore without them is refused, so a backup without them is refused too.
+    So are settings that cannot be read, whose consent no restore could revoke.
+    """
+    absent = sorted(spec.logical_path for spec in registry.config.declared_paths
+                    if not spec.required and spec.state_class is WorkspaceStateClass.CANONICAL
+                    and spec.logical_path not in entries)
+    if registry.config.identity.root_kind is WorkspaceRootKind.PRODUCTION and "model-fabric-settings.json" in absent:
+        from src.workspace.production import ProductionWorkspace, read_lifecycle_receipt
+        receipt = read_lifecycle_receipt(ProductionWorkspace(host_root=root)) or {}
+        if (receipt.get("provider_policy") or {}).get("revision", 0):
+            raise WorkspaceLifecycleError("model settings are missing although inference was set up")
+    elif registry.config.identity.root_kind is WorkspaceRootKind.PRODUCTION and "model-fabric-settings.json" in entries:
+        from src.workspace.accounting_witness import MODEL_SETTINGS_UNREADABLE, restorable_policy
+        if not restorable_policy((root / "model-fabric-settings.json").read_bytes()):
+            raise WorkspaceLifecycleError(MODEL_SETTINGS_UNREADABLE)
+    return absent
+
+
 def backup_workspace(
     root: str | os.PathLike[str],
     *,
@@ -893,9 +1034,12 @@ def backup_workspace(
     _registry_root(resolved_root, registry)
     _require_production_fence(registry)
     root_identity = _root_identity(resolved_root, label="active workspace root")
+    _fold_database_log(resolved_root, registry)
     source_manifest = registry.build_manifest()
+    _assert_archivable_names(source_manifest)
     source_entries = _manifest_entries(source_manifest)
     _assert_required_canonical_paths(source_entries, registry)
+    absent_paths = _absent_first_use_paths(resolved_root, source_entries, registry)
     _assert_root_identity(
         resolved_root,
         root_identity,
@@ -959,6 +1103,8 @@ def backup_workspace(
                     payloads[logical_path],
                 )
         _fsync_file(temporary)
+        payloads.clear()
+        _load_archive(temporary, registry)  # only an archive that a restore accepts is published
         _assert_root_identity(
             resolved_root,
             root_identity,
@@ -991,6 +1137,7 @@ def backup_workspace(
         "size_bytes": destination.stat().st_size,
         "secret_values_included": False,
         "derived_state_included": False,
+        "absent_optional_paths": absent_paths,
     }
 
 
@@ -1172,7 +1319,12 @@ def _load_archive(
                     raise InvalidWorkspaceArchiveError(f"archive requiredness is invalid: {logical_path}")
                 if source_has_required != raw_has_required:
                     raise InvalidWorkspaceArchiveError(f"archive requiredness drift: {logical_path}")
-                if source_required != raw_required or source_required != path_spec.required:
+                # Archives made before #1138 record first-use canonical paths as
+                # required. The entry is present, so the stricter record is met;
+                # every other difference, and any downgrade, is still drift.
+                formerly_required = (source_required is True and not path_spec.required
+                                     and state_class in _ARCHIVEABLE_STATE_CLASSES)
+                if source_required != raw_required or (source_required != path_spec.required and not formerly_required):
                     raise InvalidWorkspaceArchiveError(f"current requiredness drift: {logical_path}")
                 if raw.get("archived") and not isinstance(raw.get("payload_sha256"), str):
                     raise InvalidWorkspaceArchiveError(f"archive payload digest is missing: {logical_path}")
@@ -1185,7 +1337,7 @@ def _load_archive(
             current_required_secrets = {
                 spec.logical_path
                 for spec in registry.config.declared_paths
-                if spec.required and spec.state_class in _SECRET_STATE_CLASSES
+                if secret_file_required(spec) and spec.state_class in _SECRET_STATE_CLASSES
             }
             missing_required_secrets = sorted(current_required_secrets - set(source_entries))
             if missing_required_secrets:
@@ -1242,7 +1394,8 @@ def _load_archive(
 def _write_regular(path: Path, payload: bytes, mode: int) -> None:
     _assert_not_symlink(path, label=f"staged workspace path {path.name}")
     _ensure_directory(path.parent, label="restore staging directory")
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    # Without the target's name, which may already be as long as a name can be (#1138).
+    temporary = path.with_name(f".{uuid.uuid4().hex}.tmp")
     try:
         descriptor = os.open(
             temporary,
@@ -1276,6 +1429,13 @@ def _remove_tree(path: Path, *, label: str) -> None:
     if not path.is_dir():
         raise WorkspaceLifecycleError(f"{label} must be a directory")
     try:
+        # A read-only directory of the workspace would keep its own files (#1138).
+        for current, directories, _files in os.walk(path, topdown=True, followlinks=False):
+            for name in directories:
+                directory = Path(current, name)
+                mode = directory.lstat().st_mode
+                if stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
+                    os.chmod(directory, stat.S_IMODE(mode) | 0o700)
         shutil.rmtree(path)
     except OSError as exc:
         raise WorkspaceLifecycleError(f"cannot remove {label}") from exc
@@ -1308,7 +1468,10 @@ def _materialize_stage(
     source_manifest = loaded.manifest["workspace_manifest"]
     entries = _manifest_entries(source_manifest)
     _ensure_directory(stage, label="restore staging root")
+    directory_modes: list[tuple[Path, int]] = []
     for logical_path in sorted(entries):
+        if reset_on_restore(logical_path):
+            continue
         entry = entries[logical_path]
         state_class = str(entry.get("state_class"))
         file_type = str(entry.get("file_type"))
@@ -1317,10 +1480,7 @@ def _materialize_stage(
         target = _safe_entry_path(stage, logical_path, registry)
         if file_type == "directory":
             _ensure_directory(target, label=f"staged directory {logical_path}")
-            try:
-                os.chmod(target, int(entry.get("mode", 0)) & 0o7777)
-            except OSError as exc:
-                raise WorkspaceLifecycleError(f"cannot set staged directory mode: {logical_path}") from exc
+            directory_modes.append((target, int(entry.get("mode", 0)) & 0o7777))
             continue
         if state_class in _ARCHIVEABLE_STATE_CLASSES:
             payload = loaded.payloads.get(logical_path)
@@ -1331,7 +1491,7 @@ def _materialize_stage(
         if state_class in _SECRET_STATE_CLASSES:
             source = _safe_entry_path(root, logical_path, registry)
             if not source.is_file() or source.is_symlink():
-                if not registry.path_spec(logical_path).required:
+                if not secret_file_required(registry.path_spec(logical_path)):
                     continue
                 raise MissingSecretMaterialError(
                     f"active secret material is missing: {logical_path}"
@@ -1340,12 +1500,24 @@ def _materialize_stage(
             continue
         # Derived/cache/disposable regular files are intentionally omitted.
 
+    if registry.config.identity.root_kind is WorkspaceRootKind.PRODUCTION and VAULT_KEY_PATH not in entries:
+        # The archive is from an install with a configured key; a key file made since is kept.
+        key_file = _safe_entry_path(root, VAULT_KEY_PATH, registry)
+        if key_file.is_file() and not key_file.is_symlink():
+            _copy_secret(key_file, _safe_entry_path(stage, VAULT_KEY_PATH, registry),
+                         int(key_file.stat().st_mode) & 0o7777)
     marker = registry.config.identity.synthetic_marker
     if registry.config.identity.root_kind is WorkspaceRootKind.SYNTHETIC_FIXTURE:
         marker_path = _safe_entry_path(stage, marker, registry)
         marker_mode = int(entries.get(marker, {}).get("mode", 0o600)) & 0o7777
         _write_regular(marker_path, SYNTHETIC_MARKER_BYTES, marker_mode)
     _ensure_owner_lock_handoff(root, stage, registry)
+    # Last and innermost first, so a read-only directory can be filled (#1138).
+    for target, mode in reversed(directory_modes):
+        try:
+            os.chmod(target, mode)
+        except OSError as exc:
+            raise WorkspaceLifecycleError(f"cannot set staged directory mode: {target.name}") from exc
     for current, _dirs, _files in os.walk(stage, topdown=False, followlinks=False):
         _fsync_directory(Path(current))
     return _validate_stage(stage, loaded, registry)
@@ -1358,6 +1530,37 @@ def _sqlite_receipt(path: Path, registry: WorkspaceStateRegistry) -> dict[str, A
         raise WorkspaceLifecycleError("staged SQLite database is not readable") from exc
 
 
+def _assert_reconciled_database(expected: dict[str, Any], actual: dict[str, Any]) -> None:
+    """Compare the staged database with the archived one after reconciliation (#1138).
+
+    The unreconciled stage matched the archive exactly. Since then only
+    ``retain_inference_accounting`` adds rows or schema: the current ledger
+    replaces the archived one (its tables may be new or gain columns), and jobs
+    the ledger refers to are added. Every other table keeps its schema and row count.
+    """
+    before, after = (
+        {item["name"]: item for item in receipt.get("tables", [])} for receipt in (expected, actual)
+    )
+    created = set(after) - set(before)
+    if set(before) - set(after) or created - _RETAINED_LEDGER_TABLES:
+        raise WorkspaceLifecycleError("staged database table_count mismatch")
+    if actual.get("schema_object_count") != int(expected.get("schema_object_count", -1)) + len(created):
+        raise WorkspaceLifecycleError("staged database schema_object_count mismatch")
+    schema_changed = bool(created)
+    for name, table in before.items():
+        rows, schema = after[name]["row_count"], after[name]["schema_fingerprint"]
+        if schema != table["schema_fingerprint"]:
+            schema_changed = True
+            if name not in _RETAINED_LEDGER_TABLES:
+                raise WorkspaceLifecycleError(f"staged database schema_fingerprint mismatch: {name}")
+        # No archived liability or job is ever dropped, so these only grow.
+        grows = name in _RETAINED_LEDGER_TABLES or name == "workflow_run_states"
+        if rows < table["row_count"] or rows > table["row_count"] and not grows:
+            raise WorkspaceLifecycleError(f"staged database row_count mismatch: {name}")
+    if not schema_changed and actual.get("schema_fingerprint") != expected.get("schema_fingerprint"):
+        raise WorkspaceLifecycleError("staged database schema_fingerprint mismatch")
+
+
 def _validate_stage(
     stage: Path,
     loaded: _LoadedArchive,
@@ -1368,6 +1571,7 @@ def _validate_stage(
     source_manifest = loaded.manifest["workspace_manifest"]
     entries = _manifest_entries(source_manifest)
     _assert_required_canonical_paths(entries, registry)
+    entries = {path: entry for path, entry in entries.items() if not reset_on_restore(path)}
     archive_entries = {
         item["logical_path"]: item
         for item in loaded.manifest.get("archive_entries", [])
@@ -1387,7 +1591,7 @@ def _validate_stage(
             or entry.get("state_class") in _ARCHIVEABLE_STATE_CLASSES
             or (
                 entry.get("state_class") in _SECRET_STATE_CLASSES
-                and registry.path_spec(logical_path).required
+                and secret_file_required(registry.path_spec(logical_path))
             )
     }
     actual_paths: set[str] = set()
@@ -1403,7 +1607,7 @@ def _validate_stage(
         files.sort()
     allowed_extra = {registry.config.identity.synthetic_marker}
     if registry.config.identity.root_kind is WorkspaceRootKind.PRODUCTION:
-        allowed_extra.add(_OWNER_LOCK_LOGICAL_PATH)
+        allowed_extra.update({_OWNER_LOCK_LOGICAL_PATH, VAULT_KEY_PATH})
     if not actual_paths.issubset(expected_paths | allowed_extra):
         unknown = sorted(actual_paths - expected_paths - allowed_extra)
         raise WorkspaceLifecycleError("staged workspace contains unknown entries: " + ", ".join(unknown))
@@ -1421,15 +1625,15 @@ def _validate_stage(
             continue
         if entry.get("state_class") in _SECRET_STATE_CLASSES:
             if not target.is_file() or target.is_symlink():
-                if not registry.path_spec(logical_path).required:
+                if not secret_file_required(registry.path_spec(logical_path)):
                     continue
                 raise MissingSecretMaterialError(f"staged secret material is unavailable: {logical_path}")
             continue
         payload = _regular_file_bytes(target, label=f"staged workspace file {logical_path}")
         if allow_database_mutation and logical_path == registry.config.database_path:
             # Restore reconciliation may revoke sessions and block authority
-            # rows.  The schema and row counts remain covered below; payload
-            # bytes are intentionally allowed to differ from the archive.
+            # rows, and it keeps the current inference ledger.  Schema and row
+            # counts remain covered below; payload bytes are intentionally allowed to differ from the archive.
             continue
         if (allow_database_mutation and registry.config.identity.root_kind is WorkspaceRootKind.PRODUCTION
             and logical_path == "model-fabric-settings.json"):
@@ -1458,9 +1662,12 @@ def _validate_stage(
     expected_database = source_manifest.get("database")
     if isinstance(expected_database, dict):
         actual_database = _sqlite_receipt(database_path, registry)
-        for field in ("schema_fingerprint", "table_count", "row_count", "schema_object_count"):
-            if actual_database.get(field) != expected_database.get(field):
-                raise WorkspaceLifecycleError(f"staged database {field} mismatch")
+        if allow_database_mutation:
+            _assert_reconciled_database(expected_database, actual_database)
+        else:
+            for field in ("schema_fingerprint", "table_count", "row_count", "schema_object_count"):
+                if actual_database.get(field) != expected_database.get(field):
+                    raise WorkspaceLifecycleError(f"staged database {field} mismatch")
         expected_contracts = expected_database.get("operator_contracts")
         actual_contracts = actual_database.get("operator_contracts")
         if isinstance(expected_contracts, dict) and isinstance(actual_contracts, dict):
@@ -1512,12 +1719,21 @@ def _read_journal(
         raise
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceLifecycleError("restore journal is unreadable") from exc
-    return _validate_journal(
+    journal = _validate_journal(
         value,
         expected_restore_id=expected_restore_id,
         expected_workspace_id=expected_workspace_id,
         expected_root_digest=expected_root_digest,
     )
+    # Some filesystems get another device number after a reboot. All generations
+    # share one filesystem with this record (they are renamed between each other),
+    # so its present number stands for theirs; the inodes still have to match.
+    identities = [journal[name] for name in ("workspace_root_identity", "stage_root_identity", "promoted_root_identity")
+                  if name in journal]
+    if len({identity["device"] for identity in identities}) == 1:
+        for identity in identities:
+            identity["device"] = int(path.parent.stat().st_dev)
+    return journal
 
 
 def _journal_paths(root: Path, restore_id: str) -> tuple[Path, Path, Path, Path]:
@@ -1533,123 +1749,81 @@ def _recovery_action(
     status: str,
     restore_id: str,
     *,
-    active_present: bool,
+    active: str | None,
     previous_present: bool,
     current_present: bool,
     stage_present: bool,
 ) -> str | None:
-    """Plan one recovery transition without changing filesystem state."""
-    if status == "staged":
-        if not active_present and previous_present and stage_present:
-            return "promoted_staging"
-        if not active_present and previous_present and not stage_present:
-            return "restored_previous"
-        if active_present and stage_present and not previous_present:
-            return "discarded_staging"
-        raise WorkspaceLifecycleError(f"staged restore {restore_id} has an ambiguous root state")
+    """Plan one recovery transition without changing filesystem state.
 
-    if status == "active_moved":
-        if active_present and previous_present and not stage_present:
-            return "confirmed_promotion"
-        if active_present:
-            raise WorkspaceLifecycleError(
-                f"interrupted restore {restore_id} has an ambiguous active root"
-            )
-        if stage_present:
-            return "promoted_staging"
-        if previous_present:
-            return "restored_previous"
-        raise WorkspaceLifecycleError(f"interrupted restore {restore_id} has no recoverable root")
-
-    if status == "rollback_active_moved":
-        if active_present and current_present and not previous_present:
-            return "confirmed_rollback"
-        if active_present:
-            raise WorkspaceLifecycleError(f"rollback {restore_id} has an ambiguous active root")
-        if previous_present:
-            return "restored_previous"
-        if current_present:
-            return "restored_current"
-        raise WorkspaceLifecycleError(f"rollback {restore_id} has no previous root")
-
-    if status == "promoted":
-        if active_present:
+    ``active`` is the generation in place: ``original``, ``promoted`` or None.
+    A journal is written after the move it records, also by recovery itself, so
+    every status must accept the state one move further on (#1138).
+    """
+    moved = (previous_present, current_present, stage_present)
+    if status in _PROMOTED_STATUSES:
+        if active == "promoted":
             return None
-        if previous_present and current_present:
+        if active == "original" and moved == (False, True, False):
+            return "confirmed_rollback"
+        if active is None and previous_present and current_present:
             return "restored_previous"
-        raise WorkspaceLifecycleError(f"promoted restore {restore_id} has no active root")
-
-    if status in {
-        "recovered_promoted",
-        "recovered_rollback",
-        "staging_discarded",
-        "rolled_back",
-    }:
-        if not active_present:
-            raise WorkspaceLifecycleError(f"completed restore {restore_id} has no active root")
-        return None
-
-    # _validate_journal rejects this before the planner is reached.  Keep the
-    # explicit branch so a future status cannot accidentally become a no-op.
-    raise WorkspaceLifecycleError(f"restore {restore_id} has an unsupported recovery state")
-
-
-def _validate_recovery_root_bindings(
-    journal: dict[str, Any],
-    *,
-    active: Path,
-    previous: Path,
-    current: Path,
-    stage: Path,
-    active_present: bool,
-    previous_present: bool,
-    current_present: bool,
-    stage_present: bool,
-) -> None:
-    """Check every present rename endpoint against the journal identities."""
-    original_identity = journal["workspace_root_identity"]
-    stage_identity = journal["stage_root_identity"]
-    promoted_identity = journal.get("promoted_root_identity", stage_identity)
-    if previous_present:
-        _assert_root_identity(
-            previous,
-            original_identity,
-            label="pre-restore workspace root",
-            check_path_digest=False,
-        )
-    if stage_present:
-        _assert_root_identity(stage, stage_identity, label="restore staging root")
-    if current_present:
-        _assert_root_identity(
-            current,
-            promoted_identity,
-            label="rollback workspace root",
-            check_path_digest=False,
-        )
-    if not active_present:
-        return
-    status = journal["status"]
-    if status == "staged":
-        expected_active = original_identity
+        if active is None:
+            raise WorkspaceLifecycleError(f"promoted restore {restore_id} has no active root")
+    elif status == "staged":
+        if active == "promoted" and moved == (True, False, False):
+            return "confirmed_promotion"
+        if active == "original" and not previous_present and not current_present:
+            return "discarded_staging"
+        if active is None and previous_present:
+            return "promoted_staging" if stage_present else "restored_previous"
     elif status == "active_moved":
-        expected_active = stage_identity if not stage_present else original_identity
-    elif status in {"promoted", "recovered_promoted"}:
-        expected_active = promoted_identity
+        if active == "promoted" and not stage_present:
+            return "confirmed_promotion"
+        if active == "original" and moved == (False, False, False):
+            return "confirmed_rollback"
+        if active is None and stage_present:
+            return "promoted_staging"
+        if active is None and previous_present:
+            return "restored_previous"
     elif status == "rollback_active_moved":
-        expected_active = original_identity
-    else:
-        # A completed rollback may retain either generation, depending on
-        # which rename was durable when recovery was interrupted. The sidecar
-        # identities above still prevent an unrelated directory replacement.
-        return
-    _assert_root_identity(
-        active,
-        expected_active,
-        label="active workspace root",
-        check_path_digest=expected_active is original_identity,
-    )
+        if active == "original" and moved == (False, True, False):
+            return "confirmed_rollback"
+        if active == "promoted" and moved == (False, False, False):
+            return "confirmed_current"
+        if active is None and previous_present:
+            return "restored_previous"
+        if active is None and current_present:
+            return "restored_current"
+    raise WorkspaceLifecycleError(f"restore {restore_id} has an ambiguous root state")
 
 
+def _active_generation(root: Path, journal: dict[str, Any]) -> str | None:
+    """Which of a journal's two generations is the active root; None when it is missing."""
+    if not _path_present(root):
+        return None
+    actual = _root_identity(root, label="active workspace root")
+    for name, expected in (("original", journal["workspace_root_identity"]),
+                           ("promoted", journal.get("promoted_root_identity", journal["stage_root_identity"]))):
+        if (actual["device"], actual["inode"]) == (expected["device"], expected["inode"]):
+            return name
+    raise WorkspaceLifecycleError("active workspace root identity changed")
+
+
+def _validate_retained_generations(journal: dict[str, Any], *, previous: Path, current: Path, stage: Path) -> None:
+    """Check every generation beside the active root against the journal identities."""
+    stage_identity = journal["stage_root_identity"]
+    if _path_present(previous):
+        _assert_root_identity(previous, journal["workspace_root_identity"], label="pre-restore workspace root",
+                              check_path_digest=False)
+    if _path_present(stage):
+        _assert_root_identity(stage, stage_identity, label="restore staging root")
+    if _path_present(current):
+        _assert_root_identity(current, journal.get("promoted_root_identity", stage_identity),
+                              label="rollback workspace root", check_path_digest=False)
+
+
+@_agent_process_fence(strict=True)
 def restore_workspace(
     root: str | os.PathLike[str],
     archive_path: str | os.PathLike[str],
@@ -1785,11 +1959,15 @@ def restore_workspace(
         journal["promoted_root_identity"] = staged_root_identity
         journal["completed_at"] = _utc_timestamp()
         _write_journal(journal_file, journal)
-        cleanup_receipt = (
-            cleanup_workspace_backups(resolved_root, registry=registry, keep=retention)
-            if retention is not None
-            else {"status": "skipped"}
-        )
+        cleanup_receipt: dict[str, Any] = {"status": "skipped"}
+        if retention is not None:
+            try:
+                cleanup_receipt = cleanup_workspace_backups(
+                    resolved_root, registry=registry, keep=retention,
+                    include_archives=False)  # the operator's backups are never removed
+            except (OSError, WorkspaceLifecycleError):
+                # The restore itself is finished; the next one tries again.
+                cleanup_receipt = {"status": "failed", "detail": "Old restore records could not be removed."}
         return {
             "status": "restored",
             "restore_id": restore_id,
@@ -1811,6 +1989,47 @@ def restore_workspace(
         raise
 
 
+def _record_in_flight(status: str, *, current_present: bool) -> bool:
+    """Whether a journal describes an unfinished restore or rollback."""
+    # A rollback moves the promoted workspace aside before it records that.
+    return status in _RECOVERY_IN_FLIGHT_STATUSES or (status in _PROMOTED_STATUSES and current_present)
+
+
+def _holds_only_journal_staging(record_root: Path) -> bool:
+    """Whether a record has no more than the temporary file of its first journal write."""
+    return record_root.is_dir() and all(
+        item.name.startswith(".restore-journal.json.") and item.name.endswith(".tmp")
+        and item.is_file() and not item.is_symlink() for item in record_root.iterdir())
+
+
+def interrupted_restore_root(root: str | os.PathLike[str]) -> Path | None:
+    """A generation that an unfinished restore or rollback moved aside, if there is one.
+
+    Read-only. Every generation shares the owner lock's inode, so the returned
+    directory can be fenced while the workspace itself is missing.
+    """
+    resolved_root = canonical_workspace_root(root)
+    backup_root = workspace_backup_dir(resolved_root)
+    if not backup_root.is_dir() or backup_root.is_symlink():
+        return None
+    for record_root in sorted(backup_root.iterdir(), key=lambda item: item.name):
+        journal_file = _journal_path(backup_root, record_root.name)
+        if not _RESTORE_ID_PATTERN.fullmatch(record_root.name) or not _path_present(journal_file):
+            continue
+        _record, previous, current, _stage = _journal_paths(resolved_root, record_root.name)
+        try:
+            status = _read_journal(journal_file)["status"]
+        except WorkspaceLifecycleError:
+            continue  # a damaged or foreign old record says nothing about this workspace
+        if not _record_in_flight(status, current_present=_path_present(current)):
+            continue
+        for moved in (previous, current):
+            if _path_present(moved):
+                return moved
+    return None
+
+
+@_agent_process_fence(strict=False)
 def recover_interrupted_restore(
     root: str | os.PathLike[str],
     *,
@@ -1865,9 +2084,10 @@ def recover_interrupted_restore(
                 _path_present(resolved_root)
                 and not _path_present(previous)
                 and not _path_present(current)
-                and _is_empty_directory(record_root, label="unjournaled restore record")
-                and _is_empty_directory(stage, label="unjournaled restore staging root")
+                and _holds_only_journal_staging(record_root)
             ):
+                # Interrupted while unpacking: the journal comes before the first
+                # move, so the staging copy is no one's workspace.
                 orphan_records.append((record_root, stage))
                 orphan_ids.add(restore_id)
                 continue
@@ -1894,17 +2114,6 @@ def recover_interrupted_restore(
         previous_present = _path_present(previous)
         current_present = _path_present(current)
         stage_present = _path_present(stage)
-        _validate_recovery_root_bindings(
-            journal,
-            active=resolved_root,
-            previous=previous,
-            current=current,
-            stage=stage,
-            active_present=active_present,
-            previous_present=previous_present,
-            current_present=current_present,
-            stage_present=stage_present,
-        )
         preflight_candidates.append(
             {
                 "record_root": record_root,
@@ -1921,62 +2130,46 @@ def recover_interrupted_restore(
             }
         )
 
-    in_flight = [
-        candidate
-        for candidate in preflight_candidates
-        if candidate["journal"]["status"] in _RECOVERY_IN_FLIGHT_STATUSES
-    ]
-    newest_in_flight = (
-        max(
-            in_flight,
-            key=lambda candidate: (
-                datetime.fromisoformat(candidate["journal"]["created_at"]).timestamp(),
-                candidate["restore_id"],
-            ),
-        )
-        if in_flight
-        else None
-    )
-    superseded_terminal_ids: set[str] = set()
-    if newest_in_flight is not None:
-        newest_key = (
-            datetime.fromisoformat(newest_in_flight["journal"]["created_at"]).timestamp(),
-            newest_in_flight["restore_id"],
-        )
-        for candidate in preflight_candidates:
-            candidate_key = (
-                datetime.fromisoformat(candidate["journal"]["created_at"]).timestamp(),
-                candidate["restore_id"],
-            )
-            if (
-                candidate["journal"]["status"] in _TERMINAL_JOURNAL_STATUSES
-                and not candidate["active_present"]
-                and candidate_key < newest_key
-            ):
-                superseded_terminal_ids.add(candidate["restore_id"])
+    # One record can still describe the active root: the unfinished one, or with
+    # none unfinished the newest promoted one. Every other record was settled when
+    # a later restore or rollback replaced the root it names; only its own retained
+    # generations are checked.
+    def age(candidate: dict[str, Any]) -> tuple[float, str]:
+        return datetime.fromisoformat(candidate["journal"]["created_at"]).timestamp(), candidate["restore_id"]
 
-    actionable_records = 0
+    relevant = [candidate for candidate in preflight_candidates
+                if _record_in_flight(candidate["journal"]["status"], current_present=candidate["current_present"])]
+    if not relevant and preflight_candidates:
+        promoted = [candidate for candidate in preflight_candidates if candidate["journal"]["status"] in _PROMOTED_STATUSES]
+        relevant = [max(promoted or preflight_candidates, key=age)]
     for candidate in preflight_candidates:
-        if candidate["restore_id"] in superseded_terminal_ids:
+        _validate_retained_generations(
+            candidate["journal"], previous=candidate["previous"], current=candidate["current"], stage=candidate["stage"])
+    actionable: list[dict[str, Any]] = []
+    for candidate in relevant:
+        status = candidate["journal"]["status"]
+        if status in _SETTLED_STATUSES:
+            # Either generation may have stayed; the checks above still bind the retained ones.
+            if not candidate["active_present"]:
+                raise WorkspaceLifecycleError(f"completed restore {candidate['restore_id']} has no active root")
             continue
-        action = _recovery_action(
-            candidate["journal"]["status"],
+        candidate["action"] = _recovery_action(
+            status,
             candidate["restore_id"],
-            active_present=candidate["active_present"],
+            active=_active_generation(resolved_root, candidate["journal"]),
             previous_present=candidate["previous_present"],
             current_present=candidate["current_present"],
             stage_present=candidate["stage_present"],
         )
-        candidate["action"] = action
-        if action is not None:
-            actionable_records += 1
-    if actionable_records > 1:
+        if candidate["action"] is not None:
+            actionable.append(candidate)
+    if len(actionable) > 1:
         raise WorkspaceLifecycleError("multiple restore records require recovery")
 
     recovered: list[dict[str, Any]] = []
     for record_root, stage in orphan_records:
-        _remove_tree(stage, label="empty unjournaled restore staging root")
-        _remove_tree(record_root, label="empty unjournaled restore record")
+        _remove_tree(stage, label="unjournaled restore staging root")
+        _remove_tree(record_root, label="unjournaled restore record")
         recovered.append(
             {"restore_id": record_root.name, "action": "discarded_unjournaled_record"}
         )
@@ -1985,237 +2178,36 @@ def recover_interrupted_restore(
         if _path_present(staging_root):
             _fsync_directory(staging_root)
 
-    for record_root in sorted(backup_root.iterdir(), key=lambda item: item.name):
-        if not _RESTORE_ID_PATTERN.fullmatch(record_root.name):
-            continue
-        if record_root.name in superseded_terminal_ids or record_root.name in orphan_ids:
-            continue
-        _assert_not_symlink(record_root, label="restore record root")
-        if not record_root.is_dir():
-            raise WorkspaceLifecycleError(f"restore record {record_root.name} is not a directory")
-        journal_file = record_root / "restore-journal.json"
-        if not _path_present(journal_file):
-            raise WorkspaceLifecycleError(f"restore record {record_root.name} journal is missing")
-        restore_id = record_root.name
-        journal = _read_journal(
-            journal_file,
-            expected_restore_id=restore_id,
-            expected_workspace_id=expected_workspace_id,
-            expected_root_digest=expected_root_digest,
-        )
-        status = journal.get("status")
-        _record_root, previous, current, stage = _journal_paths(resolved_root, restore_id)
-        for path, label in (
-            (resolved_root, "active workspace root"),
-            (previous, "previous workspace root"),
-            (current, "rollback workspace root"),
-            (stage, "restore staging root"),
-        ):
-            _assert_no_symlink_components(path, label=label)
-            _assert_not_symlink(path, label=label)
-        active_present = _path_present(resolved_root)
-        previous_present = _path_present(previous)
-        current_present = _path_present(current)
-        stage_present = _path_present(stage)
-        _validate_recovery_root_bindings(
-            journal,
-            active=resolved_root,
-            previous=previous,
-            current=current,
-            stage=stage,
-            active_present=active_present,
-            previous_present=previous_present,
-            current_present=current_present,
-            stage_present=stage_present,
-        )
-        if status == "staged":
-            if not active_present and previous_present and stage_present:
-                _ensure_owner_lock_handoff(previous, stage, registry)
-                _replace_root(
-                    stage,
-                    resolved_root,
-                    label="recovered staged workspace promotion",
-                    expected_identity=journal["stage_root_identity"],
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal["stage_root_identity"],
-                    label="recovered promoted workspace root",
-                    check_path_digest=False,
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_promoted"
-                journal["promoted_root_identity"] = journal["stage_root_identity"]
-                action = "promoted_staging"
-            elif not active_present and previous_present and not stage_present:
-                _replace_root(
-                    previous,
-                    resolved_root,
-                    label="recovered pre-restore rollback",
-                    expected_identity=journal["workspace_root_identity"],
-                    check_path_digest=False,
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal["workspace_root_identity"],
-                    label="recovered restored workspace root",
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_rollback"
-                action = "restored_previous"
-            elif active_present and stage_present and not previous_present:
-                _remove_tree(stage, label="abandoned restore staging root")
-                journal["status"] = "staging_discarded"
-                action = "discarded_staging"
-            else:
-                raise WorkspaceLifecycleError(f"staged restore {restore_id} has an ambiguous root state")
-            journal["recovered_at"] = _utc_timestamp()
-            _write_journal(journal_file, journal)
-            recovered.append({"restore_id": restore_id, "action": action})
-            continue
-        if status == "active_moved":
-            if active_present and previous_present and not stage_present:
-                _assert_root_identity(
-                    resolved_root,
-                    journal.get("promoted_root_identity", journal["stage_root_identity"]),
-                    label="confirmed promoted workspace root",
-                    check_path_digest=False,
-                )
-                journal["status"] = "recovered_promoted"
-                journal["promoted_root_identity"] = journal.get(
-                    "promoted_root_identity", journal["stage_root_identity"]
-                )
-                journal["recovered_at"] = _utc_timestamp()
-                _write_journal(journal_file, journal)
-                recovered.append({"restore_id": restore_id, "action": "confirmed_promotion"})
-                continue
-            if active_present:
-                raise WorkspaceLifecycleError(
-                    f"interrupted restore {restore_id} has an ambiguous active root"
-                )
-            if stage_present:
-                if previous_present:
-                    _ensure_owner_lock_handoff(previous, stage, registry)
-                _replace_root(
-                    stage,
-                    resolved_root,
-                    label="recovered staged workspace promotion",
-                    expected_identity=journal["stage_root_identity"],
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal["stage_root_identity"],
-                    label="recovered promoted workspace root",
-                    check_path_digest=False,
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_promoted"
-                journal["promoted_root_identity"] = journal["stage_root_identity"]
-                action = "promoted_staging"
-            elif previous_present:
-                _replace_root(
-                    previous,
-                    resolved_root,
-                    label="recovered pre-restore rollback",
-                    expected_identity=journal["workspace_root_identity"],
-                    check_path_digest=False,
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal["workspace_root_identity"],
-                    label="recovered restored workspace root",
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_rollback"
-                action = "restored_previous"
-            else:
-                raise WorkspaceLifecycleError(f"interrupted restore {restore_id} has no recoverable root")
-            journal["recovered_at"] = _utc_timestamp()
-            _write_journal(journal_file, journal)
-            recovered.append({"restore_id": restore_id, "action": action})
-            continue
-        if status == "rollback_active_moved":
-            if active_present and current_present and not previous_present:
-                journal["status"] = "recovered_rollback"
-                journal["recovered_at"] = _utc_timestamp()
-                _write_journal(journal_file, journal)
-                recovered.append({"restore_id": restore_id, "action": "confirmed_rollback"})
-                continue
-            if active_present:
-                raise WorkspaceLifecycleError(
-                    f"rollback {restore_id} has an ambiguous active root"
-                )
-            if previous_present:
-                if current_present:
-                    _ensure_owner_lock_handoff(current, previous, registry)
-                _replace_root(
-                    previous,
-                    resolved_root,
-                    label="recovered workspace rollback",
-                    expected_identity=journal["workspace_root_identity"],
-                    check_path_digest=False,
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal["workspace_root_identity"],
-                    label="recovered rolled-back workspace root",
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_rollback"
-                journal["recovered_at"] = _utc_timestamp()
-                _write_journal(journal_file, journal)
-                recovered.append({"restore_id": restore_id, "action": "restored_previous"})
-            elif current_present:
-                _replace_root(
-                    current,
-                    resolved_root,
-                    label="recovered current workspace rollback",
-                    expected_identity=journal.get(
-                        "promoted_root_identity", journal["stage_root_identity"]
-                    ),
-                    check_path_digest=False,
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal.get("promoted_root_identity", journal["stage_root_identity"]),
-                    label="recovered current workspace root",
-                    check_path_digest=False,
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_rollback"
-                journal["recovered_at"] = _utc_timestamp()
-                _write_journal(journal_file, journal)
-                recovered.append({"restore_id": restore_id, "action": "restored_current"})
-            else:
-                raise WorkspaceLifecycleError(f"rollback {restore_id} has no previous root")
-        if status == "promoted" and not _path_present(resolved_root):
-            # A rollback may have moved the promoted root before its journal
-            # update was durably written.  Restore the retained pre-restore
-            # root only when both rename endpoints make that state explicit.
-            if previous_present and current_present:
-                _ensure_owner_lock_handoff(current, previous, registry)
-                _replace_root(
-                    previous,
-                    resolved_root,
-                    label="recovered promoted rollback",
-                    expected_identity=journal["workspace_root_identity"],
-                    check_path_digest=False,
-                )
-                _assert_root_identity(
-                    resolved_root,
-                    journal["workspace_root_identity"],
-                    label="recovered rolled-back workspace root",
-                )
-                _fsync_directory(resolved_root.parent)
-                journal["status"] = "recovered_rollback"
-                journal["recovered_at"] = _utc_timestamp()
-                _write_journal(journal_file, journal)
-                recovered.append({"restore_id": restore_id, "action": "restored_previous"})
-            else:
-                raise WorkspaceLifecycleError(f"promoted restore {restore_id} has no active root")
+    for candidate in actionable:
+        journal, action = candidate["journal"], candidate["action"]
+        previous, current, stage = candidate["previous"], candidate["current"], candidate["stage"]
+        promoted_identity = journal.get("promoted_root_identity", journal["stage_root_identity"])
+        if action == "discarded_staging":
+            _remove_tree(stage, label="abandoned restore staging root")
+        elif action in {"promoted_staging", "restored_previous", "restored_current"}:
+            source, identity, lock_holder = {
+                "promoted_staging": (stage, promoted_identity, previous),
+                "restored_previous": (previous, journal["workspace_root_identity"], current),
+                "restored_current": (current, promoted_identity, None),
+            }[action]
+            if lock_holder is not None and _path_present(lock_holder):
+                _ensure_owner_lock_handoff(lock_holder, source, registry)
+            _replace_root(source, resolved_root, label="recovered workspace move",
+                          expected_identity=identity, check_path_digest=False)
+            _assert_root_identity(resolved_root, identity, label="recovered workspace root", check_path_digest=False)
+            _fsync_directory(resolved_root.parent)
+        if action in {"promoted_staging", "confirmed_promotion"}:
+            journal["status"] = "recovered_promoted"
+            journal["promoted_root_identity"] = promoted_identity
+        else:
+            journal["status"] = "staging_discarded" if action == "discarded_staging" else "recovered_rollback"
+        journal["recovered_at"] = _utc_timestamp()
+        _write_journal(candidate["journal_file"], journal)
+        recovered.append({"restore_id": candidate["restore_id"], "action": action})
     return {"status": "recovered" if recovered else "clean", "recovered": recovered}
 
 
+@_agent_process_fence(strict=False)
 def rollback_workspace(
     root: str | os.PathLike[str],
     restore_id: str,
@@ -2339,6 +2331,7 @@ def cleanup_workspace_backups(
     *,
     registry: WorkspaceStateRegistry,
     keep: int = DEFAULT_RETENTION,
+    include_archives: bool = True,
 ) -> dict[str, Any]:
     """Remove only old derived backup records/archives, with bounded retention."""
     if not isinstance(keep, int) or keep < 0 or keep > 100:
@@ -2353,13 +2346,25 @@ def cleanup_workspace_backups(
     candidates = [
         item
         for item in backup_root.iterdir()
-        if (item.name.startswith("backup-") and item.name.endswith(".seraph.zip"))
+        if (include_archives and item.name.startswith("backup-") and item.name.endswith(".seraph.zip"))
         or _RESTORE_ID_PATTERN.fullmatch(item.name)
     ]
     candidates.sort(key=lambda item: item.stat().st_mtime_ns, reverse=True)
-    retained = candidates[:keep]
+
+    def status_of(record: Path) -> str | None:
+        try:
+            return _read_journal(_journal_path(backup_root, record.name), expected_restore_id=record.name)["status"]
+        except (OSError, WorkspaceLifecycleError):
+            return None
+
+    # Generations that can still be rolled back to have their own allowance.
+    usable = [item for item in candidates if item.is_dir() and not item.is_symlink() and status_of(item) in _PROMOTED_STATUSES]
+    others = [item for item in candidates if item not in usable]
+    retained = usable[:keep] + others[:keep]
     removed: list[str] = []
-    for candidate in candidates[keep:]:
+    for leftover in backup_root.glob(f"{_REMOVING_PREFIX}*"):
+        _remove_tree(leftover, label="partly removed backup record")
+    for candidate in usable[keep:] + others[keep:]:
         if candidate.is_symlink():
             raise WorkspaceLifecycleError("backup retention encountered a symlink")
         if candidate.is_dir():
@@ -2383,9 +2388,13 @@ def cleanup_workspace_backups(
                 expected_restore_id=candidate.name,
                 expected_root_digest=_workspace_root_digest(resolved_root),
             )
-            if journal.get("status") in {"active_moved", "rollback_active_moved"}:
+            if journal.get("status") in _RECOVERY_IN_FLIGHT_STATUSES:
                 continue
-            _remove_tree(candidate, label=f"old backup record {candidate.name}")
+            # Renamed first: a record whose removal is interrupted must not look like one to recover.
+            doomed = backup_root / f"{_REMOVING_PREFIX}{candidate.name}"
+            os.replace(candidate, doomed)
+            _fsync_directory(backup_root)
+            _remove_tree(doomed, label=f"old backup record {candidate.name}")
         elif candidate.is_file():
             candidate.unlink()
         else:
@@ -2417,6 +2426,7 @@ __all__ = [
     "backup_workspace",
     "cleanup_workspace_backups",
     "recover_interrupted_restore",
+    "interrupted_restore_root",
     "restore_workspace",
     "rollback_workspace",
     "workspace_backup_dir",

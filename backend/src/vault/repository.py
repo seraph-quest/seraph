@@ -14,6 +14,7 @@ from src.audit.runtime import log_integration_event
 from src.db.engine import get_session
 from src.db.models import Secret
 from src.vault.crypto import encrypt, decrypt
+from src.vault.refs import revoke_secret_refs
 
 logger = logging.getLogger(__name__)
 
@@ -69,13 +70,24 @@ class VaultRepository:
                 return None
             return SecretSnapshot(decrypt(secret.encrypted_value), secret_binding_digest(secret), secret_identity(secret))
 
+    async def current_binding(self, key: str, *, owner_principal_id: str) -> str | None:
+        """The stored secret's binding digest without decrypting it; None once revoked or deleted."""
+        async with get_session() as db:
+            secret = (await db.execute(select(Secret).where(Secret.key == key,
+                Secret.owner_principal_id == owner_principal_id,
+                Secret.revoked_at.is_(None)))).scalars().first()
+            return None if secret is None else secret_binding_digest(secret)
+
     async def bounded_snapshot(self, key: str, *, owner_principal_id: str) -> SecretSnapshot | None:
         """Single owner/name lookup; oversized ciphertext never reaches Python."""
-        from sqlalchemy import case, func
+        from sqlalchemy import LargeBinary, case, cast, func
         from types import SimpleNamespace
         if not isinstance(key, str) or not 1 <= len(key) <= 128 or any(ord(c) < 32 for c in key):
             raise ValueError("audio_metadata_key_name_invalid")
-        bounded = case((func.octet_length(Secret.encrypted_value) <= 16384, Secret.encrypted_value), else_=None)
+        # Byte length, not character length. length(CAST(x AS BLOB)) works on the
+        # image's SQLite 3.40.1; octet_length needs 3.43.
+        byte_length = func.length(cast(Secret.encrypted_value, LargeBinary))
+        bounded = case((byte_length <= 16384, Secret.encrypted_value), else_=None)
         async with get_session() as db:
             item = (await db.execute(select(Secret.id, Secret.key, Secret.owner_principal_id,
                 Secret.updated_at, bounded).where(Secret.key == key,
@@ -129,6 +141,8 @@ class VaultRepository:
                     await db.flush()
                     logger.info("Vault: stored new secret '%s'", key)
 
+            if action == "updated":
+                revoke_secret_refs(key, owner_principal_id=owner_principal_id)
             await _log_vault_event(
                 "succeeded",
                 "store",
@@ -156,6 +170,53 @@ class VaultRepository:
         except Exception as exc:
             await _log_vault_event("failed", "get", error=str(exc))
             raise
+
+    async def read_in(self, db, key: str, *, owner_principal_id: str, audit: bool = True) -> Optional[str]:
+        """Decrypt one owner-scoped secret inside the caller's open transaction (#1309).
+
+        For a caller that must read a credential in the same transaction that
+        re-checks the row referencing it, so a committed revocation can never
+        be read past. The vault access event ``get`` records is written in the
+        same transaction (same shape, no secret, no key name), so every read
+        stays visible in the vault log and commits or rolls back with the read.
+
+        ``audit=False`` skips the access event for a found secret only. The
+        connector credential handle uses it for the later pages of one admitted
+        read job, whose first read already recorded the access (#1309, slice 3);
+        a missing secret is always recorded.
+        """
+        from src.db.models import AuditEvent
+        secret = (await db.execute(select(Secret).where(
+            Secret.key == key, Secret.owner_principal_id == owner_principal_id,
+            Secret.revoked_at.is_(None)))).scalars().first()
+        outcome, extra = ("succeeded", {"found": True}) if secret is not None else (
+            "empty_result", {"reason": "missing_secret"})
+        if audit or secret is None:
+            db.add(AuditEvent(actor="system", event_type=f"integration_{outcome}", tool_name="vault:secrets",
+                              risk_level="low", summary=f"Vault secrets {outcome.replace('_', ' ')}",
+                              details_json=json.dumps({"integration_type": "vault", "name": "secrets",
+                                                       "operation": "get", "in_transaction": True, **extra})))
+        return None if secret is None else decrypt(secret.encrypted_value)
+
+    async def create_in(self, db, key: str, value: str, *, owner_principal_id: str) -> None:
+        """Create one owner-scoped secret inside the caller's open transaction (#1309, slice 3).
+
+        For a caller that must create a key only while the row referencing it
+        is still valid (re-checked in the same transaction), so a committed
+        revocation can never be followed by a new key. Refuses an existing key
+        (``vault_secret_exists``). The store event is written in the same
+        transaction, with no secret and no key name.
+        """
+        from src.db.models import AuditEvent
+        existing = (await db.execute(select(Secret).where(Secret.key == key))).scalars().first()
+        if existing is not None:
+            raise PermissionError("vault_secret_exists")
+        db.add(Secret(key=key, owner_principal_id=owner_principal_id, encrypted_value=encrypt(value)))
+        db.add(AuditEvent(actor="system", event_type="integration_succeeded", tool_name="vault:secrets",
+                          risk_level="low", summary="Vault secrets succeeded",
+                          details_json=json.dumps({"integration_type": "vault", "name": "secrets",
+                                                   "operation": "store", "action": "created",
+                                                   "in_transaction": True})))
 
     async def list_keys(self, *, owner_principal_id: str | None = None) -> list[dict]:
         """List all secret keys with metadata (never values)."""
@@ -239,6 +300,7 @@ class VaultRepository:
                 await db.delete(secret)
                 logger.info("Vault: deleted secret '%s'", key)
 
+            revoke_secret_refs(key, owner_principal_id=owner_principal_id)
             await _log_vault_event("succeeded", "delete", deleted=True)
             return True
         except Exception as exc:

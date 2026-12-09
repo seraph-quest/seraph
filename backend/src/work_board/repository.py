@@ -39,6 +39,7 @@ from src.vault import redaction as vault_redaction
 from src.goals.repository import deserialize_admission_budget
 from src.work_board.authored_packages import stage_package_request, is_authored, is_tool_package
 from src.work_board.contracts import (
+    PROCEDURE_LEAF_SCOPE,
     WORK_BOARD_AUTHENTICATED_BLOCK_KINDS,
     WorkBoardActionRequest,
     WorkBoardCommentCreate,
@@ -213,6 +214,8 @@ def _closed_block_kind(value: Any) -> str:
     if code.startswith("typed_input_") or code in ROUTE_BLOCK_REASONS:
         # ADR-035 route block: a capability prerequisite (a usable NEAR TEE route).
         return "capability"
+    if code in {"calendar_consent_unavailable", "calendar_remote_model_consent_required"}:
+        return "transient"  # No run waits for an approval here: the meeting has to be selected again.
     if any(token in code for token in ("approval", "input", "consent", "review")):
         return "needs_input"
     if "handoff" in code or "depend" in code:
@@ -450,6 +453,27 @@ def _safe_receipt_path(value: Any) -> str | None:
     ):
         return None
     return bounded
+
+
+def attempt_proves_no_effect(attempt: WorkBoardAttempt | None) -> bool:
+    """Whether the server accepts a retry after this attempt; the Board offers Retry by the same rule."""
+    from src.runtime_plugins.board_worker_turns import BOARD_WORKER_REFUSALS
+    try:
+        receipts = _safe_receipt_refs(
+            json.loads(attempt.receipt_refs_json or "[]") if attempt is not None else [],
+            preserve_effect_ids=True,
+        )
+    except (TypeError, ValueError):
+        receipts = []
+    # A draft runtime refusal made no external effect: it came before any contact, or its
+    # spent inference is already on the attempt's ledger row and its output was not used.
+    return bool(receipts) and all(
+        str(item.get("status") or "") in {"failed", "blocked", "cancelled", "no_external_effect", "not_dispatched"}
+        and str(item.get("reason_code") or item.get("outcome") or "")
+        in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability",
+            *BOARD_WORKER_REFUSALS}
+        for item in receipts
+    )
 
 
 def _safe_receipt_refs(
@@ -2181,6 +2205,29 @@ class WorkBoardRepository:
         )
         return BoardMutation(task, event)
 
+    async def close_blocked_run(
+        self,
+        db: AsyncSession,
+        owner: WorkBoardOwner,
+        task_id: str,
+        *,
+        expected_revision: int,
+        attempt_id: str,
+    ) -> BoardMutation:
+        """Record that the operator closed a blocked card's ended run; its reason stays on the card."""
+
+        await _begin_sqlite_immediate(db)
+        task = await self._owned_task(db, owner, task_id)
+        expected = int(expected_revision)
+        if task.task_revision != expected:
+            raise BoardRevisionConflict(task.task_id, expected, task.task_revision)
+        await self._cas_task_update(db, owner, task, expected_revision=expected, values={
+            "block_kind": "cancelled", "task_revision": expected + 1, "updated_at": _now()})
+        event = await self._event(db, task, owner, kind="task.cancel", metadata={
+            "status": task.status.value, "task_revision": task.task_revision, "block_kind": task.block_kind,
+            "attempt_id": attempt_id})
+        return BoardMutation(task, event)
+
     async def retry_task(
         self,
         db: AsyncSession,
@@ -2204,6 +2251,15 @@ class WorkBoardRepository:
         if task.idempotency_scope == "communication-source":
             raise BoardError("communication_original_source_publication_required",
                 "Inspect the original preparation; generic source replay is unavailable", status_code=409)
+        if task.idempotency_scope == PROCEDURE_LEAF_SCOPE:
+            # A new attempt here would run outside the procedure's authority and limits.
+            raise BoardError("procedure_leaf_retry_unavailable",
+                "This step belongs to a procedure and cannot be retried on its own", status_code=409)
+        if task.capability_id == "guardian-routine.v2" and await db.scalar(select(WorkBoardAttempt.attempt_id).where(
+                WorkBoardAttempt.task_id == task.task_id, WorkBoardAttempt.workflow_run_id.is_not(None)).limit(1)):
+            # The run's id is its invocation's, so a second attempt could never be admitted.
+            raise BoardError("procedure_new_run_required",
+                "This procedure run cannot be retried", status_code=409)
         expected = int(expected_revision)
         if task.task_revision != expected:
             raise BoardRevisionConflict(task.task_id, expected, task.task_revision)
@@ -2295,23 +2351,7 @@ class WorkBoardRepository:
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            try:
-                latest_receipts = _safe_receipt_refs(
-                    json.loads(latest_attempt.receipt_refs_json or "[]")
-                    if latest_attempt is not None
-                    else [],
-                    preserve_effect_ids=True,
-                )
-            except (TypeError, ValueError):
-                latest_receipts = []
-            safe_no_effect = bool(latest_receipts) and all(
-                str(item.get("status") or "") in {"failed", "blocked", "cancelled", "no_external_effect", "not_dispatched"}
-                and not str(item.get("status") or "") in _UNRESOLVED_RECEIPT_STATUSES
-                and str(item.get("reason_code") or item.get("outcome") or "")
-                in {"no_external_effect", "not_dispatched", "cancelled", "operator_cancelled", "transient", "capability"}
-                for item in latest_receipts
-            )
-            if not safe_no_effect:
+            if not attempt_proves_no_effect(latest_attempt):
                 raise BoardError(
                     "retry_requires_no_effect_proof",
                     "Retry requires a durable receipt proving no external effect or confirmed cancellation",
@@ -2335,6 +2375,8 @@ class WorkBoardRepository:
                 "review_request_evidence_json": "[]",
                 "review_requested_at": None,
                 "review_expires_at": None,
+                # The binding names the ended attempt's run, which keeps it. The next attempt records its own.
+                "idempotency_binding": None,
                 "task_revision": expected + 1,
                 "updated_at": _now(),
             },
@@ -2698,6 +2740,19 @@ class WorkBoardRepository:
         if task.task_revision != int(expected_revision):
             raise BoardRevisionConflict(task.task_id, int(expected_revision), task.task_revision)
         if task.scheduled_at is not None and _utc_datetime(task.scheduled_at) > _utc_datetime(observed_at):
+            return None
+        if task.idempotency_scope == "calendar-observation" and await db.scalar(
+                select(WorkBoardEvent.event_id).where(WorkBoardEvent.task_id == task.task_id,
+                    WorkBoardEvent.kind.in_(("task.promote", "task.specified", "task.retry",
+                                               "task.unblock", "task.unblocked"))).limit(1)) is None:
+            # An earlier version put scheduled proposals straight in Todo. Nobody accepted this one.
+            owner = WorkBoardOwner(principal_id=task.owner_principal_id, session_id=task.owner_session_id)
+            await self._cas_task_update(db, owner, task, expected_revision=int(expected_revision), values={
+                "status": WorkBoardStatus.triage, "task_revision": int(expected_revision) + 1, "updated_at": observed_at})
+            await self._event(db, task, owner, kind="task.triage", metadata={
+                "from_status": WorkBoardStatus.todo.value, "status": task.status.value,
+                "task_revision": task.task_revision},
+                actor_principal_id=actor_principal_id, actor_session_id=actor_session_id or "work-board-dispatch")
             return None
 
         pending_proposal = await db.scalar(

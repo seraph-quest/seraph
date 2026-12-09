@@ -1,8 +1,8 @@
 """#1327 (ADR-036 §5): the browser capability seam ``seraph.browser.v1``.
 
 The domain row and its exact-prefix introduction, its bundle and operator-only
-cutover, the seam's activation of the browser provider, and every consumer
-gate (routes, the browse tool, the Chromium launch chokepoint). Losing the
+cutover, the seam's activation of the browser provider, and the route and tool
+gates (the admitting commits are in ``test_browser_seam_admission_1327``). Losing the
 seam blocks only browser capability; chat, settings and management keep
 answering. Nothing here starts a browser or contacts a network.
 """
@@ -122,11 +122,13 @@ _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not 
 def test_every_subset_of_optional_rows_converges_in_one_run_and_a_second_adds_nothing(tmp_path, config):
     from itertools import combinations
     if config == "real":
-        # #1330, #1329, #1328, #1331 and #1333 test their introductions directly (each domain doubles the
+        # #1330, #1329, #1328, #1331, #1333, #1334, #1335 and #1309 test their introductions directly (each domain doubles the
         # subsets here), so the real run stays at the 8 subsets of browser, observer and channels.
-        from src.runtime_plugins.ownership import (DOCUMENTS_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN,
+        from src.runtime_plugins.ownership import (CALENDAR_DOMAIN, CONNECTORS_DOMAIN, DOCUMENTS_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, GITHUB_DOMAIN,
+                                                   MAIL_DOMAIN,
                                                    REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
-        direct = (DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN)
+        direct = (DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN,
+                  CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
         base = (*PRE_OPTIONAL_DOMAINS, *direct)
         additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items() if domain not in direct}
         assert len(additive) == 3
@@ -489,19 +491,21 @@ def test_the_browse_tool_refuses_before_any_browser_starts_and_audits_the_block(
 
 
 @pytest.mark.asyncio
-async def test_every_chromium_launch_is_refused_pre_child_while_the_seam_is_blocked():
-    from src.browser.task_runner import BrowserTaskError, BrowserTaskRunner, _BrowserLaunchResources
-    from src.runtime_plugins.capability_seams import SeamBlock
-    launched = []
-    runner = BrowserTaskRunner(browser_launcher=lambda: launched.append(True))
+async def test_a_launch_of_admitted_work_never_asks_the_seam(monkeypatch):
+    """Admission, not interruption: the seam decides at each admitting commit, so
+    the Chromium launch of admitted work runs even while the seam is blocked
+    (the admissions are covered in ``test_browser_seam_admission_1327``)."""
+    from types import SimpleNamespace
+    from src.browser.task_runner import BrowserTaskRunner, _BrowserLaunchResources
+    asked = []
+    monkeypatch.setattr(browser_seam, "evaluate", lambda: asked.append(1))
+
+    class _Browser:
+        async def new_context(self, **options):
+            return SimpleNamespace()
     resources = _BrowserLaunchResources()
-    browser_seam.phase = "attached"
-    browser_seam.block = SeamBlock(BROWSER_DOMAIN, "Browser capability", "blocked", "cordis_boot_proof_missing")
-    with pytest.raises(BrowserTaskError) as refused:
-        await runner._launch_session(resources)
-    # A proven pre-child failure: no launch was attempted, so no unknown external effect.
-    assert refused.value.code == UNAVAILABLE_CODE
-    assert resources.launch_attempted is False and resources.context_not_started and launched == []
+    await BrowserTaskRunner(browser_launcher=_Browser)._launch_session(resources)
+    assert resources.launch_attempted is True and asked == []
 
 
 def test_forgejo_and_moltbook_admission_refuse_before_any_provider_read():

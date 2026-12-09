@@ -40,6 +40,7 @@ from src.memory.episodes import build_message_episode
 from src.memory.flush import flush_session_memory
 from src.security.trust_contract import TrustPrincipal
 from src.tools.process_tools import SessionProcessCleanupError, process_runtime_manager
+from src.vault.refs import revoke_session_secret_refs
 
 logger = logging.getLogger(__name__)
 
@@ -435,7 +436,8 @@ class SessionManager:
                 )
             )
             await db.delete(session)
-            return True
+        revoke_session_secret_refs(session_id)
+        return True
 
     async def list_sessions(
         self,
@@ -875,6 +877,19 @@ class SessionManager:
             )
         )
 
+    async def find_ingress_message(self, session_id: str, *, message_id: str, metadata_json: str) -> Message | None:
+        """Read the user row this ingress already reserved; another identity on that id is a conflict."""
+        existing = await self.get_message(message_id)
+        if existing is None:
+            return None
+        if (
+            existing.session_id != session_id
+            or existing.role != "user"
+            or not self._ingress_metadata_matches(existing.metadata_json, metadata_json)
+        ):
+            raise MessageIngressConflictError(message_id)
+        return existing
+
     async def reserve_ingress_message(
         self,
         session_id: str,
@@ -890,14 +905,8 @@ class SessionManager:
         key.  SQLite's existing primary-key constraint closes the small race
         between concurrent retries without adding a parallel receipt table.
         """
-        existing = await self.get_message(message_id)
+        existing = await self.find_ingress_message(session_id, message_id=message_id, metadata_json=metadata_json)
         if existing is not None:
-            if (
-                existing.session_id != session_id
-                or existing.role != "user"
-                or not self._ingress_metadata_matches(existing.metadata_json, metadata_json)
-            ):
-                raise MessageIngressConflictError(message_id)
             return existing, True
         try:
             message = await self.add_message(
@@ -911,15 +920,9 @@ class SessionManager:
         except IntegrityError:
             # A concurrent request won the primary-key reservation.  Read its
             # durable row and apply the same identity check.
-            raced = await self.get_message(message_id)
+            raced = await self.find_ingress_message(session_id, message_id=message_id, metadata_json=metadata_json)
             if raced is None:
                 raise
-            if (
-                raced.session_id != session_id
-                or raced.role != "user"
-                or not self._ingress_metadata_matches(raced.metadata_json, metadata_json)
-            ):
-                raise MessageIngressConflictError(message_id)
             return raced, True
         return message, False
 

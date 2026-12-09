@@ -21,17 +21,17 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from starlette.testclient import TestClient
 
 from config.settings import settings
+from src.db.engine import create_database_engine
 from tests.cordis_agent_loop import (AGENT_LOOP, ScriptedModel, call, cutover_agent_loop, deny_sockets, final,
                                      near_scripted_gateway, text, tools)
 from tests.cordis_research import NODE, needs_cordis, seed_composition_inventory
 from tests.test_research_native_vertical import real_auth  # noqa: F401
 from tests.support.db import install_database
-from tests.support.sync import Signal, wait_until_blocking
+from tests.support.sync import Gate, Signal, wait_until_blocking
 
 pytestmark = [needs_cordis]
 SECRET = "VAULT_SECRET_CANARY_1019_value"
@@ -93,7 +93,8 @@ def chat_env(tmp_path, monkeypatch, script, *, loop: str, onboarded: bool = True
     monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(tmp_path / f"lifecycle-{loop}"))
     from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
     prepare_lifecycle_directory(ProductionWorkspace(host_root=workspace))
-    engine = create_async_engine(f"sqlite+aiosqlite:///{workspace / 'seraph.db'}", connect_args={"timeout": 5})
+    # The connections are the production ones: a cancelled query releases its locks (#1361).
+    engine = create_database_engine(f"sqlite+aiosqlite:///{workspace / 'seraph.db'}")
     # This environment's database is the default for every get_session caller (#1241).
     install_database(monkeypatch, engine)
     if governed:
@@ -165,7 +166,7 @@ def receive(socket, timeout_seconds=20.0):
 
 
 def ws_turn(env, message, *, message_id="m-1", session_id=None, kind="message",
-            until=("final", "error", "approval_required", "clarification_required")):
+            until=("final", "error", "approval_required", "clarification_required"), before_close=None):
     frames = []
     with env.client.websocket_connect("/ws/chat", headers=ORIGIN) as socket:
         payload = {"type": kind, "message": message, "session_id": session_id}
@@ -179,6 +180,8 @@ def ws_turn(env, message, *, message_id="m-1", session_id=None, kind="message",
             frames.append(frame)
             if frame["type"] in until:
                 break
+        if before_close is not None:
+            before_close()
     return frames
 
 
@@ -267,6 +270,106 @@ def test_ws_duplicate_ingress_creates_one_turn(tmp_path, monkeypatch, real_auth)
         again = ws_turn(env, "summarize my week please", session_id=session_id)
         assert again[-1]["type"] == "error" and again[-1]["reason"] == "chat_message_duplicate"
         assert env.turns() == [("succeeded", None)] and len(env.model.calls) == 1
+
+
+def _hold_the_admitted_turn(monkeypatch):
+    """Park the request that owns the next turn between its admission and its user-row reservation."""
+    from src.runtime_plugins.agent_turns import CordisTurn
+    gate, admit = Gate("owner admitted, user row not reserved"), CordisTurn.admit
+
+    async def admitted(**kwargs):
+        turn, replayed = await admit(**kwargs)
+        if turn is not None:
+            await gate.arrive()
+        return turn, replayed
+    monkeypatch.setattr(CordisTurn, "admit", admitted)
+    return gate
+
+
+@pytest.mark.parametrize("transport", ["rest", "ws"])
+def test_a_concurrent_duplicate_never_takes_the_message_from_its_own_turn(  # noqa: F811
+        tmp_path, monkeypatch, real_auth, transport):
+    """#1137: a duplicate that arrives before the original reserves its row is refused, and the original still runs."""
+    import httpx
+    message = "summarize my week please"
+    with chat_env(tmp_path, monkeypatch, [final("opened"), final("answered once"), final("never")], loop="cordis") as env:
+        session_id = ws_turn(env, "open a session please", message_id="open-1")[-1]["session_id"]
+        gate = _hold_the_admitted_turn(monkeypatch)
+        payload = {"message": message, "message_id": "race-1", "session_id": session_id}
+        if transport == "rest":
+            async def race():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=env.client.app),
+                                             base_url="http://testserver", cookies=dict(env.client.cookies),
+                                             headers=ORIGIN) as client:
+                    original = asyncio.create_task(client.post("/api/chat", json=payload))
+                    await gate.wait_reached(task=original)
+                    duplicates = await asyncio.gather(*(client.post("/api/chat", json=payload) for _ in range(4)))
+                    gate.release()
+                    return await original, duplicates
+            original, duplicates = env.client.portal.call(race)
+            assert [(item.status_code, item.json()["detail"]["code"]) for item in duplicates] == [
+                (409, "chat_message_duplicate")] * 4
+            assert (original.status_code, original.json()["response"]) == (200, "answered once")
+        else:
+            with env.client.websocket_connect("/ws/chat", headers=ORIGIN) as socket:
+                socket.send_text(json.dumps({"type": "message", **payload}))
+                gate.wait_reached_blocking()
+                duplicate = ws_turn(env, message, message_id="race-1", session_id=session_id)
+                gate.release()
+                while (frame := receive(socket))["type"] not in {"final", "error"}:
+                    pass
+            assert (duplicate[-1]["type"], duplicate[-1]["reason"]) == ("error", "chat_message_duplicate")
+            assert (frame["type"], frame["content"]) == ("final", "answered once")
+        assert len(env.model.calls) == 2 and env.turns() == [("succeeded", None)] * 2
+        assert [content for role, content in env.messages(session_id) if role == "user"] == [
+            "open a session please", message]
+
+
+def test_a_turn_that_was_never_claimed_is_an_interrupted_attempt(tmp_path, monkeypatch, real_auth):  # noqa: F811
+    """A crash between the turn's admission and its claim never reads as "already accepted" (#1137)."""
+    from src.workflows.job_runtime import DurableJobRepository
+    with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:
+        session_id = ws_turn(env, "open a session please", message_id="open-1")[-1]["session_id"]
+        payload = {"message": "summarize my week please", "message_id": "unclaimed-1", "session_id": session_id}
+        with monkeypatch.context() as broken:
+            broken.setattr(DurableJobRepository, "claim_job", AsyncMock(side_effect=RuntimeError("crashed")))
+            with pytest.raises(RuntimeError, match="crashed"):
+                env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert env.turns()[-1][0] == "queued"
+        retried = env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert (retried.status_code, retried.json()["detail"]["code"]) == (409, "agent_turn_replayed")
+        assert len(env.model.calls) == 1
+
+
+def test_a_storage_fault_in_the_first_turn_write_closes_the_turn(tmp_path, monkeypatch, real_auth):  # noqa: F811
+    """A resend after that fault never reads as "already accepted": nothing is answering it (#1137)."""
+    from src.runtime_plugins.agent_turns import CordisTurn
+    with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:
+        session_id = ws_turn(env, "open a session please", message_id="open-1")[-1]["session_id"]
+        payload = {"message": "summarize my week please", "message_id": "unwritten-1", "session_id": session_id}
+        with monkeypatch.context() as broken:
+            broken.setattr(CordisTurn, "_write_context", AsyncMock(side_effect=RuntimeError("storage fault")))
+            with pytest.raises(RuntimeError, match="storage fault"):
+                env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert env.turns()[-1][0] == "cancelled"
+        retried = env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert (retried.status_code, retried.json()["detail"]["code"]) == (409, "agent_turn_replayed")
+        assert len(env.model.calls) == 1
+
+
+def test_a_retry_of_an_interrupted_attempt_is_replayed_and_writes_no_user_row(tmp_path, monkeypatch, real_auth):  # noqa: F811
+    from src.agent.session import session_manager
+    with chat_env(tmp_path, monkeypatch, [final("opened"), final("never")], loop="cordis") as env:
+        session_id = ws_turn(env, "open a session please", message_id="open-1")[-1]["session_id"]
+        payload = {"message": "summarize my week please", "message_id": "lost-1", "session_id": session_id}
+        with monkeypatch.context() as broken:
+            broken.setattr(session_manager, "reserve_ingress_message", AsyncMock(side_effect=RuntimeError("storage fault")))
+            with pytest.raises(RuntimeError, match="storage fault"):
+                env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        retried = env.client.post("/api/chat", json=payload, headers=ORIGIN)
+        assert (retried.status_code, retried.json()["detail"]["code"]) == (409, "agent_turn_replayed")
+        assert [content for role, content in env.messages(session_id) if role == "user"] == ["open a session please"]
+        assert len(env.model.calls) == 1
 
 
 def test_rest_tool_turn_matches_legacy_and_blocked_owner_never_falls_back(tmp_path, monkeypatch, real_auth):  # noqa: F811

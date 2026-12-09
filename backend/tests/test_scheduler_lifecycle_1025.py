@@ -54,6 +54,13 @@ async def _bump(domain: str, **values) -> None:
                          .values(**values))
 
 
+async def _settle(task: asyncio.Task) -> None:
+    """Never leave a transition task un-awaited, even when an assertion failed (#1269)."""
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 async def _status_entry(job_id: str) -> dict:
     """The durable ``background_job_status`` row (#1025 D2), or ``{}``."""
     from src.scheduler.job_status import status_row
@@ -63,9 +70,10 @@ async def _status_entry(job_id: str) -> dict:
 # ------------------------------------------------------------------ classification and naming
 
 async def test_every_system_job_is_classified_and_deletion_jobs_are_exempt(service_db, monkeypatch):  # noqa: F811
-    from config.settings import settings
     from src.scheduler.engine import init_scheduler, shutdown_scheduler
-    monkeypatch.setattr(settings, "scheduler_enabled", True)
+    from tests.support.composition import set_scheduler_default
+    # SCHEDULER_ENABLED is retired (#1337); the test seam turns the scheduler row on.
+    set_scheduler_default(monkeypatch, True)
     scheduler = init_scheduler()
     try:
         ids = {job.id for job in scheduler.get_jobs()}
@@ -611,16 +619,20 @@ async def test_live_transition_drains_at_e_before_the_flip_and_rollback_takes_a_
         moving = asyncio.create_task(lifecycle.transition(SCHEDULER_DOMAIN, "cordis", actor="operator:test",
                                                           expected_epoch=1, reason="test"))
         try:
-            await assert_blocked(moving, at=lambda: suspended_in(moving, "RuntimeLifecycle._drain"),
-                                 what="the transition drains at E before the flip")
-            with pytest.raises(CompositionBindingError) as busy:
-                lifecycle.claim_transition(SCHEDULER_DOMAIN)  # one transition at a time
-            assert busy.value.reason_code == "composition_transition_in_progress"
-            assert not moving.done()
+            try:
+                await assert_blocked(moving, at=lambda: suspended_in(moving, "RuntimeLifecycle._drain"),
+                                     what="the transition drains at E before the flip")
+                with pytest.raises(CompositionBindingError) as busy:
+                    lifecycle.claim_transition(SCHEDULER_DOMAIN)  # one transition at a time
+                assert busy.value.reason_code == "composition_transition_in_progress"
+                assert not moving.done()
+            finally:
+                gate.release()
+            await running
+            receipt = await moving
         finally:
-            gate.release()
-        await running
-        receipt = await moving
+            await _settle(moving)
+            await _settle(running)
         assert observed == [(1, "ready")]
         assert (receipt["owner_kind"], receipt["epoch"]) == ("cordis", 2)
         status = lifecycle.status(SCHEDULER_DOMAIN)
@@ -695,20 +707,100 @@ async def test_a_transition_keeps_its_claim_until_the_reactivation_at_e_plus_1_s
         moving = asyncio.create_task(lifecycle.transition(SCHEDULER_DOMAIN, "cordis", actor="operator:test",
                                                           expected_epoch=1, reason="test"))
         try:
+            try:
+                await gate.wait_reached(task=moving)
+                # The row already moved to E+1; the reactivation has not settled, so the domain stays claimed.
+                status = lifecycle.status(SCHEDULER_DOMAIN)
+                assert (status["transition"], status["last_transition"]["epoch"]) == ("reactivating", 2)
+                with pytest.raises(CompositionBindingError) as busy:
+                    lifecycle.claim_transition(SCHEDULER_DOMAIN)
+                assert busy.value.reason_code == "composition_transition_in_progress"
+                # The bypass is the transition task's own, never another caller's (#1269).
+                assert not lifecycle._is_transition_reactivation(SCHEDULER_DOMAIN)
+                assert not moving.done()
+            finally:
+                gate.release()
+            receipt = await moving
+        finally:
+            await _settle(moving)
+        assert SCHEDULER_DOMAIN not in lifecycle._transitioning
+        status = lifecycle.status(SCHEDULER_DOMAIN)
+        assert (receipt["epoch"], status["state"], status["epoch"]) == (2, "active", 2)
+
+
+async def test_a_transition_keeps_its_claim_until_reactivation_settles_without_cordis(service_db):  # noqa: F811
+    """#1269: the claim window of the test above, reproduced with no Cordis build.
+
+    Moving to cordis with no host lands blocked@2; the rollback to legacy
+    (ready@3) is gated in its closing reactivation.
+    """
+    lifecycle = _lifecycle(host=None)
+    await lifecycle.activate(SCHEDULER_DOMAIN)
+    pending = await lifecycle.transition(SCHEDULER_DOMAIN, "cordis", actor="operator:test", expected_epoch=1,
+                                         reason="test")
+    assert (pending["epoch"], pending["state"]) == (2, "blocked")
+    assert lifecycle.status(SCHEDULER_DOMAIN)["state"] == "blocked"
+    gate = Gate("reactivation at E+1")
+    evaluate = lifecycle._evaluate
+
+    async def held_evaluate(domain):
+        await gate.arrive()
+        return await evaluate(domain)
+
+    lifecycle._evaluate = held_evaluate
+    moving = asyncio.create_task(lifecycle.transition(SCHEDULER_DOMAIN, "legacy", actor="operator:test",
+                                                      expected_epoch=2, reason="rollback"))
+    try:
+        try:
             await gate.wait_reached(task=moving)
-            # The row already moved to E+1; the reactivation has not settled, so the domain stays claimed.
             status = lifecycle.status(SCHEDULER_DOMAIN)
-            assert (status["transition"], status["last_transition"]["epoch"]) == ("reactivating", 2)
+            assert (status["transition"], status["last_transition"]["epoch"]) == ("reactivating", 3)
             with pytest.raises(CompositionBindingError) as busy:
                 lifecycle.claim_transition(SCHEDULER_DOMAIN)
             assert busy.value.reason_code == "composition_transition_in_progress"
+            assert not lifecycle._is_transition_reactivation(SCHEDULER_DOMAIN)
+            # No other caller activates the claimed domain: ensure() returns without evaluating.
+            assert await lifecycle.ensure(SCHEDULER_DOMAIN) is None
             assert not moving.done()
         finally:
             gate.release()
         receipt = await moving
-        assert SCHEDULER_DOMAIN not in lifecycle._transitioning
-        status = lifecycle.status(SCHEDULER_DOMAIN)
-        assert (receipt["epoch"], status["state"], status["epoch"]) == (2, "active", 2)
+    finally:
+        await _settle(moving)
+    assert SCHEDULER_DOMAIN not in lifecycle._transitioning
+    status = lifecycle.status(SCHEDULER_DOMAIN)
+    assert (receipt["epoch"], status["state"], status["epoch"], status["owner_kind"]) == (3, "active", 3, "legacy")
+
+
+async def test_a_failed_closing_reactivation_reports_an_honest_block_and_retries_at_once(service_db):  # noqa: F811
+    """#1269: the flip succeeded at E+1 but its reactivation raised; the status says so."""
+    lifecycle = _lifecycle(host=None)
+    await lifecycle.activate(SCHEDULER_DOMAIN)
+    # Cordis with no host lands blocked@2; the rollback below moves the row to legacy ready@3.
+    await lifecycle.transition(SCHEDULER_DOMAIN, "cordis", actor="operator:test", expected_epoch=1, reason="test")
+    evaluate = lifecycle._evaluate
+    failures: list[str] = []
+
+    async def failing_evaluate(domain):
+        failures.append(domain)
+        raise RuntimeError("database unavailable")
+
+    lifecycle._evaluate = failing_evaluate
+    with pytest.raises(RuntimeError):
+        await lifecycle.transition(SCHEDULER_DOMAIN, "legacy", actor="operator:test", expected_epoch=2,
+                                   reason="rollback")
+    assert failures == [SCHEDULER_DOMAIN]
+    status = lifecycle.status(SCHEDULER_DOMAIN)
+    assert "transition" not in status
+    assert (status["state"], status["reason"], status["epoch"], status["owner_kind"]) == (
+        "blocked", "scheduler_reactivation_failed", 3, "legacy")
+    assert "next tick" in status["recovery"]
+    assert (status["last_transition"]["status"], status["last_transition"]["epoch"]) == ("succeeded", 3)
+    # The attempt time was cleared: the next tick re-evaluates without waiting out the interval.
+    lifecycle._evaluate = evaluate
+    activation = await lifecycle.ensure(SCHEDULER_DOMAIN)
+    assert activation is not None and activation.epoch == 3
+    assert lifecycle.status(SCHEDULER_DOMAIN)["state"] == "active"
 
 
 # ------------------------------------------------------------------ shutdown (critic SHOULD 1 and 2)

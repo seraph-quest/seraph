@@ -177,7 +177,9 @@ fails on a dropped `create_task`/`ensure_future` handle in src: spawn
 background work with `src.utils.background.track_task`. A test fails at
 teardown if it leaves a task pending when its pytest-asyncio loop closes, a
 thread running, a registered lock held, or a child process running or
-unreaped. Read an HTTP body iterator through `contextlib.aclosing`.
+unreaped. Read an httpx response body through `src.utils.http_body.closing_body`
+(it also closes httpx's nested generators, #1244) and Starlette's
+`request.stream()` through `contextlib.aclosing`.
 Exceptions live only in `backend/tests/support/leaks.py`, each naming its
 issue. Reach the remote-inference broker through
 `get_remote_inference_admission_broker()`; each test gets a fresh one, and a
@@ -210,8 +212,9 @@ configuration, consent and verified capability; a configured route is
 not proof of live provider availability. The default local browser is
 `http://127.0.0.1:3001`, backend `http://127.0.0.1:8004`. Use managed lifecycle
 commands, not direct `uvicorn`, Vite or `npm run dev`, unless explicitly asked.
-Production requires the documented private compose/HTTPS deployment; the plain
-HTTP `local` stack is development-only.
+Production requires the documented HTTPS deployment: the native host install
+(`./manage.sh -e prod host up`, recommended) or the private Compose stack. The
+plain HTTP `local` stack is development-only.
 
 ## Find The Owning Module
 
@@ -225,7 +228,7 @@ HTTP `local` stack is development-only.
 | Tools, capability packs and integrations | `backend/src/tools/`, `backend/src/native_tools/`, `backend/src/extensions/`, `backend/src/execution/`, `backend/src/integrations/`, `mcp-servers/` |
 | Screenshots and selected context | `backend/src/observer/`, `backend/src/api/selected_context.py`, `daemon/`, `companions/selected-text/`; tests include `backend/tests/test_observer_screen_artifacts.py` |
 | Settings and UI truth | `backend/src/api/settings.py`, `frontend/src/components/SettingsPanel.tsx`, settings subcomponents and `frontend/src/lib/` |
-| Lifecycle and configuration loading | `manage.sh`, `env.dev.example`, `env.prod.example`, `backend/production_preflight.py` |
+| Lifecycle and configuration loading | `manage.sh`, `env.dev.example`, `env.prod.example`, `backend/production_preflight.py`, `backend/native_host.py` |
 
 ## Implementation And Runtime Rules
 
@@ -261,11 +264,17 @@ HTTP `local` stack is development-only.
   transaction, lifecycle-lock and artifact-adoption seams; preserve their lock
   ordering and current-authority checks. A storage/plugin adapter does not
   authorize a second canonical store or migration framework.
-- All inference targets NEAR AI TEE-hosted models (per NEAR catalog, not
-  verified by Seraph) from a closed per-slot allowlist under
-  [ADR-035](docs/implementation/decisions/035-near-tee-hosted-inference-only.md)
-  (runtime Planned; Development Status owns the effective route). OpenRouter is
-  retired by policy: no new contact, liabilities stay reconcilable. No fallback.
+- Each inference slot targets either NEAR AI TEE-hosted models (per NEAR
+  catalog, not verified by Seraph) from a closed per-slot allowlist under
+  [ADR-035](docs/implementation/decisions/035-near-tee-hosted-inference-only.md),
+  or the operator's own OpenAI-compatible server under
+  [ADR-040](docs/implementation/decisions/040-operator-own-model-server.md)
+  (one checked endpoint pinned to loopback, private or Tailscale addresses;
+  zero-cost receipts). Development Status owns the effective route. OpenRouter
+  is retired by policy: no new contact, liabilities stay reconcilable. No
+  fallback between providers, slots or models. Implementation and tests never
+  call the operator's server; only the operator's own clicks and real requests
+  of a ready slot do.
   Providers remain inference-only; no coding-agent runtime may replace
   Seraph authority.
 - Preserve one shared bounded remote-inference lane, highest-priority ready
@@ -276,8 +285,8 @@ HTTP `local` stack is development-only.
   spending limits live in the provider account.
 - CPU hosts remain usable without GPU/model services or the VLM wrapper.
   macOS/Linux are peer core-host targets; optional native profiles require their
-  own actual platform receipts. Local inference stays inactive/blocked rather
-  than being probed as a prerequisite. Historical GPU/admin diagnostics belong
+  own actual platform receipts. The operator's own model server stays an
+  optional per-slot choice and is never probed as a prerequisite. Historical GPU/admin diagnostics belong
   in the [Current App Guide](docs/implementation/12-current-app-guide.md#historical-develop-topology),
   not startup acceptance. SSH is administration only, never runtime transport
   or a user-required tunnel; app-network failures do not disprove operator-shell

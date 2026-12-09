@@ -2174,7 +2174,8 @@ class ProcedureV2Service:
                 meeting = CalendarMeetingPrepInput.model_validate(normalized)
             except Exception as exc:
                 raise ProcedureV2Error("procedure_parameters_invalid", "Calendar meeting parameters do not match the M5 contract", status_code=422, recovery_action="review_parameters") from exc
-            normalized = meeting.model_dump(mode="json")
+            # Unset optional fields stay out: the dispatcher checks these stored names against the template again.
+            normalized = meeting.model_dump(mode="json", exclude_none=True)
             if normalized["goal_id"] != goal_id or normalized["goal_revision"] != expected_goal_revision:
                 raise ProcedureV2Error("procedure_goal_binding_mismatch", "The meeting input goal does not match the outer invocation goal", recovery_action="select_current_goal")
         else:

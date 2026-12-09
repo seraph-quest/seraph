@@ -126,6 +126,9 @@ async def inventory(request):
     operator = await _operator(request)
     principal, root = operator.principal.principal_id, operator.session_id
     rows, unavailable, truncated = [], [], []
+    # Files that reads of a disconnected account still have on disk; an account missing here has none.
+    from src.integrations.disconnected_reads import stored_read_counts
+    stored_reads = await stored_read_counts()
     async with database.get_session() as db:
         tasks = (await db.execute(select(WorkBoardTask).where(
             WorkBoardTask.owner_principal_id == principal, WorkBoardTask.owner_session_id == root,
@@ -149,7 +152,9 @@ async def inventory(request):
             kind = 'mail_connection' if c.service.startswith('gmail') or c.service.startswith('mail') else 'calendar_connection'
             rows.append(_entry(kind,c.connection_id,boundary='credential',purpose='adapter_connection',
                 source='mail' if kind.startswith('mail') else 'calendar',destination='local_adapter',
-                state=c.state,revision=c.revision,controls=['revoke'],limits={'credential_is_grant':False}))
+                state=c.state,revision=c.revision,controls=['revoke'],limits={'credential_is_grant':False,
+                    **({'stored_results_remaining':'unknown' if stored_reads[c.connection_id] is None else stored_reads[c.connection_id]}
+                       if c.connection_id in stored_reads else {})}))
         for model, kind in ((CalendarReadConsent,'calendar_consent'),(MailReadConsent,'mail_consent')):
             for c in await owned(model):
                 connection=connections.get(c.connection_id)
@@ -241,8 +246,8 @@ async def inventory(request):
             from src.extensions.github_consent import projection
             consent = await projection(c, root)
             rows.append(_entry('github',c.id,boundary='external_mutation',purpose='reviewed_followthrough',source='reviewed_evidence',destination='github_repository',
-                state=consent['state'],revision=c.revision,expiry=c.consent_expires_at,
-                limits={'actions':','.join(consent['actions']),'root_bound':consent['root_bound'], 'credential_is_consent':False, 'maximum_duration_seconds':3600},
+                state=consent['state'],revision=c.revision,
+                limits={'actions':','.join(consent['actions']),'root_bound':consent['root_bound'], 'credential_is_consent':False},
                 controls=['revoke'],jobs=[{'job_id':c.active_job_id,'state':'reserved','kind':'publication'}] if c.active_job_id else []))
         # #1264: the first ambient-credential source. The local gh login holds
         # the account's full access; these rows say so and offer revoke.
@@ -351,8 +356,18 @@ async def revoke(request, body):
     controls={'expected_revision':body.expected_revision,'idempotency_key':body.idempotency_key}
     from src.api import calendar, mail, goals, approvals, nodes
     target=_with_body(request,controls)
+    files_retried=kind in {'mail_connection','calendar_connection'} and 'stored_results_remaining' in selected['limits']
+    if files_retried and selected['state']=='blocked_cleanup':
+        # The account is disconnected but its credential cleanup is open. The files do not wait for
+        # it, and the owner below may refuse a new request key after a page reload.
+        from src.integrations.disconnected_reads import remove_after_disconnect
+        left=(await remove_after_disconnect(record))['remaining']
     try:
-        if kind.startswith('calendar_consent'):
+        if kind in {'mail_connection','calendar_connection'} and selected['state']=='revoked':
+            # Already disconnected: only the removal of what its reads stored is left to retry.
+            from src.integrations.disconnected_reads import remove_after_disconnect
+            result={'stored_results':await remove_after_disconnect(record)}
+        elif kind.startswith('calendar_consent'):
             result=await calendar.revoke_consent(target,record)
         elif kind=='calendar_connection':
             result=await calendar.revoke_connection(target,record)
@@ -394,9 +409,16 @@ async def revoke(request, body):
         else:
             raise HTTPException(404,detail={'code':'effective_grant_not_found'})
     except HTTPException as exc:
-        if exc.status_code < 500:
+        files_only=exc.status_code < 500 and files_retried and selected['state']=='blocked_cleanup'
+        if exc.status_code < 500 and not files_only:
             raise
         readback=await inventory(request)
+        if files_only:
+            # The owner refused this key, so only the files were handled; repeating it would not help the credential.
+            return {'status':'partial_failure','local_state':'blocked_cleanup','local_fence_confirmed':True,
+                'stored_results_remaining':'unknown' if left is None else left,
+                'external_revocation':'not_confirmed','recovery_action':'remove_access_at_provider',
+                'grant_id':body.grant_id,'readback':readback,'no_learning':True}
         current=next((g for g in readback['grants'] if g['grant_id']==body.grant_id),None)
         return {'status':'partial_failure','local_state':current['state'] if current else 'unconfirmed',
             'local_fence_confirmed':bool(current and current['state'] in {'revoked','blocked_cleanup','denied','paused','blocked'}),
@@ -405,5 +427,11 @@ async def revoke(request, body):
     readback=await inventory(request)
     if isinstance(result,dict) and result.get('outcome')=='already_consumed':
         return {'status':'already_consumed','external_revocation':'not_confirmed','grant_id':body.grant_id,'readback':readback,'no_learning':True}
+    stored=result.get('stored_results') if isinstance(result,dict) else None
+    if stored is not None and stored['remaining']!=0:
+        return {'status':'partial_failure','local_state':'revoked','local_fence_confirmed':True,
+            'stored_results_remaining':'unknown' if stored['remaining'] is None else stored['remaining'],
+            'external_revocation':'not_requested','recovery_action':'retry_stored_result_removal',
+            'grant_id':body.grant_id,'readback':readback,'no_learning':True}
     return {'status':'local_revocation_confirmed','external_revocation':'not_requested',
         'grant_id':body.grant_id,'readback':readback,'no_learning':True}

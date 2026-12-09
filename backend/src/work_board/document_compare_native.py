@@ -15,6 +15,7 @@ from src.db.models import OperatorSession, WorkBoardAttempt, WorkBoardInputArtif
 from src.work_board.contracts import WorkBoardOwner
 from src.work_board.document_compare_contracts import DocumentCompareInput
 from src.work_board.document_compare_parser import CAPABILITY, JOB_KIND, canonical, sha256
+from src.work_board.document_read_child import MEMORY_LIMIT_UNSUPPORTED, memory_limit_unsupported_message
 from src.work_board.document_pairs import source_pair, read_private, publish_private, metadata, authority
 from src.work_board.input_artifacts import _metadata_digest, _open_input_artifact_parent, _private_input_file_metadata
 from src.work_board.pipelines import now, utc, root_binding
@@ -396,6 +397,8 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
         packet=json.loads(ready)
         if (len(ready)>4096 or packet.get("state")!="ready" or packet.get("binding")!=child_binding
             or packet.get("supervisor_pid")!=process.pid or type(packet.get("parser_pid")) is not int or packet["parser_pid"]<=0):
+            if packet.get("reason")==MEMORY_LIMIT_UNSUPPORTED:
+                raise BoardError(MEMORY_LIMIT_UNSUPPORTED,memory_limit_unsupported_message("compare"))
             raise BoardError("document_resource_self_check_failed","The supported resource host self-check failed before source")
         binding=await record_child(jobs,task,attempt,inputs,spec,binding,process,packet,runner,fence)
         await stage_current(jobs,task,attempt,inputs)
@@ -443,7 +446,8 @@ async def execute(task,attempt,inputs,*,jobs,runner,deadline,admission_only):
                 try:
                     failed=await jobs.transition_job(spec.identity.job_id,"failed",owner=runner,
                         fencing_token=fence,reason=exc.code,result={"memory_status":"no_learning"},
-                        result_summary="Selected documents visibly blocked; exact parser quiescence verified")
+                        result_summary=(exc.message if exc.code==MEMORY_LIMIT_UNSUPPORTED
+                            else "Selected documents visibly blocked; exact parser quiescence verified"))
                     return {**failed,"job_id":spec.identity.job_id,"admission_only":False,
                         "reason_code":exc.code,"memory_status":"no_learning"}
                 except Exception:pass

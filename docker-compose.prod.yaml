@@ -3,8 +3,9 @@
 # The browser-facing local stack is managed by ``manage.sh ... local``.  This
 # compose file keeps the backend on the private Docker network; an ingress or
 # deployment-specific frontend may consume it without publishing the API to
-# the host.  OpenRouter is configured through ``.env.prod`` and is not probed
-# during container startup.
+# the host.  Inference uses NEAR AI TEE-hosted models only (ADR-035): the
+# NEAR key and each slot's model are operator Settings, not ``.env.prod``,
+# and no provider is probed during container startup.
 
 name: seraph-prod
 
@@ -17,13 +18,16 @@ services:
       # Resolved relative to this Compose file (verified with `docker compose config`).
       additional_contexts:
         cordis: ./runtime/cordis
+    # An init reaps orphans and passes SIGTERM on; the managed entry refuses to be PID 1 (#1210).
+    init: true
+    # As long as systemd's usual default for the native host. Docker's own default can kill a start or stop that is still saving.
+    stop_grace_period: 90s
     command:
       - sh
       - -c
       - >-
         python production_preflight.py --format json &&
-        exec uv run uvicorn src.app:create_app --factory --host 0.0.0.0
-        --port 8003 --workers 1 --no-server-header
+        exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003
     volumes:
       - ${BACKEND_DATA_PATH_PROD:-./docker-data/prod/backend/data}:/app/data
       # Managed descriptor; retained outside backup/restore root snapshots.
@@ -34,6 +38,10 @@ services:
       - .env.prod
     environment:
       DEPLOYMENT_ENVIRONMENT: production
+      # The env file this service reads; the backend refuses a profile that names another (#1417).
+      SERAPH_LAUNCHER_ENV_FILE: .env.prod
+      # Only the native launchers decide a management-only boot (#1210); the image carries its own runtime.
+      SERAPH_MANAGEMENT_ONLY: ""
       # The image's reviewed Node; a host value in the env file never applies here.
       CORDIS_NODE_PATH: /usr/local/bin/node
       WORKSPACE_DIR: /app/data
@@ -48,6 +56,9 @@ services:
       # /app/data before starting the backend.
       SERAPH_PRODUCTION_BIND_IDENTITY: ${SERAPH_PRODUCTION_BIND_IDENTITY:-}
       LLM_LOG_DIR: /app/logs
+      # Retired-route lock (ADR-035, #1398): OpenRouter is never contacted,
+      # but its retained settings stay pinned to their strict defaults so an
+      # env-file value cannot loosen them. Not a route to configure.
       LLM_API_BASE: https://openrouter.ai/api/v1
       OPENROUTER_PROVIDER_ONLY: "true"
       OPENROUTER_ALLOW_FALLBACKS: "false"

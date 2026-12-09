@@ -12,7 +12,14 @@ services:
       # Resolved relative to this Compose file (verified with `docker compose config`).
       additional_contexts:
         cordis: ./runtime/cordis
+    # An init reaps orphans and passes SIGTERM on; the managed entry refuses to be PID 1 (#1210).
+    init: true
+    # As long as systemd's usual default for the native host. Docker's own default can kill a start or stop that is still saving.
+    stop_grace_period: 90s
+    # Code changes need `./manage.sh -e dev restart backend-dev`: one worker owns the workspace, so there is no --reload.
+    command: ["sh", "-c", "uv sync --inexact && exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003"]
     volumes:
+      - ./backend/managed_entry.py:/app/managed_entry.py
       - ./backend/src:/app/src
       - ./backend/config:/app/config
       - ./backend/tests:/app/tests
@@ -28,6 +35,10 @@ services:
       SERAPH_DAEMON_STATUS_FILE: /app/data/daemon-status.json
       # The image's reviewed Node; a host value in the shared env file never applies here.
       CORDIS_NODE_PATH: /usr/local/bin/node
+      # The env file this service reads; the backend refuses a profile that names another (#1417).
+      SERAPH_LAUNCHER_ENV_FILE: .env.dev
+      # Only the native launchers decide a management-only boot (#1210); the image carries its own runtime.
+      SERAPH_MANAGEMENT_ONLY: ""
     networks:
       - seraph-network-dev
     ports:

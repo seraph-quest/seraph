@@ -186,6 +186,11 @@ def local_bind_error(argv: list[str] | None = None, environ=None) -> str | None:
     import os
     import sys
 
+    from src.runtime_plugins.managed_serving import managed_listener
+
+    # The managed worker (#1210) is the exception: it binds its one listener before
+    # the application loads, so the real address is known and no argv is guessed at.
+    listener = managed_listener() if argv is None else None
     argv = list(sys.argv if argv is None else argv)
     environ = os.environ if environ is None else environ
     prefix = "OPERATOR_AUTH_LOCAL_NO_LOGIN"
@@ -197,6 +202,13 @@ def local_bind_error(argv: list[str] | None = None, environ=None) -> str | None:
         )
     if not is_loopback_host(configured):
         return f"{prefix} requires a loopback bind, not {configured!r}"
+    if listener is not None:
+        if not is_loopback_host(listener[0]):
+            return f"{prefix} requires a loopback bind, not {listener[0]!r}"
+        trusted = environ.get("FORWARDED_ALLOW_IPS")
+        if trusted is not None and not _loopback_only_list(str(trusted)):
+            return f"{prefix} requires loopback-only FORWARDED_ALLOW_IPS/--forwarded-allow-ips"
+        return None
     if _is_gunicorn(argv, environ):
         return f"{prefix} cannot verify a gunicorn bind; use ./manage.sh -e dev local"
     if not _is_uvicorn_cli(argv):
@@ -905,11 +917,27 @@ async def _touch_session(
 
 
 async def revoke_session(session_id: str) -> None:
+    ended = None
     async with get_session() as db:
         record = await db.get(OperatorSession, session_id)
         if record and record.is_bearer_tombstone is False and record.revoked_at is None:
             record.revoked_at = datetime.now(timezone.utc)
             db.add(record)
+            ended = record.principal_id
+    if ended is not None:  # after the commit, so no new reference can follow a logout that is still pending
+        from src.vault.refs import revoke_owner_secret_refs
+        revoke_owner_secret_refs(ended)
+
+
+async def drop_ended_login_secret_refs() -> None:
+    """Drop the secret references, with their values, of every login that has ended without a logout."""
+    from src.vault.refs import revoke_owner_secret_refs, secret_ref_owners
+    for principal_id in secret_ref_owners():
+        try:
+            await authenticate_principal(principal_id)
+        except AuthFailure:
+            revoke_owner_secret_refs(principal_id)
+
 
 async def authenticate_principal(principal_id: str, *, db=None) -> AuthenticatedOperator:
     """Recheck server-bound device authority without adopting role metadata.

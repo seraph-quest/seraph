@@ -1,0 +1,72 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "test_connector",
+  "version": 1,
+  "display_name": "Test Connector",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "oauth",
+      "kind": "oauth2_pkce",
+      "authorize_host": "auth.connector.test",
+      "token_host": "auth.connector.test",
+      "scopes": [
+        {"scope": "channels:history", "why": "Read messages in channels you pick."},
+        {"scope": "channels:read", "why": "List channels so you can pick them."},
+        {"scope": "chat:write", "why": "Post the exact message you approve."}
+      ],
+      "revoke": {"supported": true}
+    }
+  ],
+  "egress": ["auth.connector.test", "api.connector.test"],
+  "data_classes": ["channel_list", "channel_message"],
+  "capabilities": [
+    {
+      "id": "test.channels.list",
+      "kind": "read",
+      "auth_method": "oauth",
+      "scopes": ["channels:read"],
+      "data_classes": ["channel_list"],
+      "grant_selectors": []
+    },
+    {
+      "id": "test.messages.read",
+      "kind": "read",
+      "auth_method": "oauth",
+      "scopes": ["channels:history"],
+      "data_classes": ["channel_message"],
+      "grant_selectors": ["channel", "how_far_back"],
+      "evidence": {"provenance": ["workspace", "channel", "ts"], "dedupe_key": ["workspace", "channel", "ts"]}
+    },
+    {
+      "id": "test.message.observe",
+      "kind": "read",
+      "auth_method": "oauth",
+      "scopes": ["channels:history"],
+      "data_classes": ["channel_message"],
+      "grant_selectors": ["channel"],
+      "effect_readback": true
+    },
+    {
+      "id": "test.message.draft",
+      "kind": "draft",
+      "auth_method": "oauth",
+      "scopes": [],
+      "data_classes": ["channel_message"],
+      "drafts_for": "test.message.post"
+    },
+    {
+      "id": "test.message.post",
+      "kind": "send",
+      "auth_method": "oauth",
+      "scopes": ["chat:write"],
+      "data_classes": ["channel_message"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "test.message.observe",
+      "payload_fields": ["channel", "thread_ts", "text"],
+      "target_fields": ["channel"]
+    }
+  ]
+}

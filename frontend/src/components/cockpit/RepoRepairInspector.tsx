@@ -11,11 +11,12 @@ import type {
   WorkBoardRepoRepairProcessCleanup,
 } from "../../types";
 
-// #1184 / ADR-035: repository code egress on NEAR TEE. NEAR's gateway reads
-// the consented source and diagnostics as plaintext; the TEE label is NEAR's
-// catalog claim, not Seraph-verified confidentiality.
-const NEAR_TEE_CODE_EGRESS_DISCLOSURE =
-  "Sent to NEAR AI (TEE-hosted per NEAR catalog). The NEAR gateway receives this exact source and these diagnostics as plaintext; attestation is not verified by Seraph; no end-to-end encryption.";
+// #1184 / #1195: NEAR's gateway reads the consented source and diagnostics as
+// plaintext. The server sends the disclosure text; a NEAR TEE egress without
+// one is malformed, so it can never be consented without being shown.
+const hasRequiredDisclosure = (egress: Record<string, unknown>) => egress.effective_upstream === "near_tee"
+  ? isBoundedString(egress.provider_plaintext_disclosure, 600)
+  : egress.provider_plaintext_disclosure === null;
 
 interface RepoRepairInspectorProps {
   jobId: string;
@@ -437,7 +438,7 @@ interface RepositorySourcePreview {
   revision: number;
   repository_review: RepositoryReview;
   source_packet: { packet_id: string; state: string; repository_ref: string; source_manifest_sha256: string; artifact_sha256: string; selected_files: { path: string; sha256: string; size_bytes: number; text: string }[]; omissions: unknown[] };
-  egress: { runtime_path: string; effective_profile_id: string; effective_upstream: string; maximum_input_bytes: number; maximum_output_tokens: number; request_body: Record<string, unknown>; request_body_digest: string; request_route_digest: string; egress_envelope_digest: string; diagnostics_digest: string; diagnostics: { redaction_version: string; stdout: string; stderr: string }; redaction_version: string; combined_input_bytes: number; original_deadline_at: string; remaining_inference_calls: number; remaining_cost_microusd: number };
+  egress: { runtime_path: string; effective_profile_id: string; effective_upstream: string; provider_plaintext_disclosure: string | null; maximum_input_bytes: number; maximum_output_tokens: number; request_body: Record<string, unknown>; request_body_digest: string; request_route_digest: string; egress_envelope_digest: string; diagnostics_digest: string; diagnostics: { redaction_version: string; stdout: string; stderr: string }; redaction_version: string; combined_input_bytes: number; original_deadline_at: string; remaining_inference_calls: number; remaining_cost_microusd: number };
   provider_contacted: false;
   operator_visible: true;
 }
@@ -922,6 +923,8 @@ export function RepoRepairInspector({
       egress.runtime_path !== "strategist_agent"
       || !isNullableBoundedString(egress.effective_profile_id, SOURCE_PREVIEW_MAX_PACKET_BYTES)
       || !isNullableBoundedString(egress.effective_upstream, SOURCE_PREVIEW_MAX_PACKET_BYTES)
+      || !isNullableBoundedString(egress.effective_model_id, 256)
+      || !hasRequiredDisclosure(egress)
       || !isSafeNonNegativeInteger(egress.maximum_input_bytes, SOURCE_PREVIEW_MAX_PACKET_BYTES)
       || egress.maximum_input_bytes < 1
       || !isSafeNonNegativeInteger(egress.maximum_output_tokens, SOURCE_PREVIEW_MAX_OUTPUT_TOKENS)
@@ -1007,14 +1010,14 @@ export function RepoRepairInspector({
         || !isBoundedString(packet.packet_id, 128) || packet.state !== "verified" || !isBoundedString(packet.repository_ref, 512)
         || !Array.isArray(packet.selected_files) || packet.selected_files.length < 1 || packet.selected_files.length > SOURCE_PREVIEW_MAX_FILES
         || !Array.isArray(packet.omissions) || packet.omissions.length !== 0 || !isRecord(egress)
-        || !exactKeys(egress, ["runtime_path", "effective_profile_id", "effective_upstream", "maximum_input_bytes", "maximum_output_tokens", "request_body", "request_body_digest", "request_route_digest", "egress_envelope_digest", "diagnostics_digest", "diagnostics", "redaction_version", "combined_input_bytes", "original_deadline_at", "remaining_inference_calls", "remaining_cost_microusd"])) return reject();
+        || !exactKeys(egress, ["runtime_path", "effective_profile_id", "effective_upstream", "provider_plaintext_disclosure", "maximum_input_bytes", "maximum_output_tokens", "request_body", "request_body_digest", "request_route_digest", "egress_envelope_digest", "diagnostics_digest", "diagnostics", "redaction_version", "combined_input_bytes", "original_deadline_at", "remaining_inference_calls", "remaining_cost_microusd"])) return reject();
       for (const file of packet.selected_files) {
         if (!isRecord(file) || !exactKeys(file, ["path", "sha256", "size_bytes", "text"]) || !isBoundedString(file.path, 512) || file.path.startsWith("/") || file.path.split("/").includes("..")
           || !isSha256Digest(file.sha256) || typeof file.text !== "string" || !isSafeNonNegativeInteger(file.size_bytes, SOURCE_PREVIEW_MAX_PACKET_BYTES)
           || new TextEncoder().encode(file.text).length !== file.size_bytes) return reject();
       }
       for (const key of ["request_body_digest", "request_route_digest", "egress_envelope_digest", "diagnostics_digest"]) if (!isSha256Digest(egress[key])) return reject();
-      if (egress.runtime_path !== "strategist_agent" || !isBoundedString(egress.effective_profile_id, 128) || !isBoundedString(egress.effective_upstream, 128)
+      if (egress.runtime_path !== "strategist_agent" || !isBoundedString(egress.effective_profile_id, 128) || !isBoundedString(egress.effective_upstream, 128) || !hasRequiredDisclosure(egress)
         || !isSafeNonNegativeInteger(egress.maximum_input_bytes, SOURCE_PREVIEW_MAX_PACKET_BYTES) || Number(egress.maximum_input_bytes) < 1
         || !isSafeNonNegativeInteger(egress.maximum_output_tokens, SOURCE_PREVIEW_MAX_OUTPUT_TOKENS) || Number(egress.maximum_output_tokens) < 1
         || !isSafeNonNegativeInteger(egress.combined_input_bytes, Number(egress.maximum_input_bytes))
@@ -1145,14 +1148,20 @@ export function RepoRepairInspector({
     const current = projection;
     const packet = sourcePreview?.source_packet;
     const profile = sourcePreview?.egress.effective_profile_id;
+    const model = sourcePreview?.egress.effective_model_id;
     if (!current || !packet || !profile) {
       setSourceError("Inspect the current selected source packet before granting its exact consent.");
+      return;
+    }
+    if (!model) {
+      setSourceError("The NEAR TEE text model is not available, so nothing can be allowed. Configure it in Settings, then inspect the selected source again.");
       return;
     }
     setBusy(true);
     setSourceError(null);
     setNotice(null);
     try {
+      // Not the model: after a refused model change, the newly inspected one must still be allowable.
       const fingerprint = [current.revision ?? "", packet.artifact_sha256, packet.source_manifest_sha256, profile].join(":");
       const payload = await requestJson(`${endpoint}/code-egress-consent`, {
         method: "POST",
@@ -1162,6 +1171,7 @@ export function RepoRepairInspector({
           source_packet_digest: packet.artifact_sha256,
           expected_source_manifest_digest: packet.source_manifest_sha256,
           expected_profile_id: profile,
+          expected_model_id: model,
           acknowledged_selected_source: true,
           idempotency_key: persistedMutationKey("consent", fingerprint),
         }),
@@ -1336,7 +1346,7 @@ export function RepoRepairInspector({
       {canInspect && <button type="button" disabled={busy || loading || sourceLoading} onClick={() => void inspectRepositorySource()}>Inspect exact source and diagnostics</button>}
       {canInspect && preview && <div>
         <div>{preview.egress.effective_profile_id} via {preview.egress.effective_upstream} · {preview.egress.combined_input_bytes} / {preview.egress.maximum_input_bytes} input bytes · {preview.egress.maximum_output_tokens} output tokens</div>
-        {preview.egress.effective_upstream === "near_tee" && <div role="note">{NEAR_TEE_CODE_EGRESS_DISCLOSURE}</div>}
+        {preview.egress.provider_plaintext_disclosure && <div role="note">{preview.egress.provider_plaintext_disclosure}</div>}
         <div>Original cutoff: {new Date(preview.egress.original_deadline_at).toLocaleString()} · {preview.egress.remaining_inference_calls} calls remaining</div>
         <div>Redaction: {preview.egress.redaction_version}</div>
         {preview.source_packet.selected_files.map((file) => <details key={file.path}><summary>{file.path} · {file.size_bytes} bytes · {safeDigest(file.sha256)}</summary><pre className="whitespace-pre-wrap break-all">{file.text}</pre></details>)}
@@ -1439,6 +1449,8 @@ export function RepoRepairInspector({
           {sourcePreviewForRender && (
             <div className="mt-2 grid gap-2" aria-label="Private source preview">
               <div className="text-[10px] opacity-75">Explicit owner preview only · {sourcePreviewForRender.source_packet.selected_files.length} selected file(s) · provider contact {sourcePreviewForRender.provider_contacted ? "recorded" : "not recorded"}.</div>
+              <div>Model: {sourcePreviewForRender.egress.effective_model_id ?? "unavailable"} · {sourcePreviewForRender.egress.effective_profile_id ?? "no profile"} via {sourcePreviewForRender.egress.effective_upstream ?? "no provider"}</div>
+              {sourcePreviewForRender.egress.provider_plaintext_disclosure && <div role="note">{sourcePreviewForRender.egress.provider_plaintext_disclosure}</div>}
               {sourcePreviewForRender.source_packet.selected_files.map((file) => (
                 <article key={`${file.path}:${file.sha256}`} className="rounded bg-black/20 p-2">
                   <div className="font-mono text-[10px]">{file.path} · {file.size_bytes} bytes · {safeDigest(file.sha256)}</div>
@@ -1453,8 +1465,8 @@ export function RepoRepairInspector({
       {projectionForRender.egress && (
         <div className="mt-3 rounded border border-emerald-500/30 p-2">
           <div className="font-semibold">Governed model consent</div>
-          <div className="mt-1">{projectionForRender.egress.effective_profile_id} via {projectionForRender.egress.effective_upstream} · expires {new Date(projectionForRender.egress.expires_at).toLocaleString()}</div>
-          {projectionForRender.egress.effective_upstream === "near_tee" && <div className="mt-1 text-[10px]" role="note">{NEAR_TEE_CODE_EGRESS_DISCLOSURE}</div>}
+          <div className="mt-1">{projectionForRender.egress.effective_profile_id} via {projectionForRender.egress.effective_upstream}{projectionForRender.egress.effective_model_id ? ` · model ${projectionForRender.egress.effective_model_id}` : ""} · expires {new Date(projectionForRender.egress.expires_at).toLocaleString()}</div>
+          {projectionForRender.egress.provider_plaintext_disclosure && <div className="mt-1 text-[10px]" role="note">{projectionForRender.egress.provider_plaintext_disclosure}</div>}
           <div className="text-[10px] opacity-75">Input bound to {projectionForRender.egress.maximum_input_bytes} bytes and {projectionForRender.egress.maximum_output_tokens} output tokens.</div>
         </div>
       )}

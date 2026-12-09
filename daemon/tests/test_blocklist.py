@@ -2,15 +2,9 @@
 
 import json
 import os
-import platform
 import tempfile
 
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    platform.system() != "Darwin",
-    reason="Daemon tests require macOS",
-)
 
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))

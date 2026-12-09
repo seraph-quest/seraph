@@ -1,9 +1,10 @@
 import logging
-from datetime import datetime, timedelta
-from time import perf_counter
+from datetime import timedelta, timezone
 
 from src.audit.runtime import log_scheduler_job_event
 from src.models.schemas import WSResponse
+from src.observer.salience import event_start_utc
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 
@@ -25,32 +26,44 @@ def _policy_action_value(result) -> str | None:
 async def run_calendar_scan() -> None:
     """Scan upcoming calendar events and alert user about imminent ones."""
     logger.info("calendar_scan started")
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
 
     try:
         from src.observer.manager import context_manager
         ctx = await context_manager.refresh()
 
-        if not ctx.upcoming_events:
-            logger.debug("calendar_scan: no upcoming events")
+        if (ctx.data_quality_reason or "").startswith("observer_inactive:"):
+            # #1360: the observer is blocked; the refresh recorded the block and holds no events.
             await log_scheduler_job_event(
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
-                    "reason": "no_upcoming_events",
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
+                    "reason": "observer_inactive",
+                    "observer_reason": ctx.data_quality_reason.split(":", 1)[1],
                 },
             )
             return
 
-        now = datetime.now()
+        if not ctx.upcoming_events:
+            reason = "calendar_unavailable" if ctx.calendar_unavailable else "no_upcoming_events"
+            logger.debug("calendar_scan: %s", reason)
+            await log_scheduler_job_event(
+                job_name="calendar_scan",
+                outcome="skipped",
+                details={
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
+                    "reason": reason,
+                },
+            )
+            return
+
+        now = get_clock().now(timezone.utc)
         alerts = []
 
         for event in ctx.upcoming_events:
-            start_str = event.get("start", "")
-            try:
-                start = datetime.fromisoformat(start_str)
-            except (ValueError, TypeError):
+            start = event_start_utc(event.get("start"))
+            if start is None:  # all-day or unreadable: no moment to warn about
                 continue
 
             delta = start - now
@@ -62,7 +75,7 @@ async def run_calendar_scan() -> None:
                 job_name="calendar_scan",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "no_imminent_events",
                     "upcoming_event_count": len(ctx.upcoming_events),
                 },
@@ -87,7 +100,7 @@ async def run_calendar_scan() -> None:
             job_name="calendar_scan",
             outcome="succeeded",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "alert_count": len(alerts),
                 "delivery": _delivery_value(result),
                 "policy_action": _policy_action_value(result),
@@ -99,7 +112,7 @@ async def run_calendar_scan() -> None:
             job_name="calendar_scan",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
             },
         )

@@ -9,9 +9,11 @@ export interface CordisRuntimeSnapshot {
 }
 const record = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
 const nullableText = (v: unknown) => v === null || (typeof v === "string" && v.length <= 256);
+/** A server fix text. The same bound as the cockpit banner; `test_management_only_1210.py` keeps the texts under it. */
+const recoveryText = (v: unknown) => v === null || (typeof v === "string" && v.length <= 600);
 export function normalizeCordisRuntime(value: unknown): CordisRuntimeSnapshot | null {
   if (!record(value) || !["ready", "blocked", "stopped", "cleanup_unknown", "starting", "quiescing"].includes(String(value.state))
-    || !nullableText(value.reason) || !(value.recovery === undefined || nullableText(value.recovery)) || !nullableText(value.profile_id) || value.cordis_version !== "4.0.0-rc.10"
+    || !nullableText(value.reason) || !(value.recovery === undefined || recoveryText(value.recovery)) || !nullableText(value.profile_id) || value.cordis_version !== "4.0.0-rc.10"
     || !nullableText(value.node_version) || !nullableText(value.composition_digest) || !nullableText(value.package_digest)
     || !Array.isArray(value.plugins) || value.plugins.length > 64 || value.plugins.some(p => !record(p) || typeof p.id !== "string"
       || p.id.length > 128 || !["ready", "blocked", "stopped"].includes(String(p.state)) || !nullableText(p.reason))
@@ -48,7 +50,7 @@ export function normalizeChatRuntime(value: unknown): ChatRuntimeStatus | null {
   if (!record(value) || !["cordis.agent-loop.v1", "legacy.smolagents", "blocked"].includes(String(value.loop))
     || typeof value.route !== "string" || value.route.length > 64
     || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
-    || !nullableText(value.reason) || !(value.recovery === null || (typeof value.recovery === "string" && value.recovery.length <= 512))
+    || !nullableText(value.reason) || !recoveryText(value.recovery)
     || (value.loop === "blocked") !== (value.reason !== null)
     || !(value.owner_kind === undefined || value.owner_kind === null || value.owner_kind === "legacy" || value.owner_kind === "cordis")) return null;
   return { loop: value.loop as ChatRuntimeStatus["loop"], route: value.route, owner_epoch: value.owner_epoch as number | null,
@@ -69,7 +71,7 @@ export interface GuardianRuntimeStatus {
 export function normalizeGuardianRuntime(value: unknown): GuardianRuntimeStatus | null {
   if (!record(value) || !["cordis.guardian.v1", "legacy.guardian", "blocked"].includes(String(value.loop))
     || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
-    || !nullableText(value.reason) || !(value.recovery === null || (typeof value.recovery === "string" && value.recovery.length <= 512))
+    || !nullableText(value.reason) || !recoveryText(value.recovery)
     || (value.loop === "blocked") !== (value.reason !== null)) return null;
   return { loop: value.loop as GuardianRuntimeStatus["loop"], owner_epoch: value.owner_epoch as number | null,
     reason: value.reason as string | null, recovery: value.recovery as string | null };
@@ -78,6 +80,25 @@ export function guardianRuntimeLabel(status: GuardianRuntimeStatus): string {
   if (status.loop === "blocked") return `Scheduled guardian work blocked · ${status.reason}`;
   const loop = status.loop === "cordis.guardian.v1" ? "Cordis guardian loop" : "legacy guardian path";
   return `Scheduled guardian work: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
+}
+
+/** Which path WorkBoard mail and meeting drafts take (#1144): the server's board-workers owner row, never inferred. */
+export interface BoardWorkerRuntimeStatus {
+  loop: "cordis.board-workers.v1" | "legacy.board-workers" | "blocked";
+  owner_epoch: number | null; reason: string | null; recovery: string | null;
+}
+export function normalizeBoardWorkerRuntime(value: unknown): BoardWorkerRuntimeStatus | null {
+  if (!record(value) || !["cordis.board-workers.v1", "legacy.board-workers", "blocked"].includes(String(value.loop))
+    || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
+    || !nullableText(value.reason) || !recoveryText(value.recovery)
+    || (value.loop === "blocked") !== (value.reason !== null)) return null;
+  return { loop: value.loop as BoardWorkerRuntimeStatus["loop"], owner_epoch: value.owner_epoch as number | null,
+    reason: value.reason as string | null, recovery: value.recovery as string | null };
+}
+export function boardWorkerRuntimeLabel(status: BoardWorkerRuntimeStatus): string {
+  if (status.loop === "blocked") return `Task drafts blocked · ${status.reason}`;
+  const loop = status.loop === "cordis.board-workers.v1" ? "Cordis board-workers loop" : "legacy draft path";
+  return `Task drafts: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
 }
 
 /** One runtime domain owner row; a non-ready row carries the reason and its fix. */
@@ -92,7 +113,7 @@ export function normalizeRuntimeDomains(value: unknown): RuntimeDomainStatus[] {
       || !["ready", "draining", "blocked", "missing", "unseeded", "unavailable"].includes(String(item.state))
       || !(item.owner_kind === null || item.owner_kind === "legacy" || item.owner_kind === "cordis")
       || !(item.epoch === null || (Number.isSafeInteger(item.epoch) && Number(item.epoch) >= 1))
-      || !nullableText(item.reason) || !(item.recovery === null || (typeof item.recovery === "string" && item.recovery.length <= 512))) return [];
+      || !nullableText(item.reason) || !recoveryText(item.recovery)) return [];
     return [{ domain: item.domain, owner_kind: item.owner_kind as RuntimeDomainStatus["owner_kind"], epoch: item.epoch as number | null,
       state: item.state as RuntimeDomainStatus["state"], reason: item.reason as string | null, recovery: item.recovery as string | null }];
   });

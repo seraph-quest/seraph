@@ -10,7 +10,7 @@ from types import MappingProxyType
 from sqlalchemy import select, update, inspect as inspect_mapper
 
 from src.db.models import (WorkflowRunState, WorkBoardTask, WorkBoardAttempt,
-    WorkBoardInputArtifact, Goal, OperatorSession, InferenceCostReservation)
+    WorkBoardInputArtifact, Goal, OperatorSession)
 from src.work_board.contracts import WorkBoardOwner, RepositoryNativeStopClosureV1
 from src.workflows.job_runtime import DurableJobLeaseError, _canonical, _as_utc, _utc_now
 
@@ -476,7 +476,8 @@ async def _original_accounting_members(db, context):
     from src.workflows.general_task_accounting import entry_for
     source = _source()
     group = context["group"]
-    rows = list((await db.scalars(select(InferenceCostReservation))).all())
+    from src.workflows.inference_group_lookup import scoped_reservation_rows
+    rows = await scoped_reservation_rows(db, group=group, job_ids=(context["run"].run_identity,))
     members, root_members = [], []
     for row in rows:
         entry = entry_for(row)

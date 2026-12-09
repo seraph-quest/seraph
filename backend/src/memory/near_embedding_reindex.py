@@ -178,7 +178,9 @@ def _locked_transaction():
 def _write_index_state(state: dict[str, Any]) -> None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex}.tmp")
+    # The caller holds the process and file locks, so one name per process is
+    # enough; the workspace registry knows this form if a crash leaves it behind.
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         descriptor = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(descriptor, "w") as handle:
@@ -601,6 +603,10 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
         "indexed_items": 0, "skipped_existing": 0, "oversize_items": 0, "batches": 0, "spent_microusd": 0}
     result = {"memory_status": "derived_index_only", "namespace": plan["namespace"]}
     try:
+        # Finish any forgotten memory's pending vector purge (#1119) before
+        # this run reads or writes the store.
+        from src.memory.repository import memory_repository
+        await memory_repository.purge_pending_derived_vectors()
         # The namespace entry exists (indexing, or complete) before the
         # generation is captured, so no decay can fall in an unfenced window.
         # Captured before the canonical source is read: any decay after this

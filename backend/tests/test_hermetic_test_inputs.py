@@ -20,7 +20,7 @@ from config.settings import (
     settings,
 )
 import conftest as root_conftest
-from tests.conftest import TABLE_MODEL_MODULES, restore_settings, snapshot_settings
+from tests.conftest import CAPABILITY_SEAM_MODULES, TABLE_MODEL_MODULES, restore_settings, snapshot_settings
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -114,9 +114,13 @@ def test_launchers_do_not_set_the_selector():
     # The managed launcher and both compose topologies keep their own env
     # files and never select a different settings file.
     repo = REPO_ROOT
-    for name in ("manage.sh", "docker-compose.dev.yaml", "docker-compose.prod.yaml",
-                 "env.dev.example", "env.prod.example"):
+    for name in ("docker-compose.dev.yaml", "docker-compose.prod.yaml", "env.dev.example", "env.prod.example"):
         assert SETTINGS_ENV_FILE_ENV not in (repo / name).read_text(encoding="utf-8"), name
+    # manage.sh names it exactly once: the native production host (#1138)
+    # sets it empty, so a checkout's .env.dev never reaches that backend.
+    manage = (repo / "manage.sh").read_text(encoding="utf-8")
+    assert manage.count(SETTINGS_ENV_FILE_ENV) == 1
+    assert f'"{SETTINGS_ENV_FILE_ENV}="\n' in manage
     assert ".env.dev" in (repo / "docker-compose.dev.yaml").read_text(encoding="utf-8")
     assert ".env.prod" in (repo / "docker-compose.prod.yaml").read_text(encoding="utf-8")
     assert 'ENV_FILE="$SCRIPT_DIR/.env.$ENV"' in (repo / "manage.sh").read_text(encoding="utf-8")
@@ -139,7 +143,7 @@ def test_test_process_loads_no_env_file_and_runs_in_utc():
     # the values the root conftest sets itself.
     assert os.environ["DEPLOYMENT_ENVIRONMENT"] == "test"
     leftover = set(root_conftest.ambient_settings_variables(os.environ, frozenset(Settings.model_fields)))
-    assert leftover <= {"OPENROUTER_API_KEY", "SCHEDULER_ENABLED", "DEPLOYMENT_ENVIRONMENT",
+    assert leftover <= {"OPENROUTER_API_KEY", "DEPLOYMENT_ENVIRONMENT",
                         "OPERATOR_AUTH_ALLOW_UNAUTHENTICATED_TESTS", "CAPABILITY_JOURNAL_SECRET"}
     assert settings.operator_auth_local_no_login is False
     assert settings.operator_auth_secret == ""
@@ -181,7 +185,9 @@ def test_restore_undoes_direct_and_nested_settings_changes():
     # Order-independent check of the helpers the teardown hook calls.
     before_timeout = settings.agent_chat_timeout
     before_max_files = settings.repo_sandbox.max_files
+    before_fields_set = set(settings.model_fields_set)
     snapshot = snapshot_settings()
+    # The assignment also marks the field as explicitly set, which boot reads (#1337).
     settings.agent_chat_timeout = _LEAK_SENTINEL
     settings.repo_sandbox.max_files = -1
     settings.__dict__["not_a_field"] = 1
@@ -189,6 +195,7 @@ def test_restore_undoes_direct_and_nested_settings_changes():
     assert settings.agent_chat_timeout == before_timeout
     assert settings.repo_sandbox.max_files == before_max_files
     assert "not_a_field" not in settings.__dict__
+    assert set(settings.model_fields_set) == before_fields_set
 
 
 def _table_model_modules_in_src() -> set[str]:
@@ -211,3 +218,27 @@ def _table_model_modules_in_src() -> set[str]:
 def test_conftest_registers_every_table_model_before_create_all():
     assert set(TABLE_MODEL_MODULES) == _table_model_modules_in_src()
     assert all(module in sys.modules for module in TABLE_MODEL_MODULES)
+
+
+def _capability_seam_modules_in_src() -> set[str]:
+    owners: set[str] = set()
+    for path in sorted((BACKEND_ROOT / "src").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name) and node.value.func.id == "register_seam"):
+                owners.add(".".join(path.relative_to(BACKEND_ROOT).with_suffix("").parts))
+                break
+    return owners
+
+
+def test_conftest_registers_every_capability_seam_before_any_test():
+    """A seam first imported inside a test must not vanish for the tests after it (#1390)."""
+    from src.runtime_plugins import capability_seams
+    from src.runtime_plugins.ownership import CAPABILITY_SEAM_DOMAINS
+
+    assert set(CAPABILITY_SEAM_MODULES) == _capability_seam_modules_in_src()
+    assert all(module in sys.modules for module in CAPABILITY_SEAM_MODULES)
+    # The per-test snapshot (taken before this test ran) already holds every seam,
+    # so the restore after any test keeps them all registered.
+    assert set(capability_seams._SEAMS) == set(CAPABILITY_SEAM_DOMAINS)

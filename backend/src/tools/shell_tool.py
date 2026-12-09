@@ -1,6 +1,7 @@
 """Legacy shell execution alias backed by the sandboxed code runner."""
 
 import logging
+from typing import Callable
 
 import httpx
 
@@ -8,6 +9,41 @@ from config.settings import settings
 from src.audit.runtime import log_integration_event_sync, log_integration_timeout_event_sync
 
 logger = logging.getLogger(__name__)
+
+# #1366: set in the wrapper's admission scope once the sandbox seam admitted this call.
+_ADMITTED_KEY = "sandbox_seam_admitted"
+
+
+def sandbox_call_admission(arguments: dict) -> Callable[[], None]:
+    """The sandbox seam admission of one ``execute_code`` call (#1366, ``get_capability_admission``).
+
+    The approval wrapper runs the returned check inside the approval's consuming
+    transaction (a refusal leaves the approval approved and unconsumed); the
+    authority wrapper runs it as the last step before the call. An admitted call
+    is marked in that invocation's own admission scope, so ``run_sandboxed_code``
+    does not ask the seam again: a seam that closes after admission cannot stop
+    admitted work. The scope is captured here because the check may run in the
+    consuming transaction's thread.
+    """
+    from src.runtime_plugins.sandbox_seam import require_sandbox
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+
+    def admit() -> None:
+        require_sandbox()
+        if scope is not None:
+            scope[_ADMITTED_KEY] = True
+    return admit
+
+
+def _require_sandbox_unless_admitted() -> None:
+    """The one seam check of a call no wrapper admitted, made right before the sandbox request."""
+    from src.tools.approval import current_admission_scope
+    scope = current_admission_scope()
+    if scope is not None and scope.pop(_ADMITTED_KEY, False):
+        return
+    from src.runtime_plugins.sandbox_seam import require_sandbox
+    require_sandbox()
 
 
 def run_sandboxed_code(code: str, language: str = "python") -> str:
@@ -32,6 +68,13 @@ def run_sandboxed_code(code: str, language: str = "python") -> str:
     max_code_size = 100_000  # 100KB
     if len(code) > max_code_size:
         return f"Error: Code too large ({len(code)} bytes). Maximum is {max_code_size} bytes."
+
+    # #1366: the sandbox seam admits the call before any request reaches the sandbox.
+    from src.runtime_plugins.sandbox_seam import SandboxCapabilityUnavailable
+    try:
+        _require_sandbox_unless_admitted()
+    except SandboxCapabilityUnavailable as exc:
+        return f"Error: {exc}"
 
     sandbox_url = settings.sandbox_url
     try:

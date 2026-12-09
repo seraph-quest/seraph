@@ -37,7 +37,7 @@ async def selected_publisher(flow, monkeypatch):
     connection = await adapter.put_connection(owner_principal_id=owner.principal_id,
         owner_session_id=owner.session_id, repository="acme/example", vault_key="source-publication-fixture",
         mode="active", expected_revision=0,
-        consent=GitHubConsentRequest(acknowledged=True, duration_seconds=900, actions=list(PUBLICATION_ACTIONS)))
+        consent=GitHubConsentRequest(acknowledged=True, actions=list(PUBLICATION_ACTIONS)))
     return RepoPublicationService(adapter=adapter, repository_source_service=source), adapter, connection, transport
 
 

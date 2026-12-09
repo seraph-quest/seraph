@@ -93,6 +93,7 @@ from src.workflows.routines import (
     RoutinePackageDecisionRequest,
     RoutineService,
 )
+from tests.test_inference_accounting import accounting_db  # noqa: F401
 
 from tests.test_browser_task_runtime import _input as browser_input
 from tests.test_browser_task_lifecycle import _html_responses
@@ -2329,3 +2330,109 @@ async def test_native_browser_schedule_package_revocation_stops_before_occurrenc
             assert json.loads(run.metadata_json or "{}")["recovery_action"] == "review_procedure"
         finally:
             await browser.close()
+
+
+async def test_a_refused_meeting_draft_ends_the_run_and_a_new_run_is_admitted(accounting_db, monkeypatch):  # noqa: F811
+    """#1144: the procedure card shows the exact fix, Retry is refused, and the Goal's slot is free for a new run."""
+    from src.api.work_board import _recovery_action, _task_payload
+    from src.runtime_plugins.board_worker_turns import RUNTIME_UNAVAILABLE, BoardWorkerBlocked
+    from src.work_board.repository import BoardError
+    from tests.near_tee_support import near_inference_requests
+    from tests.test_near_tee_vertical_journeys import _calendar_world, _task
+    async_db, jobs, near, task_id, claim, typed_input, dispatcher, calendar_reads = await _calendar_world(
+        accounting_db, monkeypatch, key="calendar-procedure-source")
+    async with async_db() as db:
+        goal = await db.scalar(select(Goal).where(Goal.id == typed_input["goal_id"]))
+        goal.admission_budget_json = serialize_admission_budget(GoalAdmissionBudget(
+            reviewed_grant=True, grant_id="procedure-refusal", max_outstanding_jobs=1, max_attempts=2,
+            max_runtime_seconds=300, period_started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            period_expires_at=datetime.now(timezone.utc) + timedelta(days=2), timezone="UTC"))
+    assert (await dispatcher._admit_execute_direct(claim, typed_input, runtime_seconds=120))["completed"] is True
+    done = await _task(async_db, task_id)
+    source = {"owner": WorkBoardOwner(principal_id=done.owner_principal_id, session_id=done.owner_session_id),
+              "goal_id": done.goal_id, "goal_revision": done.goal_revision, "typed_input": typed_input,
+              "source_task_id": task_id, "source_revision": int(done.task_revision),
+              "repository": dispatcher.repository}
+    routines, prepared, active_revision = await _activate_v2_routine(source, async_db=async_db)
+    contacted = (len(calendar_reads), len(near_inference_requests(near)))
+    owner = source["owner"]
+
+    async def refused(*_args, **_kwargs):
+        raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "board_workers_composition_drift")
+    monkeypatch.setattr("src.runtime_plugins.board_worker_turns.begin_board_worker", refused)
+    # The second run is admitted only if the first one no longer holds the Goal's slot.
+    for _run in range(2):
+        invocation_uuid = str(uuid.uuid4())
+        accepted, status_code = await routines.invoke_v2(
+            prepared["routine_id"],
+            ProcedureV2InvokeRequest(version=1, expected_routine_revision=active_revision, goal_id=source["goal_id"],
+                                     expected_goal_revision=source["goal_revision"], parameters=source["typed_input"],
+                                     invocation_uuid=invocation_uuid),
+            owner_principal_id=owner.principal_id, owner_session_id=owner.session_id)
+        assert status_code == 201
+        receipt = await dispatcher.run_pass()
+        async with async_db() as db:
+            task = await source["repository"].get_task(db, owner, accepted["task_id"])
+            attempt = await db.scalar(select(WorkBoardAttempt).where(WorkBoardAttempt.task_id == task.task_id))
+        assert (task.status, task.block_kind, task.block_reason) == (
+            WorkBoardStatus.blocked, "capability", RUNTIME_UNAVAILABLE), receipt
+        parent = await dispatcher.jobs.get_job(f"procedure-v2:{prepared['routine_id']}:1:{invocation_uuid}")
+        assert parent["status"] == "cancelled"
+        recovery = _task_payload(task)["block_recovery"]
+        assert "Restart Seraph" in recovery and recovery.endswith("start a new run of the procedure.")
+        assert _recovery_action(task, latest_attempt=attempt, attempt_count=1) is None
+        # Nor for any other block of an admitted run: the server would refuse that Retry too.
+        # Such a run still holds the Goal's slot, so the card offers to close it.
+        other = SimpleNamespace(**{**task.model_dump(), "block_reason": "procedure_leaf_admission_denied"})
+        assert _recovery_action(other, latest_attempt=attempt, attempt_count=1) == "cancel"
+        with pytest.raises(BoardError) as retried:
+            async with async_db() as db:
+                await source["repository"].retry_task(db, owner, task.task_id, expected_revision=task.task_revision)
+        assert retried.value.code == "procedure_new_run_required"
+    assert (len(calendar_reads), len(near_inference_requests(near))) == contacted
+
+
+async def test_the_operator_can_close_a_blocked_procedure_run_and_start_a_new_one(accounting_db, monkeypatch):  # noqa: F811
+    """A run blocked after a paid answer held the Goal's only slot, and nothing on the Board freed it."""
+    from tests.test_near_tee_vertical_journeys import _calendar_world, _task, board_action, board_card
+    async_db, jobs, near, task_id, claim, typed_input, dispatcher, _reads = await _calendar_world(
+        accounting_db, monkeypatch, key="calendar-procedure-close")
+    async with async_db() as db:
+        goal = await db.scalar(select(Goal).where(Goal.id == typed_input["goal_id"]))
+        goal.admission_budget_json = serialize_admission_budget(GoalAdmissionBudget(
+            reviewed_grant=True, grant_id="procedure-close", max_outstanding_jobs=1, max_attempts=2,
+            max_runtime_seconds=300, period_started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            period_expires_at=datetime.now(timezone.utc) + timedelta(days=2), timezone="UTC"))
+    assert (await dispatcher._admit_execute_direct(claim, typed_input, runtime_seconds=120))["completed"] is True
+    done = await _task(async_db, task_id)
+    owner = WorkBoardOwner(principal_id=done.owner_principal_id, session_id=done.owner_session_id)
+    routines, prepared, active_revision = await _activate_v2_routine(
+        {"owner": owner, "goal_id": done.goal_id, "goal_revision": done.goal_revision, "typed_input": typed_input,
+         "source_task_id": task_id, "source_revision": int(done.task_revision), "repository": dispatcher.repository},
+        async_db=async_db)
+
+    async def run():
+        invocation_uuid = str(uuid.uuid4())
+        accepted, status_code = await routines.invoke_v2(
+            prepared["routine_id"],
+            ProcedureV2InvokeRequest(version=1, expected_routine_revision=active_revision, goal_id=done.goal_id,
+                                     expected_goal_revision=done.goal_revision, parameters=typed_input,
+                                     invocation_uuid=invocation_uuid),
+            owner_principal_id=owner.principal_id, owner_session_id=owner.session_id)
+        assert status_code == 201
+        receipt = await dispatcher.run_pass()
+        job = await jobs.get_job(f"procedure-v2:{prepared['routine_id']}:1:{invocation_uuid}")
+        return receipt, await _task(async_db, accepted["task_id"]), job
+    near.finish_reason = "length"
+    receipt, stuck, parent = await run()
+    assert stuck.status is WorkBoardStatus.blocked and parent["status"] == "blocked", (receipt, stuck, parent)
+    assert stuck.block_reason == "near_tee_output_truncated"  # the card names the real cause
+    near.finish_reason = "stop"
+    _receipt, _denied, denied_job = await run()
+    assert denied_job is None  # the blocked run holds the Goal's only slot
+    assert (await board_card(stuck))["recovery_action"] == "cancel"
+    closed = (await board_action(stuck, "cancel"))["task"]
+    assert (closed["status"], closed["recovery_action"]) == ("blocked", None)
+    assert (await jobs.get_job(parent["job_id"]))["status"] == "cancelled"
+    receipt, finished, _job = await run()
+    assert finished.status is WorkBoardStatus.done, (receipt, finished.block_reason)

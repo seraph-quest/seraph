@@ -31,9 +31,10 @@ from __future__ import annotations
 
 import shutil
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import greenlet
 from sqlalchemy import event
@@ -42,6 +43,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 import src.db.engine as db_engine
+from tests.support.sqlite_floor import shadow_functions_newer_than_floor
+from tests.support.sync import LIVENESS_SECONDS, Signal
 
 # The engine ``src.db.engine`` built at import, for the session workspace.
 # Captured before any test can install another default.
@@ -182,7 +185,10 @@ async def create_test_database(path: Path, *, template_directory: Path) -> TestD
         # is missing.
         _template = await _build_template(template_directory)
     shutil.copyfile(_template.path, path)
-    return TestDatabase(engine=db_engine.create_database_engine(f"sqlite+aiosqlite:///{path}"), path=path)
+    database_engine = db_engine.create_database_engine(f"sqlite+aiosqlite:///{path}")
+    # Functions the image's older SQLite lacks fail here too (sqlite_floor.py).
+    shadow_functions_newer_than_floor(database_engine)
+    return TestDatabase(engine=database_engine, path=path)
 
 
 def remove_test_database(path: Path) -> None:
@@ -265,3 +271,60 @@ def install_fake_session(monkeypatch, make_session: Callable[[], object]) -> Non
     ``SimpleNamespace``.
     """
     install_session_factory(monkeypatch, lambda: _FakeSessionContext(make_session()))
+
+
+class ParkedQuery:
+    """One query held inside SQLite's worker thread until its task is cancelled."""
+
+    def __init__(self) -> None:
+        self.parked = Signal("query running in the SQLite worker thread")
+        self.cancelled = Signal("cancelled query invalidated its connection")
+        self.release = Signal("parked query released")
+        self._connection: object | None = None
+        self._kept: list[object] = []
+
+
+@contextmanager
+def park_query_until_cancelled(database_engine: AsyncEngine, matches: Callable[[str], bool], *,
+                               release_when_cancelled: bool = True) -> Iterator[ParkedQuery]:
+    """Hold the first query ``matches`` accepts while SQLite runs it, so a cancel lands exactly there (#1361).
+
+    ``matches`` runs on the issuing task. The query must return a row: the
+    cancelled task then never fetches it, and its cursor keeps a started
+    statement. The cancellation's traceback, the only owner of that cursor, is
+    kept until the block ends, as if the garbage collector had not run yet, so
+    the outcome never depends on when it does. With
+    ``release_when_cancelled=False`` the test sets ``release`` itself.
+    """
+    query = ParkedQuery()
+    sync_engine = database_engine.sync_engine
+
+    def arm(conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if query._connection is not None or not matches(statement):
+            return
+        query._connection = conn.connection.dbapi_connection
+        raw = conn.connection.driver_connection._conn
+
+        def park(_sql: str) -> None:
+            if not query.parked.is_set():
+                query.parked.set()
+                query.release.wait_blocking(bound=LIVENESS_SECONDS)
+
+        raw.set_trace_callback(park)
+
+    def invalidated(dbapi_connection, _record, exception) -> None:
+        if dbapi_connection is query._connection and not query.cancelled.is_set():
+            query._kept.append(exception)
+            query.cancelled.set()
+            if release_when_cancelled:
+                query.release.set()
+
+    event.listen(sync_engine, "before_cursor_execute", arm)
+    event.listen(sync_engine, "invalidate", invalidated)
+    try:
+        yield query
+    finally:
+        query.release.set()
+        event.remove(sync_engine, "before_cursor_execute", arm)
+        event.remove(sync_engine, "invalidate", invalidated)
+        query._kept.clear()

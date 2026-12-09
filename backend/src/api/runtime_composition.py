@@ -48,6 +48,16 @@ async def _domains() -> list[dict]:
             for entry in cutover_manifest()]
 
 
+async def _client_gone(request: Request) -> None:
+    """Return once the client of ``request`` disconnected (its body was already read).
+
+    After the body, an ASGI server's ``receive`` yields only ``http.disconnect``:
+    when the client goes away, or once the response is complete. A cause, never a poll.
+    """
+    while (await request.receive()).get("type") != "http.disconnect":
+        continue
+
+
 @router.get("/runtime/composition/domains")
 async def list_domains(request: Request):
     _operator(request)
@@ -105,17 +115,28 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
         return JSONResponse(status_code=202, content={
             "transition": {"runtime_domain": domain, "target": body.target, "state": "draining"},
             "lifecycle": runtime_lifecycle.status(domain), "domains": await _domains()})
-    try:
-        receipt = await transition_domain(domain, body.target, host=cordis_host,
-                                          actor=f"operator:{operator.principal.principal_id}",
-                                          expected_epoch=body.expected_epoch, reason=body.reason)
-    except CompositionBindingError as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.reason_code, "recovery_action": "reload_domains"}) from exc
     from src.runtime_plugins.interfaces import interface_gate
     from src.runtime_plugins.ownership import INTERFACE_DOMAINS
-    if domain in INTERFACE_DOMAINS and interface_gate.attached:
-        # #1208: the interface serves (or blocks) its routes under the new owner and epoch at once.
-        await interface_gate.refresh()
+
+    async def flip() -> dict:
+        return await transition_domain(domain, body.target, host=cordis_host,
+                                       actor=f"operator:{operator.principal.principal_id}",
+                                       expected_epoch=body.expected_epoch, reason=body.reason)
+    try:
+        if domain in INTERFACE_DOMAINS and interface_gate.attached:
+            # A stale request is refused before anything is drained or any socket closed.
+            rows = {item["runtime_domain"]: item for item in await _domains()}
+            if rows.get(domain, {}).get("epoch") != body.expected_epoch:
+                raise CompositionBindingError("composition_owner_changed")
+            # #1353: drain what the old owner admitted, then flip; #1208: the gate then serves
+            # (or blocks) the interface under the new owner and epoch at once. The wait ends when
+            # the last admitted request or socket ends, or aborts (row unchanged) when this
+            # request goes away or the process shuts down.
+            receipt = await interface_gate.transition(domain, flip, until_cancelled=lambda: _client_gone(request))
+        else:
+            receipt = await flip()
+    except CompositionBindingError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.reason_code, "recovery_action": "reload_domains"}) from exc
     from src.runtime_plugins.adapters import adapter_gate
     from src.runtime_plugins.ownership import ADAPTER_DOMAINS
     if domain in ADAPTER_DOMAINS and adapter_gate.attached:

@@ -38,19 +38,36 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.auth.service:_AUTH_TOUCH_LOCKS": Entry("container", RESTORE),
     "src.auth.service:_LOCAL_ROOT_LOCKS": Entry("container", RESTORE),
     "src.browser.task_lane:_QUARANTINED_LANES": Entry("container", RESTORE),
+    "src.connectors.credentials:_REFRESH_LOCKS": Entry("container", RESTORE),
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),
     "src.db.engine:_MAINTENANCE_CONTROL_OPEN": Entry("container", RESTORE),
+    "src.db.engine:_write_end_waiters": Entry("container", Shared(
+        "keyed weakly by a task holding a write; each future is popped and resolved when that task's "
+        "write ends or the task finishes, so no test waits on another test's entry")),
+    "src.db.engine:_tasks_holding_write": Entry("container", Shared(
+        "keyed weakly by the asyncio task holding an open write transaction; an entry ends with that "
+        "transaction's commit, rollback or checkin, or with its task, so no test sees another test's entry")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS": Entry("container", RESTORE),
+    "src.execution.process_isolation:_cache": Entry("container", Shared(
+        "#1103 probe posture keyed by the bwrap digest, runtime identity and hidden paths; a test that needs "
+        "another posture patches the probe or clears the cache, never relies on a cached entry")),
+    "src.execution.process_isolation:_help_cache": Entry("container", Shared(
+        "#1103 bwrap --help flag set per resolved binary path; a pure function of that binary")),
     "src.execution.repo_isolation:_cache": Entry("container", RESTORE),
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_COMMANDS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_OWNERS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", RESTORE),
-    "src.execution.repo_original_producer:_READIES": Entry("container", RESTORE),
+    # The original producer's weak maps hold each other's keys in their values
+    # (a ready holds its owner, an owner its service, a service its jobs), so
+    # their entries never die with a test: before this reset every test's
+    # engine and compiled-statement cache stayed alive, and a single-process
+    # shard's full collections grew to several seconds (#1217).
+    "src.execution.repo_original_producer:_COMMANDS": Entry("container", Reset("src.execution.repo_original_producer:_COMMANDS.clear")),
+    "src.execution.repo_original_producer:_ENABLED_SERVICES": Entry("container", Reset("src.execution.repo_original_producer:_ENABLED_SERVICES.clear")),
+    "src.execution.repo_original_producer:_LIVE_COMPLETIONS": Entry("container", Reset("src.execution.repo_original_producer:_LIVE_COMPLETIONS.clear")),
+    "src.execution.repo_original_producer:_OWNERS": Entry("container", Reset("src.execution.repo_original_producer:_OWNERS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_COMPLETIONS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_GROUPS": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_GROUPS.clear")),
+    "src.execution.repo_original_producer:_PHYSICAL_SCOPES": Entry("container", Reset("src.execution.repo_original_producer:_PHYSICAL_SCOPES.clear")),
+    "src.execution.repo_original_producer:_READIES": Entry("container", Reset("src.execution.repo_original_producer:_READIES.clear")),
     "src.extensions.capability_execution:_JOURNAL_LOCKS": Entry("container", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts": Entry("container", RESTORE),
     "src.guardian.opportunity_runtime:_executions": Entry("container", RESTORE),
@@ -73,6 +90,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.model_fabric.caller_context:CANONICAL_ROUTE_SPECS": Entry("container", RESTORE),
     "src.model_fabric.runtime_status:_LATEST_BY_RUNTIME_PATH": Entry("container", RESTORE),
     "src.observer.screenshot_folder_source:_PERSISTENCE_STATS": Entry("container", RESTORE),
+    "src.runtime_plugins.agent_turns:_admitting_turns": Entry("container", RESTORE),
     "src.runtime_plugins.bound_adapters:_handoff": Entry("container", RESTORE),
     "src.runtime_plugins.composition:PLUGIN_CONFIG_FIELDS": Entry("container", RESTORE),
     "src.runtime_plugins.cutover:_MANIFEST": Entry("container", RESTORE),
@@ -90,7 +108,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.delegation_contracts:_EVIDENCE_SOURCES": Entry("container", RESTORE),
     "src.workflows.general_task_guard:_LIVE_NATIVE_JOURNALS": Entry("container", RESTORE),
     "src.workflows.general_task_guard:_STAGED_NATIVE_JOURNALS": Entry("container", RESTORE),
-    "src.workflows.inference_ledger:_verified_at": Entry("container", RESTORE),
+    "src.workflows.inference_ledger:_running_pass": Entry("container", RESTORE),
+    "src.workflows.inference_ledger:_checked_revision": Entry("container", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTIONS": Entry("container", RESTORE),
     "src.workflows.repair_capacity:_QUARANTINED_LANES": Entry("container", RESTORE),
     "src.workflows.repo_repair_source:_COMPLETION_APPENDS": Entry("container", RESTORE),
@@ -109,6 +128,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.specialist_lifecycle:_WAIT_SOURCES": Entry("container", RESTORE),
     # ── rebound ───────────────────────────────────────────
     "src.agent.context_window:_encoding_failure_logged": Entry("rebound", RESTORE),
+    "src.execution.process_isolation:EMPTY_ALLOWLIST": Entry("singleton", Shared(
+        "#1130 slice 3 the empty operator allow-list: a frozen dataclass of empty tuples, never mutated")),
+    "src.execution.process_isolation:_libc": Entry("rebound", Shared(
+        "#1103 the process's own libc handle for the openat2 syscall, loaded once; holds no test input")),
     "src.agent.context_window:completion_with_fallback_sync": Entry("rebound", RESTORE),
     "src.api.extension_metadata:_pending": Entry("rebound", RESTORE),
     "src.auth.service:_auth_touch_retry_after": Entry("rebound", RESTORE),
@@ -124,6 +147,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.model_fabric.configuration:_openrouter_route_revoke_status": Entry("rebound", RESTORE),
     "src.native_tools.loader:_discovered_tools": Entry("rebound", RESTORE),
     "src.runtime_plugins.documents:_read_provider": Entry("rebound", RESTORE),
+    "src.runtime_plugins.managed_serving:_listener": Entry("rebound", RESTORE),
     "src.runtime_plugins.profiles:_booted": Entry("rebound", RESTORE),
     "src.scheduler.engine:_scheduler": Entry("rebound", RESTORE),
     "src.scheduler.engine:_scheduler_loop": Entry("rebound", RESTORE),
@@ -155,6 +179,7 @@ PROCESS_STATE: dict[str, Entry] = {
         "the process-wide two-slot blocking transport lane by design; a caller that times out cancels "
         "its queued work, and a call already running is bounded by its own OS/library timeout")),
     "src.evolution.engine:_EVOLUTION_TARGET_LOCKS_GUARD": Entry("primitive", RESTORE),
+    "src.execution.process_isolation:_cache_lock": Entry("primitive", RESTORE),
     "src.execution.repo_isolation:_cache_lock": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS_GUARD": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts_lock": Entry("primitive", RESTORE),
@@ -166,6 +191,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.memory.flush:_inflight_flush_guard": Entry("primitive", RESTORE),
     "src.memory.near_embedding_reindex:_STATE_LOCK": Entry("primitive", RESTORE),
     "src.memory.vector_store:_db_lock": Entry("primitive", RESTORE),
+    "src.memory.vector_store:_write_lock": Entry("primitive", RESTORE),
     "src.model_fabric.configuration:_policy_publication_lock": Entry("primitive", RESTORE),
     "src.model_fabric.effective_policy:configuration_mutation_lock": Entry("primitive", RESTORE),
     "src.model_fabric.runtime_status:_LOCK": Entry("primitive", RESTORE),
@@ -173,11 +199,13 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.observer.native_notification_queue:native_notification_queue": Entry("primitive", RESTORE),
     "src.observer.screenshot_folder_source:_SCAN_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.background_inference:_lock": Entry("primitive", RESTORE),
+    "src.execution.agent_network_allowlist:_lock": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_ANALYSIS_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_ingest:_INGEST_LOCK": Entry("primitive", RESTORE),
     "src.vault.refs:_lock": Entry("primitive", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTION_LOCK": Entry("primitive", RESTORE),
     "src.utils.background:_threads_lock": Entry("primitive", RESTORE),
+    "src.workflows.inference_ledger:_pass_lock": Entry("primitive", RESTORE),
     # ── singleton ─────────────────────────────────────────
     "src.agent.session:session_manager": Entry("singleton", RESTORE),
     "src.api.calendar:repository": Entry("singleton", RESTORE),
@@ -222,6 +250,9 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.repository_seam:repository_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.external_adapters:external_adapters_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.mail_seam:mail_seam": Entry("singleton", RESTORE),
+    "src.runtime_plugins.calendar_seam:calendar_seam": Entry("singleton", RESTORE),
+    "src.runtime_plugins.github_seam:github_seam": Entry("singleton", RESTORE),
+    "src.runtime_plugins.connectors_seam:connectors_seam": Entry("singleton", RESTORE),
     "src.scheduler.connection_manager:ws_manager": Entry("singleton", RESTORE),
     "src.scheduler.scheduled_jobs:scheduled_job_repository": Entry("singleton", RESTORE),
     "src.skills.manager:skill_manager": Entry("singleton", RESTORE),

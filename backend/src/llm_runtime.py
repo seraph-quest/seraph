@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 from dataclasses import dataclass, replace
 import hashlib
@@ -35,6 +34,7 @@ from smolagents.models import (
 from config.settings import settings
 from src.agent.prompt_compaction import compact_messages_for_local_runtime
 from src.utils.clock import get_clock
+from src.utils.http_body import closing_body
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.audit.repository import audit_repository
@@ -1755,7 +1755,7 @@ async def _governed_bounded_chat_transfer(
                         raise RuntimeError(f"{envelope}_response_envelope_exceeded")
                 content = bytearray()
                 # Closed on every exit (the bound raises mid-stream), not by the collector.
-                async with contextlib.aclosing(incoming.aiter_raw(chunk_size=8192)) as chunks:
+                async with closing_body(incoming.aiter_raw(chunk_size=8192)) as chunks:
                     async for chunk in chunks:
                         if len(content) + len(chunk) > response_limit:
                             raise RuntimeError(f"{envelope}_response_envelope_exceeded")
@@ -4157,11 +4157,9 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 response_format=_transport_json_value(response_format) if response_format is not None else None,
                 agent=True,
             )
-        from src.model_fabric.near_tee_egress import current_near_tee_egress_binding
-        if (egress_binding := current_near_tee_egress_binding()) is not None:
-            # #1184: consented code egress goes only to its exact NEAR TEE
-            # request; no other provider target may carry it.
-            raise PermissionError(egress_binding.refusal_code)
+        # #1184: consented code egress goes only to its exact NEAR TEE
+        # request; no other provider target may carry it.
+        _refuse_bound_near_tee_egress()
         primary_target = {
             "model_id": primary_model,
             "api_base": self.api_base,
@@ -4628,6 +4626,18 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         raise last_error
 
 
+def _refuse_bound_near_tee_egress() -> None:
+    """Refuse a non-NEAR-TEE provider call made under a consented egress binding.
+
+    The binding (#1184) admits only its exact NEAR TEE request; every other
+    provider entry point refuses with the binding's stable code before any
+    reservation or contact (#1195).
+    """
+    from src.model_fabric.near_tee_egress import current_near_tee_egress_binding
+    if (egress_binding := current_near_tee_egress_binding()) is not None:
+        raise PermissionError(egress_binding.refusal_code)
+
+
 def completion_with_fallback_sync(
     *,
     messages: list[dict[str, str]],
@@ -4709,6 +4719,9 @@ def completion_with_fallback_sync(
                 _finish_request(request_id)
 
     try:
+        # #1184/#1195: consented code egress goes only to its exact NEAR TEE
+        # request; no legacy or fallback target may carry it.
+        _refuse_bound_near_tee_egress()
         primary_kwargs = build_completion_kwargs(
             messages=messages,
             temperature=effective_temperature,
@@ -5262,6 +5275,8 @@ async def stream_completion_with_fallback(
             async for delta in stream:
                 yield delta
         return
+    # #1184/#1195: a bound consented request never streams to another target.
+    _refuse_bound_near_tee_egress()
 
     profile_ids = (
         [request_context.requested_profile_id]
@@ -5325,7 +5340,7 @@ async def stream_completion_with_fallback(
                 response.raise_for_status()
                 # Closed here, not by the collector: breaking at [DONE] would
                 # otherwise leave the line iterator for a GC-time aclose task.
-                async with contextlib.aclosing(response.aiter_lines()) as lines:
+                async with closing_body(response.aiter_lines()) as lines:
                     async for line in lines:
                         if not line.startswith("data:"):
                             continue

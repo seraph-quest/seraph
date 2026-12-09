@@ -54,15 +54,19 @@ def credential_payload(raw):
         raise ForgejoError("forgejo_vault_credential_schema_invalid", status_code=422) from None
 
 
+def read_consent_active(row):
+    """Consent lasts until revoke or a new configuration clears it (#1400); no clock."""
+    return row.state != "revoked" and row.read_consent_granted_at is not None
+
+
 def connection_view(row, *, available=False):
     profiles=active_profiles(row.reviewed_form_profiles_json) if row else []
     projections=[]
-    if (row and row.state=="active" and row.read_consent_expires_at
-        and utc(row.read_consent_expires_at)>now()):
+    if row and row.state=="active" and read_consent_active(row):
         from src.browser.interaction_contracts import BrowserConnection
         projections=[BrowserConnection(owner=row.owner_principal_id,site_origin="https://codeberg.org",
             profile_ref=profile,credential_ref="credential-binding:"+row.credential_binding,
-            expiry=utc(row.read_consent_expires_at),read_scope="forgejo_private_read",
+            read_scope="forgejo_private_read",
             revision=row.revision).model_dump(mode="json") for profile in profiles]
     return {"configured": row is not None, "connection_id": row.id if row else None,
         "revision": row.revision if row else 0, "state": row.state if row else "configured",
@@ -70,7 +74,7 @@ def connection_view(row, *, available=False):
         "provider_user_id": row.provider_user_id if row else None,
         "provider_login": row.provider_login if row else "",
         "read_consent_revision": row.read_consent_revision if row else 0,
-        "read_consent_expires_at": utc(row.read_consent_expires_at).isoformat() if row and row.read_consent_expires_at else None,
+        "read_consent_active": row is not None and read_consent_active(row),
         "provisioning_job_id": row.provisioning_job_id if row else None,
         "reviewed_form_profile_ids": profiles,
         "browser_connections": projections,
@@ -140,7 +144,7 @@ class ForgejoService:
             row.credential_vault_key, row.credential_binding = key, secret_binding_digest(secret)
             row.state, row.session_vault_key, row.session_binding = "configured", "", ""
             row.provider_user_id, row.provider_login = None, ""
-            row.read_consent_expires_at = None
+            row.read_consent_granted_at = row.read_consent_expires_at = None
             row.provisioning_job_id = None
             row.updated_at = now(); db.add(row)
             return connection_view(row, available=not self.browser.production_blocked)
@@ -159,7 +163,7 @@ class ForgejoService:
             if old: old.revoked_at = now(); db.add(old)
             row.revision += 1; row.read_consent_revision += 1
             clear_profiles(row)
-            row.state = "revoked"; row.read_consent_expires_at = None
+            row.state = "revoked"; row.read_consent_granted_at = row.read_consent_expires_at = None
             row.session_vault_key = row.session_binding = ""
             row.updated_at = now(); db.add(row)
             return connection_view(row, available=not self.browser.production_blocked)

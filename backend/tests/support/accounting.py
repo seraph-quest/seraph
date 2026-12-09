@@ -8,11 +8,12 @@ from contextlib import asynccontextmanager
 import asyncio
 
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
 from config.settings import settings
+from src.db.engine import create_database_engine
 from src.utils.background import drain_tracked_tasks, join_tracked_threads
 from src.workspace.production import ProductionWorkspace
 from tests.support.db import install_database
@@ -32,11 +33,9 @@ async def accounting_db(tmp_path, monkeypatch):
     monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(tmp_path / "deployment-lifecycle"))
     from src.workspace.production import prepare_lifecycle_directory
     prepare_lifecycle_directory(ProductionWorkspace(host_root=root))
-    # Partial (#1222): still its own engine, not create_database_engine, so no
-    # foreign keys, WAL or busy-timeout pragmas. Several fixtures seeded on it
-    # violate foreign keys, which production pragmas enforce. Tracked as a
-    # follow-up to #1222 in #1241.
-    engine = create_async_engine(f"sqlite+aiosqlite:///{root / 'seraph.db'}", connect_args={"timeout": 5})
+    # The production engine factory (#1241): same pool, foreign keys, WAL and
+    # busy timeout as the product, on the workspace's own database file.
+    engine = create_database_engine(f"sqlite+aiosqlite:///{root / 'seraph.db'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)

@@ -16,6 +16,36 @@ from src.api.settings import _screen_artifact_summary
 from src.db.models import UserProfile
 from src.execution.repo_sandbox import executor_posture_digest
 from src.observer.context import CurrentContext
+from tests.support.clock import fake_clock  # noqa: F401 - fixture
+from tests.support.sync import wait_until
+
+
+@pytest.fixture(autouse=True)
+def summaries_bounded_only_by_the_test_clock(fake_clock):  # noqa: F811
+    """#1404: every test here runs on the fake clock.
+
+    ``/api/settings/artifact-storage`` bounds each summary with a 0.25 s
+    ``get_clock().wait_for`` (#670). On the real clock a loaded runner could
+    expire a bound a test expects to finish. On the fake clock a bound fires
+    only when a test advances it, so the tests that read real summaries get
+    them, and the tests of the timed-out path expire the bound on purpose.
+    """
+    return fake_clock
+
+
+async def _expire_summary_bounds(clock, request, *, parked):
+    """Advance the clock past the summary bounds once exactly the ``parked`` summaries hold one.
+
+    The other summaries finish on their own and release their timers first, so
+    the advance can only expire the summaries the test is holding.
+    """
+    from src.api import settings as settings_api
+    await wait_until(lambda: request.done() or (parked() and len(clock.pending_deadlines()) == parked.count),
+                     what="the held summaries park on their bounds", state=lambda: clock)
+    assert not request.done(), "the endpoint answered before its held summaries timed out"
+    clock.advance(max(settings_api._SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S,
+                      settings_api._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S))
+    return await request
 
 
 @pytest.fixture(autouse=True)
@@ -564,6 +594,7 @@ async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_o
     client,
     tmp_path,
     monkeypatch,
+    fake_clock,  # noqa: F811
 ):
     from src.observer import screenshot_folder_source
 
@@ -575,8 +606,9 @@ async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_o
     monkeypatch.setitem(screenshot_folder_source._PERSISTENCE_STATS, "selection_db_lock_failures", 2)
 
     # The pipeline summary never finishes on its own, so a timed-out response
-    # proves the endpoint abandoned it instead of waiting, with no wall-clock
-    # bound to race on a loaded runner (#1191).
+    # proves the endpoint abandoned it instead of waiting. The bound fires
+    # because the test advances the clock past it, never because of load
+    # (#1191, #1404).
     pipeline_events = {"started": 0, "cancelled": 0, "completed": 0}
 
     async def slow_pipeline_summary(root=None):
@@ -589,13 +621,18 @@ async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_o
         pipeline_events["completed"] += 1
         return {}
 
+    def held():
+        return pipeline_events["started"] == 1
+    held.count = 1
+
     with (
         patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
         patch.object(settings, "screen_analysis_provider", "local-vlm"),
-        patch("src.api.settings._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S", 0.01),
         patch("src.api.settings._screenshot_folder_pipeline_summary", slow_pipeline_summary),
     ):
-        resp = await client.get("/api/settings/artifact-storage")
+        # The production bound expires only when the test clock passes it (#1404).
+        request = asyncio.ensure_future(client.get("/api/settings/artifact-storage"))
+        resp = await _expire_summary_bounds(fake_clock, request, parked=held)
 
     assert resp.status_code == 200
     assert pipeline_events == {"started": 1, "cancelled": 1, "completed": 0}
@@ -613,6 +650,7 @@ async def test_artifact_storage_returns_partial_status_when_screenshot_summaries
     client,
     tmp_path,
     monkeypatch,
+    fake_clock,  # noqa: F811
 ):
     screenshot_root = tmp_path / "captures"
     screenshot_root.mkdir()
@@ -621,12 +659,15 @@ async def test_artifact_storage_returns_partial_status_when_screenshot_summaries
     # Both summaries block until the test releases them, so they cannot
     # finish while the request is in flight. A partial response proves the
     # endpoint answered from its timeout fallbacks instead of waiting for the
-    # slow work, with no wall-clock bound to race on a loaded runner (#1191).
+    # slow work; the bounds fire because the test advances the clock past
+    # them, never because of load (#1191, #1404).
     release_folder_summary = threading.Event()
+    folder_summary_started = threading.Event()
     folder_summary_finished = threading.Event()
     pipeline_events = {"started": 0, "cancelled": 0, "completed": 0}
 
     def slow_folder_summary(_root):
+        folder_summary_started.set()
         try:
             release_folder_summary.wait()
             return {}
@@ -643,16 +684,20 @@ async def test_artifact_storage_returns_partial_status_when_screenshot_summaries
         pipeline_events["completed"] += 1
         return {}
 
+    def held():
+        return folder_summary_started.is_set() and pipeline_events["started"] == 1
+    held.count = 2
+
     try:
         with (
             patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
             patch.object(settings, "screen_analysis_provider", "local-vlm"),
-            patch("src.api.settings._SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S", 0.01),
-            patch("src.api.settings._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S", 0.01),
             patch("src.api.settings._screenshot_folder_summary", slow_folder_summary),
             patch("src.api.settings._screenshot_folder_pipeline_summary", slow_pipeline_summary),
         ):
-            resp = await client.get("/api/settings/artifact-storage")
+            # Both production bounds expire only when the test clock passes them (#1404).
+            request = asyncio.ensure_future(client.get("/api/settings/artifact-storage"))
+            resp = await _expire_summary_bounds(fake_clock, request, parked=held)
             # The response is complete while the filesystem summary is still
             # blocked and the pipeline summary was abandoned, not awaited.
             assert not folder_summary_finished.is_set()
@@ -699,8 +744,6 @@ async def test_health_and_sessions_stay_fast_when_artifact_summaries_are_slow(
     try:
         with (
             patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
-            patch("src.api.settings._SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S", 0.01),
-            patch("src.api.settings._SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S", 0.01),
             patch("src.api.settings._screenshot_folder_summary", slow_folder_summary),
             patch("src.api.settings._screenshot_folder_pipeline_summary", slow_pipeline_summary),
         ):
@@ -1125,6 +1168,129 @@ async def test_unreadable_screen_analysis_settings_hide_capture_limits(client, t
 
 
 @pytest.mark.asyncio
+async def test_unreadable_screen_analysis_settings_are_never_replaced_by_default_limits(client, tmp_path, monkeypatch):
+    """#1266: a save while the file is unreadable is refused unless it carries both limits."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(settings, "screen_capture_archive_dir", str(tmp_path / "archive"))
+    monkeypatch.delenv("SERAPH_SCREENSHOT_FOLDER", raising=False)
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text("{\"archive_max_mb\": 10", encoding="utf-8")
+
+    for body in ({"enabled": True}, {"archive_retention_days": 30}, {"archive_max_mb": 64}):
+        refused = await client.put("/api/settings/screen-analysis", json=body)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "settings_unreadable"
+    dialog = AsyncMock(return_value=str(picked))
+    with patch("src.api.settings._choose_screenshot_folder_with_native_dialog", new=dialog):
+        picker = await client.post("/api/settings/screen-analysis/screenshot-folder/pick")
+    assert picker.status_code == 409 and picker.json()["detail"]["code"] == "settings_unreadable"
+    dialog.assert_not_awaited()  # refused before the native dialog opens
+    assert path.read_text(encoding="utf-8") == "{\"archive_max_mb\": 10"  # nothing persisted
+
+    # Both limits re-entered explicitly: the file is replaced with them.
+    accepted = await client.put("/api/settings/screen-analysis",
+                                json={"enabled": True, "archive_retention_days": 30, "archive_max_mb": 64})
+    assert accepted.status_code == 200, accepted.text
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert (stored["archive_retention_days"], stored["archive_max_mb"], stored["enabled"]) == (30, 64, True)
+    assert "settings_unreadable" not in stored
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_consent_on_unreadable_settings_never_invents_limits(client, tmp_path, monkeypatch):
+    """#1266 review: disable always succeeds but stores only consent-off and a "limits unknown"
+    marker, so the PUT guard, the limits reader and the cleanup stay closed until both limits
+    are re-entered."""
+    import os
+    from datetime import datetime
+
+    from src.observer.local_capture_upload import LOCAL_CAPTURE_UPLOAD_DIRNAME, capture_store_limits
+    from src.scheduler.jobs.screen_cleanup import _cleanup_capture_uploads
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shots = tmp_path / "shots"
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(settings, "screen_capture_archive_dir", str(tmp_path / "archive"))
+    monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(shots))
+    monkeypatch.setenv("SERAPH_SCREEN_CAPTURE_ARCHIVE_DIR", str(tmp_path / "archive"))
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text('{"archive_max_mb": 10, "archive_retention_days": 3', encoding="utf-8")
+    ancient = datetime.now().timestamp() - 400 * 24 * 3600
+    upload = shots / LOCAL_CAPTURE_UPLOAD_DIRNAME / "2025-01-01" / "cap-0.png"
+    upload.parent.mkdir(parents=True, mode=0o700)
+    shots.chmod(0o700)
+    (shots / LOCAL_CAPTURE_UPLOAD_DIRNAME).chmod(0o700)
+    upload.write_bytes(b"x" * 1024)
+    os.utime(upload, (ancient, ancient))
+
+    disabled = await client.post("/api/settings/screen-analysis/disable")
+    assert disabled.status_code == 200, disabled.text
+    body = disabled.json()
+    assert body["enabled"] is False and body["settings_unreadable"] is True
+    assert "archive_max_mb" not in body and "archive_retention_days" not in body
+    assert json.loads(path.read_text(encoding="utf-8")) == {"enabled": False, "limits_unknown": True}
+    assert capture_store_limits() is None
+
+    enabled = await client.put("/api/settings/screen-analysis", json={"enabled": True})
+    assert enabled.status_code == 409 and enabled.json()["detail"]["code"] == "settings_unreadable"
+    result, max_mb, retention_days = await _cleanup_capture_uploads()
+    assert (result.skipped_reason, max_mb, retention_days) == ("settings_unreadable", None, None)
+    assert upload.exists()  # nothing pruned on unknown limits
+    # Withdrawing again stays possible and still invents nothing.
+    assert (await client.post("/api/settings/screen-analysis/disable")).status_code == 200
+    assert json.loads(path.read_text(encoding="utf-8")) == {"enabled": False, "limits_unknown": True}
+
+    accepted = await client.put("/api/settings/screen-analysis",
+                                json={"enabled": True, "archive_retention_days": 30, "archive_max_mb": 64})
+    assert accepted.status_code == 200, accepted.text
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert "limits_unknown" not in stored
+    assert (stored["enabled"], stored["archive_retention_days"], stored["archive_max_mb"]) == (True, 30, 64)
+    assert accepted.json()["settings_unreadable"] is False
+    assert capture_store_limits() is not None
+
+
+def test_screen_analysis_settings_write_drops_the_unreadable_flag_and_stages_under_a_declared_name(
+        tmp_path, monkeypatch):
+    """#1266/#1141: the read-time flag is never stored; a killed write's temp is a declared staging
+    file, and the next write removes it; a symlinked settings path is replaced, not written through."""
+    import os
+
+    from src.observer import screen_analysis_settings as module
+    from src.workspace.state_registry import canonical_workspace_registry
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    path = workspace / "screen-analysis-settings.json"
+    module.write_screen_analysis_settings({"archive_max_mb": 64, "settings_unreadable": True})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"archive_max_mb": 64}
+
+    dead_pid = 2 ** 22 + 1  # above every platform's pid limit: never a live process
+    for name in (f".screen-analysis-settings.json.{dead_pid}.tmp",):
+        (workspace / name).write_text("{}", encoding="utf-8")
+    registry = canonical_workspace_registry(workspace)
+    assert registry.classify_path(f".screen-analysis-settings.json.{dead_pid}.tmp").value == "cache"
+    (workspace / ".screen-analysis-settings-abc123.tmp").write_text("{}", encoding="utf-8")  # old temp form
+    module.write_screen_analysis_settings({"archive_max_mb": 128})
+    assert sorted(os.listdir(workspace)) == ["screen-analysis-settings.json"]
+
+    target = tmp_path / "outside.json"
+    target.write_text("{}", encoding="utf-8")
+    path.unlink()
+    path.symlink_to(target)
+    module.write_screen_analysis_settings({"archive_max_mb": 256})
+    assert not path.is_symlink()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"archive_max_mb": 256}
+    assert target.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.asyncio
 async def test_screen_analysis_settings_reject_capture_cap_below_one_capture(client, tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -1183,8 +1349,6 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
                 "enabled": True,
                 "provider": "openrouter",
                 "model": "openrouter/google/gemini-2.5-flash",
-                "preserve_captures": True,
-                "archive_dir": str(archive),
                 "screenshot_folder": str(screenshot_root),
             },
         )
@@ -1192,12 +1356,23 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
         assert refused.json()["detail"]["code"] == "openrouter_retired"
         assert (await client.get("/api/settings/screen-analysis")).json() == before
 
+        # #664: the legacy capture fields are no longer accepted, alone or
+        # alongside valid fields, and a rejected request saves nothing.
+        for legacy in (
+            {"preserve_captures": True},
+            {"archive_dir": str(archive)},
+            {"min_seconds_between_captures": 60},
+            {"max_daily_captures": 10},
+            {"enabled": True, "preserve_captures": True, "screenshot_folder": str(screenshot_root)},
+        ):
+            rejected = await client.put("/api/settings/screen-analysis", json=legacy)
+            assert rejected.status_code == 422, legacy
+            assert (await client.get("/api/settings/screen-analysis")).json() == before
+
         resp = await client.put(
             "/api/settings/screen-analysis",
             json={
                 "enabled": True,
-                "preserve_captures": True,
-                "archive_dir": str(archive),
                 "screenshot_folder": str(screenshot_root),
             },
         )
@@ -1207,12 +1382,22 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
         assert data["enabled"] is True
         assert data["provider"] == ""
         assert data["model"] == ""
-        assert data["preserve_captures"] is True
-        assert data["archive_dir"] == str(archive)
+        # Read-only compatibility projection: unchanged defaults, marked deprecated.
+        assert data["preserve_captures"] is before["preserve_captures"]
+        assert data["archive_dir"] == before["archive_dir"]
+        assert data["archive_dir"] != str(archive)
+        assert data["deprecated_compatibility_fields"] == [
+            "preserve_captures",
+            "archive_dir",
+            "min_seconds_between_captures",
+            "max_daily_captures",
+        ]
         assert data["screenshot_folder"] == str(screenshot_root)
         assert "framekeeper_screenshot_folder" not in data
         assert "framekeeper_artifact_root" not in data
         assert data["max_daily_captures"] == 0
+        stored = json.loads((tmp_path / "workspace" / "screen-analysis-settings.json").read_text(encoding="utf-8"))
+        assert "deprecated_compatibility_fields" not in stored
 
         storage = (await client.get("/api/settings/artifact-storage")).json()
         assert storage["screen"]["analysis_enabled"] is True
@@ -1231,6 +1416,42 @@ async def test_screen_analysis_settings_persist_and_drive_artifact_storage(clien
         assert "screenshot_folder" not in cleared.json()
         assert "framekeeper_screenshot_folder" not in cleared.json()
         assert "framekeeper_artifact_root" not in cleared.json()
+
+
+@pytest.mark.asyncio
+async def test_existing_settings_file_with_legacy_capture_fields_still_loads_and_round_trips(client, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    archive = tmp_path / "legacy-archive"
+    legacy = {
+        "preserve_captures": False,
+        "archive_dir": str(archive),
+        "min_seconds_between_captures": 120,
+        "max_daily_captures": 40,
+        "archive_retention_days": 30,
+    }
+    path = workspace / "screen-analysis-settings.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    with patch.object(settings, "workspace_dir", str(workspace)):
+        loaded = (await client.get("/api/settings/screen-analysis")).json()
+        assert loaded["settings_unreadable"] is False
+        assert loaded["preserve_captures"] is False
+        assert loaded["archive_dir"] == str(archive.resolve())
+        assert loaded["min_seconds_between_captures"] == 120
+        assert loaded["max_daily_captures"] == 40
+        assert loaded["archive_retention_days"] == 30
+        assert "max_daily_captures" in loaded["deprecated_compatibility_fields"]
+
+        # Saving another field keeps the stored legacy values unchanged.
+        saved = await client.put("/api/settings/screen-analysis", json={"enabled": False})
+        assert saved.status_code == 200, saved.text
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert stored["enabled"] is False
+        assert stored["preserve_captures"] is False
+        assert stored["archive_dir"] == str(archive.resolve())
+        assert stored["min_seconds_between_captures"] == 120
+        assert stored["max_daily_captures"] == 40
+        assert "deprecated_compatibility_fields" not in stored
 
 
 @pytest.mark.asyncio
@@ -1360,19 +1581,27 @@ async def test_screen_analysis_settings_persist_budget_controls(client, tmp_path
         resp = await client.put(
             "/api/settings/screen-analysis",
             json={
-                "min_seconds_between_captures": 45,
-                "max_daily_captures": 200,
                 "archive_retention_days": 180,
                 "archive_max_mb": 1024,
             },
         )
+        # #664: capture cadence is not Seraph's to set; the request is refused
+        # whole and the stored limits above stay as they were.
+        legacy = await client.put(
+            "/api/settings/screen-analysis",
+            json={"min_seconds_between_captures": 45, "max_daily_captures": 200, "archive_max_mb": 2048},
+        )
+        after = (await client.get("/api/settings/screen-analysis")).json()
 
     assert resp.status_code == 200
     data = resp.json()
-    assert data["min_seconds_between_captures"] == 45
-    assert data["max_daily_captures"] == 200
+    assert data["min_seconds_between_captures"] == 0
+    assert data["max_daily_captures"] == 0
     assert data["archive_retention_days"] == 180
     assert data["archive_max_mb"] == 1024
+    assert legacy.status_code == 422
+    assert after["archive_max_mb"] == 1024
+    assert after["min_seconds_between_captures"] == 0
 
 
 @pytest.mark.asyncio
@@ -1380,7 +1609,7 @@ async def test_screen_analysis_settings_reject_negative_budget(client, tmp_path)
     with patch.object(settings, "workspace_dir", str(tmp_path / "workspace")):
         resp = await client.put(
             "/api/settings/screen-analysis",
-            json={"max_daily_captures": -1},
+            json={"archive_max_mb": -1},
         )
 
     assert resp.status_code == 422

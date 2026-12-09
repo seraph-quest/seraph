@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import false, func, or_, text, update
+from sqlalchemy import and_, false, func, or_, text, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import select
@@ -131,6 +131,17 @@ DURABLE_JOB_STATUSES = (
     "cancelled",
 )
 
+# Job kinds whose in-process owner keys its lease validity to owner + fencing
+# token, not to the wall clock (#1309, slice 3): ``renew_fenced_lease`` re-takes
+# an expired lease while the job is still ``running`` under the same owner and
+# fence. Another claim or boot recovery bumps the fence, which is the real change
+# that ends the owner's right to write. Every other job kind keeps its lease rules.
+# Slice 4 adds the connector send (``connectors.sender``): no wall-clock gate may
+# drop or duplicate a send.
+CONNECTOR_READ_JOB_KIND = "connector_read_v1"
+CONNECTOR_SEND_JOB_KIND = "connector_send_v1"
+FENCED_LEASE_JOB_KINDS = frozenset({CONNECTOR_READ_JOB_KIND, CONNECTOR_SEND_JOB_KIND})
+
 DURABLE_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
     "accepted": frozenset({
         "queued",
@@ -189,6 +200,10 @@ DURABLE_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
     "cancelled": frozenset(),
 }
 DURABLE_JOB_TERMINAL_STATUSES = frozenset({"succeeded", "degraded", "cancelled"})
+# #1386: an approved mail reply send (``mail_reply_send.SEND_KIND``) or calendar
+# reschedule write (``calendar_reschedule.SEND_KIND``) is admitted only by its own
+# seam-aware paused -> queued transition (``execute``'s ``queue_authority_check``).
+SEAM_ADMITTED_SEND_KINDS = frozenset({"mail_reply_send_v1", "calendar_reschedule_v1"})
 UNCERTAIN_EXTERNAL_EFFECT_STATUSES = frozenset({"unknown_external_effect", "cost_liability"})
 UNRESOLVED_EFFECT_STATUSES = frozenset({"unknown", "intent", "dispatched"})
 DEPENDENCY_FAILURE_STATUSES = frozenset({"failed", "cancelled"})
@@ -747,6 +762,37 @@ def _effect_recovery_state(effects: list[dict[str, Any]]) -> tuple[str, str]:
     """
     del effects
     return "unknown_external_effect", "unknown_external_effect"
+
+
+def _restart_recovery_plan(run: WorkflowRunState) -> tuple[str, str, list[dict[str, Any]] | None]:
+    """``_restart_recovery_state`` plus the connector SDK's settled cases (#1309).
+
+    * A taken-over connector read (``max_attempts=1``, never resumed) has no
+      external effect to reconcile: it settles ``failed``, so replaying its
+      request key answers ``failed`` instead of ``blocked`` forever.
+    * A taken-over connector send whose send-once intent was never marked
+      ``dispatched`` never made its contact (the dispatch mark commits under
+      the fence before the request leaves, and this recovery moves the fence):
+      it settles ``failed`` with the intent ``not_sent``. A ``dispatched``
+      intent may have reached the provider and stays ``unknown_external_effect``
+      for its readback.
+    Returns the status, the reason and, when changed, the new effect ledger.
+    """
+    status, reason = _restart_recovery_state(run)
+    if run.job_kind == CONNECTOR_READ_JOB_KIND and (status, reason) == ("blocked", "stale_lease_requires_reconciliation"):
+        return "failed", "stale_lease_connector_read_not_finished", None
+    if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+        try:
+            effects = _effect_ledger_or_raise(getattr(run, "effect_receipts_json", None))
+        except DurableJobTransitionError:
+            return status, reason, None
+        if (len(effects) == 1 and isinstance(effects[0], dict)
+                and effects[0].get("effect_id") == f"{run.run_identity}:send-once"
+                and effects[0].get("status") == "claimed"):
+            details = effects[0].get("details") if isinstance(effects[0].get("details"), dict) else {}
+            settled = {**effects[0], "status": "not_sent", "details": {**details, "never_contacted": True}}
+            return "failed", "stale_lease_connector_send_not_contacted", [settled]
+    return status, reason, None
 
 
 def _restart_recovery_state(run: WorkflowRunState) -> tuple[str, str]:
@@ -3178,17 +3224,6 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             if identity.job_kind == "memory.opportunity-preference.v1":
                 from src.work_board.opportunity_preference_native import recheck_native
                 await recheck_native(db,run,witness=opportunity_preference_witness)
-            if admission_authority_check is not None:
-                # Server-only capability guard shares the canonical Goal and
-                # new-row insert transaction. Exact immutable replay above
-                # performs no new authority-bearing admission or callback.
-                if near_text_policy_scope is not None:
-                    if dialect_name != "sqlite" or not transaction_started:
-                        raise DurableJobAdmissionDenied("near_policy_writer_required")
-                    from src.work_board.near_text_native import enter_native_policy_scope
-                    enter_native_policy_scope(near_text_policy_scope, db=db,
-                        run_or_identity=identity, phase="admit")
-                await admission_authority_check(db, run)
             if spec.composition_binding is not None:
                 from src.runtime_plugins.ownership import (
                     CompositionBindingError, RuntimeCompositionBinding, validate_invocation)
@@ -3199,6 +3234,20 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 except CompositionBindingError as exc:
                     raise DurableJobAdmissionDenied(exc.reason_code) from exc
                 run.composition_binding_json = spec.composition_binding.to_json()
+            if admission_authority_check is not None:
+                # Server-only capability guard shares the canonical Goal and
+                # new-row insert transaction. Exact immutable replay above
+                # performs no new authority-bearing admission or callback.
+                # #1367: it runs after the read-only composition validation,
+                # so it is strictly the last await before the insert; a
+                # capability seam's decision is never followed by another await.
+                if near_text_policy_scope is not None:
+                    if dialect_name != "sqlite" or not transaction_started:
+                        raise DurableJobAdmissionDenied("near_policy_writer_required")
+                    from src.work_board.near_text_native import enter_native_policy_scope
+                    enter_native_policy_scope(near_text_policy_scope, db=db,
+                        run_or_identity=identity, phase="admit")
+                await admission_authority_check(db, run)
             db.add(run)
             try:
                 await db.flush()
@@ -3824,6 +3873,29 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             current_revision = _revision(run)
             if expected_revision is not None and int(expected_revision) != current_revision:
                 raise DurableJobLeaseError("durable job revision is stale")
+            if (current == "paused" and to_status == "queued"
+                    and run.job_kind in SEAM_ADMITTED_SEND_KINDS and queue_authority_check is None):
+                # #1386: fail closed, as the GitHub publication (#1335). An approved send or
+                # write is queued only by its own ``execute``, whose mail or calendar seam
+                # admits the attempt inside this writer; any other caller is refused before
+                # the deadline rewrite, the lease or the approval is touched.
+                raise DurableJobTransitionError(
+                    "approved send resume requires its capability admission"
+                )
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND and current == "unknown_external_effect":
+                # #1309 slice 4: an uncertain connector send leaves that state only through its
+                # readback (``connectors.sender.readback_send``); no generic cancel, block or fail
+                # may hide that it may have been sent.
+                raise DurableJobTransitionError(
+                    "an uncertain connector send is resolved only by its readback"
+                )
+            if to_status == "queued" and run.job_kind == CONNECTOR_SEND_JOB_KIND and queue_authority_check is None:
+                # #1309 slice 4: a connector send is queued only by ``connectors.sender``, whose check
+                # consumes the exact approval, claims the send-once intent and asks the connectors seam
+                # inside this writer. Any other queueing (a generic resume or queue) is refused here.
+                raise DurableJobTransitionError(
+                    "connector send queueing requires its capability admission"
+                )
             if current in {"blocked", "failed"} and to_status == "queued" and _cleanup_reservation_pending(run):
                 raise DurableJobTransitionError(
                     "private artifact cleanup is reserved; reconcile the exact cleanup receipt before resume"
@@ -3850,6 +3922,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 if approval_resume_receipt is None:
                     raise DurableJobTransitionError(
                         "illegal approval resume requires a current authenticated approval"
+                    )
+                if run.job_kind == "github_followthrough_v1" and queue_authority_check is None:
+                    # #1335: fail closed. A GitHub publication's approval is consumed only
+                    # by a transition the GitHub seam admits inside this writer
+                    # (``GitHubFollowthroughService.execute``); any other caller is refused
+                    # before the approval is touched.
+                    raise DurableJobTransitionError(
+                        "github publication approval resume requires its capability admission"
                     )
                 approval_resume_record = _validate_approval_resume_receipt(
                     run,
@@ -4346,8 +4426,13 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         expected_revision: int | None = None,
         reason: str = "operator_approval_resumed",
         _repository_publication_witness=None,
+        queue_authority_check: Callable[[Any, Any], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Resume approval-held work through the current authority binding.
+
+        ``queue_authority_check`` (#1335) is a capability's own admission of the
+        resumed attempt: it runs inside the transition writer that consumes the
+        approval, so a refusal rolls the consumption back with the transition.
 
         ``resume_job`` deliberately has no approval capability.  Callers must
         use this typed seam with a fresh authenticated approval receipt.  All
@@ -4419,6 +4504,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             reason=reason,
             approval_resume_receipt=approval_resume_receipt,
             _repository_publication_witness=_repository_publication_witness,
+            queue_authority_check=queue_authority_check,
         )
 
     async def revoke_job(
@@ -4925,6 +5011,16 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 # untouched; an admitted step runs to the end.
                 from src.runtime_plugins.external_adapters import hold_native_claim
                 hold_native_claim(run)
+                # #1327: the browser seam decides a fresh browse step the same way
+                # (``BrowserPreclaimHeld``): refused with the child queued and untouched.
+                from src.runtime_plugins.browser_seam import hold_native_claim as hold_browser_claim
+                hold_browser_claim(run)
+            if run.job_kind == "moltbook_private_home_v1" and not continue_existing_attempt:
+                # #1327: a Moltbook private Home read is admitted by the browser seam at
+                # its one-attempt claim, here as the writer's last step before the claim:
+                # a refusal (``BrowserCapabilityUnavailable``) spends no attempt or lease.
+                from src.runtime_plugins.browser_seam import require as require_browser_seam
+                require_browser_seam()
             claim_values: dict[str, Any] = {
                 "status": "running",
                 "lease_owner": owner,
@@ -5098,6 +5194,64 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
 
     # Keep the shorter name available to scheduler/workflow adapters.
     heartbeat = heartbeat_job
+
+    async def renew_fenced_lease(
+        self,
+        job_id: str,
+        *,
+        owner: str,
+        fencing_token: int,
+        lease_seconds: int,
+    ) -> dict[str, Any]:
+        """Renew (or re-take, if it expired) a ``FENCED_LEASE_JOB_KINDS`` lease (#1309).
+
+        Valid only while the job is ``running`` with this exact lease owner and
+        fencing token; an expired ``lease_expires_at`` alone never refuses. A
+        takeover (another claim, or ``recover_stale_jobs`` at boot) bumps the
+        fence and moves the job out of this owner's hands, so the renewal is
+        refused. The lease stays the job runtime's crash detection: a crashed
+        owner never renews, and boot recovery settles its job as before.
+        """
+        owner = _text(owner)
+        if not owner or type(fencing_token) is not int:
+            raise DurableJobLeaseError("owner and fencing token are required for a fenced lease renewal")
+        if int(lease_seconds) <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = _utc_now()
+        async with self._session() as db:
+            if db.get_bind().dialect.name == "sqlite":
+                await db.execute(text("BEGIN IMMEDIATE"))
+            run = await self._fetch(db, job_id)
+            if run.job_kind not in FENCED_LEASE_JOB_KINDS:
+                raise DurableJobLeaseError("fenced lease renewal is not available for this job kind")
+            if run.status != "running" or run.lease_owner != owner or run.fencing_token != fencing_token:
+                raise DurableJobLeaseError("job changed or lease fencing token is stale")
+            if _deadline_expired(run, now=now):
+                raise DurableJobLeaseError("job deadline has expired")
+            updated = await db.execute(
+                update(WorkflowRunState)
+                .execution_options(synchronize_session=False)
+                .where(
+                    WorkflowRunState.run_identity == job_id,
+                    WorkflowRunState.job_kind.in_(sorted(FENCED_LEASE_JOB_KINDS)),
+                    WorkflowRunState.status == "running",
+                    WorkflowRunState.lease_owner == owner,
+                    WorkflowRunState.fencing_token == fencing_token,
+                )
+                .values(
+                    lease_expires_at=now + timedelta(seconds=int(lease_seconds)),
+                    heartbeat_at=now,
+                    updated_at=now,
+                    revision=WorkflowRunState.revision + 1,
+                )
+            )
+            if not _rowcount_is_one(updated):
+                raise DurableJobLeaseError("job changed or lease fencing token is stale")
+            refreshed = await self._fetch(db, job_id)
+            db.expunge(refreshed)
+            return _serialize(refreshed, receipt={"kind": "fenced_lease_renewal", "status": "recorded",
+                                                  "owner": owner, "fencing_token": refreshed.fencing_token,
+                                                  "revision": _revision(refreshed), "operator_visible": False})
 
     async def transfer_lease(
         self,
@@ -7794,6 +7948,9 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 )
             if run.status != "failed":
                 raise DurableJobTransitionError(f"only failed jobs may be retried (current={run.status})")
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+                # #1309 slice 4: a failed send never queues again; a new send is a new draft and approval.
+                raise DurableJobTransitionError("connector sends are never retried")
             current_revision = _revision(run)
             if expected_revision is not None and int(expected_revision) != current_revision:
                 raise DurableJobLeaseError("durable job revision is stale")
@@ -8055,6 +8212,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 session_id=getattr(run, "session_id", None),
                 authority=getattr(run, "declared_authority_json", None),
             )
+            if run.job_kind == CONNECTOR_SEND_JOB_KIND:
+                # #1309 slice 4: likewise no generic reconciliation hides an uncertain connector send.
+                raise DurableJobTransitionError(
+                    "an uncertain connector send is resolved only by its readback"
+                )
             effects = _effect_ledger_or_raise(run.effect_receipts_json)
             can_reconcile_failed = run.status == "failed" and _job_has_unsafe_effects(effects)
             can_reconcile_blocked = run.status == "blocked" and _job_has_unsafe_effects(effects)
@@ -8287,8 +8449,7 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                                 ),
                             ]
                         else:
-                            recovered_status, recovery_reason = _restart_recovery_state(run)
-                            recovery_effects = None
+                            recovered_status, recovery_reason, recovery_effects = _restart_recovery_plan(run)
                 recovery_values: dict[str, Any] = {
                     "status": recovered_status,
                     "failure_reason": recovery_reason,
@@ -8356,13 +8517,15 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         job_id: str,
         *,
         now: datetime | None = None,
+        goal_may_have_changed: bool = False,
     ) -> dict[str, Any]:
         from src.workflows.repo_repair_source import _repository_startup_mutation_fence
         async with _repository_startup_mutation_fence():
-            return await self._recover_stale_job_locked(job_id, now=now)
+            return await self._recover_stale_job_locked(
+                job_id, now=now, goal_may_have_changed=goal_may_have_changed)
 
     async def _recover_stale_job_locked(
-        self, job_id: str, *, now: datetime | None = None,
+        self, job_id: str, *, now: datetime | None = None, goal_may_have_changed: bool = False,
     ) -> dict[str, Any]:
         """Recover one expired lease without touching unrelated jobs.
 
@@ -8372,6 +8535,10 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
         an expired worker is cleared to a visible blocked/failed state, while
         any unresolved effect remains authoritative.  A caller can then make
         a capability-specific decision under the new fencing token.
+
+        ``goal_may_have_changed`` is for a caller that only ends the run, never
+        resumes it: it also accepts a later revision of the same owner's Goal,
+        as the startup sweep does. Unresolved effects stay unresolved.
         """
 
         observed_at = now or _utc_now()
@@ -8399,10 +8566,11 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 deadline = _as_utc(run.deadline_at)
             except ValueError:
                 deadline = None
+            recovery_effects = None
             if deadline is not None and deadline <= observed_at:
                 recovery_status, recovery_reason = "failed", "deadline_expired"
             else:
-                recovery_status, recovery_reason = _restart_recovery_state(run)
+                recovery_status, recovery_reason, recovery_effects = _restart_recovery_plan(run)
             expected_revision = _revision(run)
             expected_fence = int(run.fencing_token or 0)
             conditions = [
@@ -8411,7 +8579,14 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                 WorkflowRunState.revision == expected_revision,
                 WorkflowRunState.fencing_token == expected_fence,
             ]
-            _append_goal_fence_condition(conditions, run)
+            goal_conditions: list[Any] = [true()]
+            _append_goal_fence_condition(goal_conditions, run)
+            if goal_may_have_changed:
+                later_goal: list[Any] = []
+                _append_stale_goal_revision_condition(later_goal, run, observed_at=observed_at)
+                conditions.append(or_(and_(*goal_conditions), and_(*later_goal)))
+            else:
+                conditions.extend(goal_conditions)
             updated = await db.execute(
                 update(WorkflowRunState)
                 .execution_options(synchronize_session=False)
@@ -8426,6 +8601,8 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
                     updated_at=observed_at,
                     heartbeat_at=observed_at,
                     finished_at=(observed_at if recovery_status == "failed" else None),
+                    **({"effect_receipts_json": _canonical(_job_effect_ledger(run, recovery_effects))}
+                       if recovery_effects is not None else {}),
                 )
             )
             if not _rowcount_is_one(updated):

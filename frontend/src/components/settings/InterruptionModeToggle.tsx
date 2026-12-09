@@ -12,6 +12,7 @@ const MODES: { value: Mode; label: string; desc: string }[] = [
 
 export function InterruptionModeToggle() {
   const [mode, setMode] = useState<Mode>("balanced");
+  const [reason, setReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -19,6 +20,7 @@ export function InterruptionModeToggle() {
       .then((r) => r.ok ? r.json() : null)
       .then((data) => {
         if (data?.mode) setMode(data.mode);
+        setReason(data?.reason ?? null);
       })
       .catch(() => {});
   }, []);
@@ -32,7 +34,10 @@ export function InterruptionModeToggle() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: m }),
       });
-      if (res.ok) setMode(m);
+      if (res.ok) {
+        setMode(m);
+        setReason(null);
+      }
     } catch {
       // ignore
     } finally {
@@ -65,6 +70,7 @@ export function InterruptionModeToggle() {
           );
         })}
       </div>
+      {reason && <p role="status" className="text-[10px] mt-1 text-retro-text">{reason}</p>}
     </div>
   );
 }

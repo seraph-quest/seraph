@@ -64,7 +64,11 @@ function OwnedMethodReview({ task, proposalId, owned, attemptId, sourceRefs, ini
   const generation = useRef(0);
   const reusable = data?.new_method?.schema_version === "ProcedurePlan.v3";
   const current = data?.active_binding?.proposal_id === proposalId && data?.active_binding?.version === data?.version;
-  useEffect(() => { ++generation.current; setData(null); setReason(""); setBusy(false); setError(null); setNotice(null); return () => { ++generation.current; }; }, [task.task_id, task.task_revision, task.owner_session_id, proposalId, owned]);
+  // TaskMethodReview keys this component on the task, owner, proposal and
+  // ownership, so a change remounts it with fresh state; unmount fences work
+  // in flight. No mount-time reset: it ran after a click made before passive
+  // effects flushed and discarded that inspection (#1246).
+  useEffect(() => () => { ++generation.current; }, []);
   useEffect(() => {
     if (initialPreview === undefined) return;
     try { setData(preview(initialPreview, task, proposalId, attemptId, sourceRefs)); }

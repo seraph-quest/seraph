@@ -39,7 +39,10 @@ OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.
                      "seraph.sandbox.v1",  # #1329 capability seam
                      "seraph.repository.v1",  # #1328 capability seam
                      "seraph.external-adapters.v1",  # #1331 capability seam, operator-only too
-                     "seraph.mail.v1"]  # #1333 capability seam, operator-only too
+                     "seraph.mail.v1",  # #1333 capability seam, operator-only too
+                     "seraph.calendar.v1",  # #1334 capability seam, operator-only too
+                     "seraph.github.v1",  # #1335 capability seam, operator-only too
+                     "seraph.connectors.v1"]  # #1309 capability seam, operator-only too
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 
@@ -272,6 +275,28 @@ async def test_transitions_enforce_prerequisites_and_dependents(accounting_db, r
         await transition_domain(dependent, "legacy", host=host, actor="operator:test")
         rolled = await transition_domain(AGENT_LOOP_DOMAIN, "legacy", host=host, actor="operator:test")
         assert rolled["owner_kind"] == "legacy"
+
+
+async def test_a_domain_the_profile_drops_moves_only_to_legacy(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """#1210: under ``headless`` the child has no settings plugin, so it could never prove a boot."""
+    from src.runtime_plugins import profiles
+    domain, jobs = "seraph.settings.v1", DurableJobRepository()
+    async with research_host(jobs) as host:
+        owned = await transition_domain(domain, "cordis", host=host, actor="operator:test")
+        assert (owned["owner_kind"], owned["state"]) == ("cordis", "ready")
+    headless = profiles.ComposedProfile(profiles.PROFILES["headless"], "explicit", (), False)
+    monkeypatch.setattr(profiles, "_booted", headless)
+    async with research_host(jobs) as host:
+        assert domain not in {plugin["id"] for plugin in host._plugins}
+        # A boot leaves the row it already has alone.
+        assert domain not in _by_domain(await run_boot_cutover(host))
+        with pytest.raises(CompositionBindingError) as refused:
+            await transition_domain(domain, "cordis", host=host, actor="operator:test")
+        assert refused.value.reason_code == "composition_bundle_not_selected"
+        rolled = await transition_domain(domain, "legacy", host=host, actor="operator:test", expected_epoch=owned["epoch"])
+        assert (rolled["prior"]["state"], rolled["owner_kind"]) == ("ready", "legacy")
+        # A domain the profile keeps still moves.
+        await transition_domain("seraph.channels.v1", "cordis", host=host, actor="operator:test")
 
 
 async def test_boot_refreshes_a_stale_cordis_digest_and_status_names_the_drift(accounting_db, real_auth, tmp_path):  # noqa: F811

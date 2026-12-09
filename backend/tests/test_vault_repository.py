@@ -1,5 +1,6 @@
 """Tests for VaultRepository (src/vault/repository.py)."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -167,6 +168,48 @@ class TestListSecretValues:
             for event in events
         )
 
+    async def test_audit_inside_the_callers_write_is_deferred_not_waited_out_or_lost(
+        self, async_db, repo, monkeypatch,
+    ):
+        """A Board write redacts through the vault while it holds SQLite's writer
+        lock. The vault's audit event must not wait on that lock (the whole busy
+        timeout, and then the event was lost); it is written after the caller's
+        transaction ends.
+        """
+        from sqlalchemy import update
+
+        from src.db.engine import get_session
+        from src.db.models import Secret
+        from src.utils.background import drain_tracked_tasks
+
+        await repo.store("api_key", "sk-123456")
+        caller = asyncio.current_task()
+        caller_holds_lock = False
+        attempts = []
+        original_log_event = audit_repository.log_event
+
+        async def watched_log_event(**kwargs):
+            if (kwargs.get("details") or {}).get("operation") == "list_secret_values":
+                # (made by the caller's own task, made while the caller still
+                # holds the writer lock)
+                attempts.append((asyncio.current_task() is caller, caller_holds_lock))
+            return await original_log_event(**kwargs)
+
+        monkeypatch.setattr(audit_repository, "log_event", watched_log_event)
+        async with get_session() as db:
+            await db.execute(update(Secret).values(description="held by the caller"))
+            caller_holds_lock = True
+            assert await repo.list_secret_values() == [("api_key", "sk-123456")]
+            await db.commit()
+            caller_holds_lock = False
+        await drain_tracked_tasks(timeout_seconds=30)
+
+        events = await audit_repository.list_events(limit=10)
+        persisted = [event["details"]["operation"] for event in events
+                     if event["tool_name"] == "vault:secrets"].count("list_secret_values")
+        assert (attempts, persisted) == ([(False, False)], 1), (
+            "audit attempts as (by the caller's task, under the caller's lock), and events persisted")
+
 
 class TestDelete:
     async def test_success(self, async_db, repo):
@@ -211,3 +254,34 @@ class TestExists:
 
     async def test_nonexistent(self, async_db, repo):
         assert await repo.exists("nope") is False
+
+
+class TestBoundedSnapshotByteLimit:
+    """The 16384 limit counts stored bytes, on the image's SQLite 3.40.1 too."""
+
+    async def _put(self, async_db, encrypted_value):
+        from src.db.models import Secret
+        async with async_db() as db:
+            db.add(Secret(key="audio_key", owner_principal_id="owner-1", encrypted_value=encrypted_value))
+            await db.commit()
+
+    async def test_ascii_value_within_limit_is_returned(self, async_db, repo):
+        await self._put(async_db, "ENC:sk-abc")
+        snapshot = await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1")
+        assert snapshot is not None and snapshot.value == "sk-abc"
+
+    async def test_multibyte_value_at_byte_limit_reaches_decryption(self, async_db, repo):
+        # 8192 two-byte characters: 16384 bytes, inside the limit. It is then
+        # refused as an invalid credential, not as oversized.
+        await self._put(async_db, "é" * 8192)
+        with pytest.raises(ValueError, match="audio_metadata_credential_invalid"):
+            await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1")
+
+    async def test_multibyte_value_over_byte_limit_is_oversized(self, async_db, repo):
+        # 8193 characters is under 16384 characters but 16386 bytes.
+        await self._put(async_db, "é" * 8193)
+        with pytest.raises(ValueError, match="audio_metadata_credential_oversized"):
+            await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1")
+
+    async def test_missing_secret_is_none(self, async_db, repo):
+        assert await repo.bounded_snapshot("audio_key", owner_principal_id="owner-1") is None

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse, urlsplit, urlunsplit
@@ -38,24 +39,44 @@ async def _provider_readiness(app) -> dict | None:
     return None if worker is None else await worker.readiness()
 
 
+def _management_only_loop(status: dict) -> dict:
+    """No agent loop runs in a management-only boot (#1210), whichever owner its row names."""
+    management = management_only_status()
+    if not management["active"]:
+        return status
+    return {**status, "loop": "blocked", "reason": management["reason"], "recovery": management["recovery"]}
+
+
 async def _chat_runtime_or_unavailable() -> dict:
     """Runtime status never fails because the composition inventory is unreadable."""
     try:
-        return await chat_runtime_status(cordis_host)
+        return _management_only_loop(await chat_runtime_status(cordis_host))
     except Exception:
         logging.getLogger(__name__).warning("Chat runtime status unavailable", exc_info=True)
         return {"loop": "blocked", "route": "chat_agent", "owner_epoch": None, "owner_kind": None,
                 "reason": "chat_runtime_status_unavailable", "recovery": "Restart Seraph; the runtime inventory is unreadable."}
 from src.runtime_plugins.guardian_turns import guardian_runtime_status, runtime_domains_status
+from src.runtime_plugins.board_worker_turns import board_worker_runtime_status
+from src.runtime_plugins.management_only import management_only_status
 
 
 async def _guardian_runtime_or_unavailable() -> dict:
     """Runtime status never fails because guardian routing cannot read its owner rows (#1020)."""
     try:
-        return await guardian_runtime_status(cordis_host)
+        return _management_only_loop(await guardian_runtime_status(cordis_host))
     except Exception:
         logging.getLogger(__name__).warning("Guardian runtime status unavailable", exc_info=True)
         return {"loop": "blocked", "owner_epoch": None, "reason": "guardian_runtime_status_unavailable",
+                "recovery": "Restart Seraph; the runtime inventory is unreadable."}
+
+
+async def _board_worker_runtime_or_unavailable() -> dict:
+    """Runtime status never fails because draft routing cannot read its owner rows (#1144)."""
+    try:
+        return _management_only_loop(await board_worker_runtime_status(cordis_host))
+    except Exception:
+        logging.getLogger(__name__).warning("Board worker runtime status unavailable", exc_info=True)
+        return {"loop": "blocked", "owner_epoch": None, "reason": "board_worker_runtime_status_unavailable",
                 "recovery": "Restart Seraph; the runtime inventory is unreadable."}
 
 
@@ -572,7 +593,7 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
 
 
 async def _capability_runtime_or_unavailable() -> dict:
-    """Capability seam activation (#1327, #1330, #1331, #1333); never fails the status read."""
+    """Capability seam activation (#1327, #1330, #1331, #1333, #1334, #1335, #1309); never fails the status read."""
     try:
         from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
@@ -580,6 +601,9 @@ async def _capability_runtime_or_unavailable() -> dict:
         from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
         from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
         from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
+        from src.runtime_plugins.calendar_seam import calendar_seam  # noqa: F401 - registers the seam (#1334)
+        from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam (#1335)
+        from src.runtime_plugins.connectors_seam import connectors_seam  # noqa: F401 - registers the seam (#1309)
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -627,6 +651,85 @@ async def lifespan(app: FastAPI):
         release_profile()
 
 
+def _log_agent_command_host() -> None:
+    """Say once at startup when agent command tools are blocked on this host (#1103, ADR-038).
+
+    Decided without probing: macOS, Windows and containers never provide the
+    process sandbox, so their typed reason is known. A Linux host is probed at
+    its first command and reports its own reason then.
+    """
+    from src.execution.process_isolation import CONTAINER_REMEDY, in_container
+
+    if sys.platform != "linux":
+        logging.getLogger(__name__).warning(
+            "Agent command tools are blocked on this host (process_isolation_unavailable:platform_unsupported): "
+            "they need the Linux bubblewrap sandbox")
+    elif in_container():
+        logging.getLogger(__name__).warning(
+            "Agent command tools are blocked in this container (process_isolation_unavailable:container_unsupported): "
+            "%s", CONTAINER_REMEDY)
+
+
+async def _stop_agent_processes() -> None:
+    """Stop and reap every sandboxed agent command before the owner lease is released (#1103).
+
+    New launches are refused first, launches already past the fence are
+    awaited until registered, then every child is stopped. Sandboxes also
+    die with this process (``--die-with-parent``), so none outlives the
+    backend; this step makes that happen while the lease is still held, so a
+    maintenance command can never observe a live command's writes.
+    """
+    module = sys.modules.get("src.tools.process_tools")
+    if module is None:
+        return  # no command was ever started by this process
+
+    def stop_all() -> None:
+        manager = module.process_runtime_manager
+        with manager.launches_blocked():
+            receipt = manager.stop_all_processes()
+        if receipt["unknown"] or receipt["failed"] or receipt["conflict"]:
+            logging.getLogger(__name__).warning("Agent commands not proven stopped at shutdown: %s", receipt)
+
+    try:
+        await asyncio.to_thread(stop_all)
+    except Exception:
+        logging.getLogger(__name__).exception("Agent command shutdown cleanup failed")
+
+
+async def _create_workspace_defaults() -> None:
+    """Create what every workspace has, also in a management-only start (#1138).
+
+    A backup requires these paths, so that an empty or wrong directory is never
+    archived as a workspace.
+    """
+    import shutil
+
+    defaults = os.path.join(os.path.dirname(__file__), "defaults")
+    for name in ("mcp-servers", "stdio-proxies"):
+        target = os.path.join(settings.workspace_dir, f"{name}.json")
+        source = os.path.join(defaults, f"{name}.default.json")
+        if not os.path.exists(target) and os.path.isfile(source):
+            os.makedirs(settings.workspace_dir, exist_ok=True)
+            shutil.copy2(source, target)
+    for name in ("artifacts", "extensions", "skills", "runbooks", "workflows"):
+        os.makedirs(os.path.join(settings.workspace_dir, name), exist_ok=True)
+    if settings.deployment_environment.strip().lower() not in {"prod", "production"}:
+        return
+    try:
+        from sqlalchemy import select
+        from src.db.engine import get_session
+        from src.db.models import Secret
+        from src.vault.crypto import ensure_vault_key
+
+        async with get_session() as db:
+            has_secrets = (await db.execute(select(Secret.id).limit(1))).first() is not None
+        # With stored secrets a missing key is lost, not new: backup and the vault report it.
+        if not has_secrets:
+            ensure_vault_key()
+    except Exception:
+        logging.getLogger(__name__).warning("The vault key could not be created at startup", exc_info=True)
+
+
 @asynccontextmanager
 async def _provider_worker_lifespan(app: FastAPI):
     # Python hosts the mandatory providers (#1024): the worker takes the
@@ -634,10 +737,16 @@ async def _provider_worker_lifespan(app: FastAPI):
     # /app/data bind, and the same lock inode is held for the whole backend
     # lifetime so host backup/restore cannot observe or replace a live
     # generation), then activates state, authority, audit and tasks or aborts.
+    from src.runtime_plugins.managed_serving import managed_listener
+    from src.runtime_plugins.management_only import management_only_cause
     from src.runtime_plugins.worker import ProviderWorker, attach
 
-    worker = attach(ProviderWorker(
-        hold_workspace_lock=settings.deployment_environment.strip().lower() in {"prod", "production"}))
+    _log_agent_command_host()
+    # #1210: without the reviewed Cordis runtime the launcher asks for the management-only boot.
+    cause = management_only_cause()
+    # #1210: a backend a managed launcher started owns its workspace in every deployment environment.
+    worker = attach(ProviderWorker(hold_workspace_lock=managed_listener() is not None or cause is not None
+                                   or settings.deployment_environment.strip().lower() in {"prod", "production"}))
     app.state.provider_worker = worker
     shutdown_error: Exception | None = None
     try:
@@ -649,7 +758,12 @@ async def _provider_worker_lifespan(app: FastAPI):
     # disposes the engine and disconnects MCP.
     try:
         await worker.activate()
-        async with _lifespan_services(app):
+        await _create_workspace_defaults()
+        if cause is None:
+            services = _lifespan_services(app)
+        else:
+            services = _management_only_services(cause)
+        async with services:
             try:
                 yield
             finally:
@@ -659,6 +773,9 @@ async def _provider_worker_lifespan(app: FastAPI):
                 worker.begin_shutdown()
     finally:
         try:
+            # #1103: sandboxed agent commands stop first, long before the
+            # workspace owner lease is released below.
+            await _stop_agent_processes()
             mcp_manager.disconnect_all()
         finally:
             try:
@@ -714,6 +831,82 @@ async def _reconcile_operator_auth_mode() -> None:
         )
     except Exception:
         logging.getLogger(__name__).warning("operator auth mode audit could not be recorded", exc_info=True)
+
+
+@asynccontextmanager
+async def _management_only_services(cause: str):
+    """The services of a management-only boot (#1210, #1026 D3): management, settings and retention.
+
+    Nothing of ``_lifespan_services`` starts: no agent service, scheduler or
+    dispatch lifecycle, capability seam, adapter or Cordis child. Every seam and
+    the adapter gate stay closed for the whole boot.
+    """
+    from src.runtime_plugins.adapters import adapter_gate
+    from src.runtime_plugins.browser_seam import browser_seam
+    from src.runtime_plugins.calendar_seam import calendar_seam
+    from src.runtime_plugins.connectors_seam import connectors_seam
+    from src.runtime_plugins.documents import documents_seam
+    from src.runtime_plugins.external_adapters import external_adapters_seam
+    from src.runtime_plugins.github_seam import github_seam
+    from src.runtime_plugins.interfaces import interface_gate
+    from src.runtime_plugins.lifecycle import runtime_lifecycle
+    from src.runtime_plugins.mail_seam import mail_seam
+    from src.runtime_plugins.management_only import management_only_reason, management_only_recovery
+    from src.runtime_plugins.profiles import booted_profile, record_env_base_layer
+    from src.runtime_plugins.repository_seam import repository_seam
+    from src.runtime_plugins.sandbox_seam import sandbox_seam
+
+    reason = management_only_reason(cause)
+    seams = (browser_seam, documents_seam, sandbox_seam, repository_seam, external_adapters_seam, mail_seam,
+             calendar_seam, github_seam, connectors_seam)
+    adapter_gate.begin(declined=reason)
+    for seam in seams:
+        seam.begin(reason)
+    cordis_host.decline(cause)
+    runtime_lifecycle.decline(reason)
+    logging.getLogger(__name__).error("%s", management_only_recovery(reason))
+    try:
+        await _reconcile_operator_auth_mode()
+        await record_env_base_layer()
+        ensure_soul_exists()
+        from src.observer.manager import context_manager
+        try:
+            # The settings routes show and change the operator's persisted modes, never the defaults.
+            from src.api.profile import get_or_create_profile
+            profile = await get_or_create_profile()
+            context_manager.use_saved_modes(profile)
+        except Exception:
+            # Nothing saved is not a failure: that read creates a row with the defaults.
+            context_manager.use_strictest_modes()
+            logging.getLogger(__name__).warning(
+                "Failed to load persisted settings; using the strictest modes until they can be read", exc_info=True)
+        try:
+            # The startup retention pass (#1092) runs here as in a full boot.
+            from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
+            await purge_cordis_mail_results()
+        except Exception:
+            logging.getLogger(__name__).warning("Cordis mail result purge deferred at startup", exc_info=True)
+        try:
+            # Stored reads of disconnected accounts go here as in a full boot: that never depends on Node.
+            from src.integrations.disconnected_reads import remove_stored_reads
+            remaining_reads = await remove_stored_reads()
+            if remaining_reads:
+                logging.getLogger(__name__).warning("%d stored read(s) of disconnected accounts could not be deleted", remaining_reads)
+        except Exception:
+            logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
+        init_scheduler(retention_only=True)
+        booted = booted_profile()
+        await interface_gate.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
+                                    management_only=cause)
+        yield
+    finally:
+        interface_gate.detach()
+        shutdown_scheduler()
+        adapter_gate.detach()
+        runtime_lifecycle.decline(None)
+        cordis_host.decline(None)
+        for seam in seams:
+            await seam.detach()
 
 
 @asynccontextmanager
@@ -773,8 +966,8 @@ async def _lifespan_services(app: FastAPI):
         # is fail-closed and operator-visible; a failed recovery is not hidden as
         # a healthy startup.
         try:
-            # Retention for Cordis-originated Gmail reads (#1092): revoked, expired or
-            # TTL-elapsed encrypted owner artifacts are deleted at startup as well.
+            # Retention for Cordis-originated Gmail reads (#1092): encrypted owner
+            # artifacts of a revoked consent or an ended login are deleted at startup as well.
             from src.runtime_plugins.bound_adapters import purge_cordis_mail_results
 
             await purge_cordis_mail_results()
@@ -793,6 +986,17 @@ async def _lifespan_services(app: FastAPI):
             logging.getLogger(__name__).exception(
                 "Durable job restart recovery failed; stale work remains operator-visible"
             )
+        try:
+            # Reads of a disconnected Google account: left by a crash, by a failed
+            # deletion, or by a Disconnect from before it removed them. After job recovery, so the
+            # receipts of reads it settled are marked as well.
+            from src.integrations.disconnected_reads import remove_stored_reads
+
+            remaining_reads = await remove_stored_reads()
+            if remaining_reads:
+                logging.getLogger(__name__).warning("%d stored read(s) of disconnected accounts could not be deleted", remaining_reads)
+        except Exception:
+            logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
         # Routine installs stage workflow/package bytes outside discoverable roots
         # until their canonical selector transaction commits. Reconcile committed
         # staging, and remove only proven uncommitted staging, before scheduler
@@ -833,56 +1037,44 @@ async def _lifespan_services(app: FastAPI):
                 "Audio documentary cleanup failed; private staging remains charged"
             )
         ensure_soul_exists()
+        # Finish any forgotten memory's pending lance vector purge (#1119)
+        # left by a failed purge or a crash after the forget committed.
+        try:
+            from src.memory.repository import memory_repository
+
+            startup_purge = await memory_repository.purge_pending_derived_vectors()
+            if startup_purge.get("derived_vector_purge") != "covered":
+                logging.getLogger(__name__).warning(
+                    "Forgotten memory vectors are still pending purge: %s",
+                    startup_purge.get("reason_code"),
+                )
+        except Exception:
+            logging.getLogger(__name__).exception("Pending memory vector purge failed at startup")
         init_llm_logging()
         # Load persisted settings before scheduler starts
+        from src.observer.manager import context_manager
         try:
             from src.api.profile import get_or_create_profile
-            from src.observer.manager import context_manager
             profile = await get_or_create_profile()
-            if profile.interruption_mode:
-                context_manager.update_interruption_mode(profile.interruption_mode)
-            if profile.capture_mode:
-                context_manager.update_capture_mode(profile.capture_mode)
-            if profile.tool_policy_mode:
-                context_manager.update_tool_policy_mode(profile.tool_policy_mode)
-            if profile.mcp_policy_mode:
-                context_manager.update_mcp_policy_mode(profile.mcp_policy_mode)
-            if profile.approval_mode:
-                context_manager.update_approval_mode(profile.approval_mode)
+            context_manager.use_saved_modes(profile)
         except Exception:
-            logging.getLogger(__name__).warning("Failed to load persisted settings", exc_info=True)
-        defaults_dir = os.path.join(os.path.dirname(__file__), "defaults")
+            # Nothing saved is not a failure: that read creates a row with the defaults.
+            context_manager.use_strictest_modes()
+            logging.getLogger(__name__).warning(
+                "Failed to load persisted settings; using the strictest modes until they can be read", exc_info=True)
         mcp_config = os.path.join(settings.workspace_dir, "mcp-servers.json")
-        if not os.path.exists(mcp_config):
-            default_config = os.path.join(defaults_dir, "mcp-servers.default.json")
-            if os.path.isfile(default_config):
-                import shutil
-                os.makedirs(os.path.dirname(mcp_config), exist_ok=True)
-                shutil.copy2(default_config, mcp_config)
-        stdio_proxy_config = os.path.join(settings.workspace_dir, "stdio-proxies.json")
-        if not os.path.exists(stdio_proxy_config):
-            default_proxy_config = os.path.join(defaults_dir, "stdio-proxies.default.json")
-            if os.path.isfile(default_proxy_config):
-                import shutil
-                os.makedirs(os.path.dirname(stdio_proxy_config), exist_ok=True)
-                shutil.copy2(default_proxy_config, stdio_proxy_config)
         # #1331: the MCP external-adapter seam is closed from here until it attaches
         # below, so loading the config defers every connection (no contact, no audit
         # noise); the seam connects them once it serves.
         from src.runtime_plugins.external_adapters import external_adapters_seam
         external_adapters_seam.begin()
         mcp_manager.load_config(mcp_config)
-        extensions_dir = os.path.join(settings.workspace_dir, "extensions")
-        os.makedirs(extensions_dir, exist_ok=True)
         manifest_roots = default_manifest_roots_for_workspace(settings.workspace_dir)
         skills_dir = os.path.join(settings.workspace_dir, "skills")
-        os.makedirs(skills_dir, exist_ok=True)
         skill_manager.init(skills_dir, manifest_roots=manifest_roots)
         runbooks_dir = os.path.join(settings.workspace_dir, "runbooks")
-        os.makedirs(runbooks_dir, exist_ok=True)
         runbook_manager.init(runbooks_dir, manifest_roots=manifest_roots)
         workflows_dir = os.path.join(settings.workspace_dir, "workflows")
-        os.makedirs(workflows_dir, exist_ok=True)
         workflow_manager.init(workflows_dir, manifest_roots=manifest_roots)
         starter_pack_manager.init(
             os.path.join(settings.workspace_dir, "starter-packs.json"),
@@ -901,11 +1093,6 @@ async def _lifespan_services(app: FastAPI):
         with current_task_service():
             from src.guardian.goal_discovery import current_goal_discovery
             async with current_goal_discovery():
-                try:
-                    from src.observer.manager import context_manager
-                    await context_manager.refresh()
-                except Exception:
-                    logging.getLogger(__name__).warning("Initial context refresh failed", exc_info=True)
                 # #1327: the browser runtime is the seraph.browser.v1 capability seam's
                 # provider; the seam activates it below, after the interface domains.
                 from src.runtime_plugins.browser_seam import browser_seam
@@ -923,6 +1110,16 @@ async def _lifespan_services(app: FastAPI):
                 # #1333: the mail seam admits every new Gmail read, reply verification, preview and send.
                 from src.runtime_plugins.mail_seam import mail_seam
                 mail_seam.begin()
+                # #1334: the calendar seam admits every new verification, event read, sync and reschedule.
+                from src.runtime_plugins.calendar_seam import calendar_seam
+                calendar_seam.begin()
+                # #1335: the GitHub seam admits every new gh activity read, GitHub source
+                # read and follow-through issue or comment publication.
+                from src.runtime_plugins.github_seam import github_seam
+                github_seam.begin()
+                # #1309: the connector SDK seam (no provider and no admission yet).
+                from src.runtime_plugins.connectors_seam import connectors_seam
+                connectors_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -966,7 +1163,7 @@ async def _lifespan_services(app: FastAPI):
                     from src.runtime_plugins.lifecycle import runtime_lifecycle
                     from src.runtime_plugins.profiles import scheduler_enabled as profile_scheduler_enabled
                     for status in await runtime_lifecycle.start(cordis_host,
-                                                                scheduler_enabled=profile_scheduler_enabled(settings.scheduler_enabled)):
+                                                                scheduler_enabled=profile_scheduler_enabled()):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime lifecycle %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
@@ -1032,7 +1229,7 @@ async def _lifespan_services(app: FastAPI):
                     except Exception:
                         logging.getLogger(__name__).exception("MCP external-adapter capability seam unavailable")
                     try:
-                        # #1333: the mail seam, last of the capability seams.
+                        # #1333: the mail seam.
                         seam_status = await mail_seam.attach(
                             cordis_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
@@ -1041,6 +1238,45 @@ async def _lifespan_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Mail capability seam unavailable")
+                    try:
+                        # #1334: the calendar seam, after the mail seam.
+                        seam_status = await calendar_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Calendar capability seam unavailable")
+                    try:
+                        # #1335: the GitHub execution seam, last of the capability seams.
+                        seam_status = await github_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("GitHub capability seam unavailable")
+                    try:
+                        # #1309: the connector SDK seam, last of the capability seams.
+                        seam_status = await connectors_seam.attach(
+                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        if seam_status.get("state") != "active":
+                            logging.getLogger(__name__).warning(
+                                "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
+                                seam_status.get("reason"))
+                    except Exception:
+                        logging.getLogger(__name__).exception("Connectors capability seam unavailable")
+                    # #1360: the initial observer context refresh runs once the adapter gate and
+                    # every capability seam have attached, so seraph.observer.v1 (and, for the
+                    # calendar context source, seraph.calendar.v1) decide it; it is never
+                    # refused by a boot window. A blocked domain records its visible block.
+                    try:
+                        from src.observer.manager import context_manager
+                        await context_manager.refresh()
+                    except Exception:
+                        logging.getLogger(__name__).warning("Initial context refresh failed", exc_info=True)
                     yield
                 finally:
                     from src.runtime_plugins.interfaces import interface_gate
@@ -1077,9 +1313,24 @@ async def _lifespan_services(app: FastAPI):
         try:
             await external_adapters_seam.detach()
         finally:
-            # #1333: the mail seam is detached last of the capability seams.
+            # #1333: the mail seam.
             from src.runtime_plugins.mail_seam import mail_seam
-            await mail_seam.detach()
+            try:
+                await mail_seam.detach()
+            finally:
+                # #1334: the calendar seam.
+                from src.runtime_plugins.calendar_seam import calendar_seam
+                try:
+                    await calendar_seam.detach()
+                finally:
+                    # #1335: the GitHub seam; it closes new admission only.
+                    from src.runtime_plugins.github_seam import github_seam
+                    try:
+                        await github_seam.detach()
+                    finally:
+                        # #1309: the connector SDK seam, attached last, is detached last.
+                        from src.runtime_plugins.connectors_seam import connectors_seam
+                        await connectors_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection
@@ -1110,9 +1361,13 @@ async def _lifespan_services(app: FastAPI):
 
 def create_app() -> FastAPI:
     validate_auth_configuration()
+    # Production serves no API schema or docs pages: they need no sign-in (#1138).
+    production = settings.deployment_environment.strip().lower() in {"prod", "production"}
+    schema_routes = {"docs_url": None, "redoc_url": None, "openapi_url": None} if production else {}
     app = FastAPI(
+        **schema_routes,
         title="Seraph AI Assistant",
-        version="2026.12.1",
+        version="2026.12.2",
         debug=settings.debug,
         lifespan=lifespan,
     )
@@ -1163,6 +1418,7 @@ def create_app() -> FastAPI:
     from src.runtime_plugins.repository_seam import repository_seam as _repository_seam  # noqa: F401 - #1328
     from src.runtime_plugins.external_adapters import external_adapters_seam as _mcp_seam  # noqa: F401 - registers
     from src.runtime_plugins.mail_seam import mail_seam as _mail_seam  # noqa: F401 - registers the seam (#1333)
+    from src.runtime_plugins.calendar_seam import calendar_seam as _calendar_seam  # noqa: F401 - registers (#1334)
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware
@@ -1190,6 +1446,11 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Continuation-Cursor"],
     )
+    # Native host production (#1138): outermost, so the built cockpit loads
+    # with no login and while the HTTP interface domain is blocked, and an
+    # /api or /ws request that bypassed the HTTPS ingress is refused first.
+    from src.native_host import install_native_host
+    install_native_host(app, host_mode=settings.seraph_host_mode, frontend_dist=settings.seraph_frontend_dist)
 
     @app.get("/health")
     async def health():
@@ -1248,16 +1509,20 @@ def create_app() -> FastAPI:
             "chat_runtime": await _chat_runtime_or_unavailable(),
             # Scheduled guardian work and every runtime domain owner (#1020).
             "guardian_runtime": await _guardian_runtime_or_unavailable(),
+            # Which path the WorkBoard mail and meeting drafts take (#1144).
+            "board_worker_runtime": await _board_worker_runtime_or_unavailable(),
             "runtime_domains": await _runtime_domains_or_unavailable(),
             # Which owner runs scheduled work and WorkBoard dispatch, and why not (#1025).
             "scheduler_runtime": await _lifecycle_runtime_or_unavailable("seraph.scheduler.v1"),
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),
+            # Whether this boot runs only management and settings, and the fix (#1210).
+            "management_only": management_only_status(),
             # Which interface domains serve their routes, and why not (#1208).
             "interface_runtime": await _interface_runtime_or_unavailable(),
             # Which optional observer and channel adapters run, and the fix when not (#1209).
             "adapter_runtime": await _adapter_runtime_or_unavailable(),
             # Which capability seams (browser #1327, documents #1330, sandbox #1329, repository #1328,
-            # MCP #1331, mail #1333) may run, and why not.
+            # MCP #1331, mail #1333, calendar #1334, GitHub #1335) may run, and why not.
             "capability_runtime": await _capability_runtime_or_unavailable(),
             # Bundles, owners, epochs, provider digests and pins as booted (ADR-036, #1198).
             "composition": await _composition_dump_or_unavailable(),

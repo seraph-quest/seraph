@@ -72,7 +72,8 @@ from src.vault.redaction import redact_secrets_in_text
 from src.vlm_runtime import direct_local_chat_route_error
 from src.runtime_plugins.cutover import legacy_turns
 from src.runtime_plugins.agent_turns import (AGENT_LOOP_DOMAIN, CordisTurn, TurnBlocked, enter_chat_route,
-                                             chat_runtime_unavailable_message, turn_blocked_message,
+                                             chat_runtime_unavailable_message, replayed_ingress_is_duplicate,
+                                             turn_blocked_message,
                                              turn_failure_reason)
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.llm_runtime import (
@@ -693,13 +694,19 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
     # disconnect, ingress logging) closes the Cordis turn visibly instead of leaving it running.
     try:
         try:
-            _ingress_message, duplicate = await session_manager.reserve_ingress_message(
-                session.id,
-                request.message,
-                message_id=ingress.message_id,
-                metadata_json=chat_ingress_metadata(ingress),
-                attachment_refs=request.attachments,
-            )
+            if chat_loop == "cordis" and cordis_turn is None:
+                # Another request owns this message's turn; only that one reserves the row (#1137).
+                duplicate = await replayed_ingress_is_duplicate(
+                    operator=operator, conversation_session_id=session.id, message_id=ingress.message_id,
+                    metadata_json=chat_ingress_metadata(ingress))
+            else:
+                _ingress_message, duplicate = await session_manager.reserve_ingress_message(
+                    session.id,
+                    request.message,
+                    message_id=ingress.message_id,
+                    metadata_json=chat_ingress_metadata(ingress),
+                    attachment_refs=request.attachments,
+                )
         except MessageIngressConflictError as exc:
             await cordis_blocked("chat_message_identity_conflict")
             await log_chat_ingress_event(
@@ -730,15 +737,17 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     message="This message was already accepted for this session.",
                 ),
             )
+        if chat_loop == "cordis" and cordis_turn is None:
+            # The turn exists but its user row does not (an interrupted earlier attempt).
+            raise HTTPException(status_code=409, detail={"code": "agent_turn_replayed",
+                                                         "message": turn_blocked_message("agent_turn_replayed")})
         await log_chat_ingress_event(
             session_id=session.id,
             envelope=ingress,
             status="accepted",
         )
-        if chat_loop == "cordis" and cordis_turn is None:
-            # The turn exists but its user row did not (an interrupted earlier attempt).
-            raise HTTPException(status_code=409, detail={"code": "agent_turn_replayed",
-                                                         "message": turn_blocked_message("agent_turn_replayed")})
+        from src.observer.manager import context_manager
+        context_manager.update_last_interaction()
 
         async def settle_cordis(content: str, message_id: str, metadata_json: str | None, *, outcome="succeeded",
                                 reason=None, direct=False) -> None:

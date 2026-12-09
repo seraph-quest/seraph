@@ -11,9 +11,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_FILE = REPO_ROOT / ".env.dev"
 # Names the dotenv file this process loads. Unset keeps the historical
 # default (``REPO_ROOT/.env.dev``); an empty value loads no file; any other
-# value is the path to load. Neither ``manage.sh`` nor the compose files set
-# it, so the managed and container launchers are unchanged. The test suite
-# sets it empty so an operator's live configuration never enters a test.
+# value is the path to load. The compose files and the dev launcher do not set
+# it; the native production host (``manage.sh -e prod host``, #1138) sets it
+# empty so a checkout's ``.env.dev`` never reaches a production backend. The
+# test suite sets it empty so an operator's live configuration never enters a
+# test.
 SETTINGS_ENV_FILE_ENV = "SERAPH_SETTINGS_ENV_FILE"
 
 
@@ -143,6 +145,18 @@ class Settings(BaseSettings):
     # it beside its ``--host`` argument; local no-login mode refuses to start
     # unless it names a loopback address.
     backend_bind_host: str = ""
+    # Native host production (#1138): ``manage.sh -e prod host`` sets
+    # ``native``. The backend then refuses /api and /ws requests that did not
+    # arrive through the loopback HTTPS ingress (``https_ingress_required``).
+    seraph_host_mode: str = ""
+    # Management-only boot (#1210): the managed launcher sets the typed reason
+    # when the reviewed Cordis runtime is missing (for example ``node_missing``).
+    # Only status, sign-in, settings, the vault and repair then run. It can only
+    # restrict a boot; empty boots the full composition.
+    seraph_management_only: str = ""
+    # Built cockpit (``frontend/dist``) the backend serves at ``/`` when set;
+    # the native host launcher sets it. Empty serves no frontend.
+    seraph_frontend_dist: str = ""
 
     # Phase 1 — Soul & Memory
     soul_file: str = "soul.md"
@@ -183,6 +197,10 @@ class Settings(BaseSettings):
     orchestrator_max_steps: int = 8          # max delegation steps for orchestrator
 
     # Phase 3 — Scheduler & Proactivity
+    # SCHEDULER_ENABLED is retired (#1337): the seraph.scheduler.v1#enabled
+    # patch row selects the scheduler. The field stays only so boot can see a
+    # stale value and ignore (default) or refuse (non-default) it; nothing
+    # else reads it.
     scheduler_enabled: bool = True
     # ADR-035 amendment #1178: background, informational re-read of NEAR's
     # public catalog for enabled NEAR TEE slots (never blocks dispatch).

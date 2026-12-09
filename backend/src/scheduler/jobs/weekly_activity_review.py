@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
-from datetime import date, timedelta
-from time import perf_counter
+from datetime import timedelta
+from src.utils.clock import get_clock
 
 from config.settings import settings
 from src.audit.runtime import log_scheduler_job_event
@@ -61,13 +61,13 @@ Be concise. No preamble. Just the review text."""
 
 async def run_weekly_activity_review() -> None:
     """Generate and send the weekly activity review to connected clients."""
-    started_at = perf_counter()
+    started_at = get_clock().perf_counter()
     try:
         from src.observer.screen_repository import screen_observation_repo
         from src.memory.soul import read_soul
 
         # Calculate the Monday of the current week
-        today = date.today()
+        today = get_clock().now().date()
         week_start = today - timedelta(days=today.weekday())
 
         summary = await screen_observation_repo.get_weekly_summary(week_start)
@@ -78,7 +78,7 @@ async def run_weekly_activity_review() -> None:
                 job_name="weekly_activity_review",
                 outcome="skipped",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "reason": "no_observations",
                 },
             )
@@ -134,7 +134,7 @@ async def run_weekly_activity_review() -> None:
                 job_name="weekly_activity_review",
                 outcome="timed_out",
                 details={
-                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                     "timeout_seconds": settings.agent_briefing_timeout,
                 },
             )
@@ -161,7 +161,7 @@ async def run_weekly_activity_review() -> None:
             job_name="weekly_activity_review",
             outcome="succeeded",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "delivery": _delivery_value(result),
                 "policy_action": _policy_action_value(result),
                 "total_observations": summary.get("total_observations", 0),
@@ -176,7 +176,7 @@ async def run_weekly_activity_review() -> None:
             job_name="weekly_activity_review",
             outcome="failed",
             details={
-                "duration_ms": int((perf_counter() - started_at) * 1000),
+                "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
                 "error": str(exc),
             },
         )

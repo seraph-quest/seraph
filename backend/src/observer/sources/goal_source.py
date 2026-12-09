@@ -5,15 +5,37 @@ from collections import defaultdict
 
 from src.audit.runtime import log_integration_event
 from src.approval.runtime import get_current_trust_principal
+from src.observer.context import SOURCE_LEFT_OUT
 from src.security.trust_contract import PrincipalType
 
 logger = logging.getLogger(__name__)
 
-_REGISTERED_SERVICE_IDENTITIES = frozenset({"service:strategist"})
+STRATEGIST_SERVICE_ID = "service:strategist"
+# The principal ``scheduler.engine._async_job_wrapper`` binds for the ``strategist_tick`` job only.
+_STRATEGIST_PRINCIPAL_ID = "service:scheduler:strategist_tick"
 
 
 def _normalized(value: object) -> str | None:
     return str(value or "").strip() or None
+
+
+def is_scheduled_strategist(service_id: str) -> bool:
+    """Whether the strategist's service scope is asked for by the strategist job itself.
+
+    ``service_id`` only names the scope; the bound principal proves the caller.
+
+    This scope reads the goals of every login, and strategist messages may mention any of them.
+    That is intended because Seraph has one operator. Revisit this check if that ever changes.
+    """
+    principal = get_current_trust_principal()
+    return (
+        service_id == STRATEGIST_SERVICE_ID
+        and principal is not None
+        and principal.authenticated
+        and not principal.revoked
+        and principal.principal_type == PrincipalType.SERVICE
+        and principal.principal_id == _STRATEGIST_PRINCIPAL_ID
+    )
 
 
 def _resolve_scope(
@@ -22,7 +44,7 @@ def _resolve_scope(
     owner_session_id: str | None,
     service_id: str | None,
 ) -> tuple[str, str | None, str | None, str | None] | None:
-    """Resolve a trusted owner scope or an explicitly registered service scope."""
+    """Resolve the requested owner scope or registered service scope; ``None`` if it is refused."""
     owner = _normalized(owner_principal_id)
     session = _normalized(owner_session_id)
     service = _normalized(service_id)
@@ -49,33 +71,7 @@ def _resolve_scope(
             return None
         return "owner", owner, session, None
 
-    if service is None and principal is not None:
-        if (
-            principal.authenticated
-            and not principal.revoked
-            and principal_type is PrincipalType.OPERATOR
-        ):
-            principal_owner = _normalized(principal.principal_id)
-            principal_session = _normalized(principal.operator_session_id)
-            if principal_owner and principal_session:
-                return "owner", principal_owner, principal_session, None
-        if (
-            principal.authenticated
-            and not principal.revoked
-            and principal_type is PrincipalType.SERVICE
-            and _normalized(principal.principal_id) in _REGISTERED_SERVICE_IDENTITIES
-        ):
-            service = _normalized(principal.principal_id)
-
-    if service in _REGISTERED_SERVICE_IDENTITIES and principal is not None:
-        if (
-            not principal.authenticated
-            or principal.revoked
-            or principal_type is not PrincipalType.SERVICE
-            or _normalized(principal.principal_id) != service
-        ):
-            return None
-    if service in _REGISTERED_SERVICE_IDENTITIES:
+    if service is not None and is_scheduled_strategist(service):
         return "service", None, None, service
     return None
 
@@ -86,7 +82,11 @@ async def gather_goals(
     owner_session_id: str | None = None,
     service_id: str | None = None,
 ) -> dict:
-    """Return active goals only inside an authenticated or registered scope."""
+    """Return active goals only inside an authenticated or registered scope.
+
+    ``observer_source_status`` is ``left_out`` when no scope was asked for
+    (expected, #1361) and ``degraded`` when a scope was refused or the read failed.
+    """
     try:
         from src.goals.repository import goal_repository
 
@@ -95,6 +95,15 @@ async def gather_goals(
             owner_session_id=owner_session_id,
             service_id=service_id,
         )
+        if not any(map(_normalized, (owner_principal_id, owner_session_id, service_id))):
+            # The result goes into the shared snapshot, so it never holds goals, whoever is signed in.
+            await log_integration_event(
+                integration_type="observer_source",
+                name="goals",
+                outcome="skipped",
+                details={"goal_count": 0, "reason": "no_goal_scope_requested"},
+            )
+            return {"active_goals_summary": "", "observer_source_status": SOURCE_LEFT_OUT}
         if scope is None:
             await log_integration_event(
                 integration_type="observer_source",
@@ -120,8 +129,8 @@ async def gather_goals(
             )
         else:
             # This is deliberately the only global read path. It is available
-            # only to the fixed service identity above, never to an anonymous
-            # or arbitrary service context.
+            # only to the scheduled strategist, never to an anonymous or
+            # arbitrary service context.
             goals = await goal_repository.list_goals(status="active")
 
         if not goals:
@@ -168,4 +177,8 @@ async def gather_goals(
             details={"error": str(exc)},
         )
         logger.exception("Goal source failed")
-        return {"active_goals_summary": ""}
+        return {
+            "active_goals_summary": "",
+            "observer_source_status": "degraded",
+            "observer_source_reason": "goal_read_failed",
+        }

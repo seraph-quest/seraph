@@ -445,7 +445,10 @@ export function deriveConnectionItem(status: ConnectionStatus): ShellStatusItem 
   };
 }
 
-export function derivePolicyItem(tools: string, mcp: string, approvals: string): ShellStatusItem {
+/** `strictReason`: the backend could not read the saved modes and uses the strictest ones for now. */
+export function derivePolicyItem(
+  tools: string, mcp: string, approvals: string, strictReason: string | null = null,
+): ShellStatusItem {
   const known = tools !== "unknown" && mcp !== "unknown" && approvals !== "unknown";
   return {
     id: "policy",
@@ -453,8 +456,8 @@ export function derivePolicyItem(tools: string, mcp: string, approvals: string):
     value: known
       ? `Tools ${humanize(tools)} · MCP ${humanize(mcp)} · Approvals ${humanize(approvals)}`
       : "Not reported yet",
-    tone: known ? "ok" : "unknown",
-    reason: known ? null : "Policy modes have not loaded in this session yet.",
+    tone: !known ? "unknown" : strictReason ? "warning" : "ok",
+    reason: known ? strictReason : "Policy modes have not loaded in this session yet.",
     source: "/api/settings/{tool,mcp}-policy-mode · /api/settings/approval-mode",
     action: { kind: "settings", label: "Open Settings → General → Policies", section: "policies" },
   };

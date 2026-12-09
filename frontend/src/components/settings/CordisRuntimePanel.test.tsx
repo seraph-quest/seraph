@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { apiFetch } from "../../lib/api";
-import { normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
+import { normalizeBoardWorkerRuntime, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { CordisRuntimePanel } from "./CordisRuntimePanel";
 vi.mock("../../lib/api", () => ({ apiFetch: vi.fn() }));
 const snapshot = { state: "blocked", reason: "node_unsupported", profile_id: "core.cpu", cordis_version: "4.0.0-rc.10", node_version: "22.11.0", composition_digest: null, package_digest: null, plugins: [{ id: "authority", state: "blocked", reason: "host_unavailable" }], cleanup: { state: "not_started", process_reaped: false, resources_remaining: null, cordis_disposal: "not_started" } };
@@ -19,6 +19,14 @@ it("names the exact operator fix the backend reports for a blocked host", async 
   vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: { ...snapshot, recovery } }));
   render(<CordisRuntimePanel />);
   expect(await screen.findByText(`Fix: ${recovery}`)).toBeInTheDocument();
+});
+it("accepts a fix text up to the shared 600-character bound in every runtime row (#1210)", () => {
+  const chat = { loop: "blocked", route: "chat_agent", owner_epoch: null, owner_kind: null, reason: "management_only_node_missing" };
+  for (const [length, accepted] of [[600, true], [601, false]] as const) {
+    const recovery = "x".repeat(length);
+    expect(normalizeCordisRuntime({ ...snapshot, recovery }) !== null).toBe(accepted);
+    expect(normalizeChatRuntime({ ...chat, recovery }) !== null).toBe(accepted);
+  }
 });
 it("preserves last confirmed state through failed metadata refresh", async () => {
   vi.mocked(apiFetch).mockResolvedValueOnce(response({ cordis_runtime: snapshot })).mockResolvedValueOnce(response({}, 503));
@@ -105,6 +113,21 @@ it("offers the cutover to Cordis from the legacy loop and surfaces a refused cha
   expect(await screen.findByText("Chat loop change refused: composition_not_quiescent")).toBeInTheDocument();
   confirm.mockRestore();
 });
+it("shows where task drafts run and the fix when they are blocked (#1144)", async () => {
+  const ready = { loop: "cordis.board-workers.v1", owner_epoch: 3, reason: null, recovery: null };
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, board_worker_runtime: ready }));
+  // Managed mode (Settings) shows it on mount, without a manual refresh.
+  render(<CordisRuntimePanel managed metadata={snapshot} />);
+  expect(await screen.findByText("Task drafts: Cordis board-workers loop (cordis.board-workers.v1) · owner epoch 3")).toBeInTheDocument();
+  const recovery = "Restart Seraph so boot records the running Cordis build.";
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot,
+    board_worker_runtime: { loop: "blocked", owner_epoch: 3, reason: "board_workers_composition_drift", recovery } }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh Cordis host" }));
+  expect(await screen.findByText("Task drafts blocked · board_workers_composition_drift")).toBeInTheDocument();
+  expect(screen.getByText(`Task draft fix: ${recovery}`)).toBeInTheDocument();
+  expect(normalizeBoardWorkerRuntime({ loop: "cordis.guardian.v1", owner_epoch: 3, reason: null, recovery: null })).toBeNull();
+});
+
 it("shows a blocked guardian loop and every non-ready runtime domain with its fix (#1020)", async () => {
   const recovery = "Start the Cordis runtime (npm ci --prefix runtime/cordis --ignore-scripts, then ./manage.sh local up).";
   const guardian_runtime = { loop: "blocked", owner_epoch: 2, reason: "cordis_host_unavailable", recovery };

@@ -151,17 +151,19 @@ def _startup_next_run(enabled: bool, *, delay_seconds: int = 0) -> datetime | No
     return datetime.now(timezone.utc) + timedelta(seconds=max(delay_seconds, 0)) if enabled else None
 
 
-def init_scheduler() -> AsyncIOScheduler | None:
+def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
     """Create and start the background scheduler with all configured jobs.
 
+    ``retention_only`` (a management-only boot, #1210) registers only the
+    retention jobs, which delete data past its retention whatever runs.
     Returns None if scheduler is disabled via settings.
     """
     global _scheduler, _scheduler_loop
 
     from src.runtime_plugins.profiles import (scheduler_enabled, screenshot_folder_ingest_enabled,
                                               screenshot_observation_digest_enabled)
-    if not scheduler_enabled(settings.scheduler_enabled):
-        logger.info("Scheduler disabled (SCHEDULER_ENABLED=false or seraph.scheduler.v1#enabled patch row)")
+    if not scheduler_enabled():
+        logger.info("Scheduler disabled (seraph.scheduler.v1#enabled patch row)")
         return None
 
     _scheduler = AsyncIOScheduler()
@@ -340,8 +342,8 @@ def init_scheduler() -> AsyncIOScheduler | None:
             "misfire_grace_time": 900,
         },
         {
-            # Bounds how long an edit to an untouched ledger row can go
-            # unnoticed; writers also verify in full when this is stale.
+            # Finds an edit to an untouched ledger row while nothing is
+            # written; ledger writes start the same off-lock pass themselves.
             "func": _async_job_wrapper(run_inference_ledger_verification, loop, job_id="inference_ledger_verification"),
             "trigger": IntervalTrigger(minutes=10),
             "id": "inference_ledger_verification",
@@ -351,8 +353,10 @@ def init_scheduler() -> AsyncIOScheduler | None:
         },
     ]
 
-    from src.runtime_plugins.lifecycle import job_domain
+    from src.runtime_plugins.lifecycle import RETENTION_JOBS, job_domain
 
+    if retention_only:
+        jobs = [job for job in jobs if job["id"] in RETENTION_JOBS]
     for job in jobs:
         try:
             job_domain(job["id"])  # an unclassified system job is refused, never ungated

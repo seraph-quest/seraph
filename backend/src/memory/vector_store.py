@@ -2,11 +2,12 @@ import os
 import logging
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import lancedb
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from config.settings import settings
 from src.audit.runtime import log_integration_event_sync, read_path_audit_wait_ms, read_path_audits
@@ -77,6 +78,12 @@ def _active_embedding_metadata() -> EmbeddingMetadata | None:
 
 _db: Optional[lancedb.DBConnection] = None
 _db_lock = threading.Lock()
+# Serialises every lance mutation in this process (#1119): adds, upserts,
+# deletes, table creation and the purge's version cleanup.  The cleanup runs
+# with ``delete_unverified=True``, which would otherwise delete the data file
+# of an ``add`` still in progress and leave a manifest pointing at nothing.
+# Reentrant: ``add_memory`` holds it while ``_get_or_create_table`` runs.
+_write_lock = threading.RLock()
 
 
 def _lance_dir() -> str:
@@ -124,9 +131,15 @@ def _get_or_create_table(*, metadata: EmbeddingMetadata | None = None):
         metadata = _active_embedding_metadata()
     db = _get_db()
     table_name = _table_name(metadata)
+    # Opening an existing table is a read: recall must not wait behind a
+    # purge rewrite or an add holding the write lock (#1421). Only creation
+    # takes the lock, and rechecks under it.
     if table_name in db.table_names():
         return db.open_table(table_name)
-    return db.create_table(table_name, schema=_schema_for_embedding(metadata))
+    with _write_lock:
+        if table_name in db.table_names():
+            return db.open_table(table_name)
+        return db.create_table(table_name, schema=_schema_for_embedding(metadata))
 
 
 def _near_tee_mode() -> bool:
@@ -171,28 +184,79 @@ def _quoted_ids(ids: list[str]) -> str:
     return ", ".join(f"'{item}'" for item in ids)
 
 
+def _delete_rows_at_rest(db, table_name: str, ids: list[str]) -> int:
+    """Remove rows so their text is gone from every lance file (#1119).
+
+    A Lance ``delete`` only writes a deletion vector, and ``optimize`` only
+    rewrites a fragment once enough of it is deleted, so a deleted row's text
+    can stay in a data file indefinitely.  Instead the live rows are written
+    as a new table version, and every older version (with its data files) is
+    pruned.  The caller holds ``_write_lock``.
+    """
+    table = db.open_table(table_name)
+    matched = table.count_rows(f"id IN ({_quoted_ids(ids)})")
+    if matched:
+        live = table.to_arrow()
+        keep = live.filter(pc.invert(pc.is_in(live["id"], value_set=pa.array(ids, type=pa.string()))))
+        db.create_table(table_name, data=keep, schema=table.schema, mode="overwrite")
+        table = db.open_table(table_name)
+    # Prune every version older than the current one (zero is not a time
+    # guard: it means "all of them"), including versions a failed earlier
+    # purge left behind.
+    table.optimize(cleanup_older_than=timedelta(0), delete_unverified=True)
+    return matched
+
+
 def delete_namespace_rows(metadata: EmbeddingMetadata, ids: list[str]) -> None:
     """Remove derived rows whose canonical memory is no longer active."""
     db = _get_db()
     table_name = _table_name(metadata)
-    if ids and table_name in db.table_names():
-        db.open_table(table_name).delete(f"id IN ({_quoted_ids(ids)})")
+    with _write_lock:
+        if ids and table_name in db.table_names():
+            _delete_rows_at_rest(db, table_name, ids)
+
+
+def purge_memory_vectors(ids: list[str]) -> int:
+    """Remove every derived vector row keyed by ``ids`` from every namespace.
+
+    Forget/tombstone owners call this with a memory's id and its
+    ``embedding_id``: ``add_memory`` keys rows by the embedding id and the
+    NEAR re-index keys them by the memory id.  The text is removed at rest,
+    not only hidden.  A missing store holds nothing, so it is not created.
+    Returns the number of rows removed; raises on any store failure so the
+    caller keeps its purge pending.
+    """
+    unique_ids = sorted({item for item in ids if item})
+    if not unique_ids:
+        return 0
+    if not os.path.isdir(_lance_dir()):
+        return 0
+    db = _get_db()
+    removed = 0
+    with _write_lock:
+        for table_name in db.table_names():
+            if table_name != _TABLE_NAME and not table_name.startswith(_TABLE_NAME_PREFIX):
+                continue
+            removed += _delete_rows_at_rest(db, table_name, unique_ids)
+    _log_vector_store_event("succeeded", details={"operation": "purge", "removed_rows": removed})
+    return removed
 
 
 def write_namespace_rows(metadata: EmbeddingMetadata, rows: list[dict]) -> int:
     """Idempotent upsert of re-indexed canonical memories into one namespace."""
     if any(len(row["vector"]) != metadata.dimension for row in rows):
         raise EmbeddingUnavailableError("embedding_dimension_mismatch", stage="metadata")
-    table = _get_or_create_table(metadata=metadata)
     ids = [row["id"] for row in rows]
     if not ids:
         return 0
-    table.delete(f"id IN ({_quoted_ids(ids)})")
     now = datetime.now(timezone.utc).isoformat()
-    table.add([{"id": row["id"], "text": row["text"], "category": row["category"], "source_session_id": "",
-        "vector": row["vector"], "created_at": now, "embedding_namespace": metadata.namespace,
-        "embedding_model": metadata.model, "embedding_schema_version": metadata.schema_version,
-        "embedding_dimension": metadata.dimension} for row in rows])
+    with _write_lock:
+        table = _get_or_create_table(metadata=metadata)
+        table.delete(f"id IN ({_quoted_ids(ids)})")
+        table.add([{"id": row["id"], "text": row["text"], "category": row["category"], "source_session_id": "",
+            "vector": row["vector"], "created_at": now, "embedding_namespace": metadata.namespace,
+            "embedding_model": metadata.model, "embedding_schema_version": metadata.schema_version,
+            "embedding_dimension": metadata.dimension} for row in rows])
     return len(rows)
 
 
@@ -211,53 +275,55 @@ def add_memory(
             near_metadata = _near_tee_index_metadata()
         vector = embed(text)
         metadata = _active_embedding_metadata()
-        table = _get_or_create_table(metadata=metadata)
+        # Dedup lookup and insert are one critical section with the purge.
+        with _write_lock:
+            table = _get_or_create_table(metadata=metadata)
 
-        # Dedup: skip if a very similar memory already exists
-        try:
-            if table.count_rows() > 0:
-                results = table.search(vector).limit(1).to_list()
-                if results and results[0].get("_distance", 1.0) < 0.05:
-                    logger.info(
-                        "Skipping duplicate memory (distance=%.4f, existing=%s)",
-                        results[0]["_distance"],
-                        results[0]["id"][:8],
-                    )
-                    _log_vector_store_event(
-                        "succeeded",
-                        details={
-                            "operation": "add",
-                            "category": category,
-                            "deduplicated": True,
-                            "source_session_id": source_session_id or None,
-                        },
-                    )
-                    return results[0]["id"]
-        except Exception:
-            logger.debug("Dedup check failed, proceeding with insert", exc_info=True)
+            # Dedup: skip if a very similar memory already exists
+            try:
+                if table.count_rows() > 0:
+                    results = table.search(vector).limit(1).to_list()
+                    if results and results[0].get("_distance", 1.0) < 0.05:
+                        logger.info(
+                            "Skipping duplicate memory (distance=%.4f, existing=%s)",
+                            results[0]["_distance"],
+                            results[0]["id"][:8],
+                        )
+                        _log_vector_store_event(
+                            "succeeded",
+                            details={
+                                "operation": "add",
+                                "category": category,
+                                "deduplicated": True,
+                                "source_session_id": source_session_id or None,
+                            },
+                        )
+                        return results[0]["id"]
+            except Exception:
+                logger.debug("Dedup check failed, proceeding with insert", exc_info=True)
 
-        memory_id = uuid.uuid4().hex
+            memory_id = uuid.uuid4().hex
 
-        row = {
-            "id": memory_id,
-            "text": text,
-            "category": category,
-            "source_session_id": source_session_id,
-            "vector": vector,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        if metadata is not None:
-            row.update(
-                {
-                    "embedding_namespace": metadata.namespace,
-                    "embedding_model": metadata.model,
-                    "embedding_schema_version": metadata.schema_version,
-                    "embedding_dimension": metadata.dimension,
-                }
-            )
-        if _active_embedding_metadata() != metadata or len(vector) != metadata.dimension:
-            raise EmbeddingUnavailableError("embedding_binding_changed", stage="metadata")
-        table.add([row])
+            row = {
+                "id": memory_id,
+                "text": text,
+                "category": category,
+                "source_session_id": source_session_id,
+                "vector": vector,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if metadata is not None:
+                row.update(
+                    {
+                        "embedding_namespace": metadata.namespace,
+                        "embedding_model": metadata.model,
+                        "embedding_schema_version": metadata.schema_version,
+                        "embedding_dimension": metadata.dimension,
+                    }
+                )
+            if _active_embedding_metadata() != metadata or len(vector) != metadata.dimension:
+                raise EmbeddingUnavailableError("embedding_binding_changed", stage="metadata")
+            table.add([row])
 
         logger.info("Added memory %s (category=%s)", memory_id[:8], category)
         _log_vector_store_event(

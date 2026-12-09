@@ -17,8 +17,9 @@ is refused while a dependent domain is Cordis-owned. In production the backend
 lifespan holds the exclusive workspace owner lease for its whole life
 (``runtime_workspace_owner``), so no backup or restore can observe a
 transition; a production process without that lease refuses every transition.
-Dev and test processes take no lease, so a backup taken there while a
-transition runs has no such protection.
+A development backend started by a managed launcher holds it too (#1210). A
+server or test process started directly takes no lease, so a backup taken there
+while a transition runs has no such protection.
 
 In-flight legacy turns are not bound to the owner row, so a process-local gate
 tracks them: a transition refuses while one is active, and no new legacy turn
@@ -104,7 +105,7 @@ register_cutover_domain("seraph.dispatch.v1", prerequisites=("seraph.scheduler.v
 register_cutover_domain("seraph.settings.v1")
 register_cutover_domain("seraph.http.v1", prerequisites=("seraph.settings.v1",))
 register_cutover_domain("seraph.websocket.v1", prerequisites=("seraph.http.v1",))
-# ADR-036 §5 capability seams (#1327 browser, #1330 documents, #1331 MCP external adapters, #1333 mail): optional capability domains with
+# ADR-036 §5 capability seams (#1327 browser, #1330 documents, #1331 MCP external adapters, #1333 mail, #1334 calendar, #1335 GitHub, #1309 connectors): optional capability domains with
 # no prerequisite. Operator-only like the interfaces: a Cordis-owned seam serves
 # only while the running child proves its plugin, so an automatic boot cutover
 # would let a stale or crashed child switch the capability off unasked. The
@@ -121,6 +122,9 @@ register_cutover_domain("seraph.sandbox.v1")  # #1329
 register_cutover_domain("seraph.repository.v1")  # #1328
 register_cutover_domain("seraph.external-adapters.v1")
 register_cutover_domain("seraph.mail.v1")  # #1333
+register_cutover_domain("seraph.calendar.v1")  # #1334
+register_cutover_domain("seraph.github.v1")  # #1335
+register_cutover_domain("seraph.connectors.v1")  # #1309
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -171,6 +175,14 @@ def _require_owner_lease() -> None:
         raise CompositionBindingError("composition_owner_lease_missing")
 
 
+def _selected_by_profile(domain: str) -> bool:
+    from .composition import DROPPABLE_BUNDLES
+    from .profiles import booted_profile
+    booted = booted_profile()
+    return booted is None or not any(domain in plugins and bundle not in booted.profile.bundles
+                                     for bundle, plugins in DROPPABLE_BUNDLES.items())
+
+
 def _check_dependencies(rows, domain: str, target: str) -> None:
     """Cordis needs Cordis-owned prerequisites; legacy needs no Cordis-owned dependent."""
     entry = next(item for item in _MANIFEST if item.domain == domain)
@@ -213,7 +225,13 @@ OPERATOR_ONLY_DOMAINS = frozenset({"seraph.settings.v1", "seraph.http.v1", "sera
                                    # #1331 capability seam.
                                    "seraph.external-adapters.v1",
                                    # #1333 capability seam.
-                                   "seraph.mail.v1"})
+                                   "seraph.mail.v1",
+                                   # #1334 capability seam.
+                                   "seraph.calendar.v1",
+                                   # #1335 capability seam.
+                                   "seraph.github.v1",
+                                   # #1309 capability seam.
+                                   "seraph.connectors.v1"})
 
 
 def _proved_now(host, domain: str) -> bool:
@@ -284,6 +302,10 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
         raise CompositionBindingError(PIN_REFUSED_REASON)
     if domain not in {entry.domain for entry in _MANIFEST} or target not in TARGETS:
         raise CompositionBindingError("composition_cutover_domain_invalid")
+    if target == "cordis" and not _selected_by_profile(domain):
+        # #1210: this boot's child does not compose the plugin, so no boot proof can arrive. The row would
+        # stay blocked, also after going back to a profile that selects it.
+        raise CompositionBindingError("composition_bundle_not_selected")
     _require_owner_lease()
     with legacy_turns.quiesced(domain), lifecycle_fence_marker():
         async with get_session() as db:

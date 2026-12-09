@@ -653,6 +653,8 @@ export interface WorkBoardTask {
   status: WorkBoardStatus;
   block_kind: string | null;
   block_reason: string | null;
+  /** The server's exact fix for a Board draft runtime refusal. */
+  block_recovery?: string | null;
   block_source_status: WorkBoardStatus | null;
   cancel_requested_at: string | null;
   requires_review: boolean;
@@ -780,6 +782,9 @@ export interface WorkBoardRepoRepairProjection {
     runtime_path: string;
     effective_profile_id: string;
     effective_upstream: string;
+    /** Null when the configured route is no longer the one this consent pinned. */
+    effective_model_id: string | null;
+    provider_plaintext_disclosure: string | null;
     maximum_input_bytes: number;
     maximum_output_tokens: number;
     expires_at: string;
@@ -849,6 +854,8 @@ export interface WorkBoardRepoRepairSourcePreview {
     runtime_path: string;
     effective_profile_id: string | null;
     effective_upstream: string | null;
+    effective_model_id: string | null;
+    provider_plaintext_disclosure: string | null;
     maximum_input_bytes: number;
     maximum_output_tokens: number;
     expires_at: string | null;

@@ -46,6 +46,7 @@ from src.execution.repo_sandbox import (
     load_persisted_repo_sandbox_settings,
     persist_repo_sandbox_settings,
 )
+from src.observer.insight_queue import insight_queue
 from src.observer.manager import context_manager
 from src.observer.screen_analysis_settings import (
     SCREENSHOT_FOLDER_ENV,
@@ -72,6 +73,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class AgentNetworkAllowListRequest(BaseModel):
+    """The operator's full allow-list for agent commands' private network (#1130 slice 3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entries: list[dict] = Field(max_length=64)
+
+
 class InterruptionModeRequest(BaseModel):
     mode: str
 
@@ -90,11 +99,10 @@ class ScreenAnalysisSettingsRequest(BaseModel):
     enabled: bool | None = None
     provider: str | None = None
     model: str | None = None
-    preserve_captures: bool | None = None
-    archive_dir: str | None = None
+    # The legacy capture fields (LEGACY_CAPTURE_SETTINGS_FIELDS) are not
+    # accepted here (#664): Seraph reads local image files and does not own
+    # capture cadence or preservation. ``extra="forbid"`` rejects them.
     screenshot_folder: str | None = None
-    min_seconds_between_captures: int | None = None
-    max_daily_captures: int | None = None
     archive_retention_days: int | None = None
     archive_max_mb: int | None = None
 
@@ -521,7 +529,7 @@ def _strip_derived_screen_fields(payload: dict[str, object], *, explicit_provide
     state and is never persisted here."""
     selected = payload.pop("provider_selected", None)
     for derived in ("provider_blocked_reason", "daemon_cloud_provider", "daemon_capture_handoff",
-            "near_tee_vision_available", "settings_unreadable"):
+            "near_tee_vision_available", "settings_unreadable", "deprecated_compatibility_fields"):
         payload.pop(derived, None)
     if payload.get("provider") in {"", None} and selected == "near_tee" and not explicit_provider:
         # Keep the operator's NEAR TEE choice across a temporarily unavailable slot.
@@ -1099,11 +1107,13 @@ def _archive_dir_status(path: Path) -> dict[str, object]:
 @router.get("/settings/interruption-mode")
 async def get_interruption_mode():
     """Get current interruption mode, attention budget, and user state."""
+    notice = await context_manager.unread_mode_notice("interruption_mode")
     ctx = context_manager.get_context()
     return {
         "mode": ctx.interruption_mode,
         "attention_budget_remaining": ctx.attention_budget_remaining,
         "user_state": ctx.user_state,
+        **notice,
     }
 
 
@@ -1118,7 +1128,17 @@ async def set_interruption_mode(body: InterruptionModeRequest):
             detail=f"Invalid mode '{body.mode}'. Must be one of: {', '.join(sorted(valid_modes))}",
         )
 
-    # Update in-memory context
+    focus = InterruptionMode.focus.value
+    if context_manager.get_context().interruption_mode == focus and body.mode != focus:
+        # Before the mode changes, so no reader expires what focus held back.
+        await insight_queue.restart_expiry()
+
+    elif body.mode == focus:
+        with contextlib.suppress(Exception):  # never a reason to refuse quiet
+            await insight_queue.peek_all()  # drops what has already expired, so focus does not keep it
+
+    # Update in-memory context. The user is here: they have just changed it.
+    context_manager.update_last_interaction()
     context_manager.update_interruption_mode(body.mode)
 
     # Persist to DB
@@ -1152,10 +1172,25 @@ async def get_screen_analysis_settings():
     return payload
 
 
+def _raise_screen_analysis_settings_unreadable() -> None:
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "settings_unreadable",
+            "message": "Stored screenshot settings are unreadable. Re-enter the archive retention days and "
+                       "size cap to replace them.",
+        },
+    )
+
+
 @router.put("/settings/screen-analysis")
 async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
     """Persist screenshot analysis settings for local image-folder ingestion."""
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable") and (body.archive_retention_days is None or body.archive_max_mb is None):
+        # #1266: the stored limits are unknown. Saving now would persist the
+        # defaults and a later prune would run under limits nobody chose.
+        _raise_screen_analysis_settings_unreadable()
     if body.enabled is not None:
         payload["enabled"] = body.enabled
     if body.provider is not None:
@@ -1184,35 +1219,16 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
                 detail="Screenshot analysis model must be an OpenRouter-qualified id such as openrouter/provider/model",
             )
         payload["model"] = model
-    if body.preserve_captures is not None:
-        payload["preserve_captures"] = body.preserve_captures
-    if body.archive_dir is not None:
-        archive_dir = Path(body.archive_dir).expanduser().resolve()
-        archive_status = _archive_dir_status(archive_dir)
-        if (
-            archive_status["creation_error"]
-            or not archive_status["exists"]
-            or not archive_status["writable"]
-            or not archive_status["private"]
-        ):
-            raise HTTPException(status_code=422, detail="Screen archive directory must be private and writable")
-        payload["archive_dir"] = str(archive_dir)
     if body.screenshot_folder is not None:
         configured_root = body.screenshot_folder.strip()
         if configured_root:
             payload["screenshot_folder"] = _normalize_screenshot_folder_for_save(configured_root)
         else:
             payload.pop("screenshot_folder", None)
-    for field_name in (
-        "min_seconds_between_captures",
-        "max_daily_captures",
-        "archive_max_mb",
-    ):
-        value = getattr(body, field_name)
-        if value is not None:
-            if value < 0:
-                raise HTTPException(status_code=422, detail=f"{field_name} must be >= 0")
-            payload[field_name] = value
+    if body.archive_max_mb is not None:
+        if body.archive_max_mb < 0:
+            raise HTTPException(status_code=422, detail="archive_max_mb must be >= 0")
+        payload["archive_max_mb"] = body.archive_max_mb
     from src.observer.local_capture_upload import MIN_CAPTURE_STORE_CAP_MB
 
     if body.archive_max_mb is not None and 0 < body.archive_max_mb < MIN_CAPTURE_STORE_CAP_MB:
@@ -1239,6 +1255,13 @@ async def disable_screen_analysis():
     unlike ``PUT /settings/screen-analysis``, which can also turn it on.
     """
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable"):
+        # #1266: withdrawal always succeeds, but never invents limits. Only
+        # consent-off and an explicit "limits unknown" marker are stored; every
+        # reader stays unreadable until both limits are re-entered.
+        from src.observer.screen_analysis_settings import LIMITS_UNKNOWN_KEY
+        _write_screen_analysis_settings({"enabled": False, LIMITS_UNKNOWN_KEY: True})
+        return await get_screen_analysis_settings()
     payload["enabled"] = False
     _strip_derived_screen_fields(payload, explicit_provider=False)
     _write_screen_analysis_settings(payload)
@@ -1252,9 +1275,13 @@ async def pick_screenshot_folder(request: Request):
         raise HTTPException(status_code=403, detail="Screenshot folder picker is only available from localhost")
     if os.environ.get(_SCREENSHOT_FOLDER_ENV, "").strip():
         raise HTTPException(status_code=409, detail="Screenshot folder is locked by SERAPH_SCREENSHOT_FOLDER")
+    if _read_screen_analysis_settings().get("settings_unreadable"):
+        _raise_screen_analysis_settings_unreadable()  # #1266: never persist default limits
     selected = await _choose_screenshot_folder_with_native_dialog()
     normalized = _normalize_screenshot_folder_for_save(selected)
     payload = _read_screen_analysis_settings()
+    if payload.get("settings_unreadable"):
+        _raise_screen_analysis_settings_unreadable()
     payload["screenshot_folder"] = normalized
     payload["screenshot_folder_source"] = "screen-analysis-settings"
     _strip_derived_screen_fields(payload)
@@ -1631,11 +1658,86 @@ async def set_background_inference_settings(body: BackgroundInferenceSettingsReq
     return await background_inference_status()
 
 
+def _agent_network_allowlist_payload() -> dict:
+    """The saved allow-list, the entries in effect, and why any are not (#1130 slice 3)."""
+    from src.execution import agent_network_allowlist as allowlist_store
+    from src.tools.process_tools import _sandbox_posture
+
+    current = allowlist_store.state()
+    try:
+        posture = _sandbox_posture()
+    except Exception:
+        logger.warning("Process sandbox probe raised", exc_info=True)
+        posture = None
+    if posture is None or not posture.isolated:
+        reason = "sandbox_unavailable"
+    elif posture.egress != "pasta":
+        reason = "internet_off"
+    else:
+        reason = None
+    effective = current.effective if reason is None else None
+    return {
+        "schema_version": allowlist_store.SCHEMA_VERSION,
+        "entries": allowlist_store.entries(current.configured),
+        "error_code": current.error_code,
+        # In effect only with internet through pasta: without it there is no
+        # path to this computer's loopback or the local network at all.
+        "status": "inactive" if reason else ("active" if effective and not effective.empty else "empty"),
+        "inactive_reason": reason,
+        "inactive_detail": (None if reason is None else posture.internet_note if reason == "internet_off"
+                            else "agent commands are unavailable on this host"),
+        "effective_entries": allowlist_store.entries(effective) if effective is not None else [],
+        "inactive_entries": list(current.inactive),
+        "consent_note": effective.note() if effective is not None else None,
+        "refused_ports": sorted(allowlist_store.seraph_ports()),
+    }
+
+
+@router.get("/settings/agent-network-allowlist")
+async def get_agent_network_allowlist():
+    """Local services agent commands may reach: ports on this computer and local-network hosts."""
+    return await asyncio.to_thread(_agent_network_allowlist_payload)
+
+
+@router.put("/settings/agent-network-allowlist")
+async def set_agent_network_allowlist(body: AgentNetworkAllowListRequest):
+    """Replace the allow-list (operator Settings only); a real change restarts each live network's pasta.
+
+    Agents cannot reach this API (their private network has no path to
+    Seraph) and their tools cannot write the file (registry: read-only).
+    The entries in effect are part of the sandbox posture digest, so an
+    approval given before the change no longer matches.
+    """
+    from src.execution import agent_network_allowlist as allowlist_store
+    from src.tools.process_tools import process_runtime_manager
+
+    try:
+        _saved, changed = await asyncio.to_thread(allowlist_store.write, body.entries)
+    except allowlist_store.AllowListInvalid as exc:
+        raise HTTPException(status_code=422, detail={"code": allowlist_store.INVALID, "reason": exc.reason,
+                                                     "entry": exc.index, "message": exc.message}) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail={"code": "agent_network_allowlist_persist_failed",
+                                                     "message": "The allow-list was not saved."}) from exc
+    applied = {"restarted": 0, "failed": 0}
+    if changed:
+        try:
+            applied = await asyncio.to_thread(process_runtime_manager.apply_agent_network_allowlist)
+        except Exception:
+            # The list is saved; every launch also checks it (a stale network
+            # has pasta restarted before use), so report rather than hide it.
+            logger.exception("Applying the agent-network allow-list to live networks failed")
+            applied = {"restarted": 0, "failed": 0, "error": "apply_failed"}
+    payload = await asyncio.to_thread(_agent_network_allowlist_payload)
+    return {**payload, "changed": changed, "applied": applied}
+
+
 @router.get("/settings/tool-policy-mode")
 async def get_tool_policy_mode():
     """Get current tool policy mode."""
+    notice = await context_manager.unread_mode_notice("tool_policy_mode")
     ctx = context_manager.get_context()
-    return {"mode": ctx.tool_policy_mode}
+    return {"mode": ctx.tool_policy_mode, **notice}
 
 
 @router.put("/settings/tool-policy-mode")
@@ -1650,6 +1752,7 @@ async def set_tool_policy_mode(body: ToolPolicyModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_tool_policy_mode(body.mode)
 
     async with get_db() as db:
@@ -1668,15 +1771,17 @@ async def set_tool_policy_mode(body: ToolPolicyModeRequest):
 @router.get("/settings/approval-mode")
 async def get_approval_mode():
     """Get current approval mode for high-risk actions."""
+    notice = await context_manager.unread_mode_notice("approval_mode")
     ctx = context_manager.get_context()
-    return {"mode": ctx.approval_mode}
+    return {"mode": ctx.approval_mode, **notice}
 
 
 @router.get("/settings/mcp-policy-mode")
 async def get_mcp_policy_mode():
     """Get current MCP access policy mode."""
+    notice = await context_manager.unread_mode_notice("mcp_policy_mode")
     ctx = context_manager.get_context()
-    return {"mode": ctx.mcp_policy_mode}
+    return {"mode": ctx.mcp_policy_mode, **notice}
 
 
 @router.put("/settings/mcp-policy-mode")
@@ -1691,6 +1796,7 @@ async def set_mcp_policy_mode(body: McpPolicyModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_mcp_policy_mode(body.mode)
 
     async with get_db() as db:
@@ -1718,6 +1824,7 @@ async def set_approval_mode(body: ApprovalModeRequest):
             ),
         )
 
+    context_manager.update_last_interaction()
     context_manager.update_approval_mode(body.mode)
 
     async with get_db() as db:

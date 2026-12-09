@@ -14,9 +14,12 @@ from src.conversation.identity import (
 from src.models.schemas import WSResponse
 from src.observer.intervention_policy import InterventionDecision, decide_intervention
 from src.observer.native_notification_queue import (
+    MAX_BODY_CHARS,
+    MAX_RESUME_MESSAGE_CHARS,
     NativeNotificationBudgetDenied,
     native_notification_queue,
 )
+from src.observer.user_state import InterruptionMode
 
 logger = logging.getLogger(__name__)
 
@@ -183,7 +186,7 @@ def _bundle_continuation_payload(items: list[object], *, bundle_content: str) ->
             "thread_id": common_session_id,
             "thread_source": "session",
             "continuation_mode": "resume_thread",
-            "resume_message": f"Continue from these guardian updates: {bundle_content}",
+            "resume_message": f"Continue from these guardian updates: {bundle_content}"[:MAX_RESUME_MESSAGE_CHARS],
         }
 
     return {
@@ -298,6 +301,16 @@ def _bundle_content(items: list[object]) -> str:
     return f"While you were away ({len(items)} update{'s' if len(items) != 1 else ''}):\n" + "\n".join(parts)
 
 
+def _split_native_bundle(items: list[object]) -> list[list[object]]:
+    """Parts the native queue accepts: at most 100 messages and one notification body each."""
+    parts: list[list[object]] = [[]]
+    for item in items:
+        if parts[-1] and (len(parts[-1]) == 100 or len(_bundle_content([*parts[-1], item])) > MAX_BODY_CHARS):
+            parts.append([])
+        parts[-1].append(item)
+    return parts
+
+
 def _group_native_bundle_items(items: list[object]) -> list[list[object]]:
     session_groups: dict[tuple[str, str, str, int | None, int | None, str, str], list[object]] = {}
     ambient_items: list[object] = []
@@ -325,18 +338,18 @@ def _group_native_bundle_items(items: list[object]) -> list[list[object]]:
         if session_id:
             session_groups.setdefault(group_key, []).append(item)
             continue
-        if budget_goal_id:
+        if budget_goal_id or owner_principal_id or operator_session_id:
             session_groups.setdefault(group_key, []).append(item)
         else:
             ambient_items.append(item)
 
     if len(session_groups) <= 1 and not ambient_items:
-        return [items]
+        return _split_native_bundle(items)
 
     grouped_items = list(session_groups.values())
     if ambient_items:
         grouped_items.append(ambient_items)
-    return grouped_items
+    return [part for group in grouped_items for part in _split_native_bundle(group)]
 
 
 def _bundle_idempotency_key(items: list[object]) -> str:
@@ -853,6 +866,9 @@ async def deliver_or_queue(
             logger.debug("Failed to load procedural learning guidance", exc_info=True)
             effective_learning_signal = learning_signal
 
+        # A refresh or a mode change may have happened during the awaits above: decide on the current context.
+        ctx = context_manager.get_context()
+        decided_in_focus = ctx.interruption_mode == InterruptionMode.focus.value  # ``ctx`` follows later changes
         policy_decision = decide_intervention(
             message_type=message.type,
             intervention_type=intervention_type,
@@ -862,7 +878,7 @@ async def deliver_or_queue(
             interruption_mode=ctx.interruption_mode,
             attention_budget_remaining=ctx.attention_budget_remaining,
             is_scheduled=is_scheduled,
-            data_quality=ctx.data_quality,
+            data_quality=ctx.decision_quality,
             guardian_confidence=guardian_confidence,
             observer_confidence=ctx.observer_confidence,
             salience_level=ctx.salience_level,
@@ -935,7 +951,7 @@ async def deliver_or_queue(
             user_state=ctx.user_state,
             active_project=ctx.active_project,
             interruption_mode=ctx.interruption_mode,
-            data_quality=ctx.data_quality,
+            data_quality=ctx.decision_quality,
             policy_decision=policy_decision,
         )
         message.intervention_id = intervention_id
@@ -1178,17 +1194,37 @@ async def deliver_or_queue(
                 "intervention_id": intervention_id,
                 "session_id": session_id,
             }
-            if session_id is not None or owner_principal_id is not None or operator_session_id is not None:
+            # A scheduler job is nobody's login: stored as the owner, it would keep the message out of the cockpit.
+            for_everyone = (
+                trusted_type == "service"
+                and trusted_principal.principal_id.startswith("service:scheduler:")
+                and owner_principal_id == trusted_principal.principal_id
+                and session_id is None
+                and operator_session_id is None
+                and not notification_budget
+            )
+            if not for_everyone and (
+                session_id is not None or owner_principal_id is not None or operator_session_id is not None
+            ):
                 insight_kwargs["owner_principal_id"] = owner_principal_id
                 insight_kwargs["operator_session_id"] = operator_session_id
             if notification_budget:
                 insight_kwargs.update(notification_budget)
-            await insight_queue.enqueue(
-                **insight_kwargs,
-            )
-            logger.info("Queued proactive message (state=%s, mode=%s)", ctx.user_state, ctx.interruption_mode)
+            # An ambient state without text has nothing to show later; the next one replaces it.
+            held = bool(message.content.strip())
+            if held:
+                await insight_queue.enqueue(
+                    **insight_kwargs,
+                )
+            else:
+                await _update_intervention_outcome(intervention_id, latest_outcome="silenced")
+            if decided_in_focus and context_manager.get_context().interruption_mode != InterruptionMode.focus.value:
+                # Focus ended after the decision, and the delivery that followed may have missed this message.
+                context_manager.release_held_messages()
+            if held:
+                logger.info("Queued proactive message (state=%s, mode=%s)", ctx.user_state, ctx.interruption_mode)
             await log_observer_delivery_event(
-                decision="queued",
+                decision="queued" if held else "silenced",
                 message_type=message.type,
                 intervention_type=intervention_type,
                 urgency=urgency,
@@ -1246,22 +1282,33 @@ async def deliver_or_queue(
 async def deliver_queued_bundle() -> int:
     """Drain the insight queue and deliver as a bundle message.
 
-    Called on state transitions from blocked → unblocked.
-    Returns the number of items delivered.
+    Called on state transitions from blocked → unblocked and when focus mode ends.
+    Sends nothing in focus mode: the items stay queued. Returns the number of items delivered.
     """
     from src.observer.insight_queue import insight_queue
     from src.observer.manager import context_manager
     from src.scheduler.connection_manager import ws_manager
 
-    items = await insight_queue.peek_all()
-    if not items:
+    def in_focus() -> bool:
+        return context_manager.get_context().interruption_mode == InterruptionMode.focus.value
+
+    # All of them: messages that cannot be sent now must not hide the ones after them.
+    items = await insight_queue.peek_all(limit=None)
+    already_sent = [item.id for item in items if item.id in context_manager.broadcast_insight_ids]
+    if already_sent:
+        # An earlier delete failed after the broadcast: finish it, never send again.
+        await insight_queue.delete_many(already_sent)
+        context_manager.broadcast_insight_ids.difference_update(already_sent)
+        items = [item for item in items if item.id not in already_sent]
+    if not items or in_focus():
         return 0
     active_channel_adapters = _active_channel_adapters()
     route_binding, transport_order = _route_transport_order(
         "bundle_delivery",
         active_channel_adapters=active_channel_adapters,
     )
-    bundle_content = _bundle_content(items)
+    # The WebSocket goes to every connection, so a bound message never enters it; the others do not wait for it.
+    ambient_items = [item for item in items if not _is_owner_bound_bundle_item(item)]
     native_bundle_groups = _group_native_bundle_items(items)
     group_continuations = [
         _bundle_continuation_payload(group, bundle_content=_bundle_content(group))
@@ -1291,10 +1338,10 @@ async def deliver_queued_bundle() -> int:
     }
     message = WSResponse(
         type="proactive",
-        content=bundle_content,
+        content=_bundle_content(ambient_items),
         intervention_type="proactive_bundle",
         urgency=3,
-        reasoning=f"Bundle of {len(items)} queued insight(s) handed off to the durable native outbox",
+        reasoning=f"Bundle of {len(ambient_items)} queued insight(s) handed off to the durable native outbox",
     )
 
     last_error = (
@@ -1302,8 +1349,7 @@ async def deliver_queued_bundle() -> int:
         if isinstance(route_binding.get("failure_reason"), str) and route_binding.get("failure_reason")
         else _route_disabled_error(primary_transport=route_binding["primary_transport"])
     )
-    owner_bound_items = any(_is_owner_bound_bundle_item(item) for item in items)
-    for transport in transport_order:
+    for index, transport in enumerate(transport_order):
         if transport == "native_notification":
             if not context_manager.is_daemon_connected():
                 last_error = _prefer_delivery_error(last_error, "daemon_unavailable")
@@ -1333,6 +1379,8 @@ async def deliver_queued_bundle() -> int:
                         }
                     )
                     continue
+                if in_focus():  # it started meanwhile: this group and the rest stay queued
+                    break
                 group_goal_id = _queued_item_text(first_item, "goal_id") if first_item is not None else ""
                 group_budget_period_key = (
                     _queued_item_text(first_item, "budget_period_key") if first_item is not None else ""
@@ -1447,10 +1495,12 @@ async def deliver_queued_bundle() -> int:
                         "transport": "native_notification",
                         "notification_id": notifications[0][0].id,
                         "notification_ids": [notification.id for notification, _ in notifications],
-                        "queue_retained": bool(denied_groups or owner_binding_failures),
+                        "queue_retained": queued_item_count < len(items),
                     },
                 )
                 return queued_item_count
+            if in_focus():
+                return 0
 
             await log_observer_delivery_event(
                 decision="failed",
@@ -1469,10 +1519,16 @@ async def deliver_queued_bundle() -> int:
             return 0
 
         if transport == "websocket":
-            if owner_bound_items:
+            if not ambient_items or (
+                len(ambient_items) < len(items)
+                and "native_notification" in transport_order[index + 1:]
+                and context_manager.is_daemon_connected()
+            ):
                 # ConnectionManager broadcasts globally and has no per-session
                 # recipient fence. A bound bundle must stay on the owner-aware
-                # native outbox until a scoped WebSocket transport exists.
+                # native outbox until a scoped WebSocket transport exists. The
+                # daemon takes a mixed bundle whole; without it the ambient
+                # messages go out here and the bound ones stay queued.
                 last_error = _prefer_delivery_error(
                     last_error,
                     "bound_bundle_requires_owner_scoped_transport",
@@ -1487,25 +1543,32 @@ async def deliver_queued_bundle() -> int:
                 }
             )
             if broadcast_result.delivered_connections > 0:
-                await insight_queue.delete_many(
-                    [item.id for item in items if getattr(item, "id", None)]
-                )
-                for item in items:
+                sent_ids = [item.id for item in ambient_items if getattr(item, "id", None)]
+                context_manager.broadcast_insight_ids.update(sent_ids)
+                await insight_queue.delete_many(sent_ids)
+                context_manager.broadcast_insight_ids.difference_update(sent_ids)
+                for item in ambient_items:
                     await _update_intervention_outcome(
                         item.intervention_id,
                         latest_outcome="bundle_delivered",
                         transport="websocket_bundle",
                     )
-                logger.info("Delivered bundle of %d queued insight(s)", len(items))
+                logger.info("Delivered bundle of %d queued insight(s)", len(ambient_items))
                 await log_observer_delivery_event(
                     decision="delivered",
                     message_type=message.type,
                     intervention_type=message.intervention_type,
                     urgency=message.urgency,
                     is_scheduled=False,
-                    details={**details, "transport": "websocket"},
+                    details={
+                        **details,
+                        "transport": "websocket",
+                        "bundle_item_count": len(ambient_items),
+                        "intervention_ids": [item.intervention_id for item in ambient_items if item.intervention_id],
+                        "queue_retained": len(ambient_items) < len(items),
+                    },
                 )
-                return len(items)
+                return len(ambient_items)
             last_error = _prefer_delivery_error(
                 last_error,
                 _transport_failure_reason(

@@ -360,11 +360,12 @@ async def test_update_scheduled_job_backfills_new_session_reference(async_db):
 
 
 @pytest.mark.asyncio
-async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async_db):
+async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async_db, monkeypatch):
     from src.scheduler.engine import init_scheduler, shutdown_scheduler, sync_scheduled_jobs
+    from tests.support.composition import set_scheduler_default
 
+    set_scheduler_default(monkeypatch, True)
     with patch("src.scheduler.engine.settings") as mock_settings:
-        mock_settings.scheduler_enabled = True
         mock_settings.memory_consolidation_interval_min = 30
         mock_settings.goal_check_interval_hours = 4
         mock_settings.calendar_scan_interval_min = 15
@@ -374,10 +375,19 @@ async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async
         mock_settings.activity_digest_hour = 20
         mock_settings.weekly_review_hour = 18
         mock_settings.user_timezone = "UTC"
+        # #1361: these gates arm an immediate startup run (no delay). A MagicMock
+        # attribute is truthy, so the digest/ingest jobs fired on this test's loop
+        # and were still pending (an aiosqlite connect) when it closed. The jobs
+        # this test checks never depend on them, so they stay unarmed here.
+        mock_settings.screenshot_folder_ingest_enabled = False
+        mock_settings.screenshot_observation_digest_enabled = False
 
         scheduler = init_scheduler()
         assert scheduler is not None
         try:
+            # No job is armed to run before the test's own work: both startup runs are unarmed.
+            for job_id in ("screenshot_folder_ingest", "screenshot_folder_analysis", "screenshot_observation_digest"):
+                assert scheduler.get_job(job_id).next_run_time is None, job_id
             async with async_db() as db:
                 db.add(Session(id="s1", title="Test session"))
                 await db.flush()

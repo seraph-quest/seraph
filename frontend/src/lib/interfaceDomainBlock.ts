@@ -12,6 +12,13 @@
 export const INTERFACE_DOMAINS = ["seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"] as const;
 export type InterfaceDomain = (typeof INTERFACE_DOMAINS)[number];
 export const INTERFACE_DOMAIN_BLOCKED_EVENT = "seraph:interface-domain-blocked";
+/**
+ * The operator asks a blocked interface to be tried again (#1352). A blocked
+ * WebSocket close (1013 `interface_blocked`, `automatic_retry: false`) never
+ * schedules a reconnect on its own; this event, sent by the banner's
+ * Reconnect action, opens exactly one new connection.
+ */
+export const INTERFACE_DOMAIN_RETRY_EVENT = "seraph:interface-domain-retry";
 
 export interface InterfaceDomainBlock {
   domain: InterfaceDomain;
@@ -60,6 +67,29 @@ export async function announceInterfaceDomainBlock(response: Response): Promise<
   return block;
 }
 
+/**
+ * Whether this block means the whole backend booted management-only (#1210):
+ * its Cordis runtime is missing, so only a restart with it ends the block.
+ */
+export function isManagementOnlyBlock(block: InterfaceDomainBlock): boolean {
+  return block.reason.startsWith("management_only_");
+}
+
+/**
+ * Whether this block means chat is off because the Cordis runtime is not
+ * available: a management-only boot (#1210), or a Cordis-owned interface whose
+ * child does not prove its plugin.
+ */
+export function isCordisUnavailableBlock(block: InterfaceDomainBlock): boolean {
+  return isManagementOnlyBlock(block) || block.recoveryAction === "start_cordis_or_roll_back";
+}
+
+/** One plain sentence for a chat message refused because Cordis is not available; the fix is in Settings. */
+export function cordisUnavailableChatText(block: InterfaceDomainBlock): string {
+  const cause = block.reason.replace(/^management_only_/, "");
+  return `Chat is off because Seraph's Cordis runtime is not available (${cause}); Open Settings shows the fix.`;
+}
+
 /** Operator-facing label for one block. */
 export function interfaceDomainBlockLabel(block: InterfaceDomainBlock): string {
   const name = block.domain === "seraph.settings.v1" ? "Settings" : block.domain === "seraph.http.v1" ? "Cockpit API" : "Live chat connection";
@@ -90,4 +120,10 @@ export function announceWebSocketClose(code: number, reason: string): boolean {
     window.dispatchEvent(new CustomEvent<InterfaceDomainBlock>(INTERFACE_DOMAIN_BLOCKED_EVENT, { detail: block }));
   }
   return block !== null;
+}
+
+/** Ask for one new attempt at a blocked interface (the banner's Reconnect action). */
+export function requestInterfaceDomainRetry(domain: InterfaceDomain): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<InterfaceDomain>(INTERFACE_DOMAIN_RETRY_EVENT, { detail: domain }));
 }

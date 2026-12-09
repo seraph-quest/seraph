@@ -109,3 +109,22 @@ def isolated_process_state():
             problems += _import_snapshots.pop(name).restore()
     if problems:
         pytest.fail("process state leaked by the test (#1223):\n- " + "\n- ".join(problems), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def stopped_agent_networks(isolated_process_state):
+    """Stop the agent networks a test's commands created (#1130, ADR-039).
+
+    A session's agent network outlives the command that created it (its
+    anchor is a child of this process), and it lives in the process manager
+    singleton, whose attributes ``isolated_process_state`` restores. Every
+    network is stopped by identity here, before that restore and before the
+    leak check, so no anchor carries into another test.
+    """
+    yield
+    module = sys.modules.get("src.tools.process_tools")
+    if module is not None and module.process_runtime_manager._networks:
+        statuses = module.process_runtime_manager._stop_agent_networks()
+        unproven = {key: status for key, status in statuses.items() if status != "stopped"}
+        if unproven:
+            pytest.fail(f"agent network(s) not proven stopped after the test (#1130): {unproven}", pytrace=False)

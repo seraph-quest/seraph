@@ -26,7 +26,8 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 import json
 import re
-import time
+
+from src.utils.clock import get_clock
 
 from .contracts import (
     NEAR_TEE_PROVIDER_KIND,
@@ -444,7 +445,7 @@ async def prepare_near_tee_call(
     if len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()) > NEAR_TEE_REQUEST_CAP:
         raise NearTeeDenied("near_tee_request_too_large")
     bound = bind_final_inference_payload(context, body)
-    checked = time.time() if now is None else now
+    checked = get_clock().time() if now is None else now
     inference_timeout = min(float(slot.timeout_seconds), bound.deadline_at - checked)
     if inference_timeout < 1:
         # Less than one second is left for the request itself (#1284: no
@@ -503,7 +504,7 @@ def precontact_reason(*, headers: dict[str, str], deadline_at: float, inference_
         assert_current_inference_policy()
     except Exception as exc:
         return getattr(exc, "code", None) or "provider_policy_revision_changed"
-    checked = time.time() if now is None else now
+    checked = get_clock().time() if now is None else now
     if min(inference_timeout_seconds, deadline_at - checked) < 1:
         # Admitted with less than one second left for the request itself.
         return "near_tee_deadline_insufficient"
@@ -525,7 +526,7 @@ async def near_tee_transport(call: NearTeeCall) -> NearTeeOutcome:
     async with near_http_client() as client:
         # The guard proved >= 1s at contact; never let elapsed contact
         # bookkeeping turn into a zero/negative pre-send timeout.
-        timeout = max(0.5, min(call.inference_timeout_seconds, deadline - time.time()))
+        timeout = max(0.5, min(call.inference_timeout_seconds, deadline - get_clock().time()))
         raw, headers = await read_near_response(client, "/chat/completions", body=encoded, key=call.key,
             timeout=timeout, cap=NEAR_TEE_RESPONSE_CAP, no_aliasing=True, error=NearTeeError, prefix="near_tee")
         try:
@@ -631,7 +632,7 @@ async def _near_tee_stream_deltas(client, *, body: dict[str, object], key: str, 
     from .near_client import stream_near_events
 
     encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-    stream_deadline = asyncio.get_running_loop().time() + stream_seconds
+    stream_deadline = get_clock().monotonic() + stream_seconds
     async with aclosing(stream_near_events(client, "/chat/completions", body=encoded, key=key,
             stream_deadline=stream_deadline, cap=NEAR_TEE_STREAM_CAP, error=NearTeeError, prefix="near_tee",
             on_open=opened.append)) as events:
@@ -671,7 +672,7 @@ async def near_tee_stream_transport(call: NearTeeCall, state: NearTeeStreamState
     opened: list = []
     failure = None
     async with near_http_client() as client:
-        stream_seconds = max(0.5, min(call.inference_timeout_seconds, deadline - time.time()))
+        stream_seconds = max(0.5, min(call.inference_timeout_seconds, deadline - get_clock().time()))
         try:
             async with aclosing(_near_tee_stream_deltas(client, body=call.body, key=call.key,
                     stream_seconds=stream_seconds, reader=reader, opened=opened)) as deltas:
@@ -693,7 +694,7 @@ async def near_tee_stream_transport(call: NearTeeCall, state: NearTeeStreamState
             # The aclosing exit above already closed the HTTP response.
             state.caller_cancelled = True
             failure = "near_tee_stream_cancelled"
-        state.stream_ended_at = time.time()
+        state.stream_ended_at = get_clock().time()
         try:
             identity = derive_near_inference_id(body_id=reader.body_id,
                 inference_id_header=opened[0].get("inference-id"))
@@ -749,9 +750,9 @@ async def near_tee_capability_check_transport(*, profile, capability: str, body:
     # bound by the capability-check endpoint, before contact is recorded.
     operation_id = current_near_accounting_operation_id()
     encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-    window = max(0.5, deadline_at - time.time())
+    window = max(0.5, deadline_at - get_clock().time())
     async with near_http_client() as client:
-        started = time.monotonic()
+        started = get_clock().monotonic()
         if streaming:
             # Mechanics only: at least one answer delta under the same SSE
             # rules as chat streaming; the deltas are counted, never kept.
@@ -799,7 +800,7 @@ async def near_tee_capability_check_transport(*, profile, capability: str, body:
                         and near_tee_finish_reason(payload) == "length":
                     failure = "near_tee_output_truncated"
             del raw, payload
-        elapsed_ms = max(int((time.monotonic() - started) * 1000), 0)
+        elapsed_ms = max(int((get_clock().monotonic() - started) * 1000), 0)
         evidence = await read_near_billing(client, key=key, identity=identity, operation_id=operation_id,
             deadline_at=deadline_at, no_aliasing=True, error=NearTeeError, prefix="near_tee",
             capture=capture_near_billing_evidence)

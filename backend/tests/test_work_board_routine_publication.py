@@ -210,6 +210,26 @@ async def test_publication_rejects_stale_revision_and_caller_selected_bindings(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["prepare", "recover"])
+async def test_a_stale_revision_is_the_normal_conflict_answer(monkeypatch, route):
+    """The real context check, not a stand-in for it: the card moved from revision 6 to 7."""
+    install_fake_session(monkeypatch, SimpleNamespace)
+    monkeypatch.setattr(work_board_api.repository, "get_detail", AsyncMock(return_value=_context()["detail"]))
+    request = _request(_operator())
+    with pytest.raises(HTTPException) as stale:
+        if route == "prepare":
+            await work_board_api.prepare_work_board_routine_publication(
+                request, "task-publication",
+                WorkBoardRoutinePublicationPrepareRequest(expected_revision=6, title="Exact title", body="Exact body"))
+        else:
+            await work_board_api.recover_work_board_routine_publication(
+                request, "task-publication", WorkBoardRoutinePublicationRecoverRequest(expected_revision=6))
+    assert stale.value.status_code == 409
+    assert stale.value.detail["code"] == "stale_revision"
+    assert stale.value.detail["current_revision"] == 7
+
+
+@pytest.mark.asyncio
 async def test_publication_context_rejects_cross_owner_parent(monkeypatch):
     operator = _operator()
     task = SimpleNamespace(

@@ -18,12 +18,33 @@ runs:
     - name: Install uv
       uses: astral-sh/setup-uv@v4
 
+    # The patchelf release asset redirects to a short-lived signed URL that
+    # intermittently answers HTTP 618 jwt:expired (#1376). The archive is
+    # cached under its pinned version and sha256, so the network is touched
+    # only on a miss; the loader authenticates cached bytes like downloaded ones.
+    - name: Restore cached patchelf archive
+      id: patchelf-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/seraph-ci-tools
+        key: patchelf-0.19.2-x86_64-2abdc34fbe949c995a1baa4ec310896a085588a45a99cd0d726851bdfac2a4bb
+
     - name: Prepare shared Python runtime
       shell: bash
       working-directory: backend
       run: |
+        export SERAPH_CI_TOOL_ARCHIVE="$HOME/.cache/seraph-ci-tools/patchelf-0.19.2-x86_64.tar.gz"
         timeout 180 /usr/bin/python3 -I -S -B scripts/prepare_ci_python_loader.py
         timeout 180 "${pythonLocation}/bin/python3.12" -I -S -B scripts/prepare_ci_shared_python.py
+
+    # Concurrent shards race for the same key; the losers only log a warning.
+    - name: Save patchelf archive to the cache
+      if: steps.patchelf-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/seraph-ci-tools
+        key: ${{ steps.patchelf-cache.outputs.cache-primary-key }}
 
     - name: Install dependencies
       shell: bash
@@ -72,20 +93,29 @@ runs:
         echo "SERAPH_CI_INFRA_FILE=$RUNNER_TEMP/seraph-ci-infrastructure.txt" >> "$GITHUB_ENV"
         echo "SERAPH_CI_CONFIG_FILE=$RUNNER_TEMP/seraph-ci-config.txt" >> "$GITHUB_ENV"
 
-    # The browser build depends only on the Playwright version (#1290). The
-    # -v2 entries carry the seraph-chromium.sha256 manifest checked on restore.
+    # The browser build depends only on the Playwright version (#1290). Cache
+    # keys are immutable, so entries are saved under a per-run key and
+    # restored by prefix, newest first (#1297): a restore that fails its
+    # seraph-chromium.sha256 check is reinstalled and saved under this run's
+    # key, which then shadows the corrupt entry for every later run. The
+    # primary key below never exists before this run saves it, so a restore
+    # is always a prefix match and `cache-hit` is never 'true'; the install
+    # step reads `cache-matched-key` instead.
     - name: Restore cached Playwright browsers
       id: browser-cache
       uses: actions/cache/restore@v4
       with:
         path: ~/.cache/ms-playwright
-        key: ms-playwright-chromium-${{ steps.playwright.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-v2
+        key: ms-playwright-chromium-${{ steps.playwright.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-v3-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ms-playwright-chromium-${{ steps.playwright.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-v3-
 
     - name: Install Chromium and verify its runtime libraries
+      id: chromium
       shell: bash
       working-directory: backend
       env:
-        PLAYWRIGHT_CACHE_HIT: ${{ steps.browser-cache.outputs.cache-hit }}
+        PLAYWRIGHT_CACHE_MATCHED_KEY: ${{ steps.browser-cache.outputs.cache-matched-key }}
       run: |
         timeout 120 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS /usr/bin/python3 -I -S -B scripts/prepare_ci_apt_mirrors.py
         status=0
@@ -97,22 +127,30 @@ runs:
         fi
         exit "$status"
 
-    # Saved straight after a miss, whatever the tests later do. Concurrent
-    # shards race for the same key; the losers only log a warning.
+    # Saved straight after any fresh install (a miss, or a restore that failed
+    # its checksum check), whatever the tests later do. Concurrent shards of
+    # one run share the per-run key; the losers only log a warning.
     - name: Save Playwright browsers to the cache
-      if: steps.browser-cache.outputs.cache-hit != 'true'
+      if: steps.chromium.outputs.fresh-install == 'true'
       continue-on-error: true
       uses: actions/cache/save@v4
       with:
         path: ~/.cache/ms-playwright
         key: ${{ steps.browser-cache.outputs.cache-primary-key }}
 
-    - name: Enable bubblewrap for repository isolation tests (#1065)
+    # The repository sandbox (#1065) and the agent command sandbox (#1103,
+    # ADR-038) tests use real bwrap. Once it works here, the flag below makes
+    # a host that cannot provide either sandbox fail those tests, not skip them.
+    # #1130 slice 2: passt (pasta) and iproute2 give agent commands internet with
+    # local ranges blocked; the real tests need both, so they install with bwrap
+    # and the require flag below makes a missing one a failure, not a skip.
+    - name: Enable bubblewrap for repository and agent command sandbox tests (#1065, #1103, #1130)
       shell: bash
       working-directory: backend
       run: |
-        timeout 90 sudo apt-get install -y --no-install-recommends bubblewrap || { timeout 60 sudo apt-get update -q && timeout 90 sudo apt-get install -y --no-install-recommends bubblewrap; } || {
-          reason="bubblewrap apt install failed or timed out (exit $?)"
+        packages="bubblewrap passt iproute2"
+        timeout 90 sudo apt-get install -y --no-install-recommends $packages || { timeout 60 sudo apt-get update -q && timeout 90 sudo apt-get install -y --no-install-recommends $packages; } || {
+          reason="bubblewrap/passt/iproute2 apt install failed or timed out (exit $?)"
           echo "$reason" >> "$SERAPH_CI_INFRA_FILE"
           echo "::error title=CI infrastructure (not a test failure)::$reason"
           exit 1

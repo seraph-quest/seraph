@@ -1086,3 +1086,50 @@ async def test_manual_report_send_respects_preview_required(async_db, tmp_path):
     assert result["action"] == "manual-send"
     assert result["email"]["status"] == "preview_required"
     assert result["email"]["reason"] == "operator_preview_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["scheduled", "manual-send"])
+async def test_a_guardian_blocked_report_records_blocked_and_sends_no_email(async_db, tmp_path, trigger):
+    """#1140: the blocked report is stored (shown as blocked), never emailed, and its receipt says blocked."""
+    from src.db.models import MemoryEpisode
+    from sqlmodel import select
+    from src.runtime_plugins.guardian_turns import GuardianBlocked
+    from src.scheduler.jobs import end_of_day_goal_report as job
+
+    deliver = AsyncMock()
+    blocked = AsyncMock()
+    with patch.object(settings, "report_archive_dir", str(tmp_path / "reports")), patch.object(
+        settings, "end_of_day_report_enabled", True
+    ), patch.object(settings, "email_reports_enabled", True), patch.object(
+        settings, "email_reports_preview_required", False
+    ), patch.object(settings, "user_timezone", "UTC"), patch.object(
+        job, "_collect_github_activity", AsyncMock(return_value=None)
+    ), patch.object(
+        job, "_report_completion", AsyncMock(side_effect=GuardianBlocked("cordis_guardian_not_ready"))
+    ), patch.object(job, "report_guardian_blocked", blocked), patch.object(job, "deliver_report_email", deliver):
+        if trigger == "scheduled":
+            await job.run_end_of_day_goal_report()
+        else:
+            result = await job.run_manual_end_of_day_goal_report(send_email=True, preview_acknowledged=True)
+
+    deliver.assert_not_awaited()
+    blocked.assert_awaited_once()
+    # The job writes its own receipt, so the shared helper adds no second Activity entry.
+    assert blocked.await_args.kwargs["log_activity"] is False
+    async with async_db() as db:
+        (episode,) = list((await db.execute(select(MemoryEpisode))).scalars().all())
+    assert json.loads(episode.metadata_json)["analysis_provider"] == "blocked:cordis_guardian_not_ready"
+    receipts = list((tmp_path / "reports" / "receipts").rglob("*.json"))
+    assert [json.loads(path.read_text())["status"] for path in receipts] == ["blocked"]
+    events = [event for event in await audit_repository.list_events(limit=20)
+              if event["tool_name"] == "end_of_day_goal_report"]
+    assert not any(event["event_type"] == "scheduler_job_succeeded" for event in events)
+    if trigger == "scheduled":
+        (event,) = [event for event in events if event["event_type"] == "scheduler_job_blocked"]
+        assert event["details"]["reason"] == "cordis_guardian_not_ready"
+        assert event["details"]["email_status"] == "blocked"
+    else:
+        assert result["status"] == "blocked"
+        assert result["email"] == {"status": "blocked", "reason": "guardian_blocked", "recipient_hash": None}
+        assert result["receipt"]["status"] == "blocked"

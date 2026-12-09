@@ -52,6 +52,7 @@ class ScreenContextRequest(BaseModel):
     screen_context: str | None = None
     observation: ScreenObservationData | None = None
     switch_timestamp: float | None = None
+    user_present: bool = True  # False: the daemon could not check for input
 
 
 class ScreenshotFolderScanRequest(BaseModel):
@@ -523,7 +524,7 @@ async def post_screen_context(request: Request):
         body = ScreenContextRequest.model_validate_json(raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "invalid_context_request"}) from exc
-    context_manager.update_screen_context(body.active_window, body.screen_context)
+    context_manager.update_screen_context(body.active_window, body.screen_context, user_present=body.user_present)
     await log_integration_event(
         integration_type="observer_daemon",
         name="screen_context",

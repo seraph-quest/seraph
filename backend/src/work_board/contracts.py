@@ -396,6 +396,8 @@ TaskIdentity = Annotated[str, Field(min_length=1, max_length=128)]
 TaskDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 NativeInvocationIdentity = Annotated[str, Field(min_length=1, max_length=256)]
 TaskManifestPhase = Literal["native_ready", "native_wait", "assembly", "operator_paused", "approval_wait", "cancelled", "unknown_recovery", "complete"]
+# A Board task that is one step of a running guardian-routine.v2 procedure.
+PROCEDURE_LEAF_SCOPE = "guardian-routine-v2-leaf"
 GENERAL_TASK_NATIVE_CHILD_KIND = "general_task_native_tool_v1"
 GENERAL_TASK_NATIVE_CHILD_CAPABILITY = "agent.native-tool-step.v1"
 GENERAL_TASK_MANIFEST_KEY = "general-task:current-manifest:v1"
@@ -1223,7 +1225,8 @@ class WorkBoardTaskCreate(WorkBoardBaseModel):
                     raise ValueError("input_artifact_id cannot be combined with a typed input reference or digest")
             elif not self.typed_input_ref or not self.typed_input_digest:
                 raise ValueError("todo tasks require a typed input reference and digest")
-        elif self.input_artifact_id and self.capability_id != "agent.task.v1":
+        elif self.input_artifact_id and self.capability_id not in {"agent.task.v1", "calendar.meeting-prep.v1"}:
+            # A scheduled calendar scan proposes a complete card that waits for the operator in Triage.
             raise ValueError("input_artifact_id is accepted only for executable todo tasks")
         if self.input_artifact_id and (self.typed_input_ref or self.typed_input_digest):
             raise ValueError("input_artifact_id cannot be combined with a typed input reference or digest")

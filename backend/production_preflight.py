@@ -1,15 +1,24 @@
 """CPU-host production preflight and readiness receipt.
 
-This check deliberately validates only local core configuration.  OpenRouter
-is the single active inference route, but preflight never calls it and never
-probes a local model, CUDA device, or VLM wrapper.  A missing provider key or
-policy is therefore reported as inference configuration state while the
+This check deliberately validates only local core configuration.  Inference
+targets NEAR AI TEE-hosted models (ADR-035); the NEAR credential and slot
+models are set up in Settings and held in the workspace vault, so this
+preflight cannot see them, never calls NEAR and never probes a local model,
+CUDA device, or VLM wrapper.  Inference stays a separate receipt while the
 canonical workspace and authenticated core can still start.
 
 The module is dependency-free so the container can run it before importing the
 application.  ``main`` returns a non-zero status only when production core
 startup cannot be safe (for example, missing operator authentication or an
 unusable workspace); inference configuration remains a separate receipt.
+
+Native host mode (#1138, ``SERAPH_HOST_MODE=native``, set by
+``manage.sh -e prod host``) replaces the container mount check with host
+checks: workspace ownership and bind identity, the lifecycle directory, a free
+owner lease, no ``.env.dev`` leak, a loopback-only HTTPS ingress
+configuration, not inside a container, a current native build and Python
+runtime. The agent-command sandbox and the Cordis runtime are reported
+(``degraded`` with their typed reason) but never block startup.
 """
 
 from __future__ import annotations
@@ -21,7 +30,8 @@ import binascii
 import json
 import os
 from pathlib import Path
-from typing import Mapping, Sequence
+import sys
+from typing import Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from src.workspace.production import (
@@ -31,11 +41,17 @@ from src.workspace.production import (
 
 
 SCHEMA = "seraph.cpu-host-preflight.v1"
+NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
+# The retired route's canonical base (ADR-035): checked only so it is never
+# loosened, never required to be configured.
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+NATIVE_HOST_MODE = "native"
+LOOPBACK_ADDRESSES = frozenset({"127.0.0.1", "::1"})
 DEFAULT_WORKSPACE = "/app/data"
 PLACEHOLDER_SECRETS = {
     "your-prod-openrouter-key",
     "your-openrouter-key",
+    "your-prod-near-key",
     "your-key-here",
     "replace-me",
     "replace_with_secret",
@@ -87,7 +103,8 @@ def _auth_check(env: Mapping[str, str], *, production: bool) -> Check:
     encoded_hash = _value(env, "OPERATOR_AUTH_SECRET_HASH")
     hash_present = _secret_configured(encoded_hash)
     if hash_present and not _pbkdf2_hash_shape_valid(encoded_hash):
-        return Check("operator_auth", "invalid", "operator PBKDF2 hash has invalid shape")
+        return Check("operator_auth", "invalid", "operator PBKDF2 hash has invalid shape; "
+                     "in .env.prod put it in single quotes, because it contains $")
     hashed_secret = _pbkdf2_hash_shape_valid(encoded_hash)
     configured = int(raw_secret) + int(hashed_secret)
     if not production:
@@ -124,7 +141,8 @@ def _channel_signing_check(env: Mapping[str, str]) -> Check:
 
     An explicit raw server secret overrides; otherwise the backend derives the
     key from the vault key, which it generates on first use when absent. Only
-    an unreadable or non-regular key file can leave the key unresolvable.
+    an unreadable, non-regular or non-private key file can leave the key
+    unresolvable.
     """
     if any(_secret_configured(_value(env, name)) for name in ("CAPABILITY_JOURNAL_SECRET", "OPERATOR_AUTH_SECRET")):
         return Check("channel_signing_key", "ready", "explicit server secret signs channel origins and links")
@@ -137,6 +155,12 @@ def _channel_signing_check(env: Mapping[str, str]) -> Check:
         if key.exists():
             if not os.access(key, os.R_OK):
                 return Check("channel_signing_key", "unavailable", "workspace vault key is not readable")
+            # The rule of src.vault.crypto.key_file_is_private, which startup applies.
+            info, user = key.stat(), os.geteuid()
+            owned = info.st_uid == user or (user == 0 and info.st_uid == key.parent.stat().st_uid)
+            if info.st_mode & 0o077 or not owned:
+                return Check("channel_signing_key", "invalid",
+                             "workspace vault key must be mode 0600 and owned by the backend user")
             return Check("channel_signing_key", "ready", "derived from the workspace vault key")
     except OSError as exc:
         return Check("channel_signing_key", "unavailable", f"workspace vault key check failed: {type(exc).__name__}")
@@ -157,27 +181,25 @@ def _production_mount_check(env: Mapping[str, str]) -> Check:
 
 
 def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
-    reasons: list[str] = []
-    api_base = _value(env, "LLM_API_BASE") or OPENROUTER_API_BASE
-    if api_base.rstrip("/") != OPENROUTER_API_BASE:
-        reasons.append("openrouter_api_base_not_canonical")
-    try:
-        parsed = urlsplit(api_base)
-        if parsed.scheme != "https" or parsed.netloc != "openrouter.ai":
-            reasons.append("openrouter_route_not_https")
-    except ValueError:
-        reasons.append("openrouter_api_base_invalid")
+    """NEAR TEE inference receipt (ADR-035, #1398).
 
-    model = _value(env, "DEFAULT_MODEL")
-    if not model:
-        model = "unknown"
-        reasons.append("openrouter_model_missing")
-    elif not model.startswith("openrouter/"):
-        reasons.append("openrouter_model_not_selected")
-    if not _secret_configured(_value(env, "OPENROUTER_API_KEY")):
-        reasons.append("openrouter_api_key_missing")
-    if not _csv(_value(env, "OPENROUTER_ALLOWED_UPSTREAMS")):
-        reasons.append("openrouter_upstream_allowlist_missing")
+    The NEAR credential (``vault:near_api_key``) and each slot's model are
+    operator Settings, not deployment env, so this offline check reports them
+    as Settings-owned and never as live. It still fails the static
+    configuration on every env value that could add a route besides NEAR TEE:
+    a fallback route, a local model or VLM endpoint, or any of the retired
+    OpenRouter route's pins being loosened (provider-only, fallbacks,
+    required parameters, data collection, API base). It no longer requires
+    OpenRouter to be configured (#1398).
+    """
+    reasons: list[str] = []
+    if _value(env, "FALLBACK_MODEL") or _value(env, "FALLBACK_MODELS") or _value(env, "FALLBACK_LLM_API_BASE"):
+        reasons.append("fallback_route_configured")
+    if any(_value(env, name) for name in ("LOCAL_MODEL", "LOCAL_LLM_API_BASE", "SERAPH_VLM_MODE",
+                                          "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL")):
+        reasons.append("local_inference_configured")
+    # Retired route pins (ADR-035): OpenRouter is not contacted, and these
+    # must never be loosened while its settings still exist.
     if not _bool(_value(env, "OPENROUTER_PROVIDER_ONLY"), default=True):
         reasons.append("openrouter_only_mode_disabled")
     if _bool(_value(env, "OPENROUTER_ALLOW_FALLBACKS"), default=False):
@@ -186,20 +208,30 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
         reasons.append("openrouter_parameter_requirement_disabled")
     if (_value(env, "OPENROUTER_DATA_COLLECTION") or "deny").lower() != "deny":
         reasons.append("openrouter_data_policy_not_deny")
-    if _value(env, "FALLBACK_MODEL") or _value(env, "FALLBACK_MODELS") or _value(env, "FALLBACK_LLM_API_BASE"):
-        reasons.append("fallback_route_configured")
+    # LLM_API_BASE still names the retired route's base; unset is the
+    # canonical default, anything else is an unreviewed endpoint.
+    api_base = _value(env, "LLM_API_BASE")
+    if api_base and api_base.rstrip("/") != OPENROUTER_API_BASE:
+        reasons.append("openrouter_api_base_not_canonical")
+    if api_base:
+        try:
+            parsed = urlsplit(api_base)
+            if parsed.scheme != "https" or parsed.netloc != "openrouter.ai":
+                reasons.append("openrouter_route_not_https")
+        except ValueError:
+            reasons.append("openrouter_api_base_invalid")
 
     deduped_reasons = list(dict.fromkeys(reasons))
     # This offline check cannot establish a live provider receipt.  Keep the
     # readiness status gated until the authenticated runtime has its own
     # provider proof, even when the static environment is complete.
-    static_status = "configuration_required" if deduped_reasons else "configured"
     return {
-        "provider": "openrouter",
-        "route": OPENROUTER_API_BASE,
-        "model": model,
+        "provider": "near_tee",
+        "route": NEAR_TEE_API_BASE,
+        "slots": "settings_owned",
+        "credential": "settings_owned",
         "status": "configuration_required",
-        "configuration_status": static_status,
+        "configuration_status": "configuration_required" if deduped_reasons else "settings_owned",
         "reasons": deduped_reasons,
         "live_proof": "unknown",
         "probe_performed": False,
@@ -207,7 +239,282 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     }
 
 
-def build_preflight_report(env: Mapping[str, str] | None = None) -> dict[str, object]:
+
+# --------------------------------------------------------------- native host (#1138)
+
+
+@dataclass(frozen=True)
+class NativeProbes:
+    """Host facts the native checks read; injectable so tests need no real host.
+
+    Each default is the real reader, imported lazily so the Docker path keeps
+    importing nothing beyond the workspace module.
+    """
+
+    in_container: Callable[[], bool]
+    build_stamp: Callable[[], tuple[str, str]]
+    lease_free: Callable[[Mapping[str, str]], tuple[bool, str]]
+    python_version: tuple[int, int]
+    venv_python: Path
+    process_sandbox: Callable[[], Mapping[str, object]]
+    cordis_runtime: Callable[[Mapping[str, str]], tuple[str, str]]
+    uid: int
+
+
+def _default_in_container() -> bool:
+    from src.execution.process_isolation import in_container
+    return in_container()
+
+
+def _default_build_stamp() -> tuple[str, str]:
+    from native_host import stamp_status
+    return stamp_status()
+
+
+def _default_lease_free(env: Mapping[str, str]) -> tuple[bool, str]:
+    from native_host import workspace_lease_free
+    return workspace_lease_free(env)
+
+
+def _default_process_sandbox() -> Mapping[str, object]:
+    # The same probe the runtime runs before any agent command (#1103,
+    # ADR-038): exact flags, a synthetic view, no workspace effect.
+    from src.tools.process_tools import process_sandbox_report
+    return process_sandbox_report()
+
+
+def _default_cordis_runtime(env: Mapping[str, str]) -> tuple[str, str]:
+    from src.runtime_plugins.composition import CompositionBlocked, reviewed_composition
+    node = _value(env, "CORDIS_NODE_PATH")
+    try:
+        reviewed = reviewed_composition(node_path=Path(node) if node else None)
+    except CompositionBlocked as exc:
+        return "blocked", exc.reason
+    return "ready", f"reviewed package available (Node {reviewed.node_version})"
+
+
+def default_native_probes() -> NativeProbes:
+    return NativeProbes(
+        in_container=_default_in_container,
+        build_stamp=_default_build_stamp,
+        lease_free=_default_lease_free,
+        python_version=(sys.version_info.major, sys.version_info.minor),
+        venv_python=Path(__file__).resolve().parent / ".venv" / "bin" / "python",
+        process_sandbox=_default_process_sandbox,
+        cordis_runtime=_default_cordis_runtime,
+        uid=os.getuid(),
+    )
+
+
+def _chown_hint(path: Path, *, chmod: str = "go-w") -> str:
+    # Printed for the operator to run; manage.sh never runs sudo or chown.
+    return f"fix as the owner: sudo chown -R \"$(id -u):$(id -g)\" {path} && chmod {chmod} {path}"
+
+
+def _private_directory_problem(path: Path, *, uid: int, private_mask: int) -> str | None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return "is missing"
+    except OSError as exc:
+        return f"is not readable ({type(exc).__name__})"
+    import stat as stat_module
+    if stat_module.S_ISLNK(metadata.st_mode):
+        return "is a symlink"
+    if not stat_module.S_ISDIR(metadata.st_mode):
+        return "is not a directory"
+    if metadata.st_uid != uid:
+        return "is not owned by the user running Seraph"
+    if metadata.st_mode & private_mask:
+        return "is writable by group or others" if private_mask == 0o022 else "is not private to its owner"
+    return None
+
+
+def _native_workspace_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
+    name = "canonical_workspace_host"
+    raw_bind = _value(env, "BACKEND_DATA_PATH_PROD")
+    raw_workspace = _value(env, "WORKSPACE_DIR")
+    if not raw_bind or not Path(raw_bind).is_absolute():
+        return Check(name, "configuration_required", "BACKEND_DATA_PATH_PROD must be an absolute host path")
+    if raw_workspace != raw_bind:
+        return Check(name, "invalid", "WORKSPACE_DIR must equal BACKEND_DATA_PATH_PROD in native mode")
+    from src.workspace.production import ProductionWorkspace, ProductionWorkspaceError, _existing_directory
+    path = Path(raw_bind)
+    try:
+        _existing_directory(path, label="BACKEND_DATA_PATH_PROD")
+    except ProductionWorkspaceError as exc:
+        return Check(name, "invalid", f"{exc}")
+    problem = _private_directory_problem(path, uid=probes.uid, private_mask=0o022)
+    if problem:
+        return Check(name, "invalid", f"the workspace {problem}; {_chown_hint(path)}")
+    expected = _value(env, "SERAPH_PRODUCTION_BIND_IDENTITY")
+    try:
+        observed = ProductionWorkspace(host_root=path).bind_identity_digest
+    except ProductionWorkspaceError as exc:
+        return Check(name, "invalid", exc.reason_code)
+    if not expected or observed != expected:
+        return Check(name, "invalid", "the workspace device/inode does not match the bind identity derived at start")
+    return Check(name, "ready", "the workspace is a private host directory owned by this user and matches its bind identity")
+
+
+def _native_lifecycle_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
+    raw = _value(env, "SERAPH_WORKSPACE_LIFECYCLE_PATH")
+    if not raw or not Path(raw).is_absolute():
+        return Check("lifecycle_directory", "configuration_required", "SERAPH_WORKSPACE_LIFECYCLE_PATH must be absolute")
+    problem = _private_directory_problem(Path(raw), uid=probes.uid, private_mask=0o077)
+    if problem:
+        return Check("lifecycle_directory", "invalid", f"the lifecycle directory {problem}; {_chown_hint(Path(raw), chmod='700')}")
+    return Check("lifecycle_directory", "ready", "the lifecycle directory is private to this user")
+
+
+def _native_owner_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
+    try:
+        free, reason = probes.lease_free(env)
+    except Exception as exc:  # a reader failure is never a free lease
+        return Check("workspace_owner_free", "unavailable", f"owner lease check failed: {type(exc).__name__}")
+    if free:
+        return Check("workspace_owner_free", "ready", "no backend or maintenance command holds the workspace")
+    return Check("workspace_owner_free", "unavailable",
+                 f"{reason}: another backend (Compose or native) or a maintenance command holds the workspace")
+
+
+def _native_settings_env_check(env: Mapping[str, str]) -> Check:
+    if "SERAPH_SETTINGS_ENV_FILE" in env and env["SERAPH_SETTINGS_ENV_FILE"] == "":
+        return Check("settings_env_file", "ready", "the backend loads no dotenv file (.env.dev cannot leak in)")
+    return Check("settings_env_file", "invalid", "SERAPH_SETTINGS_ENV_FILE must be set and empty in native mode")
+
+
+def _host_of(authority: str) -> str | None:
+    """The host of one allowlist entry, or None where ``auth.middleware._hostname`` would not accept it."""
+    raw = authority.rstrip("/")
+    try:
+        parsed = urlsplit("//" + raw)
+        parsed.port  # validates the port
+    except ValueError:
+        return None
+    if parsed.netloc != raw or "@" in raw or raw.endswith(":") or any(character.isspace() for character in raw):
+        return None
+    if not raw.startswith("[") and raw.count(":") > 1:
+        return None
+    return parsed.hostname
+
+
+def _browser_origin(origin: str) -> str | None:
+    """The exact text a browser sends as Origin for this https origin; the backend compares it as text."""
+    scheme, separator, authority = origin.partition("://")
+    host = _host_of(authority)
+    if scheme.lower() != "https" or not separator or not host or not host.isascii():
+        return None
+    port = urlsplit("//" + authority).port
+    return f"https://{f'[{host}]' if ':' in host else host}{'' if port in (None, 443) else f':{port}'}"
+
+
+def _native_ingress_check(env: Mapping[str, str]) -> Check:
+    name = "https_ingress_config"
+    problems: list[str] = []
+    if not _bool(_value(env, "OPERATOR_AUTH_COOKIE_SECURE"), default=False):
+        problems.append("OPERATOR_AUTH_COOKIE_SECURE must be true")
+    if _bool(_value(env, "OPERATOR_AUTH_LOCAL_NO_LOGIN"), default=False):
+        problems.append("OPERATOR_AUTH_LOCAL_NO_LOGIN must be off")
+    origins = _csv(_value(env, "OPERATOR_AUTH_ALLOWED_ORIGINS"))
+    hosts = {_host_of(item) for item in _csv(_value(env, "OPERATOR_AUTH_ALLOWED_HOSTS"))} - {None}
+    if not origins:
+        problems.append("OPERATOR_AUTH_ALLOWED_ORIGINS is empty")
+    for origin in origins:
+        expected = _browser_origin(origin.rstrip("/"))
+        if expected is None:
+            problems.append("an allowed origin is not an https:// origin (write an international name in its xn-- form)")
+        elif origin.rstrip("/") != expected:
+            problems.append(f"write the allowed origin as {expected}, as browsers send it")
+        elif urlsplit(expected).hostname not in hosts:
+            problems.append(f"OPERATOR_AUTH_ALLOWED_HOSTS does not cover {urlsplit(expected).hostname}")
+    for variable in ("BACKEND_BIND_HOST", "OPERATOR_AUTH_TRUSTED_PROXY_IPS", "FORWARDED_ALLOW_IPS"):
+        values = _csv(_value(env, variable))
+        if not values or any(item not in LOOPBACK_ADDRESSES for item in values):
+            problems.append(f"{variable} must list loopback addresses only")
+    if problems:
+        return Check(name, "invalid", "; ".join(problems))
+    return Check(name, "ready", "secure cookie, https:// origins covered by the host list, loopback-only bind and proxy trust")
+
+
+def _native_container_check(probes: NativeProbes) -> Check:
+    if probes.in_container():
+        return Check("not_in_container", "invalid", "native host mode refuses to run in a container; use ./manage.sh -e prod up -d")
+    return Check("not_in_container", "ready", "running on the host")
+
+
+def _native_build_check(probes: NativeProbes) -> Check:
+    status, detail = probes.build_stamp()
+    return Check("host_build", "ready" if status == "ready" else "configuration_required", detail)
+
+
+def _native_python_check(probes: NativeProbes) -> Check:
+    if not probes.venv_python.is_file() or not os.access(probes.venv_python, os.X_OK):
+        return Check("python_runtime", "configuration_required",
+                     "backend/.venv is missing; run ./manage.sh -e prod host build")
+    if probes.python_version < (3, 12):
+        return Check("python_runtime", "invalid", "the backend needs Python 3.12 or newer")
+    return Check("python_runtime", "ready", "backend/.venv with Python {}.{}".format(*probes.python_version))
+
+
+def _native_sandbox_check(probes: NativeProbes) -> Check:
+    try:
+        report = probes.process_sandbox()
+    except Exception as exc:  # reported, never blocking (operator decision Q4)
+        return Check("process_sandbox", "degraded",
+                     f"process_isolation_unavailable:probe_failed ({type(exc).__name__}); agent command tools are blocked")
+    if report.get("available"):
+        return Check("process_sandbox", "ready", "agent commands run in the bubblewrap workspace view; "
+                     + _agent_internet_detail(report.get("agent_network")))
+    code = report.get("code") or "process_isolation_unavailable:probe_failed"
+    remedy = report.get("remedy") or ""
+    return Check("process_sandbox", "degraded",
+                 f"{code}: agent command tools are blocked, everything else runs" + (f"; fix: {remedy}" if remedy else ""))
+
+
+def _agent_internet_detail(network: object) -> str:
+    """The agent network's internet state for the preflight line (#1130 slice 2); reports, never blocks."""
+    if isinstance(network, Mapping) and network.get("egress") == "pasta":
+        return "internet: allowed through pasta (local network, cloud metadata and this host's addresses blocked)"
+    if isinstance(network, Mapping) and network.get("egress_code"):
+        remedy = network.get("egress_remedy") or ""
+        return f"internet: off ({network['egress_code']})" + (f"; fix: {remedy}" if remedy else "")
+    return "internet: unknown"
+
+
+def _native_cordis_check(env: Mapping[str, str], probes: NativeProbes) -> Check:
+    try:
+        status, detail = probes.cordis_runtime(env)
+    except Exception as exc:
+        return Check("cordis_runtime", "degraded", f"Cordis status failed: {type(exc).__name__}")
+    if status == "ready":
+        return Check("cordis_runtime", "ready", detail)
+    if detail == "node_probe_unresponsive":
+        # Not management-only (#1210): Node is there, it only answered slowly.
+        return Check("cordis_runtime", "degraded", f"{detail}: the start checks Node again and waits for its answer")
+    return Check("cordis_runtime", "degraded",
+                 f"{detail}: Seraph starts management-only (sign-in, status, settings and the vault); "
+                 "fix: npm ci --prefix runtime/cordis --ignore-scripts, then ./manage.sh -e prod host build "
+                 "(needs Node 24.13.1 with its npm 11.8.0, first on PATH and in CORDIS_NODE_PATH)")
+
+
+def native_host_checks(env: Mapping[str, str], probes: NativeProbes) -> list[Check]:
+    return [
+        _native_container_check(probes),
+        _native_workspace_check(env, probes),
+        _native_lifecycle_check(env, probes),
+        _native_owner_check(env, probes),
+        _native_settings_env_check(env),
+        _native_ingress_check(env),
+        _native_build_check(probes),
+        _native_python_check(probes),
+        _native_sandbox_check(probes),
+        _native_cordis_check(env, probes),
+    ]
+
+
+def build_preflight_report(env: Mapping[str, str] | None = None, *,
+                           native_probes: NativeProbes | None = None) -> dict[str, object]:
     """Build a local-only CPU-host readiness receipt.
 
     ``env`` is injectable for deterministic tests.  No function in this module
@@ -216,10 +523,14 @@ def build_preflight_report(env: Mapping[str, str] | None = None) -> dict[str, ob
 
     values = env if env is not None else os.environ
     production = _value(values, "DEPLOYMENT_ENVIRONMENT").lower() in {"prod", "production"}
+    native = _value(values, "SERAPH_HOST_MODE").lower() == NATIVE_HOST_MODE
     checks = [_auth_check(values, production=production), _workspace_check(values)]
     if production:
         checks.append(_channel_signing_check(values))
-        if _bool(_value(values, "SERAPH_PRODUCTION_MOUNT_CHECK"), default=False):
+        if native:
+            # The native host replaces the container-only mount check (#1138).
+            checks.extend(native_host_checks(values, native_probes or default_native_probes()))
+        elif _bool(_value(values, "SERAPH_PRODUCTION_MOUNT_CHECK"), default=False):
             checks.append(_production_mount_check(values))
         else:
             # The documented host invocation cannot inspect a container's
@@ -246,6 +557,7 @@ def build_preflight_report(env: Mapping[str, str] | None = None) -> dict[str, ob
     return {
         "schema": SCHEMA,
         "host_profile": "cpu",
+        "host_mode": NATIVE_HOST_MODE if native and production else "container",
         "core": {
             "status": core_status,
             "checks": [asdict(check) for check in checks],
@@ -265,6 +577,7 @@ def build_preflight_report(env: Mapping[str, str] | None = None) -> dict[str, ob
             "local_frontend_bind": "127.0.0.1",
             "local_backend_bind": "127.0.0.1",
             "container_backend_host_publication": "disabled",
+            "native_backend_bind": "127.0.0.1",
         },
         "overall_status": "ready" if core_status == "ready" else core_status,
     }
@@ -276,14 +589,15 @@ def _format_text(report: Mapping[str, object]) -> str:
     assert isinstance(core, Mapping)
     assert isinstance(inference, Mapping)
     reasons = ", ".join(str(item) for item in inference.get("reasons") or ()) or "none"
-    return "\n".join(
-        (
-            f"CPU-host core: {core.get('status')}",
-            f"OpenRouter inference: {inference.get('status')} (live proof: {inference.get('live_proof')})",
-            f"Inference reasons: {reasons}",
-            "GPU/CUDA/model weights/local model server/VLM wrapper: not required",
-        )
-    )
+    lines = [f"CPU-host core: {core.get('status')} ({report.get('host_mode')})"]
+    for check in core.get("checks") or ():
+        lines.append(f"  {check['name']}: {check['status']} - {check['detail']}")
+    lines.extend((
+        f"NEAR TEE inference: {inference.get('status')} (set up in Settings; live proof: {inference.get('live_proof')})",
+        f"Inference reasons: {reasons}",
+        "GPU/CUDA/model weights/local model server/VLM wrapper: not required",
+    ))
+    return "\n".join(lines)
 
 
 def _read_env_file(path: Path) -> dict[str, str]:

@@ -6,6 +6,7 @@ import pytest_asyncio
 
 from src.models.schemas import WSResponse
 from src.scheduler.connection_manager import BroadcastResult, ConnectionManager
+from tests.support.composition import set_scheduler_default
 from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
 
 
@@ -94,17 +95,19 @@ class TestConnectionManager:
 
 
 class TestSchedulerEngine:
-    def test_disabled_returns_none(self):
+    def test_disabled_returns_none(self, monkeypatch):
+        set_scheduler_default(monkeypatch, False)
         with patch("src.scheduler.engine.settings") as mock_settings:
-            mock_settings.scheduler_enabled = False
+            # SCHEDULER_ENABLED is retired (#1337): the settings value is never read.
+            mock_settings.scheduler_enabled = True
             from src.scheduler.engine import init_scheduler
             result = init_scheduler()
             assert result is None
 
     @pytest.mark.asyncio
-    async def test_enabled_starts_and_registers_jobs(self):
+    async def test_enabled_starts_and_registers_jobs(self, monkeypatch):
+        set_scheduler_default(monkeypatch, True)
         with patch("src.scheduler.engine.settings") as mock_settings:
-            mock_settings.scheduler_enabled = True
             mock_settings.memory_consolidation_interval_min = 30
             mock_settings.goal_check_interval_hours = 4
             mock_settings.calendar_scan_interval_min = 15
@@ -307,12 +310,12 @@ class TestSchedulerEngine:
         shutdown_scheduler()
 
     @pytest.mark.asyncio
-    async def test_sync_scheduled_jobs_registers_and_removes_dynamic_jobs(self, async_db):
+    async def test_sync_scheduled_jobs_registers_and_removes_dynamic_jobs(self, async_db, monkeypatch):
         from src.scheduler.engine import init_scheduler, shutdown_scheduler, sync_scheduled_jobs
         from src.scheduler.scheduled_jobs import scheduled_job_repository
 
+        set_scheduler_default(monkeypatch, True)
         with patch("src.scheduler.engine.settings") as mock_settings:
-            mock_settings.scheduler_enabled = True
             mock_settings.memory_consolidation_interval_min = 30
             mock_settings.goal_check_interval_hours = 4
             mock_settings.calendar_scan_interval_min = 15

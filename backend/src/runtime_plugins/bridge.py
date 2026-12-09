@@ -12,7 +12,7 @@ from typing import Any
 
 from src.utils.clock import get_clock
 
-from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition
+from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async, scoped_composition
 from .contracts import SERVICE_METHODS, validate_request, validate_result
 from .protocol import MAX_PENDING, ProtocolError, encode_frame, read_frame, rpc_deadline
 
@@ -28,7 +28,10 @@ def _callback_budget(native_binding: Any) -> int:
     return BRANCH_CALLBACKS.get(getattr(getattr(original, "binding", None), "native_branch", None), MAX_CALLBACKS)
 
 
-NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported"})
+NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported", "node_probe_unresponsive",
+                          "node_is_version_manager_shim"})
+# The build found an npm other than the exact reviewed pin (the pin itself is never relaxed).
+NPM_REASONS = frozenset({"npm_version_mismatch"})
 BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "build_receipt_invalid",
                            "runtime_package_invalid_or_missing", "package_pin_mismatch"})
 
@@ -37,34 +40,107 @@ BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "bu
 DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.sh -e prod up -d --build."
 
 
-def cordis_recovery(state: str, reason: str | None) -> str | None:
-    """The exact operator fix for a host that is not ready; never a fallback."""
+# The build accepts only this npm; a Node that bundles another one cannot build the package.
+_NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
+# Node on PATH is an asdf/mise/nodenv/volta shim: it cannot run in the keyless environment.
+_SHIM_FIX = ("node on PATH is a version-manager shim; set CORDIS_NODE_PATH in {env} to the real node (its manager's "
+             "which, e.g. `asdf which node`)")
+_NPM_FIX = "your Node bundles an npm other than 11.8.0; set CORDIS_NODE_PATH in {env} to Node 24.13.1, which bundles it"
+# A build step that outlived its bound on a busy machine; nothing is wrong with the install.
+BUSY_REASONS = frozenset({"npm_check_timed_out", "build_timed_out"})
+_FIRST_STEP = {"node_is_version_manager_shim": _SHIM_FIX, "npm_version_mismatch": _NPM_FIX}
+_NPM_CI = "npm ci --prefix runtime/cordis --ignore-scripts"
+# npm looks `node` up on PATH, so CORDIS_NODE_PATH alone does not reach it.
+_ON_PATH = "with your Node's directory first on PATH"
+
+
+def cordis_recovery(state: str, reason: str | None, *, management_only: bool = False) -> str | None:
+    """The exact operator fix for a host that is not ready; never a fallback.
+
+    It names the commands of the launcher this backend runs under: the native
+    production host (#1138), or the dev stack with the Docker equivalent.
+    ``management_only`` (#1210) leaves Docker out: Compose never boots that way.
+    A running backend must be stopped first: ``up`` leaves it as it is.
+    """
     if state == "ready":
         return None
-    return f"{_local_recovery(state, reason)} {DOCKER_RECOVERY}"
+    native, restart = _restart_commands()
+    manage = "./manage.sh -e prod" if native else "./manage.sh -e dev"
+    fix = _recovery_steps(state, reason, native=native, manage=manage, restart=restart)
+    return fix if native or management_only else f"{fix} {DOCKER_RECOVERY}"
 
 
-def _local_recovery(state: str, reason: str | None) -> str:
-    if reason in NODE_REASONS:
-        return ("Install Node 22.12+ or 24.x and set CORDIS_NODE_PATH to it (or put it first on PATH), "
-                "then run ./manage.sh -e dev cordis build and restart with ./manage.sh -e dev local up.")
-    if reason == "build_dependencies_missing":
-        return ("Run npm ci --prefix runtime/cordis --ignore-scripts (Node 24.13.1, npm 11.8.0), then restart with "
-                "./manage.sh -e dev local up, which builds the package.")
-    if reason in BUILD_REASONS:
-        return "Run ./manage.sh -e dev cordis build, then restart with ./manage.sh -e dev local up."
+def _restart_commands() -> tuple[bool, str]:
+    """Whether this is the native production host, and its stop-then-start commands."""
+    from config.settings import settings
+    if settings.seraph_host_mode.strip().lower() == "native":
+        return True, "./manage.sh -e prod host down and ./manage.sh -e prod host up (or restart your systemd unit)"
+    return False, "./manage.sh -e dev local down and ./manage.sh -e dev local up"
+
+
+def drift_recovery() -> str:
+    """The fix for a running build its owner row does not name: a full restart, whose boot records it."""
+    native, restart = _restart_commands()
+    fix = f"Restart Seraph so boot records the running Cordis build: {restart}."
+    return fix if native else f"{fix} {DOCKER_RECOVERY}"
+
+
+def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str, restart: str) -> str:
+    if reason in NODE_REASONS or reason in NPM_REASONS or reason in BUILD_REASONS or reason == "build_dependencies_missing":
+        steps = []
+        # A changed pin needs the locked dependencies again: no build installs them.
+        install = reason not in BUILD_REASONS or reason == "package_pin_mismatch"
+        if reason in NODE_REASONS or reason in NPM_REASONS:
+            steps.append(_FIRST_STEP.get(reason, _NODE_FIX).format(env=".env.prod" if native else ".env.dev (or put it first on PATH)"))
+        if install and not native:
+            steps.append(f"{_ON_PATH} run {_NPM_CI}")
+        if native:
+            # `host build` refuses while the backend runs.
+            text = ", ".join(("stop the backend (./manage.sh -e prod host down, or your systemd unit)", *steps,
+                              f"{_ON_PATH} (npm 11.8.0) run {_NPM_CI + ' and ' if install else ''}"
+                              "./manage.sh -e prod host build"))
+            text += ", then start it again."
+        else:
+            if reason in BUILD_REASONS:
+                # This command reads no env file, so it does not know CORDIS_NODE_PATH.
+                steps.append("run ./manage.sh -e dev cordis build (npm 11.8.0; add --node with your CORDIS_NODE_PATH "
+                             "if you set one)")
+            # Otherwise `local up` builds the package itself, with the configured Node.
+            text = ", ".join(steps) + f", then restart with {restart}."
+        return text[0].upper() + text[1:]
+    if reason in BUSY_REASONS:
+        again = ("stop the backend, run ./manage.sh -e prod host build again, then start it" if native
+                 else f"restart with {restart}, which builds again")
+        return f"The Cordis build did not finish in time; the machine was probably too busy. When it is less busy, {again}."
+    if reason == PROVIDER_HANDSHAKE_DEFERRED:
+        return ("An in-process maintenance step is running; this runtime starts again through the normal "
+                f"start path when the step resumes successfully. If the step failed, restart with {restart}.")
     if state == "cleanup_unknown":
-        return "Reconcile the unknown Cordis cleanup, then restart with ./manage.sh -e dev local up."
-    return "Restart with ./manage.sh -e dev local up; if it stays blocked run ./manage.sh -e dev cordis probe."
+        return f"Reconcile the unknown Cordis cleanup, then restart with {restart}."
+    return f"Restart with {restart}; if it stays blocked run {manage} cordis probe."
 
 
 class HostBlocked(RuntimeError):
     """Only Cordis-dependent work is blocked; current Python core remains usable."""
 
 
+# A boot that met an in-process maintenance window during its provider handshake (#1344).
+PROVIDER_HANDSHAKE_DEFERRED = "provider_handshake_deferred_maintenance"
+
+
+class ProviderHandshakeDeferred(HostBlocked):
+    """The provider worker refused this boot's handshake because a maintenance window
+    is (or was, since its reports) open. The boot never admits and its child stops;
+    the worker restarts it once, through ``restart_deferred``, when the window ends."""
+
+    def __init__(self) -> None:
+        super().__init__(PROVIDER_HANDSHAKE_DEFERRED)
+
+
 # A boot whose provider reports cannot be produced or acknowledged never admits (#1024).
 _PROVIDER_REPORT_BLOCKS = frozenset({"provider_reports_unavailable", "provider_report_invalid",
-                                     "provider_report_not_acknowledged", "provider_activation_unavailable"})
+                                     "provider_report_not_acknowledged", "provider_activation_unavailable",
+                                     PROVIDER_HANDSHAKE_DEFERRED})
 
 
 @dataclass
@@ -114,6 +190,8 @@ class CordisHost:
         self.facade_activation_source: Any = None
         # Facade domains this boot activated: deactivated (best effort) at stop.
         self._facade_activations: dict[str, dict[str, Any]] = {}
+        # (reports source set, activation source set) for the current boot (#1344).
+        self._boot_sources: tuple[bool, bool] = (False, False)
 
     @property
     def admitting(self) -> bool:
@@ -163,6 +241,12 @@ class CordisHost:
                 "transient_failures": getattr(self.service_dispatch, "transient_failures", 0),
                 "last_transient_reason": getattr(self.service_dispatch, "last_transient_reason", None)}
 
+    def decline(self, reason: str | None) -> None:
+        """Report why a management-only boot (#1210) never starts the child; ``None`` ends that boot."""
+        if self.process is not None and not self._reaped:
+            raise HostBlocked("resource ownership conflict")
+        self.state, self.reason = ("stopped", "not_started") if reason is None else ("blocked", reason)
+
     def _task(self, name: str, coroutine: Any) -> asyncio.Task[Any]:
         if name in self._tasks:
             coroutine.close()
@@ -185,96 +269,137 @@ class CordisHost:
         if self._cleanup_task is not None and not self._cleanup_task.done():
             await asyncio.shield(self._cleanup_task)
         async with self._lifecycle_lock:
-            if self.admitting:
-                return True
-            if self._cleanup_state == "unknown":
-                self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
+            return await self._start_locked()
+
+    async def restart_deferred(self, boot_nonce: str | None, *, may_start: Any = None) -> bool:
+        """Start again through the normal start path, only for the boot the worker deferred (#1344).
+
+        Keyed to identity, never to time: the host must still be the blocked boot
+        whose provider handshake met the maintenance window (same boot nonce, same
+        typed reason). A host that was stopped, restarted, fenced or left with
+        unknown cleanup since is not touched. Under the lifecycle lock (so a
+        teardown that ran while this waited is seen), the provider sources the
+        deferred boot had must still be set and ``may_start`` (the owner's own
+        predicate, e.g. "not shutting down") must still hold: a restart never
+        becomes a boot that admits without its reports and facade answers.
+        """
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            await asyncio.shield(self._cleanup_task)
+        async with self._lifecycle_lock:
+            if (boot_nonce is None or self.boot_nonce != boot_nonce or self.state != "blocked"
+                    or self.reason != PROVIDER_HANDSHAKE_DEFERRED or self._cleanup_state != "clean"):
                 return False
-            if self.process is not None and not self._reaped:
-                await self._stop_owned(preserve_blocked=False)
-                if self._cleanup_state != "clean":
-                    return False
-            try:
-                self.reviewed = (reviewed_composition(node_path=self.node_path) if self.package_root is None
-                                 else reviewed_composition(node_path=self.node_path, root=self.package_root))
-            except CompositionBlocked as exc:
-                self.state, self.reason = "blocked", exc.reason
-                self._plugins = []
+            if self._boot_sources != (self.provider_reports_source is not None,
+                                      self.facade_activation_source is not None):
                 return False
-            if self._native_services and self.service_dispatch is None:
-                # Construction has no DB/contact side effects. Resolve the fixed
-                # owner only after the reviewed package preflight.
-                from .dispatch import NativeServiceDispatcher
-                self.service_dispatch = NativeServiceDispatcher()
-            self.state, self.reason = "starting", None
-            self.boot_nonce = secrets.token_hex(32)
-            self._provider_reports = {}
-            self._facade_activations = {}
-            self._readiness_checked_at = None
-            self._in_seq = self._out_seq = 0
-            self._pending.clear()
-            self._tasks.clear()
-            self._cleanup_state, self._cordis_disposal = "pending", "not_started"
-            self._reaped, self.stderr_bytes = False, 0
-            self.process = None
-            # Reserve process ownership before subprocess creation. Shield creation
-            # so cancellation cannot lose the returned trusted child handle.
-            spawn = self._task("spawn", asyncio.create_subprocess_exec(
-                str(self.reviewed.node), str(self.reviewed.entrypoint),
-                cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=1_048_580,
-            ))
-            try:
-                self.process = await asyncio.shield(spawn)
-                # The loop that owns the child's pipes; other loops must hop onto it (#1020).
-                self.owner_loop = asyncio.get_running_loop()
-                self._task("stdout", self._read_loop())
-                self._task("stderr", self._stderr_loop())
-                response = await self._rpc("bootstrap.hello", internal=True)
-                self._plugins = response["payload"]["plugins"]
-                self._verify_plugins(self._plugins)
-                if self.provider_reports_source is not None:
-                    # Every boot's facades learn what Python currently hosts
-                    # before the host admits anything (#1024); a source or
-                    # report failure blocks this boot and stops the child.
-                    try:
-                        reports = await self.provider_reports_source()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
-                        raise HostBlocked("provider_reports_unavailable") from exc
-                    from .protocol import validate_provider_report
-                    try:
-                        reports = [validate_provider_report(dict(report), "provider.readiness") for report in reports]
-                    except (ProtocolError, TypeError, ValueError) as exc:
-                        raise HostBlocked("provider_report_invalid") from exc
-                    await self._send_provider_reports(reports)
-                if self.facade_activation_source is not None:
-                    try:
-                        await self.facade_activation_source(self)
-                    except asyncio.CancelledError:
-                        raise
-                    except ProtocolError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
-                        raise HostBlocked("provider_activation_unavailable") from exc
-                self.state, self.reason = "ready", None
-                return True
-            except asyncio.CancelledError:
-                self.process = await spawn
-                self.state, self.reason = "blocked", "startup_cancelled"
-                await self._stop_owned(preserve_blocked=True)
-                raise
-            except HostBlocked as exc:
-                self.state, self.reason = "blocked", self.reason or (
-                    exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
-                await self._stop_owned(preserve_blocked=True)
+            if may_start is not None and not may_start():
                 return False
-            except (OSError, ProtocolError, asyncio.TimeoutError):
-                self.state, self.reason = "blocked", self.reason or "child_failed"
-                await self._stop_owned(preserve_blocked=True)
+            return await self._start_locked()
+
+    async def _start_locked(self) -> bool:
+        if self.admitting:
+            return True
+        if self._cleanup_state == "unknown":
+            self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
+            return False
+        if self.process is not None and not self._reaped:
+            await self._stop_owned(preserve_blocked=False)
+            if self._cleanup_state != "clean":
                 return False
+        try:
+            # #1424: awaited, so the loop keeps serving while ``node --version`` runs.
+            self.reviewed = (await reviewed_composition_async(node_path=self.node_path)
+                             if self.package_root is None else
+                             await reviewed_composition_async(node_path=self.node_path, root=self.package_root))
+        except CompositionBlocked as exc:
+            self.state, self.reason = "blocked", exc.reason
+            self._plugins = []
+            return False
+        # #1210: the child composes only what the booted profile selects (headless drops the cockpit and edge).
+        from .profiles import booted_profile
+        booted = booted_profile()
+        self.reviewed = scoped_composition(self.reviewed, None if booted is None else booted.profile.bundles)
+        if self._native_services and self.service_dispatch is None:
+            # Construction has no DB/contact side effects. Resolve the fixed
+            # owner only after the reviewed package preflight.
+            from .dispatch import NativeServiceDispatcher
+            self.service_dispatch = NativeServiceDispatcher()
+        # Read once per boot: a source cleared mid-start (shutdown) never turns this
+        # boot into one that admits without its reports and facade answers.
+        reports_source, activation_source = self.provider_reports_source, self.facade_activation_source
+        # Which sources this boot ran with: a deferred restart needs the same ones (#1344).
+        self._boot_sources = (reports_source is not None, activation_source is not None)
+        self.state, self.reason = "starting", None
+        self.boot_nonce = secrets.token_hex(32)
+        self._provider_reports = {}
+        self._facade_activations = {}
+        self._readiness_checked_at = None
+        self._in_seq = self._out_seq = 0
+        self._pending.clear()
+        self._tasks.clear()
+        self._cleanup_state, self._cordis_disposal = "pending", "not_started"
+        self._reaped, self.stderr_bytes = False, 0
+        self.process = None
+        # Reserve process ownership before subprocess creation. Shield creation
+        # so cancellation cannot lose the returned trusted child handle.
+        spawn = self._task("spawn", asyncio.create_subprocess_exec(
+            *self.reviewed.child_argv,
+            cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=1_048_580,
+        ))
+        try:
+            self.process = await asyncio.shield(spawn)
+            # The loop that owns the child's pipes; other loops must hop onto it (#1020).
+            self.owner_loop = asyncio.get_running_loop()
+            self._task("stdout", self._read_loop())
+            self._task("stderr", self._stderr_loop())
+            response = await self._rpc("bootstrap.hello", internal=True)
+            self._plugins = response["payload"]["plugins"]
+            self._verify_plugins(self._plugins)
+            if reports_source is not None:
+                # Every boot's facades learn what Python currently hosts
+                # before the host admits anything (#1024); a source or
+                # report failure blocks this boot and stops the child. The
+                # source is given this host so a handshake that meets a
+                # maintenance window is deferred for this boot (#1344).
+                try:
+                    reports = await reports_source(self)
+                except (asyncio.CancelledError, ProviderHandshakeDeferred):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
+                    raise HostBlocked("provider_reports_unavailable") from exc
+                from .protocol import validate_provider_report
+                try:
+                    reports = [validate_provider_report(dict(report), "provider.readiness") for report in reports]
+                except (ProtocolError, TypeError, ValueError) as exc:
+                    raise HostBlocked("provider_report_invalid") from exc
+                await self._send_provider_reports(reports)
+            if activation_source is not None:
+                try:
+                    await activation_source(self)
+                except (asyncio.CancelledError, ProviderHandshakeDeferred):
+                    raise
+                except ProtocolError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
+                    raise HostBlocked("provider_activation_unavailable") from exc
+            self.state, self.reason = "ready", None
+            return True
+        except asyncio.CancelledError:
+            self.process = await spawn
+            self.state, self.reason = "blocked", "startup_cancelled"
+            await self._stop_owned(preserve_blocked=True)
+            raise
+        except HostBlocked as exc:
+            self.state, self.reason = "blocked", self.reason or (
+                exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
+            await self._stop_owned(preserve_blocked=True)
+            return False
+        except (OSError, ProtocolError, asyncio.TimeoutError):
+            self.state, self.reason = "blocked", self.reason or "child_failed"
+            await self._stop_owned(preserve_blocked=True)
+            return False
 
     def _verify_plugins(self, plugins: list[dict[str, Any]]) -> None:
         assert self.reviewed is not None

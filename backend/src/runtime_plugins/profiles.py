@@ -28,14 +28,15 @@ issue that removes it. ``inventory.ENV_FLAGS`` classifies every flag.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from .protocol import ProtocolError, decode_json
 from .trust import DOMAIN_BUNDLES, TRUST_BUNDLE
@@ -140,19 +141,23 @@ def _row(row_id: str, env_setting: str, *, values: tuple[bool, ...] = (False, Tr
 
 # The closed patchable-row catalogue. ADR-036 §6: each composition-selecting
 # environment flag gets a row and a removal issue; SCHEDULER_ENABLED was the
-# first row (#1204) and is the first on the removal path (#1206). Every other
-# boolean setting and launcher flag is classified in ``inventory.ENV_FLAGS``.
+# first row (#1204) and the first retired (#1337): its env value is no longer
+# read. Every other boolean setting and launcher flag is classified in
+# ``inventory.ENV_FLAGS``.
 PATCH_ROWS: dict[str, PatchRow] = {row.row_id: row for row in (
-    _row("seraph.scheduler.v1#enabled", "scheduler_enabled", default=True, env_stage="deprecated",
+    _row("seraph.scheduler.v1#enabled", "scheduler_enabled", default=True, env_stage="retired",
          removal_issue="#1337"),
-    _row("seraph.delegation.v1#enabled", "use_delegation", default=False, removal_issue="#1338"),
+    # Deprecated (#1338-#1341): still the base layer, noticed at each boot that sets them. They can
+    # be retired no earlier than the release after the first one that ships them deprecated.
+    _row("seraph.delegation.v1#enabled", "use_delegation", default=False, env_stage="deprecated",
+         removal_issue="#1338"),
     _row("seraph.scheduler.v1#screenshot_folder_ingest", "screenshot_folder_ingest_enabled", values=(False,),
-         default=True, removal_issue="#1339"),
+         default=True, env_stage="deprecated", removal_issue="#1339"),
     _row("seraph.scheduler.v1#screenshot_observation_digest", "screenshot_observation_digest_enabled",
-         values=(False,), default=True, removal_issue="#1340"),
+         values=(False,), default=True, env_stage="deprecated", removal_issue="#1340"),
     # Disable-only: a patch never undoes an operator's END_OF_DAY_REPORT_ENABLED=false.
     _row("seraph.scheduler.v1#end_of_day_report", "end_of_day_report_enabled", values=(False,), default=True,
-         removal_issue="#1341"),
+         env_stage="deprecated", removal_issue="#1341"),
 )}
 SCHEDULER_ROW = "seraph.scheduler.v1#enabled"
 DELEGATION_ROW = "seraph.delegation.v1#enabled"
@@ -176,9 +181,59 @@ SECURITY_SETTINGS = frozenset({
     "email_reports_preview_required", "smtp_use_tls", "llm_log_enabled", "llm_log_content",
     "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider", "seraph_vlm_mode",
     "daemon_enabled", "proxy_enabled", "seraph_screen_analysis_provider", "seraph_screen_analysis_enabled",
-    "seraph_preserve_screen_captures",
+    "seraph_preserve_screen_captures", "seraph_host_mode", "seraph_management_only",
 })
 _ROW_ID = re.compile(r"(seraph\.[a-z0-9-]+\.v[0-9]+)#([a-z][a-z0-9_]{0,63})\Z")
+# #1309 (ADR-036 §6 "a row that names a reviewed provider for an existing seam"):
+# ``seraph.connectors.v1#provider_<connector_id>`` turns one reviewed connector
+# provider on or off. It grants nothing (turning it on only lets its Connect
+# button appear) and has no environment base layer, so it is not in PATCH_ROWS.
+CONNECTORS_DOMAIN = "seraph.connectors.v1"
+CONNECTOR_ROW_PREFIX = "provider_"
+
+
+def connector_row_id(connector_id: str) -> str:
+    return f"{CONNECTORS_DOMAIN}#{CONNECTOR_ROW_PREFIX}{connector_id}"
+
+
+def reviewed_connector_pins(root: Path | None = None) -> Mapping[str, str]:
+    """Connector id -> pinned manifest digest, from the reviewed Cordis profile, validated.
+
+    Reads ``profile.json`` once and checks it with ``composition.validate_profile``
+    (each pinned manifest present, valid and unchanged), the same check boot
+    makes. ``compose_profile`` calls this once per composition and records the
+    result on the ``ComposedProfile``. An unreadable or invalid profile pins
+    none (fail closed).
+    """
+    from . import composition
+    base = composition.PACKAGE_ROOT if root is None else root
+    try:
+        profile = composition.validate_profile(decode_json((base / "profile.json").read_bytes()), root=base)
+        spec = next((item for item in profile["plugins"] if item.get("id") == composition.CONNECTORS_PLUGIN), None)
+        providers = {} if spec is None else dict(spec["config"]["providers"])
+    except (OSError, ProtocolError, composition.CompositionBlocked, KeyError, TypeError, AttributeError,
+            ValueError):
+        return MappingProxyType({})
+    return MappingProxyType(providers)
+
+
+def composed_connectors() -> frozenset[str]:
+    """The connector ids the booted, validated composition pins with a manifest digest.
+
+    Only these may be turned on or off by a patch row: a row can never add a
+    connector the reviewed profile did not pin. This reads the composition this
+    process booted through (``boot_profile``), never ``profile.json`` again; a
+    process that has not booted a composition composes none (fail closed).
+    """
+    booted = _booted
+    return frozenset() if booted is None else frozenset(booted.connectors)
+
+
+def _connector_row(domain: str, field: str) -> str | None:
+    """The connector id a provider row names, or None when the row is not a connector provider row."""
+    if domain != CONNECTORS_DOMAIN or not field.startswith(CONNECTOR_ROW_PREFIX):
+        return None
+    return field[len(CONNECTOR_ROW_PREFIX):]
 
 
 @dataclass(frozen=True)
@@ -189,7 +244,9 @@ class Profile:
     # "non_production" (anything else, matching what operator authentication and
     # the worker already accept) or "any".
     environments: str
-    # The environment file the managed launcher reads; None means either.
+    # The environment file the managed launcher reads; None means either. The
+    # launcher names the file it read in ``LAUNCHER_ENV_FILE_ENV``, and
+    # ``compose_profile`` refuses a profile whose file differs (#1417).
     env_file: str | None
     patch: tuple[dict[str, Any], ...] = ()
 
@@ -228,6 +285,9 @@ class ComposedProfile:
     # Each catalogued row's environment base layer; None when the environment
     # was not read (the offline dump, which never reads settings).
     env_base: tuple[EnvBase, ...] | None = None
+    # #1309: connector id -> pinned manifest digest of the validated reviewed
+    # profile this composition judged its connector rows against.
+    connectors: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def env_base_payload(self) -> dict[str, Any]:
         if self.env_base is None:
@@ -282,8 +342,13 @@ def validate_bundles(bundles: Any) -> tuple[str, ...]:
     return tuple(bundles)
 
 
-def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...]) -> list[tuple[str, Any, str]]:
-    """One patch layer's rows. Closed allow-list: anything not catalogued is refused."""
+def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...],
+                   connectors: frozenset[str] = frozenset()) -> list[tuple[str, Any, str]]:
+    """One patch layer's rows. Closed allow-list: anything not catalogued is refused.
+
+    ``connectors`` are the connector ids the validated reviewed profile pins;
+    a connector row naming any other reviewed connector is refused.
+    """
     if type(rows) not in (tuple, list):
         raise CompositionProfileInvalid("patch_invalid")
     if len(rows) > MAX_PATCH_ROWS:
@@ -309,6 +374,24 @@ def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...]) -> list[t
             raise CompositionProfileInvalid("patch_provider_unreviewed", row_id=row_id)
         if set(row) != {"id", "value"}:
             raise CompositionProfileInvalid("patch_row_invalid", row_id=row_id)
+        connector_id = _connector_row(domain, match[2])
+        if connector_id is not None:
+            from src.connectors.manifest import CONNECTOR_PROVIDERS
+            if connector_id not in CONNECTOR_PROVIDERS:
+                # No reviewed provider, so no reviewed manifest: the row can name nothing.
+                raise CompositionProfileInvalid("connector_manifest_missing", row_id=row_id)
+            if connector_id not in connectors:
+                # Reviewed, but the reviewed profile pins no manifest digest for it.
+                raise CompositionProfileInvalid("connector_provider_not_composed", row_id=row_id)
+            if DOMAIN_BUNDLES.get(CONNECTORS_DOMAIN) not in bundles:
+                raise CompositionProfileInvalid("patch_row_bundle_not_selected", row_id=row_id)
+            if type(row["value"]) is not bool:
+                raise CompositionProfileInvalid("patch_value_invalid", row_id=row_id)
+            if row_id in seen:
+                raise CompositionProfileInvalid("patch_row_duplicate", row_id=row_id)
+            seen.add(row_id)
+            applied.append((row_id, row["value"], layer))
+            continue
         spec = PATCH_ROWS.get(row_id)
         if spec is None:
             raise CompositionProfileInvalid("patch_row_unknown", row_id=row_id)
@@ -413,11 +496,17 @@ def env_base_layer(applied: list[tuple[str, Any, str]], env_values: dict[str, An
 
 def compose_profile(requested: str | None, *, deployment_environment: str, local_no_login: bool,
                     operator_patch: list[Any] | None, profiles: dict[str, Profile] | None = None,
-                    env_values: dict[str, Any] | None = None) -> ComposedProfile:
+                    env_values: dict[str, Any] | None = None,
+                    connector_pins: Mapping[str, str] | None = None,
+                    launcher_env_file: str | None = None) -> ComposedProfile:
     """Validate the selected profile and its layers; raise ``CompositionProfileInvalid`` before boot.
 
     ``env_values`` are the row settings the environment sets explicitly; None
-    means the environment was not read (the offline dump).
+    means the environment was not read (the offline dump). ``connector_pins``
+    are the reviewed profile's pinned connectors; None reads and validates
+    them once (``reviewed_connector_pins``). ``launcher_env_file`` is the env
+    file the managed launcher says it read; None (or empty) means no managed
+    launcher started this process, so there is nothing to compare.
     """
     catalogue = PROFILES if profiles is None else profiles
     profile_id, source = resolve_profile_id(requested, deployment_environment)
@@ -430,16 +519,27 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
             profile.environments == "production" and not production) or (
             profile.environments == "non_production" and production):
         raise CompositionProfileInvalid("profile_environment_mismatch")
+    if launcher_env_file and profile.env_file is not None and launcher_env_file != profile.env_file:
+        # #1417: the profile names the env file its launcher reads; a launcher
+        # that read another one would boot this profile on the wrong settings.
+        raise CompositionProfileInvalid("profile_env_file_mismatch")
     if local_no_login and environment in PRODUCTION_ENVIRONMENTS:
         # Startup validation already refuses this; a profile never carries it either.
         raise CompositionProfileInvalid("profile_no_login_forbidden")
     bundles = validate_bundles(profile.bundles)
-    applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles)
+    pins = MappingProxyType(dict(reviewed_connector_pins() if connector_pins is None else connector_pins))
+    connectors = frozenset(pins)
+    applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles, connectors=connectors)
     if operator_patch is not None:
-        applied += validate_patch(operator_patch, layer="operator", bundles=bundles)
+        applied += validate_patch(operator_patch, layer="operator", bundles=bundles, connectors=connectors)
     env_base = None if env_values is None else env_base_layer(applied, env_values)
-    return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base)
+    return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base, pins)
 
+
+# The basename of the env file the managed launcher read (``manage.sh``, and the
+# Compose files for their containers); unset when no managed launcher started
+# this process (#1417).
+LAUNCHER_ENV_FILE_ENV = "SERAPH_LAUNCHER_ENV_FILE"
 
 # The composition this process booted through (one per process, set by the
 # lifespan before any provider activates and cleared on shutdown).
@@ -453,7 +553,8 @@ def boot_profile() -> ComposedProfile:
     composed = compose_profile(settings.composition_profile, deployment_environment=settings.deployment_environment,
                                local_no_login=bool(settings.operator_auth_local_no_login),
                                operator_patch=load_operator_patch(Path(settings.workspace_dir)),
-                               env_values=explicit_env_values(settings))
+                               env_values=explicit_env_values(settings),
+                               launcher_env_file=os.environ.get(LAUNCHER_ENV_FILE_ENV) or None)
     _booted = composed
     return composed
 
@@ -492,6 +593,12 @@ def effective_row(row_id: str, base: Any = _UNSET) -> Any:
         set_by_patch, value = _booted.value(row_id)
         if set_by_patch:
             return value
+    # #1417: with no booted composition (tests, offline tools, a process that
+    # never ran the lifespan) the patch layers are not consulted at all, so an
+    # operator patch row is not applied. Every entry point that serves the app
+    # or runs its jobs must call ``boot_profile`` first, as the lifespan does
+    # before any provider starts; tests/test_composition_profiles_1204.py pins
+    # this fallback.
     if spec.env_stage == "retired":
         # The removed env flag is never read again; boot already refused a value it would drop.
         return spec.default
@@ -502,26 +609,27 @@ def effective_row(row_id: str, base: Any = _UNSET) -> Any:
 
 
 def scheduler_enabled(base: Any = _UNSET) -> bool:
+    """The ``seraph.scheduler.v1#enabled`` row; SCHEDULER_ENABLED is retired (#1337), so ``base`` is never read."""
     return bool(effective_row(SCHEDULER_ROW, base))
 
 
 def delegation_enabled(base: Any = _UNSET) -> bool:
-    """USE_DELEGATION, or the ``seraph.delegation.v1#enabled`` row."""
+    """Deprecated USE_DELEGATION (still the base layer), or the ``seraph.delegation.v1#enabled`` row."""
     return bool(effective_row(DELEGATION_ROW, base))
 
 
 def screenshot_folder_ingest_enabled(base: Any = _UNSET) -> bool:
-    """SCREENSHOT_FOLDER_INGEST_ENABLED, or the disable-only screenshot-folder ingest row."""
+    """Deprecated SCREENSHOT_FOLDER_INGEST_ENABLED (still the base), or the disable-only ingest row."""
     return bool(effective_row(SCREENSHOT_FOLDER_INGEST_ROW, base))
 
 
 def screenshot_observation_digest_enabled(base: Any = _UNSET) -> bool:
-    """SCREENSHOT_OBSERVATION_DIGEST_ENABLED, or the disable-only digest row."""
+    """Deprecated SCREENSHOT_OBSERVATION_DIGEST_ENABLED (still the base layer), or the disable-only digest row."""
     return bool(effective_row(SCREENSHOT_OBSERVATION_DIGEST_ROW, base))
 
 
 def end_of_day_report_enabled(base: Any = _UNSET) -> bool:
-    """END_OF_DAY_REPORT_ENABLED, or the end-of-day report row."""
+    """Deprecated END_OF_DAY_REPORT_ENABLED (still the base layer), or the end-of-day report row."""
     return bool(effective_row(END_OF_DAY_REPORT_ROW, base))
 
 
@@ -580,19 +688,33 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
         return (f"Composition refused: {spec.env_name} was removed ({spec.removal_issue}). Add the row "
                 f'{{"id": "{spec.row_id}", "value": ...}} to <workspace>/{OPERATOR_PATCH_FILE} with the value '
                 f"you set, or delete {spec.env_name} from the environment file, then restart.")
+    if error.reason == "connector_manifest_missing":
+        from src.connectors.manifest import CONNECTOR_PROVIDERS
+        reviewed = ", ".join(connector_row_id(item) for item in sorted(CONNECTOR_PROVIDERS)) or "none yet"
+        return (f"Composition refused: connector_manifest_missing. A {CONNECTORS_DOMAIN}#provider_* row names a "
+                f"connector with no reviewed manifest; remove it from <workspace>/{OPERATOR_PATCH_FILE} "
+                f"(reviewed connector rows: {reviewed}), then restart.")
+    if error.reason == "connector_provider_not_composed":
+        return (f"Composition refused: connector_provider_not_composed. A {CONNECTORS_DOMAIN}#provider_* row names "
+                f"a connector the reviewed profile does not compose; remove it from <workspace>/{OPERATOR_PATCH_FILE}, "
+                "then restart.")
     if error.reason.startswith("operator_patch") or error.reason.startswith("patch_"):
         # Only a catalogued row id is echoed; operator file text never reaches the log.
         where = "" if error.row_id is None else f" (row {error.row_id if error.row_id in PATCH_ROWS else 'redacted'})"
         return (f"Composition refused: {error.reason}{where}. Fix or remove <workspace>/{OPERATOR_PATCH_FILE} "
                 "(rows: " + ", ".join(sorted(PATCH_ROWS)) + "), then restart.")
+    if error.reason == "profile_env_file_mismatch":
+        return ("Composition refused: profile_env_file_mismatch. The launcher read a different env file than "
+                "the profile names (local: .env.dev, prod: .env.prod). Start with the matching ./manage.sh -e "
+                "environment or set COMPOSITION_PROFILE to the profile for that file, then restart.")
     return (f"Composition refused: {error.reason}. Set COMPOSITION_PROFILE to one of "
             + ", ".join(PROFILES) + " that matches DEPLOYMENT_ENVIRONMENT (or leave it empty), then restart.")
 
 
-__all__ = ["BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
+__all__ = ["LAUNCHER_ENV_FILE_ENV", "BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
            "ENV_IGNORED_EVENT", "ENV_STAGES", "Bundle", "ComposedProfile", "CompositionProfileInvalid", "EnvBase",
            "OPERATOR_PATCH_FILE", "PATCH_ROWS", "PATCH_SCHEMA", "PROFILES", "PatchRow", "Profile",
-           "SCHEDULER_ROW", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
+           "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "reviewed_connector_pins", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
            "SECURITY_SETTINGS", "boot_profile", "booted_profile", "compose_profile", "decode_operator_patch",
            "delegation_enabled", "effective_row", "end_of_day_report_enabled", "env_base_layer",
            "env_base_notices", "explicit_env_values", "load_operator_patch", "record_env_base_layer",

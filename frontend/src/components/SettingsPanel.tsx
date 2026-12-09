@@ -14,6 +14,7 @@ import { DiagnosticsTab } from "./settings/DiagnosticsTab";
 import { ScreenshotFolderPanel } from "./settings/ScreenshotFolderPanel";
 import { ReportDeliveryPanel } from "./settings/ReportDeliveryPanel";
 import { ArtifactStorageScope } from "./settings/settingsData";
+import { AgentNetworkAllowListPanel } from "./settings/AgentNetworkAllowListPanel";
 import { BackgroundInferencePanel } from "./settings/BackgroundInferencePanel";
 import { TelegramPairingPanel } from "./settings/TelegramPairingPanel";
 import { CalendarConnectionPanel } from "./settings/CalendarConnectionPanel";
@@ -21,6 +22,7 @@ import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfile
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
 import { GitHubActivityPanel } from "./settings/GitHubActivityPanel";
+import { ConnectorAccounts } from "./settings/ConnectorAccounts";
 import { MoltbookConnectionPanel } from "./settings/MoltbookConnectionPanel";
 import { ForgejoTitlePanel } from "./settings/ForgejoTitlePanel";
 import { RepoSandboxPanel } from "./settings/RepoSandboxPanel";
@@ -863,6 +865,9 @@ export function SettingsPanel() {
               ownerSessionId={operatorAuth?.session.session_id ?? null}
             />
           </SettingsGroup>
+          <SettingsGroup anchor="connectors">
+            <ConnectorAccounts />
+          </SettingsGroup>
           <SettingsGroup anchor="native" title="Native">
             <DaemonStatus />
             <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
@@ -882,6 +887,9 @@ export function SettingsPanel() {
           </SettingsGroup>
           <SettingsGroup anchor="repo-sandbox">
             <RepoSandboxPanel />
+          </SettingsGroup>
+          <SettingsGroup anchor="agent-network">
+            <AgentNetworkAllowListPanel />
           </SettingsGroup>
           {/* The screenshot folder and reports share one artifact-storage read (#1280 PR 3). */}
           <ArtifactStorageScope>{(storage) => (

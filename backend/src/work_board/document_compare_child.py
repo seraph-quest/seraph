@@ -12,14 +12,30 @@ import sys
 
 MAX_PAIR = 3 * 1024 * 1024
 MAX_OUTPUT = 512 * 1024
+# Typed refusal (#1350): macOS cannot set RLIMIT_AS, so comparison stays refused.
+MEMORY_LIMIT_UNSUPPORTED = "document_memory_limit_unsupported"
+
+
+class MemoryLimitUnsupported(Exception):
+    """This host cannot set the mandatory parser memory limit."""
 
 
 def host_limits():
-    """Fail closed before source bytes; a symbol alone is not readiness proof."""
+    """Fail closed before source bytes; a symbol alone is not readiness proof.
+
+    Raises MemoryLimitUnsupported when the host cannot set the memory bound.
+    """
     try:
         import resource
         ceiling = 256 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+        except (ValueError, OSError):
+            # Only macOS is known to be unable to set RLIMIT_AS; elsewhere keep
+            # the generic fail-closed self-check reason.
+            if sys.platform == "darwin":
+                raise MemoryLimitUnsupported(MEMORY_LIMIT_UNSUPPORTED) from None
+            return None
         resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         if (resource.getrlimit(resource.RLIMIT_AS) != (ceiling, ceiling)
@@ -51,7 +67,11 @@ def read_exact(size):
 
 
 def main():
-    limits = host_limits()
+    try:
+        limits = host_limits()
+    except MemoryLimitUnsupported:
+        print(json.dumps({"state": "blocked", "reason": MEMORY_LIMIT_UNSUPPORTED}), flush=True)
+        return 2
     if limits is None:
         print(json.dumps({"state": "blocked", "reason": "document_resource_self_check_failed"}), flush=True)
         return 2

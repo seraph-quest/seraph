@@ -1476,11 +1476,10 @@ async def _recheck_repository_sql(db, context, *, allow_stop_cleanup=False):
 
 
 async def _repository_remaining(db, context, *, allow_exhausted_readback=False):
-    from sqlalchemy import select
-    from src.db.models import InferenceCostReservation
     from src.workflows.general_task_accounting import entry_for
     from src.workflows.inference_accounting import InferenceAccountingError
-    rows = list((await db.execute(select(InferenceCostReservation))).scalars())
+    from src.workflows.inference_group_lookup import scoped_reservation_rows
+    rows = await scoped_reservation_rows(db, group=context["group"], job_ids=(context["run"].run_identity,))
     members = []
     root_members = []
     group = context["group"]
@@ -1916,6 +1915,7 @@ async def repository_source_preview(service, jobs, *, job_id, owner):
         async with jobs._session() as db:
             remaining = await _repository_remaining(db, context)
         profile_id, upstream = _repository_route_identity()
+        from src.model_fabric.near_tee_vertical import repository_repair_egress_disclosure
         return {"job_id": job_id, "status": context["run"].status, "revision": context["run"].revision,
             "recovery_action": "review_code_egress" if projection["contact_state"] == "not_started" else "refresh_repair_status",
             "repository_review": {key: value for key, value in projection.items() if key not in
@@ -1927,6 +1927,7 @@ async def repository_source_preview(service, jobs, *, job_id, owner):
                 "selected_files": envelope["source_packet"]["files"], "omissions": []},
             "egress": {"runtime_path": "strategist_agent", "effective_profile_id": profile_id,
                 "effective_upstream": upstream, "maximum_input_bytes": 65536,
+                "provider_plaintext_disclosure": repository_repair_egress_disclosure(upstream),
                 # #1184: the exact consented NEAR body's output bound (the slot's).
                 "maximum_output_tokens": int(body["max_tokens"]),
                 "request_body": body, "request_body_digest": prepared["request_body_digest"],
@@ -2598,7 +2599,7 @@ async def validate_repository_child_wait_witness(db, witness, *, parent, task,
     Neither a provider response alone nor its provisional witness qualifies.
     """
     from sqlalchemy import select
-    from src.db.models import WorkflowRunState, InferenceCostReservation, ApprovalRequest
+    from src.db.models import WorkflowRunState, ApprovalRequest
     from src.workflows.job_runtime import DurableJobLeaseError, _digest, _as_utc, _utc_now
     from src.workflows.general_task_guard import _assert_repository_child_wait_witness_shape
     _assert_repository_child_wait_witness_shape(witness)
@@ -2632,7 +2633,10 @@ async def validate_repository_child_wait_witness(db, witness, *, parent, task,
             or closure.get("provider_callback_digest") != response["callback_quiescence_digest"]
             or _source_digest(closure) != witness.callback_quiescence_digest):
         raise DurableJobLeaseError("actual original adapter callback closure changed")
-    rows = list((await db.scalars(select(InferenceCostReservation))).all())
+    from src.workflows.inference_group_lookup import scoped_reservation_rows
+    # The validator below reads only this job's rows and the response's own row (#1114).
+    rows = await scoped_reservation_rows(db, job_ids=(run.run_identity,),
+        operation_ids=(response["operation_id"],))
     cost = next((row for row in rows if row.operation_id == response["operation_id"]), None)
     if (cost is None or cost.state not in _FINISHED_REQUEST_STATES or cost.contact_started_at is None
             or not request_record_digest_matches(cost, response["accounting_digest"])):
@@ -3586,8 +3590,6 @@ async def observe_recovered_repository_final_writer(jobs, *, completion_witness,
 
 async def _validate_recovered_repository_final_evidence(service, jobs, *, completion_witness, evidence):
     """Derive the original finite final evidence from actual rows and bytes."""
-    from sqlalchemy import select
-    from src.db.models import InferenceCostReservation
     from src.workflows.repo_repair_source_recovery import (
         assert_repository_scoped_completion, repository_completion_scoped_binding,
         repository_completion_result, repository_completion_physical_projection)
@@ -3669,7 +3671,8 @@ async def _validate_recovered_repository_final_evidence(service, jobs, *, comple
     exits = {"test_args": args, "commands": manifest["commands"]} if context["work"].language_profile == "test_node" else {
         "test_args": args, "exit_code": manifest["exit_code"]}
     async with jobs._session() as db:
-        costs = list((await db.scalars(select(InferenceCostReservation))).all())
+        from src.workflows.inference_group_lookup import scoped_reservation_rows
+        costs = await scoped_reservation_rows(db, job_ids=(job_id,))
         await _repository_remaining(db, context, allow_exhausted_readback=True)
     derived = {"final_patch_digest": execution["patch_sha256"], "final_manifest_digest": readback["manifest_digest"],
         "final_readback_digest": readback["artifact_digest"], "final_command_receipt_digest": _source_digest(execution),
@@ -3718,7 +3721,6 @@ async def _finalize_repository_iteration_held(service, jobs, *, job_id, owner, i
         actual_cleanup, actual_job, completion_witness, wait, _recovered_completion=None):
     from dataclasses import replace
     from sqlalchemy import select
-    from src.db.models import InferenceCostReservation
     from src.workflows.general_task_guard import issue_repository_child_final_witness
     from src.workflows.repo_repair import RepoIteration, RepoWorkVerifiedResult, _repair_test_args
     from src.work_board.contracts import GeneralTaskArtifactRef, GeneralTaskStepReceiptV1
@@ -3873,7 +3875,8 @@ async def _finalize_repository_iteration_held(service, jobs, *, job_id, owner, i
         canonical = await repository_completion_recovered_final_source(_recovered_completion)
     remaining_context = await _repository_precontact(service, jobs, job_id=job_id, owner=owner)
     async with jobs._session() as db:
-        costs = list((await db.scalars(select(InferenceCostReservation))).all())
+        from src.workflows.inference_group_lookup import scoped_reservation_rows
+        costs = await scoped_reservation_rows(db, job_ids=(job_id,))
         await _repository_remaining(db, remaining_context, allow_exhausted_readback=True)
     evidence = {"final_patch_digest": execution["patch_sha256"],
         "final_manifest_digest": readback["manifest_digest"], "final_readback_digest": readback["artifact_digest"],
@@ -4047,7 +4050,7 @@ async def validate_repository_child_final_witness(db, witness, *, parent, task, 
         child, manifest, staged_artifact=None, receipt=None, phase):
     """SQL-only adoption check for the actual original process owner."""
     from sqlalchemy import select
-    from src.db.models import WorkflowRunState, InferenceCostReservation
+    from src.db.models import WorkflowRunState
     from src.workflows.job_runtime import DurableJobLeaseError, _as_utc
     from src.workflows.general_task_guard import _assert_repository_child_final_witness_shape
     _assert_repository_child_final_witness_shape(witness)
@@ -4070,7 +4073,10 @@ async def validate_repository_child_final_witness(db, witness, *, parent, task, 
     execution = _repository_record(run, "repository:execution:" + identity)
     response = _repository_record(run, "repository:response:" + identity)
     iteration = _repository_record(run, "repository:iteration:" + identity)
-    rows = list((await db.scalars(select(InferenceCostReservation))).all())
+    from src.workflows.inference_group_lookup import scoped_reservation_rows
+    # Only this job's rows and the response's own row are read below (#1114).
+    rows = await scoped_reservation_rows(db, job_ids=(run.run_identity,),
+        operation_ids=(response["operation_id"],))
     cost = next((row for row in rows if row.operation_id == response["operation_id"]), None)
     if (binding != witness.wait_witness.native_binding or run.fencing_token != witness.wait_witness.repository_fence
             or readback.get("status") != "succeeded" or cleanup.get("cleanup_proven") is not True
@@ -5296,7 +5302,7 @@ async def validate_repository_publication_in_writer(db, witness, *, publication_
             or connection.consent_revoked_at or connection.consent_id!=consent.get("consent_id")
             or connection.consent_payload_digest!=consent.get("consent_payload_digest")
             or connection.consent_owner_session_id!=publication_run.operator_session_id
-            or _as_utc(connection.consent_expires_at)<=_utc_now()):
+            or connection.consent_expires_at is not None):
         raise DurableJobLeaseError("current exact publication connection consent changed")
     if publication_run.status=="awaiting_approval":
         approval=await db.get(ApprovalRequest,authority.get("approval_id"))

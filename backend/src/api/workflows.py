@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import errno
 import os
 import re
 from pathlib import Path, PurePosixPath
@@ -1080,6 +1081,9 @@ class RepoRepairEgressConsentRequest(BaseModel):
     expected_profile_id: str | None = Field(default=None, min_length=1, max_length=128)
     acknowledged_selected_source: bool | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=160)
+    # Single-shot packets only: the model the operator saw in the preview (#1195).
+    # An iteration consent pins the whole request body, model included.
+    expected_model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
     expected_iteration_index: int | None = Field(default=None, ge=1, le=3, strict=True)
     expected_iteration_id: str | None = Field(default=None, min_length=64, max_length=64)
@@ -1132,6 +1136,8 @@ class RepoRepairEgressConsentRequest(BaseModel):
             raise ValueError("repository iteration consent fields cannot be null")
         if not has_legacy:
             raise ValueError("repository consent requires the complete legacy binding")
+        if supplied_iteration_fields and self.expected_model_id is not None:
+            raise ValueError("a repository iteration consent names its model in the pinned request body")
         if has_iteration and self.acknowledged_diagnostics is not True:
             raise ValueError("repository diagnostics acknowledgement is required")
         return self
@@ -3853,6 +3859,25 @@ async def _load_typed_workflow_run_for_control(
         return None
     if durable_run.get("job_kind") == "forgejo_issue_title_v1":
         raise HTTPException(status_code=409, detail="forgejo_fixed_private_controls_required")
+    if durable_run.get("job_kind") == "github_followthrough_v1":
+        # #1335: a GitHub publication is resumed, cancelled and reconciled only through
+        # its own owner (``/api/capabilities/github/jobs/*``), where the GitHub seam
+        # admits the approval-consuming transition. A generic resume or retry would
+        # queue it, and spend its approval, around that admission.
+        raise HTTPException(status_code=409, detail="github_followthrough_controls_required")
+    if durable_run.get("job_kind") == "mail_reply_send_v1":
+        # #1386: an approved reply is sent, cancelled and observed only through its own
+        # owner (``/api/capabilities/mail/reply-sends/*``), where the mail seam admits
+        # the paused -> queued transition. A generic resume would queue it around that.
+        raise HTTPException(status_code=409, detail="mail_reply_send_controls_required")
+    if durable_run.get("job_kind") == "calendar_reschedule_v1":
+        # #1386: likewise an approved reschedule write, through
+        # ``/api/capabilities/calendar/reschedule/operations/*`` and the calendar seam.
+        raise HTTPException(status_code=409, detail="calendar_reschedule_controls_required")
+    if durable_run.get("job_kind") == "connector_send_v1":
+        # #1309 slice 4: a connector draft is sent, discarded and read back only through the
+        # connector SDK (``connectors.sender``), whose queue check spends the exact approval.
+        raise HTTPException(status_code=409, detail="connector_send_controls_required")
     run = _canonical_workflow_projection_input(durable_run)
     if not isinstance(run, dict):
         return None
@@ -5379,7 +5404,7 @@ def _repo_change_open_workspace_file(
             raise RepoSandboxError("repository artifact hardlink is not allowed")
         return descriptor
     except OSError as exc:
-        if exc.errno in {getattr(os, "ELOOP", 40), getattr(os, "ENOTDIR", 20)}:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
             raise RepoSandboxError("repository artifact path contains a symlink") from exc
         raise
     finally:
@@ -8140,6 +8165,23 @@ def _repo_repair_output_tokens() -> int:
         return 4096
 
 
+def _repo_repair_egress_facts(consent: RepoRepairEgressConsentRow | None, upstream: str | None) -> dict[str, Any]:
+    """The model and the plaintext disclosure the operator approves (#1195).
+
+    Before a consent: the current slot's model. After one: the model only
+    while the slot is still the exact route that consent pinned.
+    """
+    from src.model_fabric.near_tee_vertical import repository_repair_egress_disclosure, repository_repair_model
+
+    if consent is None:
+        model = repository_repair_model()
+    else:
+        upstream = consent.effective_upstream
+        model = (repository_repair_model(consented_route_digest=consent.request_route_digest)
+                 if consent.request_route_digest else None)
+    return {"effective_model_id": model, "provider_plaintext_disclosure": repository_repair_egress_disclosure(upstream)}
+
+
 def _repo_repair_route_metadata() -> tuple[str | None, str | None]:
     """Read the effective governed route without contacting a provider."""
 
@@ -8403,6 +8445,7 @@ async def _safe_repo_repair_projection(
                 "runtime_path": consent.runtime_path,
                 "effective_profile_id": consent.effective_profile_id,
                 "effective_upstream": consent.effective_upstream,
+                **_repo_repair_egress_facts(consent, None),
                 "maximum_input_bytes": int(consent.maximum_input_bytes),
                 "maximum_output_tokens": int(consent.maximum_output_tokens),
                 "expires_at": _utc_datetime(consent.expires_at).isoformat(),
@@ -8552,6 +8595,7 @@ async def get_repo_repair_source_preview(job_id: str, request: Request):
             "runtime_path": "strategist_agent",
             "effective_profile_id": consent.effective_profile_id if consent is not None else profile,
             "effective_upstream": consent.effective_upstream if consent is not None else upstream,
+            **_repo_repair_egress_facts(consent, upstream),
             "maximum_input_bytes": 64 * 1024,
             # #1184: the NEAR TEE slot's output bound (the body never asks for more).
             "maximum_output_tokens": _repo_repair_output_tokens(),
@@ -8628,6 +8672,9 @@ async def grant_repo_repair_code_egress_consent(
             raise _repo_repair_error(exc) from exc
     if req.acknowledged_selected_source is not True:
         raise HTTPException(status_code=422, detail={"code": "repair_source_acknowledgement_required"})
+    if req.expected_model_id is None:
+        raise HTTPException(status_code=422, detail={"code": "repair_model_confirmation_required",
+                                                     "recovery_action": "refresh_source_preview", "operator_visible": True})
     for field_name, value in (
         ("source_packet_digest", req.source_packet_digest),
         ("expected_source_manifest_digest", req.expected_source_manifest_digest),
@@ -8698,6 +8745,7 @@ async def grant_repo_repair_code_egress_consent(
             effective_upstream=observed_upstream,
             request_key=req.idempotency_key,
             expires_at=expires_at,
+            expected_model_id=req.expected_model_id,
         )
         current = await durable_job_repository.get_job(safe_job_id)
         if current is None:

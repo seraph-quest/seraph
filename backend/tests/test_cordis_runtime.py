@@ -16,8 +16,9 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from src.runtime_plugins import composition
 from src.runtime_plugins.bridge import CordisHost, HostBlocked, Pending
-from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
+from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, NODE_PROBE_LIVENESS_SECONDS, NPM_VERSION, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
 from src.runtime_plugins.protocol import ProtocolError, decode_json, encode_frame, read_frame, validate_frame
 from src.runtime_plugins.cli import _npm_env, build, reviewed_npm
 from tests.support.sync import within
@@ -116,23 +117,45 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             node = Path(directory) / "node"
             node.write_text("version probe is mocked; this fixture never executes\n")
             node.chmod(0o700)
-            with patch("src.runtime_plugins.composition.subprocess.run", return_value=Mock(stdout=b"v22.11.0\n")) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+            with patch("src.runtime_plugins.composition._probe_node_version", new=AsyncMock(return_value=b"v22.11.0\n")) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start()); spawn.assert_not_called()
                 self.assertEqual(host.snapshot()["reason"], "node_unsupported")
-                version_probe.assert_called_once_with([str(node), "--version"],
-                    env=CHILD_ENV, close_fds=True, capture_output=True, timeout=1, check=True)
+                # The probe runs the resolved path: macOS tmp lives under the /var -> /private/var symlink.
+                version_probe.assert_awaited_once_with(node.resolve())
+
+    def test_a_slow_first_node_run_is_never_judged_unsupported(self):
+        """#1424: the probe's duration never decides support; only a hung probe has its own reason."""
+        with tempfile.TemporaryDirectory(prefix="seraph-node-slow-") as directory:
+            node = Path(directory) / "node"
+            node.write_text("version probe is mocked; this fixture never executes\n")
+            node.chmod(0o700)
+
+            def first_run(command, **kwargs):
+                # However long macOS takes to check a new binary, the probe waits for it to exit.
+                self.assertGreaterEqual(kwargs["timeout"], composition.NODE_PROBE_LIVENESS_SECONDS)
+                return Mock(stdout=b"v24.13.1\n")
+
+            with patch("src.runtime_plugins.composition.subprocess.run", side_effect=first_run):
+                self.assertEqual(reviewed_node(node), (node.resolve(), "v24.13.1"))
+            hung = subprocess.TimeoutExpired([str(node), "--version"], composition.NODE_PROBE_LIVENESS_SECONDS)
+            with patch("src.runtime_plugins.composition.subprocess.run", side_effect=hung):
+                with self.assertRaises(CompositionBlocked) as blocked:
+                    reviewed_node(node)
+            self.assertEqual(blocked.exception.reason, "node_probe_unresponsive")
+            from src.runtime_plugins.bridge import cordis_recovery
+            self.assertIn("CORDIS_NODE_PATH", cordis_recovery("blocked", "node_probe_unresponsive"))
 
     async def test_untrusted_node_blocks_before_version_probe_or_child(self):
         with tempfile.TemporaryDirectory(prefix="seraph-node-untrusted-") as directory:
             node = Path(directory) / "node"
             node.write_text("untrusted fixture must never execute\n")
             node.chmod(0o777)
-            with patch("src.runtime_plugins.composition.subprocess.run") as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+            with patch("src.runtime_plugins.composition._probe_node_version", new=AsyncMock()) as version_probe, patch("asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
                 host = CordisHost(node_path=node)
                 self.assertFalse(await host.start())
                 self.assertEqual(host.snapshot()["reason"], "unreviewed_runtime_path")
-                version_probe.assert_not_called()
+                version_probe.assert_not_awaited()
                 spawn.assert_not_called()
 
     async def test_unknown_cleanup_retains_capacity_and_blocks_restart(self):
@@ -153,9 +176,16 @@ class ActualNpmCliTests(unittest.TestCase):
         if not selected:
             self.skipTest("explicit reviewed Node required for actual npm CLI checks")
         self.node24, version = reviewed_node(Path(selected))
+        self.version = version
+        self.npm11 = self.node24.parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
         if not version.startswith("v24."):
             self.skipTest("Node24 exact bundled npm receipt required")
-        self.npm11 = self.node24.parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
+
+    def _bundled_npm_version(self):
+        try:
+            return json.loads((self.npm11.parent.parent / "package.json").read_text())["version"]
+        except (OSError, ValueError, KeyError):
+            return None
 
     def node22(self):
         selected = os.environ.get("SERAPH_CORDIS_TEST_NODE22")
@@ -166,6 +196,10 @@ class ActualNpmCliTests(unittest.TestCase):
         return node
 
     def test_node24_valid_bundle_remains_preferred(self):
+        if self._bundled_npm_version() != NPM_VERSION:
+            # The pinned npm ships only with the reviewed Node 24 (24.13.1 in CI); another
+            # Node 24 bundles another npm, which reviewed_npm rightly refuses (#1332).
+            self.skipTest("Node24 exact bundled npm receipt required")
         with patch.dict(os.environ, {"PATH":"/absent-global-npm"}):
             self.assertEqual(reviewed_npm(self.node24), self.npm11.resolve())
 
@@ -184,7 +218,8 @@ class ActualNpmCliTests(unittest.TestCase):
                 "npm_config_update_notifier":"false", "npm_config_audit":"false"})
             self.assertEqual(kwargs["cwd"], PACKAGE_ROOT)
             self.assertTrue(kwargs["close_fds"])
-            self.assertEqual(kwargs["timeout"], 2)
+            # A liveness bound, never a support test: macOS may assess a new binary for seconds (#1424).
+            self.assertEqual(kwargs["timeout"], NODE_PROBE_LIVENESS_SECONDS)
             self.assertTrue(kwargs["capture_output"])
             calls.append(argv)
             return original(argv, **kwargs)
@@ -245,10 +280,11 @@ class ActualNpmCliTests(unittest.TestCase):
         bundled = node.parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
         with tempfile.TemporaryDirectory(prefix="seraph-npm-pin-") as directory:
             with patch.dict(os.environ, {"PATH":directory}):
-                with self.assertRaisesRegex(CompositionBlocked, "npm_unsupported"):
+                # The bundled npm answered with another version: the honest reason names the mismatch.
+                with self.assertRaisesRegex(CompositionBlocked, "npm_version_mismatch"):
                     reviewed_npm(node)
                 (Path(directory)/"npm").symlink_to(bundled)
-                with self.assertRaisesRegex(CompositionBlocked, "npm_unsupported"):
+                with self.assertRaisesRegex(CompositionBlocked, "npm_version_mismatch"):
                     reviewed_npm(node)
 
     def test_both_clis_absent_reports_missing(self):
@@ -256,7 +292,13 @@ class ActualNpmCliTests(unittest.TestCase):
             node = Path(directory)/"bin/node"
             node.parent.mkdir()
             shutil.copy2(self.node24, node)
-            reviewed, _ = reviewed_node(node)
+            # The copy's version probe is a fixed runner: macOS assesses a freshly copied
+            # binary on its first run, which can outlast the probe's 1 s bound (#1332).
+            with patch("src.runtime_plugins.composition.subprocess.run",
+                       return_value=Mock(stdout=self.version.encode() + b"\n")) as version_probe:
+                reviewed, _ = reviewed_node(node)
+            version_probe.assert_called_once()
+            self.assertEqual(reviewed, node.resolve())
             with patch.dict(os.environ, {"PATH":directory}):
                 with self.assertRaisesRegex(CompositionBlocked, "npm_missing"):
                     reviewed_npm(reviewed)
@@ -390,6 +432,10 @@ class ActualHostTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         async def delayed_return(*args, **kwargs):
             process = await original(*args, **kwargs)
+            if args[1:] == ("--version",):
+                # The #1424 Node version probe; its own mid-spawn cancellation is
+                # covered in test_node_probe_1424.py. This test gates the host child.
+                return process
             created.set()
             await release.wait()
             return process
@@ -515,7 +561,8 @@ class ActualHostTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_source_build_and_bad_integrity_fail_preflight(self):
         with tempfile.TemporaryDirectory(prefix="seraph-cordis-package-") as directory:
-            root = Path(directory)
+            # A symlinked root is refused as unreviewed (macOS /var -> /private/var).
+            root = Path(directory).resolve()
             for name in [*PACKAGE_FILES, "node_modules/cordis/package.json"]:
                 target = root / name; target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(PACKAGE_ROOT / name, target)

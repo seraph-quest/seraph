@@ -1,6 +1,7 @@
 """Genuine selected event and private bytes; only final Telegram HTTP scripted."""
 import hashlib
 import json
+import sys
 
 import httpx
 import pytest
@@ -21,6 +22,12 @@ from tests.test_first_result_setup import authenticated_setup_operator, setup_wo
 from tests.test_general_documents import fixture_bytes
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.parametrize("async_db", ["file"], indirect=True)]
+
+# #1350: the document parser runs only under a hard RLIMIT_AS memory bound,
+# which macOS cannot set, so reads refuse there by design. Tests that need a
+# successful read run on Linux; the darwin test asserts the typed refusal.
+LINUX_PARSER = pytest.mark.skipif(sys.platform != "linux", reason="parser needs RLIMIT_AS; macOS refuses (#1350)")
+DARWIN_PARSER_REFUSAL = pytest.mark.skipif(sys.platform != "darwin", reason="macOS memory-limit refusal (#1350)")
 
 ACTION = {"action": "acquire_one_original_task_document", "max_sources": 1,
     "source_cap_bytes": 16777216, "docx_cap_bytes": 10485760,
@@ -74,6 +81,7 @@ async def prepare(client, monkeypatch, async_db, fmt="csv", *, action=True, file
     return adapter, boundary, service, event, owner, raw, contacts
 
 
+@LINUX_PARSER
 @pytest.mark.parametrize("fmt", ["csv", "docx"])
 async def test_actual_original_event_quota_before_http_physical_first_seal_and_explicit_local_read(client, async_db, setup_workspace, monkeypatch, fmt):
     adapter, boundary, service, event, owner, raw, contacts = await prepare(client, monkeypatch, async_db, fmt)
@@ -409,6 +417,7 @@ async def ready_source(client, async_db, monkeypatch):
     return adapter, boundary, service, event, owner, identifier, evidence, contacts
 
 
+@LINUX_PARSER
 async def test_actual_original_read_claim_delete_race_nested_citations_and_tombstone_denial(client, async_db, setup_workspace, monkeypatch):
     from dataclasses import replace
     from src.work_board.contracts import DocumentTaskBinding
@@ -451,6 +460,7 @@ async def test_actual_original_read_claim_delete_race_nested_citations_and_tombs
         await service.stop(); await boundary.http.aclose()
 
 
+@LINUX_PARSER
 async def test_metadata_only_source_uses_actual_lexical_root_frame(client, async_db, setup_workspace, monkeypatch):
     import asyncio
     from src.work_board.channel_capture import staged_captured_source_identity, _staged_source_root_for_sql
@@ -488,6 +498,7 @@ async def test_metadata_only_source_uses_actual_lexical_root_frame(client, async
         await service.stop(); await boundary.http.aclose()
 
 
+@LINUX_PARSER
 @pytest.mark.parametrize("damage", ["bound", "foreign", "both_links", "replaced_witness", "missing_inventory", "partial_unlink"])
 async def test_retirement_unknown_physical_or_generic_owner_retains_charge(client, async_db, setup_workspace, monkeypatch, damage):
     import os
@@ -537,6 +548,7 @@ async def test_retirement_unknown_physical_or_generic_owner_retains_charge(clien
         await service.stop(); await boundary.http.aclose()
 
 
+@LINUX_PARSER
 async def test_final_source_release_cas_denies_unexpected_nonnull_generic_owner(client, async_db, setup_workspace, monkeypatch):
     from src.work_board.document_channel_ingest import _retirement_cas
     from src.work_board.input_artifacts import _begin_immediate
@@ -606,12 +618,26 @@ def test_channel_signing_key_needs_no_new_setting_and_never_uses_a_password_hash
     monkeypatch.setattr(settings, "operator_auth_secret_hash", password_hash)
     vault_key = Fernet.generate_key()
     (workspace / ".vault-key").write_bytes(vault_key + b"\n")
+    # A key file other users can read is refused, typed, and never replaced (#1203).
+    (workspace / ".vault-key").chmod(0o644)
+    with pytest.raises(BoardError) as exposed:
+        _output_signing_key()
+    assert exposed.value.code == "channel_output_signer_unavailable"
+    assert (workspace / ".vault-key").read_bytes() == vault_key + b"\n"
+    (workspace / ".vault-key").chmod(0o600)
     key = _output_signing_key()
     assert key == hkdf(vault_key) and key == _output_signing_key()
     assert key != hkdf(password_hash.encode())
     assert len(_origin_mac({"task_id": "t"})) == 64
-    # An absent key file is generated once, exactly as the vault itself does.
+    # #1422: a key file deleted after this process read it is never replaced by a new key.
     (workspace / ".vault-key").unlink()
+    with pytest.raises(BoardError) as missing:
+        _output_signing_key()
+    assert missing.value.code == "channel_output_signer_unavailable"
+    assert not (workspace / ".vault-key").exists()
+    # In a fresh process an absent key file is generated once, exactly as the vault itself does.
+    from src.vault import crypto as vault_crypto
+    monkeypatch.setattr(vault_crypto, "_fernet", None)
     generated = _output_signing_key()
     assert (workspace / ".vault-key").stat().st_mode & 0o777 == 0o600
     assert generated == hkdf((workspace / ".vault-key").read_bytes().strip()) == _output_signing_key()
@@ -625,3 +651,23 @@ def test_channel_signing_key_needs_no_new_setting_and_never_uses_a_password_hash
         _output_signing_key()
     assert unavailable.value.code == "channel_output_signer_unavailable"
     assert unavailable.value.status_code == 409
+
+
+@DARWIN_PARSER_REFUSAL
+async def test_darwin_read_of_sealed_channel_source_is_a_typed_memory_limit_refusal(client, async_db, setup_workspace, monkeypatch):
+    """macOS cannot set the parser memory limit, so the read refuses plainly (#1350)."""
+    adapter, boundary, service, event, owner, raw, contacts = await prepare(client, monkeypatch, async_db)
+    try:
+        response = await client.post("/api/telegram/updates", json=event)
+        assert response.status_code == 200, response.text
+        async with async_db() as db:
+            original = await db.scalar(select(TelegramInboundUpdate).where(TelegramInboundUpdate.update_id == 51))
+            identifier = json.loads(original.receipt_json)["channel_task_capture"]["document_source"]["artifact_id"]
+            result = await service.read(db, owner, DocumentReadInput(artifact_ref="document-source:"+identifier, format="csv"))
+        assert result["status"] == "blocked" and result["reason"] == "document_memory_limit_unsupported", result
+        assert result["message"] == ("Seraph can't read documents on this computer. It needs a memory limit "
+            "that this operating system can't set. This works on Linux.")
+        assert result["no_learning"] is True and result["provider_contacts"] == 0 and "evidence" not in result
+        assert contacts == ["POST", "GET"]
+    finally:
+        await service.stop(); await boundary.http.aclose()

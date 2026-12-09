@@ -8,6 +8,7 @@ import {
   deriveConnectionItem,
   deriveContextItem,
   deriveDesktopItem,
+  derivePolicyItem,
   deriveVersionItem,
   summarizeShellStatus,
   type ShellRuntimeStatus,
@@ -17,7 +18,7 @@ import {
 // no-login): the top-level provider/model are a stale configured default
 // (OpenRouter/Grok) while chat runs on the NEAR TEE text slot.
 const nearRuntime = {
-  build_id: "SERAPH_PRIME_v2026.12.1",
+  build_id: "SERAPH_PRIME_v2026.12.2",
   provider: "openrouter",
   model: "x-ai/grok-4.1-fast",
   model_label: "grok-4.1-fast",
@@ -101,19 +102,19 @@ describe("deriveChatRuntimeIdentity", () => {
 
 describe("deriveVersionItem", () => {
   it("reports one version when UI and backend agree", () => {
-    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.1", nearRuntime, "runtime_status");
-    expect(item).toMatchObject({ tone: "ok", value: "SERAPH_PRIME_v2026.12.1" });
+    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.2", nearRuntime, "runtime_status");
+    expect(item).toMatchObject({ tone: "ok", value: "SERAPH_PRIME_v2026.12.2" });
   });
 
   it("never shows a retained earlier build as the backend version", () => {
-    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.1", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.4.11" }, "retained");
-    expect(item.value).toBe("SERAPH_PRIME_v2026.12.1");
+    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.2", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.4.11" }, "retained");
+    expect(item.value).toBe("SERAPH_PRIME_v2026.12.2");
     expect(item.tone).toBe("unknown");
     expect(item.value).not.toContain("2026.4.11");
   });
 
   it("flags a real mismatch with what to do", () => {
-    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.1", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.11.0" }, "runtime_status");
+    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.2", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.11.0" }, "runtime_status");
     expect(item.tone).toBe("warning");
     expect(item.reason).toMatch(/Reload the page/);
   });
@@ -216,5 +217,13 @@ describe("expected configuration vs faults", () => {
       expect(item.tone).not.toBe("ok");
       expect(item.reason, item.id).toBeTruthy();
     }
+  });
+});
+
+describe("derivePolicyItem", () => {
+  it("warns with the backend's reason while the strictest modes stand in for the saved ones", () => {
+    const item = derivePolicyItem("safe", "disabled", "high_risk", "Your saved settings could not be read.");
+    expect(item).toMatchObject({ tone: "warning", reason: "Your saved settings could not be read." });
+    expect(derivePolicyItem("safe", "disabled", "high_risk")).toMatchObject({ tone: "ok", reason: null });
   });
 });

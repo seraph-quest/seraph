@@ -191,3 +191,53 @@ def test_real_catalog_prices_never_gate_a_repository_request():
     reason, required = evaluate_catalog(facts, slot_name="text", slot=slot(100))
     assert reason is None and 2_600 <= required <= 2_800
     assert evaluate_catalog(facts, slot_name="text", slot=slot(None))[0] is None
+
+
+# ── #1195: every legacy/fallback entry point refuses a bound request ─────
+
+def _legacy_context():
+    # A resolved non-NEAR context (a legacy OpenRouter or local route).
+    return SimpleNamespace(allowed_provider_kinds=("openrouter",), request_id="legacy-request",
+        requested_profile_id=None)
+
+
+def _forbid_transport(monkeypatch):
+    import litellm
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a provider transport was reached under a NEAR TEE egress binding")
+    monkeypatch.setattr(litellm, "completion", forbidden)
+    monkeypatch.setattr("src.llm_runtime.build_completion_kwargs", forbidden)
+
+
+def test_completion_with_fallback_sync_refuses_bound_egress(consented, monkeypatch):
+    from src.llm_runtime import _runtime_requests, completion_with_fallback_sync
+    _forbid_transport(monkeypatch)
+    with pytest.raises(PermissionError, match=CODE):
+        completion_with_fallback_sync(messages=[{"role": "user", "content": "safe"}], temperature=0.2,
+            max_tokens=64, request_id="bound-sync", runtime_path="strategist_agent",
+            request_context=_legacy_context())
+    assert "bound-sync" not in _runtime_requests
+
+
+@pytest.mark.asyncio
+async def test_completion_with_fallback_refuses_bound_egress(consented, monkeypatch):
+    from src.llm_runtime import completion_with_fallback
+    _forbid_transport(monkeypatch)
+    # The async wrapper runs the sync flow in a worker thread that inherits
+    # the caller's context, binding included.
+    with pytest.raises(PermissionError, match=CODE):
+        await completion_with_fallback(messages=[{"role": "user", "content": "safe"}], temperature=0.2,
+            max_tokens=64, runtime_path="strategist_agent", request_context=_legacy_context())
+
+
+@pytest.mark.asyncio
+async def test_stream_completion_with_fallback_refuses_bound_egress(consented, monkeypatch):
+    from contextlib import aclosing
+    from src.llm_runtime import stream_completion_with_fallback
+    _forbid_transport(monkeypatch)
+    monkeypatch.setattr("src.llm_runtime.runtime_profile_candidates",
+        lambda **_kwargs: pytest.fail("streaming resolved provider candidates under a binding"))
+    async with aclosing(stream_completion_with_fallback([{"role": "user", "content": "safe"}], 0.2, 64,
+            "strategist_agent", _legacy_context())) as stream:
+        with pytest.raises(PermissionError, match=CODE):
+            await anext(stream)

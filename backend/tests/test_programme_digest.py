@@ -5,10 +5,11 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from tests.test_goal_programmes import programme_setup, deny_external_contacts, accept
 from src.guardian import programme_digest as digest
+from tests.support.composition import set_scheduler_default
 from src.db.models import ProgrammeDigestReceipt, ProgrammeFindingAction, NativeNotificationOutbox, Goal
 
 
@@ -37,7 +38,7 @@ async def test_source_eligibility_uses_real_scheduler_daily_occurrence_and_nativ
     now = datetime(2026, 10, 9, 23, 59, tzinfo=timezone.utc)
     programme = {"id": "original", "state": "active", "reason_code": None,
         "cadence": "daily", "expires_at": (now + timedelta(days=2)).isoformat()}
-    monkeypatch.setattr(digest.settings, "scheduler_enabled", True)
+    set_scheduler_default(monkeypatch, True)
     scheduler = AsyncIOScheduler()
     scheduler.add_job(run_goal_discovery_tick, IntervalTrigger(seconds=60), id="goal_public_discovery",
         next_run_time=datetime.now(timezone.utc) + timedelta(days=1))
@@ -81,7 +82,7 @@ async def test_source_eligibility_uses_real_scheduler_daily_occurrence_and_nativ
         assert digest.source_schedule(programme, [], now).next_source_reason == "scheduler_job_unavailable"
         monkeypatch.setattr(engine, "get_scheduler", lambda: None)
         assert digest.source_schedule(programme, [], now).next_source_reason == "scheduler_unavailable"
-        monkeypatch.setattr(digest.settings, "scheduler_enabled", False)
+        set_scheduler_default(monkeypatch, False)
         disabled = digest.source_schedule(programme, [], now)
         assert disabled.next_source_state == "unavailable" and disabled.next_source_reason == "scheduler_disabled"
     finally:
@@ -230,8 +231,15 @@ async def test_native_optout_race_after_atomic_enqueue_cancels_claim(digest_owne
     monkeypatch.setattr(NativeNotificationQueue, "enqueue", held_enqueue)
     delivery = asyncio.create_task(digest.deliver_notices(clock[0] + timedelta(minutes=7)))
     await asyncio.wait_for(reserved.wait(), 5)
+    optout_at_writer = asyncio.Event()
+
+    def note_writer(_conn, _cursor, statement, *_args):
+        if statement == "BEGIN IMMEDIATE":
+            optout_at_writer.set()
+    event.listen(async_db.engine.sync_engine, "before_cursor_execute", note_writer)
     optout = asyncio.create_task(digest.preferences(operator, digest.NotificationPreference(enabled=False)))
-    await asyncio.sleep(0.02)
+    await asyncio.wait_for(optout_at_writer.wait(), 5)  # the delivery still holds the writer lock
+    assert not optout.done()
     allow_insert.set()
     await asyncio.wait_for(asyncio.gather(delivery, optout), 5)
     monkeypatch.setattr("src.observer.native_notification_queue._utc_now", lambda: clock[0] + timedelta(minutes=8))

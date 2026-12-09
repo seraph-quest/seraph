@@ -2,7 +2,13 @@ import { useEffect, useRef, useCallback } from "react";
 import { API_URL, WS_URL, WS_RECONNECT_DELAY_MS, WS_PING_INTERVAL_MS } from "../config/constants";
 import { apiFetch } from "../lib/api";
 import { signalAuthRequired } from "../lib/operatorAuthEvents";
-import { announceWebSocketClose } from "../lib/interfaceDomainBlock";
+import {
+  announceWebSocketClose,
+  cordisUnavailableChatText,
+  INTERFACE_DOMAIN_RETRY_EVENT,
+  isCordisUnavailableBlock,
+  parseInterfaceDomainBlock,
+} from "../lib/interfaceDomainBlock";
 import { useChatStore } from "../stores/chatStore";
 import { detectToolFromStep } from "../lib/toolParser";
 import { getIdleState, getThinkingState } from "../lib/animationStateMachine";
@@ -153,6 +159,24 @@ export function buildWsErrorMessage(data: WSResponse, id: string, timestamp: num
   };
 }
 
+/**
+ * The chat error for a message refused because the Cordis runtime is not
+ * available (a typed interface 503, #1210), or `null` for any other answer.
+ * One plain sentence, with the "Open Settings" link to the runtime host fix (#1280).
+ */
+export function buildCordisUnavailableMessage(status: number, body: unknown, base: ChatMessage): ChatMessage | null {
+  const block = parseInterfaceDomainBlock(status, body);
+  if (!block || !isCordisUnavailableBlock(block)) return null;
+  return {
+    ...base,
+    role: "error",
+    content: cordisUnavailableChatText(block),
+    code: block.reason,
+    ...(block.recoveryAction ? { recoveryAction: block.recoveryAction } : {}),
+    settingsSection: "runtime-host",
+  };
+}
+
 export function buildClarificationMessage(
   detail: ClarificationPayload,
   sessionId: string | null,
@@ -176,6 +200,8 @@ export function useWebSocket() {
   const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const responseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const backoffRef = useRef(WS_RECONNECT_DELAY_MS);
+  // The last close was a blocked interface (#1352): wait for the operator's Reconnect.
+  const blockedRef = useRef(false);
   const pendingResumeRef = useRef<{ sessionId: string | null; message: string } | null>(null);
   const streamingMessageRef = useRef<StreamingMessageState>(null);
   const onboardingSkipResolverRef = useRef<((completed: boolean) => void) | null>(null);
@@ -410,6 +436,13 @@ export function useWebSocket() {
           return false;
         }
 
+        // Chat refused because the Cordis runtime is not available (#1210): say so, and link the fix (#1280).
+        const blocked = buildCordisUnavailableMessage(response.status, payload, buildErrorMessage(""));
+        if (blocked) {
+          addMessage(blocked);
+          return false;
+        }
+
         const messageText =
           (typeof detail === "string" && detail)
           || detail?.message
@@ -479,6 +512,7 @@ export function useWebSocket() {
         connectTimeoutRef.current = null;
       }
       setConnectionStatus("connected");
+      blockedRef.current = false;
       backoffRef.current = WS_RECONNECT_DELAY_MS; // reset on successful connect
       if (reconnectRef.current) {
         clearTimeout(reconnectRef.current);
@@ -677,9 +711,13 @@ export function useWebSocket() {
         signalAuthRequired();
         return;
       }
-      // A blocked WebSocket interface (#1208) is shown in the cockpit banner; the
-      // reconnect keeps its bounded backoff, so it reopens once the interface is active.
-      announceWebSocketClose(event.code, event.reason);
+      // A blocked WebSocket interface (#1208, #1352) is shown in the cockpit banner and
+      // is not retried on its own (the close says automatic_retry: false): the banner's
+      // Reconnect opens one new connection. Every other close keeps the bounded backoff.
+      if (announceWebSocketClose(event.code, event.reason)) {
+        blockedRef.current = true;
+        return;
+      }
       reconnectRef.current = setTimeout(connect, backoffRef.current);
       backoffRef.current = Math.min(backoffRef.current * 2, WS_BACKOFF_MAX_MS);
     };
@@ -759,10 +797,20 @@ export function useWebSocket() {
       }
     };
 
+    const handleInterfaceRetry = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== "seraph.websocket.v1" || !blockedRef.current) return;
+      if (wsRef.current) return;
+      blockedRef.current = false;
+      backoffRef.current = WS_RECONNECT_DELAY_MS;
+      connect();
+    };
+
     appEventBus.on("approval-resume", handleApprovalResume);
+    window.addEventListener(INTERFACE_DOMAIN_RETRY_EVENT, handleInterfaceRetry);
     connect();
     return () => {
       appEventBus.off("approval-resume", handleApprovalResume);
+      window.removeEventListener(INTERFACE_DOMAIN_RETRY_EVENT, handleInterfaceRetry);
       if (pingRef.current) clearInterval(pingRef.current);
       if (reconnectRef.current) clearTimeout(reconnectRef.current);
       if (connectTimeoutRef.current) clearTimeout(connectTimeoutRef.current);

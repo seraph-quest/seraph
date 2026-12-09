@@ -20,7 +20,7 @@ from src.browser.downloads import (
     DOCX, XLSX, DownloadError, DownloadGrant, DownloadQuarantine, OwnedDownloadTransport,
     checked_mime, download_public_files, safe_filename,
 )
-from tests.support.sync import settle
+from tests.support.sync import settle, within
 
 OWNER = {"principal_id": "operator-1", "session_id": "session-1"}
 OTHER = {"principal_id": "operator-2", "session_id": "session-2"}
@@ -733,11 +733,20 @@ async def test_successful_request_confirms_positive_cleanup_and_frees_the_lane(s
 async def test_cancel_during_launch_or_close_keeps_the_lane_quarantined(server, tmp_path, phase):
     from src.browser.task_lane import browser_task_lane_wait_reason
     grant = _grant([server.url("/r")], [server.url("/report.csv")])
-    release = asyncio.Event()
-    launcher = _blocking_launcher if phase == "launch" else (lambda: _HangingCloseBrowser(release))
+    release, reached = asyncio.Event(), asyncio.Event()
+
+    async def blocked_launch():
+        reached.set()
+        await _blocking_launcher()
+
+    class HangingClose(_HangingCloseBrowser):
+        async def _hang(self):
+            reached.set()
+            await super()._hang()
+    launcher = blocked_launch if phase == "launch" else (lambda: HangingClose(release))
     task = asyncio.create_task(_run(tmp_path, launcher, grant))
     try:
-        await asyncio.sleep(0.3)
+        await within(reached.wait(), what=f"the download reaching its {phase}")
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

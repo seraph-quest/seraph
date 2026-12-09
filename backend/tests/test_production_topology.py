@@ -8,6 +8,8 @@ import shlex
 import subprocess
 import sys
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
@@ -23,14 +25,8 @@ def _production_env(workspace: Path) -> dict[str, str]:
         "OPERATOR_AUTH_SECRET": "operator-secret-for-test",
         "OPERATOR_AUTH_SECRET_HASH": "",
         "WORKSPACE_DIR": str(workspace),
-        "LLM_API_BASE": "https://openrouter.ai/api/v1",
-        "DEFAULT_MODEL": "openrouter/anthropic/claude-sonnet-4",
-        "OPENROUTER_API_KEY": "",
-        "OPENROUTER_ALLOWED_UPSTREAMS": "",
         "OPENROUTER_PROVIDER_ONLY": "true",
         "OPENROUTER_ALLOW_FALLBACKS": "false",
-        "OPENROUTER_REQUIRE_PARAMETERS": "true",
-        "OPENROUTER_DATA_COLLECTION": "deny",
         "FALLBACK_MODEL": "",
         "FALLBACK_MODELS": "",
         "FALLBACK_LLM_API_BASE": "",
@@ -41,11 +37,14 @@ def test_missing_gpu_and_vlm_do_not_block_cpu_core(tmp_path):
     report = build_preflight_report(_production_env(tmp_path))
 
     assert report["host_profile"] == "cpu"
+    assert report["host_mode"] == "container"
     assert report["core"]["status"] == "ready"
-    assert report["inference"]["provider"] == "openrouter"
+    # #1398: the receipt is NEAR TEE (ADR-035), set up in Settings, never live here.
+    assert report["inference"]["provider"] == "near_tee"
+    assert report["inference"]["route"] == "https://cloud-api.near.ai/v1"
     assert report["inference"]["status"] == "configuration_required"
-    assert "openrouter_api_key_missing" in report["inference"]["reasons"]
-    assert "openrouter_upstream_allowlist_missing" in report["inference"]["reasons"]
+    assert report["inference"]["configuration_status"] == "settings_owned"
+    assert report["inference"]["reasons"] == []
     assert report["inference"]["live_proof"] == "unknown"
     assert report["inference"]["probe_performed"] is False
     assert all(value == "not_required" for value in report["dependencies"].values())
@@ -73,7 +72,8 @@ def test_production_core_requires_exactly_one_server_side_auth_credential(tmp_pa
     report = build_preflight_report(malformed)
     assert report["core"]["status"] == "invalid"
     auth_check = next(check for check in report["core"]["checks"] if check["name"] == "operator_auth")
-    assert auth_check["detail"] == "operator PBKDF2 hash has invalid shape"
+    assert auth_check["detail"] == (
+        "operator PBKDF2 hash has invalid shape; in .env.prod put it in single quotes, because it contains $")
 
 
 def test_stock_hash_only_production_env_resolves_the_channel_signing_key(tmp_path):
@@ -88,6 +88,9 @@ def test_stock_hash_only_production_env_resolves_the_channel_signing_key(tmp_pat
     assert check == {"name": "channel_signing_key", "status": "ready",
                      "detail": "derived from the workspace vault key, generated on first use"}
     (tmp_path / ".vault-key").write_text("vault\n", encoding="utf-8")
+    (tmp_path / ".vault-key").chmod(0o644)
+    assert channel_check(stock)[1]["status"] == "invalid"  # startup refuses it too (#1203)
+    (tmp_path / ".vault-key").chmod(0o600)
     assert channel_check(stock)[1]["detail"] == "derived from the workspace vault key"
     (tmp_path / ".vault-key").unlink()
     (tmp_path / ".vault-key").mkdir()
@@ -97,30 +100,46 @@ def test_stock_hash_only_production_env_resolves_the_channel_signing_key(tmp_pat
     assert channel_check(stock)[1]["detail"] == "explicit server secret signs channel origins and links"
 
 
-def test_complete_openrouter_config_remains_unverified_without_live_probe(tmp_path):
+def test_near_receipt_stays_unverified_and_names_every_extra_route(tmp_path):
     env = _production_env(tmp_path)
-    env.update(
-        OPENROUTER_API_KEY="configured-but-not-probed",
-        OPENROUTER_ALLOWED_UPSTREAMS="anthropic",
-    )
     report = build_preflight_report(env)
-
-    assert report["core"]["status"] == "ready"
     assert report["inference"]["status"] == "configuration_required"
-    assert report["inference"]["configuration_status"] == "configured"
-    assert report["inference"]["live_proof"] == "unknown"
-    assert report["inference"]["probe_performed"] is False
     assert report["inference"]["local_fallback"] == "disabled"
 
-
-def test_missing_model_is_reported_without_inventing_a_paid_default(tmp_path):
-    env = _production_env(tmp_path)
-    env.pop("DEFAULT_MODEL")
+    env.update(FALLBACK_MODEL="other/model", LOCAL_LLM_API_BASE="http://127.0.0.1:11434",
+               OPENROUTER_PROVIDER_ONLY="false", OPENROUTER_ALLOW_FALLBACKS="true")
     report = build_preflight_report(env)
+    assert report["core"]["status"] == "ready"
+    assert report["inference"]["configuration_status"] == "configuration_required"
+    assert report["inference"]["reasons"] == ["fallback_route_configured", "local_inference_configured",
+                                              "openrouter_only_mode_disabled", "openrouter_fallbacks_enabled"]
+    assert report["inference"]["probe_performed"] is False
 
-    assert report["inference"]["model"] == "unknown"
-    assert "openrouter_model_missing" in report["inference"]["reasons"]
-    assert report["inference"]["status"] == "configuration_required"
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"OPENROUTER_DATA_COLLECTION": "allow"}, "openrouter_data_policy_not_deny"),
+    ({"OPENROUTER_REQUIRE_PARAMETERS": "false"}, "openrouter_parameter_requirement_disabled"),
+    ({"LLM_API_BASE": "https://example.test/v1"}, "openrouter_api_base_not_canonical"),
+    ({"LLM_API_BASE": "http://openrouter.ai/api/v1"}, "openrouter_route_not_https"),
+])
+def test_loosened_retired_route_pins_stay_reported(tmp_path, change, reason):
+    """#1398 keeps the receipt exactly as strict for every pin that weakens the route."""
+    env = _production_env(tmp_path)
+    env.update(change)
+    report = build_preflight_report(env)
+    assert reason in report["inference"]["reasons"]
+    assert report["inference"]["configuration_status"] == "configuration_required"
+    # The canonical base, set explicitly as Compose does, is not a reason.
+    env = _production_env(tmp_path)
+    env["LLM_API_BASE"] = "https://openrouter.ai/api/v1"
+    assert build_preflight_report(env)["inference"]["reasons"] == []
+
+
+def test_no_default_model_is_invented_for_the_settings_owned_slots(tmp_path):
+    report = build_preflight_report(_production_env(tmp_path))
+    assert "model" not in report["inference"]
+    assert report["inference"]["slots"] == "settings_owned"
+    assert report["inference"]["credential"] == "settings_owned"
 
 
 def test_preflight_cli_only_blocks_unstartable_core(tmp_path, monkeypatch, capsys):
@@ -142,8 +161,6 @@ def test_preflight_cli_only_blocks_unstartable_core(tmp_path, monkeypatch, capsy
                 "DEPLOYMENT_ENVIRONMENT=production",
                 "OPERATOR_AUTH_SECRET=from-file",
                 f"WORKSPACE_DIR={tmp_path}",
-                "OPENROUTER_API_KEY=",
-                "OPENROUTER_ALLOWED_UPSTREAMS=",
             )
         )
         + "\n"
@@ -217,7 +234,8 @@ def test_managed_local_ports_bind_loopback_and_production_env_uses_prod_paths():
     manage = (ROOT / "manage.sh").read_text()
     env = (ROOT / "env.prod.example").read_text()
 
-    assert '--host 127.0.0.1 --port "$6"' in manage
+    # The managed entry and the direct management-only server.
+    assert manage.count('--host 127.0.0.1 --port "$LOCAL_BACKEND_PORT"') == 2
     assert '--host 127.0.0.1 --port "$4"' in manage
     assert '--host 0.0.0.0' not in manage
     assert "reject_prod_local_stack" in manage
@@ -258,7 +276,8 @@ def test_prod_local_up_rejects_plain_http_before_start(tmp_path):
 
     assert result.returncode == 1
     assert "production authentication requires HTTPS" in result.stderr
-    assert "Use './manage.sh -e prod up -d'" in result.stderr
+    assert "Use './manage.sh -e prod host up' (native host, recommended" in result.stderr
+    assert "or './manage.sh -e prod up -d' (Docker" in result.stderr
     assert not started.exists()
 
 

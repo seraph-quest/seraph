@@ -28,7 +28,6 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import tarfile
-import tempfile
 import threading
 from typing import Any, Callable, Iterable, Iterator, Mapping
 import zipfile
@@ -45,7 +44,7 @@ from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from src.extensions.layout import reject_symlink_entries, resolve_package_reference
-from src.extensions.state import state_path as extension_state_path
+from src.extensions.state import open_state_staging_file, state_path as extension_state_path
 
 
 CAPABILITY_PACK_SCHEMA_VERSION = 2
@@ -2161,7 +2160,7 @@ class CapabilityPackLifecycle:
 
     def _atomic_save(self, state: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=f".{self.state_path.name}.", dir=str(self.state_path.parent))
+        fd, temporary = open_state_staging_file(self.state_path)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(state, handle, indent=2, sort_keys=True)

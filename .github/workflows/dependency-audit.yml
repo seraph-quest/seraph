@@ -1,0 +1,80 @@
+name: Dependency audit
+
+# Automated Python advisory scanning (#1073). Dependabot alerts cover the npm
+# lockfiles; this job audits every pinned Python dependency set with
+# pip-audit: the backend uv.lock (all groups) and the compiled
+# requirements.txt locks for the daemon and the MCP servers. It runs when a
+# lock changes and weekly, so a newly published advisory fails a scheduled run
+# instead of an unrelated pull request.
+#
+# Accepted advisories go in IGNORED_VULNS below as space-separated IDs, with a
+# comment above it giving each one's reason and tracking issue. The list is
+# empty: every advisory known when #1073 landed is fixed by a bump.
+
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - backend/pyproject.toml
+      - backend/uv.lock
+      - daemon/requirements.txt
+      - mcp-servers/*/requirements.txt
+      - .github/workflows/dependency-audit.yml
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - backend/pyproject.toml
+      - backend/uv.lock
+      - daemon/requirements.txt
+      - mcp-servers/*/requirements.txt
+      - .github/workflows/dependency-audit.yml
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PIP_AUDIT_VERSION: "2.10.1"
+      IGNORED_VULNS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Export the backend lock
+        working-directory: backend
+        run: uv export --frozen --all-groups --no-hashes --no-emit-project -o "$RUNNER_TEMP/backend-requirements.txt"
+
+      - name: Audit pinned Python dependencies
+        run: |
+          set -euo pipefail
+          ignore_args=()
+          for id in $IGNORED_VULNS; do ignore_args+=(--ignore-vuln "$id"); done
+          status=0
+          for lock in "$RUNNER_TEMP/backend-requirements.txt" daemon/requirements.txt mcp-servers/*/requirements.txt; do
+            echo "::group::pip-audit $lock"
+            # --no-deps: every file is a complete pinned set; nothing is resolved.
+            # pip-audit skips lines whose environment marker is false on this
+            # Linux runner (for example pywin32 or darwin-only wheels), so this
+            # job does not audit those lines.
+            if ! uvx --python 3.12 "pip-audit==$PIP_AUDIT_VERSION" \
+                --requirement "$lock" --no-deps --disable-pip \
+                --progress-spinner off --desc on "${ignore_args[@]}"; then
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"

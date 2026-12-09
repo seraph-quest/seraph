@@ -87,8 +87,12 @@ conversation) and **Reanalyze** on a single screenshot, which is an explicit
 action and runs even while screenshot folder analysis is off. If the
 stored switches become unreadable, every scheduled model call pauses and the
 panel asks you to set every job and confirm before replacing them.
-`SCHEDULER_ENABLED=false` still stops all scheduled work, including Work
-dispatch.
+To stop all scheduled work, including Work dispatch, put this in
+`<workspace>/composition.patch.json` and restart (add only the row if the file
+already exists):
+`{"schema": "seraph-composition-patch.v1", "rows": [{"id": "seraph.scheduler.v1#enabled", "value": false}]}`.
+The old `SCHEDULER_ENABLED` variable is removed; `SCHEDULER_ENABLED=false`
+without that row stops Seraph from starting.
 
 ### Optional model settings
 
@@ -162,7 +166,6 @@ These control when proactive features run (briefings, reviews, working hours):
 | `ACTIVITY_DIGEST_HOUR` | `20` | Hour for the daily screen activity digest |
 | `WEEKLY_REVIEW_HOUR` | `18` | Hour for the Sunday weekly activity review |
 | `SCREEN_OBSERVATION_RETENTION_DAYS` | `90` | Days to keep screen observations before cleanup |
-| `SCHEDULER_ENABLED` | `true` | Enable/disable background scheduler (per-job model toggles are in Settings → Automation) |
 
 ### Optional observer settings
 
@@ -204,7 +207,7 @@ Recursive delegation is an experimental feature where the agent delegates to spe
 
 | Variable | Default | Description |
 |---|---|---|
-| `USE_DELEGATION` | `false` | Enable orchestrator + specialist agents mode |
+| `USE_DELEGATION` | `false` | Enable orchestrator + specialist agents mode. Deprecated (#1338): prefer the patch row `seraph.delegation.v1#enabled` in `<workspace>/composition.patch.json` |
 | `DELEGATION_MAX_DEPTH` | `1` | Max nesting depth (1 = orchestrator → specialists) |
 | `ORCHESTRATOR_MAX_STEPS` | `8` | Max delegation steps for orchestrator |
 
@@ -231,7 +234,7 @@ This is the recommended path for browser development because it always loads the
 ```
 
 This starts:
-- **backend** (`localhost:8004`) — FastAPI + uvicorn reload
+- **backend** (`localhost:8004`) — FastAPI; restart the stack after a code change
 - **frontend** (`localhost:3001`) — Vite dev server
 
 Useful local commands:
@@ -322,7 +325,7 @@ from other machines on your network. The frontend container listens on all of
 its own interfaces through `SERAPH_DEV_SERVER_HOST=0.0.0.0`; outside Docker the
 Vite dev server binds `127.0.0.1` unless you set that variable.
 
-- **backend-dev** (`localhost:8004`) — FastAPI + uvicorn
+- **backend-dev** (`localhost:8004`) — FastAPI; run `./manage.sh -e dev restart backend-dev` after a code change
 - **sandbox-dev** — snekbox (sandboxed shell execution)
 - **http-mcp** — FastMCP HTTP request tool server (internal network only)
 - **frontend-dev** (`localhost:3000`) — Vite dev server

@@ -25,6 +25,7 @@ code inside child-script strings is not counted) and counts these hazards:
 ``get-session-patch``
     ``patch(...)`` / ``patch.object(...)`` / ``monkeypatch.setattr(...)`` of a
     ``get_session`` target (a string or f-string), outside ``backend/tests/support/``.
+    ``NOT_THE_DATABASE`` names same-named methods that open no database session.
 ``popen``
     Raw ``subprocess.Popen(...)``, outside ``backend/tests/support/``.
 ``realtime``
@@ -99,6 +100,8 @@ CATEGORIES = (
     "realtime",
 )
 SUPPORT_EXEMPT = frozenset({"get-session-patch", "popen"})
+# The browser runtime's lookup of one of its own browser sessions (#1241).
+NOT_THE_DATABASE = frozenset({"src.api.browser.browser_session_runtime.get_session"})
 REALTIME_EXEMPT = frozenset({"sleep", "clock-compare"})
 _REAL_TIME = ("Synchronise on a cause (event, gate, notification) instead, or mark a test that must "
               "use real time with @pytest.mark.realtime(reason=...).")
@@ -149,17 +152,40 @@ CLOCK_SEAM_MODULES = (
     "api/ws.py",
     "approval/repository.py",
     "browser/task_runner.py",
+    "connectors/connections.py",
+    "connectors/credentials.py",
+    "connectors/evidence.py",
+    "connectors/grants.py",
+    "connectors/runner.py",
+    "connectors/sender.py",
+    "connectors/store.py",
     "conversation/identity.py",
     "integrations/connection_sync.py",
+    "integrations/disconnected_reads.py",
     "integrations/github_activity.py",
     "integrations/gmail_read.py",
+    "memory/consolidator.py",
+    "model_fabric/near_client.py",
+    "model_fabric/near_tee.py",
     "model_fabric/near_tee_catalog.py",
+    "observer/insight_queue.py",
     "observer/manager.py",
     "observer/native_notification_queue.py",
+    "observer/salience.py",
+    "observer/sources/calendar_source.py",
     "observer/sources/time_source.py",
+    "observer/user_state.py",
     "runtime_plugins/bridge.py",
+    "runtime_plugins/composition.py",
     "runtime_plugins/lifecycle.py",
+    "scheduler/guardian_runtime.py",
     "scheduler/job_status.py",
+    "scheduler/jobs/activity_digest.py",
+    "scheduler/jobs/calendar_scan.py",
+    "scheduler/jobs/daily_briefing.py",
+    "scheduler/jobs/evening_review.py",
+    "scheduler/jobs/strategist_tick.py",
+    "scheduler/jobs/weekly_activity_review.py",
     "security/http_transport.py",
     "work_board/dispatcher.py",
     "work_board/pipelines.py",
@@ -725,7 +751,8 @@ class Scanner(ast.NodeVisitor):
         if isinstance(value, ast.JoinedStr) and value.values:
             value = value.values[-1]
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            return value.value == "get_session" or value.value.endswith(".get_session")
+            return (value.value == "get_session" or value.value.endswith(".get_session")) \
+                and value.value not in NOT_THE_DATABASE
         return False
 
     def _is_settings(self, node: ast.AST) -> bool:

@@ -27,6 +27,7 @@ from typing import Any, Iterator, Mapping
 from src.workspace.lifecycle import (
     _require_production_fence,
     lifecycle_fence_marker,
+    reset_on_restore,
     workspace_backup_dir,
     workspace_restore_staging_dir,
 )
@@ -447,11 +448,11 @@ def _open_fenced_lock(workspace: ProductionWorkspace, *, exclusive: bool) -> int
         _assert_no_symlink_components(workspace.host_root, label="production workspace root")
         if lock_path.is_symlink():
             raise DuplicateWorkspaceOwnerError("workspace owner lock path is a symlink")
-        descriptor = os.open(
-            lock_path,
-            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        # Create first, then lock a second open: on a Docker Desktop bind mount a lock on the descriptor
+        # that created the file does not keep other processes out (#1210).
+        os.close(os.open(lock_path, flags | os.O_CREAT, 0o600))
+        descriptor = os.open(lock_path, flags)
     except DuplicateWorkspaceOwnerError:
         raise
     except OSError as exc:
@@ -606,6 +607,8 @@ def prepare_lifecycle_directory(workspace: ProductionWorkspace) -> Path:
                 receipt["deployment_binding"] = {**binding, "revision": binding["revision"] + 1,
                     "host_bind_identity": workspace.bind_identity_digest}
                 write_lifecycle_receipt(workspace, receipt)
+            from src.workspace.accounting_witness import settle_staged_policy
+            settle_staged_policy(workspace)
         return directory
 
 
@@ -819,9 +822,10 @@ def reconcile_production_restore(
 ) -> dict[str, Any]:
     """Reconcile staged authority state before production promotion.
 
-    Derived regular files are refused because their concrete index format is
-    owned by the runtime.  Empty declared derived directories are recreated as
-    clean rebuild targets.  Known operator sessions and durable workflow
+    The memory index, extension rollback copies and runtime receipts are never
+    archived: their directories come back empty, and the runtime rebuilds them or
+    runs without them.  Any other derived regular file is refused, such as a
+    database log that still held writes.  Known operator sessions and durable workflow
     authority rows are invalidated in the staged SQLite database; the optional
     calendar credential is dropped so it must be re-provisioned.
     """
@@ -832,7 +836,12 @@ def reconcile_production_restore(
     if not isinstance(entries, list):
         raise ProductionWorkspaceReconciliationError("restore source entries are unavailable")
     derived_files: list[str] = []
+    reset_files = 0
     derived_directories: list[str] = []
+    database_name = registry.config.database_path
+    log_sizes = [entry.get("size_bytes") for entry in entries
+                 if isinstance(entry, Mapping) and entry.get("logical_path") == f"{database_name}-wal"]
+    empty_log = {f"{database_name}-wal", f"{database_name}-shm"} if all(size == 0 for size in log_sizes) else set()
     for entry in entries:
         if not isinstance(entry, Mapping) or entry.get("state_class") != "derived":
             continue
@@ -843,13 +852,19 @@ def reconcile_production_restore(
             # The owner lock is handed off by lifecycle code as a hard link;
             # it is never treated as archive payload or authority state.
             continue
+        if reset_on_restore(logical_path):
+            reset_files += entry.get("file_type") != "directory"
+            continue
+        if logical_path in empty_log:
+            # SQLite's own sidecars of an already folded log hold no data (#1138).
+            continue
         if entry.get("file_type") == "directory":
             derived_directories.append(logical_path)
         else:
             derived_files.append(logical_path)
     if derived_files:
         raise ProductionWorkspaceReconciliationError(
-            "derived index rebuild is unavailable for stored files"
+            "stored derived files cannot be rebuilt"
         )
     rebuilt_directories: list[str] = []
     for logical_path in sorted(derived_directories):
@@ -951,7 +966,7 @@ def reconcile_production_restore(
         "derived_rebuild": {
             "status": "clean_targets_recreated",
             "rebuilt_directories": rebuilt_directories,
-            "stored_derived_files": 0,
+            "stored_derived_files": reset_files,  # left out; listed by the archive only
         },
         "authority_invalidation": {
             "status": "applied",

@@ -1008,6 +1008,7 @@ from src.tools.process_tools import (
 from src.tools.secret_ref_tools import SecretRefResolvingTool
 from src.tools.shell_tool import shell_execute
 from src.tools.web_search_tool import web_search
+from src.db.connection import open_connection
 from src.db.engine import _ensure_search_indexes, override_session_factory
 from src.utils.background import background_task_scope, drain_tracked_tasks
 from src.workflows.manager import WorkflowManager
@@ -1650,7 +1651,7 @@ async def _patched_async_db(*_legacy_patch_targets: str):
     """
     engine = create_async_engine(
         "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
         poolclass=StaticPool,
     )
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -1701,7 +1702,7 @@ def _make_sync_client_with_db():
     tmpdir = tempfile.mkdtemp(prefix="seraph-eval-")
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{os.path.join(tmpdir, 'seraph-eval.db')}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "async_creator_fn": open_connection},
         poolclass=StaticPool,
     )
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -7580,7 +7581,11 @@ async def _eval_memory_provider_quality_gate_contract_behavior() -> dict[str, An
     import tempfile
 
     from src.api.memory import list_memory_providers
-    from src.memory.providers import clear_memory_provider_adapters, register_memory_provider_adapter
+    from src.memory.providers import (
+        MemoryProviderRetrievalResult,
+        clear_memory_provider_adapters,
+        register_memory_provider_adapter,
+    )
 
     class EvalMemoryProviderAdapter:
         name = "graph-memory"
@@ -10287,7 +10292,7 @@ async def _eval_observer_delivery_gate_audit() -> dict[str, Any]:
     delivered_ctx = _make_context(user_state="available", interruption_mode="balanced", attention_budget_remaining=3)
     queued_ctx = _make_context(user_state="deep_work", interruption_mode="balanced", attention_budget_remaining=3)
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [delivered_ctx, queued_ctx]
+    mock_context_manager.get_context.return_value = delivered_ctx
     mock_context_manager.decrement_attention_budget = MagicMock()
     mock_ws_manager = MagicMock()
     mock_ws_manager.active_count = 2
@@ -10314,6 +10319,7 @@ async def _eval_observer_delivery_gate_audit() -> dict[str, Any]:
         await deliver_or_queue(
             WSResponse(type="proactive", content="Ship it", intervention_type="advisory", urgency=3)
         )
+        mock_context_manager.get_context.return_value = queued_ctx
         await deliver_or_queue(
             WSResponse(type="proactive", content="Queue it", intervention_type="advisory", urgency=3)
         )
@@ -10341,7 +10347,7 @@ async def _eval_observer_delivery_transport_audit() -> dict[str, Any]:
     delivered_ctx = _make_context(user_state="available", interruption_mode="balanced", attention_budget_remaining=3)
     failed_ctx = _make_context(user_state="available", interruption_mode="balanced", attention_budget_remaining=3)
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [delivered_ctx, failed_ctx]
+    mock_context_manager.get_context.return_value = delivered_ctx
     mock_context_manager.is_daemon_connected.return_value = False
     mock_context_manager.decrement_attention_budget = MagicMock()
     # Keep the transport audit deterministic: websocket failures should stay
@@ -10382,6 +10388,7 @@ async def _eval_observer_delivery_transport_audit() -> dict[str, Any]:
         await deliver_or_queue(
             WSResponse(type="proactive", content="Ship it", intervention_type="advisory", urgency=3)
         )
+        mock_context_manager.get_context.return_value = failed_ctx
         await deliver_or_queue(
             WSResponse(type="proactive", content="Missed transport", intervention_type="advisory", urgency=3)
         )
@@ -10493,7 +10500,7 @@ async def _eval_observer_delivery_decision_behavior() -> dict[str, Any]:
         attention_budget_remaining=3,
     )
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [available_ctx, blocked_ctx]
+    mock_context_manager.get_context.return_value = available_ctx
     mock_context_manager.decrement_attention_budget = MagicMock()
     mock_ws_manager = MagicMock()
     mock_ws_manager.active_count = 1
@@ -10521,6 +10528,7 @@ async def _eval_observer_delivery_decision_behavior() -> dict[str, Any]:
         patch.object(audit_repository, "log_event", mock_log_event),
     ):
         delivered = await deliver_or_queue(message)
+        mock_context_manager.get_context.return_value = blocked_ctx
         queued = await deliver_or_queue(message)
 
     delivered_event = _find_audit_call(
@@ -25631,7 +25639,7 @@ async def _eval_observer_delivery_salience_confidence_behavior() -> dict[str, An
         interruption_cost="high",
     )
     mock_context_manager = MagicMock()
-    mock_context_manager.get_context.side_effect = [calibrated_ctx, degraded_ctx]
+    mock_context_manager.get_context.return_value = calibrated_ctx
     mock_context_manager.decrement_attention_budget = MagicMock()
     mock_context_manager.is_daemon_connected.return_value = False
     mock_ws_manager = MagicMock()
@@ -25668,6 +25676,7 @@ async def _eval_observer_delivery_salience_confidence_behavior() -> dict[str, An
         patch.object(audit_repository, "log_event", mock_log_event),
     ):
         calibrated = await deliver_or_queue(calibrated_message, guardian_confidence="grounded")
+        mock_context_manager.get_context.return_value = degraded_ctx
         degraded = await deliver_or_queue(degraded_message, guardian_confidence="grounded")
 
     delivered_event = _find_audit_call(

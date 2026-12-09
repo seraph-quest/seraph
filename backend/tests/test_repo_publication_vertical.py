@@ -14,6 +14,7 @@ from src.extensions.github_followthrough import GitHubFollowthroughService
 from src.vault.repository import vault_repository
 from tests import test_repo_repair_local_vertical as native
 from tests.repo_publication_support import GitDataTransport
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
 
 ORIGIN = {"Origin": "http://localhost:3001"}
 
@@ -51,7 +52,7 @@ async def _actual_repair(client, async_db, tmp_path, monkeypatch):
     monkeypatch.setattr(native, "_model_answer", costed_fixture_answer)
     flow = await native._prepare_native_flow(client, async_db, tmp_path, monkeypatch, test_sleep_seconds=0.01)
     job_id, packet = flow["job_id"], flow["packet"]
-    response = await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent", json={"expected_job_revision": flow["job"]["revision"], "source_packet_digest": packet.artifact_sha256, "expected_source_manifest_digest": packet.source_manifest_digest, "expected_profile_id": "near_tee.text", "acknowledged_selected_source": True, "idempotency_key": "publication-native-egress"}, headers=ORIGIN)
+    response = await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent", json={"expected_job_revision": flow["job"]["revision"], "source_packet_digest": packet.artifact_sha256, "expected_source_manifest_digest": packet.source_manifest_digest, "expected_profile_id": "near_tee.text", "expected_model_id": NEAR_TEE_TEXT_MODEL, "acknowledged_selected_source": True, "idempotency_key": "publication-native-egress"}, headers=ORIGIN)
     assert response.status_code == 200, response.text
     await flow["dispatcher"].run_pass()
     pending = await client.get(f"/api/workflows/repo-repair/{job_id}")
@@ -79,7 +80,7 @@ async def selected_connection(client, flow, monkeypatch):
     request = {"repository": "acme/example", "vault_key": "publication-fixture-token", "mode": "active", "expected_revision": 0}
     missing = await client.put("/api/capabilities/github/connection", json=request, headers=ORIGIN)
     assert missing.status_code == 422, missing.text
-    request["consent"] = {"acknowledged": True, "duration_seconds": 900, "actions": ["github_git_objects_write", "github_new_branch_write", "github_ready_pr_write"]}
+    request["consent"] = {"acknowledged": True, "actions": ["github_git_objects_write", "github_new_branch_write", "github_ready_pr_write"]}
     response = await client.put("/api/capabilities/github/connection", json=request, headers=ORIGIN)
     assert response.status_code == 200, response.text
     assert response.json()["consent"]["state"] == "active", response.text

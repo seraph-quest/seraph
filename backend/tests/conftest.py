@@ -44,6 +44,24 @@ from config.settings import settings
 TABLE_MODEL_MODULES = ("src.db.models", "src.db.task_method_models")
 for _module in TABLE_MODEL_MODULES:
     importlib.import_module(_module)
+# Register every capability seam before any test snapshots the registry (#1390).
+# A seam registers itself when its module is first imported, and the seam
+# registry is restored after every test, so a seam first imported inside one
+# test vanished for every later test while its module stayed cached.
+# ``test_hermetic_test_inputs`` keeps this list equal to the seam owners in src.
+CAPABILITY_SEAM_MODULES = (
+    "src.runtime_plugins.browser_seam",
+    "src.runtime_plugins.documents",
+    "src.runtime_plugins.sandbox_seam",
+    "src.runtime_plugins.repository_seam",
+    "src.runtime_plugins.external_adapters",
+    "src.runtime_plugins.mail_seam",
+    "src.runtime_plugins.calendar_seam",
+    "src.runtime_plugins.github_seam",
+    "src.runtime_plugins.connectors_seam",
+)
+for _module in CAPABILITY_SEAM_MODULES:
+    importlib.import_module(_module)
 from src.app import create_app
 from src.audit.repository import AuditRepository, audit_repository
 from src.llm_runtime import _reset_target_health
@@ -61,15 +79,27 @@ _SETTINGS_SNAPSHOT_KEY = pytest.StashKey[dict]()
 
 
 def snapshot_settings() -> dict:
-    """Return a deep copy of the shared settings object's field values."""
-    return copy.deepcopy(settings.__dict__)
+    """Return a deep copy of the shared settings object's field values and fields-set."""
+    snapshot = copy.deepcopy(settings.__dict__)
+    snapshot[_FIELDS_SET_KEY] = set(settings.__pydantic_fields_set__)
+    return snapshot
+
+
+# Not a settings field name, so it never collides with one.
+_FIELDS_SET_KEY = "__pydantic_fields_set__"
 
 
 def restore_settings(snapshot: dict) -> None:
     """Return the shared settings object to ``snapshot``, in place."""
-    # The top-level ``__pydantic_fields_set__`` is not restored: nothing reads
-    # ``settings.model_fields_set``. Nested models such as ``repo_sandbox`` are
-    # restored whole, so their own fields-set (which src does read) comes back.
+    # The top-level ``__pydantic_fields_set__`` is restored too: boot reads
+    # ``settings.model_fields_set`` to find the composition env flags the
+    # environment set (``profiles.explicit_env_values``), and an attribute
+    # assignment adds to it. Nested models such as ``repo_sandbox`` are
+    # restored whole, so their own fields-set comes back.
+    snapshot = dict(snapshot)
+    fields_set = snapshot.pop(_FIELDS_SET_KEY, None)
+    if fields_set is not None:
+        object.__setattr__(settings, "__pydantic_fields_set__", set(fields_set))
     current = settings.__dict__
     for name in [name for name in current if name not in snapshot]:
         del current[name]
@@ -222,6 +252,33 @@ def isolate_operator_auth_defaults(monkeypatch):
     _reset_login_throttle_for_tests()
 
 
+@pytest.fixture
+def catalogue_scheduler_default():
+    """Opt a test into the reviewed scheduler row (default on) instead of the test default (#1337)."""
+
+
+@pytest.fixture(autouse=True)
+def test_scheduler_default(request, monkeypatch):
+    """The scheduler stays off in tests unless a test turns it on (#1337).
+
+    SCHEDULER_ENABLED is retired, so this replaces the env default the root
+    conftest used to set; see ``tests/support/composition.py``.
+    """
+    from tests.support.composition import set_scheduler_default, use_catalogue_scheduler_default
+    if "catalogue_scheduler_default" in request.fixturenames:
+        use_catalogue_scheduler_default(monkeypatch)
+        yield
+        return
+    set_scheduler_default(monkeypatch, False)
+    explicit_before = "scheduler_enabled" in settings.model_fields_set
+    yield
+    # The retired value is never read; setting it here would invert boot's check
+    # against the test default. Use tests.support.composition.set_scheduler_default.
+    assert explicit_before or "scheduler_enabled" not in settings.model_fields_set, (
+        "this test assigned settings.scheduler_enabled; SCHEDULER_ENABLED is retired (#1337), "
+        "use tests.support.composition.set_scheduler_default instead")
+
+
 @pytest_asyncio.fixture
 async def client(app, async_db, monkeypatch):
     """Async HTTP test client backed by the test's own database (``db``).
@@ -254,11 +311,23 @@ async def client(app, async_db, monkeypatch):
     # #1333: and the mail seam, so every mail route and admission runs through its legacy owner.
     from src.runtime_plugins.mail_seam import mail_seam
     await mail_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1334: and the calendar seam, so every calendar route and admission runs through its legacy owner.
+    from src.runtime_plugins.calendar_seam import calendar_seam
+    await calendar_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1335: and the GitHub seam, so every GitHub route and admission runs through its legacy owner.
+    from src.runtime_plugins.github_seam import github_seam
+    await github_seam.attach(cordis_host, bundles=None, audit=False)
+    # #1309: and the connector SDK seam (no provider or admission yet).
+    from src.runtime_plugins.connectors_seam import connectors_seam
+    await connectors_seam.attach(cordis_host, bundles=None, audit=False)
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
+        await connectors_seam.detach()
+        await github_seam.detach()
+        await calendar_seam.detach()
         await mail_seam.detach()
         await external_adapters_seam.detach()
         await documents_seam.detach()
@@ -431,6 +500,72 @@ def apply_openrouter_legacy_marker(request):
 @pytest.fixture(autouse=True)
 def ensure_test_workspace_dir():
     Path(os.environ["WORKSPACE_DIR"]).mkdir(parents=True, exist_ok=True)
+
+
+_HOST_PROCESS_SANDBOX: list = []
+
+
+@pytest.fixture
+def real_process_sandbox_gate():
+    """Opt a test out of the host skip below: it asserts the real blocked path (#1103)."""
+    yield
+
+
+@pytest.fixture(autouse=True)
+def skip_agent_commands_without_the_process_sandbox(request, monkeypatch):
+    """Agent commands always run in the OS sandbox (#1103).
+
+    On a host that cannot provide it (macOS, a container, Linux without bwrap
+    or user namespaces), a test that reaches a real launch skips with the
+    typed reason (or fails under SERAPH_REQUIRE_REPO_ISOLATION_TESTS=1, which
+    CI sets once bwrap works) instead of failing on the product's blocked
+    result; argument validation still runs, because it precedes the launch.
+    A test that requests ``real_process_sandbox_gate`` sees the product gate.
+    """
+    if "real_process_sandbox_gate" in request.fixturenames:
+        yield
+        return
+    from src.tools import process_tools
+
+    if not _HOST_PROCESS_SANDBOX:
+        try:
+            _HOST_PROCESS_SANDBOX.append(process_tools._sandbox_posture())
+        except Exception as exc:  # a broken probe must not break unrelated tests
+            from src.execution.process_isolation import ProcessIsolationPosture
+
+            _HOST_PROCESS_SANDBOX.append(ProcessIsolationPosture("unavailable", reason=f"probe_error_{type(exc).__name__}"))
+    posture = _HOST_PROCESS_SANDBOX[0]
+    if posture.isolated:
+        yield
+        return
+    from tests.repo_isolation_support import isolation_unavailable
+
+    original = process_tools._require_sandbox_posture
+    original_preflight = process_tools._sandbox_preflight_error
+
+    def skip_on_the_host_posture():
+        try:
+            current = process_tools._sandbox_posture()
+        except Exception:
+            current = posture
+        if current == posture:
+            isolation_unavailable(f"agent process sandbox: {posture.code}")
+
+    def require_or_skip():
+        skip_on_the_host_posture()
+        return original()
+
+    def preflight_or_skip():
+        # The approval wrapper answers the typed block before any approval:
+        # a test that reaches it on this host skips the same way.
+        skip_on_the_host_posture()
+        return original_preflight()
+
+    monkeypatch.setattr(process_tools, "_require_sandbox_posture", require_or_skip)
+    monkeypatch.setattr(process_tools, "_sandbox_preflight_error", preflight_or_skip)
+    yield
+
+
 @pytest.fixture
 def mocked_canonical_inference_context(monkeypatch):
     """Keep legacy caller tests focused while adoption tests exercise real identity binding."""

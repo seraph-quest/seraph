@@ -7816,6 +7816,12 @@ function storeRuntimeReceipt(status: RuntimeStatus) {
 }
 
 type CockpitFetchResult = { ok: boolean; payload: unknown | null; status?: number };
+/** Why the backend uses the strictest modes, or null. With no answer at all, what was known stays. */
+function strictReasonOf(current: string | null, results: CockpitFetchResult[]): string | null {
+  const answers = results.filter((result) => result.ok);
+  if (answers.length === 0) return current;
+  return answers.map((result) => (result.payload as { reason?: string } | null)?.reason).find(Boolean) ?? null;
+}
 type CockpitRefreshRequest = {
   isCancelled: () => boolean;
   promise: Promise<void>;
@@ -8058,6 +8064,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const [toolPolicyMode, setToolPolicyMode] = useState<ToolPolicyMode | "unknown">("unknown");
   const [mcpPolicyMode, setMcpPolicyMode] = useState<McpPolicyMode | "unknown">("unknown");
   const [approvalMode, setApprovalMode] = useState<ApprovalMode | "unknown">("unknown");
+  const [strictModesReason, setStrictModesReason] = useState<string | null>(null);
   const [operatorStatus, setOperatorStatus] = useState<string | null>(null);
   const [workBoardEvidenceStatus, setWorkBoardEvidenceStatus] = useState<string | null>(null);
   const [onboardingActionStatus, setOnboardingActionStatus] = useState<string | null>(null);
@@ -8544,6 +8551,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     if (ownsShellData && approvalModeResult.ok && approvalModeResult.payload && typeof approvalModeResult.payload === "object") {
       setApprovalMode(((approvalModeResult.payload as { mode?: string }).mode ?? "unknown") as ApprovalMode | "unknown");
     }
+    if (ownsShellData) setStrictModesReason((current) => strictReasonOf(current, [toolModeResult, mcpModeResult, approvalModeResult]));
   }, [beginShellDataRead, claimShellDataWrite, fetchCockpitBatch, fetchCockpitJson, sessionId]);
 
   // Keep one metadata batch in flight while coalescing the latest request
@@ -8898,6 +8906,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     if (mcpMode) setMcpPolicyMode(mcpMode as McpPolicyMode | "unknown");
     const approvalModeValue = modeOf(approvalModeResult);
     if (approvalModeValue) setApprovalMode(approvalModeValue as ApprovalMode | "unknown");
+    setStrictModesReason((current) => strictReasonOf(current, [toolModeResult, mcpModeResult, approvalModeResult]));
   }, [beginShellDataRead, claimShellDataWrite, fetchCockpitBatch, fetchCockpitJson]);
 
   const fullCockpitRefreshActive = advancedWorkspaceOpen || activeSection === "work" || activeSection === "connections";
@@ -10682,7 +10691,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     return [
       deriveConnectionItem(connectionStatus),
       chatItem,
-      derivePolicyItem(toolPolicyMode, mcpPolicyMode, approvalMode),
+      derivePolicyItem(toolPolicyMode, mcpPolicyMode, approvalMode, strictModesReason),
       deriveContextItem(observerState?.data_quality ?? null, observerState !== null, observerState?.data_quality_reason ?? null),
       deriveDesktopItem(daemonPresence, presenceMetadataState, deepPaneLoadState.presence === "stale"),
       deriveInterruptionItem(
@@ -10704,6 +10713,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     queuedBundleCount,
     runtimeReceipt?.source,
     runtimeStatus,
+    strictModesReason,
     toolPolicyMode,
   ]);
   const shellStatusSummary = useMemo(() => summarizeShellStatus(shellStatusItems), [shellStatusItems]);
@@ -13892,6 +13902,12 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         [approval.id]: "locked: approval owner, scope, or expiry is unavailable",
       }));
       setOperatorStatus("Approval decision locked until the backend owner, scope, and expiry are current.");
+      return;
+    }
+    if (approval.tool_name === "connector.send" && decision === "approve") {
+      // #1309: a connector send is approved only where its exact message is shown (Settings → Accounts).
+      setApprovalState((current) => ({ ...current, [approval.id]: "read the exact message in Accounts first" }));
+      openSettingsSection("connectors");
       return;
     }
     setApprovalState((current) => ({ ...current, [approval.id]: "saving" }));

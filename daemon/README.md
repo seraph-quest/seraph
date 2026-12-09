@@ -275,7 +275,7 @@ This is a first presence path, not a full desktop shell:
 ## How It Works
 
 1. Every `--interval` seconds, checks if the user is idle (no input for `--idle-timeout` seconds)
-2. If idle, skips the POST and logs once
+2. If idle, skips the POST and logs once. While there is input, an unchanged window is posted again once per `--idle-timeout` (at least every 10 minutes), so the backend knows the user is present
 3. If active, reads the frontmost app name and window title
 4. If the value has changed since the last POST, sends it to the backend
 5. If the backend is unreachable, logs a warning and continues polling

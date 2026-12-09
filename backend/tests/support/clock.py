@@ -16,6 +16,7 @@ it into the test module::
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from typing import Iterator
 
 import pytest
@@ -37,14 +38,21 @@ def install_clock(clock: clock_module.Clock) -> clock_module.Clock:
     return clock_module.set_clock(clock)
 
 
-@pytest.fixture
-def fake_clock() -> Iterator[FakeClock]:
-    clock = FakeClock()
+@contextmanager
+def use_fake_clock(*, start: float | None = None) -> Iterator[FakeClock]:
+    """Run only the body on a ``FakeClock``, for a test whose setup needs the real one."""
+    clock = FakeClock(start=start)
     previous = install_clock(clock)
     try:
         yield clock
     finally:
         clock_module.set_clock(previous)
+
+
+@pytest.fixture
+def fake_clock() -> Iterator[FakeClock]:
+    with use_fake_clock() as clock:
+        yield clock
 
 
 async def timers_pending(clock: FakeClock, count: int = 1, *, what: str = "code under test parks on its timer",

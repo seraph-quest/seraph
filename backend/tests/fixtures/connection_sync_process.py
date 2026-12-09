@@ -27,16 +27,16 @@ socket.socket.connect = guarded_connect
 socket.socket.connect_ex = guarded_connect
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
-from src.db.engine import override_session_factory
+from src.db.engine import create_database_engine, override_session_factory
 from src.integrations.connection_sync import ConnectionSyncService, SyncError, SyncRequest
 from src.integrations.gmail_read import GmailReadError
 from src.work_board.contracts import WorkBoardOwner
 
 
 async def run():
-    engine = create_async_engine(sys.argv[1], connect_args={"check_same_thread": False})
+    engine = create_database_engine(sys.argv[1])
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     service = ConnectionSyncService()
     mode = sys.argv[4] if len(sys.argv) > 4 else "compete"

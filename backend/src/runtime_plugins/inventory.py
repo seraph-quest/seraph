@@ -83,8 +83,6 @@ EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 # Planned seams and domains with no runtime domain row yet (design #1026 §2,
 # ADR-036 §4), with their bundle. ``None`` is the composition bootstrap itself (ADR-036 §1).
 PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
-    "seraph.calendar.v1": "seraph-capabilities",
-    "seraph.github.v1": "seraph-capabilities",
     None: None,
 })
 # The tracked issue expected to own a gap: an A3.3 slice (#1026 slicing plan)
@@ -92,8 +90,6 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # gap needs its issue filed and listed here first.
 GAP_OWNERS = MappingProxyType({
     "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-    "#1334": "calendar capability seam",
-    "#1335": "GitHub capability seam",
 })
 
 
@@ -148,6 +144,8 @@ def _excluded(kind: str, rows: dict[str, tuple[str, str]]) -> tuple[Exclusion, .
 
 _LS = "src.app:_lifespan_services[step="
 _PW = "src.app:_provider_worker_lifespan[step="
+# The management-only boot (#1210): the same owners' steps, for the few that run without the Cordis runtime.
+_MO = "src.app:_management_only_services[step="
 _JOB = "src.scheduler.engine:init_scheduler[job="
 _T = "seraph-trust"
 
@@ -159,8 +157,13 @@ OWNERS: tuple[Owner, ...] = (
         f"{_PW}worker.wait_maintenance]": "lifespan_step", f"{_PW}worker.begin_shutdown]": "lifespan_step",
         # The worker-owned backup task (#1024 in-process maintenance handoff).
         "src.runtime_plugins.worker:ProviderWorker.start_backup": "background_task",
+        # #1344: the one restart of a boot whose handshake met a maintenance window, scheduled
+        # when the window ends with the gate open; refused once the worker shuts down.
+        "src.runtime_plugins.worker:ProviderWorker._schedule_handshake_recovery": "background_task",
         f"{_PW}worker.close_state]": "lifespan_step", f"{_PW}worker.release_workspace]": "lifespan_step",
         f"{_PW}worker.detach]": "lifespan_step",
+        # The paths every workspace has, in both start modes (#1138).
+        f"{_PW}_create_workspace_defaults]": "lifespan_step",
         # #1024 in-process maintenance handoff: the backup step runs on one executor thread.
         "src.runtime_plugins.worker:ProviderWorker.maintenance_backup": "thread",
         # #1207 passive worker entry: it hosts the same ProviderWorker over framed stdio. Its
@@ -169,9 +172,12 @@ OWNERS: tuple[Owner, ...] = (
         "src.runtime_plugins.worker_entry:_run": "background_task process_hook",
         "src.runtime_plugins.worker_entry:_Session.serve": "background_task",
         "src.runtime_plugins.worker_entry:_Session._dispatch": "background_task",
+        # #1210: the managed worker's server and readiness tasks end before the application's shutdown.
+        "src.runtime_plugins.managed_serving:serve_application": "background_task",
     }, required=True),
     *_owned("seraph.authority.v1", _T, {
         f"{_LS}_reconcile_operator_auth_mode]": "lifespan_step",
+        f"{_MO}_reconcile_operator_auth_mode]": "lifespan_step",
         "src.auth.service:verify_secret": "thread",
     }, required=True),
     *_owned("seraph.audit.v1", _T, {
@@ -198,7 +204,7 @@ OWNERS: tuple[Owner, ...] = (
         "src.model_fabric.accounting:DurableInferenceBrokerMixin._before_release": "background_task",
         "src.model_fabric.gpu_admission:GpuAdmissionBroker._schedule_deadline_watchdog_locked": "thread",
         "src.llm_runtime:completion_with_fallback": "thread",
-        "src.workflows.inference_accounting:InferenceAccountingRepositoryMixin.verify_inference_ledger_in_background":
+        "src.workflows.inference_accounting:InferenceAccountingRepositoryMixin._full_ledger_pass":
             "thread",
     }, required=True),
     # seraph-agent.
@@ -228,7 +234,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.guardian.goal_snapshot_to_file:GoalSnapshotToFileAdapter._invoke_workflow": "thread",
     }),
     *_owned("seraph.memory.v1", "seraph-domains", {
-        f"{_LS}ensure_soul_exists]": "lifespan_step",
+        f"{_LS}ensure_soul_exists]": "lifespan_step", f"{_MO}ensure_soul_exists]": "lifespan_step",
+        f"{_LS}memory_repository.purge_pending_derived_vectors]": "lifespan_step",
         f"{_LS}current_method.start]": "lifespan_step", f"{_LS}current_method.stop]": "lifespan_step",
         f"{_LS}historical_method_service.start]": "lifespan_step",
         f"{_LS}historical_method_service.stop]": "lifespan_step",
@@ -247,6 +254,7 @@ OWNERS: tuple[Owner, ...] = (
         "src.memory.decay:apply_memory_decay_policies": "thread",
         "src.memory.hybrid_retrieval:_retrieve_hybrid_memory": "thread",
         "src.memory.pipeline.merge:_write_embedding": "thread",
+        "src.memory.repository:MemoryRepository.purge_pending_derived_vectors": "thread",
     }),
     *_owned("seraph.artifacts.v1", "seraph-domains",
             {f"{_LS}cleanup_retired_audio_quarantine_at_startup]": "lifespan_step"}),
@@ -262,9 +270,11 @@ OWNERS: tuple[Owner, ...] = (
         f"{_LS}connection_sync_runtime.start]": "lifespan_step",
         f"{_LS}connection_sync_runtime.stop]": "lifespan_step",
         f"{_LS}purge_cordis_mail_results]": "lifespan_step",
+        f"{_LS}remove_stored_reads]": "lifespan_step",
+        f"{_MO}purge_cordis_mail_results]": "lifespan_step",
+        f"{_MO}remove_stored_reads]": "lifespan_step",
         "src.integrations.connection_sync:ConnectionSyncService": "lifecycle_method",
         "src.integrations.connection_sync:ConnectionSyncService.synchronize": "background_task",
-        "src.integrations.connection_sync:ConnectionSyncService._synchronize": "thread",
         "src.integrations.connection_sync:ConnectionSyncService._synchronize.fetch": "background_task",
         # Retention-exempt timer (lifecycle.RETENTION_JOBS) over Cordis mail results.
         f"{_JOB}cordis_mail_retention]": "scheduler_job",
@@ -273,6 +283,9 @@ OWNERS: tuple[Owner, ...] = (
     *_owned("seraph.scheduler.v1", "seraph-lifecycle", {
         f"{_LS}init_scheduler]": "lifespan_step", f"{_LS}sync_scheduled_jobs]": "lifespan_step",
         f"{_LS}shutdown_scheduler]": "lifespan_step",
+        # #1210: retention jobs only; the lifecycle is declined with the typed reason, never started.
+        f"{_MO}init_scheduler]": "lifespan_step", f"{_MO}shutdown_scheduler]": "lifespan_step",
+        f"{_MO}runtime_lifecycle.decline]": "lifespan_step",
         f"{_LS}runtime_lifecycle.start]": "lifespan_step", f"{_LS}runtime_lifecycle.stop]": "lifespan_step",
         "src.runtime_plugins.lifecycle:RuntimeLifecycle": "lifecycle_method",
         "src.scheduler.engine:init_scheduler": "scheduler_job",
@@ -306,7 +319,8 @@ OWNERS: tuple[Owner, ...] = (
 
 _HTTP_ROUTERS = (
     "activity", "approvals", "audit", "auth", "automation", "browser", "calendar", "calendar_reschedule", "canvas",
-    "capabilities", "capability_packs", "catalog", "chat", "documents", "evolution", "extensions", "forgejo",
+    "capabilities", "capability_packs", "catalog", "chat", "connectors", "documents", "evolution", "extensions",
+    "forgejo",
     "goals", "guardian_inbox", "mail", "mcp", "memory", "moltbook", "nodes", "operator", "reports", "sessions",
     "skills", "task_evidence", "tools", "work_board", "workflows",
 )
@@ -323,11 +337,19 @@ OWNERS = (*OWNERS,
         "src.api.profile:router": "router", "src.api.vault:router": "router",
         "src.api.runtime_composition:router": "router", "src.app:create_app.runtime_status": "router",
         "src.api.runtime_composition:transition_domain_owner": "background_task",
+        # #1353: the drain wait (and its operator-cancel watcher) runs only inside
+        # an admitted owner-transition request.
+        "src.runtime_plugins.interfaces:InterfaceGate._wait_drained": "background_task",
         "src.api.settings:_choose_screenshot_folder_with_native_dialog": "subprocess",
         "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
         "src.api.settings:_report_receipt_summary_fast": "thread",
         "src.api.settings:_screenshot_folder_summary_fast": "thread",
-        "src.api.settings:get_repo_sandbox_settings": "thread"}),
+        "src.api.settings:get_repo_sandbox_settings": "thread",
+        # #1130 slice 3: the agent-network allow-list reads the sandbox posture
+        # and saves off the event loop; a real change restarts pasta of live
+        # agent networks on the process launcher thread (seraph.sandbox.v1).
+        "src.api.settings:get_agent_network_allowlist": "thread",
+        "src.api.settings:set_agent_network_allowlist": "thread"}),
     *_owned("seraph.http.v1", _COCKPIT, {
         "src.app:create_app.health": "router", "src.api.router:api_router": "router",
         **{f"src.api.{name}:router": "router" for name in _HTTP_ROUTERS},
@@ -355,13 +377,17 @@ OWNERS = (*OWNERS,
         "src.guardian.post_dp_guardian_memory_gap_closure:guardian_memory_false_claim_scan_v2_receipts":
             "subprocess"}),
     # The gate itself: attached after the boot cutover, detached first at shutdown (#1208).
-    *_owned("seraph.http.v1", _COCKPIT, {f"{_LS}interface_gate.attach]": "lifespan_step",
+    *_owned("seraph.http.v1", _COCKPIT, {f"{_MO}interface_gate.attach]": "lifespan_step",
+                                         f"{_MO}interface_gate.detach]": "lifespan_step",
+                                         f"{_LS}interface_gate.attach]": "lifespan_step",
                                          f"{_LS}interface_gate.detach]": "lifespan_step"}),
     *_owned("seraph.websocket.v1", _COCKPIT, {
         "src.api.ws:router": "router", "src.api.ws:websocket_chat": "websocket background_task thread",
         "src.api.ws:websocket_work_board_events": "websocket background_task",
         "src.api.ws:_authorized_with_timeout": "background_task",
-        "src.api.ws:_await_authorized": "background_task"}),
+        "src.api.ws:_await_authorized": "background_task",
+        # #1352: the gate's per-socket receive wrapper, live only while its socket is admitted.
+        "src.runtime_plugins.interfaces:_LiveSocket.wrap.gated_receive": "background_task"}),
 )
 # #1209 optional adapter interfaces (``runtime_plugins.adapters``): required: false.
 # Gated: these rows are served (routes) or run (the screenshot-folder jobs) only
@@ -381,16 +407,31 @@ OWNERS = (*OWNERS,
            "src.workflows.selected_context_runtime:upload": "background_task thread",
            "src.workflows.selected_context_runtime:discard": "thread",
            "src.workflows.selected_context_runtime:inspect": "thread"}),
-    # Owned, NOT YET GATED (#1360): these run whatever seraph.observer.v1's state
-    # (a headless or degraded boot still runs them): the calendar context source
-    # (gather_calendar), ContextManager.refresh and the lifespan's context-manager
-    # refresh and mode-loading steps, and the screen retention job (screen_cleanup).
+    # Gated (#1360, ``adapters.refuse_observer_owner``): no consent of their own,
+    # so only the domain decides. While seraph.observer.v1 is not active the
+    # context refresh gathers nothing and neutralises every stored snapshot
+    # (no time, calendar, git or screen data; stale, confidence degraded),
+    # and the calendar context source returns no events; each records its block
+    # (``observer:context_refresh`` / ``observer:calendar_context``) and the next
+    # admitted run clears it. The calendar source also contacts Google only while
+    # the seraph.calendar.v1 seam admits it. The lifespan's initial refresh runs
+    # after the adapter gate and every capability seam attached.
     *_owned("seraph.observer.v1", "seraph-edge", {
            "src.observer.sources.calendar_source:gather_calendar": "thread",
-           "src.observer.manager:ContextManager.refresh": "background_task",
-           f"{_LS}context_manager.refresh]": "lifespan_step",
-           **{f"{_LS}context_manager.update_{mode}_mode]": "lifespan_step"
-              for mode in ("interruption", "capture", "tool_policy", "mcp_policy", "approval")},
+           "src.observer.manager:ContextManager._start_bundle_delivery": "background_task",
+           f"{_LS}context_manager.refresh]": "lifespan_step"}),
+    # Owned, deliberately NOT gated (#1360):
+    # * the lifespan's context-manager mode-loading steps restore the operator's
+    #   persisted interruption, capture, tool, MCP and approval policy, or the
+    #   strictest one if it cannot be read; skipping them on a blocked domain
+    #   would silently widen tool/MCP policy to "full" (fail open), so they
+    #   always run;
+    # * the screen retention job only deletes data that already exists
+    #   (observations past retention, capture files past age or size): deleting
+    #   data never depends on a plugin. Its receipt names the domain's block.
+    *_owned("seraph.observer.v1", "seraph-edge", {
+           **{f"{prefix}context_manager.{step}]": "lifespan_step" for prefix in (_LS, _MO)
+              for step in ("use_saved_modes", "use_strictest_modes")},
            f"{_JOB}screen_cleanup]": "scheduler_job",
            "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
     *_owned("seraph.channels.v1", "seraph-channels", {"src.api.telegram:router": "router"}),
@@ -398,7 +439,10 @@ OWNERS = (*OWNERS,
     # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
     *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",
                                                 f"{_LS}adapter_gate.attach]": "lifespan_step",
-                                                f"{_LS}adapter_gate.detach]": "lifespan_step"}),
+                                                f"{_LS}adapter_gate.detach]": "lifespan_step",
+                                                # #1210: begun and never attached, so every adapter stays refused.
+                                                f"{_MO}adapter_gate.begin]": "lifespan_step",
+                                                f"{_MO}adapter_gate.detach]": "lifespan_step"}),
 )
 _CAP = "seraph-capabilities"
 
@@ -407,10 +451,12 @@ _CAP = "seraph-capabilities"
 OWNERS = (*OWNERS,
     # #1327 (ADR-036 §5): the browser capability seam. The seam activates its
     # provider (the profiled-interaction session registry) in place of the
-    # former lifespan steps; every Chromium launch (task runner, downloads,
-    # Forgejo, Moltbook, profiled pages), the browse tool and the browser routes
-    # pass the seam (``runtime_plugins.browser_seam``). The pinned transport's
-    # blocking lane is shared with research, so it is an exclusion, not a row here.
+    # former lifespan steps. Browser work (task runner roots, routine leaves,
+    # downloads, Forgejo, Moltbook, profiled pages, the browse tools) is admitted
+    # by the seam inside each admitting commit, and the browser routes answer its
+    # typed 503 (``runtime_plugins.browser_seam``); admitted work runs to its end.
+    # The pinned transport's blocking lane is shared with research, so it is an
+    # exclusion, not a row here.
     *_owned("seraph.browser.v1", _CAP, {
         "src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
         "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",
@@ -465,13 +511,14 @@ OWNERS = (*OWNERS,
 )
 OWNERS = (*OWNERS,
     # #1329 (ADR-036 §5): the sandbox, process and tool-package seam. Every spawn
-    # (run_command before ``run_owned_argv``, start_process, the tool-package
+    # (run_command before ``run_owned_argv``, start_process before ``_spawn_sandboxed``, the tool-package
     # supervisor), the native tool-package claim and the tool registry pass the seam
     # (``runtime_plugins.sandbox_seam``); stop, reap and cleanup never do. The
     # bootstrap and supervisor entry points run inside the children it gates.
+    # ``execute_code`` (#1366) is a consumer too, but its HTTP sandbox request is
+    # not a lifecycle shape the scan recognises, so it has no row here.
     *_owned("seraph.sandbox.v1", _CAP, {
         "src.tools.process_limit_bootstrap:main": "subprocess process_hook",
-        "src.tools.process_tools:ProcessRuntimeManager.start_process": "subprocess",
         "src.tools.process_tools:run_owned_argv": "subprocess",
         "src.tools.process_tools:_BoundedPipeCapture.__init__": "thread",
         "src.execution.tool_package_runner:execute": "subprocess",
@@ -479,6 +526,32 @@ OWNERS = (*OWNERS,
         "src.execution.tool_package_supervisor:run_isolated": "subprocess",
         "src.execution.tool_package_supervisor:main": "process_hook",
         "src.work_board.tool_package_native:execute": "background_task",
+        # #1103 (ADR-038): the OS process sandbox under run_command/start_process.
+        # Every sandbox forks on the one long-lived launcher thread (bwrap's
+        # --die-with-parent is thread-scoped), the probe runs bwrap self-tests,
+        # and shutdown stops every command before the owner lease is released.
+        "src.tools.process_tools:_LauncherThread.run": "thread",
+        "src.tools.process_tools:_fork_into_network": "subprocess",
+        "src.execution.process_isolation:bwrap_flags": "subprocess",
+        "src.execution.process_isolation:_run_probe_launch": "subprocess",
+        # #1130 (ADR-039): the agent network's anchor, a bwrap with a fixed
+        # pause program and no agent input, forked on the launcher thread
+        # (the probe's own anchor on the probe's thread); ``stop`` ends it by
+        # identity at session teardown, fences, shutdown and probe end.
+        "src.execution.process_isolation:AgentNetwork": "lifecycle_method",
+        "src.execution.process_isolation:AgentNetwork._create_anchor": "subprocess",
+        # #1130 slice 2: pasta attached to the anchor (fixed flags, no agent
+        # input; slice 3: only the operator allow-list's loopback ports are
+        # forwarded, and a Settings change restarts it through the same
+        # attach on the launcher thread) and the fixed setup helper (the bootstrap
+        # joined to the anchor with only CAP_NET_ADMIN, running ``ip -batch``
+        # on input Seraph generates); both forked with the anchor's thread and
+        # stopped with it.
+        "src.execution.process_isolation:AgentNetwork.attach_pasta": "subprocess",
+        "src.execution.process_isolation:AgentNetwork._setup": "subprocess",
+        "src.app:_stop_agent_processes": "thread",
+        f"{_PW}_stop_agent_processes]": "lifespan_step",
+        f"{_PW}_log_agent_command_host]": "lifespan_step",
         f"{_LS}sandbox_seam.begin]": "lifespan_step",
         f"{_LS}sandbox_seam.attach]": "lifespan_step",
         f"{_LS}sandbox_seam.detach]": "lifespan_step"}),
@@ -534,47 +607,81 @@ OWNERS = (*OWNERS,
     # #1333 (ADR-036 §5): the mail capability seam. Every new Gmail source read
     # and exact-reply identity, preview, send and observation is admitted only
     # while it is active (``runtime_plugins.mail_seam``); connections keeps only
-    # the credential references and its own sync service.
+    # the credential references and its own sync service. The background owners
+    # that read Gmail keep their rows in their own domains (Gmail connection
+    # sync: connections; watch scan: scheduler; reply-draft preparation:
+    # dispatch) and are admitted by this seam at their own commits (#1367).
     *_owned("seraph.mail.v1", _CAP, {
         **{f"src.integrations.mail_reply_runtime:{name}": "thread" for name in (
             "actual_source", "execute", "observe", "paired_account", "reserve_private", "snapshot")},
         "src.integrations.mail_reply_runtime:run_owned": "background_task",
-        "src.integrations.gmail_controls:run_mail_source_control": "thread",
+        "src.integrations.gmail_controls:_run_mail_source_control": "thread",
+        "src.integrations.gmail_controls:finish_in_thread": "thread",
+        "src.integrations.gmail_controls:finish": "background_task",
         f"{_LS}mail_seam.begin]": "lifespan_step",
         f"{_LS}mail_seam.attach]": "lifespan_step",
         f"{_LS}mail_seam.detach]": "lifespan_step"}),
 )
 
+OWNERS = (*OWNERS,
+    # #1334 (ADR-036 §5): the calendar capability seam. Every new Calendar
+    # connection verification, consented event read, calendar connection sync,
+    # exact-reschedule identity verification, preview, write and read-only
+    # observation is admitted only while it is active
+    # (``runtime_plugins.calendar_seam``); connections keeps only the credential
+    # references. The meeting-prep source read (dispatch) and the due-event
+    # observation (scheduler) keep their rows in their own domains and are
+    # admitted by this seam at their own commits (#1385). The observer's
+    # calendar context source keeps its observer owner and contacts Google only
+    # while this seam admits it (#1360).
+    *_owned("seraph.calendar.v1", _CAP, {
+        **{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
+            "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},
+        "src.integrations.calendar_reschedule_runtime:run_owned": "background_task",
+        "src.integrations.calendar_controls:_run_control": "thread",
+        f"{_LS}calendar_seam.begin]": "lifespan_step",
+        f"{_LS}calendar_seam.attach]": "lifespan_step",
+        f"{_LS}calendar_seam.detach]": "lifespan_step"}),
+    # #1335 (ADR-036 §5): the GitHub execution capability seam. Every new gh
+    # activity read, GitHub issue/PR source read and follow-through issue or
+    # comment publication is admitted only while it is active
+    # (``runtime_plugins.github_seam``); repository publication stays with
+    # seraph.repository.v1 and connections keeps only the credential references.
+    *_owned("seraph.github.v1", _CAP, {
+        "src.integrations.github_cli:GhCliReader._run": "background_task thread",
+        "src.integrations.github_cli:GhCliReader.alocate": "thread",
+        f"{_LS}github_seam.begin]": "lifespan_step",
+        f"{_LS}github_seam.attach]": "lifespan_step",
+        f"{_LS}github_seam.detach]": "lifespan_step"}),
+    # #1309 (ADR-036 §5): the connector SDK seam. Slice 1 has no provider and
+    # admits nothing; only its lifespan steps exist (``runtime_plugins.connectors_seam``).
+    *_owned("seraph.connectors.v1", _CAP, {
+        f"{_LS}connectors_seam.begin]": "lifespan_step",
+        f"{_LS}connectors_seam.attach]": "lifespan_step",
+        f"{_LS}connectors_seam.detach]": "lifespan_step"}),
+)
+
 GAPS: tuple[Gap, ...] = (
-    # #1208: create_app is still constructed by uvicorn and its lifespan; the
-    # http-interface plugin constructs it only with the Node entry (#1210) and
-    # the pure-factory retirement (#1211). Its routes are owned below.
+    # #1208: create_app is still constructed by the managed worker (#1210) or uvicorn, with its
+    # lifespan; the pure-factory retirement is #1211. Its routes are owned below.
     *_gap(None, None, "#1211",
-          "uvicorn still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
+          "the worker still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
           {"src.app:create_app": "app_factory"}),
     # Lifespan steps that run before interface activation and regardless of the
     # profile's bundles; the lifespan retirement moves them under their plugins.
     *_gap(None, None, "#1211",
           "the lifespan starts these before interface activation, whatever bundles the profile selects",
-          {f"{_LS}get_or_create_profile]": "lifespan_step",
+          {f"{_LS}get_or_create_profile]": "lifespan_step", f"{_MO}get_or_create_profile]": "lifespan_step",
            "src.operator.home_projection:HomeProjection": "lifecycle_method",
            f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
     *_gap(None, None, "#1211",
-          "Python spawns the Cordis child from the lifespan; #1210 inverts the parent and #1211 removes this host",
+          "Python spawns the Cordis child from the lifespan; the #1210 supervisor starts the worker and #1211 removes this host",
           {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",
-           "src.runtime_plugins.bridge:CordisHost.start": "subprocess",
+           # The spawn runs in the shared start body (start and the #1344 deferred restart).
+           "src.runtime_plugins.bridge:CordisHost._start_locked": "subprocess",
            "src.runtime_plugins.bridge:CordisHost._task": "background_task",
-           f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step"}),
-    # ADR-036 §4 puts calendar and GitHub (and mail, owned above) in seraph-capabilities; these
-    # owned executors are not the connections domain's credential references.
-    *_gap("seraph.calendar.v1", _CAP, "#1334", "calendar reschedule execution has no seam or domain row yet",
-          {**{f"src.integrations.calendar_reschedule_runtime:{name}": "thread" for name in (
-               "create_consent", "execute", "observe", "paired_proof", "reserve_private", "snapshot")},
-           "src.integrations.calendar_reschedule_runtime:run_owned": "background_task",
-           "src.integrations.calendar_controls:_run_control": "thread"}),
-    *_gap("seraph.github.v1", _CAP, "#1335", "the GitHub CLI reader has no seam or domain row yet",
-          {"src.integrations.github_cli:GhCliReader._run": "background_task thread",
-           "src.integrations.github_cli:GhCliReader.alocate": "thread"}),
+           f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step",
+           f"{_MO}cordis_host.decline]": "lifespan_step"}),
 )
 
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
@@ -590,19 +697,31 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.app:lifespan[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
         "src.app:lifespan[step=_provider_worker_lifespan]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
         f"{_PW}_lifespan_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
+        f"{_PW}management_only_cause]": ("lifespan_step", _BOOTSTRAP + "reads the launcher's management-only reason (#1210)"),
+        f"{_PW}_management_only_services]": ("lifespan_step", _BOOTSTRAP + "the same wiring for a management-only boot (#1210)"),
+        f"{_MO}management_only_reason]": ("lifespan_step", _BOOTSTRAP + "names the typed management-only reason"),
+        f"{_MO}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
+        f"{_MO}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
+        f"{_MO}seam.begin]": ("lifespan_step", _BOOTSTRAP + "closes every capability seam; none attaches in this boot"),
+        f"{_MO}seam.detach]": ("lifespan_step", _BOOTSTRAP + "ends that closed state at shutdown"),
         f"{_PW}drain_tracked_tasks]": ("lifespan_step", _BOOTSTRAP + "shutdown drain of tracked tasks"),
         f"{_PW}asyncio.to_thread]": ("lifespan_step", _BOOTSTRAP + "shutdown join of tracked threads"),
         "src.app:_provider_worker_lifespan": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
         f"{_LS}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
-        "src.runtime_plugins.cli:build": ("subprocess", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build)"),
+        "src.runtime_plugins.cli:_run_build": ("subprocess process_hook", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build); its SIGTERM/SIGHUP stop the build group"),
         "src.runtime_plugins.cli:reviewed_npm": ("subprocess", _BOOTSTRAP + "reviewed npm invocation for that build"),
         "src.runtime_plugins.composition:reviewed_node": ("subprocess", _BOOTSTRAP + "reviewed Node version probe"),
+        "src.runtime_plugins.composition:_probe_node_version": (
+            "subprocess background_task", _BOOTSTRAP + "the same probe as an asyncio child on the host's start path (#1424);"
+            " its spawn runs as a shielded future so a cancelled start still reaps the child"),
     }),
     *_excluded("utility", {
+        "src.db.connection:_OwnedConnection": ("lifecycle_method", "one pooled SQLite connection's close; the engine's pool owns it (#1361)"),
         "src.utils.background:track_task": ("background_task", "the tracked-task primitive every owner calls"),
         "src.utils.background:start_tracked_thread": ("thread", "the tracked-thread primitive every owner calls"),
+        "src.utils.background:run_in_tracked_thread": ("thread", "joins its own finished tracked thread off the loop before returning"),
         "src.runtime_plugins.guardian_turns:_on_loop": ("lifecycle_method", "cross-loop call helper; start is a local closure"),
         "src.runtime_plugins.guardian_turns:_on_loop.start": ("background_task", "the same helper's per-call task"),
         "src.model_fabric.execution:_run_awaitable_sync": ("thread", "sync-to-async bridge for repository coroutines"),
@@ -684,7 +803,9 @@ _EGRESS = "egress authority: "
 _CONSENT = "consent: "
 _PINNED_INFERENCE = "a setting of the pinned seraph.inference.v1 trust service (ADR-036 §3): "
 ENV_FLAGS: tuple[EnvFlag, ...] = (
-    _flag("SCHEDULER_ENABLED", "row", "selects whether the scheduler and its lifecycle domain start",
+    # #1337: retired; the row alone selects the scheduler. Still listed so boot
+    # ignores a default value and refuses a non-default one with no patch row.
+    _flag("SCHEDULER_ENABLED", "removed", "retired base of the row selecting whether the scheduler starts",
           row_id="seraph.scheduler.v1#enabled",
           gates=(f"{_LS}init_scheduler]", f"{_LS}runtime_lifecycle.start]")),
     _flag("USE_DELEGATION", "row", "selects the orchestrator and specialists instead of the single chat agent",
@@ -725,6 +846,12 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
     _flag("SCREEN_ANALYSIS_PROVIDER", "security_switch",
           _PINNED_INFERENCE + "selects the screenshot analysis provider, behind its consent"),
     _flag("SERAPH_VLM_MODE", "security_switch", _PINNED_INFERENCE + "selects the retired local VLM route"),
+    _flag("SERAPH_HOST_MODE", "security_switch",
+          "operator authentication boundary: native host mode (#1138) refuses /api and /ws requests that "
+          "bypassed the loopback HTTPS ingress (https_ingress_required)"),
+    _flag("SERAPH_MANAGEMENT_ONLY", "security_switch",
+          "execution authority: the launcher's typed reason for a management-only boot (#1210); it only restricts, "
+          "so no patch row may lift it"),
     # Launcher-only flags (manage.sh starts a native process before the backend boots).
     _flag("DAEMON_ENABLED", "security_switch",
           _CONSENT + "starts the native screen-capture daemon under the OS capture permission", launcher=True),
@@ -744,7 +871,8 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
 )
 # String settings fields that select composition. Hand-kept and review-only:
 # no scan finds these, so review adds each new selector here.
-STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE"})
+STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE", "SERAPH_HOST_MODE",
+                              "SERAPH_MANAGEMENT_ONLY"})
 _LAUNCHER_FLAG = re.compile(r"\$\{?([A-Z][A-Z0-9_]*_ENABLED)\b")
 _ENV = "src.observer.screen_analysis_settings"
 
@@ -752,12 +880,18 @@ _ENV = "src.observer.screen_analysis_settings"
 ENV_READ_KINDS = frozenset({"credential", "path", "platform", "server_process", "test"})
 ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "OPENROUTER_API_KEY": ("credential", "retired provider key, read only to redact and hydrate the vault"),
+    "VAULT_ENCRYPTION_KEY": ("credential", "read only for whether it is set: a backup then needs no .vault-key file"),
     "SERAPH_DAEMON_STATUS_FILE": ("path", "where the native daemon writes its status"),
     "SERAPH_SCREEN_CAPTURE_ARCHIVE_DIR": ("path", "screen capture archive root"),
     "SERAPH_SCREENSHOT_FOLDER": ("path", "the operator's screenshot folder"),
     "SERAPH_WORKSPACE_LIFECYCLE_PATH": ("path", "production workspace lifecycle receipt path"),
     "BACKEND_DATA_PATH_PROD": ("path", "the production host workspace bind path"),
     "WORKSPACE_DIR": ("path", "the workspace root, checked against the production bind"),
+    "container": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "SERAPH_LAUNCHER_ENV_FILE": ("server_process", "the env file the managed launcher read, checked against "
+                                 "the composition profile's env_file (#1417)"),
+    "SERAPH_WORKER_LAUNCH_FD": ("server_process", "fd 3 holds the managed worker's launch record (#1210)"),
     "SERAPH_WORKER_PARENT_PID": ("server_process", "the passive worker's supervising parent, for the parent-loss check"),
     "SERAPH_PRODUCTION_MOUNT_SOURCE": ("server_process", "production container mount source check"),
     "SERAPH_PRODUCTION_BIND_IDENTITY": ("server_process", "production container bind identity check"),
@@ -780,6 +914,7 @@ DYNAMIC_ENV_READS: Mapping[str, str] = MappingProxyType({
     "src.tools.mcp_manager:MCPManager._resolve_env_vars": "${VAR} references in the operator's MCP config",
     f"{_ENV}:_env_enabled": "the ENV_READER_FUNCS helper; its callers' literal names are scanned",
     "src.model_fabric.contracts:ProviderProfile.api_key": "a profile's credential env name (credentials only)",
+    "src.execution.agent_network_allowlist:seraph_ports": "Seraph's own listener ports from the literal _PORT_ENVIRONMENT tuple, only to refuse them",
 })
 # Helpers whose argument at the given position is an environment variable name.
 ENV_READER_FUNCS = frozenset({("_env_enabled", 0), ("_env_value", 1)})
@@ -1026,7 +1161,8 @@ def accounted() -> set[tuple[str, str]]:
 # or attribute (``spawn = subprocess.Popen; spawn(...)``). Review catches those.
 
 LIFESPAN_MODULE = "src.app"
-LIFESPAN_FUNCTIONS = frozenset({"lifespan", "_provider_worker_lifespan", "_lifespan_services"})
+LIFESPAN_FUNCTIONS = frozenset({"lifespan", "_provider_worker_lifespan", "_lifespan_services",
+                                "_management_only_services"})
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "api_route"})
 # Canonical subprocess forms. ``os.fork``/``forkpty``/``spawn*``/``exec*``/``posix_spawn*`` match by prefix.
 SUBPROCESS_CALLS = frozenset({
@@ -1039,9 +1175,10 @@ SUBPROCESS_CALLS = frozenset({
 _OS_SPAWN = ("os.fork", "os.forkpty", "os.spawn", "os.exec", "os.posix_spawn")
 # Loop methods that spawn a child: ``loop.subprocess_exec``/``subprocess_shell``.
 _LOOP_SUBPROCESS = frozenset({"subprocess_exec", "subprocess_shell"})
-# Canonical thread forms, plus any ``.run_in_executor(...)``.
+# Canonical thread forms, plus any ``.run_in_executor(...)``. ``run_in_tracked_thread``
+# is the tracked ``to_thread`` (#1345), so its caller stays an inventoried thread owner.
 THREAD_CALLS = frozenset({"threading.Thread", "threading.Timer", "concurrent.futures.ThreadPoolExecutor",
-                          "asyncio.to_thread"})
+                          "asyncio.to_thread", "src.utils.background.run_in_tracked_thread"})
 # Process-wide hooks: exit handlers and signal handlers, plus any ``.add_signal_handler(...)``.
 PROCESS_HOOK_CALLS = frozenset({"atexit.register", "signal.signal"})
 # Calls inside the lifespan that are plumbing, not steps: logging, paths, files.

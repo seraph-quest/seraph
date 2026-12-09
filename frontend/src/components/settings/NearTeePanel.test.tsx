@@ -20,6 +20,8 @@ function saved(revision = 7): ModelFabricSettingsStatus {
     egress_revision: revision, egress_revoked: false } as ModelFabricSettingsStatus;
 }
 const save = () => fireEvent.click(screen.getByRole("button", { name: "Save NEAR TEE settings" }));
+/** A request is sent while the panel is still busy with it; its buttons take the next click only once it has settled. */
+const settled = (name: string) => waitFor(() => expect(screen.getByRole("button", { name })).toBeEnabled());
 afterEach(() => { vi.unstubAllGlobals(); window.localStorage.clear(); });
 
 it("starts disabled with the honest trust disclosure and makes no provider request", () => {
@@ -155,10 +157,12 @@ it("caps the vision timeout at the job budget and withdraws screenshot consent e
   await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   const carried = (onSave.mock.calls[0][0].near_tee as { slots: { vision: Record<string, unknown> } }).slots.vision;
   expect(carried).not.toHaveProperty("screenshot_plaintext_egress_acknowledged");
+  await settled("Withdraw screenshot consent");
   fireEvent.click(screen.getByRole("button", { name: "Withdraw screenshot consent" }));
   await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
   const withdrawn = (onSave.mock.calls[1][0].near_tee as { slots: { vision: Record<string, unknown> } }).slots.vision;
   expect(withdrawn.screenshot_plaintext_egress_acknowledged).toBe(false);
+  await settled("Save NEAR TEE vision slot");
   fireEvent.change(screen.getByLabelText("NEAR TEE vision request timeout"), { target: { value: "100" } });
   fireEvent.click(screen.getByLabelText("Acknowledge NEAR TEE vision plaintext access"));
   fireEvent.click(screen.getByLabelText("Acknowledge screenshots sent to NEAR in plaintext"));
@@ -222,6 +226,7 @@ it("establishes the vision JSON-schema mode only through an explicit check (#116
   expect(screen.getByText(/a current capability check established JSON schema requests/)).toBeInTheDocument();
   // With JSON schema established by a proof, the explicit way back is a prompt-JSON check.
   expect(screen.queryByRole("button", { name: "Run JSON-schema structured output check" })).toBeNull();
+  await settled("Run prompt-JSON check");
   fireEvent.click(screen.getByRole("button", { name: "Run prompt-JSON check" }));
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
   const [, again] = fetch.mock.calls[1] as unknown as [string, RequestInit];

@@ -305,6 +305,34 @@ describe("WorkBoardPanel", () => {
     ]);
   });
 
+  it("waits for the operator's Reconnect after a blocked-interface close instead of a timed retry (#1352)", async () => {
+    const currentTask = task({ status: "ready", dispatch_rank: 1 });
+    taskResponse(fetchMock, currentTask, 42);
+    const { INTERFACE_DOMAIN_BLOCKED_EVENT, requestInterfaceDomainRetry } = await import("../../lib/interfaceDomainBlock");
+    const announced: string[] = [];
+    const onBlock = (event: Event) => announced.push((event as CustomEvent<{ domain: string }>).detail.domain);
+    window.addEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+    try {
+      render(<WorkBoardPanel />);
+      await waitFor(() => expect(TestBoardSocket.instances).toHaveLength(1));
+      vi.useFakeTimers();
+      act(() => TestBoardSocket.instances[0]?.close(1013, "interface_blocked"));
+      await act(async () => {
+        vi.advanceTimersByTime(10 * 60_000);
+        await Promise.resolve();
+      });
+      expect(TestBoardSocket.instances).toHaveLength(1);
+      expect(announced).toEqual(["seraph.websocket.v1"]);
+      vi.useRealTimers();
+      // The banner's Reconnect (or Dismiss) reconnects once, from a fresh snapshot.
+      act(() => requestInterfaceDomainRetry("seraph.websocket.v1"));
+      await waitFor(() => expect(TestBoardSocket.instances).toHaveLength(2));
+      expect(TestBoardSocket.instances[1]?.url).toContain("/ws/work-board/events?after=42");
+    } finally {
+      window.removeEventListener(INTERFACE_DOMAIN_BLOCKED_EVENT, onBlock);
+    }
+  });
+
   it("takes a fresh snapshot when a live event detail cannot be read", async () => {
     const currentTask = task({ status: "ready" });
     let taskListCalls = 0;
@@ -1505,6 +1533,26 @@ describe("WorkBoardPanel", () => {
       "Blocked: board_worker_settlement_refused · Inference was spent, no external effect was made; safe to retry.")).toBeInTheDocument();
   });
 
+  it("shows the server's exact fix for a Board draft runtime refusal (#1144)", async () => {
+    const recovery = "Start the Cordis runtime (./manage.sh -e dev local up). Then retry; nothing was contacted.";
+    taskResponse(fetchMock, task({
+      status: "blocked",
+      title: "Mail reply draft",
+      block_kind: "capability",
+      block_reason: "board_worker_runtime_unavailable",
+      block_recovery: recovery,
+      recovery_action: "restore_prerequisite",
+      latest_attempt: null,
+    }));
+
+    render(<WorkBoardPanel />);
+    const card = await screen.findByRole("button", { name: "Open task Mail reply draft" });
+    const text = `Blocked: board_worker_runtime_unavailable · ${recovery}`;
+    expect(within(card).getByText(text)).toBeInTheDocument();
+    fireEvent.click(card);
+    expect(within(screen.getByRole("region", { name: "Task details for Mail reply draft" })).getByText(text)).toBeInTheDocument();
+  });
+
   it("shows review reviewer and evidence without inventing a verdict action", async () => {
     const review = task({
       status: "review",
@@ -1622,6 +1670,48 @@ describe("WorkBoardPanel", () => {
     fireEvent.click(retry);
 
     await waitFor(() => expect(actionBody).toEqual({ action: "retry", expected_revision: 3 }));
+  });
+
+  it.each([
+    ["close", "cancel" as const],
+    ["nothing", null],
+  ])("never offers Retry for a paid answer the server will not retry, and offers %s", async (_name, recoveryAction) => {
+    const blocked = task({
+      status: "blocked",
+      title: "Cut-off draft",
+      block_kind: "capability",
+      block_reason: "near_tee_output_truncated",
+      recovery_action: recoveryAction,
+      latest_attempt: endedAttempt(),
+    });
+    let actionBody: unknown = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/work-board/tasks/task-1/actions")) {
+        actionBody = JSON.parse(String(init?.body));
+        return Promise.resolve(response({ task: task({ ...blocked, recovery_action: null, task_revision: 4 }) }));
+      }
+      if (url.includes("/api/work-board/tasks?") && !url.match(/\/tasks\/[^?]+/)) return Promise.resolve(response(page([blocked], 8)));
+      if (url.includes("/api/work-board/events")) return Promise.resolve(response(events(8)));
+      if (url.endsWith("/api/goals/tree")) return Promise.resolve(response([]));
+      if (url.includes("/api/work-board/goals/goal-1/execution-limits")) return Promise.resolve(response(limits()));
+      if (url.includes("/api/work-board/tasks/task-1")) return Promise.resolve(response(detail(blocked, { attempts: [endedAttempt()] })));
+      return Promise.resolve(response({}));
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    render(<WorkBoardPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open task Cut-off draft" }));
+    const details = await screen.findByRole("region", { name: "Task details for Cut-off draft" });
+    expect(await within(details).findByText(/This attempt cannot be retried/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+    if (!recoveryAction) {
+      expect(screen.queryByRole("button", { name: "Close this run" })).not.toBeInTheDocument();
+      return;
+    }
+    expect(within(details).getByText("Server recovery action: Close this run")).toBeInTheDocument();
+    fireEvent.click(within(details).getByRole("button", { name: "Close this run" }));
+    await waitFor(() => expect(actionBody).toEqual({ action: "cancel", expected_revision: 3 }));
   });
 
   it("submits an operator unblock with only the task revision and bounded resolution", async () => {

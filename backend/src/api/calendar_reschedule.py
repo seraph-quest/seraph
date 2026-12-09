@@ -125,9 +125,12 @@ async def body(request,model):
 def error(exc):
     from src.auth.service import AuthFailure
     if isinstance(exc,HTTPException): return exc
+    from src.integrations.calendar_controls import CalendarCapabilityUnavailable
+    # #1334: a refused calendar admission also names its seam's domain, state and reason.
+    extra=exc.extra if isinstance(exc,CalendarCapabilityUnavailable) else {}
     return HTTPException(status_code=401 if isinstance(exc,AuthFailure) else getattr(exc,"status_code",409),
         detail={"code":getattr(exc,"code","calendar_reschedule_binding_unavailable"),"message":"The exact Calendar operation is unavailable; inspect its canonical original receipt",
-            "recovery_action":getattr(exc,"recovery_action","inspect_original_reschedule")})
+            "recovery_action":getattr(exc,"recovery_action","inspect_original_reschedule"),**extra})
 
 
 def profile(row):

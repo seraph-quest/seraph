@@ -29,6 +29,7 @@ from src.integrations.calendar_controls import (
     CONTROL_REVOKE_CONSENT,
     CONTROL_VERIFY,
     CONTROL_MAX_RUNTIME_SECONDS,
+    CalendarCapabilityUnavailable,
     CalendarControlError,
     CalendarControlExecution,
     CalendarControlLease,
@@ -589,12 +590,15 @@ def _verify_reconciliation_error(*, message: str = "Calendar verification requir
 def _control_http_error(exc: CalendarControlError) -> HTTPException:
     """Expose one bounded error envelope for the durable control routes."""
 
+    # #1334: a refused calendar admission also names its seam's domain, state and reason.
+    extra = getattr(exc, "extra", None) if isinstance(exc, CalendarCapabilityUnavailable) else None
     return HTTPException(
         status_code=int(exc.status_code or 409),
         detail={
             "code": str(exc.code)[:128],
             "message": str(exc)[:500],
             "recovery_action": exc.recovery_action,
+            **(extra if isinstance(extra, dict) else {}),
         },
     )
 
@@ -1376,10 +1380,15 @@ async def revoke_connection(request: Request, connection_id: str):
             details={"provider_contact": False, "vault_cleanup": "verified"},
         )
 
+    # The same request again replays the revoke and retries a failed removal.
+    from src.integrations.disconnected_reads import remove_after_disconnect
     try:
-        return await run_control(control, execute)
+        result = await run_control(control, execute)
     except CalendarControlError as exc:
+        # A failed credential cleanup has disconnected the account all the same.
+        await remove_after_disconnect(connection_id)
         raise _control_http_error(exc) from exc
+    return {**result, "stored_results": await remove_after_disconnect(connection_id)}
 
 
 @router.get("/calendar/connections/{connection_id}/calendars")

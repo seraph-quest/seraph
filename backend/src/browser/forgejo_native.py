@@ -25,7 +25,7 @@ from src.browser.forgejo_issue_title import PROVIDER_VERSION
 from src.browser.task_lane import try_acquire_browser_task_lane
 from src.db import engine
 from src.db.models import ApprovalRequest, ForgejoConnection, Goal, Secret, WorkflowRunState
-from src.integrations.forgejo_controls import original_root, now, utc, writer, credential_payload
+from src.integrations.forgejo_controls import original_root, now, utc, writer, credential_payload, read_consent_active
 from src.tools.filesystem_tool import _read_workspace_text_bounded, _safe_resolve
 from src.vault.crypto import decrypt, encrypt
 from src.vault.repository import secret_binding_digest, vault_repository
@@ -105,21 +105,23 @@ class ForgejoNative:
         self.jobs = durable_job_repository
         self.active = {}
 
-    async def consent(self, owner, *, expected_revision, duration_seconds, read_ack):
-        if read_ack is not True or type(duration_seconds) is not int or not 30 <= duration_seconds <= 900:
-            raise ForgejoError("forgejo_explicit_finite_read_consent_required",status_code=422)
+    async def consent(self, owner, *, expected_revision, read_ack):
+        if read_ack is not True:
+            raise ForgejoError("forgejo_explicit_read_consent_required",status_code=422)
         async with engine.get_session() as db:
-            await writer(db); root = await original_root(db,owner)
+            await writer(db); await original_root(db,owner)
             row = await db.scalar(select(ForgejoConnection).where(
                 ForgejoConnection.owner_principal_id==owner.principal_id))
             if row is None or row.owner_session_id != owner.session_id or row.revision != expected_revision:
                 raise ForgejoError("forgejo_configuration_revision_changed")
-            # A new explicit READ window grants no replay of an old write.
+            if row.state == "revoked":
+                raise ForgejoError("forgejo_connection_revoked_configure_again")
+            # A new explicit READ grant gives no replay of an old write.
             # Old jobs retain their original read revision/deadline; a later
             # recovery is a separate fixed GET-only canonical job.
             row.read_consent_revision += 1
-            row.read_consent_expires_at = min(now()+timedelta(seconds=duration_seconds),
-                utc(root.absolute_expires_at),utc(root.idle_expires_at))
+            row.read_consent_granted_at = now()
+            row.read_consent_expires_at = None
             row.updated_at = now(); db.add(row)
         return await self.service.connection(owner)
 
@@ -163,7 +165,7 @@ class ForgejoNative:
             or row.state=="revoked" or row.revision != authority["connection_revision"]
             or row.credential_binding != authority["vault_binding_digest"]
             or row.read_consent_revision != authority["read_consent_revision"]
-            or row.read_consent_expires_at is None or utc(row.read_consent_expires_at)<=now()):
+            or not read_consent_active(row)):
             raise ForgejoError("forgejo_current_connection_read_consent_required")
         if form_operation(authority["operation"]) and (
             authority.get("form_profile") not in active_profiles(row.reviewed_form_profiles_json)
@@ -239,7 +241,7 @@ class ForgejoNative:
 
     async def prepare(self, owner, *, operation, fields, request_key, goal_id, goal_revision,
                       expected_revision, preview_job_id=None, preview_digest=None, original_binding=None):
-        self.service.browser.require_available()
+        self.service.browser.require_production()
         try: uuid.UUID(request_key)
         except (ValueError,TypeError,AttributeError): raise ForgejoError("forgejo_request_uuid_required",status_code=422) from None
         if operation not in {"provision","preview","title","observe","form-prepare","form-submit","form-observe"}:
@@ -268,6 +270,9 @@ class ForgejoNative:
             prior_authority=prior["declared_authority"]
             if prior_authority.get("request_digest")!=digest(request): raise ForgejoError("forgejo_idempotency_conflict")
             return await self.snapshot(owner,job_id)
+        # #1327: a write-free browser seam fast-fail before any input is staged;
+        # the decision itself is the admission guard's last step below.
+        self.service.browser.require_available()
         payload={"operation":operation,"fields":fields,"no_learning":True}
         original_deadline=None
         original_form_authority=None
@@ -301,6 +306,8 @@ class ForgejoNative:
                 raise ForgejoError("forgejo_no_change_read_only_preview")
             payload["preview_job_id"]=preview_job_id;payload["preview_digest"]=preview_digest
         ref,cipher_digest,_=stage(job_id,"input",payload)
+        from src.runtime_plugins.browser_seam import require as require_browser_seam
+        from src.browser.forgejo_profile import browser_seam_refusal
         async with engine.get_session() as db:
             if operation=="provision":await writer(db)
             root=await original_root(db,owner)
@@ -319,8 +326,7 @@ class ForgejoNative:
                 ("form_profiles_revision",row.form_profiles_revision),
                 ("form_source_manifest_digest",SOURCE_MANIFEST_DIGEST),("read_consent_revision",row.read_consent_revision))):
                 raise ForgejoError("forgejo_original_form_activation_changed")
-            deadline=min(now()+timedelta(seconds=180 if form_operation(operation) else 120),utc(root.absolute_expires_at),utc(root.idle_expires_at),
-                utc(row.read_consent_expires_at) if row.read_consent_expires_at else now())
+            deadline=min(now()+timedelta(seconds=180 if form_operation(operation) else 120),utc(root.absolute_expires_at),utc(root.idle_expires_at))
             if goal.due_date is not None: deadline=min(deadline,utc(goal.due_date))
             if original_deadline is not None:deadline=min(deadline,original_deadline)
             authority={"principal":owner.principal_id,"owner_kind":"user","session_id":owner.session_id,
@@ -336,7 +342,16 @@ class ForgejoNative:
             if form_operation(operation):authority.update(form_profile=form_profile,
                 form_profiles_revision=row.form_profiles_revision,form_provider_version=PROVIDER_VERSION,
                 form_source_manifest_digest=SOURCE_MANIFEST_DIGEST,goal_id=goal_id,goal_revision=goal_revision)
-        async def guard(db,candidate): await self.current(db,owner,candidate,admission=True)
+            if operation=="provision":
+                # #1327: a provision's writer clears the active form profiles, which
+                # starts its admission; the browser seam decides here too, as this
+                # writer's last step, so a refusal leaves the connection unchanged.
+                require_browser_seam(browser_seam_refusal)
+        async def guard(db,candidate):
+            await self.current(db,owner,candidate,admission=True)
+            # #1327: the browser seam decides last, inside the admission insert
+            # (a provision was already admitted by its connection writer above).
+            if operation!="provision":require_browser_seam(browser_seam_refusal)
         admitted=await self.jobs.admit_job(DurableJobSpec(identity=DurableJobIdentity(job_id=job_id,
             owner_kind="user",owner_principal_id=owner.principal_id,job_kind=FORM_JOB_KIND if form_operation(operation) else JOB_KIND,capability_version="1",
             idempotency_scope="forgejo-forms" if form_operation(operation) else "forgejo-title",idempotency_key=request_key),
@@ -442,7 +457,7 @@ class ForgejoNative:
         return payload
 
     async def execute(self, owner, job_id, *, expected_revision, fencing_token):
-        self.service.browser.require_available()
+        self.service.browser.require_production()
         projected=await self.snapshot(owner,job_id)
         execution_request={"expected_revision":expected_revision,"fencing_token":fencing_token}
         previous=projected["forgejo"].get("execution_request")
@@ -491,6 +506,14 @@ class ForgejoNative:
                         or utc(approval.expires_at)<=now() or approval.fingerprint!=value.get("approval_fingerprint")
                         or json.loads(approval.details_json).get("approval_scope")!=value.get("approval_scope")):
                         raise ForgejoError("forgejo_explicit_private_form_review_required")
+                # #1327: the browser seam admits this execution here, the last step
+                # of the writer that journals it. A refusal rolls the writer back:
+                # the job stays accepted and replayable, the approval approved and
+                # unspent, with no queue, lease or contact. Admitted work then runs
+                # to its end whatever the seam says.
+                from src.runtime_plugins.browser_seam import require as require_browser_seam
+                from src.browser.forgejo_profile import browser_seam_refusal
+                require_browser_seam(browser_seam_refusal)
                 value["execution_request"]=execution_request;save(run,value);db.add(run)
                 queue_revision=run.revision
             queued=await self.jobs.queue_job(job_id,expected_revision=queue_revision)

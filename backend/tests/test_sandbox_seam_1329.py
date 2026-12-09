@@ -31,10 +31,13 @@ from src.runtime_plugins.sandbox_seam import (SPAWNING_TOOLS, UNAVAILABLE_CODE, 
                                               sandbox_seam, withhold_spawning_tools)
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 from src.tools import process_tools
+from src.tools.execute_code_tool import execute_code
 from src.tools.process_tools import process_runtime_manager
 
 _SANDBOX_ROWS = {
-    "src.tools.process_limit_bootstrap:main", "src.tools.process_tools:ProcessRuntimeManager.start_process",
+    # #1103: start_process forks through the sandbox launcher (``_spawn_sandboxed``),
+    # whose launcher-thread job ``_fork_into_network`` joins the agent network (#1130).
+    "src.tools.process_limit_bootstrap:main", "src.tools.process_tools:_fork_into_network",
     "src.tools.process_tools:run_owned_argv", "src.tools.process_tools:_BoundedPipeCapture.__init__",
     "src.execution.tool_package_runner:execute", "src.execution.tool_package_runner:_reap_in_owner",
     "src.execution.tool_package_supervisor:run_isolated", "src.execution.tool_package_supervisor:main",
@@ -66,6 +69,28 @@ def _no_spawn(monkeypatch, *modules):
     for module in modules:
         monkeypatch.setattr(module.subprocess, "Popen", lambda *args, **kwargs: spawned.append(args))
     return spawned
+
+
+def _sandbox_prepared(monkeypatch) -> list[str]:
+    """A host whose OS process sandbox (#1103) is available and whose view builds.
+
+    The seam's one check is the last step before the child: the posture and
+    the view come first, so these tests stand them in (on every host) and
+    record the order.
+    """
+    from src.execution import process_isolation
+    steps: list[str] = []
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+
+    def prepared(*args, **kwargs):
+        steps.append("view_built")
+        launch = SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[], status_read_fd=-1,
+                                 close=lambda: steps.append("view_closed"), close_child_fds=lambda: None)
+        return process_tools._PreparedSandbox(launch=launch, env={}, view_summary={})
+
+    monkeypatch.setattr(process_tools, "_require_sandbox_posture", lambda: steps.append("posture") or posture)
+    monkeypatch.setattr(process_tools, "_prepare_sandbox", prepared)
+    return steps
 
 
 # ------------------------------------------------------------------ tables
@@ -255,14 +280,14 @@ def test_the_tool_registry_withholds_only_the_process_starting_tools():
     _block()
     kept = [tool.name for tool in withhold_spawning_tools(tools)]
     assert kept == ["list_processes", "read_process_output", "stop_process", "read_file"]
-    assert SPAWNING_TOOLS == {"run_command", "start_process"}
+    assert SPAWNING_TOOLS == {"run_command", "start_process", "execute_code"}
 
 
 def test_the_agent_tool_set_withholds_spawning_tools_while_the_seam_is_down(monkeypatch):
     from src.agent import factory
     from src.tools.policy import filter_tools
     native = [process_tools.run_command, process_tools.start_process, process_tools.stop_process,
-              process_tools.list_processes, process_tools.read_process_output]
+              process_tools.list_processes, process_tools.read_process_output, execute_code]
     monkeypatch.setattr(factory, "discover_tools", lambda: native)
     monkeypatch.setattr(factory, "filter_tools", lambda tools, *args, **kwargs: list(tools)
                         if not kwargs.get("is_mcp") else filter_tools([], "full", is_mcp=True))
@@ -276,6 +301,7 @@ def test_the_agent_tool_set_withholds_spawning_tools_while_the_seam_is_down(monk
 
 def test_run_command_is_refused_before_any_child_exists(monkeypatch):
     spawned = _no_spawn(monkeypatch, process_tools)
+    steps = _sandbox_prepared(monkeypatch)
     _block()
     with pytest.raises(SandboxCapabilityUnavailable) as refused:
         process_runtime_manager.run_command(command="python3", args_json=_script())
@@ -284,6 +310,8 @@ def test_run_command_is_refused_before_any_child_exists(monkeypatch):
     result = process_tools.run_command(command="python3", args_json=_script())
     assert result == "Error: sandbox capability is unavailable (capability_owner_blocked)."
     assert spawned == []
+    # #1103: the seam is asked after the sandbox posture and view, as the last step; the view is released.
+    assert steps == ["posture", "view_built", "view_closed"] * 2
     # The invocation-scoped worker root is reclaimed: the refusal leaves no runtime state behind.
     workers = process_tools._runtime_root() / "workers"
     assert not workers.exists() or not any(workers.iterdir())
@@ -291,12 +319,16 @@ def test_run_command_is_refused_before_any_child_exists(monkeypatch):
 
 def test_start_process_is_refused_before_its_log_file_or_child_exists(monkeypatch):
     spawned = _no_spawn(monkeypatch, process_tools)
+    steps = _sandbox_prepared(monkeypatch)
     _block("cordis_boot_proof_missing")
     result = process_tools.start_process(command="python3", args_json=_script())
     assert result == "Error: sandbox capability is unavailable (cordis_boot_proof_missing)."
     assert spawned == [] and process_runtime_manager.list_all_processes() == []
+    assert steps == ["posture", "view_built", "view_closed"]
     logs = process_tools._process_runtime_root()
     assert not any(logs.glob("*.log"))
+    workers = process_tools._runtime_root() / "workers"
+    assert not workers.exists() or not any(workers.iterdir())
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"),
@@ -478,7 +510,7 @@ def test_run_owned_argv_has_exactly_the_gated_caller_and_the_github_reader():
 def test_the_specialist_tool_set_withholds_spawning_tools_while_the_seam_is_down(monkeypatch):
     from src.agent import specialists
     native = [process_tools.run_command, process_tools.start_process, process_tools.stop_process,
-              process_tools.list_processes, process_tools.read_process_output]
+              process_tools.list_processes, process_tools.read_process_output, execute_code]
     seen = []
     monkeypatch.setattr(specialists, "discover_tools", lambda: native)
     monkeypatch.setattr(specialists, "filter_tools", lambda tools, *args, **kwargs: list(tools))
@@ -494,3 +526,83 @@ def test_the_specialist_tool_set_withholds_spawning_tools_while_the_seam_is_down
     with pytest.raises(RuntimeError, match="observed"):
         specialists.build_all_specialists()
     assert seen == [{"stop_process", "list_processes", "read_process_output"}]
+
+
+# ------------------------------------------------------------------ approval admission (#1103, #1399 review)
+
+def _open_seam() -> None:
+    from src.runtime_plugins.capability_seams import SeamActivation
+    from src.runtime_plugins.ownership import legacy_composition_digest
+    sandbox_seam.phase = "attached"
+    sandbox_seam.block = None
+    sandbox_seam.activation = SeamActivation(SANDBOX_DOMAIN, "legacy", 1, legacy_composition_digest(SANDBOX_DOMAIN),
+                                             "python", None)
+
+
+async def _approval_status(approval_id: str) -> str:
+    from sqlalchemy import select
+    from src.db.engine import get_session
+    from src.db.models import ApprovalRequest
+    async with get_session() as session:
+        return (await session.execute(select(ApprovalRequest.status).where(
+            ApprovalRequest.id == approval_id))).scalar_one()
+
+
+@pytest.mark.parametrize("tool_name", ["run_command", "start_process"])
+def test_an_approved_command_refused_by_the_seam_keeps_its_approval(db, monkeypatch, tool_name):
+    """The seam (and every refusal decidable before the child) runs inside the approval's
+    consuming transaction: a refusal leaves the approval approved and unconsumed, and an
+    admitted call is not asked again."""
+    import asyncio
+
+    from src.approval.exceptions import ApprovalRequired
+    from src.approval.repository import approval_repository
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.execution import process_isolation
+    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+    from src.tools.approval import wrap_tools_with_forced_approval
+
+    steps = _sandbox_prepared(monkeypatch)
+    posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
+    monkeypatch.setattr(process_tools, "_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_isolation, "build_workspace_view",
+                        lambda *a, **k: SimpleNamespace(close=lambda: steps.append("admission_view")))
+    launched = []
+    monkeypatch.setattr(process_tools, "run_owned_argv", lambda *a, **k: launched.append(a) or process_tools.OwnedRunResult(
+        exit_code=0, stdout="ran", stderr="", stdout_truncated=False, stderr_truncated=False, timed_out=False,
+        cancelled=False, cleanup_status="stopped", remaining_descendants=0))
+    spawned = _no_spawn(monkeypatch, process_tools)
+    seam_checks = []
+    original_evaluate = sandbox_seam.evaluate
+    monkeypatch.setattr(sandbox_seam, "evaluate", lambda: seam_checks.append(1) or original_evaluate())
+    tool = getattr(process_tools, tool_name)
+    wrapped = wrap_tools_with_forced_approval([tool])[0]
+    principal = TrustPrincipal(principal_id="operator:test", principal_type=PrincipalType.OPERATOR,
+                               grants=(AuthorityGrant.CAPABILITY_EXECUTE,), session_id="s1")
+    tokens = set_runtime_context("s1", "off", trust_principal=principal)
+    try:
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(command="python3", args_json=_script())
+        approval_id = pending.value.approval_id
+        assert asyncio.run(approval_repository.resolve(approval_id, "approved")) is not None
+        _block()
+        with pytest.raises(SandboxCapabilityUnavailable):
+            wrapped(command="python3", args_json=_script())
+        assert asyncio.run(_approval_status(approval_id)) == "approved"
+        assert launched == [] and spawned == []
+        _open_seam()
+        seam_checks.clear()
+        if tool_name == "run_command":
+            assert wrapped(command="python3", args_json=_script()) == "ran"
+            assert len(launched) == 1
+        else:
+            # start_process forks through the launcher; the stand-in refuses to fork, so the
+            # call fails after admission, and the admission was still the only seam check.
+            monkeypatch.setattr(process_tools, "_spawn_sandboxed",
+                                lambda *a, **k: (_ for _ in ()).throw(OSError("no fork in this test")))
+            with pytest.raises(OSError):
+                wrapped(command="python3", args_json=_script())
+        assert seam_checks == [1], "an admitted call asked the seam again"
+        assert asyncio.run(_approval_status(approval_id)) == "consumed"
+    finally:
+        reset_runtime_context(tokens)

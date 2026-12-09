@@ -11,9 +11,10 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
+from src.db.engine import create_database_engine
 from src.db.models import (
     CalendarReadConsent,
     Goal,
@@ -241,10 +242,7 @@ async def test_schedule_control_corrupt_receipt_fails_closed(async_db):
 async def test_schedule_control_concurrent_same_key_has_one_canonical_receipt(tmp_path):
     """A SQLite writer race returns one identical durable response to both callers."""
 
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'scheduler-control-race.sqlite'}",
-        connect_args={"timeout": 5},
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'scheduler-control-race.sqlite'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     now = datetime.now(timezone.utc)
     try:
@@ -773,7 +771,7 @@ async def _seed_real_schedule(async_db) -> str:
 
 
 @pytest.mark.asyncio
-async def test_execute_governed_schedule_publishes_todo_and_dedupes_changed_events(
+async def test_execute_governed_schedule_proposes_in_triage_and_dedupes_changed_events(
     async_db,
     monkeypatch,
 ):
@@ -802,7 +800,9 @@ async def test_execute_governed_schedule_publishes_todo_and_dedupes_changed_even
         ).scalars().all()
         occurrences = (await db.execute(select(GovernedScheduleOccurrence))).scalars().all()
         assert len(tasks) == 1
-        assert tasks[0].status.value == "todo"
+        # A scan only proposes: the card waits in Triage until the operator moves it on.
+        assert tasks[0].status.value == "triage"
+        assert tasks[0].input_artifact_id and tasks[0].typed_input_digest
         assert tasks[0].priority == 40
         assert len(occurrences) == 1
         assert occurrences[0].state == "succeeded"
@@ -845,6 +845,63 @@ async def test_execute_governed_schedule_publishes_todo_and_dedupes_changed_even
             "Prepare for Operator planning review",
             "Prepare for Changed operator planning review",
         }
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_meeting_prep_runs_only_after_the_operator_accepts_it(async_db, monkeypatch):
+    from src.work_board.contracts import WorkBoardActionRequest
+    from src.work_board.repository import WorkBoardRepository
+
+    monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", _SchedulerProvider())
+    job_id = await _seed_real_schedule(async_db)
+    slot = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    await execute_scheduled_job(job_id, scheduled_slot_utc=slot)
+    repository, owner = WorkBoardRepository(), WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
+    async with async_db() as db:
+        card = (await db.execute(select(WorkBoardTask))).scalar_one()
+        assert await repository.list_dispatch_candidates(db) == []
+    async with async_db() as db:
+        accepted = await repository.action_task(db, owner, card.task_id, WorkBoardActionRequest(
+            action="promote", expected_revision=card.task_revision))
+        assert accepted.task.status.value == "todo"
+        assert accepted.task.executor_id
+    async with async_db() as db:
+        assert [item.task_id for item in await repository.list_dispatch_candidates(db)] == [card.task_id]
+
+
+@pytest.mark.asyncio
+async def test_a_scan_keeps_the_card_an_earlier_version_created_for_the_same_event(async_db, monkeypatch):
+    """Cards made before proposals started in Triage have another request digest; the next scan must not fail on them."""
+    monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", _SchedulerProvider())
+    job_id = await _seed_real_schedule(async_db)
+    slot = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    await execute_scheduled_job(job_id, scheduled_slot_utc=slot)
+    async with async_db() as db:
+        card = (await db.execute(select(WorkBoardTask))).scalar_one()
+        card.status, card.idempotency_payload_digest = "todo", "0" * 64
+    await execute_scheduled_job(job_id, scheduled_slot_utc=slot + timedelta(hours=1))
+    async with async_db() as db:
+        assert (await db.execute(select(WorkBoardTask))).scalar_one().task_id == card.task_id
+        occurrences = (await db.execute(select(GovernedScheduleOccurrence))).scalars().all()
+        assert [item.state for item in occurrences] == ["succeeded", "succeeded"]
+    # Nobody accepted that Todo card, so the dispatcher returns it to Triage instead of running it.
+    from src.work_board.contracts import WorkBoardActionRequest
+    from src.work_board.repository import WorkBoardRepository
+    repository, owner = WorkBoardRepository(), WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
+
+    async def dispatch():
+        async with async_db() as db:
+            current = (await db.execute(select(WorkBoardTask))).scalar_one()
+            return await repository.promote_task_ready(db, current.task_id, expected_revision=current.task_revision,
+                                                       actor_principal_id="service:work-board")
+    assert await dispatch() is None
+    async with async_db() as db:
+        waiting = (await db.execute(select(WorkBoardTask))).scalar_one()
+        assert waiting.status.value == "triage"
+    async with async_db() as db:
+        await repository.action_task(db, owner, waiting.task_id, WorkBoardActionRequest(
+            action="promote", expected_revision=waiting.task_revision))
+    assert (await dispatch()).task.status.value == "ready"
 
 
 @pytest.mark.asyncio
@@ -1348,10 +1405,7 @@ async def test_governed_schedule_orphan_cleanup_failure_stays_unknown_and_visibl
 async def test_two_sqlite_workers_share_one_slot_without_duplicate_reservation(tmp_path):
     """A real file-backed SQLite writer race returns one reservation and one replay."""
 
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'scheduler-race.sqlite'}",
-        connect_args={"timeout": 5},
-    )
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'scheduler-race.sqlite'}")
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     try:

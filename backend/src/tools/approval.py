@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
+import logging
 import time
 from typing import Any
 from uuid import uuid4
@@ -63,6 +64,24 @@ def _run_async(coro):
 def _canonical_metadata_digest(value: Any) -> str:
     normalized = json.loads(json.dumps(value, sort_keys=True, default=str))
     return canonical_digest(normalized)
+
+
+def _tool_preflight_error(tool: Tool, arguments: dict[str, Any]) -> str | None:
+    """A typed refusal to return before any approval is created, if the tool has one.
+
+    Walks wrapper chains (audit/secret-ref) so a wrapped tool's precondition,
+    such as an unavailable OS sandbox, never turns into an approval prompt.
+    """
+    current: object | None = tool
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        hook = getattr(current, "get_approval_preflight_error", None)
+        if callable(hook):
+            result = hook(arguments)
+            return result if isinstance(result, str) and result else None
+        current = getattr(current, "wrapped_tool", None)
+    return None
 
 
 def _tool_approval_context(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any] | None:
@@ -128,6 +147,33 @@ def _admission_for(tool: Tool, arguments: dict[str, Any], *, is_mcp: bool):
         from src.runtime_plugins.external_adapters import require_call
         return require_call
     return _tool_capability_admission(tool, arguments)
+
+
+logger = logging.getLogger(__name__)
+
+
+def _run_admission(check) -> None:
+    """Run one capability admission check outside any transaction, then its refusal follow-up."""
+    try:
+        check()
+    except Exception as refused:
+        _after_admission_refusal(refused)
+        raise
+
+
+def _after_admission_refusal(refused: BaseException) -> None:
+    """#1327: a refusal's own follow-up (its audit event), run after it left any transaction.
+
+    A capability admission may run inside the approval's consuming writer, where
+    nothing else may be written; a refusal carries what it records as
+    ``after_refusal`` and the wrapper runs it here, once the writer rolled back.
+    """
+    follow_up = getattr(refused, "after_refusal", None)
+    if callable(follow_up):
+        try:
+            follow_up()
+        except Exception:
+            logger.debug("capability admission refusal follow-up failed", exc_info=True)
 
 
 def _secret_ref_fields(arguments: dict[str, Any]) -> list[str]:
@@ -314,7 +360,7 @@ class AuthorityTool(Tool):
             # (the MCP seam for an MCP tool) decides here, the last step before the call.
             admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)
             if admission is not None:
-                admission()
+                _run_admission(admission)
             return _invoke_adopted_tool(
                 wrapped_tool=self.wrapped_tool,
                 tool_name=self.name,
@@ -413,7 +459,7 @@ class ApprovalTool(Tool):
             if approval_behavior != "always" and approval_mode != "high_risk":
                 if mcp_admission is not None:
                     # No approval commit admits this call; decided here.
-                    mcp_admission()
+                    _run_admission(mcp_admission)
                 return _invoke_adopted_tool(
                     wrapped_tool=self.wrapped_tool,
                     tool_name=self.name,
@@ -425,6 +471,12 @@ class ApprovalTool(Tool):
                     session_id=session_id,
                 )
 
+            # #1103: a tool that cannot run on this host (the OS process sandbox
+            # is unavailable) answers its typed refusal before any approval is
+            # created or consumed, so the operator is never asked to approve it.
+            preflight_error = _tool_preflight_error(self.wrapped_tool, arguments)
+            if preflight_error is not None:
+                return preflight_error
             approval_context = _tool_approval_context(self.wrapped_tool, arguments)
             # A workflow approval must be tied to the durable run that will
             # consume it.  The runtime principal carries that identity while a
@@ -441,26 +493,31 @@ class ApprovalTool(Tool):
                 arguments,
                 approval_context=approval_context,
             )
-            consumed_approval = _run_async(
-                approval_repository.consume_approved(
-                    session_id=session_id,
-                    tool_name=self.name,
-                    fingerprint=fingerprint,
-                    owner_operator_session_id=approval_owner_operator_session_id(
+            try:
+                consumed_approval = _run_async(
+                    approval_repository.consume_approved(
                         session_id=session_id,
-                        principal=principal,
-                    ),
-                    owner_principal_id=(
-                        str(principal.principal_id).strip()
-                        if principal is not None and principal.principal_id
-                        else None
-                    ),
-                    approval_binding=approval_context,
-                    # #1331: an MCP call is admitted inside the consuming transaction,
-                    # so a refusal leaves the approval approved and unconsumed.
-                    admit=mcp_admission,
+                        tool_name=self.name,
+                        fingerprint=fingerprint,
+                        owner_operator_session_id=approval_owner_operator_session_id(
+                            session_id=session_id,
+                            principal=principal,
+                        ),
+                        owner_principal_id=(
+                            str(principal.principal_id).strip()
+                            if principal is not None and principal.principal_id
+                            else None
+                        ),
+                        approval_binding=approval_context,
+                        # #1331: an MCP call is admitted inside the consuming transaction,
+                        # so a refusal leaves the approval approved and unconsumed.
+                        admit=mcp_admission,
+                    )
                 )
-            )
+            except Exception as refused:
+                # The consuming writer rolled back; the refusal's follow-up runs now.
+                _after_admission_refusal(refused)
+                raise
             if consumed_approval:
                 assert_runtime_not_revoked()
                 approval_binding = consumed_approval if isinstance(consumed_approval, dict) else None
@@ -487,6 +544,9 @@ class ApprovalTool(Tool):
                 )
 
             summary = format_tool_call_summary(self.name, arguments, set())
+            notes = (approval_context or {}).get("approval_notes")
+            if isinstance(notes, list) and notes and all(isinstance(note, str) for note in notes):
+                summary = f"{summary} | " + " ".join(notes)
             risk_level = self.risk_level_override or get_tool_risk_level(self.name, is_mcp=self.is_mcp)
             # Pending approvals are durable capabilities, so they need a bounded
             # decision window even when the wrapped tool did not provide one.

@@ -89,7 +89,8 @@ async def test_actual_empty_inspection_native_encrypted_plan(task_runtime, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("include_calendar,failure_mode", [(False, None), (True, None), (True, "closed"), (True, "unknown"), (True, "revoked_closed"), (True, "effect_conflict"), (True, "effect_response_loss")])
+@pytest.mark.parametrize("include_calendar,failure_mode", [(False, None), (True, None), (True, "closed"), (True, "unknown"), (True, "revoked_closed"), (True, "effect_conflict"), (True, "effect_response_loss"),
+                                                            (True, "mail_seam_before"), (True, "mail_seam_inside")])
 async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypatch, include_calendar, failure_mode, build_admission_lifecycle):
     import json
     from types import SimpleNamespace
@@ -160,6 +161,8 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
         assert key in {"mail-reply-vertical-secret", "vault:communication-calendar"}
         return json.dumps({"client_id": "fixture-client", "refresh_token": "fixture-refresh"})
     calls = []
+    # #1367: the mail seam closed before publication, or inside the source's admission guard.
+    seam_mode = failure_mode if failure_mode in {"mail_seam_before", "mail_seam_inside"} else None
     import asyncio
     loop = asyncio.get_running_loop()
     async def revoke_during_original_call():
@@ -178,7 +181,7 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
         if len(calls) == 1 and failure_mode == "revoked_closed":
             asyncio.run_coroutine_threadsafe(revoke_during_original_call(), loop).result(timeout=10)
         value = ({"subject": "Private reply", "body": "Review this exact reply", "caveats": []}
-            if len(calls) == 1 else meeting_output)
+            if len(calls) == 1 and not seam_mode else meeting_output)
         if len(calls) == 1 and failure_mode in {"closed", "revoked_closed"}:
             value = {"subject": "", "body": "Invalid model reply", "caveats": []}
         if len(calls) == 2:
@@ -221,6 +224,19 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
             response = await client.post("/api/work-board/general-tasks/communications", json=body)
             assert response.status_code == 200, response.text
             task_id = response.json()["task"]["task_id"]
+        from src.runtime_plugins import mail_seam as mail_seam_module
+        if seam_mode == "mail_seam_before":
+            mail_seam_module.mail_seam.begin()
+        guard_inside = []
+        if seam_mode == "mail_seam_inside":
+            real_check = mail_seam_module.admission_check
+
+            async def closing_check(db_session, run):
+                # The seam closes after the source reservation write, inside the admitting writer.
+                guard_inside.append((db_session.in_transaction(), run.job_kind))
+                mail_seam_module.mail_seam.begin()
+                await real_check(db_session, run)
+            monkeypatch.setattr(mail_seam_module, "admission_check", closing_check)
         result = await dispatcher.run_pass()
         from src.db.models import WorkflowRunState
         from sqlalchemy import select
@@ -233,6 +249,37 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
                     print(row.job_kind, row.run_identity, row.root_run_identity, row.parent_job_id,
                         row.parent_fencing_token, row.declared_authority_json)
         assert result["completed"] == 1, (result, diagnostics)
+        if seam_mode:
+            from src.db.models import WorkBoardTask
+            # No Gmail read and no mail inference; the calendar source still runs.
+            assert source_reads == [] and len(calls) == 1
+            async with sessions() as db:
+                plan = await read_plan(db, owner, task_id, service=service)
+                child = (await db.execute(select(WorkflowRunState).where(
+                    WorkflowRunState.job_kind == "general_task_native_tool_v1"))).scalars().one()
+                records = json.loads(child.checkpoint_context_json)["communication_preparations"]
+                mail_roots = (await db.execute(select(WorkflowRunState).where(
+                    WorkflowRunState.job_kind == "mail_reply_draft"))).scalars().all()
+                mail_tasks = (await db.execute(select(WorkBoardTask).where(
+                    WorkBoardTask.capability_id == "work.mail-reply-draft.v1"))).scalars().all()
+            assert plan.reply_drafts == [] and len(plan.meeting_preparations) == 1
+            assert [(item.source_id, item.reason, item.recovery) for item in plan.unresolved_questions] == [
+                (mail.BINDING, "mail_capability_unavailable", "review_source")]
+            assert mail_roots == []  # never admitted: no job, lease or budget
+            if seam_mode == "mail_seam_before":
+                # Nothing was published for the mail entry: no source task, attempt or reservation.
+                assert mail_tasks == [] and "0" not in records
+                assert plan.unresolved_questions[0].job_id is None
+            else:
+                # The residual race: published, then refused inside the guard, which rolled
+                # the reservation's "admitted" write back. The source is closed visibly.
+                assert guard_inside == [(True, "mail_reply_draft")]
+                assert records["0"]["phase"] == "blocked" and records["0"]["producer_closed"] is True
+                assert records["0"]["failure_code"] == "mail_capability_unavailable"
+                assert records["0"]["accounting_liability"] == "known"
+                assert len(mail_tasks) == 1 and mail_tasks[0].block_reason == "mail_capability_unavailable"
+                assert plan.unresolved_questions[0].job_id == records["0"]["binding"]["source_job_id"]
+            return
         expected_calls = 2 if include_calendar else 1
         # ADR-037 (#1284): an ``unknown`` (finished, not priced yet) source
         # call closes that source like any failed call; the rest of the plan

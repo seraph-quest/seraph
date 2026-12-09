@@ -26,7 +26,7 @@ class ForgejoFormBrowser:
     async def inspect_exact(self, *, target, exact_id, username, password, deadline,
                             check_current, contact, observe, cleanup_observer):
         """Fresh acknowledged GET-only observation; original liability is untouched."""
-        self.browser.require_available()
+        self.browser.require_production()
         positive_id(exact_id)
         marker=_TransportLifecycleMarker()
         authorization="Basic "+base64.b64encode((username+":"+password).encode()).decode()
@@ -64,7 +64,7 @@ class ForgejoFormBrowser:
     async def transact(self, *, profile, fields, session, username, password, expected_user_id,
                        deadline, check_current, contact, observe, cleanup_observer,
                        target=None, document=None, retain_source=None, retain_destination=None):
-        self.browser.require_available()
+        self.browser.require_production()
         if profile not in {"forgejo.issue-create.v1", "forgejo.issue-comment.v1"}:
             raise ForgejoError("forgejo_reviewed_profile_required")
         owner, repository = fields["owner"], fields["repository"]
@@ -196,9 +196,6 @@ class ForgejoFormBrowser:
             except ForgejoError:
                 raise
             except Exception as exc:
-                if getattr(exc, "code", None) == "browser_capability_unavailable":
-                    # #1327: a lost browser seam is its own typed block, never a sandbox claim.
-                    raise ForgejoError("browser_capability_unavailable", status_code=503) from exc
                 # The authenticated profile requires Chromium's own sandbox; a host
                 # that cannot provide it blocks before any provider contact.
                 raise ForgejoError("forgejo_sandboxed_browser_unavailable") from exc

@@ -32,7 +32,6 @@ class Revision(Strict):
 
 
 class ReadConsent(Revision):
-    duration_seconds: int = Field(ge=30,le=900)
     read_ack: StrictBool
 
 

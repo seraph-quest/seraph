@@ -246,3 +246,36 @@ async def test_manage_sh_composition_dump_reads_the_dev_workspace(accounting_db,
     unknown = subprocess.run(["bash", str(launcher / "manage.sh"), "-e", "dev", "composition", "edit"],
                              cwd=launcher, env=env, capture_output=True, text=True, timeout=60, check=False)
     assert unknown.returncode != 0 and "Use: dump" in unknown.stdout + unknown.stderr
+    # #1201: refused before .env.prod is required or sourced (the launcher has none).
+    prod = subprocess.run(["bash", str(launcher / "manage.sh"), "-e", "prod", "composition", "dump"],
+                          cwd=launcher, env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert prod.returncode != 0
+    assert "supported only with '-e dev'" in prod.stdout + prod.stderr
+    assert ".env.prod not found" not in prod.stdout + prod.stderr
+
+
+async def test_a_failing_host_snapshot_and_a_partial_inventory_are_reported_not_hidden(accounting_db, capsys):  # noqa: F811
+    """#1201: a host snapshot error never fails the live dump; a missing domain row fails the CLI dump."""
+    from sqlalchemy import delete
+    from config.settings import settings
+    from src.db.engine import get_session
+    from src.db.models import RuntimeCompositionState
+    await seed_composition_inventory()
+
+    class BrokenHost:
+        reviewed = None
+
+        def snapshot(self):
+            raise RuntimeError("snapshot failed")
+
+    dump = await live_composition_dump(BrokenHost())
+    assert (dump["kernel"]["state"], dump["kernel"]["reason"]) == ("unavailable", "cordis_snapshot_unavailable")
+    assert dump["inventory"]["state"] == "ok"
+
+    workspace = Path(settings.workspace_dir)
+    async with get_session() as db:
+        await db.execute(delete(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain == DOMAINS[-1]))
+    assert dump_main(["dump", "--workspace", str(workspace)]) == 1
+    partial = json.loads(capsys.readouterr().out)
+    assert partial["inventory"]["state"] == "ok"
+    assert _dump_domains(partial)[DOMAINS[-1]]["state"] == "missing"

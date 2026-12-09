@@ -10,6 +10,7 @@ import type { Input, Result, ServiceMethod } from './contracts/methods.js';
 import { invokeService, SERVICE_KEYS, servicePlugins } from './plugins/index.js';
 import { object, type Schema } from './contracts/schema.js';
 import { FORMAT_PROVIDERS, SOURCE_MEDIA_TYPES } from './plugins/source_extraction/index.js';
+import { CONNECTOR_PROVIDERS } from './contracts/connectors.js';
 
 export const CORDIS_VERSION = '4.0.0-rc.10';
 export const CORDIS_INTEGRITY = 'sha512-xG90nPNQxR272cC4lR/m5LHevegIJvdddQBlKdEAdGz3n+zgH5lsgkg8o9fc2P3T/f+pO5D7FN1HZvkNBiABnw==';
@@ -22,6 +23,8 @@ export const BUILD_FILES = [
   'scripts/toolchain.mjs',
   'scripts/build-manifest.mjs',
   'src/bootstrap.ts',
+  'src/managed.ts',
+  'src/worker_host.ts',
   'src/composition.ts',
   'src/protocol.ts',
   'src/resources.ts',
@@ -99,7 +102,15 @@ export const BUILD_FILES = [
   'src/plugins/external_adapters/index.ts',
   'src/contracts/mail.ts',
   'src/plugins/mail/index.ts',
+  'src/contracts/calendar.ts',
+  'src/plugins/calendar/index.ts',
+  'src/contracts/github.ts',
+  'src/plugins/github/index.ts',
+  'src/contracts/connectors.ts',
+  'src/plugins/connectors/index.ts',
   'dist/src/bootstrap.js',
+  'dist/src/managed.js',
+  'dist/src/worker_host.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
   'dist/src/resources.js',
@@ -177,6 +188,12 @@ export const BUILD_FILES = [
   'dist/src/plugins/external_adapters/index.js',
   'dist/src/contracts/mail.js',
   'dist/src/plugins/mail/index.js',
+  'dist/src/contracts/calendar.js',
+  'dist/src/plugins/calendar/index.js',
+  'dist/src/contracts/github.js',
+  'dist/src/plugins/github/index.js',
+  'dist/src/contracts/connectors.js',
+  'dist/src/plugins/connectors/index.js',
 ];
 export const PACKAGE_FILES = [...BUILD_FILES, 'dist/build-manifest.json'];
 export interface PluginSpec { id: string; required: boolean; dependencies: string[]; config: Record<string, Json>; }
@@ -224,10 +241,20 @@ const formats: Schema<Record<string, string>> = { parse(value) {
   }
   return value as Record<string, string>;
 } };
+/** Connector providers (#1309): reviewed connector id -> its manifest's sha256. Python also checks each manifest
+ * file against the closed seraph-connector-manifest.v1 schema and this digest before boot. */
+const providers: Schema<Record<string, string>> = { parse(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > CONNECTOR_PROVIDERS.length) throw new ProtocolError('unknown connector provider');
+  for (const [connector, digest] of Object.entries(value)) {
+    if (!CONNECTOR_PROVIDERS.includes(connector) || typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw new ProtocolError('unknown connector provider');
+  }
+  return value as Record<string, string>;
+} };
 /** Closed per-plugin configuration schemas; unknown plugins or keys fail closed. */
 const CONFIG_SCHEMAS: Readonly<Record<string, Schema<Record<string, unknown>>>> = Object.freeze({
   ...Object.fromEntries(Object.keys(registry).map(id => [id, object({})])),
   'seraph.source-extraction.v1': object({ formats }),
+  'seraph.connectors.v1': object({ providers }),
 });
 const SERVICE_KEY_BY_PLUGIN: Readonly<Record<string, (typeof SERVICE_KEYS)[number]>> = Object.freeze(
   Object.fromEntries(Object.keys(servicePlugins({ isActive: () => false, request: async () => { throw new ProtocolError('native invocation required'); } })).map((id, index) => [id, SERVICE_KEYS[index]!])));
@@ -252,12 +279,33 @@ export function validateProfile(value: Json): Profile {
   if (MANDATORY_PLUGINS.some(id => !required.has(id))) throw new ProtocolError('required provider missing');
   return profile as unknown as Profile;
 }
+/** App bundles a seraph.yaml profile may drop, and the interface plugins each one holds (#1210): the mirror of the
+ * Python DROPPABLE_BUNDLES. Everything else is trust or core and is always composed. */
+export const DROPPABLE_BUNDLES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'seraph-cockpit': ['seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1'],
+  'seraph-channels': ['seraph.channels.v1'],
+  'seraph-edge': ['seraph.observer.v1'],
+});
+/** The child's one optional argument: `--drop=<bundle>[,<bundle>]`, in table order and without repeats. */
+export function parseDropped(args: readonly string[]): string[] {
+  if (args.length === 0) return [];
+  const dropped = args.length === 1 && args[0]!.startsWith('--drop=') ? args[0]!.slice('--drop='.length).split(',') : [];
+  if (!dropped[0] || dropped.join() !== Object.keys(DROPPABLE_BUNDLES).filter(bundle => dropped.includes(bundle)).join()) throw new ProtocolError('invalid composition scope');
+  return dropped;
+}
+/** The reviewed profile without the plugins of the dropped bundles. Dropping nothing changes nothing. */
+export function scopeProfile(profile: Profile, dropped: readonly string[]): Profile {
+  const removed = new Set(dropped.flatMap(bundle => DROPPABLE_BUNDLES[bundle]!));
+  return validateProfile({ ...profile, plugins: profile.plugins.filter(spec => !removed.has(spec.id)) } as unknown as Json);
+}
 /** Files whose reviewed hashes identify one provider implementation. */
 // Provider implementations beyond each domain's own index/contract files.
 const EXTRA_PLUGIN_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'seraph.source-extraction.v1': ['src/plugins/source_extraction/html.ts', 'src/plugins/source_extraction/html-entities.ts', 'src/plugins/source_extraction/rss-atom.ts'],
   'seraph.goal-plan.v1': ['src/providers/goal-plan.ts', 'src/contracts/research.ts'],
   'seraph.guardian-research.v1': ['src/plugins/research/guardian.ts', 'src/contracts/research.ts'],
+  // #1309: each reviewed connector's manifest (connectors/<id>.json); JSON has no compiled twin.
+  'seraph.connectors.v1': [],
 });
 export function pluginFiles(id: string): string[] {
   if (id === HOST_PLUGIN) return ['src/composition.ts', 'dist/src/composition.js'];
@@ -265,7 +313,7 @@ export function pluginFiles(id: string): string[] {
   if (!match || !Object.hasOwn(registry, id)) throw new ProtocolError('unknown plugin');
   const common = ['src/plugins/proxy.ts', 'dist/src/plugins/proxy.js', 'src/contracts/methods.ts', 'dist/src/contracts/methods.js',
     'src/contracts/schema.ts', 'dist/src/contracts/schema.js'];
-  const extra = (EXTRA_PLUGIN_FILES[id] ?? []).flatMap(path => [path, 'dist/' + path.replace(/\.ts$/, '.js')]);
+  const extra = (EXTRA_PLUGIN_FILES[id] ?? []).flatMap(path => path.endsWith('.json') ? [path] : [path, 'dist/' + path.replace(/\.ts$/, '.js')]);
   if (id === 'seraph.goal-plan.v1' || id === 'seraph.guardian-research.v1') return [...extra, ...common];
   const name = match[1]!.replace('-', '_');
   return [`src/plugins/${name}/index.ts`, `dist/src/plugins/${name}/index.js`, `src/contracts/${name}.ts`, `dist/src/contracts/${name}.js`,
@@ -284,8 +332,8 @@ export function canonical(value: Json): string {
   if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key]!)).join(',') + '}';
   return JSON.stringify(value);
 }
-export function packageIdentity(root = PACKAGE_ROOT): { profile: Profile; composition_digest: string; package_digest: string; plugin_digests: Record<string, string> } {
-  const profile = validateProfile(decodeJson(readFileSync(join(root, 'profile.json'))));
+export function packageIdentity(root = PACKAGE_ROOT, dropped: readonly string[] = []): { profile: Profile; composition_digest: string; package_digest: string; plugin_digests: Record<string, string> } {
+  const profile = scopeProfile(validateProfile(decodeJson(readFileSync(join(root, 'profile.json')))), dropped);
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { packageManager?: string; dependencies?: Record<string, string> };
   const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8')) as { lockfileVersion?: number; packages?: Record<string, { version?: string; integrity?: string }> };
   const installed = JSON.parse(readFileSync(join(root, 'node_modules/cordis/package.json'), 'utf8')) as { version?: string };

@@ -26,6 +26,8 @@ export type SettingsSectionId =
   | "native"
   | "telegram"
   | "repo-sandbox"
+  /** #1130 slice 3: local services agent commands may reach. */
+  | "agent-network"
   | "policies"
   | "audit"
   | "workflows"
@@ -34,6 +36,8 @@ export type SettingsSectionId =
   | "mail"
   | "github"
   | "moltbook"
+  /** #1309: SDK connectors (one generic card each). */
+  | "connectors"
   | "forgejo"
   | "skills"
   | "discover"
@@ -69,11 +73,13 @@ export const SETTINGS_SECTION_TARGETS: Readonly<Record<SettingsSectionId, Settin
   github: { tab: "accounts", anchor: "github" },
   forgejo: { tab: "accounts", anchor: "forgejo" },
   moltbook: { tab: "accounts", anchor: "moltbook" },
+  connectors: { tab: "accounts", anchor: "connectors" },
   native: { tab: "accounts", anchor: "native" },
   automation: { tab: "automation" },
   workflows: { tab: "automation", anchor: "workflows" },
   guardian: { tab: "automation", anchor: "guardian" },
   "repo-sandbox": { tab: "automation", anchor: "repo-sandbox" },
+  "agent-network": { tab: "automation", anchor: "agent-network" },
   "background-jobs": { tab: "automation", anchor: "background-jobs" },
   "screenshot-folder": { tab: "automation", anchor: "screenshot-folder" },
   reports: { tab: "automation", anchor: "reports" },

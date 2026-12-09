@@ -1,0 +1,5 @@
+# Direct dependencies. requirements.txt is the pinned lock compiled from this
+# file (#1073); regenerate it after any change with:
+#   uv pip compile requirements.in --universal --python-version 3.12 -o requirements.txt
+fastmcp
+httpx

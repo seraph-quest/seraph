@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 import threading
 from typing import Any
 
@@ -40,6 +39,7 @@ from src.work_board.repository import WorkBoardRepository
 from src.workflows.job_runtime import durable_job_repository
 from tests.test_inference_accounting import accounting_db
 from tests.support.sync import wait_until
+from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
 
 
 CAPABILITY = "engineering.repo-repair.v1"
@@ -982,23 +982,37 @@ async def test_local_native_repo_repair_api_vertical(client, async_db, tmp_path:
     preview_payload = preview.json()
     assert preview_payload["provider_contacted"] is False
     assert preview_payload["source_packet"]["selected_files"][0]["path"] == "src/app.py"
+    # The operator sees the model and the plaintext disclosure before consenting (#1195).
+    assert preview_payload["egress"]["effective_model_id"] == NEAR_TEE_TEXT_MODEL
+    disclosure = preview_payload["egress"]["provider_plaintext_disclosure"]
+    assert "plaintext" in disclosure and "attestation is not verified" in disclosure
     safe_status = await client.get(f"/api/workflows/repo-repair/{job_id}")
     assert safe_status.status_code == 200, safe_status.text
     assert "VALUE = 1" not in json.dumps(safe_status.json(), sort_keys=True)
 
-    consent = await client.post(
-        f"/api/workflows/repo-repair/{job_id}/code-egress-consent",
-        json={
-            "expected_job_revision": int(flow["job"]["revision"]),
-            "source_packet_digest": packet.artifact_sha256,
-            "expected_source_manifest_digest": packet.source_manifest_digest,
-            "expected_profile_id": "near_tee.text",
-            "acknowledged_selected_source": True,
-            "idempotency_key": "native-egress-consent",
-        },
-        headers={"Origin": "http://localhost:3001"},
-    )
+    consent_request = {
+        "expected_job_revision": int(flow["job"]["revision"]),
+        "source_packet_digest": packet.artifact_sha256,
+        "expected_source_manifest_digest": packet.source_manifest_digest,
+        "expected_profile_id": "near_tee.text",
+        "expected_model_id": NEAR_TEE_TEXT_MODEL,
+        "acknowledged_selected_source": True,
+        "idempotency_key": "native-egress-consent",
+    }
+
+    async def grant(body):
+        return await client.post(f"/api/workflows/repo-repair/{job_id}/code-egress-consent", json=body,
+                                 headers={"Origin": "http://localhost:3001"})
+
+    # A consent that names no model, or not the model the request would use, grants nothing.
+    unnamed = await grant({key: value for key, value in consent_request.items() if key != "expected_model_id"})
+    assert (unnamed.status_code, unnamed.json()["detail"]["code"]) == (422, "repair_model_confirmation_required")
+    other = await grant({**consent_request, "expected_model_id": "another/model"})
+    assert (other.status_code, other.json()["detail"]["code"]) == (409, "repair_model_changed")
+    consent = await grant(consent_request)
     assert consent.status_code == 200, consent.text
+    granted = (await client.get(f"/api/workflows/repo-repair/{job_id}")).json()["egress"]
+    assert (granted["effective_model_id"], granted["provider_plaintext_disclosure"]) == (NEAR_TEE_TEXT_MODEL, disclosure)
     resumed = await flow["dispatcher"].run_pass()
     assert resumed["claimed"] == 0
     assert len(transport_calls) == 1
@@ -1178,6 +1192,7 @@ async def test_local_native_two_goals_share_one_worker(
                 "source_packet_digest": packet.artifact_sha256,
                 "expected_source_manifest_digest": packet.source_manifest_digest,
                 "expected_profile_id": "near_tee.text",
+                "expected_model_id": NEAR_TEE_TEXT_MODEL,
                 "acknowledged_selected_source": True,
                 "idempotency_key": key,
             },
@@ -1340,6 +1355,7 @@ async def test_local_native_api_cancel_reconciles_same_job(
             "source_packet_digest": packet.artifact_sha256,
             "expected_source_manifest_digest": packet.source_manifest_digest,
             "expected_profile_id": "near_tee.text",
+            "expected_model_id": NEAR_TEE_TEXT_MODEL,
             "acknowledged_selected_source": True,
             "idempotency_key": "native-cancel-egress-consent",
         },
@@ -1489,9 +1505,7 @@ async def test_local_native_api_cancel_reconciles_same_job(
                 cancel_sent = emergency_cancel.status_code == 200
         await _quiesce_tasks(dispatch_task)
         if child_pid is not None:
-            child_deadline = time.monotonic() + 45.0
-            while time.monotonic() < child_deadline and _pid_is_running(child_pid):
-                await asyncio.sleep(0.02)
+            await wait_until(lambda: not _pid_is_running(child_pid), bound=45.0, what="the nested child exiting")
 
 
 @pytest.mark.asyncio
@@ -1500,7 +1514,10 @@ async def test_local_native_cancel_and_fresh_instance_reconcile(tmp_path: Path, 
 
     workspace = tmp_path / "workspace"
     workspace.mkdir(mode=0o700)
-    repository, source_before, _ = _init_repository(workspace)
+    # The repository's test outlives the 30 s job deadline, so the job cannot
+    # finish before the cancel: with the 0.8 s default a loaded runner let the
+    # job finish first and the cancel found no process (#1425).
+    repository, source_before, _ = _init_repository(workspace, test_sleep_seconds=300.0)
     sandbox_settings = RepoSandboxSettings(enabled=True, executor_kind="local", docker_socket="", worker_image_digest="")
     monkeypatch.setattr(settings, "workspace_dir", str(workspace))
     monkeypatch.setattr(settings, "repo_sandbox", sandbox_settings)

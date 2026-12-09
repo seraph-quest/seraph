@@ -10,12 +10,14 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import update, text, event
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from src.db.engine import create_database_engine
 from sqlmodel import select
 
 from config.settings import settings
 from src.db.models import OperatorSession
 from src.model_fabric.repository import ModelFabricRepository
+from tests.support.sqlite_floor import shadow_functions_newer_than_floor
 from tests.test_audio_documentation import documentary, Bundle, Source, doc
 
 # ADR-035: pins documentary audio cleanup over the historical OpenRouter documentation route; retired metadata reads are covered in test_openrouter_retirement.py
@@ -222,7 +224,7 @@ async def test_corrupt_outer_header_is_bounded_before_any_body_or_file(documenta
         current=(await db.execute(select(Bundle.binding_json,Bundle.bundle_digest))).one()
         assert current==(row.binding_json,row.bundle_digest)
         if column=='reserved_bytes':
-            header=(await db.execute(text('SELECT typeof(reserved_bytes), octet_length(reserved_bytes) FROM model_audio_documentation_attestations'))).one()
+            header=(await db.execute(text('SELECT typeof(reserved_bytes), length(CAST(reserved_bytes AS BLOB)) FROM model_audio_documentation_attestations'))).one()
             assert header==('text',1000000) if fault=='oversize' else header==('blob',7)
         else:
             assert (await db.execute(select(Bundle.reserved_bytes))).scalar_one()==doc.RESERVED_BYTES
@@ -232,7 +234,8 @@ async def test_corrupt_outer_header_is_bounded_before_any_body_or_file(documenta
 def process_cleaner(database_url,workspace,values,mode,barrier,results):
     settings.workspace_dir=workspace
     async def run():
-        engine=create_async_engine(database_url,connect_args={'timeout':10})
+        engine=create_database_engine(database_url)
+        shadow_functions_newer_than_floor(engine)
         factory=async_sessionmaker(engine,expire_on_commit=False)
         sessions=0;physical=0;unlinks=0;final_cas=[]
         original_remove=doc.remove_original_sources;original_unlink=doc.os.unlink

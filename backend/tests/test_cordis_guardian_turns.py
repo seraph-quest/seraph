@@ -566,12 +566,15 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
                                                      "seraph.sandbox.v1",  # #1329 seam
                                                      "seraph.repository.v1",  # #1328 seam
                                                      "seraph.external-adapters.v1",  # #1331 seam
-                                                     "seraph.mail.v1"]  # #1333 seam
+                                                     "seraph.mail.v1",  # #1333 seam
+                                                     "seraph.calendar.v1",  # #1334 seam
+                                                     "seraph.github.v1",  # #1335 seam
+                                                     "seraph.connectors.v1"]  # #1309 seam
     # Every turn binds the presets, so every later turn domain waits for them.
     assert all(PRESETS_DOMAIN in entry.prerequisites for entry in manifest[1:5])
     assert [entry.prerequisites for entry in manifest[5:]] == [(), ("seraph.scheduler.v1",), (),
                                                                 ("seraph.settings.v1",), ("seraph.http.v1",), (), (), (), (),
-                                                                (), (), (), ()]  # #1328, #1331, #1333
+                                                                (), (), (), (), (), (), ()]  # #1328, #1331, #1333, #1334, #1335, #1309
     async with research_host(durable_job_repository) as host:
         loop_epoch = await cutover_agent_loop(host)
         async with get_session() as db:
@@ -829,6 +832,39 @@ async def test_a_flush_inside_an_operator_turn_is_owned_by_that_root_and_a_revok
 
 @needs_cordis
 @pytest.mark.asyncio
+async def test_a_manual_end_of_day_report_runs_under_the_requesting_operators_root(  # noqa: F811
+        accounting_db, real_auth, monkeypatch, tmp_path, mocked_canonical_inference_context):
+    """#1140: the operator triggers a manual report, so its guardian turn carries that Root's lineage."""
+    deny_sockets(monkeypatch)
+    from unittest.mock import AsyncMock
+    from config.settings import settings
+    from src.db.engine import get_session
+    from src.integrations.github_activity import RequestLineage
+    from src.scheduler.jobs import end_of_day_goal_report as job
+    from src.scheduler.screen_llm_policy import ScreenDerivedLlmDecision
+    from tests.test_cordis_agent_loop import _session
+    monkeypatch.setattr(settings, "report_archive_dir", str(tmp_path / "reports"))
+    monkeypatch.setattr(job, "_collect_github_activity", AsyncMock(return_value=None))
+    monkeypatch.setattr(job, "screen_derived_llm_decision", AsyncMock(return_value=ScreenDerivedLlmDecision(
+        allowed=True, reason="test_ready", runtime_path="end_of_day_goal_report", runtime_profile="")))
+    monkeypatch.setattr(job, "completion_with_fallback", AsyncMock(return_value=_response("Operator report")))
+    async with guardian_host() as host:
+        monkeypatch.setattr("src.runtime_plugins.bridge.cordis_host", host)
+        operator = await _session()
+        lineage = RequestLineage(principal_id=operator.principal.principal_id, session_id=operator.session_id)
+        result = await job.run_manual_end_of_day_goal_report(requested_by=lineage)
+    assert result["status"] == "ok" and result["report"]["body"] == "Operator report"
+    (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
+    assert turn["status"] == "succeeded"
+    async with get_session() as db:
+        run = await durable_job_repository._fetch(db, turn["job_id"])
+        assert (run.owner_kind, run.owner_principal_id, run.service_id) == (
+            "user", operator.principal.principal_id, None)
+        assert run.operator_session_id == run.session_id == operator.session_id
+
+
+@needs_cordis
+@pytest.mark.asyncio
 async def test_a_blocked_guardian_domain_skips_every_flush_and_keeps_its_fingerprint_uncached(  # noqa: F811
         accounting_db, monkeypatch, mocked_canonical_inference_context):
     deny_sockets(monkeypatch)
@@ -962,6 +998,127 @@ async def test_measured_unattended_turn_overhead_p95_over_100_samples(accounting
     # Non-gating by default, as #1019: asserted only on a quiet host with SERAPH_CORDIS_LATENCY_BUDGET=1.
     if os.environ.get("SERAPH_CORDIS_LATENCY_BUDGET") == "1":
         assert p95(admissions) <= 0.250 and p95(steps) <= 0.250 and p95(settlements) <= 0.250
+
+
+# ---------------------------------------------------------------- parity with chat (#1144)
+
+async def _evening_review(call, host, **kwargs):
+    return await guardian_completion("guardian.evening_review", call, timeout_seconds=30, runtime_path="evening_review",
+                                     temperature=0.6, max_tokens=512, host=host, **kwargs)
+
+
+@needs_cordis
+@pytest.mark.asyncio
+async def test_a_drifted_guardian_build_is_refused_at_the_status_and_at_admission(accounting_db, monkeypatch):  # noqa: F811
+    deny_sockets(monkeypatch)
+    from src.runtime_plugins import guardian_turns
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return _response("must not run")
+    async with guardian_host() as host:
+        ready = await guardian_runtime_status(host)
+        assert ready["loop"] == "cordis.guardian.v1"
+        monkeypatch.setitem(host.reviewed.plugin_digests, GUARDIAN_DOMAIN, "0" * 64)
+        status = await guardian_runtime_status(host)
+        assert (status["loop"], status["reason"]) == ("blocked", "guardian_composition_drift")
+        assert "Restart Seraph" in status["recovery"]
+        async with service_principal("evening_review"):
+            with pytest.raises(GuardianBlocked, match="guardian_composition_drift"):
+                await _evening_review(call, host)
+
+            # The build drifts after the status read: admission checks the row it binds itself.
+            async def stale(_host=None):
+                return ready
+            monkeypatch.setattr(guardian_turns, "guardian_runtime_status", stale)
+            with pytest.raises(GuardianBlocked, match="guardian_composition_drift"):
+                await _evening_review(call, host)
+    assert calls == [] and await _jobs_of_kind("cordis_guardian_turn_v1") == []
+
+
+@needs_cordis
+@pytest.mark.asyncio
+async def test_a_guardian_turn_whose_parent_really_moved_is_closed_at_once(accounting_db, monkeypatch):  # noqa: F811
+    """The parent's fence moves between the claim and the first write: no call, and the turn does not stay running."""
+    deny_sockets(monkeypatch)
+    from sqlalchemy import update
+    from src.db.engine import get_session
+    from src.db.models import WorkflowRunState
+    from src.runtime_plugins.guardian_turns import GuardianTurn
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return _response("must not run")
+    write = GuardianTurn._write_context
+
+    async def moved(self, *, initial=False, **kwargs):
+        if initial:
+            async with get_session() as db:
+                await db.execute(update(WorkflowRunState).where(WorkflowRunState.run_identity == "strategist_tick:moved")
+                                 .values(fencing_token=WorkflowRunState.fencing_token + 1))
+        return await write(self, initial=initial, **kwargs)
+    async with guardian_host() as host:
+        monkeypatch.setattr(GuardianTurn, "_write_context", moved)
+        async with service_principal():
+            fence = await _claimed_tick("strategist_tick:moved")
+            with pytest.raises(GuardianBlocked) as blocked:
+                await _evening_review(call, host, parent={"job_id": "strategist_tick:moved", "owner": "strategist-runner",
+                                                          "fence": fence})
+    (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
+    assert calls == []
+    assert (turn["status"], blocked.value.reason_code) == ("cancelled", "guardian_parent_inactive")
+
+
+@needs_cordis
+@pytest.mark.asyncio
+async def test_a_storage_fault_in_the_first_guardian_write_closes_the_turn(accounting_db, monkeypatch):  # noqa: F811
+    deny_sockets(monkeypatch)
+    from src.runtime_plugins.guardian_turns import GuardianTurn
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return _response("must not run")
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("storage fault")
+    async with guardian_host() as host:
+        monkeypatch.setattr(GuardianTurn, "_write_context", broken)
+        async with service_principal():
+            with pytest.raises(RuntimeError, match="storage fault"):
+                await _evening_review(call, host)
+    (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
+    assert (calls, turn["status"]) == ([], "cancelled")
+
+
+@needs_cordis
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["job_error", "unexpected"])
+async def test_an_untyped_error_after_the_spend_is_a_typed_settlement_refusal(accounting_db, monkeypatch, fault):  # noqa: F811
+    deny_sockets(monkeypatch)
+    from src.workflows.job_runtime import DurableJobError
+    error = DurableJobError("job lease lost") if fault == "job_error" else RuntimeError("storage fault")
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return _response("spent")
+
+    async def broken(*_args, **_kwargs):
+        raise error
+    async with guardian_host() as host:
+        monkeypatch.setattr(host, "request_service", broken)
+        async with service_principal("evening_review"):
+            with pytest.raises(GuardianBlocked) as blocked:
+                await _evening_review(call, host)
+    assert calls == [1] and blocked.value.__cause__ is error
+    assert blocked.value.reason_code == "guardian_turn_settlement_refused"
+    assert "Inference was spent" in blocked.value.recovery
+    (turn,) = await _jobs_of_kind("cordis_guardian_turn_v1")
+    (step,) = await _jobs_of_kind("cordis_guardian_step_v1")
+    assert (turn["status"], step["status"]) == ("blocked", "blocked")
 
 
 # ---------------------------------------------------------------- review fixes (#1020 PR1)

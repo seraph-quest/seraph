@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import io
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -170,7 +171,7 @@ def load_persisted_repo_sandbox_settings() -> tuple[RepoSandboxSettings, str | N
         except FileNotFoundError:
             return settings.repo_sandbox, None
         except OSError as exc:
-            if exc.errno == getattr(os, "ELOOP", 40):
+            if exc.errno == errno.ELOOP:
                 return _blocked_repo_sandbox_settings(), "repo_sandbox_settings_symlinked"
             raise
         finally:
@@ -2871,6 +2872,20 @@ class LocalRepoRepairExecutor(RootlessDockerRepoSandbox):
             return None
 
     @staticmethod
+    def _owned_child_reaped(process: subprocess.Popen[bytes]) -> bool:
+        """True only when this adapter's own child is proven gone (reaped)."""
+
+        if process.returncode is not None:
+            return True
+        try:
+            os.kill(int(process.pid), 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    @staticmethod
     def _pid_state(pid: int) -> str | None:
         """Return the Linux process state for an identity-bound PID."""
 
@@ -4213,28 +4228,34 @@ class LocalRepoRepairExecutor(RootlessDockerRepoSandbox):
             active_cancellation_fence = False
             marker_pid = 0
             if process is not None:
-                if process.poll() is not None:
-                    # The child may have exited while the parent is still
-                    # validating its output. Keep the durable cancellation
-                    # fence in force so terminal publication cannot race a
-                    # valid cancel request. A fresh adapter with no active
-                    # state still fails closed below.
-                    if state is None or marker is None or marker.get("phase") not in {"worker_started", "cancel_requested"}:
+                current_identity = None
+                exited = process.poll() is not None
+                if not exited:
+                    current_identity = self._pid_start_identity(int(process.pid))
+                    # The owning thread can reap the child between the poll
+                    # above and this /proc read.
+                    exited = current_identity is None and self._owned_child_reaped(process)
+                if exited:
+                    # The child has exited but this process still owns the
+                    # job. The marker phase cannot decide here: the observer
+                    # publishes the child before it writes the marker, and the
+                    # marker was read before this lock, so a short child can
+                    # be gone while the phase still names the step before it
+                    # (#1425). Set the fence as between children, so terminal
+                    # publication cannot race a valid cancel. A fresh adapter
+                    # with no active state still fails closed below.
+                    if marker is None or marker.get("status") not in {"running", "cancellation_requested"}:
                         return {"status": "unknown_external_effect", "reason": "local_process_not_found", "cleanup_proven": False}
-                    state["cancelled"] = True
                     active_cancellation_fence = True
                     process = None
-                else:
-                    current_identity = self._pid_start_identity(int(process.pid))
-                    if current_identity is None or current_identity != state.get("pid_start_identity"):
-                        return {
-                            "status": "unknown_external_effect",
-                            "reason": "local_process_identity_changed",
-                            "cleanup_proven": False,
-                            "job_id": resolved_job_id,
-                        }
-                if process is not None:
-                    state["cancelled"] = True
+                elif current_identity is None or current_identity != state.get("pid_start_identity"):
+                    return {
+                        "status": "unknown_external_effect",
+                        "reason": "local_process_identity_changed",
+                        "cleanup_proven": False,
+                        "job_id": resolved_job_id,
+                    }
+                state["cancelled"] = True
             elif state is not None:
                 # Between child processes there is no PID to signal, but the
                 # in-process execution still owns the job.  Record the fence

@@ -652,18 +652,25 @@ async def lifespan(app: FastAPI):
 
 
 def _log_agent_command_host() -> None:
-    """Say once at startup when agent command tools are blocked on this host (#1103, ADR-038).
+    """Say once at startup what agent command tools can do on this host (#1103, ADR-038, #1129).
 
-    Decided without probing: macOS, Windows and containers never provide the
-    process sandbox, so their typed reason is known. A Linux host is probed at
-    its first command and reports its own reason then.
+    Decided without probing: Windows and containers never provide the process
+    sandbox, so their typed reason is known. On macOS ``run_command`` runs in
+    the Seatbelt sandbox and ``start_process`` is always refused. Linux and
+    macOS hosts are probed at their first command and report their own
+    reason then.
     """
     from src.execution.process_isolation import CONTAINER_REMEDY, in_container
 
-    if sys.platform != "linux":
+    if sys.platform == "darwin":
+        logging.getLogger(__name__).info(
+            "Agent commands on macOS: run_command runs in the Seatbelt sandbox (checked at the first command); "
+            "start_process is refused (process_isolation_unavailable:macos_listeners_not_supported) because the "
+            "macOS sandbox cannot keep a server's port on this computer only")
+    elif sys.platform != "linux":
         logging.getLogger(__name__).warning(
             "Agent command tools are blocked on this host (process_isolation_unavailable:platform_unsupported): "
-            "they need the Linux bubblewrap sandbox")
+            "they need the Linux bubblewrap sandbox or the macOS Seatbelt sandbox")
     elif in_container():
         logging.getLogger(__name__).warning(
             "Agent command tools are blocked in this container (process_isolation_unavailable:container_unsupported): "

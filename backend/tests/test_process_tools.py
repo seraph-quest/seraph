@@ -2032,7 +2032,7 @@ def test_start_process_stops_a_child_it_could_not_register(monkeypatch, spawned)
     from src.execution import process_isolation
 
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
-    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda *_tool: posture)
     monkeypatch.setattr(process_tools_module, "_prepare_sandbox", lambda *a, **k: process_tools_module._PreparedSandbox(
         launch=SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[], status_read_fd=-1, close=lambda: None,
                                close_child_fds=lambda: None), env={}, view_summary={}))
@@ -2067,7 +2067,7 @@ def test_session_teardown_ends_a_start_process_still_waiting_for_its_guard(monke
     from src.execution import process_isolation
 
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
-    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda *_tool: posture)
     status_read, status_write = os.pipe()
     closed = []
 
@@ -2129,7 +2129,7 @@ def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monk
     status_read, status_write = os.pipe()
     children = []
 
-    def fork(argv, *, network, **kwargs):
+    def fork(argv, *, network, seatbelt_token=None, **kwargs):
         assert network is None  # this stand-in sandbox names no agent network
         child = spawned.popen(argv, **kwargs)
         children.append(child)
@@ -2159,7 +2159,7 @@ def _unforked_launch_stand_ins(monkeypatch, spawned, *, prepare_gate=None, on_fo
     from src.execution import process_isolation
 
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
-    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda *_tool: posture)
     status_read, status_write = os.pipe()
     closed = []
 

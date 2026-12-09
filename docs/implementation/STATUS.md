@@ -133,7 +133,7 @@ shutdown does it before the workspace owner lease is released, and no
 command inherits a backend descriptor. The `seraph.sandbox.v1` seam check
 stays the last step before the child exists.
 
-Hosts without the sandbox, including macOS and Windows
+Hosts without the sandbox, including Windows
 (`platform_unsupported`) and any container (`container_unsupported`; the
 remedy is to run Seraph on the host), are **blocked**: these tools return
 `process_isolation_unavailable:<reason>` before any approval, and there is no
@@ -164,9 +164,28 @@ Proof and limits:
   and the frontend dev-server ports but cannot detect another proxy an
   operator runs in front of it, so Settings says not to add one;
 - agent commands inside containers
-  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
-  Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
-  are follow-up work.
+  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are
+  follow-up work.
+
+**macOS agent commands: Partial
+([#1129](https://github.com/seraph-quest/seraph/issues/1129)).** `run_command`
+runs under a Seatbelt (`sandbox-exec`) profile behind the same posture
+contract: the same DENIED, READ_ONLY and read-only-level rules with the same
+errors, host files outside the workspace and runtime unreadable (`ENOENT`;
+any host path can still be tested for existence),
+no process listing or reading other processes' arguments, no IP network at
+all (every bind and connect `EPERM`; Unix sockets in the workspace or worker
+folder only), and teardown that finds double-forked `setsid` children by a
+per-launch sandbox token and freezes every member before killing them all.
+`start_process` is refused with
+`process_isolation_unavailable:macos_listeners_not_supported`: Seatbelt
+cannot keep a listener on loopback only. Still missing: a backend-owned
+127.0.0.1 forwarder to Unix sockets in the worker folder, which would let
+macOS run background servers (the second #1129 change). Verified on one Mac
+(macOS 26, Apple silicon); CI runs Linux only, so these tests skip there.
+Known limits: no memory limit, top-level files matched by path rather than
+inode, top-level names of `/` visible, and `sandbox-exec` is deprecated by
+Apple.
 
 Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
 is **Shipped** for the mechanics below; no real install or
@@ -203,8 +222,8 @@ its running agent command ends with it and
 that `restore` can then take the workspace. Not tried: a real `host build` from
 an empty checkout, a real HTTPS ingress, the systemd unit running under systemd
 (`systemd-analyze verify` accepts it), and an agent command started by a live
-model turn on such an install. macOS native production blocks agent commands
-until #1129; a launchd file and a remote ingress are not provided.
+model turn on such an install. On macOS `run_command` runs in the Seatbelt
+sandbox and `start_process` is refused (#1129); a launchd file and a remote ingress are not provided.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50

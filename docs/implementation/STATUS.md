@@ -1984,6 +1984,14 @@ output stay in that fold until a later #1280 slice. Evidence is component
 tests covering every old id and a mocked-API browser check of the Native and
 MCP deep links; the only backend changes are user-facing path strings. See the
 [app guide](./12-current-app-guide.md#settings-tabs-1280).
+#1280 PR 4 gives every Accounts panel (Telegram, Calendar, Mail, GitHub,
+Forgejo, Moltbook, Desktop) one card: a plain status line, at most one button,
+and the earlier controls unchanged under a closed Details. No request, payload
+or consent changed, and no card button gives consent. Cards read the backend's
+own mode (a disabled or unclaimed Moltbook account, a revoked Forgejo session)
+rather than only whether a row exists, and a deep link to a card opens its
+Details. Evidence is component tests per card state and a
+mocked-API browser check at 1440, 1024 and 390 px, in dark and light.
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 
@@ -2174,7 +2182,7 @@ expiry. Scheduled jobs that may call the text route stay ON by default with
 per-job toggles and call estimates; a disabled job makes no model call and
 reports `disabled_by_operator`. Chat distinguishes a mid-turn agent block
 (earlier calls reached the provider) from a preflight block. The former $0.50
-request bound and its overrun latch were removed by ADR-037 (#1284). Settings → Accounts → Telegram pairs and grants transit
+request bound and its overrun latch were removed by ADR-037 (#1284). Settings → Accounts → Telegram → Details pairs and grants transit
 consent over the existing API. Offline tests intercept all inference; a real
 OpenRouter session remains externally unverified. See the
 [current app guide](./12-current-app-guide.md#daily-use-readiness-1068).

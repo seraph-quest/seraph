@@ -3,6 +3,7 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import type { GoalInfo } from "../../types";
 import { MoltbookWriteControls } from "./MoltbookWriteControls";
+import { AccountCard, markMaybeStale, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 import { clearMoltbookPending, moltbookRequest, moltbookStorageKey, readMoltbookPending,
   submitMoltbook, originalExecution, pendingApplied, equalMoltbookBody, readMoltbookLastJob, type MoltbookConnection, type MoltbookJob, type MoltbookPending } from "../../lib/moltbook";
 
@@ -11,6 +12,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
 }) {
   const generation = useRef(0);
   const controller = useRef<AbortController | null>(null);
+  const details = useCardDetails();
   const [connection, setConnection] = useState<MoltbookConnection | null>(null);
   const [keys, setKeys] = useState<string[]>([]);
   const [vaultKey, setVaultKey] = useState("");
@@ -26,6 +28,9 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   const [output, setOutput] = useState("");
   const [pending, setPending] = useState<MoltbookPending | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  // The whole first read (connection, Vault keys, Goals) finished for this login.
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const storageKey = ownerPrincipalId && ownerSessionId ? moltbookStorageKey(ownerPrincipalId, ownerSessionId) : null;
   const selectedGoal = goals.find(value => value.id === goalId);
@@ -39,7 +44,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   useEffect(() => {
     const current = ++generation.current;
     controller.current?.abort(); controller.current = null;
-    setBusy(false); setError(null); setConnection(null); setPending(null); setJob(null); setOutput("");
+    setLoaded(false); setBusy(false); setError(null); setConnection(null); setPending(null); setJob(null); setOutput("");
     setAcknowledged(false); setAllowWrites(false); setGoals([]); setKeys([]); setVaultKey(""); setGoalId("");
     if (!storageKey) return;
     try { setPending(readMoltbookPending(storageKey)); } catch (failure) { setError(String(failure)); return; }
@@ -54,12 +59,12 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       const visit = (entry: GoalInfo) => { flat.push(entry); entry.children?.forEach(visit); };
       tree.forEach(visit);
       if (current !== generation.current) return;
-      setConnection(value); setKeys(keyData.map(item => item.key)); setGoals(flat.filter(item => item.status === "active"));
+      setLoaded(true); setConnection(value); setKeys(keyData.map(item => item.key)); setGoals(flat.filter(item => item.status === "active"));
       setGoalId(value.consent?.goal_id ?? "");
     }).catch(failure => { if (current === generation.current) setError(String(failure)); })
       .finally(() => window.clearTimeout(timer));
     return () => { ++generation.current; abort.abort(); window.clearTimeout(timer); };
-  }, [storageKey]);
+  }, [storageKey, reload]);
 
   async function act(request?: MoltbookPending) {
     if (!storageKey || busy) return;
@@ -153,11 +158,21 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       goal_id: selectedGoal.id, goal_revision: selectedGoal.revision, expected_revision: connection.revision,
     } });
   }
-  return <section aria-label="Moltbook connection" className="space-y-3 px-1">
+  // While the first read runs, the Details refresh and retry wait, so the card can't flash "can't read".
+  const firstReadSettled = loaded || !!error;
+  const card = moltbookCard(storageKey, connection, error, !!pending && !busy, loaded);
+  const cardAction = card.kind === "unreadable"
+    // Re-run the whole first load: keys and Goals failing also leave the card unreadable.
+    ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => setReload((count) => count + 1)}>Try again</button>
+    : details.open || !card.action ? null
+      : <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.kind === "unconfirmed" ? "moltbook-retry" : "moltbook-vault-key")}>{card.action}</button>;
+
+  return <AccountCard label="Moltbook" status={card.status} tone={card.tone} detail={card.detail} action={cardAction} details={details}>
+  <section aria-label="Moltbook connection" className="space-y-3 px-1">
     <p>Moltbook is optional. Imported credentials grant no read or write consent. Account claim remains a manual human action.</p>
     <p role="status">{connection ? `${connection.mode.replace(/_/g, " ")} · ${connection.account_name || "Account not yet inspected"}` : "Loading local metadata"}</p>
-    <button disabled={busy || !storageKey} onClick={() => void refresh()}>Refresh local metadata and original job</button>
-    <label className="block">Private Vault credential <select aria-label="Moltbook Vault credential" value={vaultKey} onChange={event => setVaultKey(event.target.value)}>
+    <button disabled={busy || !storageKey || !firstReadSettled} onClick={() => void refresh()}>Refresh local metadata and original job</button>
+    <label className="block">Private Vault credential <select id="moltbook-vault-key" aria-label="Moltbook Vault credential" value={vaultKey} onChange={event => setVaultKey(event.target.value)}>
       <option value="">Choose an owner Vault entry</option>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
     <button disabled={busy || !!pending || !vaultKey || !!connection?.active_job_id} onClick={() => void act({ method: "PUT", path: "/connection",
       body: { vault_key: vaultKey, request_key: crypto.randomUUID(), expected_revision: connection?.revision ?? null } })}>Import selected credential</button>
@@ -197,9 +212,38 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
       <p>Response loss is Unknown; no Home replay, refresh or deadline renewal. Logout/revoke removes usable session authority. Original job inspection stays read-only; no_learning.</p>
     </section>
     <MoltbookWriteControls key={storageKey} connection={connection} goal={selectedGoal} job={job} busy={busy || !!pending} act={act} />
-    {pending && <div role="status"><p>An exact original request remains retained for this login. Inspect its outcome before continuing.</p><button disabled={busy} onClick={() => void act()}>Retry exact retained request</button></div>}
+    {pending && <div role="status"><p>An exact original request remains retained for this login. Inspect its outcome before continuing.</p><button id="moltbook-retry" disabled={busy || !firstReadSettled} onClick={() => void act()}>Retry exact retained request</button></div>}
     {output && <pre aria-label="Moltbook literal private output" className="whitespace-pre-wrap">{output}</pre>}
     {error && <p role="alert">{error}</p>}
     <p>No model call, heartbeat, voting, follow, private message, export, or learning is performed.</p>
-  </section>;
+  </section>
+  </AccountCard>;
+}
+
+type MoltbookCard = { kind: "signed-out" | "unconfirmed" | "unreadable" | "checking" | "off" | "set-up"; status: string; tone: SettingsTone; detail?: string; action?: string };
+
+/** The card's plain status, from the same connection read the controls use. */
+export function moltbookCard(storageKey: string | null, connection: MoltbookConnection | null, error: string | null, unconfirmed: boolean, loaded = true): MoltbookCard {
+  if (!storageKey) return { kind: "signed-out", status: "Sign in to set up Moltbook.", tone: "off" };
+  // Without the whole first read the controls can't act, a retained retry included:
+  // Try again comes first. A connection without it came from the Details refresh alone.
+  if ((!connection && error) || (!loaded && (error || connection))) return { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad", detail: unconfirmed ? "A request isn't confirmed yet. Try again, then check it under Details." : undefined };
+  if (unconfirmed) return { kind: "unconfirmed", status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review" };
+  if (!connection) return { kind: "checking", status: "Checking Moltbook…", tone: "off" };
+  const card = moltbookConnectionCard(connection);
+  return error ? markMaybeStale(card) : card;
+}
+
+function moltbookConnectionCard(connection: MoltbookConnection): MoltbookCard {
+  if (!connection.configured) return { kind: "off", status: "Off (optional).", tone: "off", action: "Set up" };
+  // The backend keeps the account name after a disable, so mode decides.
+  if (connection.mode === "disabled") return { kind: "off", status: "Off.", tone: "off", detail: "Moltbook was turned off. Set it up again to use it.", action: "Set up" };
+  // Every import starts as pending_claim with no account name; only a check reads the real claim.
+  if (connection.mode === "pending_claim" && connection.account_name) return { kind: "set-up", status: `Set up as ${connection.account_name}, but the account isn't claimed yet.`, tone: "warn", detail: "Posting waits until the account is claimed on Moltbook." };
+  return {
+    kind: "set-up",
+    status: connection.account_name ? `Set up as ${connection.account_name}.` : "Set up. Account not checked yet.",
+    tone: connection.account_name ? "good" : "warn",
+    detail: "Each read and post asks for your OK.",
+  };
 }

@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
@@ -216,7 +217,37 @@ function activeConsent(consent: MailConsentMetadata | null): boolean {
   return Boolean(consent && consent.state === "active" && consent.source_read_allowed && Date.parse(consent.expires_at) > Date.now());
 }
 
+type MailCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "signed-out" | "none"; status: string; tone: SettingsTone; detail?: string };
+
+const MAIL_STATE_WORDS: Record<string, string> = {
+  preparing: "is still being set up",
+  expired: "has expired",
+  blocked: "is blocked",
+  blocked_cleanup: "is blocked until stored results are cleaned up",
+};
+
+/** The card's plain status, from the same connection list the controls use. */
+export function mailCard(connections: MailConnectionMetadata[], loading: boolean, connectionError: string | null, setupUnconfirmed: boolean, signedOut = false): MailCard {
+  if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "The last save needs a check. Open Details to check it." };
+  if (connectionError && connections.length === 0) return { kind: "unreadable", status: "Seraph can't read the Gmail connection.", tone: "bad" };
+  if (loading && connections.length === 0) return { kind: "checking", status: "Checking Gmail…", tone: "off" };
+  const active = connections.filter((connection) => connection.state === "active");
+  // A later read failed: show the last state seen, marked as such.
+  const stale = connectionError ? "Seraph can't refresh this right now. This is the last state it saw." : undefined;
+  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: stale ? "warn" : "good", detail: stale };
+  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: stale ? "warn" : "good", detail: stale };
+  const stuck = connections.find((connection) => connection.state !== "revoked");
+  if (stuck) {
+    const words = `${stuck.label} ${MAIL_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.`;
+    return { kind: "attention", status: "Gmail needs attention.", tone: "warn", detail: stale ? `${words} ${stale}` : words };
+  }
+  if (signedOut) return { kind: "signed-out", status: "Sign in to connect Gmail.", tone: "off" };
+  // Only revoked connections were seen last: still say the line may be old.
+  return stale ? { kind: "none", status: "Not connected.", tone: "warn", detail: stale } : { kind: "none", status: "Not connected.", tone: "off" };
+}
+
 export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailConnectionPanelProps) {
+  const details = useCardDetails();
   const ownerScope = ownerPrincipalId && ownerSessionId ? `${ownerPrincipalId}\u0000${ownerSessionId}` : null;
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
@@ -226,7 +257,8 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const [connections, setConnections] = useState<MailConnectionMetadata[]>([]);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [metadataStale, setMetadataStale] = useState(false);
-  const [loading, setLoading] = useState(false);
+  // Signed in, the first read starts on mount: say Checking rather than "Not connected" until it answers.
+  const [loading, setLoading] = useState(Boolean(ownerScope));
   const [submitting, setSubmitting] = useState(false);
   const [label, setLabel] = useState("");
   const [clientId, setClientId] = useState("");
@@ -390,6 +422,8 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
     if (!ownerScope) {
       generationRef.current += 1;
       requestControllerRef.current?.abort();
+      // The aborted read can no longer clear this; without it the card would stay on Checking.
+      setLoading(false);
       setConnections([]);
       setSelectedConnectionId("");
       setLabels({});
@@ -897,7 +931,19 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
     setScanError(null);
   };
 
+  // A save in flight is not "unconfirmed" yet.
+  const card = mailCard(connections, loading, connectionError, Boolean(pendingSetup) && !submitting, !ownerScope);
+  const reveal = (text: string, focusId: string) => details.open ? null
+    : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{text}</button>;
+  const cardAction = card.kind === "unreadable"
+    ? <button type="button" className={settingsActionClass} onClick={() => void loadMetadata()} disabled={loading}>Try again</button>
+    : card.kind === "none" ? reveal("Connect Gmail", "mail-connection-label")
+      : card.kind === "unconfirmed" ? reveal("Review setup", "mail-setup-submit")
+        : card.kind === "attention" ? reveal("Review", "mail-saved-connections")
+          : null;
+
   return (
+    <AccountCard label="Mail" status={card.status} tone={card.tone} detail={card.detail} action={cardAction} details={details}>
     <section className="px-1" aria-label="Mail connection and private source controls">
       <MailReplyProfiles ownerPrincipalId={ownerPrincipalId} ownerSessionId={ownerSessionId} goals={goals} />
       <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">Gmail read-only Mail</div>
@@ -906,19 +952,19 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
       <div className="rounded border border-retro-text/10 p-2 mb-3">
         <div className="text-[9px] uppercase tracking-wider text-retro-text/50 mb-2">Import connection</div>
         <form className="grid gap-2 sm:grid-cols-2" onSubmit={(event) => void submitConnection(event)}>
-          <label className="text-[10px]">Label<input className="cockpit-input mt-1 w-full" maxLength={200} value={label} onChange={(event) => setLabel(event.currentTarget.value)} autoComplete="off" /></label>
+          <label className="text-[10px]">Label<input id="mail-connection-label" className="cockpit-input mt-1 w-full" maxLength={200} value={label} onChange={(event) => setLabel(event.currentTarget.value)} autoComplete="off" /></label>
           <label className="text-[10px]">Client ID<input className="cockpit-input mt-1 w-full" maxLength={4096} value={clientId} onChange={(event) => setClientId(event.currentTarget.value)} autoComplete="off" disabled={Boolean(pendingSetup)} /></label>
           <label className="text-[10px]">Client secret (optional)<input className="cockpit-input mt-1 w-full" type="password" maxLength={4096} value={clientSecret} onChange={(event) => setClientSecret(event.currentTarget.value)} autoComplete="new-password" disabled={Boolean(pendingSetup)} /></label>
           <label className="text-[10px]">Refresh token<input className="cockpit-input mt-1 w-full" type="password" maxLength={8192} required={!pendingSetup} value={refreshToken} onChange={(event) => setRefreshToken(event.currentTarget.value)} autoComplete="new-password" disabled={Boolean(pendingSetup)} /></label>
           <div className="sm:col-span-2 text-[9px] text-retro-text/45">Declared scope: <code>{GMAIL_SCOPE}</code></div>
           {pendingSetup && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="status">Setup key <span className="font-mono">{pendingSetup.idempotencyKey}</span> has no confirmed outcome. Refresh metadata to reconcile it; credentials were cleared.</div>}
           {formError && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="alert">{formError}</div>}
-          <div className="sm:col-span-2 flex flex-wrap gap-2"><button type={pendingSetup ? "button" : "submit"} className="cockpit-feedback-button" onClick={pendingSetup ? () => void reconcileSetup() : undefined} disabled={submitting || !ownerScope}>{submitting ? "Saving…" : pendingSetup ? "Reconcile with metadata" : "Save connection"}</button><button type="button" className="cockpit-feedback-button" onClick={() => void loadMetadata()} disabled={loading}>{loading ? "Refreshing…" : "Refresh metadata"}</button></div>
+          <div className="sm:col-span-2 flex flex-wrap gap-2"><button id="mail-setup-submit" type={pendingSetup ? "button" : "submit"} className="cockpit-feedback-button" onClick={pendingSetup ? () => void reconcileSetup() : undefined} disabled={submitting || !ownerScope}>{submitting ? "Saving…" : pendingSetup ? "Reconcile with metadata" : "Save connection"}</button><button type="button" className="cockpit-feedback-button" onClick={() => void loadMetadata()} disabled={loading}>{loading ? "Refreshing…" : "Refresh metadata"}</button></div>
         </form>
       </div>
 
       {connectionError && <div className="mb-2 rounded border border-amber-500/40 p-2 text-[10px]" role="alert">{connectionError}{metadataStale ? " Last confirmed values remain available." : ""}<button type="button" className="ml-2 underline" onClick={() => void loadMetadata()}>Retry</button></div>}
-      <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">Saved connections</div>
+      <div id="mail-saved-connections" tabIndex={-1} className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">Saved connections</div>
       {connections.length === 0 ? <div className="cockpit-empty">{loading ? "Loading Mail metadata…" : "No Gmail read-only connection is configured."}</div> : <div className="grid gap-2">{connections.map((connection) => {
         const selected = connection.connection_id === selectedConnectionId;
         const busy = connectionBusy === connection.connection_id;
@@ -998,5 +1044,6 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
         </form>
       </>}
     </section>
+    </AccountCard>
   );
 }

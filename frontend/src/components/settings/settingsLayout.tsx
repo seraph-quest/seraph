@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useRef, useState } from "react";
+import type { ReactNode, Ref, RefObject } from "react";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
 
 /**
@@ -13,7 +13,8 @@ const DOT: Record<SettingsTone, string> = {
   good: "bg-green-400",
   warn: "bg-yellow-400",
   bad: "bg-red-400",
-  off: "bg-retro-text/30",
+  // A hollow ring in the text colour, so "off" stays visible in the light theme too.
+  off: "border border-current opacity-60",
 };
 
 export const settingsActionClass =
@@ -35,7 +36,7 @@ export function SettingsRow({
     <section aria-label={label} className="flex flex-col gap-2 border border-retro-text/15 px-3 py-2">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2">
-          <span aria-hidden="true" className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
+          <span aria-hidden="true" data-tone={tone} className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="text-[10px] uppercase tracking-wider text-retro-text/60">{label}</div>
             <div role="status" className="text-[11px] text-retro-text">{status}</div>
@@ -83,5 +84,137 @@ export function SettingsFold({
       </summary>
       {opened && <div className="mt-2 flex flex-col gap-2">{children}</div>}
     </details>
+  );
+}
+
+/**
+ * A closed "Details" fold inside an Accounts card (#1280 PR 4). Its content
+ * stays mounted, because the card's status line is computed from the same
+ * reads; it is only folded away until the operator (or the card's primary
+ * button) opens it.
+ */
+export function SettingsDetails({ open, onToggle, label, summaryRef, children }: {
+  open: boolean;
+  summaryRef?: Ref<HTMLElement>;
+  onToggle: (open: boolean) => void;
+  /** Accessible name, so seven "Details" in one tab stay distinguishable. */
+  label?: string;
+  children: ReactNode;
+}) {
+  return (
+    <details
+      open={open}
+      className="text-[10px]"
+      // The browser can open it on its own (find in page); keep the state in step.
+      onToggle={(event) => { if (event.currentTarget.open !== open) onToggle(event.currentTarget.open); }}
+    >
+      <summary
+        ref={summaryRef}
+        className="cursor-pointer text-retro-text/70"
+        aria-label={label}
+        onClick={(event) => {
+          event.preventDefault();
+          onToggle(!open);
+        }}
+      >
+        Details
+      </summary>
+      <div className="mt-2 flex flex-col gap-3">{children}</div>
+    </details>
+  );
+}
+
+/**
+ * Set by a Settings group while a deep link is bringing it into view: the
+ * link's request number, so a repeated link opens the card again. A card in
+ * that group opens its Details, the way SettingsFold opens for openAnchor.
+ */
+export const SettingsDeepLinkContext = createContext<number | null>(null);
+
+/** The current deep-link target, shared with the groups that may match it. */
+export const SettingsAnchorTargetContext = createContext<{ count: number; elementId: string } | null>(null);
+
+/**
+ * A card whose last read or action failed keeps its last-known line but must not
+ * look current: it turns amber and says so (#1280 PR 4).
+ */
+export const CARD_MAYBE_STALE = "Something didn't go through, so this may be out of date. The reason is under Details.";
+
+export function markMaybeStale<T extends { tone: SettingsTone; detail?: string }>(card: T): T {
+  return { ...card, tone: card.tone === "bad" ? "bad" : "warn", detail: CARD_MAYBE_STALE };
+}
+
+/** Open state of a card's Details, plus a way to open it and focus a field in it. */
+export interface CardDetails {
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  /** Open Details and move focus to the element with this DOM id. */
+  reveal: (focusId?: string) => void;
+  /** The Details toggle; focus falls back to it when the target can't take focus. */
+  summaryRef: RefObject<HTMLElement | null>;
+}
+
+export function useCardDetails(): CardDetails {
+  const [open, setOpen] = useState(false);
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const deepLink = useContext(SettingsDeepLinkContext);
+  useEffect(() => {
+    if (deepLink !== null) setOpen(true);
+  }, [deepLink]);
+  useEffect(() => {
+    if (!open || !focusId) return;
+    const target = document.getElementById(focusId);
+    target?.focus();
+    // A disabled or missing target would drop focus to the page; keep it on the card.
+    if (!target || document.activeElement !== target) summaryRef.current?.focus();
+    setFocusId(null);
+  }, [open, focusId]);
+  const reveal = useCallback((id?: string) => {
+    setOpen(true);
+    if (id) setFocusId(id);
+  }, []);
+  return { open, setOpen, reveal, summaryRef };
+}
+
+/**
+ * Button words several cards share get the card's name, so a screen reader's
+ * button list says which card each one acts on ("Set up Forgejo"). The visible
+ * words stay first in the name.
+ */
+const SHARED_CARD_BUTTONS: Record<string, (label: string) => string> = {
+  "Try again": (label) => `Try again for ${label}`,
+  "Set up": (label) => `Set up ${label}`,
+  "Review": (label) => `Review ${label}`,
+  "Review setup": (label) => `Review setup for ${label}`,
+};
+
+function namedAction(action: ReactNode, label: string): ReactNode {
+  if (!isValidElement<{ children?: unknown; "aria-label"?: string }>(action)) return action;
+  const text = action.props.children;
+  const name = typeof text === "string" ? SHARED_CARD_BUTTONS[text] : undefined;
+  if (!name || action.props["aria-label"]) return action;
+  return cloneElement(action, { "aria-label": name(label) });
+}
+
+/**
+ * One Accounts card (#1280 PR 4, design section 3): the service name, one plain
+ * status line, at most one button, and everything else under a closed Details.
+ */
+export function AccountCard({
+  label, status, tone, detail, action, details, children,
+}: {
+  label: string;
+  status: string;
+  tone: SettingsTone;
+  detail?: ReactNode;
+  action?: ReactNode;
+  details: CardDetails;
+  children: ReactNode;
+}) {
+  return (
+    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={namedAction(action, label)}>
+      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef}>{children}</SettingsDetails>
+    </SettingsRow>
   );
 }

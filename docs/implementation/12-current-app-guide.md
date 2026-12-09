@@ -4069,17 +4069,52 @@ above each panel it absorbed, except where the panel already shows that name
 | --- | --- |
 | **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
 | **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
-| **Accounts** | Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook, Native |
+| **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
 | **Extensions** | Skills, Discover, MCP |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+Each Accounts card (#1280 PR 4, `AccountCard` in
+`frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
+one plain status line and at most one button; everything else sits under a
+closed **Details**, which holds the panel's earlier controls unchanged. The
+status comes from the same read the controls use, and the first state that
+applies wins:
+
+| Card | States, in order (button in bold) |
+| --- | --- |
+| Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, which opens Details on **Grant transit consent**) · Paired and allowed, but delivery not live yet · Paired, notices on (only when live delivery exists). While paired, a problem Telegram reported turns the card amber |
+| Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Sign in to connect (no button) · Not connected (**Connect calendar**). When a later read fails, a connected card turns amber and says it shows the last state seen |
+| Mail | The same states for Gmail, with **Connect Gmail**, including the sign-in and last-state-seen lines |
+| GitHub | Checking · can't read (**Try again**) · Needs your OK, no repository chosen (**Choose repository**) · Needs a credential (**Choose credential**) · Allowed for owner/repository · Needs your OK for owner/repository, or again after a new login (**Give your OK**) |
+| Forgejo | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, since the retry under Details needs that read) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · disconnected, set it up again (**Set up**) · Set up, but Forgejo isn't available to verify the account (**Review**) · Set up, account not verified (**Verify account**, which opens on the reading OK, or on the Goal the session job needs once reading is allowed) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
+| Moltbook | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, and stays until that whole read succeeds) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · Off after being turned off (**Set up**) · Set up, account not checked yet (amber; every new import starts here) · Set up as account, not claimed yet (amber) · Set up as account |
+| Desktop | Checking · can't read · live (**Send test notification**; the copy under Details shows only while the link is down) · turned off · needs a permission · running, waiting for a window · not running. The second line counts waiting desktop notifications, and says when a later read failed and the line is the last state seen (that wins over a test result). When the app is off on purpose it points to how to turn it on |
+
+A button whose only job is to open Details (Pair Telegram, Connect calendar,
+Connect Gmail, Choose repository, Give your OK, Set up, Verify account, Review)
+opens it on the first field to fill in, or on the control to check, and then
+steps aside. No card button saves anything or gives consent: consent is given
+only under Details, next to its explanation. **Try again** re-reads, and
+**Send test notification** is the panel's existing test. A save still in flight
+is not shown as unconfirmed. When a later read or action fails, GitHub, Forgejo and Moltbook keep
+their last line but turn amber and say it may be out of date. Calendar reschedule profiles sit under the Calendar card's
+Details, GitHub activity under GitHub's, and selected-text pairing under
+Desktop's. If the field to focus is disabled, focus stays on the card's
+Details control. Button words several cards share carry the card's name for
+screen readers ("Set up Forgejo", "Try again for Telegram", "Review Calendar").
+A card says Checking until its first read answers; Moltbook's Details refresh
+and retry wait for that read. After a desktop test notification the card shows
+the result beside the current waiting count. A Settings deep link to an
+Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
+Desktop**) opens that card's Details.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
-and scrolls that panel into view, for example `native` opens Accounts at
-Native, `policies` opens General at Policies, `audit` opens Diagnostics, and
+and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
+its Details open, `policies` opens General at Policies, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
 background inference. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
@@ -4773,7 +4808,7 @@ those omissions never become a superiority claim.
 The bounded #920 profile adds **Send neutral Telegram notice** in the current
 task's inspector, available with the installed reviewed program revision.
 Pair the operator/chat and grant Telegram transit consent in
-**Settings → Accounts → Telegram** first (numeric user and chat IDs, write-only bot token,
+**Settings → Accounts → Telegram → Details** first (numeric user and chat IDs, write-only bot token,
 grant/revoke transit consent, unpair over the existing `/api/telegram` API). Explicit status review sends enum metadata; exact denial and cancellation
 use current canonical authority. Sensitive approval and recovery remain in the
 cockpit. Unknown delivery requires visible outbox recovery or an explicit fresh
@@ -6816,7 +6851,7 @@ physical erasure is not claimed.
 ### Exact Gmail reply send
 
 **Partial:** The [ADR-016](./decisions/016-exact-gmail-reply-send.md) operator
-path imports two separate grants in Settings → Accounts → Mail: readonly + identity and
+path imports two separate grants in Settings → Accounts → Mail → Details: readonly + identity and
 send + identity. Importing credentials grants no provider contact. Choose a
 current finite Goal and explicitly verify both grants against the same mailbox.
 Every refresh requires the exact observed scopes and the same stable identity;
@@ -7120,7 +7155,7 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   (full gh scope; Seraph only issues read GETs)." See the
   [ADR-011 addendum](./decisions/011-finite-github-connection-consent.md#addendum-local-gh-login-as-an-activity-read-source-1264).
 - **Turning it on.** Run `gh auth login` yourself, in your own terminal. Then
-  open Settings → Accounts → GitHub → **GitHub activity for reports** and press **Check
+  open Settings → Accounts → GitHub → Details → **GitHub activity for reports** and press **Check
   gh login**. Seraph runs `gh --version` and `GET /user` and shows the version,
   path and login; it stores nothing. Choose the repositories, tick the
   acknowledgement (optionally the model-analysis box) and press **Enable**. The
@@ -7486,7 +7521,7 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Needs you.** At the top of the navigation rail: pending approvals, from
   `/api/approvals/pending`, open the approvals pane. The shell reads one page of
   8, so a full page shows as **8+**. Queued native desktop
-  notifications open Settings → Accounts → Native. A link leads to Home for next steps,
+  notifications open Settings → Accounts → Desktop with its Details open, and the card says how many wait. A link leads to Home for next steps,
   Inbox decisions and blocked work. If approvals have not loaded, the rail says
   so ("Approvals not confirmed · check again") instead of showing zero.
 - **Narrow windows (#1368).** At 768 px and below the dock sits above the
@@ -8147,7 +8182,7 @@ macOS host readiness, and no measured-quality or learning claim is made.
 
 ### Optional Moltbook adapter profile
 
-The bounded `work.moltbook.v1` adapter uses **Settings → Accounts → Moltbook** and
+The bounded `work.moltbook.v1` adapter uses **Settings → Accounts → Moltbook → Details** and
 existing owner Vault, Goal, approval and durable-job records. Linux and macOS
 core operation does not depend on Moltbook. Selecting a Vault credential is
 local configuration with no Goal or remote-use permission implied. Account
@@ -8258,7 +8293,7 @@ usefulness claim.
 [ADR-029](./decisions/029-profiled-browser-interactions.md) adds two reviewed
 form profiles on the same fixed Forgejo connection: `forgejo.issue-create.v1`
 (new issue in an owned repository) and `forgejo.issue-comment.v1` (comment on an
-existing ordinary issue). In Settings → Accounts → Forgejo, after the backend session job,
+existing ordinary issue). In Settings → Accounts → Forgejo → Details, after the backend session job,
 explicitly activate the profiles you want (activation contacts no provider and
 grants no POST). Prepare a form with its literal title/body: Seraph reads the
 exact form with scripts disabled and shows a protected literal preview. A
@@ -8276,4 +8311,4 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
-In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+In Settings → Accounts → Forgejo → Details, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.

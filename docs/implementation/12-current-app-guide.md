@@ -4131,11 +4131,13 @@ replacing unreadable job choices all stay under Details. When a read fails
 after an earlier one succeeded, an Automation card keeps its last line, turns
 amber, says it shows the last state seen and offers **Try again**; Screenshot
 folder and Reports do the same when a later read reaches only the
-screen-analysis fallback; while it shows only that last state, the screenshot
-folder's Choose and Save wait and say why. When a switch, save or report action fails, a card
+screen-analysis fallback; while Seraph can't read the folder settings, the
+screenshot folder's Choose and Save wait and say why. When a switch, save or report action fails, a card
 turns amber and says it may be out of date; an Agent network entry the server
 refuses is not such a failure, since nothing changed, so it neither sets nor
-clears that mark: only a save that goes through clears it. Workflow on/off
+clears that mark: only a save that goes through, or a fresh read of the list
+(**Refresh list** under Details after a save with no clear answer, or
+**Try again**), clears it. Workflow on/off
 switches and the draft button are named like the Extensions ones below. A Settings deep link to an Automation card (for example
 `openSettingsSection("guardian")`) opens its Details.
 
@@ -4161,9 +4163,9 @@ card: its answer shows under Details for a few seconds, and the server's row
 and the card's "can't connect" line already say when a server fails. Each
 on/off switch is a screen-reader switch named for its item, with its on or off
 state read apart ("research, switch, on"), so its name never flips. Every
-install, update, test, token and draft button's name starts with the word it
-shows, then its item ("install for notes", "test for files", "setup for
-files", "key for files", "draft for brief"). The tab mounts only while it is shown, so the skills,
+install, update, test, token, remove and draft button's name starts with the
+word it shows, then its item ("install for notes", "test for files", "setup
+for files", "key for files", "remove for files", "draft for brief"). The tab mounts only while it is shown, so the skills,
 catalog and MCP reads (and the five-second MCP poll) start only then. A deep
 link to `skills`, `discover` or `mcp` opens that card's Details.
 

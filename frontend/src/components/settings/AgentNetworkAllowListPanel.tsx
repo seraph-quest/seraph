@@ -171,6 +171,8 @@ export function AgentNetworkAllowListPanel() {
       if (!mounted.current) return;
       setStatus(next);
       setLoadError(null);
+      // A fresh read is the current state, so an earlier unknown save no longer leaves it in doubt.
+      setSaveFailed(false);
     } catch (failure) {
       if (mounted.current) setLoadError(failure instanceof Error ? failure.message : "Settings are unavailable.");
     }
@@ -310,6 +312,9 @@ export function AgentNetworkAllowListPanel() {
         </div>
       )}
       {error && <div role="alert" className="mt-1 text-red-400">{error}</div>}
+      {saveFailed && !loadError && (
+        <button type="button" className="mt-1 underline text-retro-text/70" disabled={saving} onClick={() => void load()}>Refresh list</button>
+      )}
     </div>
     </AccountCard>
   );

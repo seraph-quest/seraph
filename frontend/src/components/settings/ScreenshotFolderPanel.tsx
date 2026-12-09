@@ -76,6 +76,9 @@ function folderCard(folder: FolderSource, lockedByEnv: boolean): ScreenshotFolde
   return { kind: "on", status, tone: "good", detail: path };
 }
 
+/** Shown while the folder settings can't be read, so Choose and Save wait. */
+export const SCREENSHOT_FOLDER_STALE_HINT = "Seraph can't read the folder settings right now. Try again before you change the folder.";
+
 /**
  * The screenshot folder (#1280 PR 3): moved from the old first tab to
  * Automation. The card shows one plain line and the folder path; the folder
@@ -83,9 +86,6 @@ function folderCard(folder: FolderSource, lockedByEnv: boolean): ScreenshotFolde
  * and scan buttons sit under Details. Saves go to
  * /api/settings/screen-analysis exactly as before.
  */
-/** Shown while the folder settings can't be read, so Choose and Save wait. */
-export const SCREENSHOT_FOLDER_STALE_HINT = "Seraph can't read the folder settings right now. Try again before you change the folder.";
-
 export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageState }) {
   const { settings, source, readFailed, saveFailed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis } = storage;
   const details = useCardDetails();
@@ -135,14 +135,14 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
   }, [screenshotFolderPath, screenshotFolderSource]);
 
   const saveScreenshotFolder = async () => {
-    if (screenshotFolderSource === null || screenshotFolderLockedByEnv) return;
+    if (screenshotFolderSource === null || screenshotFolderLockedByEnv || readFailed) return;
     setScreenshotFolderScanResult(null);
     setScreenshotFolderScanError(null);
     await updateScreenAnalysis({ screenshot_folder: screenshotFolderDraft.trim() });
   };
 
   const pickScreenshotFolder = async () => {
-    if (screenshotFolderSource === null || screenshotFolderLockedByEnv || screenshotFolderPicking) return;
+    if (screenshotFolderSource === null || screenshotFolderLockedByEnv || screenshotFolderPicking || readFailed) return;
     setScreenshotFolderPicking(true);
     setScreenshotFolderScanResult(null);
     setScreenshotFolderScanError(null);

@@ -631,9 +631,9 @@ function McpCardView({ read, refresh }: { read: Read<McpServer[]>; refresh: () =
                     onClick={() => void handleRemove(server.name)}
                     className="text-[9px] text-retro-text/30 hover:text-red-400 px-0.5"
                     title="Remove server"
-                    aria-label={`Remove ${server.name}`}
+                    aria-label={`remove for ${server.name}`}
                   >
-                    x
+                    remove
                   </button>
                 </div>
                 {configuring === server.name && (

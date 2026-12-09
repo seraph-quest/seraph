@@ -437,6 +437,27 @@ describe("Agent network card", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("a fresh read after a save with no clear answer clears the mark", async () => {
+    vi.stubGlobal("fetch", routes({ "/api/settings/agent-network-allowlist": allowList([TCP]) }, (_url, init) => (init.method === "PUT" ? down() : undefined)));
+    render(<AgentNetworkAllowListPanel />);
+    expect(await screen.findByText("1 local service allowed.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Refresh list" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Allow-list entry value"), { target: { value: "8004" } });
+    const add = screen.getByRole("button", { name: "Add" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    expect(await screen.findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
+    const refresh = screen.getByRole("button", { name: "Refresh list" });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    const before = writes().length;
+    fireEvent.click(refresh);
+    await waitFor(() => expect(screen.queryByText(CARD_MAYBE_STALE)).not.toBeInTheDocument());
+    expect(screen.getByText("1 local service allowed.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Refresh list" })).not.toBeInTheDocument();
+    // Refreshing only reads.
+    expect(writes().length).toBe(before);
+  });
+
   it("Try again reads again after a failed read, and sends nothing", async () => {
     vi.stubGlobal("fetch", routes({ "/api/settings/agent-network-allowlist": inTurn(down, () => ok(allowList([TCP]))) }));
     render(<AgentNetworkAllowListPanel />);
@@ -563,10 +584,11 @@ describe("Screenshot folder card", () => {
 
   it("holds Choose and Save while only the last folder seen is shown", async () => {
     let fullReads = 0;
+    let up = false;
     vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => {
       const url = String(input);
       if ((init?.method ?? "GET") !== "GET") return Promise.resolve(ok({ scanned: 0 }));
-      if (url.endsWith("/api/settings/artifact-storage") && fullReads++ === 0) return Promise.resolve(ok(storage({})));
+      if (url.endsWith("/api/settings/artifact-storage") && (fullReads++ === 0 || up)) return Promise.resolve(ok(storage({})));
       return Promise.reject(new Error("offline"));
     }));
     render(<ArtifactStorageScope>{(value) => <ScreenshotFolderPanel storage={value} />}</ArtifactStorageScope>);
@@ -582,6 +604,12 @@ describe("Screenshot folder card", () => {
     expect(choose).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(screen.getByText(SCREENSHOT_FOLDER_STALE_HINT)).toBeInTheDocument();
+    // Once a full read answers again, Choose comes back and the hint goes away.
+    up = true;
+    fireEvent.click(screen.getByRole("button", { name: "Try again for Screenshot folder" }));
+    await waitFor(() => expect(choose).toBeEnabled());
+    expect(screen.queryByText(SCREENSHOT_FOLDER_STALE_HINT)).not.toBeInTheDocument();
+    expect(screen.queryByText(CARD_LAST_SEEN)).not.toBeInTheDocument();
   });
 
   it("Try again reads again after a failed read, and sends nothing", async () => {

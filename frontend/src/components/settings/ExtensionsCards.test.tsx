@@ -304,7 +304,7 @@ describe("MCP servers card", () => {
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
     const details = detailsOf("MCP servers");
     expect(details.contains(within(card("MCP servers")).getByRole("switch", { name: "files" }))).toBe(false);
-    for (const name of ["test for files", "key for files", "Remove files"]) {
+    for (const name of ["test for files", "key for files", "remove for files"]) {
       expect(details).toContainElement(within(card("MCP servers")).getByRole("button", { name }));
     }
     const url = within(card("MCP servers")).getByText(/host\.docker\.internal/);
@@ -347,7 +347,7 @@ describe("MCP servers card", () => {
     vi.stubGlobal("fetch", routes({ ...empty, "/api/mcp/servers": { servers: [server("files")] } }, (_url, init) => (init.method === "DELETE" ? down() : undefined)));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Remove files" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "remove for files" }));
     expect(await within(card("MCP servers")).findByText(CARD_MAYBE_STALE)).toBeInTheDocument();
     expect(within(card("MCP servers")).getByText("Couldn't remove files.")).toBeInTheDocument();
   });
@@ -359,7 +359,7 @@ describe("MCP servers card", () => {
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();
-    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "Remove files" }));
+    fireEvent.click(within(card("MCP servers")).getByRole("button", { name: "remove for files" }));
     expect(await within(card("MCP servers")).findByText("Couldn't remove files.")).toBeInTheDocument();
     expect(within(card("MCP servers")).getByText(CARD_MAYBE_STALE)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Server name"), { target: { value: "notes" } });

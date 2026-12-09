@@ -64,6 +64,8 @@ describe("SourceWatchPanel", () => {
     const before = `Ship the report, watching notes/plan.md: next run ${format("2026-12-09T11:00:00Z")}.`;
     const after = `Ship the report, watching notes/plan.md: next run ${format("2026-12-09T12:00:00Z")}.`;
     render(<SourceWatchPanel />);
+    // findByText still works with setInterval faked: it re-checks on DOM changes
+    // through its MutationObserver, and its own timeout uses the real setTimeout.
     expect(await screen.findByText(before)).toBeInTheDocument();
     act(() => { vi.advanceTimersByTime(60_000); });
     expect(screen.getByText(after)).toBeInTheDocument();

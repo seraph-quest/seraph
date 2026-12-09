@@ -34,11 +34,15 @@ def client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTransport 
 async_client_with_transport = client_with_transport
 
 
-def forbidden_async_client(message: str) -> type[httpx.AsyncClient]:
-    """``httpx.AsyncClient`` that fails the test as soon as anything builds a client."""
+def forbidden_async_client(message: str, *, outcome: bool = False) -> type[httpx.AsyncClient]:
+    """``httpx.AsyncClient`` that fails the test as soon as anything builds a client: with ``AssertionError``,
+    or with ``pytest.fail`` when ``outcome`` (which no ``except Exception`` in the code under test can catch)."""
 
     class ForbiddenAsyncClient(httpx.AsyncClient):
         def __init__(self, *args, **kwargs):
+            if outcome:
+                import pytest
+                pytest.fail(message)
             raise AssertionError(message)
 
     return ForbiddenAsyncClient

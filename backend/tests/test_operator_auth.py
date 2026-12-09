@@ -36,6 +36,7 @@ from src.llm_runtime import _governed_openai_chat_completion
 from src.api.auth import _reset_login_throttle_for_tests, _login_source
 from src.api.auth import LoginRequest, login, refresh
 from src.api.model_fabric_settings import _is_local_request
+from tests.support.http_clients import forbidden_async_client
 
 
 def _request(peer: str = "127.0.0.1", headers: list[tuple[bytes, bytes]] | None = None) -> Request:
@@ -1020,7 +1021,7 @@ async def test_authenticated_operator_can_read_runtime_and_settings_without_prov
     _, token = await _login(client)
     monkeypatch.setattr(
         "src.api.model_fabric_settings.httpx.AsyncClient",
-        lambda *args, **kwargs: pytest.fail("metadata reads must not call provider transport"),
+        forbidden_async_client("metadata reads must not call provider transport", outcome=True),
     )
 
     runtime = await client.get("/api/runtime/status")

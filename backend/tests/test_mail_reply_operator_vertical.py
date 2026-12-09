@@ -25,7 +25,7 @@ from src.vault import crypto
 from src.work_board.dispatcher import WorkBoardDispatcher
 from src.workflows.job_runtime import DurableJobRepository
 from tests.support.sync import within
-from tests.support.http_clients import async_client_with_transport
+from tests.support.http_clients import async_client_with_transport, client_with_transport
 
 # ADR-035: pins the operator mail-reply vertical whose model step runs over the intercepted historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -151,7 +151,7 @@ async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, 
         def mock():
             return httpx.MockTransport(lambda req: model_response(req, model_calls))
         monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(mock, base=async_client))
-        monkeypatch.setattr(httpx, "Client", async_client_with_transport(mock, base=sync_client))
+        monkeypatch.setattr(httpx, "Client", client_with_transport(mock, base=sync_client))
     app = FastAPI()
     app.add_middleware(OperatorAuthMiddleware)
     for router, prefix in ((auth.router,"/api/auth"), (work_board.router,"/api"),

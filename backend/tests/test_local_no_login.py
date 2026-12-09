@@ -46,6 +46,7 @@ from src.auth.service import (
 from src.db.models import AuditEvent, OperatorIdentity, OperatorSession
 from src.security.trust_contract import AuthorityGrant, PrincipalType
 from src.utils.background import drain_tracked_tasks
+from tests.support.http_clients import forbidden_async_client
 
 
 ORIGIN = "http://127.0.0.1:3001"
@@ -1256,7 +1257,7 @@ def test_runtime_status_reports_local_no_login(monkeypatch):
     try:
         monkeypatch.setattr(
             "src.api.model_fabric_settings.httpx.AsyncClient",
-            lambda *args, **kwargs: pytest.fail("runtime status must not call provider transport"),
+            forbidden_async_client("runtime status must not call provider transport", outcome=True),
         )
         response = client.get("/api/runtime/status")
         assert response.status_code == 200, response.text

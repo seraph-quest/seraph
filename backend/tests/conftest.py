@@ -62,6 +62,14 @@ CAPABILITY_SEAM_MODULES = (
 )
 for _module in CAPABILITY_SEAM_MODULES:
     importlib.import_module(_module)
+# Bind the provider clients to the real httpx classes before any fixture replaces them. openai (loaded by
+# litellm) subclasses httpx.AsyncClient and httpx.Client at import; first imported under a test's stand-in,
+# its default clients would keep that test's transport (or its refusal) for the rest of the process. The
+# stand-ins are classes (tests/support/http_clients.py), so this is about which class they bind to, not
+# about whether the import works.
+HTTP_CLIENT_SUBCLASSING_MODULES = ("litellm", "openai")
+for _module in HTTP_CLIENT_SUBCLASSING_MODULES:
+    importlib.import_module(_module)
 from tests.support.application import serving_app
 from src.audit.repository import AuditRepository, audit_repository
 from src.llm_runtime import _reset_target_health

@@ -73,6 +73,10 @@ for _module in CAPABILITY_SEAM_MODULES:
 HTTP_CLIENT_SUBCLASSING_MODULES = ("litellm", "openai")
 for _module in HTTP_CLIENT_SUBCLASSING_MODULES:
     importlib.import_module(_module)
+# src.app builds its module-level rate limiter at import, and the limiter's in-memory storage starts a
+# process-wide timer thread. Loaded here, as before #1211 made create_app() lazy for tests, so the thread
+# belongs to the process instead of to whichever test first imports the application.
+importlib.import_module("src.app")
 from tests.support.application import serving_app
 from src.audit.repository import AuditRepository, audit_repository
 from src.llm_runtime import _reset_target_health

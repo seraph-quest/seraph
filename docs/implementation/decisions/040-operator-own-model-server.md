@@ -319,9 +319,20 @@ enforcement coverage record) are updated in the same change.
 - A Test is never required for the text slot, so PR 2 stores no Test result;
   the own-server profile carries the endpoint revision, so its profile hash
   changes with it for the embedding Test in PR 4.
-- Work verticals that build their own NEAR TEE calls (Work Board triage and
-  dispatcher, guardian opportunities) get no own-server handling or tests in
-  PR 2; they are checked when vision and embeddings follow.
+- A "Check server" of an address that is not the saved one is kept as a
+  separate candidate record (`own-server-endpoint-candidate.json`), so a
+  working saved slot keeps its record until the save; the save promotes the
+  candidate. Every check advances the endpoint revision floor.
+- The Work verticals (planning, Work Board proposals, Mail, Calendar,
+  research, guardian opportunities) and repository repair reach the text slot
+  through the shared vertical helper, which picks the NEAR TEE or own-server
+  adapter by the slot's provider. Repository repair consents to the exact
+  own-server body and target (base URL and slot profile), and its code-egress
+  consent names the own server and its host.
+- A saved key belongs to the scheme, host and port it was entered for; a save
+  that changes any of them without a new key drops the stored key.
+- Own-server receipts use the cost kind `no_charge` (zero, with the pricing
+  basis "operator's own server, no charge"), not an estimate.
 
 ## Verification
 

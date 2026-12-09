@@ -4194,9 +4194,10 @@ operator):
    resolves the name, refuses public, link-local and Tailscale service
    addresses and its own loopback ports, then reads `GET <base>/models`. The
    model list (parked models included) and the endpoint revision are stored;
-   a failed check stores nothing and keeps the earlier list. An optional
-   `api_key` is used for this check only; the saved key goes only to the
-   saved address.
+   a failed check stores nothing and keeps the earlier list. Checking an
+   address other than the saved one keeps the saved slot working; the new
+   address's result is used when you save it. An optional `api_key` is used
+   for this check only; the saved key goes only to the saved address.
 2. `PUT /api/settings/model-fabric` with `own_server`: `base_url`, optional
    write-only `api_key` (or `clear_api_key`), `slot_providers.text =
    "own_server"` and `slots.text` (`model_id` from the list, limits, timeout up
@@ -4210,9 +4211,18 @@ operator):
    `profile_id: "own_server.text"`, `capability: "text"` sends one fixed test
    request and reports whether the server answered and how long it took.
 
-Switching the slot's provider, a re-check that finds new addresses or another
-model withdraws the consent. If the server's address changes after the check,
-requests are refused with `own_server_address_changed` until you check again.
+Switching the slot's provider, a re-check that finds new addresses, another
+model or a new or removed key withdraws the consent. Saving another scheme,
+host or port without a new key removes the saved key. If the server's address
+changes after the check, requests are refused with
+`own_server_address_changed` until you check again.
+
+While the text slot is on your own server, chat, reports and the Work
+verticals (planning, Work Board proposals, Mail and Calendar drafts,
+research, guardian opportunities) use it, and repository repair asks you to
+allow sending the source to your own server at `<host>`. A chat that cannot
+reach the server says so with the host and opens Settings → Model. Every
+call is recorded at no charge.
 
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 

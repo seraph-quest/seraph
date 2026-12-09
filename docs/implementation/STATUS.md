@@ -1734,8 +1734,9 @@ workspace and operator controls work without a local model, GPU, VLM service or
 optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
 accepts the operator's own OpenAI-compatible server as a per-slot choice. The
 text slot on the operator's own server is **Partial, backend only** (PR 2):
-the API can check the server, save the slot and dispatch text routes to it;
-the Settings controls come in PR 3, and vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+the API can check the server, save the slot and dispatch text routes to it,
+including the Work verticals and repository repair; the Settings controls
+come in PR 3, and vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator
@@ -1863,10 +1864,15 @@ revision and the model. Every request re-resolves the host and refuses with
 moved; failures (`own_server_unreachable`, `own_server_timeout`,
 `own_server_http_error`, `own_server_redirect_refused`) fail the request with
 no fallback to NEAR. Calls run inside the shared broker lease and settle at
-zero cost ("operator's own server, no charge"). The model-fabric canary
-endpoint runs the own-server Test over the pinned client. Vision and
-embeddings on the operator's server are not part of PR 2, and the Work
-verticals that build their own NEAR TEE calls have no own-server tests yet.
+zero cost (receipt cost kind `no_charge`, "operator's own server, no
+charge"). The model-fabric canary endpoint runs the own-server Test over the
+pinned client. The Work verticals (planning, Work Board proposals, Mail,
+Calendar, research, guardian opportunities) reach the slot through the shared
+vertical helper; repository repair consents to the exact own-server body and
+target and its code-egress consent names the own server and its host. A check
+of an unsaved address never replaces the saved slot's record, and a saved key
+is dropped when the scheme, host or port changes without a new key. Vision
+and embeddings on the operator's server are not part of PR 2.
 
 ## NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 

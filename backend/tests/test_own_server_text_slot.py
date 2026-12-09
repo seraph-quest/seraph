@@ -202,6 +202,11 @@ def test_base_url_normalizes_and_refuses_ambiguous_forms():
     ("fd7a:115c:a1e0::53", "own_server_address_tailscale_service"),
     ("64:ff9b::808:808", "own_server_address_translated"),
     ("0.0.0.0", "own_server_address_unspecified"),
+    ("::", "own_server_address_unspecified"),
+    ("224.0.0.1", "own_server_address_multicast"),
+    ("ff02::1", "own_server_address_multicast"),
+    ("64:ff9b:1::a00:5", "own_server_address_translated"),
+    ("fe80::1%eth0", "own_server_address_zone_id_forbidden"),
 ])
 def test_address_judgement(address, reason):
     assert address_refusal(address, PORT, seraph_ports=frozenset()) == reason
@@ -656,3 +661,316 @@ def test_ipv6_literal_unique_local_is_accepted():
     base = parse_base_url("http://[fd00::5]:18081/v1")
     assert base.ip_literal and ipaddress.ip_address(base.host) == ipaddress.ip_address("fd00::5")
     assert address_refusal(base.host, base.port, seraph_ports=frozenset()) is None
+
+
+# ── Review follow-ups: pinning, resolution, deadlines, caps ─────
+
+
+@pytest.mark.asyncio
+async def test_https_pinning_sends_sni_and_host_to_the_pinned_ip():
+    base = parse_base_url("https://gpu.example.lan:8443/v1")
+    target = own_server_endpoint.pinned_target(base, ("10.0.0.5",))
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return _json({"data": [{"id": MODEL}]})
+    async with _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler), trust_env=False,
+            follow_redirects=False) as client:
+        raw = await own_server_endpoint.read_pinned_response(client, target, "/models", body=None, key=None,
+            timeout=5, cap=1024, method="GET")
+    assert parse_models(raw) == ((MODEL,), 0)
+    (request,) = seen
+    assert request.url.scheme == "https" and request.url.host == "10.0.0.5" and request.url.port == 8443
+    assert request.headers["host"] == "gpu.example.lan:8443"
+    assert request.extensions["sni_hostname"] == "gpu.example.lan"
+    # http never carries an SNI override.
+    assert own_server_endpoint.pinned_target(parse_base_url(BASE_URL), (ADDRESS,)).extensions() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("addresses, code", [
+    (["10.0.0.5", "fe80::1%eth0"], "own_server_address_zone_id_forbidden"),
+    (["10.0.0.5", "224.0.0.1"], "own_server_address_multicast"),
+    (["10.0.0.5", "::"], "own_server_address_unspecified"),
+    (["10.0.0.5", "64:ff9b:1::a00:5"], "own_server_address_translated"),
+    (["10.0.0.5", "192.168.1.9", "::ffff:8.8.8.8"], "own_server_address_public"),
+])
+async def test_resolver_results_refuse_the_whole_set(monkeypatch, addresses, code):
+    async def resolve(_host, _port):
+        return list(addresses)
+    monkeypatch.setattr(own_server_endpoint, "system_resolver", resolve)
+    with pytest.raises(OwnServerError) as refused:
+        await own_server_endpoint.resolve_addresses(parse_base_url(BASE_URL))
+    assert refused.value.code == code
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_and_deadline_before_contact(monkeypatch):
+    from src.utils.clock import get_clock
+    base = parse_base_url(BASE_URL)
+
+    async def unresolvable(_host, _port):
+        raise OSError("no such host")
+    monkeypatch.setattr(own_server_endpoint, "system_resolver", unresolvable)
+    with pytest.raises(OwnServerError) as changed:
+        await own_server_endpoint.confirm_pinned_addresses(base, (ADDRESS,))
+    assert changed.value.code == "own_server_address_changed"
+    # No time left: refused before any lookup with the stable code.
+    with pytest.raises(OwnServerError) as late:
+        await own_server_endpoint.confirm_pinned_addresses(base, (ADDRESS,), deadline=get_clock().time() - 1)
+    assert late.value.code == "own_server_deadline_insufficient"
+    # A lookup still running at the deadline is cut there, not waited for.
+    stalled = asyncio.Event()
+
+    async def hanging(_host, _port):
+        await stalled.wait()
+    monkeypatch.setattr(own_server_endpoint, "system_resolver", hanging)
+    with pytest.raises(OwnServerError) as cut:
+        await own_server_endpoint.resolve_addresses(base, deadline=get_clock().time() + 0.05)
+    assert cut.value.code == "own_server_deadline_insufficient"
+
+
+@pytest.mark.asyncio
+async def test_ip_literal_is_judged_again_before_each_request():
+    from src.execution.agent_network_allowlist import seraph_ports
+    port = sorted(seraph_ports())[0]
+    loopback = parse_base_url(f"http://127.0.0.1:{port}/v1")
+    with pytest.raises(OwnServerError) as refused:
+        await own_server_endpoint.confirm_pinned_addresses(loopback, ("127.0.0.1",))
+    assert refused.value.code == "own_server_address_seraph_port"
+    await own_server_endpoint.confirm_pinned_addresses(parse_base_url("http://10.0.0.5:18081/v1"), ("10.0.0.5",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_seraph_loopback_port_is_refused_by_the_check_api(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch):
+    from src.execution.agent_network_allowlist import seraph_ports
+    server = OwnServer().install(monkeypatch)
+    await _login(client, monkeypatch)
+    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
+        "inference_lane": {}})).status_code == 200
+    port = sorted(seraph_ports())[0]
+    refused = await _check(client, 3, base_url=f"http://127.0.0.1:{port}/v1")
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == "own_server_address_seraph_port"
+    assert server.requests == [] and read_own_server_endpoint() is None
+
+
+def _transport_call(*, deadline_at, body=None, stream=False):
+    from types import SimpleNamespace
+    from src.model_fabric.own_server import OwnServerCall
+    return OwnServerCall(context=SimpleNamespace(deadline_at=deadline_at), decision=None, proof_hashes=(),
+        body=body or {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": stream},
+        key=None, base=parse_base_url(BASE_URL), addresses=(ADDRESS,), endpoint_revision=1,
+        inference_timeout_seconds=30.0, stream=stream)
+
+
+@pytest.mark.asyncio
+async def test_caps_duplicate_keys_and_deadlines_fail_without_adopting(monkeypatch):
+    from src.model_fabric.own_server import OwnServerStreamState, own_server_stream_transport, own_server_transport
+    from src.utils.clock import get_clock
+    server = OwnServer().install(monkeypatch)
+    target = own_server_endpoint.pinned_target(parse_base_url(BASE_URL), (ADDRESS,))
+    replies: list[httpx.Response] = []
+    server.handler = lambda request: (server.requests.append(request), replies.pop(0))[1]
+
+    # A response past its cap.
+    replies.append(httpx.Response(200, stream=_Body([b'{"x":"' + b"a" * 2048 + b'"}'])))
+    async with own_server_http_client() as http:
+        with pytest.raises(OwnServerError) as large:
+            await own_server_endpoint.read_pinned_response(http, target, "/chat/completions", body=b"{}", key=None,
+                timeout=5, cap=1024)
+    assert large.value.code == "own_server_response_too_large"
+    # A stream past its cap.
+    event = b"data: " + json.dumps({"id": "c", "model": MODEL, "choices": [{"index": 0,
+        "delta": {"content": "x" * 200}}]}).encode() + b"\n\n"
+    replies.append(httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Body([event] * 8)))
+    async with own_server_http_client() as http:
+        with pytest.raises(OwnServerError) as long_stream:
+            async for _event in own_server_endpoint.stream_pinned_events(http, target, "/chat/completions",
+                    body=b"{}", key=None, stream_deadline=get_clock().monotonic() + 5, cap=512,
+                    on_open=lambda _headers: None):
+                pass
+    assert long_stream.value.code == "own_server_response_too_large"
+    # A stream already past its deadline is never sent.
+    sent = len(server.requests)
+    async with own_server_http_client() as http:
+        with pytest.raises(OwnServerError) as expired:
+            async for _event in own_server_endpoint.stream_pinned_events(http, target, "/chat/completions",
+                    body=b"{}", key=None, stream_deadline=get_clock().monotonic() - 1, cap=512,
+                    on_open=lambda _headers: None):
+                pass
+    assert expired.value.code == "own_server_timeout" and len(server.requests) == sent
+    # Duplicate JSON keys are an invalid response, never an answer.
+    replies.append(httpx.Response(200, stream=_Body([b'{"model":"m","model":"n","choices":[]}'])))
+    with pytest.raises(OwnServerError) as duplicate:
+        await own_server_transport(_transport_call(deadline_at=get_clock().time() + 30))
+    assert duplicate.value.code == "own_server_response_invalid"
+    # The caller's deadline already passed: refused before contact.
+    sent = len(server.requests)
+    with pytest.raises(OwnServerError) as late:
+        await own_server_transport(_transport_call(deadline_at=get_clock().time() - 1))
+    assert late.value.code == "own_server_deadline_insufficient" and len(server.requests) == sent
+    with pytest.raises(OwnServerError) as late_stream:
+        async for _text in own_server_stream_transport(_transport_call(deadline_at=get_clock().time() - 1,
+                stream=True), OwnServerStreamState()):
+            pass
+    assert late_stream.value.code == "own_server_deadline_insufficient" and len(server.requests) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_recheck_during_an_in_flight_request_is_refused_by_the_precontact_guard(client, model_fabric_workspace,
+        keyless_openrouter, monkeypatch):
+    from src.approval.runtime import reset_runtime_context
+    from src.model_fabric.caller_context import build_canonical_inference_context
+    from src.model_fabric.own_server import own_server_precontact_reason, prepare_own_server_call
+    server, operator, _ = await _ready(client, monkeypatch)
+    tokens = _bind(operator)
+    try:
+        messages = [{"role": "user", "content": "Summarize."}]
+        context = build_canonical_inference_context("end_of_day_goal_report", payload=messages, output_tokens=64,
+            timeout_seconds=60, principal=operator.principal, session_id=operator.session_id)
+        call = await prepare_own_server_call(context=context, messages=messages, temperature=0.2, max_tokens=64)
+        assert own_server_precontact_reason(call) is None
+        # Same addresses: the revision stays and the prepared call still may go.
+        revision = read_model_fabric_configuration().egress_revision
+        assert (await _check(client, revision, base_url=BASE_URL)).status_code == 200
+        assert own_server_precontact_reason(call) is None
+        # Another address set while the request waits: refused before contact.
+        server.addresses = ["100.101.102.104"]
+        server.allowed = {ADDRESS, "100.101.102.104"}
+        assert (await _check(client, revision, base_url=BASE_URL)).status_code == 200
+        assert own_server_precontact_reason(call) == "own_server_not_checked"
+    finally:
+        reset_runtime_context(tokens)
+    assert all(request.method == "GET" for request in server.requests)
+
+
+class TwoHostServer(OwnServer):
+    """The same fixture server reachable under a second name."""
+
+    OTHER_HOST = "gpu2.tail1234.ts.net"
+
+    async def resolve(self, host, port):
+        assert host in (HOST, self.OTHER_HOST) and port == PORT, f"unexpected lookup {host}:{port}"
+        return list(self.addresses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_stored_key_never_follows_a_new_address(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch):
+    from src.approval.runtime import reset_runtime_context
+    from src.auth.service import authenticate_session
+    server = TwoHostServer().install(monkeypatch)
+    owner = await _login(client, monkeypatch)
+    await _configure(client, server, key=SERVER_KEY)
+    operator = await authenticate_session(owner["session_id"], touch=False)
+    other_url = f"http://{TwoHostServer.OTHER_HOST}:{PORT}/v1"
+    revision = read_model_fabric_configuration().egress_revision
+    # Checking another address never sends the stored key, and never
+    # replaces the record the working saved slot uses.
+    saved_record = read_own_server_endpoint()
+    checked = await _check(client, revision, base_url=other_url)
+    assert checked.status_code == 200 and checked.json()["own_server_check"]["saved"] is False
+    assert "authorization" not in server.requests[-1].headers
+    assert server.requests[-1].headers["host"] == f"{TwoHostServer.OTHER_HOST}:{PORT}"
+    assert read_own_server_endpoint() == saved_record
+    assert checked.json()["own_server"]["status"] == "ready"
+    candidate_revision = checked.json()["own_server_check"]["endpoint_revision"]
+    assert candidate_revision > saved_record.revision
+    # A second unsaved check never hands out a revision twice.
+    server.addresses = ["100.101.102.104"]
+    server.allowed = {ADDRESS, "100.101.102.104"}
+    again = await _check(client, revision, base_url=other_url)
+    assert again.json()["own_server_check"]["endpoint_revision"] > candidate_revision
+    # Saving the new address without a key drops the stored key.
+    moved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": revision,
+        "own_server": {"base_url": other_url, "slots": {"text": slot_payload()}}})
+    assert moved.status_code == 200, moved.text
+    status = moved.json()["own_server"]
+    assert status["key_present"] is False and status["status"] == "ready"
+    assert await vault_repository.get("own_server_api_key") is None
+    assert read_own_server_endpoint().base_url == other_url
+    tokens = _bind(operator)
+    try:
+        before = len(server.requests)
+        await _report(operator)()
+        (sent,) = server.requests[before:]
+        assert sent.headers["host"] == f"{TwoHostServer.OTHER_HOST}:{PORT}"
+        assert "authorization" not in sent.headers
+    finally:
+        reset_runtime_context(tokens)
+    # The stored key only ever went to the address it was entered for.
+    for request in server.requests:
+        if request.headers["host"].startswith(TwoHostServer.OTHER_HOST):
+            assert "authorization" not in request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_a_new_or_cleared_key_withdraws_consent(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch):
+    server, _operator, _ = await _ready(client, monkeypatch, key=SERVER_KEY)
+    revision = read_model_fabric_configuration().egress_revision
+    changed = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": revision,
+        "own_server": {"api_key": "another-private-own-server-key"}})
+    assert changed.status_code == 200, changed.text
+    slot = changed.json()["own_server"]["slots"]["text"]
+    assert slot["consent_current"] is False and slot["reason_code"] == "own_server_purpose_consent_required"
+    assert HOST in slot["reason_label"] and "Settings → Model" in slot["reason_label"]
+    revision = read_model_fabric_configuration().egress_revision
+    again = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": revision,
+        "own_server": {"slots": {"text": slot_payload()}}})
+    assert again.json()["own_server"]["slots"]["text"]["consent_current"] is True
+    revision = read_model_fabric_configuration().egress_revision
+    cleared = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": revision,
+        "own_server": {"clear_api_key": True}})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["own_server"]["slots"]["text"]["consent_current"] is False
+    assert cleared.json()["own_server"]["key_present"] is False
+    assert await vault_repository.get("own_server_api_key") is None
+    assert all(request.method == "GET" for request in server.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_endpoint_record_writes_never_go_backwards(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch):
+    from src.model_fabric.configuration import mark_own_server_address_changed, write_own_server_endpoint
+    await _ready(client, monkeypatch)
+    current = read_own_server_endpoint()
+    newer = replace(current, revision=current.last_revision + 1, last_revision=current.last_revision + 1,
+        addresses=("100.101.102.104",))
+    write_own_server_endpoint(newer)
+    # A marker for the older record never touches the newer one.
+    mark_own_server_address_changed(current)
+    assert read_own_server_endpoint() == newer
+    # An older record is refused outright.
+    with pytest.raises(ValueError):
+        write_own_server_endpoint(current)
+    assert read_own_server_endpoint() == newer
+    # No staging file is left behind.
+    assert [path.name for path in model_fabric_workspace.iterdir() if path.name.endswith(".tmp")] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_receipts_are_no_charge_with_the_pricing_basis(client, model_fabric_workspace, keyless_openrouter,
+        monkeypatch):
+    from src.approval.runtime import reset_runtime_context
+    from src.model_fabric.receipts import OWN_SERVER_PRICING_BASIS
+    from src.model_fabric.repository import model_fabric_repository
+    _server, operator, _ = await _ready(client, monkeypatch)
+    tokens = _bind(operator)
+    try:
+        await _report(operator)()
+    finally:
+        reset_runtime_context(tokens)
+    receipt = (await model_fabric_repository.latest_routes_for_runtime_paths(
+        ("end_of_day_goal_report",)))["end_of_day_goal_report"]
+    assert receipt.cost.kind == "no_charge" and receipt.cost.amount == 0
+    assert receipt.cost.pricing_basis == OWN_SERVER_PRICING_BASIS
+    assert receipt.cost.as_safe_dict()["pricing_basis"] == OWN_SERVER_PRICING_BASIS

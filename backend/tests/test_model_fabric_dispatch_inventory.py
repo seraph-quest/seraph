@@ -304,7 +304,7 @@ def _review(
 _CANONICAL_ADAPTERS = (
     _review(
         "model_fabric/own_server_endpoint.py",
-        364,
+        366,
         "read_pinned_response",
         "client.stream",
         "canonical_adapter",
@@ -313,7 +313,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/own_server_endpoint.py",
-        402,
+        404,
         "stream_pinned_events",
         "client.send",
         "canonical_adapter",

@@ -307,6 +307,9 @@ def _default_cost(endpoint_class: EndpointClass | None) -> CostEstimate:
 def _candidate_cost(candidate: ModelRouteCandidate | None) -> CostEstimate:
     if candidate is None:
         return CostEstimate()
+    if candidate.profile.provider_kind == "own_server":
+        from .receipts import own_server_zero_cost
+        return own_server_zero_cost()
     if candidate.endpoint_class in {EndpointClass.LOCAL, EndpointClass.TRUSTED_LAN}:
         return CostEstimate(kind="local_resource")
     profile = candidate.profile

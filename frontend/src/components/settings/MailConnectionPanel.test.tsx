@@ -318,11 +318,13 @@ describe("MailConnectionPanel", () => {
     fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "client-id" } });
     fireEvent.change(screen.getByLabelText("Refresh token"), { target: { value: "refresh-secret" } });
     fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
-    await screen.findByRole("status");
+    // The card says the setup isn't confirmed; Details holds the retained key.
+    await screen.findByText("Setup isn't confirmed yet.");
+    expect(screen.getByText(/has no confirmed outcome/)).toBeInTheDocument();
     expect(setupPosts).toBe(1);
     first.unmount();
     render(<MailConnectionPanel ownerPrincipalId="operator:single" ownerSessionId="session-1" />);
-    await screen.findByRole("status");
+    await screen.findByText("Setup isn't confirmed yet.");
     fireEvent.click(screen.getByRole("button", { name: "Reconcile with metadata" }));
     await screen.findByText("Personal read-only");
     expect(recoveryReads).toBe(1);

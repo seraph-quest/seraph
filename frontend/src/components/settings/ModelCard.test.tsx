@@ -385,3 +385,121 @@ describe("Model card", () => {
     expect(card()).not.toHaveTextContent(/budget/i);
   });
 });
+
+// ADR-040 (#1452 PR 3): the card reports the effective route truthfully when
+// the text slot runs on the operator's own server, and shows no NEAR controls.
+describe("Model card with text on your own server", () => {
+  const OWN_LABEL = "Your own server — text is sent unencrypted to gpu-host";
+  const ownSlot = (overrides: Raw = {}): Raw => ({ model_id: "qwen3-32b", max_input_tokens: 32768, max_output_tokens: 2048,
+    enabled: true, timeout_seconds: 120, temperature: null, provider: "own_server", profile_id: "own_server.text",
+    status: "ready", reason_code: null, reason_label: null, consent_current: true, label: OWN_LABEL, ...overrides });
+  const own = (slot: Raw = {}, overrides: Raw = {}): Raw => ({ status: "ready", reason_code: null, reason_label: null,
+    base_url: "http://gpu-host:18081/v1", host: "gpu-host", scheme: "http", label: OWN_LABEL, key_present: false,
+    credential_fingerprint: null, slot_providers: { text: "own_server", vision: "near_tee", embedding: "near_tee" },
+    slots: { text: ownSlot(slot) }, endpoint: { revision: 2, checked_at: "2026-12-09T10:00:00+00:00", addresses: ["100.101.102.103"],
+      models: ["qwen3-32b"], models_dropped: 0, address_changed: false }, cost_label: "No charge — this is your own server.", ...overrides });
+  // No NEAR key and no NEAR slot: none of that matters while text runs on the own server.
+  const ownRaw = (slot: Raw = {}, top: Raw = {}, overrides: Raw = {}) => raw({ slot: null, near: { key_present: false },
+    top: { own_server: own(slot, overrides), active_inference_provider: "own_server", ...top } });
+  // The runtime chat route is authoritative when it describes the own server.
+  const OWN_ROUTE: ChatRouteReadiness = { inference_ready: true, reasons: [], policy: "own_server_only", reason_label: null };
+  const OWN_ROUTE_BLOCKED = (code: string, label: string | null = null): ChatRouteReadiness =>
+    ({ inference_ready: false, reasons: [code], policy: "own_server_only", reason_label: label });
+  // A route that does not describe the own server (missing, or an older backend).
+  const NEAR_ROUTE_BLOCKED = BLOCKED("no_active_provider");
+
+  it.each([
+    ["own_ready", ownRaw(), OWN_ROUTE],
+    // Ready needs the route ready and the slot not contradicting it.
+    ["own_blocked", ownRaw({ status: "blocked", reason_code: "own_server_not_checked" }), OWN_ROUTE],
+    // Route ready, but the slot's consent is not current (no reason code): never green.
+    ["own_blocked", ownRaw({ consent_current: false }), OWN_ROUTE],
+    ["own_blocked", ownRaw(), OWN_ROUTE_BLOCKED("own_server_route_inactive")],
+    ["own_blocked", ownRaw(), OWN_ROUTE_BLOCKED("own_server_unreachable")],
+    ["own_needs_ok", ownRaw(), OWN_ROUTE_BLOCKED("own_server_purpose_consent_required")],
+    // Without the own-server route the slot may say why it is blocked, never that chat is on.
+    ["own_unknown", ownRaw(), NEAR_ROUTE_BLOCKED],
+    ["own_unknown", ownRaw(), null],
+    ["own_unknown", ownRaw(), READY],
+    ["own_blocked", ownRaw({ status: "blocked", reason_code: "own_server_address_changed", consent_current: false }), READY],
+    ["own_needs_ok", ownRaw({ status: "blocked", reason_code: "own_server_purpose_consent_required", consent_current: false }), READY],
+    ["own_needs_ok", ownRaw({}, { egress_revoked: true }), READY],
+    ["unreadable", raw({ top: { own_server: { status: "ready" } } }), READY],
+  ] as Array<[string, Raw, ChatRouteReadiness | null]>)("%s", (expected, value, route) => {
+    expect(modelCardState(settingsOf(value), route)).toBe(expected);
+  });
+
+  it("never turns green from last-known (stale) settings", () => {
+    expect(modelCardState(settingsOf(ownRaw()), null, false, true)).toBe("own_unknown");
+    expect(modelCardState(settingsOf(ownRaw()), READY, false, true)).toBe("own_unknown");
+    renderCard(settingsOf(ownRaw()), null, { stale: true, onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Can't check chat on your own server right now.");
+    expect(card()).not.toHaveTextContent("Chat is on.");
+    expect(card().getAttribute("data-state")).toBe("own_unknown");
+  });
+
+  it("a revoked egress policy says so in plain words, not as a code", () => {
+    renderCard(settingsOf(ownRaw({}, { egress_revoked: true })), READY, { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Chat is paused. It needs your OK for your own server.");
+    expect(card()).toHaveTextContent("Sending data to model providers is switched off (revoked). Allow it again for this slot in Settings → Model.");
+    const second = card().querySelector("[role=status]")?.parentElement?.textContent ?? "";
+    expect(second).not.toContain("provider_policy_revoked");
+  });
+
+  it("text back on NEAR uses the NEAR states again", () => {
+    expect(modelCardState(settingsOf(raw({ top: { own_server: own({ provider: "near_tee", status: "not_selected" }, {
+      status: "configured", slot_providers: { text: "near_tee", vision: "near_tee", embedding: "near_tee" } }) } })), READY)).toBe("ready");
+  });
+
+  it("ready: names the model, the host, the honest label and no charge; no NEAR controls", () => {
+    const onOpenOwnServer = vi.fn();
+    renderCard(settingsOf(ownRaw()), OWN_ROUTE, { onOpenOwnServer });
+    expect(statusLine()).toHaveTextContent("Chat is on.");
+    expect(card()).toHaveTextContent("qwen3-32b on your own server at gpu-host. No charge — this is your own server.");
+    expect(screen.getByTestId("model-card-own-label")).toHaveTextContent(`${OWN_LABEL}.`);
+    expect(card()).not.toHaveTextContent(/hosted by NEAR|NEAR API key|Spending limits|private|confidential|verified/i);
+    expect(screen.queryByRole("button", { name: "Turn off chat" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run structured output check" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Server settings" }));
+    expect(onOpenOwnServer).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocked: the plain reason with the host, and the way to Settings → Model", () => {
+    renderCard(settingsOf(ownRaw({ status: "blocked", reason_code: "own_server_address_changed", consent_current: false,
+      reason_label: "The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model." })),
+    READY, { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Chat is blocked.");
+    expect(card()).toHaveTextContent("The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model.");
+    expect(screen.getByRole("button", { name: "Open server settings" })).toBeInTheDocument();
+    const details = card().querySelector("details") as HTMLElement;
+    expect(details).toHaveTextContent("own_server_address_changed");
+  });
+
+  it("blocked by the route: shows the route's plain reason", () => {
+    renderCard(settingsOf(ownRaw()), OWN_ROUTE_BLOCKED("own_server_route_inactive",
+      "Your own server is not the active chat route yet — see Settings → Model."), { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Chat is blocked.");
+    expect(card()).toHaveTextContent("Your own server is not the active chat route yet — see Settings → Model.");
+    expect(card()).not.toHaveTextContent("Chat is on.");
+  });
+
+  it("without the own-server route, the card says it can't check rather than guess", () => {
+    renderCard(settingsOf(ownRaw()), null, { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Can't check chat on your own server right now.");
+    expect(card()).toHaveTextContent("Your settings were read; the chat route could not be.");
+  });
+
+  it("blocked without a backend label still says why in plain words", () => {
+    renderCard(settingsOf(ownRaw({ status: "blocked", reason_code: "own_server_unreachable" })), READY);
+    expect(card()).toHaveTextContent("Your own server at gpu-host did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.");
+  });
+
+  it("needs your OK: points at the server settings; never ticks anything itself", () => {
+    const onSave = vi.fn();
+    renderCard(settingsOf(ownRaw({ status: "blocked", reason_code: "own_server_purpose_consent_required", consent_current: false })), READY, { onSave, onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Chat is paused. It needs your OK for your own server.");
+    expect(card()).toHaveTextContent("Confirm in Settings → Model that this slot may send data to your own server at gpu-host.");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+});

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useState, useEffect, useCallback, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import { API_URL } from "../config/constants";
 import { apiFetch } from "../lib/api";
 import { useChatStore } from "../stores/chatStore";
@@ -18,6 +18,7 @@ import { AgentNetworkAllowListPanel } from "./settings/AgentNetworkAllowListPane
 import { BackgroundInferencePanel } from "./settings/BackgroundInferencePanel";
 import { TelegramPairingPanel } from "./settings/TelegramPairingPanel";
 import { CalendarConnectionPanel } from "./settings/CalendarConnectionPanel";
+import { SettingsAnchorTargetContext, SettingsDeepLinkContext } from "./settings/settingsLayout";
 import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfiles";
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
@@ -169,13 +170,17 @@ interface McpServer {
  * not already carry the old tab's name.
  */
 function SettingsGroup({ anchor, title, children }: { anchor: string; title?: string; children: ReactNode }) {
+  const target = useContext(SettingsAnchorTargetContext);
+  const deepLink = target?.elementId === settingsAnchorId(anchor) ? target.count : null;
   return (
-    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4">
+    <SettingsDeepLinkContext.Provider value={deepLink}>
+    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4 empty:hidden">
       {title && (
         <div className="px-1 text-[10px] uppercase tracking-wider text-retro-border font-bold">{title}</div>
       )}
       {children}
     </section>
+    </SettingsDeepLinkContext.Provider>
   );
 }
 
@@ -724,6 +729,7 @@ export function SettingsPanel() {
             ))}
           </div>
 
+          <SettingsAnchorTargetContext.Provider value={anchor}>
           <div ref={tabContentRef} className="flex flex-col gap-4">
           {activeSection === "general" && (
           <>
@@ -823,43 +829,46 @@ export function SettingsPanel() {
 
           {activeSection === "accounts" && (
           <>
-          <SettingsGroup anchor="telegram" title="Telegram">
+          {/* One card per account (#1280 PR 4): a status line, at most one button, a closed Details. */}
+          <SettingsGroup anchor="telegram">
             <TelegramPairingPanel />
           </SettingsGroup>
-          <SettingsGroup anchor="calendar" title="Calendar">
+          <SettingsGroup anchor="calendar">
             <CalendarConnectionPanel
               service="calendar_readonly"
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-            <CalendarRescheduleProfiles
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
+            >
+              <CalendarRescheduleProfiles
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </CalendarConnectionPanel>
           </SettingsGroup>
-          <SettingsGroup anchor="mail" title="Mail">
+          <SettingsGroup anchor="mail">
             <MailConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
             />
           </SettingsGroup>
-          <SettingsGroup anchor="github" title="GitHub">
+          <SettingsGroup anchor="github">
             <GitHubConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-            <GitHubActivityPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
+            >
+              <GitHubActivityPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </GitHubConnectionPanel>
           </SettingsGroup>
-          <SettingsGroup anchor="forgejo" title="Forgejo">
+          <SettingsGroup anchor="forgejo">
             <ForgejoTitlePanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
             />
           </SettingsGroup>
-          <SettingsGroup anchor="moltbook" title="Moltbook">
+          <SettingsGroup anchor="moltbook">
             <MoltbookConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
@@ -868,9 +877,10 @@ export function SettingsPanel() {
           <SettingsGroup anchor="connectors">
             <ConnectorAccounts />
           </SettingsGroup>
-          <SettingsGroup anchor="native" title="Native">
-            <DaemonStatus />
-            <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
+          <SettingsGroup anchor="native">
+            <DaemonStatus>
+              <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
+            </DaemonStatus>
           </SettingsGroup>
           </>
           )}
@@ -1004,6 +1014,7 @@ export function SettingsPanel() {
           {activeSection === "diagnostics" && <DiagnosticsTab openAnchor={anchor?.elementId ?? null} />}
 
           </div>
+          </SettingsAnchorTargetContext.Provider>
 
           <div className="flex-1" />
           <div className="text-[9px] text-retro-text/20 px-1 pb-1">

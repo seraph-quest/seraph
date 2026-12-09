@@ -17,6 +17,7 @@ from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, s
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import (
     direct_chat_turn_timeout,
+    own_server_failure_fields,
     route_block_frame_fields,
     route_error_from,
     run_direct_local_chat,
@@ -1235,7 +1236,9 @@ async def websocket_chat(websocket: WebSocket):
                 except Exception as e:
                     await _cordis_blocked("agent_turn_failed")
                     logger.exception("Direct OpenRouter websocket chat failed")
-                    safe_error = await redact_secrets_in_text(f"Agent error: {e}")
+                    own_fields = own_server_failure_fields(e)
+                    safe_error = await redact_secrets_in_text(
+                        own_fields["content"] if own_fields else f"Agent error: {e}")
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",
@@ -1254,7 +1257,7 @@ async def websocket_chat(websocket: WebSocket):
                     await websocket.send_text(
                         WSResponse(
                             type="error",
-                            content=safe_error,
+                            **({**own_fields, "content": safe_error} if own_fields else {"content": safe_error}),
                             session_id=session.id,
                             seq=_next_seq(),
                         ).model_dump_json()
@@ -1649,8 +1652,10 @@ async def websocket_chat(websocket: WebSocket):
                 turn_reason = turn_failure_reason(e) if active_cordis_turn is not None else None
                 await _cordis_blocked(turn_reason or "agent_turn_failed")
                 logger.exception("Agent streaming failed")
+                own_fields = None if turn_reason else own_server_failure_fields(e)
                 safe_error = await redact_secrets_in_text(
-                    turn_blocked_message(turn_reason, active_cordis_turn) if turn_reason else f"Agent error: {e}")
+                    turn_blocked_message(turn_reason, active_cordis_turn) if turn_reason
+                    else own_fields["content"] if own_fields else f"Agent error: {e}")
                 await log_agent_run_event(
                     session_id=session.id,
                     transport="websocket",
@@ -1670,7 +1675,7 @@ async def websocket_chat(websocket: WebSocket):
                 await websocket.send_text(
                     WSResponse(
                         type="error",
-                        content=safe_error,
+                        **({**own_fields, "content": safe_error} if own_fields else {"content": safe_error}),
                         session_id=session.id,
                         seq=_next_seq(),
                     ).model_dump_json()

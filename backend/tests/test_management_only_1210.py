@@ -35,6 +35,7 @@ SETTINGS_CONFIGURATION_ROUTES = {
     ("GET", "/api/settings/model-fabric"), ("PUT", "/api/settings/model-fabric"),
     ("GET", "/api/settings/model-fabric/accounting"), ("POST", "/api/settings/model-fabric/accounting/settle"),
     ("POST", "/api/settings/model-fabric/near-tee/catalog-check"),
+    ("POST", "/api/settings/model-fabric/own-server/check"),
     ("GET", "/api/settings/model-fabric/near-tee/embedding-reindex"),
     ("POST", "/api/settings/model-fabric/near-tee/embedding-reindex/cancel"),
     ("GET", "/api/settings/interruption-mode"), ("PUT", "/api/settings/interruption-mode"),

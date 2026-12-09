@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ConnectionSyncPanel } from "../cockpit/ConnectionSyncPanel";
+import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 import {
   CalendarApiError,
@@ -119,6 +120,37 @@ export interface CalendarConnectionPanelProps {
   service?: typeof SERVICE;
   ownerPrincipalId?: string | null;
   ownerSessionId?: string | null;
+  /** More Calendar controls, shown under the same Details. */
+  children?: ReactNode;
+}
+
+type CalendarCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "signed-out" | "none"; status: string; tone: SettingsTone; detail?: string };
+
+const CALENDAR_STATE_WORDS: Record<string, string> = {
+  preparing: "is still being set up",
+  expired: "has expired",
+  blocked: "is blocked",
+  blocked_cleanup: "is blocked until stored results are cleaned up",
+};
+
+/** The card's plain status, from the same connection list the controls use. */
+export function calendarCard(connections: CalendarConnectionMetadata[], loading: boolean, metadataError: string | null, setupUnconfirmed: boolean, signedOut = false): CalendarCard {
+  if (setupUnconfirmed) return { kind: "unconfirmed", status: "Setup isn't confirmed yet.", tone: "warn", detail: "The last save needs a check. Open Details to retry it." };
+  if (metadataError && connections.length === 0) return { kind: "unreadable", status: "Seraph can't read the calendar connection.", tone: "bad" };
+  if (loading && connections.length === 0) return { kind: "checking", status: "Checking calendar…", tone: "off" };
+  const active = connections.filter((connection) => connection.state === "active");
+  // A later read failed: show the last state seen, marked as such.
+  const stale = metadataError ? "Seraph can't refresh this right now. This is the last state it saw." : null;
+  if (active.length === 1) return { kind: "connected", status: `Connected: ${active[0].label}.`, tone: stale ? "warn" : "good", detail: stale ?? "Read-only." };
+  if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} calendars.`, tone: stale ? "warn" : "good", detail: stale ?? "Read-only." };
+  const stuck = connections.find((connection) => connection.state !== "revoked");
+  if (stuck) {
+    const words = `${stuck.label} ${CALENDAR_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.`;
+    return { kind: "attention", status: "Calendar needs attention.", tone: "warn", detail: stale ? `${words} ${stale}` : words };
+  }
+  if (signedOut) return { kind: "signed-out", status: "Sign in to connect a calendar.", tone: "off" };
+  // Only revoked connections were seen last: still say the line may be old.
+  return stale ? { kind: "none", status: "Not connected.", tone: "warn", detail: stale } : { kind: "none", status: "Not connected.", tone: "off" };
 }
 
 type ConnectionControlRequest = {
@@ -168,8 +200,9 @@ export function clearCalendarControlRecovery(ownerPrincipalId?: string | null, o
   if (scope) pendingCalendarControls.delete(scope);
 }
 
-export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, ownerSessionId }: CalendarConnectionPanelProps) {
+export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, ownerSessionId, children }: CalendarConnectionPanelProps) {
   const mountedRef = useRef(true);
+  const details = useCardDetails();
   const controlScope = calendarControlScope(ownerPrincipalId, ownerSessionId);
   const [syncConnectionId, setSyncConnectionId] = useState<string | null>(null);
   const recoveryAtMount = controlScope ? pendingCalendarControls.get(controlScope) : null;
@@ -578,7 +611,19 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
     }
   };
 
+  // A save in flight is not "unconfirmed" yet.
+  const card = calendarCard(connections, loading, metadataError, Boolean(pending) && !submitting, authBlocked);
+  const reveal = (label: string, focusId: string) => details.open ? null
+    : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{label}</button>;
+  const action = card.kind === "unreadable"
+    ? <button type="button" className={settingsActionClass} onClick={() => void loadConnections()} disabled={loading}>Try again</button>
+    : card.kind === "none" ? reveal("Connect calendar", "calendar-connection-label")
+      : card.kind === "unconfirmed" ? reveal("Review setup", "calendar-setup-submit")
+        : card.kind === "attention" ? reveal("Review", "calendar-saved-connections")
+          : null;
+
   return (
+    <AccountCard label="Calendar" status={card.status} tone={card.tone} detail={card.detail} action={action} details={details}>
     <section className="px-1" aria-label="Calendar connection settings">
       <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">Calendar read connection</div>
       <p className="text-[9px] text-retro-text/50 mb-2">Read-only calendar access. Credentials are used once for setup and are never shown, cached, or sent to the model.</p>
@@ -587,21 +632,21 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
         <form className="grid gap-2 sm:grid-cols-2" onSubmit={(event) => void submit(event)}>
           {authBlocked && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="status">Sign in through the operator login gate before entering a new connection.</div>}
           <fieldset className="contents" disabled={authBlocked || submitting}>
-          <label className="text-[10px]">Label<input className="cockpit-input mt-1 w-full" maxLength={200} value={label} onChange={(event) => setLabel(event.currentTarget.value)} autoComplete="off" /></label>
+          <label className="text-[10px]">Label<input id="calendar-connection-label" className="cockpit-input mt-1 w-full" maxLength={200} value={label} onChange={(event) => setLabel(event.currentTarget.value)} autoComplete="off" /></label>
           <label className="text-[10px]">Client ID<input className="cockpit-input mt-1 w-full" maxLength={1024} value={clientId} onChange={(event) => setClientId(event.currentTarget.value)} autoComplete="off" /></label>
           <label className="text-[10px]">Client secret (optional)<input className="cockpit-input mt-1 w-full" type="password" maxLength={4096} value={clientSecret} onChange={(event) => setClientSecret(event.currentTarget.value)} autoComplete="new-password" /></label>
           <label className="text-[10px]">Refresh token<input className="cockpit-input mt-1 w-full" type="password" maxLength={4096} required value={refreshToken} onChange={(event) => setRefreshToken(event.currentTarget.value)} autoComplete="new-password" /></label>
           {pending && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="status">The exact setup request has no confirmed receipt. Retry it to reconcile; editing the fields starts a new deliberate attempt.</div>}
           {formError && <div className="sm:col-span-2 rounded border border-amber-500/40 p-2 text-[10px]" role="alert">{formError}</div>}
           <div className="sm:col-span-2 flex flex-wrap gap-2">
-            <button type="submit" className="cockpit-feedback-button" disabled={authBlocked || submitting}>{submitting ? "Saving…" : pending ? "Retry exact setup" : "Save connection"}</button>
+            <button id="calendar-setup-submit" type="submit" className="cockpit-feedback-button" disabled={authBlocked || submitting}>{submitting ? "Saving…" : pending ? "Retry exact setup" : "Save connection"}</button>
             <button type="button" className="cockpit-feedback-button" onClick={() => void loadConnections()} disabled={loading}>Refresh metadata</button>
           </div>
           </fieldset>
         </form>
       </div>
 
-      <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">Saved connections</div>
+      <div id="calendar-saved-connections" tabIndex={-1} className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">Saved connections</div>
       {loading && connections.length === 0 ? <div className="cockpit-empty" role="status">Loading calendar metadata…</div> : metadataError ? <div className="rounded border border-amber-500/40 p-2 text-[10px]" role="alert">{metadataError}<button type="button" className="ml-2 underline" onClick={() => void loadConnections()}>Retry</button></div> : connections.length === 0 ? <div className="cockpit-empty">No calendar connection is configured.</div> : (
         <div className="grid gap-2">
           {connections.map((connection) => {
@@ -662,5 +707,7 @@ export function CalendarConnectionPanel({ service = SERVICE, ownerPrincipalId, o
         {schedules.some((binding) => !["revoked", "expired"].includes(binding.state)) && <label className="mt-2 block text-[10px]">Revoke reason<input className="cockpit-input mt-1 w-full" maxLength={500} value={scheduleReason} onChange={(event) => setScheduleReason(event.currentTarget.value)} /></label>}
       </div>
     </section>
+    {children}
+    </AccountCard>
   );
 }

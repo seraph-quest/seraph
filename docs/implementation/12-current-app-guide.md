@@ -2578,7 +2578,7 @@ workspace owner lease is released.
 On a host without the sandbox these tools return
 `process_isolation_unavailable:<reason>` before any approval is created, and
 there is no unprotected mode. The reasons include `platform_unsupported`
-(macOS and Windows; decided without probing), `container_apparmor_profile_missing`
+(Windows; decided without probing), `container_apparmor_profile_missing`
 and `container_sandbox_denied:<host reason>` (a container without the shipped profiles, see
 the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
@@ -2622,8 +2622,10 @@ Started without the shipped options (plain `docker run`), they return
 example `userns_denied`). Hosts without
 AppArmor (Docker Desktop's VM) need no profile. Agent commands in the
 container have no internet: the image has no pasta
-(`agent_egress_unavailable:pasta_missing`). A macOS adapter is tracked in
-[#1129](https://github.com/seraph-quest/seraph/issues/1129).
+(`agent_egress_unavailable:pasta_missing`). The Docker backend on a Mac
+runs Linux in Docker Desktop's VM, so it uses this bubblewrap sandbox; the
+native macOS install uses the Seatbelt sandbox instead (`run_command` only,
+[#1129](https://github.com/seraph-quest/seraph/issues/1129)).
 
 **Upgrading a Docker install to the non-root image.** Before every backend
 start, Compose runs the one-shot `backend-<env>-ownership` service (root with
@@ -2644,6 +2646,108 @@ Named volumes and Linux bind mounts keep the owner. On Linux, a backend
 started without Compose's ownership step (`docker restart` right after the
 upgrade from the root image) meets the preflight's
 `container_ownership_mismatch`; `./manage.sh -e <env> up` fixes it.
+
+**macOS: the Seatbelt sandbox (#1129).** On macOS `run_command` runs under
+`sandbox-exec` with a profile built for each launch
+(`backend/src/execution/process_seatbelt.py`). The launch is
+`process_limit_bootstrap` → a small supervisor
+(`seatbelt_supervisor.py`) → `sandbox-exec` → guard → command. The posture
+contract is the same as on Linux: the host is probed at the first command
+inside a real Seatbelt launch, any failure returns
+`process_isolation_unavailable:<reason>` before any approval (there is no
+unsandboxed fallback), and the approval binds the posture digest. The
+macOS reasons are `sandbox_exec_missing` and `seatbelt_api_unavailable`,
+plus the shared `probe_failed`, `probe_mismatch` and `runtime_root_unsafe`.
+
+`start_process` is refused on macOS with
+`process_isolation_unavailable:macos_listeners_not_supported`, before any
+approval. Seatbelt cannot keep a listening port on this computer only (a
+rule for `localhost:<port>` also admits a bind on `0.0.0.0:<port>`, which
+the local network can reach), so macOS commands cannot run servers yet. A
+backend-owned forwarder from 127.0.0.1 to a Unix socket in the worker
+folder is the planned follow-up.
+
+- **Workspace view.** The same DENIED, READ_ONLY and read-only-level rules
+  as on Linux, with the same errors: DENIED paths fail with `EACCES`,
+  READ_ONLY paths and the levels with `EROFS`. Seatbelt checks the real file,
+  so case variants (`.VAULT-KEY`), symlinks, `/.vol/<dev>/<ino>` paths and
+  new hard links reach the same rule (a DENIED file read through any of them
+  fails with `EACCES`). A DENIED file with another hard link blocks the
+  launch, as on Linux.
+- **Host files cannot be read.** Outside the workspace a command sees
+  read-only system folders (`/usr` without `/usr/local`, `/System`, `/bin`,
+  `/sbin`, `/etc`), the command runtime and its own worker folder. A runtime installed under your home folder is
+  never granted as a whole folder: only the tool's own files, its libraries
+  and the paths the runtime rules name. Everything else fails as if it did
+  not exist (`ENOENT`) when read, listed, opened or `stat`ed. It can still
+  test whether any host path it guesses exists, at any depth (`access`
+  with `F_OK` and `statvfs` answer for hidden paths, and the folders above
+  allowed paths answer `stat`), but it cannot read or list it. Naming a
+  file by its inode or asking the system for a file's full path
+  (`fsgetpath`, `openbyid_np`, `getattrlist`) is refused, and so is the
+  hardware UUID (`gethostuuid`). There is no `/tmp`:
+  `$TMPDIR` is the worker folder.
+- **Workspace and runtime names created during a run.** Seatbelt checks
+  paths live, so every protected name has its rule from the launch, present
+  or not: a DENIED or READ_ONLY name the runtime creates while a command
+  runs is denied or read-only at once. A level's entries also keep their
+  file flags (`chflags` is refused).
+- **Processes and hardware.** Listing processes, reading another
+  process's information, arguments or environment, and `ps` are refused.
+  A command can still learn whether a process ID exists and read its
+  session and group IDs and priority (`getsid`, `getpgid`, `getpriority`),
+  but nothing else about it. Only an allow-list of `sysctl` names (OS
+  version, CPU and memory facts) can be read, and the IORegistry (serial
+  number, hardware UUID) cannot; device class names are visible. It can signal only processes
+  of its own sandbox and cannot start a nested sandbox.
+- **Network: none.** Every IP bind, listen and connect fails with `EPERM`,
+  loopback included, so commands cannot reach Seraph's API, other services
+  on this computer or the internet, and cannot listen. The only sockets are
+  Unix sockets inside the workspace or the command's worker folder.
+- **Teardown.** Every launch has a token file that only its sandbox can see.
+  Seraph finds the launch's processes by asking the system which processes
+  may see the token, so a command that double-forks and calls `setsid` is
+  still found. When the command exits, times out or is cancelled, the
+  supervisor (and then Seraph) freezes the launch: it sends `SIGSTOP` to
+  every running member and scans again until a full scan finds none still
+  running, and none that was running at the listing has exited since (it
+  may have forked first). A stopped process cannot fork, so a chain that
+  keeps forking new processes is caught; the scan ends when nothing new
+  appears, never after a count or a time. Then every member gets `SIGKILL`
+  and none is continued; this repeats if a fork that was already in the
+  kernel leaves a new member. (The one `SIGCONT` is for a process ID that
+  stopped being a member between the check and the `SIGSTOP`, that is a
+  reused ID of an unrelated process.)
+  If a member cannot be stopped or one is left, the cleanup status is
+  `unknown`. The supervisor also kills the launch if the backend dies, and
+  token files a crashed backend left are removed (their processes killed
+  first) at the next probe or full cleanup.
+- **Limits.** These are known and stated in the approval where they matter:
+  - no IP network and no `start_process` (above);
+  - no memory limit (macOS refuses address-space limits); CPU time and file
+    size limits apply;
+  - `ls /` lists the top-level names, the mount points can be listed, and
+    any host path can be tested for existence, though not read or listed;
+  - `/System/Volumes` lists its volumes' top-level names; paths through it
+    resolve to the same rules (a host file is still absent, a DENIED file
+    still `EACCES`);
+  - process IDs, their session and group IDs, and whether they are
+    sandboxed can be tested;
+  - `/dev/disk0` answers `EPERM` rather than `ENOENT`, so its existence
+    shows (it cannot be opened);
+  - top-level files are matched by path, not bound by inode: if Seraph
+    replaces one by rename while a command runs, the command sees the new
+    file under the same rule;
+  - a command that daemonizes is ended with its launch: nothing a command
+    starts outlives `run_command`, so a server it starts for later commands
+    will not survive (and could not listen anyway);
+  - `/usr/bin/sed` (BSD sed) has no `--sandbox`; its `w` and `r` files are
+    confined by the view like any other open;
+  - the Xcode shims in `/usr/bin` (`python3`, `clang`, `make`) cannot reach
+    the developer tools from inside the sandbox; Seraph runs `git` and
+    `python3` from the resolved runtime, and `uv venv` needs `--python`;
+  - `sandbox-exec` is deprecated by Apple, though it works on current macOS
+    (verified on macOS 26).
 
 ### Repository-work capability seam (#1328)
 
@@ -4002,17 +4106,52 @@ above each panel it absorbed, except where the panel already shows that name
 | --- | --- |
 | **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
 | **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
-| **Accounts** | Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook, Native |
+| **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
 | **Extensions** | Skills, Discover, MCP |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+Each Accounts card (#1280 PR 4, `AccountCard` in
+`frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
+one plain status line and at most one button; everything else sits under a
+closed **Details**, which holds the panel's earlier controls unchanged. The
+status comes from the same read the controls use, and the first state that
+applies wins:
+
+| Card | States, in order (button in bold) |
+| --- | --- |
+| Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, which opens Details on **Grant transit consent**) · Paired and allowed, but delivery not live yet · Paired, notices on (only when live delivery exists). While paired, a problem Telegram reported turns the card amber |
+| Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Sign in to connect (no button) · Not connected (**Connect calendar**). When a later read fails, a connected card turns amber and says it shows the last state seen |
+| Mail | The same states for Gmail, with **Connect Gmail**, including the sign-in and last-state-seen lines |
+| GitHub | Checking · can't read (**Try again**) · Needs your OK, no repository chosen (**Choose repository**) · Needs a credential (**Choose credential**) · Allowed for owner/repository · Needs your OK for owner/repository, or again after a new login (**Give your OK**) |
+| Forgejo | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, since the retry under Details needs that read) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · disconnected, set it up again (**Set up**) · Set up, but Forgejo isn't available to verify the account (**Review**) · Set up, account not verified (**Verify account**, which opens on the reading OK, or on the Goal the session job needs once reading is allowed) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
+| Moltbook | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, and stays until that whole read succeeds) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · Off after being turned off (**Set up**) · Set up, account not checked yet (amber; every new import starts here) · Set up as account, not claimed yet (amber) · Set up as account |
+| Desktop | Checking · can't read · live (**Send test notification**; the copy under Details shows only while the link is down) · turned off · needs a permission · running, waiting for a window · not running. The second line counts waiting desktop notifications, and says when a later read failed and the line is the last state seen (that wins over a test result). When the app is off on purpose it points to how to turn it on |
+
+A button whose only job is to open Details (Pair Telegram, Connect calendar,
+Connect Gmail, Choose repository, Give your OK, Set up, Verify account, Review)
+opens it on the first field to fill in, or on the control to check, and then
+steps aside. No card button saves anything or gives consent: consent is given
+only under Details, next to its explanation. **Try again** re-reads, and
+**Send test notification** is the panel's existing test. A save still in flight
+is not shown as unconfirmed. When a later read or action fails, GitHub, Forgejo and Moltbook keep
+their last line but turn amber and say it may be out of date. Calendar reschedule profiles sit under the Calendar card's
+Details, GitHub activity under GitHub's, and selected-text pairing under
+Desktop's. If the field to focus is disabled, focus stays on the card's
+Details control. Button words several cards share carry the card's name for
+screen readers ("Set up Forgejo", "Try again for Telegram", "Review Calendar").
+A card says Checking until its first read answers; Moltbook's Details refresh
+and retry wait for that read. After a desktop test notification the card shows
+the result beside the current waiting count. A Settings deep link to an
+Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
+Desktop**) opens that card's Details.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
-and scrolls that panel into view, for example `native` opens Accounts at
-Native, `policies` opens General at Policies, `audit` opens Diagnostics, and
+and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
+its Details open, `policies` opens General at Policies, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
 background inference. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
@@ -4114,6 +4253,105 @@ capability, a conversation too large for the model, unreadable configuration or
 NEAR not answering. The WebSocket error frame carries `code`,
 `recovery_action` and `settings_section: "model"`; the chat shows an **Open
 Settings** button that opens the Model tab with the card in view.
+
+### Run the text slot on your own server (ADR-040, #1452 PR 2 and PR 3)
+
+Status: **Partial** until live operator use; nothing is enabled by default.
+In **Settings → Model → Where models run** (below the Model card):
+
+1. Each slot shows **NEAR AI** or **Your own server**. NEAR AI is selected for
+   every slot. Only text can move; Screenshots and Memory search show the
+   own-server choice as "coming soon". Choosing Your own server saves nothing
+   by itself.
+2. Enter the server address (for example `http://gpu-host:18081/v1`) and, if
+   the server wants one, an API key. The key is write-only: afterwards the
+   panel shows only "API key saved (fingerprint …)", with **Replace key** and
+   **Remove key**. A note says the server must be on this computer, the local
+   network or Tailscale, and recommends `https` or a Tailscale name for a
+   computer that moves between networks.
+3. **Check server** reads the model list (no inference, none of your data)
+   and says how long the server took and how many models it lists. Models
+   that are not loaded yet are listed too. A refused address or a server that
+   did not answer is explained in plain words (public address, wrong path,
+   Seraph's own port, not answering, and so on). Editing the address after the
+   check needs a new check.
+4. Pick the text model from that list and set the input and output limits,
+   the timeout (up to 600 s; the note says a slow model load holds the one
+   shared inference slot and delays every other request, NEAR chat included)
+   and an optional temperature.
+5. Tick the box under the honest label from the backend ("Your own server —
+   text is sent unencrypted to `<host>`" for `http`, "… sent over HTTPS to
+   `<host>`" for `https`). The box is never pre-ticked, and it is asked again
+   whenever consent would not carry over: any change to a slot setting
+   (model, input or output limit, timeout or temperature), another address,
+   endpoint revision or key, or a revoke. A tick is cleared as soon as any of
+   those inputs changes. Without a label in exactly that form, naming the
+   address's host, the panel asks for no consent and cannot save. When Save
+   is off, a line says why. **Save and use for text** stores the slot.
+6. Once the slot is ready, **Test** sends one real request with fixed text
+   and shows whether the server answered, how long it took and the model it
+   reported. It runs only on your click and waits at most 180 s; the first
+   call to a model that is not loaded yet can be slow.
+7. **Use NEAR AI for text** moves text back; the NEAR chat setup is kept but
+   needs its OK again in the Model card.
+
+The Model card at the top reports the own server when text runs there: "Chat
+is on." with the model, the host, the honest label and "No charge — this is
+your own server.", or "Chat is blocked." / "Chat is paused. It needs your OK
+for your own server." with the plain reason (address changed, model not
+listed, not checked, server did not answer, egress revoked, …) and a button
+to the server settings. When only last-known settings could be read, it says
+"Can't check chat on your own server right now." and never shows chat as on. It shows no NEAR key, model or check controls while text is on the
+own server, and **Diagnostics → NEAR slots** hides the NEAR controls of a
+slot that runs on the own server. The card follows the own-server chat route
+in `/api/runtime/status` (`active_provider_policy: "own_server_only"`, route
+"Your own server (`<host>`)"): chat is on only when that route is ready, and
+a blocked route shows its plain reason. If the route is missing, the card
+uses the slot status from `GET /api/settings/model-fabric` to say why chat is
+blocked, but never shows it as on. The cockpit chat status names the same
+route and, when blocked, the same plain reason. The "Where models run" line itself is a settings
+statement ("Text is set to your own server at `<host>`"): green only when the
+chat route is ready, with the route's reason when it is blocked, and "Last
+known: …" when only last-known settings could be read.
+
+The same steps through the API (authenticated operator):
+
+1. `POST /api/settings/model-fabric/own-server/check` with
+   `expected_policy_revision` and `base_url` (for example
+   `http://gpu-host:18081/v1`; `/v1` is added when the path is empty). Seraph
+   resolves the name, refuses public, link-local and Tailscale service
+   addresses and its own loopback ports, then reads `GET <base>/models`. The
+   model list (parked models included) and the endpoint revision are stored;
+   a failed check stores nothing and keeps the earlier list. Checking an
+   address other than the saved one keeps the saved slot working; the new
+   address's result is used when you save it. An optional `api_key` is used
+   for this check only; the saved key goes only to the saved address.
+2. `PUT /api/settings/model-fabric` with `own_server`: `base_url`, optional
+   write-only `api_key` (or `clear_api_key`), `slot_providers.text =
+   "own_server"` and `slots.text` (`model_id` from the list, limits, timeout up
+   to 600 s, optional temperature, `data_egress_acknowledged: true`). Vision
+   and embedding cannot be moved yet (`own_server_slot_not_implemented`).
+3. `GET /api/settings/model-fabric` returns `own_server` with the honest label
+   ("Your own server — text is sent unencrypted to `<host>`" for `http`, "…
+   over HTTPS to `<host>`" for `https`), the slot status and a plain reason
+   that points to Settings → Model. The key is never returned.
+4. Optional: `POST /api/settings/model-fabric/canary` with
+   `profile_id: "own_server.text"`, `capability: "text"` sends one fixed test
+   request and reports whether the server answered and how long it took.
+
+Switching the slot's provider, a re-check that finds new addresses, another
+model or a new or removed key withdraws the consent. Saving another scheme,
+host or port without a new key removes the saved key. If the server's address
+changes after the check, requests are refused with
+`own_server_address_changed` until you check again.
+
+While the text slot is on your own server, chat, reports and the Work
+verticals (planning, Work Board proposals, Mail and Calendar drafts,
+research, guardian opportunities) use it, and repository repair asks you to
+allow sending the source to your own server at `<host>`. A chat that cannot
+reach the server says so with the host and opens Settings → Model. A Mail
+or Calendar draft whose request to your server fails is blocked with that
+reason, and nothing is adopted. Every call is recorded at no charge.
 
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
@@ -4707,7 +4945,7 @@ those omissions never become a superiority claim.
 The bounded #920 profile adds **Send neutral Telegram notice** in the current
 task's inspector, available with the installed reviewed program revision.
 Pair the operator/chat and grant Telegram transit consent in
-**Settings → Accounts → Telegram** first (numeric user and chat IDs, write-only bot token,
+**Settings → Accounts → Telegram → Details** first (numeric user and chat IDs, write-only bot token,
 grant/revoke transit consent, unpair over the existing `/api/telegram` API). Explicit status review sends enum metadata; exact denial and cancellation
 use current canonical authority. Sensitive approval and recovery remain in the
 cockpit. Unknown delivery requires visible outbox recovery or an explicit fresh
@@ -4844,9 +5082,8 @@ native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
 - **Sandbox.** On Linux agent commands run in the bubblewrap view; if the probe
   fails (no bwrap, too old, user namespaces denied), command tools answer
   `process_isolation_unavailable:<reason>` before any approval and everything
-  else runs. On macOS the install is allowed with command tools blocked
-  (`platform_unsupported`) until #1129. Seraph never changes kernel or
-  AppArmor settings.
+  else runs. On macOS agent commands run in the Seatbelt sandbox (#1129).
+  Seraph never changes kernel or AppArmor settings.
 - **Refusals.** `-e dev host` points to `-e dev local`; `-e prod local` names
   both production paths. `host up` refuses inside a container, while the
   Compose `backend-prod` container runs, or when another process holds the
@@ -6751,7 +6988,7 @@ physical erasure is not claimed.
 ### Exact Gmail reply send
 
 **Partial:** The [ADR-016](./decisions/016-exact-gmail-reply-send.md) operator
-path imports two separate grants in Settings → Accounts → Mail: readonly + identity and
+path imports two separate grants in Settings → Accounts → Mail → Details: readonly + identity and
 send + identity. Importing credentials grants no provider contact. Choose a
 current finite Goal and explicitly verify both grants against the same mailbox.
 Every refresh requires the exact observed scopes and the same stable identity;
@@ -7055,7 +7292,7 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   (full gh scope; Seraph only issues read GETs)." See the
   [ADR-011 addendum](./decisions/011-finite-github-connection-consent.md#addendum-local-gh-login-as-an-activity-read-source-1264).
 - **Turning it on.** Run `gh auth login` yourself, in your own terminal. Then
-  open Settings → Accounts → GitHub → **GitHub activity for reports** and press **Check
+  open Settings → Accounts → GitHub → Details → **GitHub activity for reports** and press **Check
   gh login**. Seraph runs `gh --version` and `GET /user` and shows the version,
   path and login; it stores nothing. Choose the repositories, tick the
   acknowledgement (optionally the model-analysis box) and press **Enable**. The
@@ -7421,7 +7658,7 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Needs you.** At the top of the navigation rail: pending approvals, from
   `/api/approvals/pending`, open the approvals pane. The shell reads one page of
   8, so a full page shows as **8+**. Queued native desktop
-  notifications open Settings → Accounts → Native. A link leads to Home for next steps,
+  notifications open Settings → Accounts → Desktop with its Details open, and the card says how many wait. A link leads to Home for next steps,
   Inbox decisions and blocked work. If approvals have not loaded, the rail says
   so ("Approvals not confirmed · check again") instead of showing zero.
 - **Narrow windows (#1368).** At 768 px and below the dock sits above the
@@ -8082,7 +8319,7 @@ macOS host readiness, and no measured-quality or learning claim is made.
 
 ### Optional Moltbook adapter profile
 
-The bounded `work.moltbook.v1` adapter uses **Settings → Accounts → Moltbook** and
+The bounded `work.moltbook.v1` adapter uses **Settings → Accounts → Moltbook → Details** and
 existing owner Vault, Goal, approval and durable-job records. Linux and macOS
 core operation does not depend on Moltbook. Selecting a Vault credential is
 local configuration with no Goal or remote-use permission implied. Account
@@ -8193,7 +8430,7 @@ usefulness claim.
 [ADR-029](./decisions/029-profiled-browser-interactions.md) adds two reviewed
 form profiles on the same fixed Forgejo connection: `forgejo.issue-create.v1`
 (new issue in an owned repository) and `forgejo.issue-comment.v1` (comment on an
-existing ordinary issue). In Settings → Accounts → Forgejo, after the backend session job,
+existing ordinary issue). In Settings → Accounts → Forgejo → Details, after the backend session job,
 explicitly activate the profiles you want (activation contacts no provider and
 grants no POST). Prepare a form with its literal title/body: Seraph reads the
 exact form with scripts disabled and shows a protected literal preview. A
@@ -8211,4 +8448,4 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
-In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+In Settings → Accounts → Forgejo → Details, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.

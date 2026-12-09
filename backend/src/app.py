@@ -269,6 +269,9 @@ def _effective_runtime_route_status(runtime: dict[str, str], vlm_status: dict[st
             "backend_health_endpoint": str(vlm_status.get("backend_health_endpoint") or ""),
         }
 
+    from src.model_fabric.own_server import own_server_chat_route_status  # ADR-040: text slot on own server
+    if (own_server_route := own_server_chat_route_status(vlm_status)) is not None:
+        return own_server_route
     near_tee_route = _near_tee_chat_route_status(vlm_status)
     if near_tee_route is not None:
         return near_tee_route
@@ -475,9 +478,9 @@ def _adr035_chat_identity(
     of the stale retired default. Readiness and reasons are left untouched.
     """
     policy = route_status.get("active_provider_policy")
-    if policy not in {"near_tee_only", "none_openrouter_retired"}:
+    if policy not in {"near_tee_only", "own_server_only", "none_openrouter_retired"}:
         return runtime, route_status
-    model = str(route_status.get("model") or "") if policy == "near_tee_only" else ""
+    model = str(route_status.get("model") or "") if policy in {"near_tee_only", "own_server_only"} else ""
     if model:
         return {
             **runtime,
@@ -652,21 +655,27 @@ async def lifespan(app: FastAPI):
 
 
 def _log_agent_command_host() -> None:
-    """Say once at startup when agent command tools are blocked on this host (#1103, ADR-038).
+    """Say once at startup what agent command tools can do on this host (#1103, ADR-038, #1129).
 
-    Decided without probing: macOS and Windows never provide the process
-    sandbox, and a container under an AppArmor profile other than
-    seraph-backend cannot mount it (#1135), so their typed reason is known.
-    Any other Linux host or container is probed at its first command and
-    reports its own reason then.
+    Decided without probing: Windows never provides the process sandbox, and
+    a container under an AppArmor profile other than seraph-backend cannot
+    mount it (#1135), so their typed reason is known. On macOS ``run_command``
+    runs in the Seatbelt sandbox and ``start_process`` is always refused. Any
+    other Linux host or container, and macOS, is probed at its first command
+    and reports its own reason then.
     """
     from src.execution.process_isolation import (
         CONTAINER_APPARMOR_REMEDY, apparmor_label, container_apparmor_blocks, in_container)
 
-    if sys.platform != "linux":
+    if sys.platform == "darwin":
+        logging.getLogger(__name__).info(
+            "Agent commands on macOS: run_command runs in the Seatbelt sandbox (checked at the first command); "
+            "start_process is refused (process_isolation_unavailable:macos_listeners_not_supported) because the "
+            "macOS sandbox cannot keep a server's port on this computer only")
+    elif sys.platform != "linux":
         logging.getLogger(__name__).warning(
             "Agent command tools are blocked on this host (process_isolation_unavailable:platform_unsupported): "
-            "they need the Linux bubblewrap sandbox")
+            "they need the Linux bubblewrap sandbox or the macOS Seatbelt sandbox")
     elif in_container() and container_apparmor_blocks(apparmor_label()):
         logging.getLogger(__name__).warning(
             "Agent command tools are blocked in this container "

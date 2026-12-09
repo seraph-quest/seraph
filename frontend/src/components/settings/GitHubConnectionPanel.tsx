@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, markMaybeStale, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 export const GITHUB_ACTIONS = [
   ["github_issue_write", "Create issues"],
@@ -14,10 +15,14 @@ type Connection = { id: string | null; repository: string | null; revision: numb
   mode: string; credential_configured: boolean; active_job_id: string | null;
   consent: { state: string; actions: Action[]; root_bound: boolean } };
 
-export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
+export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId, children }: {
   ownerPrincipalId?: string | null; ownerSessionId?: string | null;
+  /** More GitHub controls, shown under the same Details. */
+  children?: ReactNode;
 }) {
   const generation = useRef(0);
+  const details = useCardDetails();
+  const [reload, setReload] = useState(0);
   const [connection, setConnection] = useState<Connection | null>(null);
   const [keys, setKeys] = useState<string[]>([]);
   const [repository, setRepository] = useState("");
@@ -54,7 +59,7 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
     return () => { ++generation.current; controller.abort(); window.clearTimeout(timer); };
     // Authority resets on owner/root changes, including a new login.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ownerPrincipalId, ownerSessionId]);
+  }, [ownerPrincipalId, ownerSessionId, reload]);
 
   async function mutate(stop = false) {
     if (!connection || pending) return;
@@ -84,23 +89,65 @@ export function GitHubConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
     } finally { window.clearTimeout(timer); if (current === generation.current) setPending(false); }
   }
 
-  return <section className="space-y-3 px-1" aria-label="GitHub connection">
+  const card = githubCard(connection, error);
+  const reveal = (label: string, focusId: string) => details.open ? null
+    : <button type="button" className={settingsActionClass} onClick={() => details.reveal(focusId)}>{label}</button>;
+  const action = card.kind === "unreadable"
+    ? <button type="button" className={settingsActionClass} onClick={() => setReload(value => value + 1)}>Try again</button>
+    : card.kind === "no-repository" ? reveal("Choose repository", "github-repository")
+      : card.kind === "no-credential" ? reveal("Choose credential", "github-credential")
+        : card.kind === "needs-ok" ? reveal("Give your OK", `github-action-${GITHUB_ACTIONS[0][0]}`)
+        : null;
+
+  return <AccountCard label="GitHub" status={card.status} tone={card.tone} detail={card.detail} action={action} details={details}>
+  <section className="space-y-3 px-1" aria-label="GitHub connection">
     <p>Allow named GitHub actions for this repository and current login. Every publication still requires its own exact approval.</p>
     <p role="status">{connection ? `${connection.consent.state.replace(/_/g, " ")} · ${connection.repository ?? "No repository"}` : "Loading GitHub connection"}</p>
     {!!connection?.consent.actions.length && <p>{connection.consent.root_bound ? "Current login" : "Different login; consent required"}</p>}
     {!!connection?.consent.actions.length && <p>Allowed: {connection.consent.actions.map(action => GITHUB_ACTIONS.find(item => item[0] === action)?.[1] ?? action).join(", ")}</p>}
     {connection?.active_job_id && <p>A publication holds this connection. Stop remains available; reconcile its uncertain effects before changing scope.</p>}
-    <label className="block">Repository <input aria-label="GitHub repository" value={repository} onChange={event => { setRepository(event.target.value); setAcknowledged(false); }} placeholder="owner/repository" /></label>
-    <label className="block">Vault credential <select aria-label="GitHub vault credential" value={key} onChange={event => { setKey(event.target.value); setAcknowledged(false); }}>
+    <label className="block">Repository <input id="github-repository" aria-label="GitHub repository" value={repository} onChange={event => { setRepository(event.target.value); setAcknowledged(false); }} placeholder="owner/repository" /></label>
+    <label className="block">Vault credential <select id="github-credential" aria-label="GitHub vault credential" value={key} onChange={event => { setKey(event.target.value); setAcknowledged(false); }}>
       <option value="">Select an existing vault key</option>{keys.map(value => <option key={value}>{value}</option>)}
     </select></label>
     <p>The credential supplies access; it does not grant consent.</p>
     <fieldset><legend>Allowed actions</legend>{GITHUB_ACTIONS.map(([value, label]) => <label className="block" key={value}>
-      <input type="checkbox" checked={actions.includes(value)} onChange={event => { setActions(old => event.target.checked ? [...old, value] : old.filter(item => item !== value)); setAcknowledged(false); }} /> {label}
+      <input id={`github-action-${value}`} type="checkbox" checked={actions.includes(value)} onChange={event => { setActions(old => event.target.checked ? [...old, value] : old.filter(item => item !== value)); setAcknowledged(false); }} /> {label}
     </label>)}</fieldset>
     <label className="block"><input type="checkbox" checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /> I consent to these actions for this repository and current login until I stop them or change the connection.</label>
     <button disabled={pending || !connection || !!connection.active_job_id || !ownerSessionId || !acknowledged || !actions.length || !repository || !key} onClick={() => void mutate()}>Save explicit consent</button>
     <button disabled={pending || !connection?.id} onClick={() => void mutate(true)}>Stop GitHub writes</button>
     {error && <p role="alert">{error}</p>}
-  </section>;
+  </section>
+  {children}
+  </AccountCard>;
+}
+
+type GitHubCard = { kind: "checking" | "unreadable" | "no-repository" | "no-credential" | "needs-ok" | "allowed"; status: string; tone: SettingsTone; detail?: string };
+
+/** The card's plain status, from the same connection read the controls use. */
+export function githubCard(connection: Connection | null, error: string | null): GitHubCard {
+  if (!connection) {
+    return error
+      ? { kind: "unreadable", status: "Seraph can't read GitHub's status.", tone: "bad" }
+      : { kind: "checking", status: "Checking GitHub…", tone: "off" };
+  }
+  const card = githubConnectionCard(connection);
+  return error ? markMaybeStale(card) : card;
+}
+
+function githubConnectionCard(connection: Connection): GitHubCard {
+  const busy = connection.active_job_id ? "A publication is using this connection right now." : undefined;
+  if (!connection.repository) return { kind: "no-repository", status: "Needs your OK. No repository chosen.", tone: "warn", detail: busy };
+  if (!connection.credential_configured) return { kind: "no-credential", status: `Needs a credential for ${connection.repository}.`, tone: "warn", detail: busy };
+  if (connection.consent.state === "active" && connection.consent.root_bound) {
+    return { kind: "allowed", status: `Allowed for ${connection.repository}.`, tone: "good", detail: busy ?? "Each change still asks for your approval." };
+  }
+  const relogin = connection.consent.actions.length > 0 && !connection.consent.root_bound;
+  return {
+    kind: "needs-ok",
+    status: relogin ? `Needs your OK again for ${connection.repository}. You signed in again.` : `Needs your OK for ${connection.repository}.`,
+    tone: "warn",
+    detail: busy,
+  };
 }

@@ -133,7 +133,7 @@ shutdown does it before the workspace owner lease is released, and no
 command inherits a backend descriptor. The `seraph.sandbox.v1` seam check
 stays the last step before the child exists.
 
-Hosts without the sandbox, including macOS and Windows
+Hosts without the sandbox, including Windows
 (`platform_unsupported`) and a container without the shipped profiles
 (`container_apparmor_profile_missing`, `container_sandbox_denied:<host reason>`), are
 **blocked**: these tools return
@@ -164,9 +164,10 @@ Proof and limits:
   operator chose to every agent command; Seraph refuses its own, the ingress
   and the frontend dev-server ports but cannot detect another proxy an
   operator runs in front of it, so Settings says not to add one;
-- a macOS Seatbelt adapter
-  ([#1129](https://github.com/seraph-quest/seraph/issues/1129)) is follow-up
-  work.
+- macOS (the Seatbelt adapter,
+  [#1129](https://github.com/seraph-quest/seraph/issues/1129)) and the Docker
+  backend ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) have
+  their own entries below.
 
 Agent commands in the Docker backend
 ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are **Shipped**:
@@ -188,6 +189,26 @@ on PR #1458 (the run itself shows cancelled: a newer push superseded its
 other jobs). On Docker Desktop (no AppArmor) the same
 checks and a root-image-to-new-image production upgrade were run by hand;
 agent commands in the container have no internet (no pasta in the image).
+
+**macOS agent commands: Partial
+([#1129](https://github.com/seraph-quest/seraph/issues/1129)).** `run_command`
+runs under a Seatbelt (`sandbox-exec`) profile behind the same posture
+contract: the same DENIED, READ_ONLY and read-only-level rules with the same
+errors, host files outside the workspace and runtime unreadable (`ENOENT`;
+any host path can still be tested for existence),
+no process listing or reading other processes' arguments, no IP network at
+all (every bind and connect `EPERM`; Unix sockets in the workspace or worker
+folder only), and teardown that finds double-forked `setsid` children by a
+per-launch sandbox token and freezes every member before killing them all.
+`start_process` is refused with
+`process_isolation_unavailable:macos_listeners_not_supported`: Seatbelt
+cannot keep a listener on loopback only. Still missing: a backend-owned
+127.0.0.1 forwarder to Unix sockets in the worker folder, which would let
+macOS run background servers (the second #1129 change). Verified on one Mac
+(macOS 26, Apple silicon); CI runs Linux only, so these tests skip there.
+Known limits: no memory limit, top-level files matched by path rather than
+inode, top-level names of `/` visible, and `sandbox-exec` is deprecated by
+Apple.
 
 Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
 is **Shipped** for the mechanics below; no real install or
@@ -224,8 +245,8 @@ its running agent command ends with it and
 that `restore` can then take the workspace. Not tried: a real `host build` from
 an empty checkout, a real HTTPS ingress, the systemd unit running under systemd
 (`systemd-analyze verify` accepts it), and an agent command started by a live
-model turn on such an install. macOS native production blocks agent commands
-until #1129; a launchd file and a remote ingress are not provided.
+model turn on such an install. On macOS `run_command` runs in the Seatbelt
+sandbox and `start_process` is refused (#1129); a launchd file and a remote ingress are not provided.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50
@@ -1734,8 +1755,12 @@ the Constitution and ADRs remain the target authority.
 Readiness remains specific to the selected profile. The CPU core, canonical
 workspace and operator controls work without a local model, GPU, VLM service or
 optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
-accepts the operator's own OpenAI-compatible server as a per-slot choice; it
-is **Planned**: no route uses it yet. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+accepts the operator's own OpenAI-compatible server as a per-slot choice. The
+text slot on the operator's own server is **Partial** (PR 2 backend, PR 3
+Settings → Model controls): the operator can check the server, pick a listed
+model, consent under the honest label, save the slot and run Test from
+Settings → Model, and text routes, the Work verticals and repository repair
+dispatch to it; vision and embeddings stay on NEAR. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator
@@ -1842,6 +1867,51 @@ Since #1147 PR3b (ADR-035) the route uses the shared NEAR client: every NEAR
 text request, inference and billing readback, also sends
 `x-no-aliasing: true`; the response model echo check is unchanged. The ADR-035
 catalog-receipt gate for `near.text` is not implemented yet.
+
+## Text slot on the operator's own server (ADR-040, #1452 PR 2 and PR 3)
+
+**Partial** until live operator use. PR 3 adds the Settings → Model
+controls ("Where models run": NEAR AI or Your own server per slot, text only;
+address, write-only key with fingerprint readback, Check server, model picker
+that lists parked models, limits with the 600 s timeout note, explicit
+consent under the backend's honest label, Test, plain blocked messages) and
+own-server states in the Model card, covered by mocked-fetch component tests
+(`frontend/src/components/settings/OwnServerPanel.test.tsx`,
+`ModelCard.test.tsx`, `frontend/src/lib/modelFabric.ownServer.test.ts`). The
+Model card treats the own-server chat route in `/api/runtime/status`
+(`active_provider_policy: "own_server_only"`) as authoritative, as it does
+the NEAR route: chat is on only when that route is ready, and a blocked
+route shows its plain `reason_label`. Without that route, or from last-known
+settings, the card falls back to the slot status and never shows chat as on.
+The cockpit chat status shows the same route and plain reason. Disabled by default; an existing settings file reads back unchanged. The
+`own_server` provider serves the text slot (non-streaming, streaming and
+chat-agent tool turns) when the operator sets the slot's provider to their own
+server. `POST /api/settings/model-fabric/own-server/check` resolves the
+entered base URL, refuses any address outside loopback, RFC 1918, ULA and the
+Tailscale range (and Tailscale's service addresses, link-local and Seraph's own
+loopback ports), reads `GET <base>/models` over the pinned client and stores
+the endpoint record and model list in `own-server-endpoint.json`; the endpoint
+revision changes only when the base URL or the address set changes. The
+model-fabric PUT takes `own_server` as its own witnessed mutation (write-only
+`vault:own_server_api_key`, fingerprint readback, per-slot provider choice,
+explicit acknowledgement); consent is bound to the provider, the endpoint
+revision and the model. Every request re-resolves the host and refuses with
+`own_server_address_changed` before sending anything when the address set
+moved; failures (`own_server_unreachable`, `own_server_timeout`,
+`own_server_http_error`, `own_server_redirect_refused`) fail the request with
+no fallback to NEAR. Calls run inside the shared broker lease and settle at
+zero cost (receipt cost kind `no_charge`, "operator's own server, no
+charge"). The model-fabric canary endpoint runs the own-server Test over the
+pinned client. The Work verticals (planning, Work Board proposals, Mail,
+Calendar, research, guardian opportunities) reach the slot through the shared
+vertical helper (journey tests cover planning, proposals, Mail, research and
+repository repair; Calendar meeting prep and guardian opportunities share the
+helper without an own-server journey test yet); repository repair consents to
+the exact own-server body and target and its code-egress consent names the own
+server and its host. A check
+of an unsaved address never replaces the saved slot's record, and a saved key
+is dropped when the scheme, host or port changes without a new key. Vision
+and embeddings on the operator's server are not part of PR 2.
 
 ## NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
@@ -1986,6 +2056,14 @@ output stay in that fold until a later #1280 slice. Evidence is component
 tests covering every old id and a mocked-API browser check of the Native and
 MCP deep links; the only backend changes are user-facing path strings. See the
 [app guide](./12-current-app-guide.md#settings-tabs-1280).
+#1280 PR 4 gives every Accounts panel (Telegram, Calendar, Mail, GitHub,
+Forgejo, Moltbook, Desktop) one card: a plain status line, at most one button,
+and the earlier controls unchanged under a closed Details. No request, payload
+or consent changed, and no card button gives consent. Cards read the backend's
+own mode (a disabled or unclaimed Moltbook account, a revoked Forgejo session)
+rather than only whether a row exists, and a deep link to a card opens its
+Details. Evidence is component tests per card state and a
+mocked-API browser check at 1440, 1024 and 390 px, in dark and light.
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 
@@ -2176,7 +2254,7 @@ expiry. Scheduled jobs that may call the text route stay ON by default with
 per-job toggles and call estimates; a disabled job makes no model call and
 reports `disabled_by_operator`. Chat distinguishes a mid-turn agent block
 (earlier calls reached the provider) from a preflight block. The former $0.50
-request bound and its overrun latch were removed by ADR-037 (#1284). Settings → Accounts → Telegram pairs and grants transit
+request bound and its overrun latch were removed by ADR-037 (#1284). Settings → Accounts → Telegram → Details pairs and grants transit
 consent over the existing API. Offline tests intercept all inference; a real
 OpenRouter session remains externally unverified. See the
 [current app guide](./12-current-app-guide.md#daily-use-readiness-1068).

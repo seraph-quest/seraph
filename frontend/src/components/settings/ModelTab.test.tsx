@@ -211,6 +211,9 @@ describe("ModelTab", () => {
     expect(screen.getByRole("region", { name: "Model card" })).toBeInTheDocument();
     expect(row("Screenshot analysis")).toBeInTheDocument();
     expect(row("Memory search")).toBeInTheDocument();
+    // ADR-040: "Where models run" sits on the Model tab, NEAR AI by default.
+    expect(row("Where models run")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Text: NEAR AI" })).toBeChecked();
     expect(screen.queryByRole("region", { name: "Budget" })).not.toBeInTheDocument();
     for (const moved of ["Advanced and diagnostics", "Model fabric", "Screenshot Folder", "End-of-day reports", "Cordis runtime host"]) {
       expect(screen.queryByText(moved)).not.toBeInTheDocument();

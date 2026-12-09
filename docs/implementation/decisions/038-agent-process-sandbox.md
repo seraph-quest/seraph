@@ -249,8 +249,10 @@ object, as before.
     without probing), and `container_sandbox_denied:<host reason>` when the probe's
     namespace or mount is refused there (the shipped Compose options are
     missing).
-- **Blocked hosts.** Hosts that cannot provide the sandbox, including macOS
-  and Windows (`platform_unsupported`, decided without probing), block
+- **Blocked hosts.** Hosts that cannot provide the sandbox, including
+  Windows (`platform_unsupported`, decided without probing; macOS was in
+  this list until the Seatbelt adapter of #1129, which runs `run_command`
+  only: `start_process` on macOS answers `macos_listeners_not_supported`), block
   `run_command` and `start_process` with
   `process_isolation_unavailable:<reason>` before any approval is created:
   the approval wrapper asks the tool's `get_approval_preflight_error` first.
@@ -374,8 +376,8 @@ and does not independently re-verify those products.
 - **Shipped since:** agent commands inside containers
   ([#1135](https://github.com/seraph-quest/seraph/issues/1135)); see
   "Docker runs the same sandbox" above.
-- **Follow-ups:** a macOS Seatbelt adapter
-  ([#1129](https://github.com/seraph-quest/seraph/issues/1129)), and the network policy of
+- **Follow-ups:** `start_process` on macOS (the rest of the Seatbelt adapter,
+  [#1129](https://github.com/seraph-quest/seraph/issues/1129)), and the network policy of
   [ADR-039](./039-agent-session-network.md) ([#1130](https://github.com/seraph-quest/seraph/issues/1130)),
   whose operator allow-list slice is still to come (internet through `pasta`
   is built).

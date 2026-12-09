@@ -23,7 +23,7 @@ from .contracts import (
     ModelCapability,
 )
 from .configuration import effective_workload_policy
-from .contracts import NEAR_TEE_PROVIDER_KIND
+from .contracts import NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND
 from .retirement import OpenRouterRetiredRouteError, ProviderRetiredError, openrouter_retired
 
 
@@ -233,7 +233,7 @@ def build_canonical_inference_context(
 ) -> InferenceRequestContext:
     """Build one fail-closed context from a registered production route."""
     spec = canonical_route_spec(runtime_path)
-    # ADR-035: a usable NEAR TEE slot is the route's only active provider.
+    # ADR-035: a usable NEAR TEE (or ADR-040 own-server) slot is the route's only active provider.
     # Otherwise, with OpenRouter retired, fail closed first, before identity,
     # accounting, admission or transport, so every caller gets its existing
     # route-denial handling with the stable ``openrouter_retired`` reason.
@@ -244,7 +244,10 @@ def build_canonical_inference_context(
             # An unreadable policy is never a route; keep the stable denial.
             raise OpenRouterRetiredRouteError() from ProviderRetiredError()
         raise
-    near_tee_route = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) == (NEAR_TEE_PROVIDER_KIND,)
+    # ADR-040: a route follows its slot; a slot on the operator's own server
+    # is that route's only provider, exactly like a NEAR TEE slot.
+    near_tee_route = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) in (
+        (NEAR_TEE_PROVIDER_KIND,), (OWN_SERVER_PROVIDER_KIND,))
     if openrouter_retired() and not near_tee_route:
         raise OpenRouterRetiredRouteError() from ProviderRetiredError()
 

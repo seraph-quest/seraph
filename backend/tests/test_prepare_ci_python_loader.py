@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import struct
 import tarfile
+import tempfile
 
 import pytest
 
@@ -81,8 +82,15 @@ def tool_archive(monkeypatch):
 
 
 @pytest.fixture
-def selected(monkeypatch, tmp_path):
-    prefix = tmp_path / 'selected'
+def selected(monkeypatch):
+    # The loader holds every directory from / and refuses any change to one, so the
+    # fixture lives in a private repository directory: under /tmp another process
+    # adding an entry to a shared ancestor failed the derivation as drift.
+    with tempfile.TemporaryDirectory(prefix='fixture-', dir=Path(__file__).parent) as directory:
+        yield _selected(monkeypatch, Path(directory) / 'selected')
+
+
+def _selected(monkeypatch, prefix):
     original = elf_fixture(str(prefix / 'lib'))
     files = {loader.shared.EXECUTABLE[0]: original,
              loader.shared.SHARED[0]: b'fixture genuine shared bytes',

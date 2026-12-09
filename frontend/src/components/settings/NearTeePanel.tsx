@@ -14,6 +14,8 @@ interface Props {
   policyRevoked?: boolean;
   onSave: (payload: Record<string, unknown>) => Promise<ModelFabricSettingsStatus>;
   onRefreshed?: (next: ModelFabricSettingsStatus) => void;
+  /** ADR-040: slots the operator moved to their own server; their NEAR controls are hidden. */
+  ownServerSlots?: readonly NearTeeSlotName[];
 }
 interface Draft { enabled: boolean; model: string; maxInput: string; maxOutput: string; timeout: string; ttl: string }
 
@@ -54,7 +56,7 @@ function refused(prefix: string, reason: unknown): unknown {
   return reason instanceof NearTeeRequestError && reason.status !== null ? new Error(prefix + reason.message) : reason;
 }
 
-export function NearTeePanel({ setup, stale, policyRevision, policyRevoked = false, onSave, onRefreshed }: Props) {
+export function NearTeePanel({ setup, stale, policyRevision, policyRevoked = false, onSave, onRefreshed, ownServerSlots = [] }: Props) {
   const [revision, setRevision] = useState(policyRevision);
   const [credential, setCredential] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -93,7 +95,11 @@ export function NearTeePanel({ setup, stale, policyRevision, policyRevoked = fal
       <div className="sm:col-span-2">NEAR TEE key: {setup?.key_present ? "present" : "not configured"}</div>
       <label className="sm:col-span-2">NEAR TEE API key · write only<input className={inputClass + " mt-1 w-full"} aria-label="NEAR TEE API key" type="password" autoComplete="new-password" value={credential} onChange={e => setCredential(e.target.value)} placeholder="Blank keeps the existing key" /></label>
     </fieldset>
-    {SLOTS.map(spec => <SlotEditor key={spec.name} spec={spec} slot={setup?.slots[spec.name] ?? null} stale={stale}
+    {SLOTS.map(spec => ownServerSlots.includes(spec.name)
+      ? <div key={spec.name} className="mt-2 border-t border-retro-text/10 pt-2 text-[10px]" data-testid={`near-tee-${spec.name}-own-server`}>
+          {spec.prefix} · {spec.title}: this slot runs on your own server, so its NEAR controls are hidden. Switch it back under Where models run in Settings → Model.
+        </div>
+      : <SlotEditor key={spec.name} spec={spec} slot={setup?.slots[spec.name] ?? null} stale={stale}
       revision={revision} setRevision={setRevision} policyRevoked={policyRevoked}
       maxTimeout={spec.name === "vision" ? Math.floor(setup?.vision_max_timeout_seconds ?? DEFAULT_VISION_MAX_TIMEOUT) : 120}
       reasoningMaxOutput={setup?.reasoning_recommended_max_output_tokens ?? DEFAULT_REASONING_MAX_OUTPUT}

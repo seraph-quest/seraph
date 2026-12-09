@@ -4217,11 +4217,67 @@ NEAR not answering. The WebSocket error frame carries `code`,
 `recovery_action` and `settings_section: "model"`; the chat shows an **Open
 Settings** button that opens the Model tab with the card in view.
 
-### Run the text slot on your own server (ADR-040, #1452 PR 2)
+### Run the text slot on your own server (ADR-040, #1452 PR 2 and PR 3)
 
-Status: **Partial, backend only**; nothing is enabled by default and the
-Settings → Model controls come in PR 3. Through the API (authenticated
-operator):
+Status: **Partial** until live operator use; nothing is enabled by default.
+In **Settings → Model → Where models run** (below the Model card):
+
+1. Each slot shows **NEAR AI** or **Your own server**. NEAR AI is selected for
+   every slot. Only text can move; Screenshots and Memory search show the
+   own-server choice as "coming soon". Choosing Your own server saves nothing
+   by itself.
+2. Enter the server address (for example `http://gpu-host:18081/v1`) and, if
+   the server wants one, an API key. The key is write-only: afterwards the
+   panel shows only "API key saved (fingerprint …)", with **Replace key** and
+   **Remove key**. A note says the server must be on this computer, the local
+   network or Tailscale, and recommends `https` or a Tailscale name for a
+   computer that moves between networks.
+3. **Check server** reads the model list (no inference, none of your data)
+   and says how long the server took and how many models it lists. Models
+   that are not loaded yet are listed too. A refused address or a server that
+   did not answer is explained in plain words (public address, wrong path,
+   Seraph's own port, not answering, and so on). Editing the address after the
+   check needs a new check.
+4. Pick the text model from that list and set the input and output limits,
+   the timeout (up to 600 s; the note says a slow model load holds the one
+   shared inference slot and delays every other request, NEAR chat included)
+   and an optional temperature.
+5. Tick the box under the honest label from the backend ("Your own server —
+   text is sent unencrypted to `<host>`" for `http`, "… sent over HTTPS to
+   `<host>`" for `https`). The box is never pre-ticked, and it is asked again
+   whenever consent would not carry over: any change to a slot setting
+   (model, input or output limit, timeout or temperature), another address,
+   endpoint revision or key, or a revoke. A tick is cleared as soon as any of
+   those inputs changes. Without a label in exactly that form, naming the
+   address's host, the panel asks for no consent and cannot save. When Save
+   is off, a line says why. **Save and use for text** stores the slot.
+6. Once the slot is ready, **Test** sends one real request with fixed text
+   and shows whether the server answered, how long it took and the model it
+   reported. It runs only on your click and waits at most 180 s; the first
+   call to a model that is not loaded yet can be slow.
+7. **Use NEAR AI for text** moves text back; the NEAR chat setup is kept but
+   needs its OK again in the Model card.
+
+The Model card at the top reports the own server when text runs there: "Chat
+is on." with the model, the host, the honest label and "No charge — this is
+your own server.", or "Chat is blocked." / "Chat is paused. It needs your OK
+for your own server." with the plain reason (address changed, model not
+listed, not checked, server did not answer, egress revoked, …) and a button
+to the server settings. When only last-known settings could be read, it says
+"Can't check chat on your own server right now." and never shows chat as on. It shows no NEAR key, model or check controls while text is on the
+own server, and **Diagnostics → NEAR slots** hides the NEAR controls of a
+slot that runs on the own server. The card follows the own-server chat route
+in `/api/runtime/status` (`active_provider_policy: "own_server_only"`, route
+"Your own server (`<host>`)"): chat is on only when that route is ready, and
+a blocked route shows its plain reason. If the route is missing, the card
+uses the slot status from `GET /api/settings/model-fabric` to say why chat is
+blocked, but never shows it as on. The cockpit chat status names the same
+route and, when blocked, the same plain reason. The "Where models run" line itself is a settings
+statement ("Text is set to your own server at `<host>`"): green only when the
+chat route is ready, with the route's reason when it is blocked, and "Last
+known: …" when only last-known settings could be read.
+
+The same steps through the API (authenticated operator):
 
 1. `POST /api/settings/model-fabric/own-server/check` with
    `expected_policy_revision` and `base_url` (for example

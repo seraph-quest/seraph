@@ -27,7 +27,6 @@ from starlette.websockets import WebSocketDisconnect
 from config.settings import settings
 from src.runtime_plugins.application import (NOT_COMPOSED_CODE, NOT_COMPOSED_MESSAGE, NOT_COMPOSED_RECOVERY)
 from tests.support import managed_entry_1210 as support
-from tests.support.leaks import PROCESS_LIFETIME_THREADS
 from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
@@ -48,7 +47,8 @@ def _children(pid: int) -> list[str]:
 
 def test_importing_the_application_and_building_it_starts_no_thread(tmp_path):
     """#1461 CI: src.app built an unused slowapi Limiter at import, whose in-memory storage started a timer
-    thread; the first test to import the module was charged with it. Importing and building start none."""
+    thread, and importing lancedb started its event-loop thread; the first test to import the module was
+    charged with them. Importing and building start none."""
     # Every start is recorded, so a short-lived thread (the limiter's timer lived about 10 ms) is seen too.
     probe = ("import threading\n"
              "started = []\n"
@@ -65,10 +65,8 @@ def test_importing_the_application_and_building_it_starts_no_thread(tmp_path):
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,  # a hang guard
                             check=False)
     assert result.returncode == 0 and result.stdout.strip(), result.stderr
-    started = ast.literal_eval(result.stdout.strip().splitlines()[-1])
-    # Only the reviewed process-lifetime library threads (lancedb's daemon event loop, on import) may start.
-    lifetime = tuple(entry.name_prefix for entry in PROCESS_LIFETIME_THREADS)
-    assert [name for name in started if not name.split(":", 1)[1].startswith(lifetime)] == [], started
+    # Not even a process-lifetime library thread: lancedb's event loop starts at the first memory use.
+    assert ast.literal_eval(result.stdout.strip().splitlines()[-1]) == [], result.stdout
 
 
 def test_an_application_that_was_never_composed_starts_nothing_and_answers_only_the_typed_503(caplog):

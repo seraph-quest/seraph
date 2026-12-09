@@ -2638,20 +2638,29 @@ folder is the planned follow-up.
   fails with `EACCES`). A DENIED file with another hard link blocks the
   launch, as on Linux.
 - **Host files cannot be read.** Outside the workspace a command sees
-  read-only `/usr`, `/System`, `/bin`, `/sbin`, `/etc`, the command runtime
-  and its own worker folder. A runtime installed under your home folder is
+  read-only system folders (`/usr` without `/usr/local`, `/System`, `/bin`,
+  `/sbin`, `/etc`), the command runtime and its own worker folder. A runtime installed under your home folder is
   never granted as a whole folder: only the tool's own files, its libraries
   and the paths the runtime rules name. Everything else fails as if it did
   not exist (`ENOENT`). The folders above allowed paths (such as
   `/Users/<you>`) answer `stat`, and because Seatbelt checks where a lookup
   ends, a command can test whether a name exists beneath them (for example
-  `~/.ssh/..`), but it cannot read, list or open it. There is no `/tmp`:
+  `~/.ssh/..`), but it cannot read, list or open it. Naming a file by its
+  inode (`fsgetpath`, `openbyid_np`) is refused. There is no `/tmp`:
   `$TMPDIR` is the worker folder.
-- **Processes.** A command sees only its own process: listing processes,
-  reading another process's arguments or environment, and `ps` are refused,
-  and only an allow-list of `sysctl` names (OS version, CPU and memory
-  facts) can be read. It can signal only processes of its own sandbox and
-  cannot start a nested sandbox.
+- **Workspace and runtime names created during a run.** Seatbelt checks
+  paths live, so every protected name has its rule from the launch, present
+  or not: a DENIED or READ_ONLY name the runtime creates while a command
+  runs is denied or read-only at once. A level's entries also keep their
+  file flags (`chflags` is refused).
+- **Processes and hardware.** Listing processes, reading another
+  process's information, arguments or environment, and `ps` are refused.
+  A command can still learn whether a process ID exists and read its
+  session and group IDs and priority (`getsid`, `getpgid`, `getpriority`),
+  but nothing else about it. Only an allow-list of `sysctl` names (OS
+  version, CPU and memory facts) can be read, and the IORegistry (serial
+  number, hardware UUID, device tree) cannot. It can signal only processes
+  of its own sandbox and cannot start a nested sandbox.
 - **Network: none.** Every IP bind, listen and connect fails with `EPERM`,
   loopback included, so commands cannot reach Seraph's API, other services
   on this computer or the internet, and cannot listen. The only sockets are
@@ -2662,9 +2671,14 @@ folder is the planned follow-up.
   still found. When the command exits, times out or is cancelled, the
   supervisor (and then Seraph) freezes the launch: it sends `SIGSTOP` to
   every running member and scans again until a full scan finds none still
-  running. A stopped process cannot fork, so a chain that keeps forking new
-  processes is caught; the scan ends when nothing new appears, never after a
-  count or a time. Then every member gets `SIGKILL` and none is continued.
+  running, and none that was running at the listing has exited since (it
+  may have forked first). A stopped process cannot fork, so a chain that
+  keeps forking new processes is caught; the scan ends when nothing new
+  appears, never after a count or a time. Then every member gets `SIGKILL`
+  and none is continued; this repeats if a fork that was already in the
+  kernel leaves a new member. (The one `SIGCONT` is for a process ID that
+  stopped being a member between the check and the `SIGSTOP`, that is a
+  reused ID of an unrelated process.)
   If a member cannot be stopped or one is left, the cleanup status is
   `unknown`. The supervisor also kills the launch if the backend dies, and
   token files a crashed backend left are removed (their processes killed
@@ -2675,6 +2689,11 @@ folder is the planned follow-up.
     size limits apply;
   - `ls /` lists the top-level names, and names beneath the folders above
     allowed paths can be tested for existence, though not read;
+  - `/System/Volumes` lists its volumes' top-level names; paths through it
+    resolve to the same rules (a host file is still absent, a DENIED file
+    still `EACCES`);
+  - process IDs, their session and group IDs, and whether they are
+    sandboxed can be tested;
   - top-level files are matched by path, not bound by inode: if Seraph
     replaces one by rename while a command runs, the command sees the new
     file under the same rule;

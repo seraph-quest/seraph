@@ -203,8 +203,8 @@ BROWSER_NOTE = "Servers it starts cannot be opened from your browser."
 # #1129: the macOS Seatbelt adapter's wording. Seatbelt cannot keep a
 # listener on loopback only, so macOS commands get no IP network at all.
 SEATBELT_INTERNET_NOTE = "Internet: off. Reason: on macOS, agent commands have no network."
-SEATBELT_NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only system folders (/usr, /System, "
-                             "/bin, /etc), the command runtime and its own worker folder; other host files cannot "
+SEATBELT_NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only system folders (/usr except "
+                             "/usr/local, /System, /bin, /etc), the command runtime and its own worker folder; other host files cannot "
                              "be read or listed. It can test whether a name exists inside folders above those "
                              "(such as your home folder, for example ~/.ssh), but not read it. /tmp is not "
                              "available: use $TMPDIR.")

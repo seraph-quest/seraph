@@ -799,14 +799,108 @@ def test_stdio_device_paths_are_writable(workspace):
 
 def test_no_install_folder_under_home_is_granted(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    tool = home / ".cargo" / "bin" / "tool"
+    tool = home / ".cargo" / "bin" / "tool"  # (resolved: tmp_path may sit behind /var -> /private/var)
     tool.parent.mkdir(parents=True)
     tool.write_text("")
     outside = tmp_path / "opt" / "keg" / "bin" / "tool"
     outside.parent.mkdir(parents=True)
     outside.write_text("")
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(process_seatbelt, "_home", lambda: home.resolve())
     assert process_seatbelt._keg(tool) is None
     assert process_seatbelt._keg(outside) == (tmp_path / "opt" / "keg").resolve()
     paths = process_seatbelt.runtime_paths({"tool": tool}, outside)
-    assert not any(path == home / ".cargo" or path == home for path in paths)
+    assert not any(path in (home.resolve() / ".cargo", home.resolve(), home / ".cargo", home) for path in paths)
+
+
+def test_a_read_only_name_the_runtime_creates_mid_run_is_read_only(workspace, tmp_path):
+    """Review B1: an absent READ_ONLY name gets its rule at launch, like an absent DENIED one."""
+    root, protected, access_for = process_tools_module._sandbox_view_policy()
+    name = next(logical for logical, access in protected
+                if access == process_isolation.READ_ONLY and "/" not in logical and not (workspace / logical).exists())
+    runtime, _executables = process_tools_module._sandbox_runtime()
+    view = process_seatbelt.build_seatbelt_view(root, protected, access_for)
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    token = process_seatbelt.new_token("launch")
+    try:
+        text = process_seatbelt.profile(view=view, runtime=runtime.read_only_paths, worker_root=worker,
+                                        tokens=[token])
+        (workspace / name).mkdir()  # the runtime creates it after the launch's view was built
+        code = """
+import errno, json, os, sys
+try:
+    open(os.path.join(sys.argv[1], "planted"), "w").close()
+    print(json.dumps("created"))
+except OSError as exc:
+    print(json.dumps(errno.errorcode[exc.errno]))
+"""
+        completed = subprocess.run([process_seatbelt.SANDBOX_EXEC, "-p", text, str(runtime.interpreter), "-I", "-S",
+                                    "-B", "-c", code, name], cwd=workspace, capture_output=True, text=True,
+                                   env={"PATH": "/usr/bin:/bin", "TMPDIR": str(worker)}, timeout=60)
+        assert json.loads(completed.stdout) == "EROFS", completed.stderr
+        assert not (workspace / name / "planted").exists()
+    finally:
+        token.remove()
+
+
+_FSGETPATH = """
+import ctypes, json, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+fsid = (ctypes.c_int32 * 2)(int(sys.argv[2]), 0)
+buffer = ctypes.create_string_buffer(1024)
+size = libc.fsgetpath(buffer, 1024, fsid, ctypes.c_uint64(int(sys.argv[1])))
+print(json.dumps(buffer.value.decode() if size > 0 else ctypes.get_errno()))
+"""
+
+
+def test_host_paths_cannot_be_named_by_inode(workspace, tmp_path):
+    """Review B2: fsgetpath(fsid, inode) would name any host file. Control: without the syscall rule it does."""
+    secret = tmp_path / "host" / "secret.txt"
+    secret.parent.mkdir()
+    secret.write_text("s3cret")
+    metadata = secret.stat()
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    args = (str(metadata.st_ino), str(metadata.st_dev))
+    assert _raw_sandbox(workspace, worker, _FSGETPATH, args=args) == errno.EPERM
+    rule = "(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np))\n"
+    leaked = _raw_sandbox(workspace, worker, _FSGETPATH, args=args, edit=lambda text: text.replace(rule, ""))
+    assert leaked == os.path.realpath(secret)
+
+
+_IOREG = """
+import json, subprocess
+completed = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True,
+                           text=True)
+print(json.dumps("IOPlatformSerialNumber" in completed.stdout))
+"""
+
+
+def test_the_ioregistry_is_not_readable(workspace, tmp_path):
+    """Review S2: the serial number and hardware UUID stay hidden. Control: without the rule ioreg shows them."""
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    assert _raw_sandbox(workspace, worker, _IOREG) is False
+    assert _raw_sandbox(workspace, worker, _IOREG, edit=lambda text: text.replace("(deny iokit-get-properties)\n",
+                                                                                  "")) is True
+
+
+def test_usr_local_is_not_visible_and_level_entries_keep_their_flags(workspace):
+    """Review S1 and nit 3: /usr/local is user-installed (not system), and chflags on a level's entry is refused."""
+    result = _python(workspace, """
+        import errno, json, os, stat
+        def attempt(action):
+            try:
+                action()
+                return "ok"
+            except OSError as exc:
+                return errno.errorcode[exc.errno]
+        print(json.dumps({"usr_local": attempt(lambda: os.listdir("/usr/local")),
+                          "usr_bin": attempt(lambda: os.listdir("/usr/bin")),
+                          "chflags": attempt(lambda: os.chflags("notes", stat.UF_HIDDEN))}))
+    """)
+    observed = json.loads(result["stdout"])
+    assert observed["usr_bin"] == "ok"
+    assert observed["usr_local"] == ("ENOENT" if os.path.isdir("/usr/local") else observed["usr_local"])
+    assert observed["usr_local"] != "ok" and observed["chflags"] == "EROFS"
+    assert not (os.stat(workspace / "notes").st_flags & 0x8000)  # UF_HIDDEN not set

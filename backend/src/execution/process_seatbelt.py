@@ -73,7 +73,10 @@ REMEDIES = {
 
 # A command may read these system trees; everything else outside the
 # workspace, the runtime and its worker folder is hidden.
-SYSTEM_READ_SUBPATHS = ("/usr", "/System", "/bin", "/sbin", "/private/etc", "/private/var/db/timezone",
+# /usr by its system children: /usr/local is user-installed (on Intel Macs
+# the Homebrew prefix, with service config and data), never granted whole.
+SYSTEM_READ_SUBPATHS = ("/usr/bin", "/usr/lib", "/usr/libexec", "/usr/sbin", "/usr/share", "/usr/standalone",
+                        "/System", "/bin", "/sbin", "/private/etc", "/private/var/db/timezone",
                         "/Library/Apple/System/Library/Frameworks")
 SYSTEM_READ_LITERALS = ("/private/var/select/sh", "/private/var/select/developer_dir",
                         "/private/var/db/xcode_select_link")
@@ -282,6 +285,10 @@ class _SeatbeltViewBuilder:
                 # A rule for the absent name too: if the runtime creates it
                 # during the run, it is denied at once.
                 self.denied.append(self.dest(logical))
+            elif access == base.READ_ONLY:
+                # Likewise read-only at once (Linux hides a name created after
+                # the launch; here the name is live, so it needs its rule).
+                self.read_only.append((self.dest(logical), False))
             self.record.append([logical, "absent", access])
 
     def _child(self, level_fd: int, name: str, logical: str, identities) -> None:
@@ -476,6 +483,16 @@ def _resolve_install_name(name: str, *, loader: Path, executable: Path, rpaths: 
     return [Path(os.path.normpath(expand(name)))]
 
 
+def _home() -> Path:
+    """This account's home folder from the user database (not ``$HOME``, which the environment can change)."""
+    import pwd
+
+    try:
+        return Path(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
+    except KeyError:
+        return Path(os.path.realpath(Path.home()))
+
+
 def _keg(path: Path) -> Path | None:
     """The install directory of a ``.../bin/<tool>`` or ``.../lib/<library>`` file (a Homebrew keg,
     an asdf install, a Python prefix), or None when that would be a shared prefix."""
@@ -483,7 +500,7 @@ def _keg(path: Path) -> Path | None:
     if real.parent.name not in ("bin", "lib", "sbin", "libexec"):
         return None
     keg = real.parent.parent
-    home = Path.home()
+    home = _home()
     if str(keg) in _FORBIDDEN_KEGS or keg == home or home in keg.parents:
         # Never a whole install folder under $HOME (~/.cargo holds a
         # registry token, ~/.local everything): such a tool gets its own
@@ -685,6 +702,11 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
         "(allow signal (target same-sandbox))",
         "(deny process-info*)",
         "(allow process-info* (target self))",
+        # fsgetpath turns any inode number into its host path and openbyid_np
+        # opens by id: both would bypass the path rules (names of every file).
+        "(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np))",
+        # The IORegistry holds the serial number, hardware UUID and device tree.
+        "(deny iokit-get-properties)",
         "(allow sysctl-read " + " ".join([*(f'(sysctl-name "{name}")' for name in SYSCTL_NAMES),
                                           *(f'(sysctl-name-prefix "{prefix}")' for prefix in SYSCTL_PREFIXES)]) + ")",
         # dyld reads the root directory itself; its entries are system names.
@@ -702,7 +724,9 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
     # the level directory itself cannot be changed (mode, flags, owner, removal).
     level_rules = " ".join(f"(literal {_sbpl_string(path)}) (regex #\"^{_sbpl_regex(path)}/[^/]+$\")"
                            for path in view.level_paths)
-    lines.append(f"(deny file-write-create file-write-unlink {level_rules} (with errno EROFS))")
+    # (file-write-flags: no chflags on a level's entries, which Linux needs a
+    # capability for; uchg would make an entry immutable to the runtime.)
+    lines.append(f"(deny file-write-create file-write-unlink file-write-flags {level_rules} (with errno EROFS))")
     lines.append(f"(deny file-write* {literals(view.level_paths)} (with errno EROFS))")
     if view.read_only:
         lines.append(f"(deny file-write* {subpaths(path for path, _ in view.read_only)} (with errno EROFS))")

@@ -27,6 +27,7 @@ from src.extensions import capability_execution
 from src.tools import process_tools as process_tools_module
 from src.tools.process_tools import process_runtime_manager, run_command, start_process
 from tests.repo_isolation_support import isolation_unavailable
+from tests.support.sync import wait_until_blocking
 from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.test_process_isolation import (
     ABSENT_PROTECTED,
@@ -42,7 +43,6 @@ from tests.test_process_isolation import (
     _script,
     _session,
     _snapshot,
-    _wait_for,
     run_command_raw,
 )
 
@@ -420,11 +420,14 @@ def test_commands_cannot_bind_or_listen_on_any_ip_address(workspace, tmp_path):
     assert opened["loopback"] == "listening" and opened["wildcard"] == "listening"
 
 
-def test_unix_sockets_outside_the_view_are_unreachable(workspace, tmp_path_factory):
+def test_unix_sockets_outside_the_view_are_unreachable(workspace):
+    import shutil
     import tempfile
 
-    # A short folder under pytest's base: AF_UNIX paths are limited to 104 bytes.
-    host = Path(tempfile.mkdtemp(prefix="u", dir=tmp_path_factory.getbasetemp())) / "h"
+    # A short folder of its own (AF_UNIX paths are limited to 104 bytes), so a long --basetemp
+    # cannot break the test. /private/tmp is outside every launch's view.
+    folder = Path(tempfile.mkdtemp(prefix="sb-", dir="/private/tmp"))
+    host = folder / "h"
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         server.bind(str(host))
@@ -442,6 +445,7 @@ def test_unix_sockets_outside_the_view_are_unreachable(workspace, tmp_path_facto
         assert not _pending(server)
     finally:
         server.close()
+        shutil.rmtree(folder)
 
 
 def test_start_process_is_refused_on_macos_with_a_typed_reason(workspace, monkeypatch):
@@ -502,16 +506,27 @@ def _run_leaving(relative: str, *, cancel_when_ready: bool, root: Path) -> dict:
     import threading
 
     cancel = threading.Event()
-    results: list = []
-    runner = threading.Thread(target=lambda: results.append(process_runtime_manager.run_command(
-        command="python3", args_json=json.dumps([relative]), timeout_seconds=600, cancel_event=cancel)))
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = process_runtime_manager.run_command(
+                command="python3", args_json=json.dumps([relative]), timeout_seconds=600, cancel_event=cancel)
+        except BaseException as exc:  # handed to the test thread below, raised there as itself
+            outcome["error"] = exc
+
+    runner = threading.Thread(target=run)
     runner.start()
+    ready = root / "notes" / "daemon-ready"
     try:
-        _wait_for(root / "notes" / "daemon-ready")
+        # Ready, or the run already ended (a failed launch never gets ready).
+        wait_until_blocking(lambda: ready.exists() or not runner.is_alive(), what="daemon-ready or run end")
     finally:
         cancel.set()
         runner.join()
-    return results[0]
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
 
 
 @pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "cancelled"])
@@ -572,6 +587,7 @@ def test_freeze_then_kill_ends_a_reforking_chain(workspace, leader_waits, monkey
         assert (workspace / "notes" / "daemon-ready").exists()
         assert not _daemon_alive(reader), "a chain member outlived run_command"
         assert result["cleanup_status"] in {"not_requested", "stopped"}, result
+        assert result["cancelled"] is leader_waits
         assert [token.members() for token in tokens] == [[]]
     finally:
         os.close(reader)

@@ -2696,6 +2696,8 @@ folder is the planned follow-up.
     still `EACCES`);
   - process IDs, their session and group IDs, and whether they are
     sandboxed can be tested;
+  - `/dev/disk0` answers `EPERM` rather than `ENOENT`, so its existence
+    shows (it cannot be opened);
   - top-level files are matched by path, not bound by inode: if Seraph
     replaces one by rename while a command runs, the command sees the new
     file under the same rule;

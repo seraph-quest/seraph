@@ -1150,8 +1150,8 @@ example `composition_inventory_invalid` or a closed state gate) or are not
 acknowledged, that boot is `blocked` (`provider_reports_unavailable`,
 `provider_report_invalid` or `provider_report_not_acknowledged`) and its child
 is stopped.
-Importing the worker or `src.app` starts no consumer, connection, task, thread
-(other than the rate limiter's library timer), scheduler job or DB file.
+Importing the worker or `src.app` starts no consumer, connection, task, thread,
+scheduler job or DB file.
 
 `db.engine.get_session` has a three-state gate. With no worker attached
 (tests, host CLIs, migrations) and while the worker is activating or active it

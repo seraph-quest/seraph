@@ -32,10 +32,10 @@ def client_with_transport(make_transport: Callable[[], httpx.AsyncBaseTransport 
     return InterceptedClient
 
 
-
 def wrapped_client_class(cls: type) -> type:
     """The client class a stand-in wraps (``cls`` itself when it is no stand-in). ``type(httpx.AsyncClient())``
-    under a fixture is the stand-in; under the old function stand-ins it was the real class."""
+    under a fixture is the stand-in; under the old function stand-ins it was the real class. A subclass of a
+    stand-in unwraps to the same httpx class."""
     return getattr(cls, "_intercepted_client_base", cls)
 
 

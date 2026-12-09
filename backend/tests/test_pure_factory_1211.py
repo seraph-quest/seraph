@@ -47,16 +47,22 @@ def _children(pid: int) -> list[str]:
 def test_importing_the_application_and_building_it_starts_no_thread(tmp_path):
     """#1461 CI: src.app built an unused slowapi Limiter at import, whose in-memory storage started a timer
     thread; the first test to import the module was charged with it. Importing and building start none."""
+    # Every start is recorded, so a short-lived thread (the limiter's timer lived about 10 ms) is seen too.
     probe = ("import threading\n"
-             "before = {thread.ident for thread in threading.enumerate()}\n"
+             "started = []\n"
+             "start = threading.Thread.start\n"
+             "def recorded(thread):\n"
+             "    started.append(f'{type(thread).__name__}:{thread.name}')\n"
+             "    return start(thread)\n"
+             "threading.Thread.start = recorded\n"
              "from src.app import create_app\n"
              "create_app()\n"
-             "print(sorted(thread.name for thread in threading.enumerate() if thread.ident not in before))\n")
+             "print(sorted(started))\n")
     environment = support.backend_environment(tmp_path, 0, LITELLM_LOCAL_MODEL_COST_MAP="true")
     result = subprocess.run([sys.executable, "-B", "-c", probe], cwd=str(BACKEND), env=environment,
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,  # a hang guard
                             check=False)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0 and result.stdout.strip(), result.stderr
     assert result.stdout.strip().splitlines()[-1] == "[]", result.stdout
 
 

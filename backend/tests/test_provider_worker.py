@@ -51,14 +51,7 @@ from src.db import engine
 from src.scheduler import engine as scheduler_engine
 scheduler = getattr(scheduler_engine, "_scheduler", None) or getattr(scheduler_engine, "scheduler", None)
 jobs = len(scheduler.get_jobs()) if scheduler is not None and hasattr(scheduler, "get_jobs") else 0
-def library_timer(thread):
-    # slowapi's in-memory rate-limit storage (``limits``) starts its expiry
-    # Timer when ``src.app`` builds the module-level Limiter. It is not a
-    # Seraph consumer and touches no workspace state.
-    function = getattr(thread, "function", None)
-    return (type(thread) is threading.Timer
-            and getattr(function, "__module__", "").startswith("limits."))
-new_threads = [thread.name for thread in set(threading.enumerate()) - before if not library_timer(thread)]
+new_threads = [thread.name for thread in set(threading.enumerate()) - before]
 print(json.dumps({
     "threads": len(new_threads),
     "checked_out": engine.engine.pool.checkedout(),

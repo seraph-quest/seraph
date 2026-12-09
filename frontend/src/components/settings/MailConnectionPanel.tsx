@@ -259,8 +259,10 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const bumpLabelAction = (connectionId: string) => {
     labelActionSeqRef.current[connectionId] = (labelActionSeqRef.current[connectionId] ?? 0) + 1;
   };
-  // Per connection, counts Refresh labels runs, the only action that sets the
-  // label list. A cached read only sets the list if this has not moved.
+  // Per connection, counts label lists set by Refresh labels, the only action
+  // that sets one. Raised right before it sets the list, so a failed refresh
+  // still lets a cached read fill it. A cached read only sets the list if
+  // this has not moved since it started.
   const labelRefreshSeqRef = useRef<Record<string, number>>({});
   const bumpLabelRefresh = (connectionId: string) => {
     labelRefreshSeqRef.current[connectionId] = (labelRefreshSeqRef.current[connectionId] ?? 0) + 1;
@@ -649,7 +651,6 @@ export function MailConnectionPanel({ ownerPrincipalId, ownerSessionId }: MailCo
   const refreshLabelsFor = async (connection: MailConnectionMetadata) => {
     const generation = generationRef.current;
     setConnectionBusy(connection.connection_id);
-    bumpLabelRefresh(connection.connection_id);
     writeActionLabelStatus(connection.connection_id, "Refreshing labels with explicit account-label acknowledgement…");
     try {
       await bounded((signal) => refreshMailLabels({ connection_id: connection.connection_id, expected_connection_revision: connection.revision, acknowledge_account_label_read: true, request_uuid: idempotencyKey("gmail-labels") }, signal));

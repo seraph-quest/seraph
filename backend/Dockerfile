@@ -17,7 +17,9 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 RUN apt update
-RUN apt install gcc g++ git curl -y
+# bubblewrap is the agent command sandbox (#1135, ADR-038). The backend probes it
+# before the first command and blocks commands with a typed reason when it cannot run.
+RUN apt install gcc g++ git curl bubblewrap -y
 
 # Playwright/Chromium system dependencies
 RUN apt install -y --no-install-recommends \
@@ -27,14 +29,27 @@ RUN apt install -y --no-install-recommends \
     libgbm1 libpango-1.0-0 libcairo2 libasound2 \
     && rm -rf /var/lib/apt/lists/*
 
+# Non-root runtime user with a fixed uid/gid (#1135). Compose's one-shot
+# `backend-<env>-ownership` service gives every writable mount to 10001:10001
+# before the backend starts, so an install written by the earlier root image
+# keeps working; container_ownership.py is that step.
+RUN groupadd --system --gid 10001 seraph \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /home/seraph --create-home \
+       --shell /usr/sbin/nologin seraph
+
 # Copy the project into the image
 ADD . /app
+RUN mkdir -p /app/data /app/logs /app/workspace-lifecycle \
+    && chown 10001:10001 /app/data /app/logs /app/workspace-lifecycle
 
 # Sync the project into a new environment, using the frozen lockfile
 WORKDIR /app
-RUN uv sync --frozen
+# The environment belongs to the runtime user (dev's `uv sync --inexact` updates it),
+# changed in the same layer so the image does not carry it twice.
+RUN uv sync --frozen && chown -R 10001:10001 /app/.venv
 
-# Install Playwright Chromium browser
+# Install Playwright Chromium browser where the non-root runtime user can read it.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN uv run playwright install chromium
 
 # The backend resolves the Cordis package at /runtime/cordis (parents of
@@ -42,6 +57,10 @@ RUN uv run playwright install chromium
 COPY --from=cordis-build /usr/local/bin/node /usr/local/bin/node
 COPY --from=cordis-build /runtime/cordis /runtime/cordis
 ENV CORDIS_NODE_PATH=/usr/local/bin/node
+
+USER 10001:10001
+# The container preflight checks the mounts' ownership and probes the sandbox here.
+ENV SERAPH_CONTAINER_IMAGE=backend
 
 # The managed entry (#1210). It refuses to be PID 1: run the container with an init (`init: true`, `--init`).
 CMD [".venv/bin/python", "-I", "-B", "managed_entry.py", "--host", "0.0.0.0", "--port", "8003"]

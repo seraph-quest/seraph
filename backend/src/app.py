@@ -654,20 +654,23 @@ async def lifespan(app: FastAPI):
 def _log_agent_command_host() -> None:
     """Say once at startup when agent command tools are blocked on this host (#1103, ADR-038).
 
-    Decided without probing: macOS, Windows and containers never provide the
-    process sandbox, so their typed reason is known. A Linux host is probed at
-    its first command and reports its own reason then.
+    Decided without probing: macOS and Windows never provide the process
+    sandbox, and a container under an AppArmor profile other than
+    seraph-backend cannot mount it (#1135), so their typed reason is known.
+    Any other Linux host or container is probed at its first command and
+    reports its own reason then.
     """
-    from src.execution.process_isolation import CONTAINER_REMEDY, in_container
+    from src.execution.process_isolation import (
+        CONTAINER_APPARMOR_REMEDY, apparmor_label, container_apparmor_blocks, in_container)
 
     if sys.platform != "linux":
         logging.getLogger(__name__).warning(
             "Agent command tools are blocked on this host (process_isolation_unavailable:platform_unsupported): "
             "they need the Linux bubblewrap sandbox")
-    elif in_container():
+    elif in_container() and container_apparmor_blocks(apparmor_label()):
         logging.getLogger(__name__).warning(
-            "Agent command tools are blocked in this container (process_isolation_unavailable:container_unsupported): "
-            "%s", CONTAINER_REMEDY)
+            "Agent command tools are blocked in this container "
+            "(process_isolation_unavailable:container_apparmor_profile_missing): %s", CONTAINER_APPARMOR_REMEDY)
 
 
 async def _stop_agent_processes() -> None:

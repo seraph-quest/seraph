@@ -100,14 +100,25 @@ _ACCESS_RANK = {READ_WRITE: 0, READ_ONLY: 1, DENIED: 2}
 BLOCKED_PREFIX = "process_isolation_unavailable"
 POSTURE_CHANGED = "process_isolation_posture_changed"
 # Host reasons; the view adds ``workspace_view_unsafe:*`` per launch and the
-# guard ``workspace_view_mismatch:*``.
+# guard ``workspace_view_mismatch:*``. ``container_sandbox_denied`` is a prefix:
+# a container answers ``container_sandbox_denied:<host reason>`` (#1135).
 HOST_REASONS = frozenset({
     "platform_unsupported", "bwrap_missing", "bwrap_unsupported", "openat2_unavailable", "userns_denied",
-    "probe_failed", "probe_mismatch", "runtime_root_unsafe", "container_unsupported", "agent_network_unavailable",
-    "namespace_limit_reached", "python_build_unsupported",
+    "probe_failed", "probe_mismatch", "runtime_root_unsafe", "container_apparmor_profile_missing",
+    "container_sandbox_denied", "agent_network_unavailable", "namespace_limit_reached", "python_build_unsupported",
 })
-CONTAINER_REMEDY = ("run Seraph on the host for agent commands (production: ./manage.sh -e prod host up; "
-                    "development: ./manage.sh -e dev local up); running them inside a container is tracked in #1135")
+# The backend container (#1135): its shipped Compose security options let
+# bubblewrap build the same sandbox as on the host. Started any other way, or
+# under an AppArmor profile that is not seraph-backend, commands are blocked.
+CONTAINER_APPARMOR_REMEDY = (
+    "the container runs under an AppArmor profile that forbids the sandbox's mounts; load the seraph-backend "
+    "profile once on the Docker host (sudo deploy/apparmor/load.sh) and start "
+    "with manage.sh, which then adds docker-compose.<env>.apparmor.yaml, or run Seraph on the host "
+    "(./manage.sh -e prod host up)")
+CONTAINER_DENIED_REMEDY = (
+    "the container may not create the sandbox's namespaces or mounts; start the backend with the shipped "
+    "docker-compose.<env>.yaml (seccomp=deploy/seccomp/seraph-backend.json, systempaths=unconfined), "
+    "or run Seraph on the host (./manage.sh -e prod host up)")
 _REMEDIES = {
     "platform_unsupported": "agent command tools need the Linux bubblewrap sandbox; macOS and Windows are not supported yet",
     "bwrap_missing": "install bubblewrap (apt install bubblewrap)",
@@ -125,7 +136,8 @@ _REMEDIES = {
                                 "stop programs holding namespaces or raise the limit"),
     "probe_mismatch": "the sandbox self-test observed weaker isolation than required",
     "runtime_root_unsafe": "a command runtime lies in or contains $HOME, credentials or the workspace",
-    "container_unsupported": CONTAINER_REMEDY,
+    "container_apparmor_profile_missing": CONTAINER_APPARMOR_REMEDY,
+    "container_sandbox_denied": CONTAINER_DENIED_REMEDY,
     "sandbox_startup_failed": "bubblewrap exited before the command started; the host is re-probed on the next command",
     "workspace_view_mismatch": "the in-sandbox guard found the workspace view weaker than built; nothing ran",
     "workspace_view_unsafe": "the workspace cannot be represented safely in the sandbox view; fix the named entry",
@@ -956,6 +968,46 @@ def _unavailable(reason: str, *, in_container: bool = False) -> ProcessIsolation
 
 
 _CONTAINER_MARKERS = ("docker", "containerd", "kubepods", "libpod", "containers/storage", "/kubelet/")
+
+
+def apparmor_label(*, root: Path = Path("/")) -> str | None:
+    """This process's AppArmor profile name, or None without AppArmor (no mode suffix).
+
+    ``attr/apparmor/current`` is readable only where AppArmor is active
+    (kernels since 5.1). The generic ``attr/current`` is read only when AppArmor is the
+    enabled LSM: on an SELinux host it holds an SELinux context, which is no
+    AppArmor confinement.
+    """
+    paths = [root / "proc" / "self" / "attr" / "apparmor" / "current"]
+    try:
+        if (root / "sys" / "module" / "apparmor" / "parameters" / "enabled").read_text().strip() == "Y":
+            paths.append(root / "proc" / "self" / "attr" / "current")
+    except OSError:
+        pass
+    for name in paths:
+        try:
+            text = name.read_text(errors="replace").strip("\0\n ")
+        except OSError:
+            continue
+        label = text.split(" (", 1)[0].strip()
+        return label or None
+    return None
+
+
+def container_apparmor_blocks(label: str | None) -> bool:
+    """True when a container's AppArmor profile is known to forbid bubblewrap's mounts.
+
+    Only ``seraph-backend`` (deploy/apparmor) allows them; ``unconfined`` and
+    hosts without AppArmor leave the decision to the probe.
+    """
+    return label is not None and label not in {"unconfined", "seraph-backend"}
+
+
+def _container_reason(reason: str, container: bool) -> str:
+    """A container's denied namespace or mount is most likely its security options (the host's typed reason kept)."""
+    if container and reason in {"userns_denied", "probe_failed"}:
+        return f"container_sandbox_denied:{reason}"
+    return reason
 
 
 def in_container(*, root: Path = Path("/"), environ: Mapping[str, str] | None = None) -> bool:
@@ -1956,11 +2008,9 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
     container = in_container()
     if sys.platform != "linux":
         return _unavailable("platform_unsupported", in_container=container)
-    if container:
-        # The native host is the supported runtime for agent commands
-        # (ADR-038 deployment posture); running them in a container needs the
-        # profile work tracked in #1135, so they are blocked here.
-        return _unavailable("container_unsupported", in_container=True)
+    if container and container_apparmor_blocks(apparmor_label()):
+        # docker-default and other container profiles deny every mount (#1135).
+        return _unavailable("container_apparmor_profile_missing", in_container=True)
     if runtime_root_problem(runtime.read_only_paths, forbidden_ancestors=forbidden_ancestors,
                             forbidden_trees=forbidden_trees):
         return _unavailable("runtime_root_unsafe", in_container=container)
@@ -2001,7 +2051,7 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
         listener.listen(1)
         result = _run_probe(candidate, runtime, hidden, network="none", abstract=abstract_name)
         if isinstance(result, str):
-            return _unavailable(result, in_container=container)
+            return _unavailable(_container_reason(result, container), in_container=container)
         observed.append(result)
         result = _run_probe(candidate, runtime, hidden, network="joined", abstract=abstract_name,
                             interrupted=interrupted)
@@ -2019,7 +2069,7 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
         if isinstance(result, _EgressFailed):
             result = "agent_network_unavailable"
         if isinstance(result, str):
-            return _unavailable(result, in_container=container)
+            return _unavailable(_container_reason(result, container), in_container=container)
         observed.append(result)
     finally:
         listener.close()

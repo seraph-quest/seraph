@@ -134,8 +134,9 @@ command inherits a backend descriptor. The `seraph.sandbox.v1` seam check
 stays the last step before the child exists.
 
 Hosts without the sandbox, including macOS and Windows
-(`platform_unsupported`) and any container (`container_unsupported`; the
-remedy is to run Seraph on the host), are **blocked**: these tools return
+(`platform_unsupported`) and a container without the shipped profiles
+(`container_apparmor_profile_missing`, `container_sandbox_denied:<host reason>`), are
+**blocked**: these tools return
 `process_isolation_unavailable:<reason>` before any approval, and there is no
 unprotected mode. Every other backend capability runs.
 `process_tools.process_sandbox_report()` reports the posture without
@@ -163,10 +164,27 @@ Proof and limits:
   operator chose to every agent command; Seraph refuses its own, the ingress
   and the frontend dev-server ports but cannot detect another proxy an
   operator runs in front of it, so Settings says not to add one;
-- agent commands inside containers
-  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
-  Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
-  are follow-up work.
+- a macOS Seatbelt adapter
+  ([#1129](https://github.com/seraph-quest/seraph/issues/1129)) is follow-up
+  work.
+
+Agent commands in the Docker backend
+([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are **Partial**
+until the CI `container-process-sandbox` job has a first green run:
+the backend image runs as uid/gid 10001 under the vendored seccomp profile
+(Docker's default plus the bubblewrap namespace, mount and typed `setns`
+calls), `systempaths=unconfined`, `no-new-privileges` and no capabilities;
+the `seraph-backend` AppArmor profile is added by `manage.sh` only when it is
+loaded, and without it commands answer `container_apparmor_profile_missing`
+while the backend runs. A one-shot ownership service hands the writable
+mounts to 10001 before every start. Proof and limits: the CI
+`container-process-sandbox` job builds and starts the container, migrates a
+root-owned tree, and runs the probe, a real command and
+`tests/test_process_isolation.py` inside it (skips other than the image's
+missing npm fail it), with and without the AppArmor
+profile and under Docker's defaults; on Docker Desktop (no AppArmor) the same
+checks and a root-image-to-new-image production upgrade were run by hand;
+agent commands in the container have no internet (no pasta in the image).
 
 Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
 is **Shipped** for the mechanics below; no real install or
@@ -182,8 +200,8 @@ runtime; sandbox and Cordis reported as `degraded`, never blocking), stop by
 SIGTERM to the server with no deadline, and a printed-only systemd user unit.
 Backup, restore and rollback are the existing `-e prod` commands; they refuse
 while the native backend holds the owner lease. It is the recommended
-production install; Docker stays supported without agent commands until
-#1135. The preflight's inference receipt now names NEAR TEE
+production install; Docker is also supported and runs agent commands in the
+sandbox (#1135). The preflight's inference receipt now names NEAR TEE
 ([#1398](https://github.com/seraph-quest/seraph/issues/1398)).
 
 Proof and limits: the launcher, the preflight checks, Compose/native

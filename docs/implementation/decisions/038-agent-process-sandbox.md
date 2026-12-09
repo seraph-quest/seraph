@@ -244,7 +244,11 @@ object, as before.
     `runtime_root_unsafe`, `agent_network_unavailable` (ADR-039);
   - `python_build_unsupported:<functions>` when Seraph's own Python was built
     without `os.pidfd_open`, `signal.pidfd_send_signal` or `os.setns`;
-  - `container_unsupported` inside any container (see Deployment posture).
+  - in a container (see Deployment posture), `container_apparmor_profile_missing`
+    when an AppArmor profile other than `seraph-backend` confines it (decided
+    without probing), and `container_sandbox_denied:<host reason>` when the probe's
+    namespace or mount is refused there (the shipped Compose options are
+    missing).
 - **Blocked hosts.** Hosts that cannot provide the sandbox, including macOS
   and Windows (`platform_unsupported`, decided without probing), block
   `run_command` and `start_process` with
@@ -274,29 +278,67 @@ operator's HTTPS ingress, and its preflight reports this sandbox's posture
 (`degraded` with the typed reason when it is unavailable) without refusing
 to start. See the [Current App Guide](../12-current-app-guide.md#native-host-production-1138).
 
-**Docker is supported without agent command tools.** Inside a container
-(detected from `/.dockerenv`, `/run/.containerenv`, the `container` or
-Kubernetes environment, cgroup v1 paths, or a root filesystem mounted from a
-container runtime's storage), the probe reports
-`process_isolation_unavailable:container_unsupported`. Its remedy is to run
-Seraph on the host, with #1135 tracked for container support. The block is
-the same as on any other host without the sandbox: it is typed, it is
-returned before any approval, and it is logged once at startup. Every other
-backend capability keeps working in the container.
+**Docker runs the same sandbox (#1135).** Inside a container (detected from
+`/.dockerenv`, `/run/.containerenv`, the `container` or Kubernetes
+environment, cgroup v1 paths, or a root filesystem mounted from a container
+runtime's storage), the probe runs exactly as on a host, with the same flags
+and the same escape checks. The backend service in `docker-compose.dev.yaml`
+and `docker-compose.prod.yaml` makes that possible:
 
-Why (operator decision, 2026-10-16, on #1103):
-- **Precedent.** The operator's stated rationale is that this matches
-  IronClaw and Hermes, which run agent commands on the native host first.
-  This ADR records that decision and does not independently re-verify those
-  products.
-- **Complexity.** Running bubblewrap inside Docker needs a custom seccomp
-  profile, a custom AppArmor profile that must be loaded on the host, an
-  unmasked `/proc`, a non-root image user and a workspace ownership
-  migration. That widens the container's kernel surface and adds deployment
-  failure modes.
-- **Follow-up.** The container work is preserved on
-  `backup/1103-docker-sandbox` and tracked in
-  [#1135](https://github.com/seraph-quest/seraph/issues/1135).
+- **seccomp:** `deploy/seccomp/seraph-backend.json` is Docker's default
+  profile (vendored, compared with moby v28.0.0 in CI) plus only `clone` and
+  `unshare` with the user, mount, pid, net, ipc and uts namespace flags,
+  `mount`, `umount2`, `pivot_root`, and `setns` with an explicit user or
+  network namespace type (the agent network join). Cgroup and time
+  namespaces stay denied;
+- **`systempaths=unconfined`**, so the sandbox can mount its own procfs.
+  It also unmasks the container's view of read-only kernel files Docker
+  normally hides (such as `/proc/timer_list`); the backend runs as uid
+  10001 with no capabilities, so it can
+  read only what any unprivileged host user can. It applies on every host,
+  including one where the AppArmor profile is missing;
+- **`no-new-privileges`, `cap_drop: [ALL]`** and the image's non-root user,
+  uid/gid 10001. With no capabilities, the extra calls work only inside
+  namespaces the backend itself created;
+- **AppArmor:** `deploy/apparmor/seraph-backend` is docker-default without
+  its blanket mount denial, plus `userns`, `mount`, `pivot_root` and the one
+  `/proc/sys` write `--disable-userns` needs. `deploy/apparmor/load.sh`
+  loads it, dropping the `userns` rule for AppArmor 3 parsers, which do not
+  know it. Referencing a profile the host
+  has not loaded stops a container from starting, so the base Compose files
+  never name it. `manage.sh` adds `docker-compose.<env>.apparmor.yaml` only
+  when `seraph-backend` is loaded. Without it, Docker applies docker-default,
+  the backend still starts, and commands answer
+  `process_isolation_unavailable:container_apparmor_profile_missing`, also
+  logged once at startup;
+- **ownership:** a one-shot `backend-<env>-ownership` service (root with only
+  `CAP_CHOWN` and `CAP_DAC_READ_SEARCH`, no network) runs
+  `backend/container_ownership.py` before every backend start. It gives
+  every entry of the writable mounts (`/app/data`, `/app/logs` and, in
+  production, `/app/workspace-lifecycle`) to 10001:10001 with `lchown`,
+  never following a symlink or entering another filesystem, so an install
+  written by the earlier root image keeps working. The production container
+  preflight refuses to start (`container_ownership_mismatch`) if an entry is
+  still foreign-owned, for example when the backend was started without
+  Compose (`docker restart` right after the upgrade). Running
+  `./manage.sh -e <env> up` again runs the ownership step first.
+- **typed denial:** a namespace or mount denial inside a container answers
+  `container_sandbox_denied:<host reason>`: the remedy names the shipped
+  Compose options and the host reason stays visible.
+
+The agent network has no internet in the image: it ships without pasta, so
+the posture reports `agent_egress_unavailable:pasta_missing` as on any host
+without it. The CI `container-process-sandbox` job builds the image, starts
+it through Compose, runs the upgrade, the probe, a real command and
+`tests/test_process_isolation.py` inside it, and checks the typed blocks
+without the AppArmor profile and under Docker's defaults.
+
+**The native host stays the recommended runtime.** The container adds a
+custom seccomp profile, an AppArmor profile that must be loaded on the
+Docker host, an unmasked `/proc` and an ownership step; the native host needs
+none of them. The operator decided on 2026-10-16 (on #1103) that Seraph runs
+native-host first, like IronClaw and Hermes; this ADR records that decision
+and does not independently re-verify those products.
 
 ## Consequences
 
@@ -362,6 +404,8 @@ Why (operator decision, 2026-10-16, on #1103):
   host that cannot provide the sandbox fails these tests instead of skipping
   them. Elsewhere (macOS, a container) they skip with the typed reason, and
   the blocked-path tests run on every host.
-- Container detection covers each signal, and a container blocks agent
-  commands with `container_unsupported` and the host remedy, while argument
+- Container detection covers each signal. A container confined by another
+  AppArmor profile blocks agent commands with
+  `container_apparmor_profile_missing`; one whose namespaces or mounts are
+  denied answers `container_sandbox_denied:<host reason>` (#1135). Argument
   validation and the other process tools keep working.

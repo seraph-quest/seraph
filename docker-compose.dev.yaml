@@ -17,7 +17,8 @@ services:
     # As long as systemd's usual default for the native host. Docker's own default can kill a start or stop that is still saving.
     stop_grace_period: 90s
     # Code changes need `./manage.sh -e dev restart backend-dev`: one worker owns the workspace, so there is no --reload.
-    command: ["sh", "-c", "uv sync --inexact && exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003"]
+    # --frozen: the lock is kept on the host; the image user (#1135) cannot rewrite the mounted uv.lock.
+    command: ["sh", "-c", "uv sync --inexact --frozen && exec .venv/bin/python -I -B managed_entry.py --host 0.0.0.0 --port 8003"]
     volumes:
       - ./backend/managed_entry.py:/app/managed_entry.py
       - ./backend/src:/app/src
@@ -29,6 +30,17 @@ services:
       - ${BACKEND_DATA_PATH_DEV}:/app/data
       - ${BACKEND_LOGS_PATH_DEV}:/app/logs
       - ./shared:/app/shared
+    # Agent command sandbox (#1135): Docker's default seccomp profile plus only
+    # the namespace and mount calls bubblewrap needs, /proc unmasked so the
+    # sandbox can mount its own, no capabilities, and the image's uid 10001.
+    # manage.sh adds docker-compose.dev.apparmor.yaml when the seraph-backend
+    # AppArmor profile is loaded; otherwise commands get a typed block.
+    security_opt:
+      - seccomp=./deploy/seccomp/seraph-backend.json
+      - systempaths=unconfined
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     env_file:
       - .env.dev
     environment:
@@ -45,7 +57,34 @@ services:
       - "127.0.0.1:8004:8003" # Non-standard port for dev; loopback only
     shm_size: "1gb"  # Required for Playwright/Chromium
     depends_on:
-      - sandbox-dev
+      sandbox-dev:
+        condition: service_started
+      backend-dev-ownership:
+        condition: service_completed_successfully
+
+  # One-shot, before every backend start (#1135): gives the writable mounts to
+  # the image's uid 10001, so an install written by the earlier root image
+  # keeps working. Only CAP_CHOWN and CAP_DAC_READ_SEARCH, no network.
+  backend-dev-ownership:
+    build:
+      context: ./backend
+      dockerfile: ./Dockerfile
+      additional_contexts:
+        cordis: ./runtime/cordis
+    user: "0:0"
+    network_mode: none
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    command: ["/usr/local/bin/python3", "-I", "-B", "container_ownership.py", "/app/data", "/app/logs"]
+    volumes:
+      - ${BACKEND_DATA_PATH_DEV}:/app/data
+      - ${BACKEND_LOGS_PATH_DEV}:/app/logs
+    restart: "no"
 
   sandbox-dev:
     container_name: sandbox-dev

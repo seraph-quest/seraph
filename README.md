@@ -142,8 +142,9 @@ For production, the recommended install is the native host
 (`./manage.sh -e prod host build`, then `./manage.sh -e prod host up`): the
 backend runs on loopback behind your own HTTPS ingress on the same host,
 serves the built cockpit, and runs agent commands in the bubblewrap sandbox
-on Linux. Docker (`./manage.sh -e prod up -d`) stays supported without agent
-commands until #1135. See
+on Linux. Docker (`./manage.sh -e prod up -d`) stays supported and runs agent
+commands in the same sandbox once the `seraph-backend` AppArmor profile is
+loaded on AppArmor hosts. See
 [Native host production](docs/implementation/12-current-app-guide.md#native-host-production-1138).
 
 </details>

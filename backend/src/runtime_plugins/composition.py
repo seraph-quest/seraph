@@ -260,9 +260,11 @@ DROPPABLE_BUNDLES: dict[str, tuple[str, ...]] = {
 
 
 class CompositionBlocked(ValueError):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, detail: str | None = None):
         super().__init__(reason)
         self.reason = reason
+        # Plain operator text for the offline CLI only (e.g. the npm version found); never a reason code.
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -426,6 +428,26 @@ NODE_PROBE_LIVENESS_SECONDS = 120.0
 _NODE_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 
 
+def version_manager_shim(path: Path) -> str | None:
+    """The version manager whose shim ``path`` is, ``"version manager"`` for another ``shims`` dir, else ``None``.
+
+    A shim (asdf, mise, nodenv, volta) is a launcher that needs the manager's
+    shell environment, so it fails under ``CHILD_ENV``. It is never run here:
+    ``manage.sh`` (``node_shim_manager``, the same rule) resolves it in the
+    operator's shell with the manager's own ``which`` and passes the real Node.
+    """
+    parts = path.parts
+    if path.name == "volta-shim" or parts[-3:-1] == (".volta", "bin"):
+        return "volta"
+    if len(parts) < 2 or parts[-2] != "shims":
+        return None
+    above = "/".join(parts[:-2]).lower()
+    for marker, manager in (("asdf", "asdf"), ("mise", "mise"), ("rtx", "mise"), ("nodenv", "nodenv")):
+        if marker in above:
+            return manager
+    return "version manager"
+
+
 def _node_candidate(node_path: Path | None) -> Path:
     if node_path is None:
         found = shutil.which("node")
@@ -436,6 +458,12 @@ def _node_candidate(node_path: Path | None) -> Path:
         node = node_path.resolve(strict=True)
     except OSError as exc:
         raise CompositionBlocked("node_missing") from exc
+    manager = version_manager_shim(node_path) or version_manager_shim(node)
+    if manager:
+        which = f"`{manager} which node`" if manager != "version manager" else "your version manager"
+        raise CompositionBlocked("node_is_version_manager_shim",
+                                 f"{node_path} is a version-manager shim ({manager}), which cannot run without your shell. Fix: set "
+                                 f"CORDIS_NODE_PATH to the real node binary (the path {which} prints).")
     _trusted_file(node, executable=True)
     return node
 

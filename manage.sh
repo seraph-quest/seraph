@@ -735,6 +735,11 @@ function cordis_status_reason() {
     printf '%s' "$1" | sed -n 's/.*"reason": "\([a-z_]*\)".*/\1/p'
 }
 
+# The plain operator text a blocked check adds (the npm version found, a shim), or nothing.
+function cordis_status_detail() {
+    printf '%s' "$1" | sed -n 's/.*"detail": "\([^"]*\)".*/\1/p'
+}
+
 # Sets MANAGEMENT_ONLY_REASON for a runtime that is known to be missing or not
 # the reviewed one. An unknown reason (the check itself could not run) and a
 # Node that only answered slowly are not that: the managed entry checks again and
@@ -1017,7 +1022,7 @@ function host_start_checks() {
 # Whether the reviewed Cordis runtime is there (#1210). It never builds:
 # `host build` is the only step that does. Missing means management-only.
 function host_check_cordis() {
-    local status node_args=()
+    local status detail node_args=()
     MANAGEMENT_ONLY_REASON=""
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
     if ! status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
@@ -1026,7 +1031,10 @@ function host_check_cordis() {
     record_management_only "$HOST_MANAGEMENT_ONLY_FILE"
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($MANAGEMENT_ONLY_REASON); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
+        detail="$(cordis_status_detail "$status")"
+        [ -n "$detail" ] && echo "  $detail" >&2
         case "$MANAGEMENT_ONLY_REASON" in
+            node_is_version_manager_shim) echo "  Fix: set CORDIS_NODE_PATH in $ENV_FILE to the real node binary (for asdf, the path 'asdf which node' prints), then start again." >&2 ;;
             node_*) echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, with your Node's directory first on PATH run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             build_dependencies_missing|package_pin_mismatch) echo "  Fix: stop the backend, with your Node's directory first on PATH (npm 11.8.0) run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             *) echo "  Fix: stop the backend, with your Node's directory first on PATH (npm 11.8.0) run '$PROG_NAME -e prod host build', then start again." >&2 ;;
@@ -1599,6 +1607,55 @@ function cordis_cli_python() {
     fi
 }
 
+# The version manager whose shim this path is (asdf, mise, nodenv, volta),
+# "version manager" for another `shims` directory, or nothing for a real binary.
+# The same rule as composition.version_manager_shim.
+function node_shim_manager() {
+    local parent above
+    parent="$(dirname "$1")"
+    above="$(dirname "$parent" | tr '[:upper:]' '[:lower:]')"
+    case "$1" in
+        */volta-shim|*/.volta/bin/*) echo volta; return 0 ;;
+    esac
+    [ "$(basename "$parent")" = shims ] || return 0
+    case "$above" in
+        *asdf*) echo asdf ;;
+        *mise*|*rtx*) echo mise ;;
+        *nodenv*) echo nodenv ;;
+        *) echo "version manager" ;;
+    esac
+}
+
+# A version-manager shim needs the manager's shell environment, so it fails in
+# the keyless (env -i) Cordis checks and under the managed entry. When
+# CORDIS_NODE_PATH is unset and `node` on PATH is a shim, ask the manager here,
+# in the operator's shell, which real binary it runs, and use that as
+# CORDIS_NODE_PATH. The shim itself is never run in a closed environment, and
+# the resolved binary gets every usual check (trusted file, owner, version).
+# Unresolved, the checks report node_is_version_manager_shim with the fix.
+function resolve_node_shim() {
+    [ -z "${CORDIS_NODE_PATH:-}" ] || return 0
+    local found manager real=""
+    found="$(command -v node 2>/dev/null)" || return 0
+    case "$found" in /*) ;; *) return 0 ;; esac
+    manager="$(node_shim_manager "$found")"
+    [ -n "$manager" ] || return 0
+    case "$manager" in
+        asdf|mise|nodenv|volta)
+            if command -v "$manager" >/dev/null 2>&1; then
+                real="$("$manager" which node 2>/dev/null </dev/null | head -n 1)" || real=""
+            fi ;;
+    esac
+    if [[ "$real" == /* ]] && [ -f "$real" ] && [ -x "$real" ] && [ -z "$(node_shim_manager "$real")" ]; then
+        CORDIS_NODE_PATH="$real"
+        export CORDIS_NODE_PATH
+        NODE_SHIM_RESOLVED=true
+        echo "Node on PATH ($found) is a version-manager shim ($manager); Seraph uses the Node it runs: $real (pin it with CORDIS_NODE_PATH=$real in ${ENV_FILE:-the env file})." >&2
+        return 0
+    fi
+    echo "Node on PATH ($found) is a version-manager shim ($manager) that Seraph could not resolve (node_is_version_manager_shim). Fix: set CORDIS_NODE_PATH in ${ENV_FILE:-the env file} to the real node binary$([ "$manager" = "version manager" ] || echo " (the path '$manager which node' prints)")." >&2
+}
+
 function cordis_cli() {
     # Same keyless path as `./manage.sh cordis`: no operator env, credentials or workspace.
     env -i PATH="$PATH" PYTHONPATH="$SCRIPT_DIR/backend" LANG=C.UTF-8 TZ=UTC \
@@ -1622,17 +1679,28 @@ function prepare_local_cordis() {
         return 0
     fi
     reason="$(cordis_status_reason "$status")"
+    local detail build_output build_reason
+    detail="$(cordis_status_detail "$status")"
     case "$reason" in
-        node_missing|node_unavailable|node_unsupported|node_probe_unresponsive|build_dependencies_missing) ;;
+        node_missing|node_unavailable|node_unsupported|node_probe_unresponsive|node_is_version_manager_shim|build_dependencies_missing) ;;
         *)
             echo "Building the reviewed Cordis research runtime ($reason) ..."
-            if cordis_cli build "${node_args[@]}" >>"$LOCAL_BACKEND_LOG_FILE" 2>&1 \
-                    && status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
+            build_output="$(cordis_cli build "${node_args[@]}" 2>>"$LOCAL_BACKEND_LOG_FILE")"
+            local built=$?
+            printf '%s\n' "$build_output" >>"$LOCAL_BACKEND_LOG_FILE"
+            if [ "$built" -eq 0 ] && status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
                 echo "Cordis research runtime: package built and available"
                 return 0
             fi
             status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"
             reason="$(cordis_status_reason "$status")"
+            detail="$(cordis_status_detail "$status")"
+            # A build refused for its npm says why the package is missing: report that, not the missing package.
+            build_reason="$(cordis_status_reason "$(printf '%s\n' "$build_output" | tail -n 1)")"
+            if [ -n "$reason" ] && [[ "$build_reason" == npm_* ]]; then
+                reason="$build_reason"
+                detail="$(cordis_status_detail "$(printf '%s\n' "$build_output" | tail -n 1)")"
+            fi
             ;;
     esac
     set_management_only_reason "$reason"
@@ -1643,7 +1711,12 @@ function prepare_local_cordis() {
     fi
     # `local up` leaves a running backend as it is, so it is stopped first.
     local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."
+    [ -n "$detail" ] && echo "  $detail" >&2
     case "$reason" in
+        node_is_version_manager_shim)
+            echo "  Fix: set CORDIS_NODE_PATH in $ENV_FILE to the real node binary (for asdf, the path 'asdf which node' prints)$again" >&2 ;;
+        npm_version_mismatch)
+            echo "  Fix: install Node 24.13.1 (it bundles npm 11.8.0, the exact npm the build needs) and set CORDIS_NODE_PATH in $ENV_FILE to its node binary$again" >&2 ;;
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
             echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and with your Node's directory first on PATH run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
         build_dependencies_missing|package_pin_mismatch)
@@ -1834,6 +1907,12 @@ ENV_FILE="$SCRIPT_DIR/.env.$ENV"
 if [ "$COMMAND" = "cordis" ]; then
     # This finite keyless path never reads operator env, credentials or workspace.
     # Build uses already installed pins; probe launches/reaps the production host.
+    # A node shim on PATH is resolved here, in the operator's shell, unless --node is given.
+    case " $* " in
+        *" --node "*|*" --node="*) ;;
+        *) resolve_node_shim
+           [ "${NODE_SHIM_RESOLVED:-}" = true ] && [ "$#" -gt 0 ] && set -- "$@" --node "$CORDIS_NODE_PATH" ;;
+    esac
     exec env -i PATH="$PATH" PYTHONPATH="$SCRIPT_DIR/backend" LANG=C.UTF-8 TZ=UTC \
         "$(cordis_cli_python)" -B -m src.runtime_plugins.cli "$@"
 fi
@@ -1868,6 +1947,8 @@ set +a
 if [ "$TRACE_WAS_ENABLED" = true ]; then
     set -x
 fi
+# Before any Cordis check or backend start: a version-manager shim becomes the real Node.
+resolve_node_shim
 
 host_constants
 LOCAL_BACKEND_PORT="${LOCAL_BACKEND_PORT:-8004}"

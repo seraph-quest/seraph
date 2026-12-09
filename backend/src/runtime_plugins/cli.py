@@ -11,7 +11,8 @@ import subprocess
 import sys
 
 from .bridge import CordisHost
-from .composition import CHILD_ENV, CORDIS_VERSION, NPM_VERSION, PACKAGE_ROOT, CompositionBlocked, _trusted_file, reviewed_composition, reviewed_node
+from .composition import (CHILD_ENV, CORDIS_VERSION, NODE_PROBE_LIVENESS_SECONDS, NPM_VERSION, PACKAGE_ROOT,
+                          CompositionBlocked, _trusted_file, reviewed_composition, reviewed_node, version_manager_shim)
 
 
 def _npm_env(node: Path) -> dict[str, str]:
@@ -44,6 +45,8 @@ def reviewed_npm(node: Path) -> Path:
     candidates = [bundled, *([Path(found)] if found else [])]
     present = False
     seen: set[Path] = set()
+    # npm versions that answered but are not the pin: the honest reason is a mismatch.
+    other_versions: list[str] = []
     for candidate in candidates:
         try:
             npm = candidate.resolve(strict=True)
@@ -52,18 +55,34 @@ def reviewed_npm(node: Path) -> Path:
         if npm in seen:
             continue
         seen.add(npm)
+        if version_manager_shim(candidate) or version_manager_shim(npm):
+            # An asdf/mise/nodenv/volta shim needs the operator's shell: it is never run or counted.
+            continue
         present = True
         _trusted_file(npm)
         if npm.suffix != ".js":
             raise CompositionBlocked("unreviewed_runtime_path")
         try:
             result = subprocess.run([str(node), str(npm), "--prefix", str(PACKAGE_ROOT), "--version"], env=_npm_env(node), cwd=PACKAGE_ROOT,
-                                    close_fds=True, capture_output=True, check=True, timeout=2)
-            if result.stdout.decode("ascii").strip() == NPM_VERSION:
+                                    close_fds=True, capture_output=True, check=True,
+                                    timeout=NODE_PROBE_LIVENESS_SECONDS)
+            version = result.stdout.decode("ascii").strip()
+            if version == NPM_VERSION:
                 return npm
+            if version:
+                other_versions.append(version)
         except (OSError, UnicodeError, subprocess.SubprocessError):
             continue
+    if other_versions:
+        found_versions = ", ".join(sorted(set(other_versions)))
+        raise CompositionBlocked("npm_version_mismatch", NPM_MISMATCH_DETAIL.format(found=found_versions, node=node))
     raise CompositionBlocked("npm_unsupported" if present else "npm_missing")
+
+
+# The exact npm pin is a reviewed supply-chain rule; the fix is a Node that bundles it.
+NPM_MISMATCH_DETAIL = (f"npm {NPM_VERSION} is required to build the Cordis runtime; the Node at {{node}} bundles npm "
+                       f"{{found}}. Fix: install Node 24.13.1 (it bundles npm {NPM_VERSION}) and set CORDIS_NODE_PATH "
+                       "to its node binary (or pass it with --node).")
 
 
 def build(node_path: Path | None) -> int:
@@ -81,7 +100,10 @@ def build(node_path: Path | None) -> int:
         reviewed_composition(node_path=node)
         return 0
     except (CompositionBlocked, OSError, UnicodeError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"state": "blocked", "reason": exc.reason if isinstance(exc, CompositionBlocked) else "build_failed"}))
+        blocked = {"state": "blocked", "reason": exc.reason if isinstance(exc, CompositionBlocked) else "build_failed"}
+        if isinstance(exc, CompositionBlocked) and exc.detail:
+            blocked["detail"] = exc.detail
+        print(json.dumps(blocked))
         return 1
 
 
@@ -118,8 +140,11 @@ def main() -> int:
                           "note": "Package preflight only; live readiness is /api/runtime/status.cordis_runtime"}))
         return 0
     except CompositionBlocked as exc:
-        print(json.dumps({"state": "blocked", "runtime_role": "lifecycle_host", "reason": exc.reason,
-                          "cordis_version": CORDIS_VERSION, "process_started": False}))
+        blocked = {"state": "blocked", "runtime_role": "lifecycle_host", "reason": exc.reason,
+                   "cordis_version": CORDIS_VERSION, "process_started": False}
+        if exc.detail:
+            blocked["detail"] = exc.detail
+        print(json.dumps(blocked))
         return 1
 
 

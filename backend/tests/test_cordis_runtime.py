@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from src.runtime_plugins import composition
 from src.runtime_plugins.bridge import CordisHost, HostBlocked, Pending
-from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, NPM_VERSION, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
+from src.runtime_plugins.composition import BUILD_FILES, CHILD_ENV, NODE_PROBE_LIVENESS_SECONDS, NPM_VERSION, PACKAGE_FILES, PACKAGE_ROOT, CompositionBlocked, reviewed_composition, reviewed_node, validate_profile
 from src.runtime_plugins.protocol import ProtocolError, decode_json, encode_frame, read_frame, validate_frame
 from src.runtime_plugins.cli import _npm_env, build, reviewed_npm
 from tests.support.sync import within
@@ -218,7 +218,8 @@ class ActualNpmCliTests(unittest.TestCase):
                 "npm_config_update_notifier":"false", "npm_config_audit":"false"})
             self.assertEqual(kwargs["cwd"], PACKAGE_ROOT)
             self.assertTrue(kwargs["close_fds"])
-            self.assertEqual(kwargs["timeout"], 2)
+            # A liveness bound, never a support test: macOS may assess a new binary for seconds (#1424).
+            self.assertEqual(kwargs["timeout"], NODE_PROBE_LIVENESS_SECONDS)
             self.assertTrue(kwargs["capture_output"])
             calls.append(argv)
             return original(argv, **kwargs)
@@ -279,10 +280,11 @@ class ActualNpmCliTests(unittest.TestCase):
         bundled = node.parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
         with tempfile.TemporaryDirectory(prefix="seraph-npm-pin-") as directory:
             with patch.dict(os.environ, {"PATH":directory}):
-                with self.assertRaisesRegex(CompositionBlocked, "npm_unsupported"):
+                # The bundled npm answered with another version: the honest reason names the mismatch.
+                with self.assertRaisesRegex(CompositionBlocked, "npm_version_mismatch"):
                     reviewed_npm(node)
                 (Path(directory)/"npm").symlink_to(bundled)
-                with self.assertRaisesRegex(CompositionBlocked, "npm_unsupported"):
+                with self.assertRaisesRegex(CompositionBlocked, "npm_version_mismatch"):
                     reviewed_npm(node)
 
     def test_both_clis_absent_reports_missing(self):

@@ -28,7 +28,10 @@ def _callback_budget(native_binding: Any) -> int:
     return BRANCH_CALLBACKS.get(getattr(getattr(original, "binding", None), "native_branch", None), MAX_CALLBACKS)
 
 
-NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported", "node_probe_unresponsive"})
+NODE_REASONS = frozenset({"node_missing", "node_unavailable", "node_unsupported", "node_probe_unresponsive",
+                          "node_is_version_manager_shim"})
+# The build found an npm other than the exact reviewed pin (the pin itself is never relaxed).
+NPM_REASONS = frozenset({"npm_version_mismatch"})
 BUILD_REASONS = frozenset({"runtime_package_missing", "runtime_build_stale", "build_receipt_invalid",
                            "runtime_package_invalid_or_missing", "package_pin_mismatch"})
 
@@ -39,6 +42,12 @@ DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.s
 
 # The build accepts only this npm; a Node that bundles another one cannot build the package.
 _NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
+# Node on PATH is an asdf/mise/nodenv/volta shim: it cannot run in the keyless environment.
+_SHIM_FIX = ("node on PATH is a version-manager shim (asdf, mise, nodenv, volta) that cannot run outside your shell; "
+             "set CORDIS_NODE_PATH in {env} to the real node binary (the path `asdf which node` prints)")
+_NPM_FIX = ("the build needs npm 11.8.0 exactly and your Node bundles another npm; install Node 24.13.1 (it bundles "
+            "npm 11.8.0) and set CORDIS_NODE_PATH to it in {env}")
+_FIRST_STEP = {"node_is_version_manager_shim": _SHIM_FIX, "npm_version_mismatch": _NPM_FIX}
 _NPM_CI = "npm ci --prefix runtime/cordis --ignore-scripts"
 # npm looks `node` up on PATH, so CORDIS_NODE_PATH alone does not reach it.
 _ON_PATH = "with your Node's directory first on PATH"
@@ -76,12 +85,12 @@ def drift_recovery() -> str:
 
 
 def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str, restart: str) -> str:
-    if reason in NODE_REASONS or reason in BUILD_REASONS or reason == "build_dependencies_missing":
+    if reason in NODE_REASONS or reason in NPM_REASONS or reason in BUILD_REASONS or reason == "build_dependencies_missing":
         steps = []
         # A changed pin needs the locked dependencies again: no build installs them.
         install = reason not in BUILD_REASONS or reason == "package_pin_mismatch"
-        if reason in NODE_REASONS:
-            steps.append(_NODE_FIX.format(env=".env.prod" if native else ".env.dev (or put it first on PATH)"))
+        if reason in NODE_REASONS or reason in NPM_REASONS:
+            steps.append(_FIRST_STEP.get(reason, _NODE_FIX).format(env=".env.prod" if native else ".env.dev (or put it first on PATH)"))
         if install and not native:
             steps.append(f"{_ON_PATH} run {_NPM_CI}")
         if native:

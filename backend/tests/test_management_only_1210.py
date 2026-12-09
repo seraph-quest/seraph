@@ -14,7 +14,7 @@ import pytest
 
 from config.settings import settings
 from src.runtime_plugins import interfaces
-from src.runtime_plugins.bridge import BUILD_REASONS, NODE_REASONS, cordis_host, cordis_recovery
+from src.runtime_plugins.bridge import BUILD_REASONS, NODE_REASONS, NPM_REASONS, cordis_host, cordis_recovery
 from src.runtime_plugins.interfaces import interface_gate, route_domain
 from src.runtime_plugins.management_only import (RECOVERY_ACTION, SETTINGS_WORK_ROUTES, UNKNOWN_CAUSE,
                                                  management_only_cause, management_only_reason,
@@ -66,7 +66,7 @@ def test_the_launcher_value_only_ever_restricts_the_boot(monkeypatch, value, cau
 @pytest.mark.parametrize("host_mode", ["", "native"])
 def test_the_operator_text_names_the_cause_and_fix_and_fits_the_cockpit_banner(monkeypatch, host_mode):
     monkeypatch.setattr(settings, "seraph_host_mode", host_mode)
-    for cause in sorted({*NODE_REASONS, *BUILD_REASONS, "build_dependencies_missing", UNKNOWN_CAUSE}):
+    for cause in sorted({*NODE_REASONS, *NPM_REASONS, *BUILD_REASONS, "build_dependencies_missing", UNKNOWN_CAUSE}):
         text = management_only_recovery(management_only_reason(cause))
         assert cause in text and "management-only" in text and "Fix: " in text
         # Only this launcher's commands; `up` alone leaves the running backend as it is.
@@ -74,7 +74,7 @@ def test_the_operator_text_names_the_cause_and_fix_and_fits_the_cockpit_banner(m
         assert ("-e dev local down and ./manage.sh -e dev local up" in text) is (host_mode != "native"), text
         assert "Docker" not in text
         assert ("npm ci --prefix runtime/cordis" in text) is (
-            cause in NODE_REASONS | {"build_dependencies_missing", "package_pin_mismatch"})
+            cause in NODE_REASONS | NPM_REASONS | {"build_dependencies_missing", "package_pin_mismatch"})
         if host_mode != "native":
             # `cordis build` reads no env file; for the other reasons `local up` builds with the configured Node.
             assert ("cordis build (npm 11.8.0; add --node" in text) is (cause in BUILD_REASONS), text

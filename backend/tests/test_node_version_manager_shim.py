@@ -1,0 +1,176 @@
+"""A version-manager shim as `node` on PATH (asdf, mise, nodenv, volta).
+
+A shim needs the manager's shell environment, so it fails in the keyless
+Cordis checks and under the managed entry (#1447). manage.sh resolves it in
+the operator's shell with the manager's own `which`; the closed environment
+never runs it. The npm pin stays exact; a Node that bundles another npm gets
+an honest reason with the fix.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+from src.runtime_plugins import cli
+from src.runtime_plugins.composition import NPM_VERSION, CompositionBlocked, reviewed_node, version_manager_shim
+from tests.test_managed_entry_1210 import BACKEND, _manage
+from tests.test_native_host_1138 import POSIX_ONLY
+
+
+def _executable(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+class Fixture:
+    """A fake asdf: a shim that records being run, the `asdf` command, and a real (fake) Node 24.15.0."""
+
+    def __init__(self, root: Path, *, npm: str = "11.12.1") -> None:
+        self.marker = root / "shim-was-run"
+        self.shims = root / "home/.asdf/shims"
+        self.node_shim = _executable(self.shims / "node", f"#!/bin/sh\ntouch {shlex.quote(str(self.marker))}\nexit 1\n")
+        self.npm_shim = _executable(self.shims / "npm", f"#!/bin/sh\ntouch {shlex.quote(str(self.marker))}\nexit 1\n")
+        install = root / "home/.asdf/installs/nodejs/24.15.0"
+        # The real binary answers `--version` and, run as `node npm-cli.js ... --version`, its bundled npm's version.
+        self.node = _executable(install / "bin/node",
+                                f"#!/bin/sh\ncase \"$1\" in --version) echo v24.15.0 ;; *) echo {npm} ;; esac\n")
+        (install / "lib/node_modules/npm/bin").mkdir(parents=True)
+        (install / "lib/node_modules/npm/bin/npm-cli.js").write_text("// bundled npm\n")
+        self.asdf_bin = root / "asdf-bin"
+        _executable(self.asdf_bin / "asdf",
+                    f"#!/bin/sh\n[ \"$1 $2\" = \"which node\" ] && echo {shlex.quote(str(self.node))}\n")
+
+    def path(self, *, with_asdf: bool = True) -> str:
+        return ":".join((*([str(self.asdf_bin)] if with_asdf else []), str(self.shims), "/usr/bin:/bin"))
+
+
+@pytest.mark.parametrize(("path", "manager"), [
+    ("/Users/me/.asdf/shims/node", "asdf"), ("/home/me/.local/share/mise/shims/node", "mise"),
+    ("/home/me/.nodenv/shims/node", "nodenv"), ("/home/me/.volta/bin/node", "volta"),
+    ("/home/me/.volta/bin/volta-shim", "volta"), ("/opt/custom/shims/node", "version manager"),
+    ("/Users/me/.asdf/installs/nodejs/24.13.1/bin/node", None), ("/usr/local/bin/node", None),
+])
+def test_shims_are_recognised_by_their_place(path, manager):
+    assert version_manager_shim(Path(path)) == manager
+
+
+@POSIX_ONLY
+def test_a_shim_on_path_or_named_explicitly_is_never_run_and_says_why(tmp_path, monkeypatch):
+    fake = Fixture(tmp_path)
+    monkeypatch.setenv("PATH", fake.path(with_asdf=False))
+    for node_path in (None, fake.node_shim):
+        with pytest.raises(CompositionBlocked) as blocked:
+            reviewed_node(node_path)
+        assert blocked.value.reason == "node_is_version_manager_shim"
+        assert "CORDIS_NODE_PATH" in blocked.value.detail and "asdf which node" in blocked.value.detail
+    assert not fake.marker.exists()
+    # The real binary the shim stands for passes every usual check, under the closed environment.
+    assert reviewed_node(fake.node) == (fake.node.resolve(), "v24.15.0")
+
+
+@POSIX_ONLY
+def test_a_node_that_bundles_another_npm_gets_the_mismatch_and_the_fix(tmp_path, monkeypatch, capsys):
+    fake = Fixture(tmp_path)
+    # npm on PATH is an asdf shim (no .js): never run, and not reported as an unreviewed path.
+    monkeypatch.setenv("PATH", fake.path(with_asdf=False))
+    with pytest.raises(CompositionBlocked) as blocked:
+        cli.reviewed_npm(fake.node.resolve())
+    assert blocked.value.reason == "npm_version_mismatch"
+    detail = blocked.value.detail
+    assert f"npm {NPM_VERSION} is required" in detail and "bundles npm 11.12.1" in detail
+    assert "Node 24.13.1" in detail and "CORDIS_NODE_PATH" in detail
+    assert not fake.marker.exists()
+    # The CLI build says the same in its blocked receipt.
+    assert cli.build(fake.node) == 1
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt == {"state": "blocked", "reason": "npm_version_mismatch", "detail": detail}
+
+
+@POSIX_ONLY
+def test_the_exact_pin_is_still_accepted(tmp_path, monkeypatch):
+    fake = Fixture(tmp_path, npm=NPM_VERSION)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    bundled = fake.node.resolve().parent.parent / "lib/node_modules/npm/bin/npm-cli.js"
+    assert cli.reviewed_npm(fake.node.resolve()) == bundled.resolve()
+
+
+@POSIX_ONLY
+def test_manage_sh_resolves_the_shim_in_the_shell_and_the_closed_checks_use_the_real_node(tmp_path):
+    fake = Fixture(tmp_path)
+    env_file = tmp_path / ".env.dev"
+    env_file.write_text("")
+    body = "\n".join((
+        f"ENV_FILE={shlex.quote(str(env_file))}",
+        "resolve_node_shim",
+        "echo \"node=[${CORDIS_NODE_PATH:-}]\"",
+        # The keyless check (env -i) with the resolved Node: never a node_* reason.
+        "cordis_cli status --node \"$CORDIS_NODE_PATH\" || true",
+        # The backend environment, which the managed entry reads (#1447), carries it too.
+        "local_backend_env",
+        f"host_exec {shlex.quote(sys.executable)} -c 'import os; print(\"entry=[\" + os.environ[\"CORDIS_NODE_PATH\"] + \"]\")'",
+    ))
+    result = _manage(tmp_path, body, PATH=fake.path())
+    assert result.returncode == 0, result.stderr
+    assert f"node=[{fake.node}]" in result.stdout and f"entry=[{fake.node}]" in result.stdout
+    assert f"is a version-manager shim (asdf); Seraph uses the Node it runs: {fake.node}" in result.stderr
+    status = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("{")))
+    assert not str(status["reason"] or "").startswith("node_"), status
+    assert not fake.marker.exists()
+
+
+@POSIX_ONLY
+def test_manage_sh_keeps_an_explicit_node_and_says_plainly_when_it_cannot_resolve(tmp_path):
+    fake = Fixture(tmp_path)
+    kept = _manage(tmp_path, "ENV_FILE=.env.dev\nCORDIS_NODE_PATH=/opt/node\nresolve_node_shim\necho \"node=[$CORDIS_NODE_PATH]\"",
+                   PATH=fake.path())
+    assert "node=[/opt/node]" in kept.stdout and "shim" not in kept.stderr
+    unresolved = _manage(tmp_path, "\n".join((
+        "ENV_FILE=.env.dev", "resolve_node_shim", "echo \"node=[${CORDIS_NODE_PATH:-}]\"", "cordis_cli status || true")),
+        PATH=fake.path(with_asdf=False))
+    assert "node=[]" in unresolved.stdout
+    assert "could not resolve (node_is_version_manager_shim)" in unresolved.stderr
+    assert "set CORDIS_NODE_PATH in .env.dev to the real node binary (the path 'asdf which node' prints)" in unresolved.stderr
+    status = json.loads(next(line for line in unresolved.stdout.splitlines() if line.startswith("{")))
+    assert status["reason"] == "node_is_version_manager_shim" and "asdf which node" in status["detail"]
+    assert not fake.marker.exists()
+
+
+@POSIX_ONLY
+def test_the_managed_entry_with_a_shim_on_path_starts_management_only_with_the_honest_reason(tmp_path):
+    fake = Fixture(tmp_path)
+    reason_file = tmp_path / "management-only"
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", "8003",
+         "--management-only-file", str(reason_file), "--otherwise", sys.executable, "-c", "print('direct')"],
+        text=True, capture_output=True, check=False, cwd=tmp_path,
+        env={"PATH": fake.path(with_asdf=False), "LANG": "C.UTF-8"})
+    assert result.returncode == 0, result.stderr
+    assert reason_file.read_text() == "node_is_version_manager_shim\n"
+    assert "direct" in result.stdout and not fake.marker.exists()
+
+
+@POSIX_ONLY
+def test_local_up_reports_the_npm_mismatch_from_the_build_with_its_fix(tmp_path):
+    (tmp_path / "logs").mkdir()
+    build = json.dumps({"state": "blocked", "reason": "npm_version_mismatch",
+                        "detail": "npm 11.8.0 is required to build the Cordis runtime; the Node at /n/node bundles npm 11.12.1."})
+    status = json.dumps({"state": "blocked", "runtime_role": "lifecycle_host", "reason": "runtime_package_missing"})
+    body = "\n".join((
+        "ENV_FILE=.env.dev", "CORDIS_NODE_PATH=/n/node",
+        f"LOCAL_BACKEND_LOG_FILE={shlex.quote(str(tmp_path / 'logs/local.log'))}",
+        f"cordis_cli() {{ if [ \"$1\" = build ]; then echo 'tsc output'; printf '%s\\n' {shlex.quote(build)}; return 1; fi; "
+        f"printf '%s\\n' {shlex.quote(status)}; return 1; }}",
+        "prepare_local_cordis", "echo \"decided=[$MANAGEMENT_ONLY_REASON]\""))
+    result = _manage(tmp_path, body)
+    assert result.returncode == 0, result.stderr
+    assert "decided=[npm_version_mismatch]" in result.stdout
+    assert "bundles npm 11.12.1" in result.stderr
+    assert "install Node 24.13.1 (it bundles npm 11.8.0, the exact npm the build needs)" in result.stderr
+    assert "npm_version_mismatch" in (tmp_path / "logs/local.log").read_text()

@@ -217,7 +217,7 @@ def _write_safe_pending_projection(payload: dict[str, Any]) -> None:
 
 def _git_env(home: Path) -> dict[str, str]:
     # maintenance.auto=false and gc.auto=0: otherwise ``git commit`` starts the
-    # detached ``git maintenance run --auto`` (``git gc --auto`` before 2.29).
+    # detached ``git maintenance run --auto``.
     # Since git 2.55 (git commit 6e95b07e5fd8) that child owns the empty
     # ``.git/objects/maintenance.lock`` until it finishes, after the commit has
     # returned, so the receipt taken right after the commit could include the

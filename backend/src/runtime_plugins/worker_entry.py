@@ -130,8 +130,8 @@ _PR_SET_PDEATHSIG, _PR_GET_PDEATHSIG, _PR_GET_DUMPABLE, _PR_SET_DUMPABLE = 1, 2,
 PARENT_DEATH_SIGNAL = signal.SIGHUP
 _STOP_SIGNALS = ((signal.SIGTERM, "stopped", "worker_signal_terminate"),
                  (signal.SIGINT, "stopped", "worker_signal_interrupt"))
-# SIGHUP is parent death only when it is Linux's PDEATHSIG: the kernel
-# reparents the worker before delivering it, so the parent no longer matches.
+# SIGHUP is parent death only when it is Linux's PDEATHSIG: the parent is then
+# already another one, or its main thread is marked as ending (``_linux_exiting``).
 # Any other SIGHUP (macOS, a terminal hangup, or one sent by a process) is an
 # unrequested stop: orderly shutdown, but its own non-zero exit (``hangup``).
 
@@ -654,6 +654,8 @@ def _linux_exiting(pid: int) -> bool:
         line = Path(f"/proc/{pid}/stat").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return True
+    except OSError:  # unreadable: the worker still stops, as an ordinary hangup
+        return False
     return bool(int(line.rpartition(b")")[2].split()[6]) & 0x4)  # field 9, flags: PF_EXITING
 
 

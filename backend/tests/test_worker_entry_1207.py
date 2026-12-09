@@ -389,6 +389,31 @@ def test_an_ending_parent_is_told_from_a_living_one(spawned):  # noqa: F811
     assert _linux_exiting(child.pid) is True
 
 
+@pytest.mark.skipif(not LINUX, reason="PDEATHSIG is Linux-only")
+def test_parent_loss_is_named_while_another_thread_keeps_the_parent_pid(workspace):
+    """#1210: what a killed Node supervisor looks like until its last thread is gone, held still."""
+    orphan = harness.spawn_with_parent(workspace, test_holds_stdin=True)
+    try:
+        assert harness.read_response(orphan.stdout_r) is not None
+        orphan.end_parent_main_thread()
+        record = harness.read_exit(orphan.stderr_r)
+        assert orphan.parent.poll() is None  # its other thread still runs
+    finally:
+        orphan.close()
+    assert (record["exit"], record["reason_code"]) == ("parent_lost", "worker_parent_death_signal")
+    assert record["workspace_lock"] == "released" and _lock_is_free(workspace)
+
+
+def test_an_unreadable_parent_state_never_loses_the_hangup(monkeypatch):
+    from src.runtime_plugins.worker_entry import _linux_exiting
+
+    def denied(_path):
+        raise PermissionError("hidepid")
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    assert _linux_exiting(os.getpid()) is False
+
+
 def test_a_broken_stdout_stops_the_worker_as_parent_loss(workspace):
     worker = harness.spawn(workspace)
     worker.call("worker.hello")

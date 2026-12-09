@@ -1332,6 +1332,7 @@ const OWN_SERVER_CODE_TEXT: Record<string, string> = {
   own_server_address_set_too_large: "{Server} resolves to too many addresses. Use a name with fewer addresses in Settings → Model.",
   own_server_address_invalid: "{Server} resolved to an address Seraph could not read. Check the name in Settings → Model.",
   own_server_address_zone_id_forbidden: "{Server} resolved to an address with a zone id, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_route_inactive: "Your own server is not the active chat route yet. Check the text slot in Settings → Model.",
   // The check reply itself.
   own_server_check_unreadable: "Seraph couldn't read the reply to the check. This is not a server outage; try Check server again, or reload Settings → Model.",
   // Shared refusals.

@@ -401,14 +401,24 @@ describe("Model card with text on your own server", () => {
   // No NEAR key and no NEAR slot: none of that matters while text runs on the own server.
   const ownRaw = (slot: Raw = {}, top: Raw = {}, overrides: Raw = {}) => raw({ slot: null, near: { key_present: false },
     top: { own_server: own(slot, overrides), active_inference_provider: "own_server", ...top } });
-  // The runtime chat route describes NEAR only; the card never reads it for the own server.
+  // The runtime chat route is authoritative when it describes the own server.
+  const OWN_ROUTE: ChatRouteReadiness = { inference_ready: true, reasons: [], policy: "own_server_only", reason_label: null };
+  const OWN_ROUTE_BLOCKED = (code: string, label: string | null = null): ChatRouteReadiness =>
+    ({ inference_ready: false, reasons: [code], policy: "own_server_only", reason_label: label });
+  // A route that does not describe the own server (missing, or an older backend).
   const NEAR_ROUTE_BLOCKED = BLOCKED("no_active_provider");
 
   it.each([
-    ["own_ready", ownRaw(), NEAR_ROUTE_BLOCKED],
-    // Fresh settings without a runtime route: the own-server slot status still decides.
-    ["own_ready", ownRaw(), null],
-    ["own_blocked", ownRaw({}, { active_inference_provider: null }), READY],
+    ["own_ready", ownRaw(), OWN_ROUTE],
+    // Ready needs the route ready and the slot not contradicting it.
+    ["own_blocked", ownRaw({ status: "blocked", reason_code: "own_server_not_checked" }), OWN_ROUTE],
+    ["own_blocked", ownRaw(), OWN_ROUTE_BLOCKED("own_server_route_inactive")],
+    ["own_blocked", ownRaw(), OWN_ROUTE_BLOCKED("own_server_unreachable")],
+    ["own_needs_ok", ownRaw(), OWN_ROUTE_BLOCKED("own_server_purpose_consent_required")],
+    // Without the own-server route the slot may say why it is blocked, never that chat is on.
+    ["own_unknown", ownRaw(), NEAR_ROUTE_BLOCKED],
+    ["own_unknown", ownRaw(), null],
+    ["own_unknown", ownRaw(), READY],
     ["own_blocked", ownRaw({ status: "blocked", reason_code: "own_server_address_changed", consent_current: false }), READY],
     ["own_needs_ok", ownRaw({ status: "blocked", reason_code: "own_server_purpose_consent_required", consent_current: false }), READY],
     ["own_needs_ok", ownRaw({}, { egress_revoked: true }), READY],
@@ -441,7 +451,7 @@ describe("Model card with text on your own server", () => {
 
   it("ready: names the model, the host, the honest label and no charge; no NEAR controls", () => {
     const onOpenOwnServer = vi.fn();
-    renderCard(settingsOf(ownRaw()), NEAR_ROUTE_BLOCKED, { onOpenOwnServer });
+    renderCard(settingsOf(ownRaw()), OWN_ROUTE, { onOpenOwnServer });
     expect(statusLine()).toHaveTextContent("Chat is on.");
     expect(card()).toHaveTextContent("qwen3-32b on your own server at gpu-host. No charge — this is your own server.");
     expect(screen.getByTestId("model-card-own-label")).toHaveTextContent(`${OWN_LABEL}.`);
@@ -461,6 +471,20 @@ describe("Model card with text on your own server", () => {
     expect(screen.getByRole("button", { name: "Open server settings" })).toBeInTheDocument();
     const details = card().querySelector("details") as HTMLElement;
     expect(details).toHaveTextContent("own_server_address_changed");
+  });
+
+  it("blocked by the route: shows the route's plain reason", () => {
+    renderCard(settingsOf(ownRaw()), OWN_ROUTE_BLOCKED("own_server_route_inactive",
+      "Your own server is not the active chat route yet — see Settings → Model."), { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Chat is blocked.");
+    expect(card()).toHaveTextContent("Your own server is not the active chat route yet — see Settings → Model.");
+    expect(card()).not.toHaveTextContent("Chat is on.");
+  });
+
+  it("without the own-server route, the card says it can't check rather than guess", () => {
+    renderCard(settingsOf(ownRaw()), null, { onOpenOwnServer: vi.fn() });
+    expect(statusLine()).toHaveTextContent("Can't check chat on your own server right now.");
+    expect(card()).toHaveTextContent("Your settings were read; the chat route could not be.");
   });
 
   it("blocked without a backend label still says why in plain words", () => {

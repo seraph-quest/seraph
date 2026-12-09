@@ -1855,8 +1855,12 @@ consent under the backend's honest label, Test, plain blocked messages) and
 own-server states in the Model card, covered by mocked-fetch component tests
 (`frontend/src/components/settings/OwnServerPanel.test.tsx`,
 `ModelCard.test.tsx`, `frontend/src/lib/modelFabric.ownServer.test.ts`). The
-chat route in `/api/runtime/status` still describes NEAR only; the Model card
-reads the own-server slot status from the settings payload instead. Disabled by default; an existing settings file reads back unchanged. The
+Model card treats the own-server chat route in `/api/runtime/status`
+(`active_provider_policy: "own_server_only"`) as authoritative, as it does
+the NEAR route: chat is on only when that route is ready, and a blocked
+route shows its plain `reason_label`. Without that route, or from last-known
+settings, the card falls back to the slot status and never shows chat as on.
+The cockpit chat status shows the same route and plain reason. Disabled by default; an existing settings file reads back unchanged. The
 `own_server` provider serves the text slot (non-streaming, streaming and
 chat-agent tool turns) when the operator sets the slot's provider to their own
 server. `POST /api/settings/model-fabric/own-server/check` resolves the

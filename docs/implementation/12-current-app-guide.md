@@ -4266,9 +4266,13 @@ listed, not checked, server did not answer, egress revoked, …) and a button
 to the server settings. When only last-known settings could be read, it says
 "Can't check chat on your own server right now." and never shows chat as on. It shows no NEAR key, model or check controls while text is on the
 own server, and **Diagnostics → NEAR slots** hides the NEAR controls of a
-slot that runs on the own server. The card reads the own-server slot status from
-`GET /api/settings/model-fabric`; the chat route in `/api/runtime/status`
-still describes NEAR only.
+slot that runs on the own server. The card follows the own-server chat route
+in `/api/runtime/status` (`active_provider_policy: "own_server_only"`, route
+"Your own server (`<host>`)"): chat is on only when that route is ready, and
+a blocked route shows its plain reason. If the route is missing, the card
+uses the slot status from `GET /api/settings/model-fabric` to say why chat is
+blocked, but never shows it as on. The cockpit chat status names the same
+route and, when blocked, the same plain reason.
 
 The same steps through the API (authenticated operator):
 

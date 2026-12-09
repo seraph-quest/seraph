@@ -21,7 +21,18 @@ import { SETTINGS_MODEL_CARD_ID } from "../../lib/settingsNavigation";
 export interface ChatRouteReadiness {
   inference_ready: boolean;
   reasons: string[];
+  /** `active_provider_policy`, e.g. "near_tee_only" or (ADR-040) "own_server_only". */
+  policy?: string | null;
+  /** `inference_readiness.reason_label`: plain text for a blocked own-server route. */
+  reason_label?: string | null;
 }
+
+/** Whether the runtime chat route describes the operator's own server (ADR-040). */
+export function isOwnServerRoute(route: ChatRouteReadiness | null | undefined): route is ChatRouteReadiness {
+  return route?.policy === "own_server_only";
+}
+
+const OWN_SERVER_CONSENT_CODES = new Set(["own_server_purpose_consent_required", "provider_policy_revoked"]);
 
 export type ModelCardState =
   | "loading" | "unreadable" | "missing_key" | "not_set_up" | "needs_ok"
@@ -66,9 +77,9 @@ export function textOnOwnServer(settings: ModelFabricSettingsStatus | null): boo
 
 function blockReasons(settings: ModelFabricSettingsStatus, route: ChatRouteReadiness | null): string[] {
   if (textOnOwnServer(settings)) {
-    // The runtime chat route does not describe the own server; its own slot does.
+    // The own-server chat route's reasons first, then the slot's own.
     const own = settings.own_server;
-    return [own?.slots.text?.reason_code, own?.reason_code, settings.egress_revoked ? "provider_policy_revoked" : null,
+    return [...(isOwnServerRoute(route) ? route.reasons : []), own?.slots.text?.reason_code, own?.reason_code, settings.egress_revoked ? "provider_policy_revoked" : null,
       settings.inference_block_reason]
       .filter((item): item is string => typeof item === "string" && item.length > 0);
   }
@@ -101,16 +112,23 @@ export function modelCardState(settings: ModelFabricSettingsStatus | null, route
     || UNREADABLE_CODES.has(settings.error_code ?? "") || settings.near_tee_metadata_unavailable
     || settings.own_server_metadata_unavailable) return "unreadable";
   if (textOnOwnServer(settings)) {
-    // ADR-040: the text slot's own status is the effective route; NEAR's key,
-    // catalog and checks do not apply. Green only when the backend reports the
-    // slot ready with current consent and the own server as the active provider.
+    // ADR-040: the runtime chat route is authoritative, as for NEAR; NEAR's
+    // key, catalog and checks do not apply. Ready needs the route ready and
+    // the slot not contradicting it.
     const own = settings.own_server?.slots.text ?? null;
+    const slotNeedsOk = settings.egress_revoked || OWN_SERVER_CONSENT_CODES.has(own?.reason_code ?? "");
     // Last-known settings say nothing about now; the card never guesses green.
     if (stale) return "own_unknown";
-    if (own && own.status === "ready" && own.consent_current && !settings.egress_revoked
-      && settings.active_inference_provider === "own_server") return "own_ready";
-    if (settings.egress_revoked || (own && own.reason_code === "own_server_purpose_consent_required")) return "own_needs_ok";
-    return "own_blocked";
+    if (isOwnServerRoute(route)) {
+      if (route.inference_ready && own?.status === "ready" && own.consent_current && !settings.egress_revoked) return "own_ready";
+      if (slotNeedsOk || route.reasons.some(code => OWN_SERVER_CONSENT_CODES.has(code))) return "own_needs_ok";
+      return "own_blocked";
+    }
+    // Fallback without the own-server route (missing, or an older backend):
+    // the slot can say why it is blocked, but never that chat is on.
+    if (slotNeedsOk) return "own_needs_ok";
+    if (own?.status !== "ready") return "own_blocked";
+    return "own_unknown";
   }
   if (!near?.key_present || reasons.includes("near_tee_credential_required")) return "missing_key";
   if (!slot || !slot.enabled) return "not_set_up";
@@ -335,7 +353,10 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
   const ownHost = own?.host ?? null;
   const ownLabel = ownSlot?.label ?? own?.label ?? null;
   const ownReasonCode = ownSlot?.reason_code ?? own?.reason_code ?? (settings?.egress_revoked ? "provider_policy_revoked" : null);
-  const ownReason = (ownSlot?.reason_code ? ownSlot.reason_label : null) ?? (own?.reason_code ? own.reason_label : null)
+  const ownRoute = isOwnServerRoute(route) && !stale ? route : null;
+  const ownReason = (ownRoute && !ownRoute.inference_ready ? ownRoute.reason_label : null)
+    ?? (ownRoute && !ownRoute.inference_ready && ownRoute.reasons[0] ? ownServerCodeText(ownRoute.reasons[0], ownHost) : null)
+    ?? (ownSlot?.reason_code ? ownSlot.reason_label : null) ?? (own?.reason_code ? own.reason_label : null)
     ?? ownServerCodeText(ownReasonCode, ownHost);
   const ownButton = (text: string) => onOpenOwnServer
     ? <button type="button" className={buttonClass} onClick={onOpenOwnServer}>{text}</button> : null;
@@ -450,7 +471,8 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
       break;
     case "own_unknown":
       status = "Can't check chat on your own server right now.";
-      second = "Showing the last settings Seraph could read; they may be out of date.";
+      second = stale ? "Showing the last settings Seraph could read; they may be out of date."
+        : "Your settings were read; the chat route could not be.";
       action = <button type="button" className={buttonClass} disabled={busy} onClick={recheck}>Try again</button>;
       break;
     case "own_needs_ok":

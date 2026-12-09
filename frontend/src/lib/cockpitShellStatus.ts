@@ -41,7 +41,8 @@ export interface ShellRuntimeStatus {
     model_label?: string;
     route_label?: string;
     inference_ready?: boolean;
-    inference_readiness?: { status?: string; reasons?: string[] };
+    /** `reason_label`: plain text the backend gives a blocked own-server route (ADR-040). */
+    inference_readiness?: { status?: string; reasons?: string[]; reason_label?: string | null };
   };
   model_fabric?: {
     status?: string;
@@ -169,7 +170,9 @@ export function deriveChatRuntimeIdentity(
   if (blocked) {
     tone = "error";
     const status = readiness?.status && readiness.status !== "blocked" ? ` (readiness: ${humanize(readiness.status)})` : "";
-    notes.push(`Chat inference is blocked${status}${reasonList}.`);
+    // The backend's plain reason (naming the host) when it gives one; codes otherwise.
+    const plain = typeof readiness?.reason_label === "string" && readiness.reason_label.trim() ? readiness.reason_label.trim() : null;
+    notes.push(plain ? `Chat inference is blocked${status}. ${plain}` : `Chat inference is blocked${status}${reasonList}.`);
   } else if (readiness?.status === "degraded") {
     tone = "warning";
     notes.push(`Chat inference is degraded${reasonList}.`);

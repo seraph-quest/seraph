@@ -1150,8 +1150,9 @@ example `composition_inventory_invalid` or a closed state gate) or are not
 acknowledged, that boot is `blocked` (`provider_reports_unavailable`,
 `provider_report_invalid` or `provider_report_not_acknowledged`) and its child
 is stopped.
-Importing the worker or `src.app` starts no consumer, connection, task, thread,
-scheduler job or DB file.
+Importing the worker or `src.app` starts no consumer, connection, task,
+scheduler job or DB file, and no thread other than the process-lifetime library
+threads the leak checks list (lancedb's daemon event loop).
 
 `db.engine.get_session` has a three-state gate. With no worker attached
 (tests, host CLIs, migrations) and while the worker is activating or active it

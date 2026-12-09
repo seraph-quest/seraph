@@ -12,6 +12,7 @@ the management-only boot and releases the lease when it stops.
 """
 from __future__ import annotations
 
+import ast
 import logging
 import signal
 import subprocess
@@ -26,6 +27,7 @@ from starlette.websockets import WebSocketDisconnect
 from config.settings import settings
 from src.runtime_plugins.application import (NOT_COMPOSED_CODE, NOT_COMPOSED_MESSAGE, NOT_COMPOSED_RECOVERY)
 from tests.support import managed_entry_1210 as support
+from tests.support.leaks import PROCESS_LIFETIME_THREADS
 from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
@@ -63,7 +65,10 @@ def test_importing_the_application_and_building_it_starts_no_thread(tmp_path):
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,  # a hang guard
                             check=False)
     assert result.returncode == 0 and result.stdout.strip(), result.stderr
-    assert result.stdout.strip().splitlines()[-1] == "[]", result.stdout
+    started = ast.literal_eval(result.stdout.strip().splitlines()[-1])
+    # Only the reviewed process-lifetime library threads (lancedb's daemon event loop, on import) may start.
+    lifetime = tuple(entry.name_prefix for entry in PROCESS_LIFETIME_THREADS)
+    assert [name for name in started if not name.split(":", 1)[1].startswith(lifetime)] == [], started
 
 
 def test_an_application_that_was_never_composed_starts_nothing_and_answers_only_the_typed_503(caplog):

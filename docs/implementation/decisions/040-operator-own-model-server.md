@@ -102,7 +102,8 @@ The operator enters one base URL, for example `http://gpu-host:18081/v1`.
   Tailscale API), are refused (the agent network allow-list in
   `backend/src/execution/agent_network_allowlist.py` already refuses
   `100.100.100.100`). On loopback, the
-  ports Seraph itself uses (`RESERVED_PORTS` in that module) are refused.
+  ports Seraph itself uses are refused: `RESERVED_PORTS` plus the configured
+  backend and frontend ports, as that module combines them.
 - **Scheme.** Plain `http` is accepted only because every pinned address is
   one of the private or Tailscale addresses above. `https` is always accepted
   and verifies the certificate against the entered host name.
@@ -250,7 +251,8 @@ and controls; a slot set to Your own server shows no NEAR controls there.
 The vector namespace stays keyed by provider, model and measured dimension
 and schema version (`EmbeddingMetadata.namespace` in
 `backend/src/memory/embedder.py`). For this provider the provider part also
-carries the endpoint revision, so a re-check that points the name at another
+carries the endpoint revision, which only ever increases for the workspace
+(deleting the endpoint record and adding it again never reuses a revision), so a re-check that points the name at another
 machine, or a changed base URL, starts a new namespace. Switching the
 embedding slot's provider, server or model therefore targets a new namespace;
 vectors of another namespace are never queried with it. Seraph cannot detect
@@ -259,8 +261,9 @@ operator re-indexes after such a change. Existing memories are re-indexed into
 the new namespace by the existing re-index job
 (`backend/src/memory/near_embedding_reindex.py`, generalized to the slot's
 provider). As today the operator starts it from Settings, with its
-memory-egress consent naming the new destination; it never starts by itself: checkpointed, resumable, cancellable, at background priority on the
-shared broker. Until the namespace is complete, recall uses clearly labelled
+memory-egress consent naming the new destination. It never starts by itself.
+The job is checkpointed, resumable, cancellable and runs at background
+priority on the shared broker. Until the namespace is complete, recall uses clearly labelled
 lexical search, as today.
 
 ### Retiring the old local path
@@ -283,9 +286,12 @@ path to an operator-run model:
 
 `litellm` is not only a local transport: the smolagents wrapper
 (`FallbackLiteLLMModel`) and `completion_with_fallback_sync` import it. This
-decision does not remove it; it stays as a non-network shim whose governed
-paths dispatch to the NEAR and own-server adapters, and it never reaches a
-model on its own. Leftover environment values are ignored with a logged
+decision does not remove the package. It removes, or makes unreachable, every
+ungoverned `litellm.completion` call (today `completion_with_fallback_sync`
+calls it directly when there is no governed context, for its primary and its
+fallback targets), so the wrapper only hands requests to the NEAR and
+own-server adapters. The dispatch inventory test proves that no
+`litellm.completion` call site is left. Leftover environment values are ignored with a logged
 notice; they never create a route. The trust-boundary docs that describe the
 strict-local gate (`docs/implementation/01-trust-boundaries.md` and its
 enforcement coverage record) are updated in the same change.
@@ -312,8 +318,9 @@ Required tests:
   pinned;
 - a name that resolves to a public address (alone or among private ones) is
   refused, and nothing is stored;
-- link-local, Tailscale service addresses, zone ids, dot segments and encoded
-  separators in the base URL are refused;
+- link-local, Tailscale service addresses, Seraph's own loopback ports, zone
+  ids, dot segments and encoded separators in the base URL are refused, and an
+  IPv4-mapped IPv6 address is judged by its IPv4 address;
 - an address that changes after the check blocks the slot with
   `own_server_address_changed` and nothing is sent;
 - `http` to a public address is refused;
@@ -354,7 +361,9 @@ independent critic review of this ADR.
   one-time gate keyed to a real change, not a time-based expiry.
 - Seraph's endpoint classification stays narrow; the trust in a Tailscale
   address is scoped to this one checked endpoint.
-- Embedding switches cost a re-index; recall is lexical until it finishes.
+- Embedding switches cost a re-index; recall is lexical until it finishes. A
+  re-check that finds new addresses (for example after a DHCP change) is a new
+  endpoint revision and also needs a full re-index.
 
 ## Inspected sources
 

@@ -187,8 +187,8 @@ not establish operational voice readiness.
 
 ADR-023 defines evidence-bound Guardian opportunities. ADR-035 makes NEAR AI
 TEE-hosted models (per NEAR's dated catalog, not Seraph-verified, plaintext to
-the NEAR gateway) the default inference target (the only one until ADR-040), reusing ADR-024's slot mechanics,
-absorbing ADR-025's NEAR text capability and retiring OpenRouter by policy.
+the NEAR gateway) the default inference target (the only one until ADR-040),
+reusing ADR-024's slot mechanics, absorbing ADR-025's NEAR text capability and retiring OpenRouter by policy.
 ADR-040 lets the operator serve each slot from their own OpenAI-compatible
 server instead (one checked, address-pinned endpoint on loopback, private or
 Tailscale addresses; zero-cost receipts; no fallback between providers); NEAR

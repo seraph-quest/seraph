@@ -213,6 +213,15 @@ rest of its changes.
 
 ## Fixes
 
+- **Local no-login mode accepts a listed `*.localhost` name.** Reaching the
+  cockpit as `http://seraph.localhost` through a local reverse proxy was refused
+  with `403 origin_forbidden`, even when the name was listed. A well-formed
+  `.localhost` name (RFC 6761) now counts as loopback for the no-login Host and
+  Origin checks, but only when it is listed exactly: the host in
+  `OPERATOR_AUTH_ALLOWED_HOSTS` and the origin in
+  `OPERATOR_AUTH_ALLOWED_ORIGINS` (the WebSocket needs both). Defaults are
+  unchanged and nothing is wildcarded; lookalikes such as `localhost.evil.com`
+  stay refused.
 - **Chat works again when `node` on PATH is a version-manager shim.** An asdf,
   mise, nodenv or volta shim cannot run in the closed environment of the Cordis
   checks and the managed Node entry, so Seraph started management-only with the

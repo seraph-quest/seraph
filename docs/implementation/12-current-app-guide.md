@@ -4891,6 +4891,21 @@ any `Origin` a browser sends on a safe request must pass the same check. This
 blocks cross-site pages and DNS rebinding (the Vite dev server additionally
 rejects unknown Host headers).
 
+A friendly local name such as `http://seraph.localhost` (a local reverse proxy
+in front of the Vite server) is opt-in. RFC 6761 reserves `.localhost`, and
+browsers resolve every such name to loopback without asking DNS, so the
+no-login Host and Origin checks treat a well-formed `<label>.localhost` name
+as loopback, but only after it matched an entry the operator listed: the
+Host check needs the name in `OPERATOR_AUTH_ALLOWED_HOSTS` and the Origin check
+needs the exact origin in `OPERATOR_AUTH_ALLOWED_ORIGINS`. There is no
+wildcard: listing `seraph.localhost` does not admit `other.localhost`, and
+lookalikes such as `localhost.evil.com` or `evil-localhost` are refused even
+when listed. Add the origin (`http://seraph.localhost`) and, because the
+`/ws` proxy keeps the browser's Host, the host (`seraph.localhost`). The
+defaults list no such name. Startup still needs a plain loopback entry in each
+list, and the peer, forwarded-hop and bind checks still accept only
+`localhost` and loopback addresses.
+
 Requests resolve to one persisted local operator root: an ordinary
 `OperatorSession` row with an `operator:root:*` principal, the normal operator
 grants (not the test-bypass identity) and a bound `OperatorIdentity`. It has

@@ -726,6 +726,8 @@ function host_constants() {
     MANAGEMENT_ONLY_REASON=""
     HOST_MANAGEMENT_ONLY_FILE="$SCRIPT_DIR/pids/seraph-host-management-only"
     LOCAL_MANAGEMENT_ONLY_FILE="$SCRIPT_DIR/pids/seraph-local-management-only"
+    # Why the last `host build` refused the Cordis build (npm or a busy machine); a later build replaces it.
+    HOST_CORDIS_BUILD_REASON_FILE="$SCRIPT_DIR/pids/seraph-host-cordis-build-reason"
 }
 host_constants
 
@@ -736,8 +738,30 @@ function cordis_status_reason() {
 }
 
 # The plain operator text a blocked check adds (the npm version found, a shim), or nothing.
+# Plain sed: a path with a quote or non-ASCII letters prints shortened or escaped.
 function cordis_status_detail() {
     printf '%s' "$1" | sed -n 's/.*"detail": "\([^"]*\)".*/\1/p'
+}
+
+# Whether a build refusal says more than the missing or stale package it leaves behind.
+function cordis_build_refusal() {
+    case "$1" in
+        npm_*|build_timed_out) return 0 ;;
+    esac
+    return 1
+}
+
+# The fix for a shim, an npm or a busy-machine reason; $2 is how to try again.
+function cordis_specific_fix() {
+    case "$1" in
+        node_is_version_manager_shim)
+            echo "  Fix: set CORDIS_NODE_PATH in $ENV_FILE to the real node binary (what your version manager's 'which node' prints, for asdf 'asdf which node')$2" >&2 ;;
+        npm_check_timed_out|build_timed_out)
+            echo "  Fix: the machine was too busy for the build to finish in time; rerun when it is less busy$2" >&2 ;;
+        npm_version_mismatch)
+            echo "  Fix: install Node 24.13.1 (it bundles npm 11.8.0, the exact npm the build needs) and set CORDIS_NODE_PATH in $ENV_FILE to its node binary$2" >&2 ;;
+        *) return 1 ;;
+    esac
 }
 
 # Sets MANAGEMENT_ONLY_REASON for a runtime that is known to be missing or not
@@ -1025,16 +1049,25 @@ function host_check_cordis() {
     local status detail node_args=()
     MANAGEMENT_ONLY_REASON=""
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
+    local refused=""
     if ! status="$(cordis_cli status "${node_args[@]}" 2>/dev/null)"; then
         set_management_only_reason "$(cordis_status_reason "$status")"
+        # The package is missing or stale because the last `host build` was refused: name that cause.
+        case "$MANAGEMENT_ONLY_REASON" in
+            runtime_package_missing|runtime_build_stale|runtime_package_invalid_or_missing)
+                refused="$(cat "$HOST_CORDIS_BUILD_REASON_FILE" 2>/dev/null || true)"
+                if cordis_build_refusal "$refused"; then MANAGEMENT_ONLY_REASON="$refused"; else refused=""; fi ;;
+        esac
     fi
     record_management_only "$HOST_MANAGEMENT_ONLY_FILE"
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         echo "Cordis runtime unavailable ($MANAGEMENT_ONLY_REASON); Seraph starts management-only: sign-in, status, settings and the vault work; chat, scheduled work, channels and agent work are off. The cockpit shows this." >&2
         detail="$(cordis_status_detail "$status")"
-        [ -n "$detail" ] && echo "  $detail" >&2
+        [ -n "$detail" ] && [ -z "$refused" ] && echo "  $detail" >&2
+        local again=", stop the backend, run '$PROG_NAME -e prod host build', then start again."
+        [ "$MANAGEMENT_ONLY_REASON" = node_is_version_manager_shim ] && again=", then start again."
+        cordis_specific_fix "$MANAGEMENT_ONLY_REASON" "$again" ||
         case "$MANAGEMENT_ONLY_REASON" in
-            node_is_version_manager_shim) echo "  Fix: set CORDIS_NODE_PATH in $ENV_FILE to the real node binary (for asdf, the path 'asdf which node' prints), then start again." >&2 ;;
             node_*) echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE, stop the backend, with your Node's directory first on PATH run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             build_dependencies_missing|package_pin_mismatch) echo "  Fix: stop the backend, with your Node's directory first on PATH (npm 11.8.0) run npm ci --prefix runtime/cordis --ignore-scripts and '$PROG_NAME -e prod host build', then start again." >&2 ;;
             *) echo "  Fix: stop the backend, with your Node's directory first on PATH (npm 11.8.0) run '$PROG_NAME -e prod host build', then start again." >&2 ;;
@@ -1318,7 +1351,20 @@ function host_build() {
     echo "Building the reviewed Cordis runtime ..."
     local node_args=()
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
-    if ! cordis_cli build "${node_args[@]}"; then
+    local build_output build_reason
+    mkdir -p "$(dirname "$HOST_CORDIS_BUILD_REASON_FILE")"
+    rm -f "$HOST_CORDIS_BUILD_REASON_FILE"
+    # Captured to read the refusal; printed when the build ends.
+    build_output="$(cordis_cli build "${node_args[@]}")"
+    local built=$?
+    printf '%s\n' "$build_output"
+    build_reason="$(cordis_status_reason "$(printf '%s\n' "$build_output" | tail -n 1)")"
+    if [ "$built" -ne 0 ] && cordis_build_refusal "$build_reason"; then
+        # `host up` reads this, so the cockpit names the cause, not the missing package.
+        printf '%s\n' "$build_reason" >"$HOST_CORDIS_BUILD_REASON_FILE"
+        echo "Warning: the Cordis build was refused ($build_reason); Seraph starts management-only (sign-in, status, settings and the vault) until it builds." >&2
+        cordis_specific_fix "$build_reason" ", then run '$PROG_NAME -e prod host build' again."
+    elif [ "$built" -ne 0 ]; then
         echo "Warning: the Cordis build did not complete (after a fresh checkout run npm ci --prefix runtime/cordis --ignore-scripts with npm 11.8.0 first, then repeat 'host build'); Seraph starts management-only (sign-in, status, settings and the vault) until it does (see '$PROG_NAME -e prod cordis status')." >&2
     fi
     "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
@@ -1643,13 +1689,13 @@ function resolve_node_shim() {
     case "$manager" in
         asdf|mise|nodenv|volta)
             if command -v "$manager" >/dev/null 2>&1; then
-                real="$("$manager" which node 2>/dev/null </dev/null | head -n 1)" || real=""
+                # From the repository, so the version chosen does not depend on where manage.sh was run.
+                real="$(cd "$SCRIPT_DIR" && "$manager" which node 2>/dev/null </dev/null | head -n 1)" || real=""
             fi ;;
     esac
     if [[ "$real" == /* ]] && [ -f "$real" ] && [ -x "$real" ] && [ -z "$(node_shim_manager "$real")" ]; then
         CORDIS_NODE_PATH="$real"
         export CORDIS_NODE_PATH
-        NODE_SHIM_RESOLVED=true
         echo "Node on PATH ($found) is a version-manager shim ($manager); Seraph uses the Node it runs: $real (pin it with CORDIS_NODE_PATH=$real in ${ENV_FILE:-the env file})." >&2
         return 0
     fi
@@ -1697,7 +1743,7 @@ function prepare_local_cordis() {
             detail="$(cordis_status_detail "$status")"
             # A build refused for its npm says why the package is missing: report that, not the missing package.
             build_reason="$(cordis_status_reason "$(printf '%s\n' "$build_output" | tail -n 1)")"
-            if [ -n "$reason" ] && { [[ "$build_reason" == npm_* ]] || [ "$build_reason" = build_timed_out ]; }; then
+            if [ -n "$reason" ] && cordis_build_refusal "$build_reason"; then
                 reason="$build_reason"
                 detail="$(cordis_status_detail "$(printf '%s\n' "$build_output" | tail -n 1)")"
             fi
@@ -1712,13 +1758,8 @@ function prepare_local_cordis() {
     # `local up` leaves a running backend as it is, so it is stopped first.
     local again="; then run '$PROG_NAME -e $ENV local down' and '$PROG_NAME -e $ENV local up', which builds the package."
     [ -n "$detail" ] && echo "  $detail" >&2
+    cordis_specific_fix "$reason" "$again" ||
     case "$reason" in
-        node_is_version_manager_shim)
-            echo "  Fix: set CORDIS_NODE_PATH in $ENV_FILE to the real node binary (for asdf, the path 'asdf which node' prints)$again" >&2 ;;
-        npm_check_timed_out|build_timed_out)
-            echo "  Fix: the machine was too busy for the build to finish in time; rerun when it is less busy$again" >&2 ;;
-        npm_version_mismatch)
-            echo "  Fix: install Node 24.13.1 (it bundles npm 11.8.0, the exact npm the build needs) and set CORDIS_NODE_PATH in $ENV_FILE to its node binary$again" >&2 ;;
         node_missing|node_unavailable|node_unsupported|node_probe_unresponsive)
             echo "  Fix: install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs), set CORDIS_NODE_PATH in $ENV_FILE (or put it first on PATH) and with your Node's directory first on PATH run npm ci --prefix runtime/cordis --ignore-scripts$again" >&2 ;;
         build_dependencies_missing|package_pin_mismatch)
@@ -1913,7 +1954,8 @@ if [ "$COMMAND" = "cordis" ]; then
     case " $* " in
         *" --node "*|*" --node="*) ;;
         *) resolve_node_shim
-           [ "${NODE_SHIM_RESOLVED:-}" = true ] && [ "$#" -gt 0 ] && set -- "$@" --node "$CORDIS_NODE_PATH" ;;
+           # env -i drops the shell's CORDIS_NODE_PATH, so pass it (set or just resolved) as --node.
+           [ -n "${CORDIS_NODE_PATH:-}" ] && [ "$#" -gt 0 ] && set -- "$@" --node "$CORDIS_NODE_PATH" ;;
     esac
     exec env -i PATH="$PATH" PYTHONPATH="$SCRIPT_DIR/backend" LANG=C.UTF-8 TZ=UTC \
         "$(cordis_cli_python)" -B -m src.runtime_plugins.cli "$@"
@@ -1950,7 +1992,10 @@ if [ "$TRACE_WAS_ENABLED" = true ]; then
     set -x
 fi
 # Before any Cordis check or backend start: a version-manager shim becomes the real Node.
-resolve_node_shim
+# Only the commands that use the host's Node (Docker images bring their own).
+case "$COMMAND" in
+    local|host|composition) resolve_node_shim ;;
+esac
 
 host_constants
 LOCAL_BACKEND_PORT="${LOCAL_BACKEND_PORT:-8004}"

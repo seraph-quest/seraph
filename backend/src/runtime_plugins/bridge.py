@@ -43,7 +43,8 @@ DOCKER_RECOVERY = "Under Docker, rebuild and restart the backend with ./manage.s
 # The build accepts only this npm; a Node that bundles another one cannot build the package.
 _NODE_FIX = "install Node 22.12+ or 24.x (24.13.1 bundles the npm 11.8.0 the build needs) and set CORDIS_NODE_PATH to it in {env}"
 # Node on PATH is an asdf/mise/nodenv/volta shim: it cannot run in the keyless environment.
-_SHIM_FIX = "node on PATH is a version-manager shim; set CORDIS_NODE_PATH in {env} to the real node (what `asdf which node` prints)"
+_SHIM_FIX = ("node on PATH is a version-manager shim; set CORDIS_NODE_PATH in {env} to the real node (its manager's "
+             "which, e.g. `asdf which node`)")
 _NPM_FIX = "your Node bundles an npm other than 11.8.0; set CORDIS_NODE_PATH in {env} to Node 24.13.1, which bundles it"
 # A build step that outlived its bound on a busy machine; nothing is wrong with the install.
 BUSY_REASONS = frozenset({"npm_check_timed_out", "build_timed_out"})

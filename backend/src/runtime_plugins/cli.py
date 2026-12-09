@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import os
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -47,7 +48,7 @@ def reviewed_npm(node: Path) -> Path:
     seen: set[Path] = set()
     # npm versions that answered but are not the pin: the honest reason is a mismatch.
     other_versions: list[str] = []
-    timed_out = False
+    timed_out: list[Path] = []
     for candidate in candidates:
         try:
             npm = candidate.resolve(strict=True)
@@ -73,9 +74,12 @@ def reviewed_npm(node: Path) -> Path:
             if version:
                 other_versions.append(version)
         except subprocess.TimeoutExpired:
-            timed_out = True
+            timed_out.append(candidate)
         except (OSError, UnicodeError, subprocess.SubprocessError):
             continue
+    if bundled in timed_out:
+        # The preferred, bundled npm may well be the pin: its check, not a mismatch elsewhere, is the cause.
+        raise CompositionBlocked("npm_check_timed_out", BUSY_DETAIL.format(step="npm --version"))
     if other_versions:
         found_versions = ", ".join(sorted(set(other_versions)))
         raise CompositionBlocked("npm_version_mismatch", NPM_MISMATCH_DETAIL.format(found=found_versions, node=node))
@@ -97,6 +101,21 @@ BUSY_DETAIL = ("{step} did not finish in time; the machine is probably too busy.
 BUILD_TIMEOUT_SECONDS = 60
 
 
+def _run_build(node: Path, npm: Path) -> int:
+    """``npm run build`` in its own process group, so a timeout or interrupt also stops the tsc it started."""
+    process = subprocess.Popen([str(node), str(npm), "--prefix", str(PACKAGE_ROOT), "run", "build"], cwd=PACKAGE_ROOT,
+                               env=_npm_env(node), close_fds=True, start_new_session=True)
+    try:
+        return process.wait(timeout=BUILD_TIMEOUT_SECONDS)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+
+
 def build(node_path: Path | None) -> int:
     try:
         node, _ = reviewed_node(node_path)
@@ -105,10 +124,9 @@ def build(node_path: Path | None) -> int:
         if not (PACKAGE_ROOT / "node_modules/typescript/bin/tsc").is_file():
             raise CompositionBlocked("build_dependencies_missing")
         _check_npm_configuration()
-        result = subprocess.run([str(node), str(npm), "--prefix", str(PACKAGE_ROOT), "run", "build"], cwd=PACKAGE_ROOT,
-                                env=_npm_env(node), close_fds=True, timeout=BUILD_TIMEOUT_SECONDS)
-        if result.returncode:
-            return result.returncode
+        returncode = _run_build(node, npm)
+        if returncode:
+            return returncode
         reviewed_composition(node_path=node)
         return 0
     except subprocess.TimeoutExpired:

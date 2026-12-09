@@ -140,6 +140,14 @@ def _systemd_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
+def _version_manager_shim(path: str) -> str | None:
+    try:
+        from src.runtime_plugins.composition import version_manager_shim
+    except ImportError:  # a bare python3 without the backend environment: say nothing extra
+        return None
+    return version_manager_shim(Path(path))
+
+
 def unit_text(repo_root: Path = REPO_ROOT, *, node_path: str | None = None) -> str:
     """The systemd user unit for ``host run``: no secrets, no environment lines.
 
@@ -155,6 +163,12 @@ def unit_text(repo_root: Path = REPO_ROOT, *, node_path: str | None = None) -> s
     node_line = (f"# Node found now: {node_path}. Pin it with CORDIS_NODE_PATH={node_path} in .env.prod."
                  if node_path else
                  "# No Node was found on PATH: set CORDIS_NODE_PATH (absolute) in .env.prod for the Cordis runtime.")
+    manager = _version_manager_shim(node_path) if node_path else None
+    if manager:
+        # A shim cannot run under systemd; never suggest pinning it.
+        which = "its `which node`" if manager == "version manager" else f"`{manager} which node`"
+        node_line = (f"# Node on PATH ({node_path}) is a version-manager shim ({manager}), which cannot run here: set "
+                     f"CORDIS_NODE_PATH in .env.prod to the real node (what {which} prints).")
     return "\n".join((
         f"# Seraph native production host (#1138). Save as ~/.config/systemd/user/{UNIT_NAME},",
         f"# then: systemctl --user daemon-reload && systemctl --user enable --now {UNIT_NAME}",

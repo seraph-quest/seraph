@@ -193,24 +193,58 @@ def test_an_npm_check_that_outlives_its_bound_is_reported_as_timed_out(tmp_path,
     assert "rerun when the machine is less busy" in blocked.value.detail
 
 
-def test_a_build_that_outlives_its_bound_is_reported_as_timed_out(tmp_path, monkeypatch, capsys):
+def test_a_build_that_outlives_its_bound_is_reported_as_timed_out_and_its_group_is_stopped(tmp_path, monkeypatch, capsys):
     root = tmp_path / "cordis"
     (root / "node_modules/typescript/bin").mkdir(parents=True)
     (root / "node_modules/typescript/bin/tsc").write_text("")
     monkeypatch.setattr(cli, "PACKAGE_ROOT", root)
     monkeypatch.setattr(cli, "reviewed_node", lambda _path: (Path("/n/bin/node"), "v24.13.1"))
     monkeypatch.setattr(cli, "reviewed_npm", lambda _node: Path("/n/lib/node_modules/npm/bin/npm-cli.js"))
-    bounds = []
+    seen: dict = {"bounds": [], "killed": [], "reaped": 0}
 
-    def build_run(argv, **kwargs):
-        bounds.append(kwargs["timeout"])
-        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+    class Build:
+        pid = 4242
 
-    monkeypatch.setattr(cli.subprocess, "run", build_run)
+        def __init__(self, argv, **kwargs):
+            seen["session"] = kwargs["start_new_session"]
+
+        def wait(self, timeout=None):
+            if timeout is None:
+                seen["reaped"] += 1
+                return -9
+            seen["bounds"].append(timeout)
+            raise subprocess.TimeoutExpired("npm run build", timeout)
+
+    monkeypatch.setattr(cli.subprocess, "Popen", Build)
+    monkeypatch.setattr(cli.os, "killpg", lambda pid, sig: seen["killed"].append((pid, sig)))
     assert cli.build(None) == 1
-    assert bounds == [cli.BUILD_TIMEOUT_SECONDS] == [60]  # the bound is unchanged; only the reason is new
+    # The bound is unchanged; only the reason is new, and the tsc that npm started is stopped with it.
+    assert seen["bounds"] == [cli.BUILD_TIMEOUT_SECONDS] == [60]
+    assert seen["session"] is True and seen["killed"] == [(4242, cli.signal.SIGKILL)] and seen["reaped"] == 1
     receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert receipt["reason"] == "build_timed_out" and "rerun when the machine is less busy" in receipt["detail"]
+
+
+@POSIX_ONLY
+def test_a_timed_out_bundled_npm_is_not_reported_as_a_mismatch_of_the_one_on_path(tmp_path, monkeypatch):
+    fake = Fixture(tmp_path)
+    other = tmp_path / "global/lib/node_modules/npm/bin/npm-cli.js"
+    other.parent.mkdir(parents=True)
+    other.write_text("// another npm\n")
+    (tmp_path / "global/bin").mkdir()
+    (tmp_path / "global/bin/npm").symlink_to(other)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'global/bin'}:/usr/bin:/bin")
+    original = cli.subprocess.run
+
+    def run(argv, **kwargs):
+        if argv[1].endswith("24.15.0/lib/node_modules/npm/bin/npm-cli.js"):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return original(argv, **kwargs)  # the fake node answers 11.12.1 for the npm on PATH
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    with pytest.raises(CompositionBlocked) as blocked:
+        cli.reviewed_npm(fake.node.resolve())
+    assert blocked.value.reason == "npm_check_timed_out"
 
 
 @pytest.mark.parametrize("host_mode", ["", "native"])
@@ -239,3 +273,76 @@ def test_local_up_reports_a_timed_out_build_with_the_rerun_fix(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "decided=[build_timed_out]" in result.stdout
     assert "rerun when it is less busy" in result.stderr
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(("manager", "shims"), [("mise", "home/.local/share/mise/shims"), ("nodenv", "home/.nodenv/shims")])
+def test_other_managers_are_named_when_they_cannot_be_resolved(tmp_path, manager, shims):
+    marker = tmp_path / "shim-was-run"
+    shim_dir = tmp_path / shims
+    _executable(shim_dir / "node", f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 1\n")
+    result = _manage(tmp_path, "ENV_FILE=.env.dev\nresolve_node_shim\necho \"node=[${CORDIS_NODE_PATH:-}]\"",
+                     PATH=f"{shim_dir}:/usr/bin:/bin")
+    assert "node=[]" in result.stdout
+    assert f"is a version-manager shim ({manager}) that Seraph could not resolve" in result.stderr
+    assert f"(the path '{manager} which node' prints)" in result.stderr and not marker.exists()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("exported", [False, True])
+def test_the_cordis_command_passes_the_resolved_or_exported_node(tmp_path, exported):
+    fake = Fixture(tmp_path)
+    ambient = {"PATH": fake.path(with_asdf=not exported)}
+    if exported:
+        ambient["CORDIS_NODE_PATH"] = str(fake.node)
+    result = subprocess.run(["bash", str(BACKEND.parent / "manage.sh"), "-e", "dev", "cordis", "status"],
+                            text=True, capture_output=True, check=False, cwd=tmp_path,
+                            env={"HOME": str(tmp_path), "LANG": "C.UTF-8", **ambient})
+    status = json.loads(result.stdout.strip().splitlines()[-1])
+    assert not str(status["reason"] or "").startswith("node_"), (status, result.stderr)
+    assert not fake.marker.exists()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("refusal", ["npm_version_mismatch", "build_timed_out"])
+def test_the_native_host_names_a_refused_build_instead_of_the_missing_package(tmp_path, refusal):
+    (tmp_path / "pids").mkdir()
+    receipt_file = tmp_path / "pids" / "build-reason"
+    build = json.dumps({"state": "blocked", "reason": refusal, "detail": "plain detail"})
+    status = json.dumps({"state": "blocked", "runtime_role": "lifecycle_host", "reason": "runtime_package_missing"})
+    common = (f"ENV_FILE=.env.prod\nHOST_CORDIS_BUILD_REASON_FILE={shlex.quote(str(receipt_file))}\n"
+              f"HOST_MANAGEMENT_ONLY_FILE={shlex.quote(str(tmp_path / 'pids' / 'mo'))}\n"
+              f"cordis_cli() {{ if [ \"$1\" = build ]; then printf '%s\\n' {shlex.quote(build)}; return 1; fi; "
+              f"printf '%s\\n' {shlex.quote(status)}; return 1; }}\n")
+    # The build step of `host build` alone (the rest needs uv, npm and a lock).
+    script = (BACKEND.parent / "manage.sh").read_text()
+    build_step = script[script.index("    local build_output build_reason\n    mkdir -p"):
+                        script.index('    "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write')]
+    built = _manage(tmp_path, common + "node_args=()\nhost_build_step() {\n" + build_step + "}\nhost_build_step")
+    assert receipt_file.read_text() == refusal + "\n", built.stderr
+    assert f"the Cordis build was refused ({refusal})" in built.stderr and "host build' again" in built.stderr
+    checked = _manage(tmp_path, common + "host_check_cordis\necho \"decided=[$MANAGEMENT_ONLY_REASON]\"")
+    assert f"decided=[{refusal}]" in checked.stdout, checked.stderr
+    assert "Fix: " in checked.stderr
+    # A build that is not refused removes the old cause.
+    rebuilt = _manage(tmp_path, common.replace(f"printf '%s\\n' {shlex.quote(build)}; return 1", "return 0", 1)
+                      + "node_args=()\nhost_build_step() {\n" + build_step + "}\nhost_build_step")
+    assert rebuilt.returncode == 0 and not receipt_file.exists(), rebuilt.stderr
+
+
+@POSIX_ONLY
+def test_the_native_host_shim_check_gives_the_shim_fix(tmp_path):
+    status = json.dumps({"state": "blocked", "runtime_role": "lifecycle_host", "reason": "node_is_version_manager_shim",
+                         "detail": "a shim"})
+    result = _manage(tmp_path, f"ENV_FILE=.env.prod\nHOST_MANAGEMENT_ONLY_FILE={shlex.quote(str(tmp_path / 'mo'))}\n"
+                     f"cordis_cli() {{ printf '%s\\n' {shlex.quote(status)}; return 1; }}\n"
+                     "host_check_cordis\necho \"decided=[$MANAGEMENT_ONLY_REASON]\"")
+    assert "decided=[node_is_version_manager_shim]" in result.stdout
+    assert "Fix: set CORDIS_NODE_PATH in .env.prod to the real node binary" in result.stderr
+
+
+def test_the_systemd_unit_never_suggests_pinning_a_shim():
+    import native_host
+    unit = native_host.unit_text(Path("/srv/seraph"), node_path="/home/me/.asdf/shims/node")
+    assert "Pin it with" not in unit
+    assert "is a version-manager shim (asdf)" in unit and "`asdf which node`" in unit

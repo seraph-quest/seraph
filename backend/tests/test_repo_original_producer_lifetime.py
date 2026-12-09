@@ -66,11 +66,13 @@ def test_many_completed_iterations_leave_no_live_iteration_objects():
     service = _Service()
     producer._ENABLED_SERVICES[service] = service.jobs
     live_after = []
-    for index in range(200):
-        references = _complete_iteration(service, index)
+    for batch in range(4):
+        references = [reference for index in range(batch * 50, batch * 50 + 50)
+            for reference in _complete_iteration(service, index)]
         gc.collect()
         live_after.append(sum(reference() is not None for reference in references))
-    assert live_after == [0] * 200
+    # Flat: no batch of 50 iterations leaves a live owner, ready, command or witness.
+    assert live_after == [0, 0, 0, 0]
     assert len(producer._OWNERS) == len(producer._READIES) == len(producer._LIVE_COMPLETIONS) == 0
     assert len(producer._COMMANDS) == len(producer._PHYSICAL_COMPLETIONS) == 0
     # The long-lived service itself stays enabled throughout.
@@ -94,6 +96,51 @@ def test_key_owned_map_is_identity_bound_and_releases_with_its_key():
     del owner
     gc.collect()
     assert reference() is None and len(entries) == 0 and entries.items() == []
+
+
+def test_key_owned_map_gives_a_copied_dict_key_its_own_state():
+    entries = producer.KeyOwnedMap("probe")
+    service = _Service()
+    entries[service] = "original"
+    duplicate = copy.copy(service)  # shares the original's __dict__ values
+    assert duplicate not in entries and entries.get(duplicate) is None
+    entries[duplicate] = "copy"
+    assert entries[service] == "original" and entries[duplicate] == "copy"
+    assert entries.pop(duplicate) == "copy" and entries.get(service) == "original"
+
+
+@pytest.mark.asyncio
+async def test_released_root_drops_an_unfinished_handle_once_it_finishes():
+    import asyncio
+    from types import SimpleNamespace
+    from src.workflows.repo_repair_source import (release_repository_iteration_handles,
+        iteration_identity, _source_digest)
+    original = {"repository_attempt_id": "attempt", "original_input": {"goal": "probe"}}
+    work = SimpleNamespace(limits=SimpleNamespace(max_iterations=2))
+    first, second = (iteration_identity("root", "attempt", _source_digest(original["original_input"]), index)
+        for index in (1, 2))
+    loop = asyncio.get_running_loop()
+    finished, running, model = loop.create_future(), loop.create_future(), loop.create_future()
+    finished.set_result({"outputs": {}})
+    model.set_result("response")
+    other = loop.create_future()
+    other.set_result(None)
+    service = SimpleNamespace(
+        _iterative_process_callbacks={first: finished, second: running, "foreign": other},
+        _iterative_process_jobs={first: "job-1", second: "job-2", "foreign": "job-3"},
+        _iterative_model_callbacks={first: model})
+    release_repository_iteration_handles(service, job_id="root", original=original, work=work)
+    # Finished handles go now; the running one stays referenced; another root's stays.
+    assert service._iterative_process_callbacks == {second: running, "foreign": other}
+    assert service._iterative_process_jobs == {second: "job-2", "foreign": "job-3"}
+    assert service._iterative_model_callbacks == {}
+    # Done callbacks run in registration order, so this one runs after the release's.
+    observed = asyncio.Event()
+    running.add_done_callback(lambda _: observed.set())
+    running.set_result({"outputs": {}})
+    await observed.wait()
+    assert service._iterative_process_callbacks == {"foreign": other}
+    assert service._iterative_process_jobs == {"foreign": "job-3"}
 
 
 @pytest.mark.asyncio

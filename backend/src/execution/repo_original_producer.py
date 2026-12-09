@@ -50,7 +50,7 @@ class _KeyStateSlot:
 
 
 class KeyOwnedMap:
-    """Weak-keyed private map whose values live on their keys.
+    """Weak-keyed module map whose values live on their keys.
 
     A ``WeakKeyDictionary`` holds every value strongly from this module. Here
     a value reaches its own key through other maps (a live completion's
@@ -61,8 +61,12 @@ class KeyOwnedMap:
     Storing each value on its key gives it the key's lifetime: the module
     keeps only a ``WeakSet`` of members, so a cycle through values is an
     ordinary object cycle that the garbage collector frees once nothing
-    outside it holds a key. Membership is by identity, and a copied key
-    carries no entry (dataclass ``__getstate__`` copies declared fields only).
+    outside it holds a key. Membership is by identity. A copied key carries
+    no entry: dataclass ``__getstate__`` copies declared fields only, and a
+    state dict shared by a shallow ``__dict__`` copy names its original
+    holder, so the copy is given its own. The values are reachable through
+    the key object; like the old maps, this is in-process bookkeeping, not
+    a trust boundary.
     """
 
     def __init__(self, name):
@@ -72,18 +76,27 @@ class KeyOwnedMap:
     def __contains__(self, key):
         return key in self._keys
 
+    @staticmethod
+    def _state(key):
+        state = getattr(key, _KEY_STATE, None)
+        return state if state is not None and state["holder"]() is key else None
+
     def __getitem__(self, key):
-        if key not in self._keys:
+        state = self._state(key) if key in self._keys else None
+        if state is None or self._name not in state:
             raise KeyError(key)
-        return getattr(key, _KEY_STATE)[self._name]
+        return state[self._name]
 
     def get(self, key, default=None):
-        return self[key] if key in self._keys else default
+        try:
+            return self[key]
+        except (KeyError, TypeError):
+            return default
 
     def __setitem__(self, key, value):
-        state = getattr(key, _KEY_STATE, None)
+        state = self._state(key)
         if state is None:
-            state = {}
+            state = {"holder": weakref.ref(key)}
             object.__setattr__(key, _KEY_STATE, state)
         state[self._name] = value
         self._keys.add(key)
@@ -92,10 +105,13 @@ class KeyOwnedMap:
         if key not in self._keys:
             return default
         self._keys.discard(key)
-        return getattr(key, _KEY_STATE).pop(self._name, default)
+        state = self._state(key)
+        return state.pop(self._name, default) if state is not None else default
 
     def items(self):
-        return [(key, self[key]) for key in list(self._keys) if key in self._keys]
+        missing = object()
+        return [(key, value) for key in list(self._keys)
+                for value in [self.get(key, missing)] if value is not missing]
 
     def clear(self):
         for key in list(self._keys):

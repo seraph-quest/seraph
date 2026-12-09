@@ -4216,26 +4216,36 @@ def prepare_repository_task_publication(service, envelope, *, owner, goal_revisi
 
 
 def release_repository_iteration_handles(service, *, job_id, original, work):
-    """Forget a closed root's finished in-process iteration handles.
+    """Forget a closed root's in-process iteration handles.
 
     The Source service lives as long as the server. A finished process
     handle's result reaches its original producer owner and outputs, and a
     model handle its response, so keeping them retained every completed
     iteration. Call this only after the root's lane is released: live-owner
     resolution (``original_producer_live_owner``) needs that lane, so no later
-    reader can use these handles. An unfinished handle stays, because its
-    task must remain referenced until it ends.
+    reader can use these handles. An unfinished handle stays referenced until
+    its task ends, then drops itself.
     """
+    def release(handles, key, handle):
+        if handles.get(key) is handle:
+            del handles[key]
+        identity = key.removeprefix("quarantine:")
+        if (handles is service._iterative_process_callbacks
+                and identity not in handles and "quarantine:" + identity not in handles):
+            service._iterative_process_jobs.pop(identity, None)
+
     for index in range(1, work.limits.max_iterations + 1):
         identity = iteration_identity(job_id, original["repository_attempt_id"],
             _source_digest(original["original_input"]), index)
         for handles in (service._iterative_model_callbacks, service._iterative_process_callbacks):
             for key in (identity, "quarantine:" + identity):
                 handle = handles.get(key)
-                if handle is not None and handle.done():
-                    del handles[key]
-        if identity not in service._iterative_process_callbacks:
-            service._iterative_process_jobs.pop(identity, None)
+                if handle is None:
+                    continue
+                if handle.done():
+                    release(handles, key, handle)
+                else:
+                    handle.add_done_callback(lambda done, handles=handles, key=key: release(handles, key, done))
 
 
 def read_repository_original(run):

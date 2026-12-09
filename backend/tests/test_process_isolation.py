@@ -702,7 +702,9 @@ def test_start_process_outlives_its_short_lived_launching_thread(workspace, monk
     worker.join()
     # The session's agent network anchor (#1130; with internet also pasta and the setup
     # helper), then the command: all on the launcher thread.
-    expected = 4 if process_tools_module._sandbox_posture().egress == "pasta" else 2
+    # macOS (#1129) has no anchor: the Seatbelt leader alone.
+    posture = process_tools_module._sandbox_posture()
+    expected = 1 if posture.seatbelt else 4 if posture.egress == "pasta" else 2
     assert launched["process_id"] and forked_on == ["seraph-process-launcher"] * expected
     reader = _liveness(workspace)
     try:
@@ -787,6 +789,7 @@ signal.pause()
 """
 
 
+@_BWRAP_ONLY
 def test_the_anchor_dies_with_its_backend_even_while_its_pipe_stays_open(workspace, spawned):
     """A killed backend never leaves an anchor behind (#1130), even while another process keeps
     the anchor's hold pipe open: the parent-death signal ends it, not the pipe's EOF."""
@@ -1528,6 +1531,7 @@ while True:
 """
 
 
+@_BWRAP_ONLY
 def test_run_command_reaches_its_sessions_server_and_nothing_else_does(workspace):
     """#1130 tests 10, 6 and 8: the agent's run_command reaches its own start_process server on
     127.0.0.1; another session's run_command, an unscoped one and the host itself do not."""
@@ -1667,6 +1671,7 @@ def test_a_sessions_network_is_released_once_nothing_uses_it(workspace, monkeypa
     assert "session-idle" not in process_runtime_manager._networks and created[1].stopped
 
 
+@_BWRAP_ONLY
 @pytest.mark.parametrize("join", ["another_sessions_network", "no_join"])
 def test_the_guard_refuses_a_launch_outside_its_bound_network(workspace, monkeypatch, join):
     """#1410 review S3: the guard is bound to its network's namespace inode at fork and checks

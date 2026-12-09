@@ -305,6 +305,12 @@ class _SeatbeltViewBuilder:
                 # Seatbelt follows a link and matches its target, so a
                 # protected name that is a link cannot be denied by name.
                 self.fail(f"protected_symlink:{logical}")
+            # As on Linux: a level link must stay inside the workspace. Seatbelt
+            # would apply its rules to the target anyway; refusing keeps the two
+            # platforms' views the same.
+            level = posixpath.dirname(logical) or "."
+            if not self._symlink_within_view(level, os.readlink(name, dir_fd=level_fd)):
+                self.fail(f"symlink_escapes_view:{logical}")
             return
         if access == base.DENIED:
             if kind == "file" and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink > 1:
@@ -314,6 +320,21 @@ class _SeatbeltViewBuilder:
             self.denied.append(self.dest(logical))
         elif access == base.READ_ONLY:
             self.read_only.append((self.dest(logical), kind == "dir"))
+
+    def _symlink_within_view(self, level: str, target: str) -> bool:
+        """The link's target, lexically and resolved, stays beneath the workspace root."""
+        if not target:
+            return False
+        root = str(self.real)
+        if target.startswith("/"):
+            joined = target
+        else:
+            relative = posixpath.normpath(posixpath.join("" if level == "." else level, target))
+            if relative == ".." or relative.startswith(("../", "/")):
+                return False
+            joined = posixpath.join(root, relative)
+        real = os.path.realpath(joined)
+        return real == root or real.startswith(root + "/")
 
     def _walk_denied(self, parent_fd: int, name: str, logical: str) -> None:
         """Refuse a DENIED tree holding a regular file reachable by another name."""

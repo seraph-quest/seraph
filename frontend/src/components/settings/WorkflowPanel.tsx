@@ -109,7 +109,7 @@ function WorkflowDetails({
     <div id={workflowDetailsId(workflow.name)} tabIndex={-1} className="flex items-start gap-1 px-1 py-0.5 border-b border-retro-text/10 last:border-b-0">
       <div className="flex-1 min-w-0">
         <div className="text-[10px] font-bold text-retro-text truncate">
-          {workflow.name}
+          {`About ${workflow.name}`}
           {workflow.user_invocable && (
             <span className="text-retro-highlight/60 ml-1 font-normal">invocable</span>
           )}

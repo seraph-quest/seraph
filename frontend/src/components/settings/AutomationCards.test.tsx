@@ -381,7 +381,7 @@ function storage(folder: Record<string, unknown>, reports: Record<string, unknow
     screenshot_folder: {
       ...base.screenshot_folder!, path: "/Users/test/Pictures/Screenshots", path_source: "settings", status: "ready",
       exists: true, readable: true, image_count: 15, auto_ingest_enabled: true,
-      analysis: { ...base.screenshot_folder!.analysis!, remaining_to_analyze: 3 }, ...folder,
+      analysis: { ...base.screenshot_folder!.analysis!, remaining_to_analyze: 3, folder_remaining_to_analyze: 3 }, ...folder,
     },
     reports: { ...base.reports, enabled: true, hour: 21, exists: true, writable: true, creation_error: null, ...reports },
     email: { ...base.email, enabled: false, ...email },
@@ -407,7 +407,8 @@ describe("Screenshot folder card", () => {
   });
 
   it("shows the folder path second, offers Choose folder only without a usable folder, never when the path is locked", () => {
-    expect(screenshotFolderCard(folderRead(storage({}).screenshot_folder) as never)).toMatchObject({ detail: "/Users/test/Pictures/Screenshots", action: undefined });
+    expect(screenshotFolderCard(folderRead(storage({}).screenshot_folder) as never)).toMatchObject({ detail: "/Users/test/Pictures/Screenshots" });
+    expect(screenshotFolderCard(folderRead(storage({}).screenshot_folder) as never).action).toBeUndefined();
     expect(screenshotFolderCard(folderRead(storage({ path: null }).screenshot_folder) as never)).toMatchObject({ action: "Choose folder", reveal: "screenshot-folder-choose" });
     expect(screenshotFolderCard(folderRead(storage({ path: null }).screenshot_folder, { lockedByEnv: true }) as never).action).toBeUndefined();
   });
@@ -423,7 +424,7 @@ describe("Screenshot folder card", () => {
     vi.stubGlobal("fetch", routes({ "/api/settings/artifact-storage": storage({ path: null, path_source: "default", status: "not_configured" }) }));
     const view = render(<ArtifactStorageScope>{(value) => <ScreenshotFolderPanel storage={value} />}</ArtifactStorageScope>);
     const details = await revealsOnto(view, "No folder chosen.", "Choose folder", () => screen.getByRole("button", { name: "Choose" }));
-    expect(details).toContainElement(screen.getByLabelText("Screenshot folder"));
+    expect(details).toContainElement(screen.getByRole("textbox", { name: "Screenshot folder" }));
     expect(details).toContainElement(screen.getByRole("button", { name: "Scan folder" }));
   });
 
@@ -457,7 +458,8 @@ describe("Reports card", () => {
   });
 
   it("says where reports go, has no button when nothing needs doing, and marks failures", () => {
-    expect(reportsCard(storage({}), "full", false)).toMatchObject({ detail: "Reports stay in Seraph. Email is off.", action: undefined });
+    expect(reportsCard(storage({}), "full", false)).toMatchObject({ detail: "Reports stay in Seraph. Email is off." });
+    expect(reportsCard(storage({}), "full", false).action).toBeUndefined();
     expect(reportsCard(storage({}, {}, { enabled: true, smtp_configured: true, sender_configured: true, allowlist_configured: true }), "full", false).detail)
       .toBe("They are also sent by email.");
     expect(reportsCard(storage({}, {}, { enabled: true }), "full", false).detail).toBe("Email is on but not fully set up.");

@@ -1400,7 +1400,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     render(<ArtifactStorageScope>{(storage) => <ScreenshotFolderPanel storage={storage} />}</ArtifactStorageScope>);
 
     expect(await screen.findByText("Seraph analysis", undefined, { timeout: 1_000 })).toBeInTheDocument();
-    expect(screen.getByLabelText("Screenshot folder")).toBeDisabled();
+    expect(screen.getByRole("textbox", { name: "Screenshot folder" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Scan folder" })).toBeDisabled();
     expect(screen.queryByText("Seraph workspace artifacts/screenshot-folder")).not.toBeInTheDocument();

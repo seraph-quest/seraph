@@ -44,6 +44,22 @@ rest of its changes.
 - The **Native** card in Settings → Accounts is now called **Desktop**, and
   links and labels that pointed to "Settings → Accounts → Native" now say
   Desktop. Its controls are under the card's **Details**.
+- **The Cordis plugin tree runs inside the Node supervisor**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). The backend's
+  process tree loses one process: the backend no longer starts a separate Cordis
+  Node process. Commands are unchanged. The supervisor's environment is still only
+  `LANG` and `TZ`, but it now holds the plugins' in-memory call data while a call
+  runs, as the old child did. If the plugin tree fails, the backend stops in order
+  and the supervisor exits 76; systemd or you start it again.
+- **The interfaces, adapters and capability seams move to Cordis at boot**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Settings, HTTP,
+  WebSocket, the observer and channel adapters and the capability seams were moved
+  only by an operator. The first start after this release cuts each of them over
+  once, with an audit event, when the running plugin tree proves its plugin.
+  Without that proof, or with a profile that does not compose the plugin
+  (`headless`), a domain stays on its Python owner. Its owner row gets a higher
+  epoch, so a durable job that is Unknown and bound to the old epoch stays Unknown
+  and is never replayed.
 
 ### Details
 

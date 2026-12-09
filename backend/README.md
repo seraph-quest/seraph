@@ -143,8 +143,11 @@ Receive (streamed):
 ## Historical profile recipes
 
 The following recipes document the pre-#775 configurable provider surface for
-rollback and migration review. They must not be enabled for the active
-OpenRouter-only phase.
+rollback and migration review. They create no route under ADR-035. The local
+profiles below (`LOCAL_MODEL`, `LOCAL_LLM_API_BASE`, `local-ollama`) are being
+retired: under [ADR-040](../docs/implementation/decisions/040-operator-own-model-server.md)
+the only way to run a slot on a model server you operate is the "Your own
+server" choice in Settings → Model, never these environment values.
 
 ```bash
 # Built-in named profiles:

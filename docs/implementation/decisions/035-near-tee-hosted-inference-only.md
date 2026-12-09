@@ -9,6 +9,8 @@ title: "ADR-035: NEAR TEE-hosted inference only"
 
 **Amended by:** [ADR-037](./037-no-local-cost-limits.md) (2026-11-18, #1284) supersedes this decision's budget, reserve, period and overrun clauses. Seraph applies no cost limit; spending limits live in the provider account.
 
+**Amended by:** [ADR-040](./040-operator-own-model-server.md) (2026-12-09, operator approval) supersedes the "NEAR TEE only" clause: each slot may instead be served by the operator's own OpenAI-compatible server. Every rule below still governs NEAR TEE slots.
+
 **Decision class:** Superseding provider target. Supersedes [ADR-006](./006-openrouter-only-inference-phase.md)'s provider choice and [ADR-024](./024-purpose-specific-openrouter-routes.md)'s OpenRouter route slots for new inference; absorbs [ADR-025](./025-near-https-text-inference.md); amends [ADR-008](./008-portable-core-and-consented-context.md), [ADR-026](./026-all-plugin-cordis-architecture.md) and [ADR-033](./033-governed-optional-audio-route.md). ADR-001's inference-only boundary, ADR-006's accounting continuity (#909), ADR-024's slot, publication, proof-key and namespace mechanics, and ADR-026's composition remain in force except where named below.
 
 ## Context

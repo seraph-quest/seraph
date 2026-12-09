@@ -105,7 +105,7 @@ Public entry points: [docs](https://docs.seraph.quest),
 | --- | --- | --- |
 | **Guardian kernel** | Goals, policy, planning, prioritization, intervention, memory coordination, audit, and operator-visible state | Provider-specific behavior or unbounded side effects |
 | **Capability runtime** | Typed capabilities, durable jobs, checkpoints, artifacts, approvals, sandbox/policy enforcement, and bounded remote-inference admission | Product goals or hidden provider fallback |
-| **Model fabric** | NEAR AI TEE-hosted inference (per NEAR catalog, not verified by Seraph) under ADR-035 with explicit routing, consent and receipts (ADR-025's NEAR text capability retained) | Agent identity, durable state, shell orchestration, or product policy |
+| **Model fabric** | Per-slot inference on NEAR AI TEE-hosted models (per NEAR catalog, not verified by Seraph) under ADR-035 or on the operator's own checked and pinned OpenAI-compatible server under ADR-040, with explicit routing, consent and receipts (ADR-025's NEAR text capability retained) | Agent identity, durable state, shell orchestration, or product policy |
 | **Interfaces and edges** | Browser cockpit, API, consented local or paired desktop context, voice, and paired messaging adapters | Canonical memory, authority, or an independent agent runtime |
 
 The guardian kernel decides **why and what**. The capability runtime controls
@@ -174,6 +174,7 @@ The following architecture decisions are normative:
 37. [ADR-037: No local cost limits; the provider account holds them](./decisions/037-no-local-cost-limits.md) (supersedes the budget, reserve, period and overrun clauses of ADR-006, 012, 024, 025, 027, 030, 035)
 38. [ADR-038: OS-enforced workspace view for agent commands](./decisions/038-agent-process-sandbox.md) (extends the #1102 classification, the #1065 repository sandbox and the ADR-036 sandbox seam)
 39. [ADR-039: Agent session network](./decisions/039-agent-session-network.md) (supersedes ADR-038's network bullet)
+40. [ADR-040: The operator's own model server as a per-slot choice](./decisions/040-operator-own-model-server.md) (supersedes ADR-035's NEAR-only clause)
 
 ADR-033 extends only the versioned setup.v3 target with one optional disabled
 audio route; under ADR-035 that OpenRouter route is never activated and a NEAR
@@ -188,6 +189,10 @@ ADR-023 defines evidence-bound Guardian opportunities. ADR-035 makes NEAR AI
 TEE-hosted models (per NEAR's dated catalog, not Seraph-verified, plaintext to
 the NEAR gateway) the only inference target, reusing ADR-024's slot mechanics,
 absorbing ADR-025's NEAR text capability and retiring OpenRouter by policy.
+ADR-040 lets the operator serve each slot from their own OpenAI-compatible
+server instead (one checked, address-pinned endpoint on loopback, private or
+Tailscale addresses; zero-cost receipts; no fallback between providers); NEAR
+stays the default and nothing is enabled by default.
 These accepted decisions retain the existing authority, serial admission and accounting
 boundaries. [Development Status](./STATUS.md) owns the implemented capability
 scope and its limits; acceptance alone does not establish live provider quality
@@ -245,11 +250,14 @@ Open branches describe intended post-merge truth and must be identified as such.
 
 - Model providers are inference-only. Seraph does not depend on Codex CLI,
   Claude Code, or another coding-agent runtime to operate.
-- Model inference targets NEAR AI TEE-hosted models from ADR-035's closed
-  allowlist; OpenRouter makes no new contact. Exact canonical model, catalog
-  receipt, modalities and policy must be checked before dispatch;
-  unsupported capabilities remain blocked or degraded rather than falling back
-  silently.
+- Model inference targets, per slot, either NEAR AI TEE-hosted models from
+  ADR-035's closed allowlist or the operator's own server under ADR-040;
+  OpenRouter makes no new contact. For NEAR the exact canonical model, catalog
+  receipt, modalities and policy are checked before dispatch; for the
+  operator's server the checked endpoint, its pinned addresses, the listed
+  model and consent are. Unsupported capabilities and unreachable servers
+  remain blocked or degraded rather than falling back silently to another
+  provider.
 - Remote inference uses one shared bounded admission contract with owner,
   priority, deadline, cancellation, idempotency, and reconciliation
   receipts. The initial in-flight limit is one; this is an API admission bound,
@@ -268,7 +276,9 @@ Open branches describe intended post-merge truth and must be identified as such.
   Consented context may originate locally or from a paired, revocable edge,
   without transferring authority. GPU hardware, local model
   weights, and a VLM wrapper are not active product prerequisites under
-  remote inference (ADR-006, ADR-035).
+  remote inference (ADR-006, ADR-035). The operator's own model server
+  (ADR-040) is an optional per-slot choice, never a prerequisite, never
+  probed at startup and never contacted by implementation or tests.
 - Effective model, queue, edge, and degraded state must be operator-visible.
   Silent fallback that makes the UI lie is a contract violation.
 

@@ -642,6 +642,21 @@ def _projection(snapshot: dict[str, Any]) -> dict[str, Any]:
             "mandatory_ready": bool(snapshot["mandatory_ready"])}
 
 
+def _linux_exiting(pid: int) -> bool:
+    """Whether the process ``pid`` (its main thread) is ending or gone.
+
+    The parent-death signal is sent when the thread that started this process
+    ends. A killed Node supervisor has other threads, and until they are gone
+    too ``getppid`` still names it. The kernel marks a thread as exiting
+    before it sends that signal, so this never depends on timing.
+    """
+    try:
+        line = Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return bool(int(line.rpartition(b")")[2].split()[6]) & 0x4)  # field 9, flags: PF_EXITING
+
+
 async def _run(frames_in: int, frames_out: int, parent_pid: int, parent_watch, hardening: dict[str, Any],
                report: dict[str, Any], env_names: list[str], launch=None) -> _Outcome:
     loop = asyncio.get_running_loop()
@@ -657,7 +672,7 @@ async def _run(frames_in: int, frames_out: int, parent_pid: int, parent_watch, h
         loop.add_signal_handler(signum, request_stop, name, reason_code)
 
     def hangup() -> None:
-        if sys.platform == "linux" and os.getppid() != parent_pid:
+        if sys.platform == "linux" and (os.getppid() != parent_pid or _linux_exiting(parent_pid)):
             request_stop("parent_lost", "worker_parent_death_signal")
         else:
             request_stop("hangup", "worker_signal_hangup")

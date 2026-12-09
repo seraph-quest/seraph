@@ -1687,7 +1687,7 @@ sequence numbers. The first request is `worker.hello`.
 **Stop and exit.** `worker.shutdown` (answered after the lock is released) and
 SIGTERM/SIGINT exit 0. Any other SIGHUP exits 75 (`hangup`), and the parent treats
 every exit it did not ask for as worker loss. Stdin EOF, a
-broken stdout, PDEATHSIG (a SIGHUP after the parent is gone) or kqueue parent exit
+broken stdout, PDEATHSIG (a SIGHUP while the parent is ending or gone) or kqueue parent exit
 give 71. A
 busy lock gives 73, a mandatory activation failure 78 and a protocol violation 65.
 The full table is `worker_entry.EXIT_CODES`. Every exit writes one

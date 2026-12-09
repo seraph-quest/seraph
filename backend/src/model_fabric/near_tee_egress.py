@@ -1,4 +1,4 @@
-"""Consented exact-body binding for NEAR TEE code egress (#1184, ADR-035).
+"""Consented exact-body binding for slot code egress (#1184, ADR-035, ADR-040).
 
 Repository repair (the iterative ``repo_repair_source`` callback and the
 single-shot ``engineering.repo-repair.v1`` proposal) consents to one exact
@@ -15,7 +15,10 @@ binding is checked twice:
 Any other body, target or request shape (stream, tools, a missing
 ``x-no-aliasing``, another runtime path) is refused with the binding's
 stable code; nothing is reserved or sent. Calls made without a binding are
-unaffected. This module belongs to the model fabric and imports no workflow
+unaffected. When the text slot is on the operator's own server (ADR-040) the
+same binding names the own-server target instead (``own_server_target``) and
+``slot_egress_reason`` checks the prepared own-server call the same two
+times. This module belongs to the model fabric and imports no workflow
 owner; owners depend on it, never the reverse.
 
 No import-time side effects.
@@ -125,6 +128,47 @@ def near_tee_egress_reason(call: Any) -> str | None:
         return binding.refusal_code
     target = near_tee_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash,
         model_id=str(body.get("model")))
+    if (canonical_digest(body) != binding.body_digest
+            or transport_route_digest(target, binding.runtime_path) != binding.route_digest):
+        return binding.refusal_code
+    return None
+
+
+def own_server_target(*, profile_id: str, profile_contract_hash: str, model_id: str, base_url: str) -> dict[str, Any]:
+    """The own-server target a consented route digest binds (ADR-040, #1184).
+
+    The operator's checked base URL, the slot profile and its complete
+    contract hash (model, slot settings and the checked endpoint revision)
+    and the model id. A changed base URL, slot or re-check is a changed route.
+    """
+    from .contracts import OWN_SERVER_PROVIDER_KIND
+    return {"source": "primary", "api_base": str(base_url).rstrip("/"), "profile": profile_id,
+        "model_id": model_id, "options": {"provider_kind": OWN_SERVER_PROVIDER_KIND,
+            "profile_contract_hash": profile_contract_hash}}
+
+
+def slot_egress_reason(call: Any) -> str | None:
+    """Why a prepared own-server call is not the bound consented request, or None.
+
+    The own-server counterpart of ``near_tee_egress_reason``: the plain
+    text-slot request (no stream, tools or stop) on the bound runtime path
+    whose exact body and own-server target digests equal the consented ones.
+    None without a binding. Pure and local: digests only, no contact.
+    """
+    binding = current_near_tee_egress_binding()
+    if binding is None:
+        return None
+    from src.security.trust_contract import canonical_digest
+    profile = getattr(getattr(getattr(call, "decision", None), "selected", None), "profile", None)
+    body = getattr(call, "body", None)
+    if (profile is None or not isinstance(body, dict) or getattr(call, "slot_name", None) != "text"
+            or getattr(call, "stream", True) is not False or tuple(getattr(call, "tool_names", ()) or ()) != ()
+            or "stop" in body or getattr(profile, "provider_kind", None) != "own_server"
+            or getattr(getattr(call, "context", None), "runtime_path", None) != binding.runtime_path
+            or getattr(profile, "model", None) != body.get("model")):
+        return binding.refusal_code
+    target = own_server_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash,
+        model_id=str(body.get("model")), base_url=str(profile.api_base or ""))
     if (canonical_digest(body) != binding.body_digest
             or transport_route_digest(target, binding.runtime_path) != binding.route_digest):
         return binding.refusal_code

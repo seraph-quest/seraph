@@ -8696,11 +8696,17 @@ async def grant_repo_repair_code_egress_consent(
             RepoRepairService,
         )
 
-        # #1184: code egress is consented only to the governed NEAR TEE text
-        # slot serving strategist_agent (NEAR receives the source as plaintext).
+        # #1184: code egress is consented only to the governed text slot
+        # serving strategist_agent: NEAR TEE or, under ADR-040, the
+        # operator's own server (either receives the source as plaintext).
         observed_profile, observed_upstream = _repo_repair_route_metadata()
-        if observed_profile is None or observed_profile != req.expected_profile_id or observed_upstream != "near_tee":
-            raise HTTPException(status_code=409, detail={"code": "repair_model_route_blocked", "recovery_action": "configure_near_tee_route"})
+        if (observed_profile is None or observed_profile != req.expected_profile_id
+                or observed_upstream not in {"near_tee", "own_server"}):
+            # The recovery names the provider the text slot is on: the own
+            # server is fixed in Settings → Model (check it again); NEAR keeps
+            # its existing route action.
+            raise HTTPException(status_code=409, detail={"code": "repair_model_route_blocked",
+                "recovery_action": "check_own_server" if observed_upstream == "own_server" else "configure_near_tee_route"})
         authority = job.get("declared_authority") if isinstance(job.get("declared_authority"), Mapping) else {}
         task_id = str(authority.get("task_id") or "")
         attempt_id = str(authority.get("attempt_id") or "")

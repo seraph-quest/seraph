@@ -430,7 +430,7 @@ def revoke_restored_policy(*, active, target):
         payload = restorable["configuration"]
     revision = ((read_lifecycle_receipt(active) or {}).get("provider_policy") or {}).get("revision", 0)
     has_setup = payload is not None and any(
-        payload.get(name) for name in ("openrouter_setup", "near_text", "inference_lane", "near_tee"))
+        payload.get(name) for name in ("openrouter_setup", "near_text", "inference_lane", "near_tee", "own_server"))
     if not revision and not has_setup:
         return {"state": "uninitialized"}
     if payload is None:

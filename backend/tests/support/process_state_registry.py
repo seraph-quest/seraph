@@ -188,6 +188,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.memory.vector_store:_db_lock": Entry("primitive", RESTORE),
     "src.memory.vector_store:_write_lock": Entry("primitive", RESTORE),
     "src.model_fabric.configuration:_policy_publication_lock": Entry("primitive", RESTORE),
+    "src.model_fabric.configuration:_OWN_SERVER_ENDPOINT_LOCK": Entry("primitive", RESTORE),
     "src.model_fabric.effective_policy:configuration_mutation_lock": Entry("primitive", RESTORE),
     "src.model_fabric.runtime_status:_LOCK": Entry("primitive", RESTORE),
     "src.observer.insight_queue:insight_queue": Entry("primitive", RESTORE),

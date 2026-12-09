@@ -309,6 +309,9 @@ def _reason_code(value: str) -> str:
 
 
 def _probe_cost(candidate: ModelRouteCandidate) -> CostEstimate:
+    if candidate.profile.provider_kind == "own_server":
+        from .receipts import own_server_zero_cost
+        return own_server_zero_cost()
     if candidate.endpoint_class.value in {"local", "trusted_lan"}:
         return CostEstimate(kind="local_resource")
     profile = candidate.profile

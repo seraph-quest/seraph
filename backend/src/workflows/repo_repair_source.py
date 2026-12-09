@@ -679,9 +679,10 @@ def committed_row_unchanged(row, expected) -> bool:
 def _repository_route_identity(*, required=True):
     """``(profile_id, upstream)`` the iteration's code-egress consent names (#1184).
 
-    The NEAR TEE text slot serving ``strategist_agent``: the consent names
-    NEAR (``near_tee``), which receives the consented source and diagnostics
-    as plaintext. None (or a lease error when ``required``) without one.
+    The governed text slot serving ``strategist_agent``: the consent names
+    NEAR (``near_tee``) or the operator's own server (``own_server``,
+    ADR-040), which receives the consented source and diagnostics as
+    plaintext. None (or a lease error when ``required``) without one.
     """
     from src.model_fabric.near_tee_vertical import repository_repair_route_identity
     from src.workflows.job_runtime import DurableJobLeaseError
@@ -704,11 +705,13 @@ def _repository_policy_limits():
     from src.model_fabric.caller_context import canonical_route_spec
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
     from src.workflows.job_runtime import DurableJobLeaseError
-    if near_tee_vertical_route("strategist_agent") is not None:
-        # #1184: the NEAR TEE text slot serves the iteration under its policy.
-        from src.model_fabric.effective_policy import current_near_tee_policy
+    if (slot_route := near_tee_vertical_route("strategist_agent")) is not None:
+        # #1184: the governed text slot (NEAR TEE or, ADR-040, the operator's
+        # own server) serves the iteration under its policy.
+        from src.model_fabric.configuration import read_model_fabric_configuration
+        from src.model_fabric.near_tee_vertical import vertical_slot_policy
         try:
-            _configured, digest = current_near_tee_policy("text")
+            _configured, digest = vertical_slot_policy(read_model_fabric_configuration(), slot_route)
         except PermissionError as exc:
             raise DurableJobLeaseError("original repository text route unavailable") from exc
         if not _SHA.fullmatch(digest):
@@ -4793,36 +4796,52 @@ def verify_repository_iteration_transport_body(body, *, target, runtime_path) ->
 
 
 def verify_repository_iteration_near_call(call, *, runtime_path) -> None:
-    """The prepared NEAR TEE call is the consented repository iteration (#1184).
+    """The prepared slot call is the consented repository iteration (#1184).
 
     No-op without a repository iteration witness. Otherwise the call must be
-    the plain text-slot request (no stream, tools or stop) carrying
-    ``x-no-aliasing``, whose exact body and NEAR target digests equal the
-    consented ones; raises ``InferenceAccountingError`` before contact.
+    the plain text-slot request (no stream, tools or stop) whose exact body
+    and target digests equal the consented ones: on NEAR TEE carrying
+    ``x-no-aliasing`` to the NEAR target, on the operator's own server
+    (ADR-040) to the consented own-server target. Raises
+    ``InferenceAccountingError`` before contact.
     """
     from src.model_fabric.accounting import current_repository_iteration_accounting_witness
     from src.model_fabric.near_client import NO_ALIASING_HEADER
     from src.model_fabric.near_tee_vertical import repository_repair_near_target
     from src.workflows.inference_accounting import InferenceAccountingError
-    from src.model_fabric.near_tee_egress import current_near_tee_egress_binding
+    from src.model_fabric.near_tee_egress import current_near_tee_egress_binding, own_server_target
+    from src.security.trust_contract import canonical_digest
     if current_repository_iteration_accounting_witness() is None:
         return
     if current_near_tee_egress_binding() is None:
         # The witness alone never authorizes contact; the consented exact
-        # NEAR body/target binding must be in force too.
+        # slot body/target binding must be in force too.
         raise InferenceAccountingError("repository_iteration_final_transport_changed")
     profile = getattr(getattr(getattr(call, "decision", None), "selected", None), "profile", None)
     body = getattr(call, "body", None)
+    own = getattr(profile, "provider_kind", None) == "own_server"
     headers = {str(key).lower(): value for key, value in dict(getattr(call, "headers", {}) or {}).items()}
     if (profile is None or not isinstance(body, dict) or getattr(call, "slot_name", None) != "text"
-            or getattr(call, "stream", True) is not False or getattr(call, "tool_names", ()) != ()
-            or headers.get(NO_ALIASING_HEADER.lower()) != "true"
+            or getattr(call, "stream", True) is not False or tuple(getattr(call, "tool_names", ()) or ()) != ()
+            or (not own and headers.get(NO_ALIASING_HEADER.lower()) != "true")
+            or (own and "stop" in body)
             or getattr(call.context, "runtime_path", None) != runtime_path
             or profile.model != body.get("model")):
         raise InferenceAccountingError("repository_iteration_final_transport_changed")
-    target = repository_repair_near_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash,
-        model_id=str(body.get("model")))
-    verify_repository_iteration_transport_body(body, target=target, runtime_path=runtime_path)
+    if not own:
+        target = repository_repair_near_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash,
+            model_id=str(body.get("model")))
+        verify_repository_iteration_transport_body(body, target=target, runtime_path=runtime_path)
+        return
+    witness = current_repository_iteration_accounting_witness()
+    assert_repository_iteration_witness(witness)
+    target = own_server_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash,
+        model_id=str(body.get("model")), base_url=str(profile.api_base or ""))
+    if (runtime_path != "strategist_agent"
+            or witness._request_body_digest is None or witness._request_route_digest is None
+            or canonical_digest(body) != witness._request_body_digest
+            or repository_transport_route_digest(target, runtime_path) != witness._request_route_digest):
+        raise InferenceAccountingError("repository_iteration_final_transport_changed")
 
 
 async def _validate_recovered_repository_accounting_source(db, source, witness, run, *, rows,

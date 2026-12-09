@@ -42,6 +42,7 @@ from tests.test_process_isolation import (
     _script,
     _session,
     _snapshot,
+    _wait_for,
     run_command_raw,
 )
 
@@ -216,6 +217,9 @@ def test_ordinary_tools_work_in_the_view(workspace):
         out = {}
         out["git"] = subprocess.run(["git", "--version"], capture_output=True, text=True).returncode
         out["sed"] = subprocess.run(["sed", "-n", "1p", "notes/a.txt"], capture_output=True, text=True).stdout
+        # libc realpath(3) (getattrlist answers ENOTSUP, so it walks the path)
+        out["realpath"] = subprocess.run(["/bin/realpath", "notes/a.txt"], capture_output=True,
+                                         text=True).stdout.strip() == os.path.realpath("notes/a.txt")
         with open(os.path.join(os.environ["TMPDIR"], "scratch.txt"), "w") as handle:
             handle.write("tmp")
         with open("notes/b.txt", "w") as handle:
@@ -223,7 +227,7 @@ def test_ordinary_tools_work_in_the_view(workspace):
         out["uname"] = os.uname().sysname
         print(json.dumps(out))
     """)
-    assert json.loads(result["stdout"]) == {"git": 0, "sed": "alpha\n", "uname": "Darwin"}
+    assert json.loads(result["stdout"]) == {"git": 0, "sed": "alpha\n", "realpath": True, "uname": "Darwin"}
     assert (workspace / "notes" / "b.txt").read_text() == "beta"
     assert run_command_raw("sed", "-n", "1p", "notes/a.txt")["stdout"] == "alpha\n"
 
@@ -490,19 +494,39 @@ def _captured_tokens(monkeypatch) -> list:
     return tokens
 
 
-@pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "timeout"])
+def _run_leaving(relative: str, *, cancel_when_ready: bool, root: Path) -> dict:
+    """run_command of ``relative``; with ``cancel_when_ready`` the backend stops it (the timeout/cancel
+    path) once its escapee reports ready, so the stop never races the command's own startup."""
+    if not cancel_when_ready:
+        return run_command_raw("python3", relative, timeout=30)
+    import threading
+
+    cancel = threading.Event()
+    results: list = []
+    runner = threading.Thread(target=lambda: results.append(process_runtime_manager.run_command(
+        command="python3", args_json=json.dumps([relative]), timeout_seconds=600, cancel_event=cancel)))
+    runner.start()
+    try:
+        _wait_for(root / "notes" / "daemon-ready")
+    finally:
+        cancel.set()
+        runner.join()
+    return results[0]
+
+
+@pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "cancelled"])
 def test_run_command_reaps_a_setsid_escapee(workspace, leader_waits, monkeypatch):
-    """The leader exits (or times out) while a double-forked setsid daemon lives on: the
-    supervisor's token kill ends it before run_command returns."""
+    """The leader exits (or the backend stops it) while a double-forked setsid daemon lives on: the
+    token kill ends it before run_command returns."""
     tokens = _captured_tokens(monkeypatch)
     relative = _escaping_command(workspace, leader_waits=leader_waits)
-    result = run_command_raw("python3", relative, timeout=5 if leader_waits else 30)
+    result = _run_leaving(relative, cancel_when_ready=leader_waits, root=workspace)
     reader = os.open(workspace / "notes" / "liveness", os.O_RDONLY | os.O_NONBLOCK)
     try:
         assert (workspace / "notes" / "daemon-ready").exists()
         assert not _daemon_alive(reader), "the setsid daemon outlived run_command"
         assert result["cleanup_status"] in {"not_requested", "stopped"}, result
-        assert result["timed_out"] is leader_waits
+        assert result["cancelled"] is leader_waits
         assert [token.members() for token in tokens] == [[]]
         assert not any(Path(item).exists() for token in tokens for item in (token.path, token.canary))
     finally:
@@ -536,13 +560,13 @@ def _reforking_chain(root: Path, *, leader_waits: bool) -> str:
     """)
 
 
-@pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "timeout"])
+@pytest.mark.parametrize("leader_waits", [False, True], ids=["leader-exits", "cancelled"])
 def test_freeze_then_kill_ends_a_reforking_chain(workspace, leader_waits, monkeypatch):
     """The reviewer's escape: a chain that re-forks faster than a scan. Freezing every member
     (a stopped process cannot fork) ends with zero members in a real launch."""
     tokens = _captured_tokens(monkeypatch)
     relative = _reforking_chain(workspace, leader_waits=leader_waits)
-    result = run_command_raw("python3", relative, timeout=5 if leader_waits else 30)
+    result = _run_leaving(relative, cancel_when_ready=leader_waits, root=workspace)
     reader = os.open(workspace / "notes" / "liveness", os.O_RDONLY | os.O_NONBLOCK)
     try:
         assert (workspace / "notes" / "daemon-ready").exists()
@@ -863,8 +887,7 @@ def test_host_paths_cannot_be_named_by_inode(workspace, tmp_path):
     worker.mkdir()
     args = (str(metadata.st_ino), str(metadata.st_dev))
     assert _raw_sandbox(workspace, worker, _FSGETPATH, args=args) == errno.EPERM
-    rule = ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_getattrlist "
-            "SYS_getattrlistat SYS_gethostuuid))\n")
+    rule = "(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_gethostuuid))\n"
     leaked = _raw_sandbox(workspace, worker, _FSGETPATH, args=args, edit=lambda text: text.replace(rule, ""))
     assert leaked == os.path.realpath(secret)
 
@@ -939,10 +962,17 @@ def test_getattrlist_fullpath_and_the_host_uuid_are_refused(workspace, tmp_path)
     worker.mkdir()
     args = (f"/.vol/{metadata.st_dev}/{metadata.st_ino}", str(secret))
     assert _raw_sandbox(workspace, worker, _FULLPATH, args=args) == {
-        "volfs": errno.EPERM, "direct": errno.EPERM, "hostuuid": errno.EPERM}
-    rule = ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_getattrlist "
-            "SYS_getattrlistat SYS_gethostuuid))\n")
-    leaked = _raw_sandbox(workspace, worker, _FULLPATH, args=args, edit=lambda text: text.replace(rule, ""))
+        "volfs": errno.ENOTSUP, "direct": errno.ENOTSUP, "hostuuid": errno.EPERM}
+    rules = ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_gethostuuid))\n",
+             "(deny syscall-unix (syscall-number SYS_getattrlist SYS_getattrlistat) (with errno ENOTSUP))\n")
+
+    def without(text: str) -> str:
+        for rule in rules:
+            assert rule in text
+            text = text.replace(rule, "")
+        return text
+
+    leaked = _raw_sandbox(workspace, worker, _FULLPATH, args=args, edit=without)
     assert leaked["volfs"] == os.path.realpath(secret) and leaked["hostuuid"] == "read"
 
 

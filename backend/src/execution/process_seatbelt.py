@@ -708,8 +708,10 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
         # inode): all would bypass the path rules. fgetattrlist and
         # getattrlistbulk stay: they need an open descriptor, already checked.
         # gethostuuid returns the hardware UUID.
-        ("(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_getattrlist "
-         "SYS_getattrlistat SYS_gethostuuid))"),
+        "(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_openbyid_np SYS_gethostuuid))",
+        # ENOTSUP, not EPERM: libc realpath(3) then walks the path itself
+        # (with EPERM it fails for every path, the workspace included).
+        "(deny syscall-unix (syscall-number SYS_getattrlist SYS_getattrlistat) (with errno ENOTSUP))",
         # The IORegistry holds the serial number, hardware UUID and device tree.
         "(deny iokit-get-properties)",
         "(allow sysctl-read " + " ".join([*(f'(sysctl-name "{name}")' for name in SYSCTL_NAMES),

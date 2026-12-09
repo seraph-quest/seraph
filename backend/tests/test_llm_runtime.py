@@ -4149,7 +4149,7 @@ async def test_completion_with_fallback_timeout_does_not_log_late_success(async_
                 messages=[{"role": "user", "content": "hello"}],
                 temperature=0.3,
                 max_tokens=256,
-                timeout=0.01,
+                timeout=0.5,  # the provider answers only after it; the worker must start within it
             )
         release.set()
         assert await asyncio.to_thread(worker_finished.wait, LIVENESS_SECONDS)
@@ -4161,7 +4161,7 @@ async def test_completion_with_fallback_timeout_does_not_log_late_success(async_
     assert success_events == []
     assert timeout_events
     assert timeout_events[0]["details"]["runtime_path"] == "completion"
-    assert timeout_events[0]["details"]["timeout_seconds"] == 0.01
+    assert timeout_events[0]["details"]["timeout_seconds"] == 0.5
 
 
 @pytest.mark.asyncio
@@ -4200,7 +4200,7 @@ async def test_completion_timeout_ignores_late_success_even_when_the_loop_stalls
                 messages=[{"role": "user", "content": "hello"}],
                 temperature=0.3,
                 max_tokens=256,
-                timeout=0.01,
+                timeout=0.5,  # the provider answers only after it; the worker must start within it
             )
         assert await asyncio.to_thread(worker_finished.wait, LIVENESS_SECONDS)
         assert returned.is_set()  # the provider's success did arrive, late

@@ -266,6 +266,18 @@ class TestFetchCaptureMode:
         assert result == "detailed"
 
 
+def _capturing_runtime():
+    """A runtime with which the loop posts a budget skip as soon as it decides to capture."""
+    return SimpleNamespace(
+        provider=SimpleNamespace(name="apple-vision"),
+        blocklist=set(),
+        uploader=None,
+        refresh=AsyncMock(),
+        budget_skip_reason=MagicMock(return_value="max_daily_captures"),
+        budget_status=MagicMock(return_value={}),
+    )
+
+
 class TestPeriodicCaptureLoop:
     @pytest.mark.asyncio
     async def test_skips_when_on_switch(self):
@@ -298,7 +310,7 @@ class TestPeriodicCaptureLoop:
                     "http://localhost:8004",
                     idle_timeout=300,
                     verbose=False,
-                    screen_runtime=None,
+                    screen_runtime=_capturing_runtime(),
                 ),
                 polls=3,
             )
@@ -463,7 +475,7 @@ class TestPeriodicCaptureLoop:
                     "http://localhost:8004",
                     idle_timeout=300,
                     verbose=False,
-                    screen_runtime=None,
+                    screen_runtime=_capturing_runtime(),
                 ),
                 polls=3,
             )

@@ -19,7 +19,9 @@ With the stock driver that close does not end the transaction:
 SQLAlchemy sets a new connection up (SQL functions, pragmas, and on an engine's
 first use a wait for another task's setup) before its pool owns it. When that
 fails or is cancelled, the stock pool drops the connection unclosed and its
-worker thread lives until garbage collection. ``OwningQueuePool`` closes it (#1241).
+worker thread lives until garbage collection. When a pool record reconnects, the
+stock pool waits for that close, and a second cancel there loses the record's
+place in the pool for good. ``OwningQueuePool`` closes without waiting (#1241).
 """
 from __future__ import annotations
 
@@ -131,11 +133,26 @@ class OwningQueuePool(AsyncAdaptedQueuePool):
 
     def _create_connection(self) -> ConnectionPoolEntry:
         record = _ConnectionRecord(self, connect=False)
+        self._connect(record)
+        return record
+
+    def _do_get(self) -> ConnectionPoolEntry:
+        record = super()._do_get()
+        if record.dbapi_connection is None:  # its last connection was invalidated
+            try:
+                self._connect(record)
+            except BaseException:
+                self._do_return_conn(record)
+                raise
+        return record
+
+    @staticmethod
+    def _connect(record: _ConnectionRecord) -> None:
         try:
             record.get_connection()  # opens it and runs every setup step
         except BaseException:
             connection = record.driver_connection
+            record.dbapi_connection = None
             if connection is not None:
                 connection.stop()  # does not wait, so a second cancel cannot interrupt it
             raise
-        return record

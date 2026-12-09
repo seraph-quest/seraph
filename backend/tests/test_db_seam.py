@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import event, select, text
 
 import src.db.engine as db_engine
-from src.db.connection import open_connection
+from src.db.connection import _OwnedConnection, open_connection
 from src.db.models import AuditEvent
 from sqlmodel import SQLModel
 
@@ -502,12 +502,17 @@ async def _worker_ended(connection, what):
     assert connection._connection is None
 
 
-@pytest.mark.parametrize("interruption", ["cancelled", "failed"])
+@pytest.mark.parametrize("interruption", ["cancelled", "cancelled twice", "failed"])
 @pytest.mark.parametrize("which", ["first", "later", "reconnect"])
 async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monkeypatch, which, interruption):
     """Whatever setup step is cut short, the caller sees that cause, the worker ends and the pool still works."""
-    real_execute = aiosqlite.Connection._execute
-    seen, steps, interrupt_at = [], 0, None
+    real_execute, real_close = aiosqlite.Connection._execute, _OwnedConnection.close
+    seen, steps, interrupt_at, user = [], 0, None, None
+
+    async def close(self):
+        if interruption == "cancelled twice" and user is not None and not user.done():
+            user.cancel()  # lands while the interrupted caller waits for this close, if it does
+        await real_close(self)
 
     async def interrupted(self, fn, *args, **kwargs):
         nonlocal steps
@@ -521,6 +526,7 @@ async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monke
         return await real_execute(self, fn, *args, **kwargs)
 
     monkeypatch.setattr(aiosqlite.Connection, "_execute", interrupted)
+    monkeypatch.setattr(_OwnedConnection, "close", close)
     setup_ended = []
 
     @asynccontextmanager
@@ -552,12 +558,16 @@ async def test_a_connection_whose_setup_is_interrupted_is_closed(tmp_path, monke
         async with prepared() as database_engine:
             seen.clear()
             steps, interrupt_at = 0, step
-            (outcome,) = await asyncio.gather(asyncio.create_task(_use(database_engine)), return_exceptions=True)
+            pool = database_engine.sync_engine.pool
+            in_use = pool.checkedout()
+            user = asyncio.create_task(_use(database_engine))
+            (outcome,) = await asyncio.gather(user, return_exceptions=True)
             interrupt_at = None
-            if interruption == "cancelled":
-                assert type(outcome) is asyncio.CancelledError, (step, outcome)
-            else:
+            if interruption == "failed":
                 assert "interrupted setup step" in str(outcome), (step, outcome)
+            else:
+                assert type(outcome) is asyncio.CancelledError, (step, outcome)
+            assert pool.checkedout() == in_use, f"setup step {step} lost a place in the pool"
             (dropped,) = seen
             await _worker_ended(dropped, f"setup step {step}")
             assert await _use(database_engine) == 1

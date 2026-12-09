@@ -4,13 +4,15 @@ import { MoltbookConnectionPanel } from "./MoltbookConnectionPanel";
 import { moltbookStorageKey, readMoltbookPending, retainMoltbookPending, pendingApplied } from "../../lib/moltbook";
 import type { MoltbookJob } from "../../lib/moltbook";
 
-// The refresh button stays disabled until this login's first read answers.
-// A click before then is dropped, so wait for it to be enabled.
-async function clickRefreshWhenEnabled() {
-  const button = screen.getByText("Refresh local metadata and original job");
+// Refresh and Retry stay disabled until this login's first read answers.
+// A click before then is dropped, so wait for the button to be enabled.
+async function clickWhenEnabled(text: string) {
+  const button = await screen.findByText(text);
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
 }
+const clickRefreshWhenEnabled = () => clickWhenEnabled("Refresh local metadata and original job");
+
 const response = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value), { status: 200 }));
 const connection = { configured: true, id: "connection-one", revision: 2, mode: "pending_claim", account_name: "",
   active_job_id: null, credential_is_consent: false, no_learning: true,
@@ -108,8 +110,7 @@ describe("fixed Moltbook owner controls", () => {
     expect(readMoltbookPending(key)?.body.request_key).toBeTruthy();
     view.unmount();
     render(<MoltbookConnectionPanel ownerPrincipalId="owner-one" ownerSessionId="root-one" />);
-    await screen.findByText("Retry exact retained request");
-    fireEvent.click(screen.getByText("Retry exact retained request"));
+    await clickWhenEnabled("Retry exact retained request");
     await screen.findByLabelText("Moltbook original job");
     expect(bodies).toHaveLength(2);
     expect(bodies[0]).toBe(bodies[1]);

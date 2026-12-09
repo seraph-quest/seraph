@@ -105,11 +105,14 @@ HOST_REASONS = frozenset({
     "platform_unsupported", "bwrap_missing", "bwrap_unsupported", "openat2_unavailable", "userns_denied",
     "probe_failed", "probe_mismatch", "runtime_root_unsafe", "container_unsupported", "agent_network_unavailable",
     "namespace_limit_reached", "python_build_unsupported",
+    # #1129: the macOS Seatbelt adapter (``process_seatbelt``).
+    "sandbox_exec_missing", "seatbelt_api_unavailable",
 })
 CONTAINER_REMEDY = ("run Seraph on the host for agent commands (production: ./manage.sh -e prod host up; "
                     "development: ./manage.sh -e dev local up); running them inside a container is tracked in #1135")
 _REMEDIES = {
-    "platform_unsupported": "agent command tools need the Linux bubblewrap sandbox; macOS and Windows are not supported yet",
+    "platform_unsupported": ("agent command tools need the Linux bubblewrap sandbox or the macOS Seatbelt "
+                             "sandbox; Windows is not supported"),
     "bwrap_missing": "install bubblewrap (apt install bubblewrap)",
     "bwrap_unsupported": "install bubblewrap 0.8 or newer (fd binds, --disable-userns, --perms)",
     "openat2_unavailable": "the kernel must provide openat2 (Linux 5.6 or newer)",
@@ -143,6 +146,9 @@ _REMEDIES = {
                               "background processes still run; stop this session's background processes, then run "
                               "the command again"),
 }
+# #1129: the macOS adapter's reasons and remedies.
+from src.execution import process_seatbelt as _seatbelt  # noqa: E402
+_REMEDIES.update(_seatbelt.REMEDIES)
 NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only /usr, /etc and the command "
                     "runtime, a fresh /proc and /dev, a private /tmp and its own worker folder; "
                     "your home directory and other host files are not visible.")
@@ -193,6 +199,26 @@ def internet_off_note(reason: str | None) -> str:
 
 
 BROWSER_NOTE = "Servers it starts cannot be opened from your browser."
+
+# #1129: the macOS Seatbelt adapter's wording. Seatbelt has no private
+# network, so commands get the session's own loopback ports and nothing else.
+SEATBELT_INTERNET_NOTE = "Internet: off. Reason: on macOS, agent commands have loopback ports only."
+SEATBELT_NOT_VISIBLE_NOTE = ("Outside the workspace the command sees only read-only system folders (/usr, /System, "
+                             "/bin, /etc), the command runtime and its own worker folder; your home directory and "
+                             "other host files are not visible, not even whether they exist. /tmp is not available: "
+                             "use $TMPDIR.")
+SEATBELT_MEMORY_NOTE = ("Memory is not capped: macOS refuses address-space limits. The CPU time and file size "
+                        "limits still apply.")
+SEATBELT_BROWSER_NOTE = ("Servers it starts on the session's ports can also be opened from this computer, "
+                         "including your browser.")
+
+
+def seatbelt_network_note(ports: Sequence[int], *, session_scoped: bool) -> str:
+    span = f"{ports[0]}-{ports[-1]}" if ports else "none"
+    who = "this session's" if session_scoped else "the shared background-task"
+    return (f"Network: {who} loopback ports {span} only (listed in $SERAPH_AGENT_PORTS). Commands can reach each "
+            "other's servers on those ports. They cannot reach Seraph, other services on this computer, other "
+            "sessions' ports or the internet.")
 
 # No wall-clock bound decides a launch or the probe (the operator rejects
 # time-based gates): a launch ends on the guard's report or on EOF of the
@@ -885,6 +911,17 @@ class ProcessIsolationPosture:
     # through pasta; empty otherwise). Not probed: ``_sandbox_posture`` sets
     # it from Settings at each read, so a change re-keys the digest at once.
     allowlist: AgentNetworkAllowList = EMPTY_ALLOWLIST
+    # #1129: "bwrap" (Linux) or "seatbelt" (macOS, ``process_seatbelt``).
+    # A Seatbelt posture names sandbox-exec instead of bwrap, and the session's
+    # loopback port block (set per session by the manager, never probed).
+    mechanism: Literal["bwrap", "seatbelt"] = "bwrap"
+    sandbox_exec_path: str | None = None
+    sandbox_exec_sha256: str | None = None
+    port_block: tuple[int, ...] = ()
+
+    @property
+    def seatbelt(self) -> bool:
+        return self.mechanism == "seatbelt"
 
     @property
     def isolated(self) -> bool:
@@ -896,6 +933,15 @@ class ProcessIsolationPosture:
 
     def approval_fields(self) -> dict:
         """Fields bound into the approval fingerprint (paths stay server-side)."""
+        if self.seatbelt:
+            fields = {"process_isolation_variant": self.variant,
+                      "process_isolation_claim": _seatbelt.CLAIM,
+                      "process_isolation_sandbox_exec_sha256": self.sandbox_exec_sha256,
+                      "process_isolation_probe_sha256": self.probe_sha256,
+                      "process_isolation_runtime_roots_sha256": hashlib.sha256(self.runtime_roots.encode()).hexdigest(),
+                      **self.network_fields()}
+            fields["process_isolation_posture_sha256"] = _digest(fields)
+            return fields
         fields = {"process_isolation_variant": self.variant,
                   "process_isolation_claim": "bwrap_userns_workspace_view",
                   "process_isolation_bwrap_sha256": self.bwrap_sha256,
@@ -909,8 +955,16 @@ class ProcessIsolationPosture:
         """The agent network's posture (#1130, ADR-039), bound into the posture digest.
 
         A change of egress, its reason, the pasta binary, the blocked ranges
-        or the operator allow-list invalidates earlier approvals.
+        or the operator allow-list invalidates earlier approvals. On macOS
+        (#1129) the session's loopback port block is the network: a new
+        block invalidates earlier approvals.
         """
+        if self.seatbelt:
+            return {"network_namespace": "session_loopback_port_block", "network_egress": "none",
+                    "network_egress_reason": "seatbelt_loopback_only",
+                    "network_loopback_ports": list(self.port_block),
+                    "host_loopback_reachable": "session_port_block_only", "local_network_reachable": False,
+                    "host_abstract_unix_sockets_reachable": False}
         fields: dict = {"network_namespace": "session_agent_network", "network_egress": self.egress}
         if self.egress == "pasta":
             fields["network_pasta_sha256"] = self.pasta_sha256
@@ -928,6 +982,8 @@ class ProcessIsolationPosture:
 
     @property
     def internet_note(self) -> str:
+        if self.seatbelt:
+            return SEATBELT_INTERNET_NOTE
         return INTERNET_ON_NOTE if self.egress == "pasta" else internet_off_note(self.egress_reason)
 
     @property
@@ -937,6 +993,13 @@ class ProcessIsolationPosture:
     @property
     def digest(self) -> str:
         return self.approval_fields()["process_isolation_posture_sha256"]
+
+
+def with_port_block(posture: ProcessIsolationPosture, ports: Sequence[int]) -> ProcessIsolationPosture:
+    """A Seatbelt ``posture`` with the session's loopback port block (#1129); the digest binds it."""
+    if not posture.isolated or not posture.seatbelt or tuple(ports) == posture.port_block:
+        return posture
+    return ProcessIsolationPosture(**{**posture.__dict__, "port_block": tuple(ports)})
 
 
 def with_allowlist(posture: ProcessIsolationPosture, allowlist: AgentNetworkAllowList) -> ProcessIsolationPosture:
@@ -1089,6 +1152,9 @@ def process_runtime(executables: Mapping[str, Path], *, interpreter: str | os.Pa
         real = Path(path).resolve()
         if real.name.startswith("node") and real.parent.name == "bin":
             paths.update(_prefix_library_paths(real.parent.parent, node=True))
+    if sys.platform == "darwin":
+        # #1129: install directories and dylib dependencies (Homebrew, asdf, uv).
+        paths.update(_seatbelt.runtime_paths(executables, interpreter))
     paths = {Path(os.path.normpath(path)) for path in paths if not _under_usr(path)}
     identity = _digest({"interpreter": str(interpreter), "paths": sorted(map(str, paths))})
     return IsolationRuntime(Path(interpreter), tuple(sorted(paths)), identity)
@@ -1953,6 +2019,10 @@ def probe(runtime: IsolationRuntime, *, hidden_paths: Sequence[str] = (), forbid
     network's wait for pasta's interface: the probe then reports
     ``probe_failed`` and caches nothing.
     """
+    if sys.platform == "darwin":
+        # #1129: the Seatbelt adapter, behind the same posture contract.
+        return _seatbelt.probe(runtime, hidden_paths=hidden_paths, forbidden_ancestors=forbidden_ancestors,
+                               forbidden_trees=forbidden_trees, use_cache=use_cache)
     container = in_container()
     if sys.platform != "linux":
         return _unavailable("platform_unsupported", in_container=container)
@@ -2149,6 +2219,7 @@ def clear_probe_cache() -> None:
     with _cache_lock:
         _cache.clear()
     _help_cache.clear()
+    _seatbelt.clear_probe_cache()
 
 
 def host_probe_inputs(workspace_dir: str | os.PathLike) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -2167,7 +2238,8 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
     """
     payload = {"available": posture.isolated, "status": "ready", "variant": posture.variant,
                "platform": sys.platform, "in_container": posture.in_container,
-               "isolation": "bwrap_userns_workspace_view"}
+               "isolation": _seatbelt.CLAIM if posture.seatbelt or (
+                   not posture.isolated and sys.platform == "darwin") else "bwrap_userns_workspace_view"}
     if not posture.isolated:
         reason = posture.reason or "probe_failed"
         code = f"{BLOCKED_PREFIX}:{reason}"
@@ -2177,6 +2249,12 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
     # pasta, or off with a typed reason and remedy.
     network = {"status": payload["status"], "scope": "per_session", "egress": posture.egress,
                "egress_note": posture.internet_note}
+    if posture.seatbelt or (not posture.isolated and sys.platform == "darwin"):
+        # #1129: loopback only, on each session's own port block.
+        network.update({"egress_reason": "seatbelt_loopback_only", "loopback": "session_port_block",
+                        "egress_note": SEATBELT_INTERNET_NOTE})
+        payload["agent_network"] = network
+        return payload
     if posture.egress != "pasta":
         egress_reason = posture.egress_reason or "not_probed"
         network.update({"egress_reason": egress_reason, "egress_code": f"{EGRESS_PREFIX}:{egress_reason}",
@@ -2190,7 +2268,7 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
 
 def approval_lines(tool: Literal["run_command", "start_process"], view_counts: Mapping[str, int] | None = None, *,
                    session_scoped: bool = True, internet_note: str | None = None,
-                   allowlist_note: str | None = None) -> list[str]:
+                   allowlist_note: str | None = None, seatbelt_ports: Sequence[int] | None = None) -> list[str]:
     """Operator-visible approval text for a sandboxed process launch.
 
     Both tools join the same agent network (#1130), so they get the same
@@ -2200,6 +2278,18 @@ def approval_lines(tool: Literal["run_command", "start_process"], view_counts: M
     operator's browser.
     """
     counts = view_counts or {}
+    if seatbelt_ports is not None:
+        # #1129: the macOS Seatbelt adapter.
+        lines = ["Runs in an OS sandbox (macOS Seatbelt).",
+                 ("Runtime-owned workspace state is unreadable"
+                  + (f" ({counts['denied']})" if "denied" in counts else "")
+                  + " or read-only" + (f" ({counts['read_only']})" if "read_only" in counts else "") + "."),
+                 READ_ONLY_LEVEL_NOTE, SEATBELT_NOT_VISIBLE_NOTE,
+                 seatbelt_network_note(seatbelt_ports, session_scoped=session_scoped), SEATBELT_INTERNET_NOTE,
+                 SEATBELT_MEMORY_NOTE]
+        if tool == "start_process":
+            lines.append(SEATBELT_BROWSER_NOTE)
+        return lines
     lines = ["Runs in an OS sandbox (bubblewrap, all capabilities dropped).",
              ("Runtime-owned workspace state is unreadable"
               + (f" ({counts['denied']})" if "denied" in counts else "")

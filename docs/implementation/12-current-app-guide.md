@@ -2578,7 +2578,7 @@ workspace owner lease is released.
 On a host without the sandbox these tools return
 `process_isolation_unavailable:<reason>` before any approval is created, and
 there is no unprotected mode. The reasons include `platform_unsupported`
-(macOS and Windows; decided without probing), `container_unsupported` (any
+(Windows; decided without probing), `container_unsupported` (any
 container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
 Ubuntu's AppArmor user-namespace restriction; the remedy names the
@@ -2607,10 +2607,73 @@ return `process_isolation_unavailable:container_unsupported` with that
 remedy. Running the sandbox inside the container needs custom seccomp and
 AppArmor profiles, an unmasked `/proc` and a non-root image; that work is
 tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
-A macOS adapter is tracked in
-[#1129](https://github.com/seraph-quest/seraph/issues/1129); inside a
-container, internet for agent commands will also need `/dev/net/tun`
+Inside a container, internet for agent commands will also need `/dev/net/tun`
 ([#1135](https://github.com/seraph-quest/seraph/issues/1135)).
+
+**macOS: the Seatbelt sandbox (#1129).** On macOS both tools run under
+`sandbox-exec` with a profile built for each launch
+(`backend/src/execution/process_seatbelt.py`). The launch is
+`process_limit_bootstrap` → a small supervisor
+(`seatbelt_supervisor.py`) → `sandbox-exec` → guard → command. The posture
+contract is the same as on Linux: the host is probed at the first command
+inside a real Seatbelt launch, any failure returns
+`process_isolation_unavailable:<reason>` before any approval (there is no
+unsandboxed fallback), and the approval binds the posture digest. The
+macOS reasons are `sandbox_exec_missing`, `seatbelt_api_unavailable`,
+`loopback_ports_unavailable` and `loopback_port_in_use:<port>`, plus the
+shared `probe_failed`, `probe_mismatch` and `runtime_root_unsafe`.
+
+- **Workspace view.** The same DENIED, READ_ONLY and read-only-level rules
+  as on Linux, with the same errors: DENIED paths fail with `EACCES`,
+  READ_ONLY paths and the levels with `EROFS`. Seatbelt checks the real file,
+  so case variants (`.VAULT-KEY`), symlinks, `/.vol/<dev>/<ino>` paths and new
+  hard links reach the same rule; a DENIED file with another hard link
+  blocks the launch, as on Linux.
+- **Host files are absent.** Outside the workspace a command sees read-only
+  `/usr`, `/System`, `/bin`, `/sbin`, `/etc`, the command runtime (including
+  Homebrew and asdf install folders and their libraries) and its own worker
+  folder. Everything else fails as if it did not exist (`ENOENT`), so a
+  command cannot even learn whether `~/.ssh` exists. There is no `/tmp`:
+  `$TMPDIR` is the worker folder.
+- **Processes.** A command sees only its own process: listing processes,
+  reading another process's arguments or environment, and `ps` are refused,
+  and only an allow-list of `sysctl` names (OS version, CPU and memory
+  facts) can be read. It can signal only processes of its own sandbox and
+  cannot start a nested sandbox.
+- **Network: loopback ports only.** Seatbelt has no private network. Each
+  session gets a block of 8 loopback ports (41000–48999), chosen and checked
+  free on its first command and kept until the session is torn down; launches
+  with no session share one block. The ports are in the profile, the posture
+  digest and `$SERAPH_AGENT_PORTS`. Commands may listen on and connect to
+  those ports only: Seraph's API, other services on this computer, other
+  sessions' ports and the internet are refused with `EPERM`. If a program
+  outside the session listens on a block port at launch, the launch is
+  refused with `loopback_port_in_use:<port>`; nothing is picked around it.
+- **Teardown.** Every launch has a token file that only its sandbox can see.
+  Seraph finds the launch's processes by asking the system which processes
+  may see the token, so a command that double-forks and calls `setsid` is
+  still found. When the command exits, times out, is cancelled or stopped,
+  the supervisor and Seraph kill every process of the token and check that
+  none is left; otherwise the cleanup status is `unknown`. The supervisor also
+  kills the launch if the backend dies.
+- **Limits.** These are known and stated in the approval where they matter:
+  - no memory limit (macOS refuses address-space limits); CPU time and file
+    size limits apply;
+  - `ls /` lists the top-level names, and a command can `stat` the folders
+    above allowed paths (such as `/Users/<you>`), but not list them;
+  - top-level files are matched by path, not bound by inode: if Seraph
+    replaces one by rename while a command runs, the command sees the new
+    file under the same rule;
+  - a server on a session port can be reached from this computer, including
+    the browser; a host program that starts listening on a block port after
+    the launch check would be reachable by the session's commands;
+  - `/usr/bin/sed` (BSD sed) has no `--sandbox`; its `w` and `r` files are
+    confined by the view like any other open;
+  - the Xcode shims in `/usr/bin` (`python3`, `clang`, `make`) cannot reach
+    the developer tools from inside the sandbox; Seraph runs `git` and
+    `python3` from the resolved runtime, and `uv venv` needs `--python`;
+  - `sandbox-exec` is deprecated by Apple, though it works on current macOS
+    (verified on macOS 26).
 
 ### Repository-work capability seam (#1328)
 
@@ -4810,9 +4873,8 @@ native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
 - **Sandbox.** On Linux agent commands run in the bubblewrap view; if the probe
   fails (no bwrap, too old, user namespaces denied), command tools answer
   `process_isolation_unavailable:<reason>` before any approval and everything
-  else runs. On macOS the install is allowed with command tools blocked
-  (`platform_unsupported`) until #1129. Seraph never changes kernel or
-  AppArmor settings.
+  else runs. On macOS agent commands run in the Seatbelt sandbox (#1129).
+  Seraph never changes kernel or AppArmor settings.
 - **Refusals.** `-e dev host` points to `-e dev local`; `-e prod local` names
   both production paths. `host up` refuses inside a container, while the
   Compose `backend-prod` container runs, or when another process holds the

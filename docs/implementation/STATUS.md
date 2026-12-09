@@ -133,7 +133,7 @@ shutdown does it before the workspace owner lease is released, and no
 command inherits a backend descriptor. The `seraph.sandbox.v1` seam check
 stays the last step before the child exists.
 
-Hosts without the sandbox, including macOS and Windows
+Hosts without the sandbox, including Windows
 (`platform_unsupported`) and any container (`container_unsupported`; the
 remedy is to run Seraph on the host), are **blocked**: these tools return
 `process_isolation_unavailable:<reason>` before any approval, and there is no
@@ -164,9 +164,21 @@ Proof and limits:
   and the frontend dev-server ports but cannot detect another proxy an
   operator runs in front of it, so Settings says not to add one;
 - agent commands inside containers
-  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
-  Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
-  are follow-up work.
+  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are
+  follow-up work.
+
+On macOS ([#1129](https://github.com/seraph-quest/seraph/issues/1129)) both
+tools run under a Seatbelt (`sandbox-exec`) profile behind the same posture
+contract: the same DENIED, READ_ONLY and read-only-level rules with the same
+errors, host files outside the workspace and runtime absent (`ENOENT`), no
+process listing or reading other processes' arguments, loopback-only network
+on a per-session block of 8 ports (`$SERAPH_AGENT_PORTS`; everything else
+`EPERM`), and teardown that finds double-forked `setsid` children by a
+per-launch sandbox token. Verified on one Mac (macOS 26, Apple silicon); CI
+runs Linux only, so these tests skip there. Known limits: no memory limit,
+top-level files matched by path rather than inode, top-level names of `/`
+visible, servers on session ports reachable from this computer, and
+`sandbox-exec` is deprecated by Apple.
 
 Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
 is **Shipped** for the mechanics below; no real install or
@@ -203,8 +215,8 @@ its running agent command ends with it and
 that `restore` can then take the workspace. Not tried: a real `host build` from
 an empty checkout, a real HTTPS ingress, the systemd unit running under systemd
 (`systemd-analyze verify` accepts it), and an agent command started by a live
-model turn on such an install. macOS native production blocks agent commands
-until #1129; a launchd file and a remote ingress are not provided.
+model turn on such an install. On macOS agent commands run in the Seatbelt
+sandbox (#1129); a launchd file and a remote ingress are not provided.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50

@@ -105,19 +105,48 @@ NEAR_TEE_ROUTE_UNSUPPORTED_LABEL = ("This capability is not yet available on NEA
 # closed set a vertical route block can carry.
 NEAR_TEE_SLOT_BLOCK_REASONS = frozenset({
     "near_tee_slot_unconfigured", "near_tee_slot_disabled", "near_tee_embedding_evidence_required",
-    "near_tee_purpose_consent_required", "near_tee_credential_required",
+    "near_tee_purpose_consent_required", "near_tee_credential_required", "near_tee_slot_not_selected",
 })
+# ADR-040: local reasons ``own_server_slot_block_reason`` returns for a slot
+# the operator moved to their own server, and the request failures a ready
+# slot can report. Each has a plain label that points to Settings → Model.
+OWN_SERVER_SLOT_LABELS = {
+    "own_server_slot_unconfigured": "This slot is set to your own server but has no model yet. Pick one in Settings → Model.",
+    "own_server_slot_disabled": "This slot is set to your own server but is turned off in Settings → Model.",
+    "own_server_slot_not_implemented": "Your own server cannot serve this slot yet. Choose NEAR AI for it in Settings → Model.",
+    "own_server_base_url_required": "Enter your server's address in Settings → Model.",
+    "own_server_not_checked": "Check your server in Settings → Model before using it.",
+    "own_server_address_changed": ("The address of your server changed since you checked it. "
+        "Check the server again in Settings → Model."),
+    "own_server_model_not_listed": ("Your server no longer lists the model chosen for this slot. "
+        "Pick another model or check the server again in Settings → Model."),
+    "own_server_purpose_consent_required": "Confirm in Settings → Model that this slot may send data to your own server.",
+    "own_server_unreachable": ("Your own server did not answer. Check that it is running, "
+        "or choose NEAR AI for this slot in Settings → Model."),
+    "own_server_timeout": ("Your own server did not answer in time. A model that is still loading can be slow; "
+        "try again, or raise the timeout in Settings → Model."),
+    "own_server_http_error": "Your own server refused the request. Check the server and its model in Settings → Model.",
+    "own_server_redirect_refused": "Your own server answered with a redirect, which Seraph never follows. Check the address in Settings → Model.",
+    "own_server_input_too_large": "The request is larger than this slot's input limit in Settings → Model.",
+    "own_server_credential_unavailable": "The API key for your own server could not be read. Enter it again in Settings → Model.",
+}
+OWN_SERVER_SLOT_BLOCK_REASONS = frozenset({"own_server_slot_unconfigured", "own_server_slot_disabled",
+    "own_server_slot_not_implemented", "own_server_base_url_required", "own_server_not_checked",
+    "own_server_address_changed", "own_server_model_not_listed", "own_server_purpose_consent_required"})
 ROUTE_BLOCK_REASONS = frozenset({OPENROUTER_RETIRED_REASON, NO_ACTIVE_PROVIDER_REASON,
-    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS
+    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS \
+    | OWN_SERVER_SLOT_BLOCK_REASONS
 
 
 def inference_block_reason(configured, *, near_tee_ready: bool, near_tee_reason: str | None) -> str | None:
     """The one precedence for "why inference is blocked" (Settings and verticals).
 
-    ADR-035, with OpenRouter retired: none when a NEAR TEE slot is ready; else
-    a global egress revocation first, then the NEAR TEE slot's own reason
-    (credential missing, receipt stale, ...), then ``openrouter_retired`` when
-    retained OpenRouter configuration exists, else ``no_active_provider``.
+    ADR-035, with OpenRouter retired: none when a slot is ready (NEAR TEE or,
+    ADR-040, the operator's own server; callers pass either as
+    ``near_tee_ready`` / ``near_tee_reason``); else a global egress revocation
+    first, then the slot's own reason (credential missing, receipt stale,
+    address changed, ...), then ``openrouter_retired`` when retained
+    OpenRouter configuration exists, else ``no_active_provider``.
     """
     if near_tee_ready or not openrouter_retired():
         return None
@@ -130,7 +159,7 @@ def inference_block_reason(configured, *, near_tee_ready: bool, near_tee_reason:
 
 
 def inactive_route_reason(runtime_path: str) -> str | None:
-    """Why a canonical route has no active provider, or None when NEAR TEE serves it.
+    """Why a canonical route has no active provider, or None when its slot serves it.
 
     Read-only and provider-free. The NEAR TEE reason is the route's own slot's
     local (no-contact) block reason; Settings passes its live slot status to
@@ -147,14 +176,19 @@ def inactive_route_reason(runtime_path: str) -> str | None:
     except Exception:
         # An unreadable policy is never a route (same as caller_context).
         return OPENROUTER_RETIRED_REASON
-    near_ready = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) == (NEAR_TEE_PROVIDER_KIND,)
+    from .configuration import OWN_SERVER_PROVIDER_KIND, own_server_slot_block_reason, slot_provider
+    near_ready = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) in (
+        (NEAR_TEE_PROVIDER_KIND,), (OWN_SERVER_PROVIDER_KIND,))
     near_reason = None
-    if not near_ready and configured.status == "ready" and configured.near_tee is not None:
-        try:
-            slot_name = route_slot_for_task_class(canonical_route_spec(runtime_path).task_class)
-        except ValueError:
-            slot_name = None
-        if slot_name is not None and near_tee_slot(configured, slot_name) is not None:
+    try:
+        slot_name = route_slot_for_task_class(canonical_route_spec(runtime_path).task_class)
+    except ValueError:
+        slot_name = None
+    if not near_ready and configured.status == "ready" and slot_name is not None:
+        if slot_provider(configured, slot_name) == OWN_SERVER_PROVIDER_KIND:
+            # ADR-040: the slot's own provider names the reason; never NEAR's.
+            near_reason = own_server_slot_block_reason(configured, slot_name)
+        elif configured.near_tee is not None and near_tee_slot(configured, slot_name) is not None:
             near_reason = near_tee_slot_block_reason(configured, slot_name)
     return inference_block_reason(configured, near_tee_ready=near_ready, near_tee_reason=near_reason)
 
@@ -165,5 +199,6 @@ def inactive_route_label(reason: str) -> str:
         NO_ACTIVE_PROVIDER_REASON: NO_ACTIVE_PROVIDER_LABEL,
         PROVIDER_POLICY_REVOKED_REASON: "Inference egress is revoked in Settings",
         NEAR_TEE_ROUTE_UNSUPPORTED_REASON: NEAR_TEE_ROUTE_UNSUPPORTED_LABEL,
+        **OWN_SERVER_SLOT_LABELS,
     }.get(reason, "The NEAR TEE slot for this route is not ready — see Settings")
     return f"{label} ({reason})"

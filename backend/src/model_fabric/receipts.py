@@ -87,6 +87,17 @@ class CostEstimate:
         }
 
 
+# ADR-040: the operator's own server never charges. Its receipts record zero
+# with this pricing basis; never "free local compute" or an estimate.
+OWN_SERVER_COST_SOURCE = "own_server_no_charge"
+OWN_SERVER_PRICING_BASIS = "operator's own server, no charge"
+
+
+def own_server_zero_cost() -> CostEstimate:
+    return CostEstimate(kind="estimated", amount=0.0, currency="USD", source=OWN_SERVER_COST_SOURCE,
+        source_updated_at=datetime.fromtimestamp(0, tz=timezone.utc))
+
+
 @dataclass(frozen=True)
 class TokenUsage:
     """Provider-reported usage; absent values stay null rather than becoming zero."""

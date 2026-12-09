@@ -371,8 +371,10 @@ and does not independently re-verify those products.
     whose own residuals apply now;
   - a refusal that only appears between an approval's admission and the
     launch (see above) consumes that approval.
-- **Follow-ups:** agent commands inside containers
-  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)), a macOS Seatbelt adapter
+- **Shipped since:** agent commands inside containers
+  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)); see
+  "Docker runs the same sandbox" above.
+- **Follow-ups:** a macOS Seatbelt adapter
   ([#1129](https://github.com/seraph-quest/seraph/issues/1129)), and the network policy of
   [ADR-039](./039-agent-session-network.md) ([#1130](https://github.com/seraph-quest/seraph/issues/1130)),
   whose operator allow-list slice is still to come (internet through `pasta`

@@ -180,11 +180,12 @@ mounts to 10001 before every start. Proof and limits: the CI
 `container-process-sandbox` job builds and starts the container, migrates a
 root-owned tree, and runs the probe, a real command and
 `tests/test_process_isolation.py` inside it (skips other than the image's
-missing npm fail it), with and without the AppArmor
+missing npm and the non-Linux-only test fail it), with and without the AppArmor
 profile and under Docker's defaults, on ubuntu-24.04 (AppArmor 4) and
-ubuntu-22.04 (AppArmor 3); its first green run is
+ubuntu-22.04 (AppArmor 3); both jobs first passed in run
 [48363683082](https://github.com/seraph-quest/seraph/actions/runs/48363683082)
-on PR #1458. On Docker Desktop (no AppArmor) the same
+on PR #1458 (the run itself shows cancelled: a newer push superseded its
+other jobs). On Docker Desktop (no AppArmor) the same
 checks and a root-image-to-new-image production upgrade were run by hand;
 agent commands in the container have no internet (no pasta in the image).
 

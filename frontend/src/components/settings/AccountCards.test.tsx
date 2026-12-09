@@ -184,6 +184,11 @@ describe("Forgejo card", () => {
     expect(forgejoCard("scope", connection({ provider_login: "nat", read_consent_active: true }), true, null, false).action).toBeUndefined();
   });
 
+  it("points Verify account at the session job once reading is already allowed", () => {
+    expect(forgejoCard("scope", connection({ read_consent_active: true }), true, null, false))
+      .toMatchObject({ status: "Set up, account not verified.", reveal: "forgejo-prepare-session" });
+  });
+
   it("sends a revoked connection back to setup, not to an OK the backend would refuse", () => {
     expect(forgejoCard("scope", connection({ provider_login: "nat", state: "revoked" }), true, null, false))
       .toMatchObject({ tone: "off", action: "Set up", reveal: "forgejo-vault-key" });
@@ -202,7 +207,8 @@ describe("Moltbook card", () => {
     ["key", connection({}), null, true, "A request isn't confirmed yet."],
     ["key", connection({ mode: "disabled", account_name: "seraph-bot" }), null, false, "Off."],
     ["key", connection({ mode: "pending_claim", account_name: "seraph-bot" }), null, false, "Set up as seraph-bot, but the account isn't claimed yet."],
-    ["key", connection({ mode: "pending_claim" }), null, false, "Set up. The account isn't claimed yet."],
+    // Every import starts as pending_claim with no account name: the claim isn't known until a check.
+    ["key", connection({ mode: "pending_claim" }), null, false, "Set up. Account not checked yet."],
   ])("%#: picks the first state that applies", (key, value, error, unconfirmed, status) => {
     expect(moltbookCard(key as string | null, value as never, error as string | null, unconfirmed as boolean).status).toBe(status);
   });
@@ -263,6 +269,29 @@ describe("Desktop card", () => {
       render(<DaemonStatus />);
       expect(await screen.findByText("Desktop link is live.")).toBeInTheDocument();
       // The panel's existing poll runs again; advance the fake clock to it instead of waiting.
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      expect(await screen.findByText("Seraph can't refresh this right now. This is the last state it saw.")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says how to turn it on, not how to fix it, when it is off on purpose", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(continuity({ daemon_state: "disabled", recovery_hint: "Set DAEMON_ENABLED=true." }))));
+    render(<DaemonStatus />);
+    expect(await screen.findByText("How to turn it on is under Details.")).toBeInTheDocument();
+  });
+
+  it("lets a failed later read win over an earlier test result", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      vi.stubGlobal("fetch", vi.fn()
+        .mockResolvedValueOnce(continuity({ connected: true }))
+        .mockResolvedValue(new Response("{}", { status: 503 })));
+      render(<DaemonStatus />);
+      expect(await screen.findByText("Desktop link is live.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Send test notification" }));
+      expect(await screen.findByText("The test notification failed.")).toBeInTheDocument();
       await act(async () => { vi.advanceTimersByTime(10_000); });
       expect(await screen.findByText("Seraph can't refresh this right now. This is the last state it saw.")).toBeInTheDocument();
     } finally {
@@ -331,6 +360,40 @@ describe("Cards rendered with their panels", () => {
     }));
     const view = render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
     await revealsOnto(view, "Off (optional).", "Set up", () => screen.getByLabelText("Forgejo credential Vault key"));
+  });
+
+  it("Forgejo: Try again re-runs the whole first load, so the card and pickers recover", async () => {
+    let keysOk = false;
+    const table = routes({
+      "/api/capabilities/forgejo/connection": { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null, provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true },
+      "/api/goals/tree": [],
+    });
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/vault/keys")
+      ? Promise.resolve(keysOk ? new Response(JSON.stringify([{ key: "forgejo-token" }]), { status: 200 }) : new Response("{}", { status: 503 }))
+      : table(input, init)));
+    render(<ForgejoTitlePanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(await screen.findByText("Seraph can't read Forgejo's status.")).toBeInTheDocument();
+    keysOk = true;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Off (optional).")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "forgejo-token" })).toBeInTheDocument();
+  });
+
+  it("Moltbook: Try again re-runs the whole first load, so the pickers fill", async () => {
+    let goalsOk = false;
+    const table = routes({
+      "/api/capabilities/moltbook/connection": { configured: false, mode: "off", credential_is_consent: false, no_learning: true },
+      "/api/vault/keys": [{ key: "moltbook-token" }],
+    });
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => String(input).endsWith("/api/goals/tree")
+      ? Promise.resolve(goalsOk ? new Response("[]", { status: 200 }) : new Response("{}", { status: 503 }))
+      : table(input, init)));
+    render(<MoltbookConnectionPanel ownerPrincipalId="p" ownerSessionId="s" />);
+    expect(await screen.findByText("Seraph can't read Moltbook's status.")).toBeInTheDocument();
+    goalsOk = true;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Off (optional).")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "moltbook-token" })).toBeInTheDocument();
   });
 
   it("Moltbook: Set up opens Details on the credential picker", async () => {

@@ -28,6 +28,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   const [output, setOutput] = useState("");
   const [pending, setPending] = useState<MoltbookPending | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const storageKey = ownerPrincipalId && ownerSessionId ? moltbookStorageKey(ownerPrincipalId, ownerSessionId) : null;
   const selectedGoal = goals.find(value => value.id === goalId);
@@ -61,7 +62,7 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
     }).catch(failure => { if (current === generation.current) setError(String(failure)); })
       .finally(() => window.clearTimeout(timer));
     return () => { ++generation.current; abort.abort(); window.clearTimeout(timer); };
-  }, [storageKey]);
+  }, [storageKey, reload]);
 
   async function act(request?: MoltbookPending) {
     if (!storageKey || busy) return;
@@ -157,7 +158,8 @@ export function MoltbookConnectionPanel({ ownerPrincipalId, ownerSessionId }: {
   }
   const card = moltbookCard(storageKey, connection, error, !!pending && !busy);
   const cardAction = card.kind === "unreadable"
-    ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => void refresh()}>Try again</button>
+    // Re-run the whole first load: keys and Goals failing also leave the card unreadable.
+    ? <button type="button" className={settingsActionClass} disabled={busy} onClick={() => setReload((count) => count + 1)}>Try again</button>
     : details.open || !card.action ? null
       : <button type="button" className={settingsActionClass} onClick={() => details.reveal(card.kind === "unconfirmed" ? "moltbook-retry" : "moltbook-vault-key")}>{card.action}</button>;
 
@@ -224,7 +226,8 @@ export function moltbookCard(storageKey: string | null, connection: MoltbookConn
   if (!connection.configured) return { kind: "off", status: "Off (optional).", tone: "off", action: "Set up" };
   // The backend keeps the account name after a disable, so mode decides.
   if (connection.mode === "disabled") return { kind: "off", status: "Off.", tone: "off", detail: "Moltbook was turned off. Set it up again to use it.", action: "Set up" };
-  if (connection.mode === "pending_claim") return { kind: "set-up", status: connection.account_name ? `Set up as ${connection.account_name}, but the account isn't claimed yet.` : "Set up. The account isn't claimed yet.", tone: "warn", detail: "Posting waits until the account is claimed on Moltbook." };
+  // Every import starts as pending_claim with no account name; only a check reads the real claim.
+  if (connection.mode === "pending_claim" && connection.account_name) return { kind: "set-up", status: `Set up as ${connection.account_name}, but the account isn't claimed yet.`, tone: "warn", detail: "Posting waits until the account is claimed on Moltbook." };
   return {
     kind: "set-up",
     status: connection.account_name ? `Set up as ${connection.account_name}.` : "Set up. Account not checked yet.",

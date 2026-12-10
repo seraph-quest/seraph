@@ -163,7 +163,7 @@ export function ModelRoutesPanel({ settings, modelFabric, modelFabricRuntime, mo
                     }`}
                   >
                     {settings.local_runtime.active === false
-                      ? "disabled · OpenRouter-only"
+                      ? "not used · models are set in Settings → Model"
                       : settings.local_runtime.profile_proof.status.replace(/_/g, " ")}
                   </div>
                 </div>

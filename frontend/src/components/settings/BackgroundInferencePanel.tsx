@@ -238,7 +238,7 @@ export function BackgroundInferencePanel() {
         <div className="text-retro-text/60">{status ? `up to ~${Math.round(enabledCalls)} scheduled calls/day enabled${eventDriven ? " plus per-item jobs" : ""}` : "loading"}{stale ? " · stale retained" : ""}</div>
       </div>
       <div className="mb-1 text-retro-text/50">
-        Scheduled jobs that may call the OpenRouter text route once it is ready. Each call is billed.
+        Scheduled jobs that may call the models set in Settings → Model once they are ready. NEAR bills each call it answers; your own server does not.
         A switched-off job makes no model call and shows "skipped: disabled by operator". Estimates are upper bounds from the configured cadence.
       </div>
       {status && !status.scheduler_enabled && <div className="mb-1 text-retro-text/60">Scheduler is off for this deployment; no background job runs.</div>}

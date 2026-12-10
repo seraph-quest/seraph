@@ -348,7 +348,11 @@ export function OutcomeCockpitPanel({
     && !RECOVERY_LOCKED_STATES.includes(work.state)
   ) || !work || !recoveryAuthorized || recoveryApprovalLocked;
   const workLoading = workLoadState === "loading";
-  const workNeedsLoad = !work && ["partial_metadata", "stale", "degraded"].includes(workLoadState);
+  // Nothing loaded for this conversation yet ("partial_metadata") still offers the
+  // load, even when a workspace-wide run is shown as a fallback: after a session
+  // switch that run usually belongs to another conversation.
+  const workNeedsLoad = ["partial_metadata", "stale", "degraded"].includes(workLoadState)
+    && (!work || workLoadState === "partial_metadata");
   const githubState = githubFollowthrough?.state ?? "empty";
   const githubConnectionIsReady = githubFollowthrough?.connectionReady ?? githubConnectionReady;
   const githubLocked = actionLocked(githubState, !githubConnectionLoaded || githubConnectionIsReady);

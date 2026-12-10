@@ -2882,11 +2882,16 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
           )}
         </section>
 
-        <section className="cockpit-operator-section" aria-label="Active triage">
+        <section className="cockpit-operator-section" aria-label="Active triage" data-workflow-runs-region="">
           <div className="cockpit-operator-row">
             <span className="cockpit-key">active triage</span>
             <span className="cockpit-operator-link">{operatorTriageEntries.length} requiring action</span>
           </div>
+          {renderDeepLoadState("workflows") === "loading" && (
+            <div className="cockpit-operator-row" role="status" tabIndex={-1} data-workflow-runs-loading="">
+              <span className="cockpit-operator-note">Loading workflow runs…</span>
+            </div>
+          )}
           {operatorTriageEntries.map((entry) => {
             const triageWorkflow = entry.workflow ?? null;
             const latestBranch = triageWorkflow ? workflowLatestBranchRun(triageWorkflow) : null;

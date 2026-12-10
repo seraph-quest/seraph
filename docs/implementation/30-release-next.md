@@ -206,11 +206,6 @@ rest of its changes.
   Permissions, Seraph's presence, the desktop shell with Telegram capture and
   the selected item are now closed folds below the list. Nothing they do has
   changed.
-- **Workflow runs stay with their conversation** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
-  Switching to another conversation clears the workflow runs loaded for the
-  previous one, and **load workflow runs** loads the new conversation's runs.
-  A load still running when you switch, or one overtaken by a newer load, no
-  longer replaces what's shown.
 
 - **Work opens on the board, with one New task menu**
   ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). The eleven
@@ -223,6 +218,16 @@ rest of its changes.
   start, comes from Seraph. The menu works from the keyboard.
 
 ### Fixes
+
+- **Workflow runs no longer show another conversation's runs**
+  ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). When you
+  switch conversations, including by acting on a workflow from triage, the
+  Workflow timeline and triage drop the previous conversation's runs and, if
+  you had loaded workflow runs, load the new conversation's runs straight away,
+  showing "Loading workflow runs…" in place meanwhile. A load still running when
+  you switch, or one overtaken by a newer load, no longer replaces what's
+  shown. Guardian state offers **Load current work** whenever nothing is loaded
+  for the current conversation.
 
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
   you open the card** ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).

@@ -425,4 +425,19 @@ describe("OutcomeCockpitPanel", () => {
     }
   });
 
+  it("offers Load current work when nothing is loaded for this conversation, even beside a fallback run", () => {
+    const onLoadWork = vi.fn();
+    const { rerender } = renderFixture({}, { onLoadWork, onInspectWork: vi.fn(), workLoadState: "partial_metadata" });
+
+    // A workspace-wide run is shown, but this conversation's runs are not loaded yet.
+    expect(screen.getByRole("button", { name: "Inspect work" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load current work" }));
+    expect(onLoadWork).toHaveBeenCalledOnce();
+
+    // Once loaded (or stale/degraded with work shown), the load action stays hidden as before.
+    for (const workLoadState of ["active", "stale", "degraded"] as const) {
+      rerender(<OutcomeCockpitPanel {...fixtureModel({})} onLoadWork={onLoadWork} workLoadState={workLoadState} />);
+      expect(screen.queryByRole("button", { name: "Load current work" })).not.toBeInTheDocument();
+    }
+  });
 });

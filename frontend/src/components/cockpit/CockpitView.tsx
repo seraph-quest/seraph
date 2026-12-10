@@ -5841,22 +5841,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // it lands; a load that finishes after a session switch, or after a newer load
   // started, is dropped (#1368). A dropped load releases its loading state, unless
   // a newer load owns it, so the operator can load the current session's runs.
-  //
-  // The session-scoped runs (`workflowRuns`, fetched with `session_id`) belong to the
-  // session they were loaded for, so a session switch clears them and returns the
-  // loader to idle: the operator loads the new session's runs rather than seeing the
-  // old session's runs under a "not loaded" loader. The lineage runs are fetched
-  // without a session filter, so they stay. This runs in the layout phase, before
-  // paint, so the old session's runs are never shown for the new session.
   const latestSessionIdRef = useRef(sessionId);
-  useLayoutEffect(() => {
-    if (latestSessionIdRef.current === sessionId) return;
-    latestSessionIdRef.current = sessionId;
-    setWorkflowRuns((current) => (current.length === 0 ? current : []));
-    setDeepPaneLoadState((current) => (
-      current.workflows === "idle" ? current : { ...current, workflows: "idle" }
-    ));
-  }, [sessionId]);
   const workflowRunsLoadGenerationRef = useRef(0);
   const loadWorkflowRuns = useCallback(async (isCurrent?: () => boolean) => {
     const startedSessionId = sessionId;
@@ -5902,6 +5887,42 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     markDeepPaneLoaded("workflows", ok);
     return [...lineageRuns, ...primaryRuns];
   }, [fetchCockpitBatch, fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
+
+  // The session-scoped runs (`workflowRuns`, fetched with `session_id`) belong to the
+  // session they were loaded for. On a session switch they are cleared before paint,
+  // so the old session's runs are never shown for the new one. If the operator had
+  // asked for workflow runs (the loader is not idle), the new session's runs load
+  // straight away: opening a workflow's thread from triage switches the session, and
+  // the operator should keep seeing current runs rather than an empty list. The
+  // lineage runs are fetched without a session filter, so they stay until that load
+  // replaces them. Loads still in flight for the old session are dropped by the
+  // session and generation guards above.
+  //
+  // Focus: draft actions move focus to the composer, which never unmounts. If focus
+  // sat on a workflow row (e.g. "open thread") that the clear removes, it moves to the
+  // loading row in that same area instead of falling to the page.
+  const workflowLoadRequested = deepPaneLoadState.workflows !== "idle";
+  const hasWorkflowRuns = workflowRuns.length > 0;
+  const workflowRunsFocusRegionRef = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    if (latestSessionIdRef.current === sessionId) return;
+    latestSessionIdRef.current = sessionId;
+    if (hasWorkflowRuns) {
+      // Only a clear that removes rows can drop focus; remember where it was.
+      workflowRunsFocusRegionRef.current = document.activeElement?.closest("[data-workflow-runs-region]") ?? null;
+      setWorkflowRuns([]);
+    }
+    if (workflowLoadRequested) void loadWorkflowRuns();
+  }, [hasWorkflowRuns, loadWorkflowRuns, sessionId, workflowLoadRequested]);
+  useLayoutEffect(() => {
+    const region = workflowRunsFocusRegionRef.current;
+    if (!region) return;
+    workflowRunsFocusRegionRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const loadingRow = region.querySelector<HTMLElement>("[data-workflow-runs-loading]");
+    loadingRow?.focus();
+  }, [workflowRuns]);
 
   const loadGuardianMemory = useCallback(async () => {
     updateDeepPaneState("guardian_memory", "loading");

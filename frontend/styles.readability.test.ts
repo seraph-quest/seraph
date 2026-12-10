@@ -202,3 +202,70 @@ describe("narrow dock (#1368 review)", () => {
     }
   });
 });
+
+describe("component kit stylesheet (#1368 slice 5)", () => {
+  const kit = sheet("components/ui/ui.css");
+  const kitRules = rules(kit);
+
+  it("names no colour of its own", () => {
+    const offenders = kitRules.flatMap(({ selector, body }) =>
+      /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i.test(body) ? [selector] : []);
+    expect(offenders).toEqual([]);
+  });
+
+  it("uses only cockpit tokens that both the dark and the light theme define", () => {
+    const blocks = rules(sheet("index.css"));
+    const dark = blocks.filter(({ selector }) => /(^|,)\s*\.cockpit-modal-shell\s*($|,)/.test(selector) && !selector.includes("data-theme")).map(({ body }) => body).join("\n");
+    const light = blocks.filter(({ selector }) => /:root\[data-theme="light"\]\s+\.cockpit-modal-shell\s*($|,)/.test(selector)).map(({ body }) => body).join("\n");
+    const used = [...new Set([...kit.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1]).filter((name) => name.startsWith("--cockpit-")))];
+    expect(used.length).toBeGreaterThan(0);
+    for (const name of used) {
+      expect({ name, dark: new RegExp(`${name}:`).test(dark), light: new RegExp(`${name}:`).test(light) }).toEqual({ name, dark: true, light: true });
+    }
+  });
+
+  it("takes every other variable from the design tokens", () => {
+    const used = [...new Set([...kit.matchAll(/var\((--[\w-]+)/g)].map((match) => match[1]).filter((name) => !name.startsWith("--cockpit-")))];
+    for (const name of used) expect({ name, defined: new RegExp(`${name}:`).test(tokens) }).toEqual({ name, defined: true });
+  });
+
+  // Split a selector list at its top-level commas only: the commas inside
+  // :is(input, select, textarea) belong to one selector.
+  const topLevelSelectors = (list: string): string[] => {
+    const parts: string[] = [];
+    let depth = 0;
+    let current = "";
+    for (const char of list) {
+      if (char === "(") depth += 1;
+      if (char === ")") depth -= 1;
+      if (char === "," && depth === 0) {
+        parts.push(current.trim());
+        current = "";
+      } else {
+        current += char;
+      }
+    }
+    parts.push(current.trim());
+    return parts.filter(Boolean);
+  };
+
+  it("splits selector lists only at top-level commas", () => {
+    expect(topLevelSelectors(".a :is(input, select):where(:not(.b)),\n.c d")).toEqual([
+      ".a :is(input, select):where(:not(.b))",
+      ".c d",
+    ]);
+  });
+
+  it("keeps Settings and Goals scope sizes off kit controls", () => {
+    const css = sheet("index.css");
+    for (const scope of [".cockpit-settings-scope", ".cockpit-goals-scope"]) {
+      const sized = rules(css).filter(({ selector, body }) => selector.includes(scope) && /min-height/.test(body) && /\b(button|input|select|textarea)\b/.test(selector));
+      expect(sized.length).toBeGreaterThan(0);
+      for (const { selector } of sized) {
+        for (const part of topLevelSelectors(selector).filter((entry) => entry.startsWith(scope))) {
+          expect({ part, skipsKit: /:where\(:not\(\.ui-(button|control)\)\)/.test(part) }).toEqual({ part, skipsKit: true });
+        }
+      }
+    }
+  });
+});

@@ -1,25 +1,21 @@
 import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode, Ref, RefObject } from "react";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
+import { Button, buttonClassName, Card, Fold, ToneDot } from "../ui";
 
 /**
  * Shared Settings layout pieces (#1280 PR 3): a one-line status row and a
  * closed fold. Every panel that adopts the new pattern draws from these.
+ * Since #1368 slice 5 they are drawn by the component kit (components/ui);
+ * their names, props and DOM hooks are unchanged.
  */
 
 export type SettingsTone = "good" | "warn" | "bad" | "off";
 
-const DOT: Record<SettingsTone, string> = {
-  good: "bg-green-400",
-  warn: "bg-yellow-400",
-  bad: "bg-red-400",
-  // A hollow ring in the text colour, so "off" stays visible in the light theme too.
-  off: "border border-current opacity-60",
-};
-
-export const settingsActionClass =
-  "border border-retro-highlight px-3 py-1 text-[10px] uppercase tracking-wider text-retro-highlight disabled:border-retro-text/20 disabled:text-retro-text/30";
-export const settingsLinkClass = "text-[10px] underline text-retro-text/70 hover:text-retro-text disabled:opacity-40";
+/** A card's one action, for panels that draw their own <button>: the kit's compact secondary button. */
+export const settingsActionClass = buttonClassName({ variant: "secondary", size: "compact" });
+/** A lesser action beside it: the kit's compact quiet button. */
+export const settingsLinkClass = buttonClassName({ variant: "quiet", size: "compact" });
 
 /** One row: a name, a plain status, at most one action, and optional content below. */
 export function SettingsRow({
@@ -34,20 +30,20 @@ export function SettingsRow({
   children?: ReactNode;
 }) {
   return (
-    <section aria-label={label} className="flex flex-col gap-2 border border-retro-text/15 px-3 py-2">
+    <Card as="section" compact aria-label={label}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2">
-          <span aria-hidden="true" data-tone={tone} className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
+          <ToneDot tone={tone} className="mt-1.5" />
           <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="text-[10px] uppercase tracking-wider text-retro-text/60">{label}</div>
-            <div role="status" className="text-[11px] text-retro-text" data-testid={statusTestId}>{status}</div>
-            {detail && (typeof detail === "string" ? <p className="text-[10px] text-retro-text/70">{detail}</p> : detail)}
+            <div className="ui-label">{label}</div>
+            <div role="status" data-testid={statusTestId}>{status}</div>
+            {detail && (typeof detail === "string" ? <p className="ui-muted m-0">{detail}</p> : detail)}
           </div>
         </div>
         {action && <div className="flex-shrink-0">{action}</div>}
       </div>
       {children}
-    </section>
+    </Card>
   );
 }
 
@@ -67,24 +63,13 @@ export function SettingsFold({
 }) {
   const elementId = settingsAnchorId(anchor);
   const [open, setOpen] = useState(() => openAnchor === elementId);
-  const [opened, setOpened] = useState(open);
   useEffect(() => {
-    if (openAnchor === elementId) { setOpen(true); setOpened(true); }
+    if (openAnchor === elementId) setOpen(true);
   }, [openAnchor, elementId]);
   return (
-    <details id={elementId} data-settings-anchor={anchor} open={open} className="border border-retro-text/10 px-2 py-1">
-      <summary
-        className="cursor-pointer text-[10px] uppercase tracking-wider text-retro-text/70"
-        onClick={(event) => {
-          event.preventDefault();
-          setOpen((current) => !current);
-          setOpened(true);
-        }}
-      >
-        {title}
-      </summary>
-      {opened && <div className="mt-2 flex flex-col gap-2">{children}</div>}
-    </details>
+    <Fold id={elementId} data-settings-anchor={anchor} open={open} onOpenChange={setOpen} lazy framed summary={title}>
+      {children}
+    </Fold>
   );
 }
 
@@ -106,26 +91,9 @@ export function SettingsDetails({ open, onToggle, label, summary = "Details", su
   children: ReactNode;
 }) {
   return (
-    <details
-      open={open}
-      data-testid={testId}
-      className="text-[10px]"
-      // The browser can open it on its own (find in page); keep the state in step.
-      onToggle={(event) => { if (event.currentTarget.open !== open) onToggle(event.currentTarget.open); }}
-    >
-      <summary
-        ref={summaryRef}
-        className="cursor-pointer text-retro-text/70"
-        aria-label={label}
-        onClick={(event) => {
-          event.preventDefault();
-          onToggle(!open);
-        }}
-      >
-        {summary}
-      </summary>
-      <div className="mt-2 flex flex-col gap-3">{children}</div>
-    </details>
+    <Fold open={open} onOpenChange={onToggle} summary={summary} summaryLabel={label} summaryRef={summaryRef} data-testid={testId} bodyClassName="gap-3">
+      {children}
+    </Fold>
   );
 }
 
@@ -268,14 +236,14 @@ export function cardButton(
 ): ReactNode {
   if (!card.action) return null;
   if (card.retry) {
-    return <button type="button" className={settingsActionClass} disabled={options.disabled} onClick={onRetry}>{card.action}</button>;
+    return <Button size="compact" disabled={options.disabled} onClick={onRetry}>{card.action}</Button>;
   }
   if (details.open) return null;
   const reveal = () => {
     options.beforeReveal?.();
     details.reveal(card.reveal);
   };
-  return <button type="button" className={settingsActionClass} disabled={options.disabled} onClick={reveal}>{card.action}</button>;
+  return <Button size="compact" disabled={options.disabled} onClick={reveal}>{card.action}</Button>;
 }
 
 /**
@@ -291,7 +259,7 @@ export function SettingsGroup({ anchor, title, children }: { anchor: string; tit
     <SettingsDeepLinkContext.Provider value={deepLink}>
     <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4 empty:hidden">
       {title && (
-        <div className="px-1 text-[10px] uppercase tracking-wider text-retro-border font-bold">{title}</div>
+        <div className="ui-label px-1">{title}</div>
       )}
       {children}
     </section>

@@ -7991,8 +7991,8 @@ Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 
 The cockpit reads in one type system. This is **Partial**: it is a stylesheet
 change checked by a stylesheet test and in the offline fixture preview, not in a
-live managed cockpit, and the component kit that replaces the floor is not
-built.
+live managed cockpit. The component kit below replaces the floor in Settings,
+Home and the conversation dock; other sections still rely on the floor.
 
 - **Fonts.** `frontend/src/styles/tokens.css` names two stacks: the operating
   system's UI sans (`--font-ui`, Inter when the machine has it) and its
@@ -8021,6 +8021,52 @@ built.
 `frontend/styles.readability.test.ts` fails if a stylesheet sets a size under
 the floor, names a font outside the tokens, loads a remote font or stylesheet,
 or restores global pixel rendering.
+
+### Cockpit component kit (#1368)
+
+Settings, Home and the conversation dock draw their controls from one small
+kit in `frontend/src/components/ui/`, so each kind of control looks the same
+in all three. This is **Partial**: component tests cover every piece and its
+states, and a stylesheet test checks its colours; it was not checked in a live
+managed cockpit, and Inbox, Work, Goals, Library, Connections and Reports have
+not moved onto it yet.
+
+| Piece | What it draws |
+| --- | --- |
+| `Button` | One button in four variants: **primary** (the one main action, such as **Send** or **Get your first result** on an empty Home), **secondary** (every other action), **quiet** (a lesser action beside a stronger one, and icon-only buttons such as collapse and dismiss) and **danger**. A default and a compact size; disabled buttons are dimmed and do not act. It never submits a form unless it is the form's submit button. `buttonClassName` gives the same look to a button another component draws. |
+| `Field` with `Input`, `Select`, `Textarea` | A real `<label>` tied to its control, optional help text and error text. The control reads the help and error as its description and is marked invalid when there is an error. The label can be kept for screen readers only. |
+| `Pill`, `ToneDot` | A status word in a tinted pill, and the small coloured dot: good, info (working), warn (needs you), bad (blocked) or off. The word always carries the state; the dot is decorative. |
+| `Card` | A framed block with an optional heading and actions. |
+| `Fold` | A closed disclosure on `<details>`/`<summary>`, open or closed by its owner or by itself; content can mount on first open. |
+| `EmptyState` | A heading, what will appear, one action and an optional quiet line. |
+| `LoadState` | Loading, empty, error (with **Try again** when the owner can read again) and ready. It draws the state it is given and never waits on a timer. |
+
+- **Look.** Sans text from the type tokens, nothing under 12 px, square
+  hairline frames, and a visible 2 px focus ring. Colours come only from the
+  cockpit's own tokens, which the dark and light themes both define;
+  `frontend/src/components/ui/ui.css` names no colour of its own. The
+  Settings and Goals size overrides no longer reach kit controls.
+- **Settings.** The shared pieces in
+  `frontend/src/components/settings/settingsLayout.tsx` (`SettingsRow`,
+  `AccountCard`, `SettingsDetails`, `SettingsFold`, `SettingsGroup`,
+  `cardButton`, `settingsActionClass`, `settingsLinkClass`) are drawn by the
+  kit with the same names, props, labels and test ids. Each card's one button
+  is a compact secondary button; lesser actions are compact quiet buttons;
+  the status dot uses the theme's colours instead of fixed green, yellow and
+  red.
+- **Home.** Refresh, the paging and onward buttons, and the shortcuts shown
+  when Home could not load are kit buttons; each section is a kit card; the
+  calm first-run state is a kit empty state whose one action is **Get your
+  first result**; a failed or partial read is a kit error line; row details
+  and **About this snapshot** are kit folds. Continuation rows stay list rows.
+- **Conversation dock.** **New thread**, collapse, the **Chat** tab, starter
+  messages, **Review approval** and **Open Settings** in messages, the
+  onboarding **Skip onboarding** and dismiss buttons and **Send** are kit
+  buttons; the thread picker and the composer are kit fields (the composer
+  keeps its "Enter to send · Shift+Enter for a new line" help as its
+  description); the activity dots are kit tone dots.
+- **Removed.** The unused `PixelBorder` component and its `.pixel-border`
+  style.
 
 ### Cockpit navigation and canonical inspector
 

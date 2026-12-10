@@ -174,6 +174,15 @@ rest of its changes.
   If your server is down, the request fails; nothing goes to NEAR, and there
   is no charge.
 
+- **Buttons, fields and folds look the same in Settings, Home and the
+  conversation** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  They are drawn from one small component kit: one main button per place,
+  plain secondary and quiet buttons for the rest, labelled fields with their
+  help text read aloud, and the same **Details** folds. Settings buttons are no
+  longer small uppercase outlines, status dots follow the light and dark
+  themes, and the composer's help line is now its description for screen
+  readers. Nothing a button does has changed.
+
 ### Fixes
 
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
@@ -192,7 +201,11 @@ rest of its changes.
 
 ### Internal
 
-None yet.
+- **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
+  `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,
+  `Textarea`), `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with
+  unit tests for each. The Settings layout helpers keep their names and props.
+  The unused `PixelBorder` component is deleted.
 
 ### Decisions
 

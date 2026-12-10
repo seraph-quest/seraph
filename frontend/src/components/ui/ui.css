@@ -1,0 +1,378 @@
+/* Component kit (#1368 slice 5). Every button, field, pill, card, fold,
+ * empty state and load state in the surfaces that use the kit is drawn here,
+ * one way.
+ *
+ * Rules:
+ * - Colours come only from the cockpit's own tokens (--cockpit-*), which the
+ *   dark and the light theme both define. No colour literal lives in this file
+ *   (styles.readability.test.ts checks both).
+ * - Type and sizes come from styles/tokens.css. Sans for everything read; the
+ *   kit never sets a monospace face. Nothing is smaller than --text-xs.
+ * - Selectors are one class deep, so a surface can still place a kit piece
+ *   with a layout class of its own. The Settings and Goals scope overrides in
+ *   index.css skip kit controls (:where(:not(.ui-button)) and friends), so a
+ *   kit control looks the same inside and outside those scopes.
+ * - Load order: components import this file, and main.tsx imports index.css
+ *   (Tailwind base, components, utilities) after App, so this sheet comes
+ *   before Tailwind in the bundle. A Tailwind utility of equal specificity
+ *   (gap-3, mt-1.5, px-1 passed as className or bodyClassName) therefore wins
+ *   over the kit's one-class rules, which is how surfaces place kit pieces.
+ */
+
+/* ── Button ─────────────────────────────────────────────── */
+.ui-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--control-h);
+  padding: 4px var(--space-3);
+  border: 1px solid var(--cockpit-border);
+  border-radius: 0;
+  background: var(--cockpit-action-bg);
+  color: var(--cockpit-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-tight);
+  letter-spacing: normal;
+  text-align: center;
+  text-transform: none;
+  text-decoration: none;
+  /* Long labels wrap inside the button instead of overflowing its container. */
+  max-width: 100%;
+  overflow-wrap: break-word;
+  cursor: pointer;
+}
+
+.ui-button:hover:not(:disabled) {
+  border-color: var(--cockpit-state-selected-border);
+  background: var(--cockpit-state-selected-fill);
+}
+
+.ui-button:focus-visible {
+  outline: 2px solid var(--cockpit-accent);
+  outline-offset: 2px;
+}
+
+.ui-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ui-button--primary {
+  border-color: var(--cockpit-accent);
+  background: var(--cockpit-accent);
+  color: var(--cockpit-send-text);
+  font-weight: 600;
+}
+
+.ui-button--primary:hover:not(:disabled) {
+  border-color: var(--cockpit-accent-strong);
+  background: var(--cockpit-accent-strong);
+}
+
+.ui-button--quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--cockpit-muted);
+}
+
+.ui-button--quiet:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--cockpit-soft-button-hover-bg);
+  color: var(--cockpit-text);
+}
+
+.ui-button--danger {
+  border-color: var(--cockpit-state-danger-border);
+  background: var(--cockpit-state-danger-fill);
+  color: var(--cockpit-danger);
+}
+
+.ui-button--danger:hover:not(:disabled) {
+  border-color: var(--cockpit-danger);
+  background: var(--cockpit-state-danger-fill);
+}
+
+.ui-button--compact {
+  min-height: var(--control-h-sm);
+  padding: 2px var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.ui-button--icon {
+  min-width: var(--control-h);
+  padding: 0;
+  white-space: nowrap;
+}
+
+.ui-button--compact.ui-button--icon {
+  min-width: var(--control-h-sm);
+}
+
+/* ── Field ──────────────────────────────────────────────── */
+.ui-field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ui-field-label {
+  color: var(--cockpit-text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: var(--leading-tight);
+}
+
+.ui-field-help,
+.ui-field-error {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+}
+
+.ui-field-help {
+  color: var(--cockpit-muted);
+}
+
+.ui-field-error {
+  color: var(--cockpit-danger);
+}
+
+.ui-control {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: 6px 10px;
+  border: 1px solid var(--cockpit-border);
+  border-radius: 0;
+  background: var(--cockpit-input-bg);
+  color: var(--cockpit-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-md);
+  line-height: var(--leading);
+}
+
+.ui-control::placeholder {
+  color: var(--cockpit-muted);
+}
+
+.ui-control:focus-visible {
+  border-color: var(--cockpit-state-selected-border);
+  outline: 2px solid var(--cockpit-accent);
+  outline-offset: 1px;
+}
+
+.ui-control:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ui-control[aria-invalid="true"] {
+  border-color: var(--cockpit-danger);
+}
+
+.ui-control--textarea {
+  min-height: 96px;
+  resize: vertical;
+}
+
+/* ── Pill and tone dot ──────────────────────────────────── */
+.ui-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 1px var(--space-2);
+  border: 1px solid var(--cockpit-border);
+  border-radius: 999px;
+  background: var(--cockpit-soft-button-bg);
+  color: var(--cockpit-text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+
+.ui-pill--good { border-color: var(--cockpit-state-success-border); background: var(--cockpit-state-success-fill); }
+.ui-pill--info { border-color: var(--cockpit-state-selected-border); background: var(--cockpit-state-selected-fill); }
+.ui-pill--warn { border-color: var(--cockpit-state-warning-border); background: var(--cockpit-state-warning-fill); }
+.ui-pill--bad { border-color: var(--cockpit-state-danger-border); background: var(--cockpit-state-danger-fill); }
+.ui-pill--off { color: var(--cockpit-muted); }
+
+.ui-dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.ui-dot--good { background: var(--cockpit-accent-strong); }
+.ui-dot--info { background: var(--cockpit-accent); }
+.ui-dot--warn { background: var(--cockpit-warning); }
+.ui-dot--bad { background: var(--cockpit-danger); }
+/* A hollow ring in the text colour, so "off" stays visible in the light theme too. */
+.ui-dot--off { border: 1px solid currentColor; opacity: 0.6; }
+
+/* ── Card ───────────────────────────────────────────────── */
+.ui-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--cockpit-border);
+  background: var(--cockpit-soft-button-bg);
+  color: var(--cockpit-text);
+}
+
+.ui-card--compact {
+  padding: var(--space-2) var(--space-3);
+}
+
+.ui-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ui-card-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+.ui-card-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* ── Fold ───────────────────────────────────────────────── */
+.ui-fold {
+  min-width: 0;
+}
+
+.ui-fold--framed {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--cockpit-border);
+}
+
+.ui-fold-summary {
+  width: fit-content;
+  padding: 2px 0;
+  color: var(--cockpit-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: var(--leading-tight);
+  cursor: pointer;
+}
+
+.ui-fold-summary:hover {
+  color: var(--cockpit-text);
+}
+
+.ui-fold-summary:focus-visible {
+  outline: 2px solid var(--cockpit-accent);
+  outline-offset: 2px;
+}
+
+.ui-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+/* ── Empty and load states ──────────────────────────────── */
+.ui-empty {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-6);
+  border: 1px solid var(--cockpit-border);
+  background: var(--cockpit-soft-button-bg);
+  color: var(--cockpit-text);
+}
+
+.ui-empty-title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+.ui-empty-body {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--cockpit-muted);
+  font-size: var(--text-sm);
+}
+
+.ui-empty-body p,
+.ui-empty-hint {
+  margin: 0;
+}
+
+.ui-empty-hint {
+  color: var(--cockpit-muted);
+  font-size: var(--text-sm);
+}
+
+.ui-load {
+  margin: 0;
+  color: var(--cockpit-muted);
+  font-size: var(--text-sm);
+}
+
+.ui-load--error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--cockpit-warning);
+  background: var(--cockpit-state-warning-fill);
+  color: var(--cockpit-text);
+}
+
+.ui-load-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+
+/* ── Text roles shared by kit pieces ────────────────────── */
+.ui-label {
+  color: var(--cockpit-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: var(--leading-tight);
+}
+
+.ui-muted {
+  color: var(--cockpit-muted);
+  font-size: var(--text-sm);
+}
+
+.ui-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

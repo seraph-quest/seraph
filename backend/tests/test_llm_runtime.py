@@ -1595,6 +1595,7 @@ def _watch_completion_worker():
 # the timeout; a file database gives each writer its own pooled connection.
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_completion_timeout_does_not_log_late_own_server_success(async_db):
+    # The stand-in owns the success gate, so this does not cover the real adapter's gate.
     import asyncio
     import threading
 
@@ -1634,6 +1635,7 @@ async def test_completion_timeout_does_not_log_late_own_server_success(async_db)
 async def test_completion_timeout_ignores_late_own_server_success_when_the_loop_stalls(async_db):
     """A server returning after the caller's deadline is late even if the
     caller's loop has not yet marked the timeout (a stalled loop)."""
+    # The stand-in owns the success gate, so this does not cover the real adapter's gate.
     import asyncio
     import threading
 
@@ -1673,6 +1675,7 @@ async def test_completion_timeout_ignores_late_own_server_success_when_the_loop_
 
 
 def test_agent_generate_skips_late_own_server_success_after_timeout(async_db):
+    # The stand-in owns the success gate, so this does not cover the real adapter's gate.
     import asyncio
     import threading
 
@@ -1755,3 +1758,18 @@ def test_governed_slot_contexts_never_consult_legacy_target_ordering(kind):
 
     assert result is response
     governed.assert_called_once()
+
+
+def test_leftover_local_first_intent_adds_no_capability_gap():
+    """ADR-040: an old "local_first" intent is ignored, not scored as a missing capability."""
+    from src.llm_runtime import _capability_gap_penalty, _capability_priority, _desired_capabilities
+
+    with patch("src.llm_runtime.provider_capabilities", return_value=("reasoning",)):
+        with_leftover = _capability_priority(model_id="m", profile=None,
+            desired_capabilities=_desired_capabilities(["local_first", "reasoning"]))
+        without = _capability_priority(model_id="m", profile=None,
+            desired_capabilities=_desired_capabilities(["reasoning"]))
+
+    assert _desired_capabilities(["local_first", "reasoning", "tool_use"]) == ["reasoning", "tool_use"]
+    assert with_leftover == without == (0,)
+    assert _capability_gap_penalty(with_leftover) == 0.0

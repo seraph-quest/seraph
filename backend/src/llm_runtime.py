@@ -2111,7 +2111,7 @@ def _order_targets_by_policy(
     ):
         return [target for _, target in annotated_targets]
 
-    desired_capabilities = list(intents)
+    desired_capabilities = _desired_capabilities(intents)
 
     def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, float, tuple[int, ...], float, float, int]:
         index, target = item
@@ -2145,6 +2145,15 @@ def _order_targets_by_policy(
         target
         for _, target in sorted(annotated_targets, key=_sort_key)
     ]
+
+
+# ADR-040: a leftover "local_first" intent from old settings is ignored; no
+# profile is local, so it must add no capability gap penalty.
+_RETIRED_POLICY_INTENTS = frozenset({"local_first"})
+
+
+def _desired_capabilities(intents: list[str]) -> list[str]:
+    return [intent for intent in intents if intent not in _RETIRED_POLICY_INTENTS]
 
 
 def _matched_policy_intents(
@@ -2417,7 +2426,7 @@ def _build_routing_decision_details(
         policy_intents=policy_intents,
         max_budget_class=max_budget_class,
     )
-    desired_capabilities = list(policy_intents)
+    desired_capabilities = _desired_capabilities(policy_intents)
     primary_unhealthy = not _is_target_healthy(
         model_id=primary_model,
         api_base=primary_api_base,
@@ -2471,7 +2480,7 @@ def _build_routing_decision_details(
                 target=target,
                 policy_intents=policy_intents,
                 score_weights=policy_scores,
-                    desired_capabilities=desired_capabilities,
+                desired_capabilities=desired_capabilities,
                 any_compliant=compliant_targets_present,
                 healthy=healthy,
                 live_feedback=live_feedback,

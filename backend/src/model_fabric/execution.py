@@ -367,7 +367,7 @@ async def run_preflighted_adapter(
     hooks: RouteReceiptHooks,
     admission_priority: GpuPriority | None = None,
 ) -> object:
-    """Run a preflighted non-streaming adapter (for example VLM analyze-file)."""
+    """Run a preflighted non-streaming adapter."""
     from .retirement import provider_retirement_reason
     if decision.allowed and decision.selected is not None and (
             retired := provider_retirement_reason(decision.selected.profile.provider_kind)):

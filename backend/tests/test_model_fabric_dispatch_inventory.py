@@ -359,7 +359,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5195,
+        5204,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",

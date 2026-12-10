@@ -449,7 +449,7 @@ async def test_screenshot_vlm_adapter_preflights_and_requires_persisted_receipt(
 
 
 @pytest.mark.asyncio
-async def test_screenshot_vlm_rejects_legacy_file_adapter_before_proof_or_transport(monkeypatch):
+async def test_screenshot_vlm_rejects_non_chat_adapter_before_proof_or_transport(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 

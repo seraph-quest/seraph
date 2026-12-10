@@ -272,7 +272,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
       routable: true,
       non_routable_reasons: [],
     };
-    const vlmProfile = { ...profile, id: "local-vlm", model: "gemma-vlm", transport_adapter: "vlm_analyze_file" };
+    const vlmProfile = { ...profile, id: "local-vlm", model: "gemma-vlm", transport_adapter: "openai_compatible_chat" };
     const settingsPayload = {
       schema_version: "seraph.model-fabric.settings.v1",
       status: "ready",

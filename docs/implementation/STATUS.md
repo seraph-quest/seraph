@@ -2092,10 +2092,12 @@ complete once it merges. Its slices, in order:
   **Permissions**, with one plain line per option. The footer shows the real
   release version from `frontend/src/config/release.ts`, the tab bar text is
   12px, and the Settings window keeps one height on every tab, scrolling
-  inside and fitting short screens. Chat timeout and interrupted-stream
-  errors name where the model runs (NEAR or your own server, read from the
-  effective chat route after the failure, or "the model" when it can't be
-  read), and the sign-in error says "Sign in to Seraph before you chat."
+  inside and fitting short screens; under 640px the tabs are one row that
+  scrolls sideways. Chat timeouts on both the direct and the agent path, REST
+  and WebSocket, and interrupted-stream errors name where the model runs
+  (NEAR or your own server, read from the effective chat route after the
+  failure, or "the model" when it can't be read) and point to Settings →
+  Model; the sign-in error says "Sign in to Seraph before you chat."
   Background-job text, calendar prep, the research dossier, the Work Board's
   `openrouter_retired` and NEAR route texts, and the proposal and planning
   errors no longer name OpenRouter; they point to Settings → Model. Codes and

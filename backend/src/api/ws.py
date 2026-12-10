@@ -1535,7 +1535,10 @@ async def websocket_chat(websocket: WebSocket):
                         "request_id": llm_request_id,
                     },
                 )
-                final_result = "I'm taking too long on this one. Let me try a simpler approach — could you rephrase or narrow your request?"
+                # The reply names where the model runs (#1280) and keeps the old
+                # suggestion to narrow the request.
+                final_result = (f"{chat_timeout_message(await current_chat_route())} "
+                                "You can also rephrase or narrow your request.")
 
             except ApprovalRequired as exc:
                 await _cordis_blocked("approval_required")

@@ -126,12 +126,12 @@ def _chat_provider(route: object) -> str | None:
 
 
 def chat_timeout_message(route: object) -> str:
-    """Describe the current chat route, read after the failure, not the route the turn started on."""
+    """Text for a chat timeout on ``route`` (callers pass the route read after the failure)."""
     return _CHAT_TIMEOUT_TEXT[_chat_provider(route)]
 
 
 def chat_stream_uncertain_message(route: object) -> str:
-    """Like ``chat_timeout_message``: names the current route, read after the stream broke."""
+    """Text for a chat stream that ended early on ``route`` (callers pass the route read after the failure)."""
     return _CHAT_STREAM_UNCERTAIN_TEXT[_chat_provider(route)]
 
 
@@ -1202,7 +1202,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     "request_id": llm_request_id,
                 },
             )
-            raise HTTPException(status_code=504, detail="Agent timed out — try a simpler request")
+            raise HTTPException(status_code=504, detail=chat_timeout_message(await current_chat_route()))
         except asyncio.CancelledError:
             if cordis_turn is not None:
                 cordis_turn.cancel()

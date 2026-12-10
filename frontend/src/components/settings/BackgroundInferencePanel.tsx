@@ -139,9 +139,9 @@ export function BackgroundInferencePanel() {
   async function load() {
     try {
       const response = await apiFetch(API_URL + ENDPOINT, { signal: AbortSignal.timeout(5_000) });
-      if (!response.ok) throw new Error("Background inference settings are unavailable (" + response.status + ").");
+      if (!response.ok) throw new Error("Seraph can't read the background jobs settings right now (" + response.status + ").");
       const next = normalizeBackgroundInference(await response.json());
-      if (!next) throw new Error("Background inference settings response is invalid.");
+      if (!next) throw new Error("Seraph got an answer it can't read for the background jobs settings.");
       if (!mounted.current) return;
       setStatus(next);
       setStale(false);
@@ -149,7 +149,7 @@ export function BackgroundInferencePanel() {
     } catch (failure) {
       if (!mounted.current) return;
       setStale(true);
-      setLoadError(failure instanceof Error ? failure.message : "Background inference settings are unavailable.");
+      setLoadError(failure instanceof Error ? failure.message : "Seraph can't read the background jobs settings right now.");
     }
   }
 

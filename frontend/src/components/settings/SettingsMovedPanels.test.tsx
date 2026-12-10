@@ -441,7 +441,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
 
     renderDiagnostics();
     const prove = await screen.findByRole("button", { name: "Prove route" });
-    expect(screen.getByText(/Each canary is one real call to the selected profile: NEAR bills it, your own server does not\./)).toBeInTheDocument();
+    expect(screen.getByText(/Each canary is one real call to the selected profile: NEAR bills it; a call to your own server costs whatever your server costs\./)).toBeInTheDocument();
     await waitFor(() => expect(prove).toBeEnabled());
     expect(screen.getByRole("option", { name: "24 hours" })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Proof lifetime"), { target: { value: "86400" } });

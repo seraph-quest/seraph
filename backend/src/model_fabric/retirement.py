@@ -97,8 +97,8 @@ PROVIDER_POLICY_REVOKED_REASON = "provider_policy_revoked"
 # vertical has one and nothing new is refused with it; the code stays so
 # Tasks already blocked with it keep their stable label.
 NEAR_TEE_ROUTE_UNSUPPORTED_REASON = "near_tee_route_unsupported"
-NEAR_TEE_ROUTE_UNSUPPORTED_LABEL = ("This capability is not yet available on NEAR TEE; tracked in #1159. "
-    "Its model step still uses the retired OpenRouter adapter, so nothing was contacted")
+NEAR_TEE_ROUTE_UNSUPPORTED_LABEL = ("This capability is not available on NEAR TEE yet, so nothing was contacted. "
+    "See Settings → Model")
 
 # Local NEAR TEE slot reasons ``near_tee_slot_block_reason`` can return for a
 # configured slot (status ready). With the fixed codes above they are the whole

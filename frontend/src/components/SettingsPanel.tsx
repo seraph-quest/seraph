@@ -88,6 +88,21 @@ function OperatorSessionDetails({ operatorAuth }: { operatorAuth: OperatorAuth }
   );
 }
 
+/**
+ * Scroll a sideways-scrolling tab bar so its active tab is visible. Only the
+ * bar's scrollLeft moves; scrollIntoView would also scroll the Settings body.
+ */
+function keepActiveTabInView(bar: HTMLElement) {
+  if (bar.scrollWidth <= bar.clientWidth) return;
+  const active = bar.querySelector<HTMLElement>('button[aria-pressed="true"]');
+  if (!active) return;
+  // Position inside the bar's scrolled content, from the rendered boxes.
+  const left = active.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
+  const right = left + active.getBoundingClientRect().width;
+  if (left < bar.scrollLeft) bar.scrollLeft = left;
+  else if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth;
+}
+
 export function SettingsPanel() {
   const settingsPanelOpen = useChatStore((s) => s.settingsPanelOpen);
   const setSettingsPanelOpen = useChatStore((s) => s.setSettingsPanelOpen);
@@ -156,18 +171,14 @@ export function SettingsPanel() {
     wasOpenRef.current = settingsPanelOpen;
   }, [settingsPanelOpen]);
   // On a narrow screen the tab bar scrolls sideways (#1280): keep the active
-  // tab in view. Only the bar's scrollLeft moves; scrollIntoView would also
-  // scroll the body.
+  // tab in view when the tab changes and when the bar resizes.
   useEffect(() => {
     const bar = tabBarRef.current;
-    if (!settingsPanelOpen || !bar || bar.scrollWidth <= bar.clientWidth) return;
-    const active = bar.querySelector<HTMLElement>('button[aria-pressed="true"]');
-    if (!active) return;
-    // Position inside the bar's scrolled content, from the rendered boxes.
-    const left = active.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
-    const right = left + active.getBoundingClientRect().width;
-    if (left < bar.scrollLeft) bar.scrollLeft = left;
-    else if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth;
+    if (!settingsPanelOpen || !bar) return;
+    keepActiveTabInView(bar);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => keepActiveTabInView(bar));
+    observer?.observe(bar);
+    return () => observer?.disconnect();
   }, [activeSection, settingsPanelOpen]);
   // Panels above the target load their data after the tab mounts and push it
   // down. Re-place the target whenever the tab content (or the sticky tab bar)

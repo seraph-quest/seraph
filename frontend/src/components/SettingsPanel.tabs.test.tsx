@@ -340,6 +340,34 @@ describe("Settings tabs (#1280 PR 2)", () => {
     expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
+  it("keeps the active tab in view when the narrow tab bar resizes", () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { callbacks.push(callback); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    const bar = tabBar();
+    let width = 600;
+    Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 600 });
+    Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => width });
+    Object.defineProperty(bar, "scrollLeft", { configurable: true, writable: true, value: 0 });
+    bar.getBoundingClientRect = () => ({ left: 0, width } as DOMRect);
+    within(bar).getAllByRole("button").forEach((button, index) => {
+      button.getBoundingClientRect = () => ({ left: index * 100 - bar.scrollLeft, width: 100 } as DOMRect);
+    });
+    // Wide enough: choosing Diagnostics needs no scroll.
+    fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
+    expect(bar.scrollLeft).toBe(0);
+    // The bar narrows (a rotated phone): the resize brings Diagnostics back into view.
+    width = 300;
+    act(() => { for (const callback of callbacks) callback([], {} as ResizeObserver); });
+    expect(bar.scrollLeft).toBe(300);
+  });
+
   it("shows the release version in the footer, not a fixed v0.1", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);

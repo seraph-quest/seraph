@@ -113,17 +113,22 @@ rest of its changes.
   - The Settings footer shows the real Seraph version instead of "v0.1".
   - The tab names are larger, and the Settings window keeps the same height
     on every tab, so it no longer jumps when you switch tabs.
+  - On a screen narrower than 640px, the tabs stay in one row that scrolls
+    sideways, and the tab you're on is scrolled into view.
 - **Fewer mentions of OpenRouter**
   ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). A chat
-  timeout, or a reply that stops early, now names where the model runs, such
+  timeout (with or without tools), or a reply that stops early, now names where the model runs, such
   as "NEAR took too long to answer. Try again; if it keeps happening, check
   Settings → Model." or "Your own server took too long to answer. Check that
   it is running, then see Settings → Model." If Seraph can't tell which, it
-  says "The model" and still points to Settings → Model. A reply that stops
-  early also says Seraph didn't retry on its own. Chat
+  says "The model" and still points to Settings → Model. When the agent
+  times out in the chat window, the reply also says you can rephrase or
+  narrow your request. A reply that stops early also says Seraph didn't
+  retry on its own. Chat
   without a sign-in says "Sign in to Seraph before you chat." The Background
-  jobs card, calendar meeting prep, the research dossier, the Work Board's
-  retired-route reason and the proposal and planning errors now point to
+  jobs card, the capability checks, calendar meeting prep, the research
+  dossier, the Work Board's route-block reasons and the proposal and planning
+  errors now point to
   Settings → Model instead of naming OpenRouter or the old "Model Fabric"
   section. Error codes are unchanged.
 

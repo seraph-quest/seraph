@@ -111,11 +111,11 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   near_tee_route_unsupported: "near_tee_route_unsupported · This capability is not yet available on NEAR TEE; nothing was contacted. See Settings → Model.",
   provider_policy_revoked: "provider_policy_revoked · Inference egress is revoked in Settings; nothing was contacted. Restore it in Settings, then unblock.",
   // NEAR TEE text slot reasons (#1159): local checks before any contact.
-  near_tee_slot_unconfigured: "near_tee_slot_unconfigured · The NEAR TEE text slot is not configured; nothing was contacted. Configure it in Settings.",
-  near_tee_slot_disabled: "near_tee_slot_disabled · The NEAR TEE text slot is disabled; nothing was contacted. Enable it in Settings.",
-  near_tee_purpose_consent_required: "near_tee_purpose_consent_required · The NEAR TEE slot needs its purpose consent; nothing was contacted. Grant it in Settings.",
-  near_tee_credential_required: "near_tee_credential_required · The NEAR TEE API key is missing; nothing was contacted. Add it in Settings.",
-  near_tee_embedding_evidence_required: "near_tee_embedding_evidence_required · The NEAR TEE embedding slot awaits its ADR-035 evidence; nothing was contacted.",
+  near_tee_slot_unconfigured: "near_tee_slot_unconfigured · The NEAR TEE text slot is not configured; nothing was contacted. Set it up in Settings → Model.",
+  near_tee_slot_disabled: "near_tee_slot_disabled · The NEAR TEE text slot is disabled; nothing was contacted. Turn it on in Settings → Model.",
+  near_tee_purpose_consent_required: "near_tee_purpose_consent_required · The NEAR TEE slot needs its purpose consent; nothing was contacted. Give it in Settings → Model.",
+  near_tee_credential_required: "near_tee_credential_required · The NEAR TEE API key is missing; nothing was contacted. Add it in Settings → Model.",
+  near_tee_embedding_evidence_required: "near_tee_embedding_evidence_required · The NEAR TEE embedding slot awaits its ADR-035 evidence; nothing was contacted. See Settings → Model.",
   // NEAR TEE answers not adopted (#1159): contacted, cost settled from NEAR billing, no effect.
   near_tee_output_truncated: "near_tee_output_truncated · The NEAR TEE answer hit the slot's output bound; its cost was settled and nothing was adopted. This attempt cannot be retried: raise the slot's output bound, then start the work again as a new task or procedure run.",
   near_tee_model_mismatch: "near_tee_model_mismatch · NEAR answered with a different model; its cost was settled and nothing was adopted. This attempt cannot be retried: start the work again as a new task or procedure run.",

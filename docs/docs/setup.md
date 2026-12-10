@@ -53,7 +53,9 @@ not through environment model variables.
    bound is below it.
 5. In the canary section, choose a **proof lifetime** (1, 8 or 24 hours) and
    press **Prove route**. It runs one canary per required capability plus
-   `health` and `latency_ms`. Each canary is a real, billed OpenRouter call.
+   `health` and `latency_ms`. Each canary is one real call to the selected
+   profile: NEAR bills it; a call to your own server costs whatever your
+   server costs.
    The chat composer shows the remaining proof lifetime; when a proof expires,
    chat says which capability to re-prove instead of a generic setup error.
 

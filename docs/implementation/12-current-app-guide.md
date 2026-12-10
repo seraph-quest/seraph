@@ -1974,7 +1974,9 @@ launcher step (backend/managed_entry.py)  checks Node and the package, then beco
 **Plugin tree (#1211).** The supervisor starts the Cordis plugin tree as its only other
 child and hands it the other ends of two descriptors it gave the worker (socket pairs),
 one per direction: descriptors 4 and 5 of the worker, the stdin and stdout of the tree, as
-the old Cordis child had them, so a process a plugin starts never gets the channel. The
+the old Cordis child had them, so a process a plugin starts with its own stdio (the
+default) never gets the channel, and the tree's `console` writes to stderr. A fenced tree
+exits at once, so the worker sees its channel end without waiting for any cleanup. The
 supervisor keeps no copy, so either side's exit is the other's end of input. The tree is
 launched closed: the supervisor's own Node, one fixed program, no shell, the environment
 `LANG` and `TZ`, `/` as its directory, and only stdio. On Linux it closes any other

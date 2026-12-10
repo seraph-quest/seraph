@@ -1,8 +1,8 @@
 /** The plugin tree: a trusted finite two-way channel; native state and execution remain Python-owned.
  *
  * The managed supervisor (`managed.ts`, #1211) runs the tree as its only other child (`tree_process.ts`), which
- * serves its one worker over a pair of inherited descriptors. Run as a program, this file serves one session on stdin and stdout and then exits, as
- * the old Cordis child did; only the `cli.py probe` diagnostic and the tests start it that way.
+ * serves its one worker on its stdin and stdout. Run as a program, this file serves one session on stdin and stdout
+ * and then exits; only the `cli.py probe` diagnostic and the tests start it that way.
  *
  * One channel carries successive sessions. A session starts with `bootstrap.hello` at sequence 1 and a fresh boot
  * nonce, composes a fresh tree, and ends with `runtime.shutdown`; the next hello may then start the next session
@@ -37,8 +37,10 @@ export function scopeCandidates(): string[][] {
  *
  * `scopes` are the compositions a hello may name. The worker picks one by its composition digest, so the frames
  * stay as they are and the tree never reads a setting; a digest that names no candidate fences the tree. The
- * identities are read once, at the start: they describe the code this process loaded. */
-export async function serveTree(input: Readable, output: Writable, scopes: readonly (readonly string[])[] = scopeCandidates(), once = false): Promise<void> {
+ * identities are read once, at the start: they describe the code this process loaded. `fenced` runs when the tree
+ * fences, after both streams are destroyed: a caller whose streams are its stdio, which destroying does not close,
+ * ends the process there (`tree_process.ts`). */
+export async function serveTree(input: Readable, output: Writable, scopes: readonly (readonly string[])[] = scopeCandidates(), once = false, fenced?: () => void): Promise<void> {
   assertSupportedNode();
   const identities = new Map<string, Identity>();
   for (const dropped of scopes) { const identity = packageIdentity(PACKAGE_ROOT, dropped); identities.set(identity.composition_digest, identity); }
@@ -46,7 +48,7 @@ export async function serveTree(input: Readable, output: Writable, scopes: reado
   channel.track("owned-input", () => { input.destroy(); });
   const frames = readFrames(input)[Symbol.asyncIterator]();
   // A fenced tree closes both directions at once, so its worker learns at its next read, not after cleanup.
-  const closeBoth = (): void => { input.destroy(); output.destroy(); };
+  const closeBoth = (): void => { input.destroy(); output.destroy(); fenced?.(); };
   try {
     while (await serveSession(frames, output, identities, closeBoth) && !once) { /* the next session */ }
   } catch (error) {

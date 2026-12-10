@@ -8,9 +8,9 @@
  *
  * The plugin tree's channel (#1211) is two more inherited descriptors, one per direction: the worker reads
  * frames on 4 and writes them on 5. The tree is this process's only other child (`tree_process.ts`), in a process
- * group of its own and holding the other ends as its stdin and stdout; this process keeps none. A plugin that blocks blocks only the tree:
- * when the worker exits, this process kills the tree's group, reaps it and exits with the worker's code. Losing the
- * tree is parent loss to the worker. */
+ * group of its own and holding the other ends as its stdin and stdout; this process keeps none. A plugin that
+ * blocks blocks only the tree: when the worker exits, this process kills the tree's group, reaps it and exits
+ * with the worker's code. Losing the tree is parent loss to the worker. */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';

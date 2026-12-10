@@ -25,8 +25,8 @@ from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixt
 
 # Every test here reaches the database (#1222). Packaged MCP connectors are
 # checked by the endpoint site policy, which resolves their hosts; fixture_dns
-# answers with a public address and is set up before db, so its socket guard
-# also covers db teardown (#1496).
+# answers with a public address (#1496). It is set up before db, so its
+# deny_sockets check of attempts runs after db teardown and covers it too.
 pytestmark = pytest.mark.usefixtures("fixture_dns", "db")
 
 

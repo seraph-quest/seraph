@@ -12,9 +12,10 @@ from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixt
 
 # Every test here reaches the database (#1222). Endpoint policy checks in
 # connect, add_server and update_server resolve DNS; fixture_dns answers them
-# with a public address (#1496) and is set up before db, so its socket guard
-# also covers db teardown. Private endpoints in these tests are literal
-# addresses or blocked names such as localhost, refused before any lookup.
+# with a public address (#1496). It is set up before db, so its deny_sockets
+# check of attempts runs after db teardown and covers it too. Private
+# endpoints in these tests are literal addresses or blocked names such as
+# localhost, refused before any lookup.
 pytestmark = pytest.mark.usefixtures("fixture_dns", "db")
 
 

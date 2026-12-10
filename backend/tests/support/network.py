@@ -34,6 +34,14 @@ answered ``api.github.com`` with an internal address, the policy blocked the
 server and a test failed with no code change (#1496). Import both fixtures::
 
     from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+``answer_dns(monkeypatch, {host: address})`` answers only the named hosts and
+passes every other lookup on, so one test can pin a named source without
+turning off the rest of the guard.
+
+Every backend test already runs under ``tests.support.dns_guard``, which
+refuses real lookups of non-local names and fails the test at teardown. These
+helpers patch over it for one test.
 """
 from __future__ import annotations
 
@@ -123,18 +131,31 @@ def fixture_dns(deny_sockets: SocketGuard, monkeypatch: pytest.MonkeyPatch) -> l
     return lookups
 
 
+def _dns_name(host: Any) -> str | None:
+    if isinstance(host, (bytes, bytearray)):
+        host = bytes(host).decode("ascii", "replace")
+    if not isinstance(host, str):
+        return None
+    name = host.strip().lower()
+    return name[:-1] if name.endswith(".") else name
+
+
 def answer_dns(monkeypatch: pytest.MonkeyPatch, answers: dict[str, str]) -> None:
     """Answer ``socket.getaddrinfo`` for the named hosts with fixed addresses.
 
-    Any other lookup goes to whatever ``getaddrinfo`` was in place before,
-    normally the DNS guard in ``tests.support.dns_guard``, so an unlisted
-    name still fails the test (#1496).
+    Host names match case-insensitively, as text or bytes, with or without a
+    trailing dot. Any other lookup goes to whatever ``getaddrinfo`` was in
+    place before, normally the DNS guard in ``tests.support.dns_guard``, so an
+    unlisted name still fails the test (#1496). The answer is always IPv4
+    whatever family was asked for: the addresses are IPv4 fixture data.
     """
     previous = socket.getaddrinfo
+    pinned = {_dns_name(name): address for name, address in answers.items()}
 
     def resolve(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
-        if host in answers:
-            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (answers[host], port or 0))]
+        address = pinned.get(_dns_name(host))
+        if address is not None:
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port or 0))]
         return previous(host, port, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)

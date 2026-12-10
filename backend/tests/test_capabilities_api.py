@@ -18,13 +18,13 @@ from src.approval.runtime import get_current_session_id, get_current_trust_princ
 from src.auth.service import test_bypass_operator
 from tests.support.application import serving_app
 from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+from src.observer.context import CurrentContext
+from src.extensions.registry import bundled_manifest_root, default_manifest_roots_for_workspace
+from src.security.trust_contract import PrincipalType
 
 # Starter-pack activation installs and enables MCP connectors, whose endpoints
 # the site policy checks with resolve_dns=True; fixture_dns answers (#1496).
 pytestmark = pytest.mark.usefixtures("fixture_dns")
-from src.observer.context import CurrentContext
-from src.extensions.registry import bundled_manifest_root, default_manifest_roots_for_workspace
-from src.security.trust_contract import PrincipalType
 
 
 @pytest.fixture

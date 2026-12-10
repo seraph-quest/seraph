@@ -2038,7 +2038,7 @@ Evidence is intercepted-transport tests only: no live NEAR call, provider
 availability, price or model quality is established.
 
 The Model card ([#1280](https://github.com/seraph-quest/seraph/issues/1280)
-slice 1) is **Partial** on this branch: Settings opens on the **Model** tab,
+slice 1) is **Shipped** as part of the Settings redesign below: Settings opens on the **Model** tab,
 whose first element names chat's state in plain words with one button, and
 **Allow and turn on chat** saves the operator's own tick (never pre-ticked) on
 the unchanged stored slot without re-entering the key, runs the free catalog
@@ -2062,8 +2062,8 @@ intercepted-transport tests only. See the
 [app guide](./12-current-app-guide.md#the-model-card-1280).
 
 The Settings redesign ([#1280](https://github.com/seraph-quest/seraph/issues/1280))
-is **Partial** on this branch: the last slice is in review, and #1280 is
-complete once it merges. Its slices, in order:
+is **Shipped**: all of its slices are on `develop`, the last in
+[#1487](https://github.com/seraph-quest/seraph/pull/1487). Its slices, in order:
 
 - **Tabs (slice 2).** 17 tabs became six: Model, General, Accounts,
   Automation, Extensions and Diagnostics. Settings always opens on Model.
@@ -2086,7 +2086,7 @@ complete once it merges. Its slices, in order:
   again; none saves, switches, installs or gives consent. A failed read keeps
   the last state seen and says so. Extensions reads start only when you open
   the tab.
-- **Final wording and chrome (the last slice, in review).** On General, the operator
+- **Final wording and chrome ([#1487](https://github.com/seraph-quest/seraph/pull/1487)).** On General, the operator
   session (who is signed in, when the session ends, Refresh and Sign out)
   sits under a closed **Session details**. "Policies" is now
   **Permissions**, with one plain line per option. The footer shows the real
@@ -2106,8 +2106,15 @@ complete once it merges. Its slices, in order:
 
 Evidence is component and intercepted-transport tests for every slice. The
 Accounts, Automation and Extensions card slices also had mocked-API browser
-checks at 1440, 1024 and 390 px in dark and light. For the last slice:
-Browser-checked with fixtures at 1440, 1280×600 and 390×667 in dark and light: the window keeps one height, the body scrolls under a one-row tab bar, the version stays at the bottom, and deep links land below the tab bar. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
+checks at 1440, 1024 and 390 px in dark and light. The last slice (#1487)
+passed the full CI run
+([48468610995](https://github.com/seraph-quest/seraph/actions/runs/48468610995)),
+an independent review and two delta reviews with every finding fixed, and a
+browser check with fixtures at 1440, 1280×600, 1024×768 and 390×667 in dark
+and light: the window keeps one height, the body scrolls under a one-row tab
+bar, the version stays at the bottom, and deep links land below the tab bar.
+Still to come: a run of the frontend and backend suites on the operator's
+jupyter test host. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 

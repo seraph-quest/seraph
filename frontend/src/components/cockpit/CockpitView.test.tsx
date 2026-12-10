@@ -3789,7 +3789,9 @@ describe("CockpitView", () => {
       runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
     });
 
-    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane"]);
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane", "desktop_shell_pane"]);
+    // The queued item comes from presence continuity, a deep pane in the Desktop shell.
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load presence continuity" })); });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
     await act(async () => {
       const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
@@ -3800,6 +3802,8 @@ describe("CockpitView", () => {
 
     const triage = await screen.findByLabelText("Active triage");
     const continueQueued = await within(triage).findByRole("button", { name: "Continue queued: advisory" });
+    // A real click focuses the button first, so the switch starts with focus inside triage.
+    act(() => { continueQueued.focus(); });
     await act(async () => { fireEvent.click(continueQueued); });
 
     // The draft lands in the other thread's composer, which keeps focus.

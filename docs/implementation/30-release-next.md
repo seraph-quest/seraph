@@ -226,8 +226,9 @@ rest of its changes.
   you had loaded workflow runs, load the new conversation's runs straight away,
   showing "Loading workflow runs…" in place meanwhile. A load still running when
   you switch, or one overtaken by a newer load, no longer replaces what's
-  shown. Guardian state offers **Load current work** whenever nothing is loaded
-  for the current conversation.
+  shown. A workflow open in the inspector closes when you switch to a
+  conversation it doesn't belong to. Guardian state offers **Load current
+  work** whenever nothing is loaded for the current conversation.
 
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
   you open the card** ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).

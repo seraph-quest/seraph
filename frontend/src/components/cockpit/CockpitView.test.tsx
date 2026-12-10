@@ -3904,6 +3904,48 @@ describe("CockpitView", () => {
     expect(area).toHaveFocus();
   });
 
+  it("closes an inspected workflow that belongs to another thread on a session switch", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const inspectorTitle = (name: string) => screen.queryByText(name, { selector: ".cockpit-inspector-title" });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "inspector_pane"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({
+        runs: [{
+          id: "bound-run", workflow_name: "bound-for-two", status: "succeeded", summary: "done",
+          session_id: "session-1", thread_id: "session-2", updated_at: "2026-12-01T09:00:00Z",
+        }],
+      }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    await act(async () => { fireEvent.click(screen.getByText("bound-for-two").closest("button") as HTMLElement); });
+    expect(inspectorTitle("bound-for-two")).toBeInTheDocument();
+
+    // Switching to the workflow's own thread keeps it inspected.
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+    expect(inspectorTitle("bound-for-two")).toBeInTheDocument();
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({ runs: [] }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+
+    // Switching to any other thread closes it.
+    await act(async () => { useChatStore.setState({ sessionId: "session-1" }); });
+    expect(inspectorTitle("bound-for-two")).not.toBeInTheDocument();
+  });
+
   it("does not load workflow runs on a session switch when they were never loaded", async () => {
     mockCockpitBaselineFetch(fetchMock, {});
     await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);

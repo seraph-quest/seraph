@@ -41,7 +41,7 @@
   text-decoration: none;
   /* Long labels wrap inside the button instead of overflowing its container. */
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   cursor: pointer;
 }
 

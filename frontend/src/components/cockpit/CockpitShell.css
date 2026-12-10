@@ -769,7 +769,7 @@
   overflow-wrap: anywhere;
 }
 
-.cockpit-dock .cockpit-dock-message-action {
+.cockpit-dock-message-action {
   margin-top: 6px;
 }
 
@@ -812,6 +812,7 @@
 .cockpit-dock .cockpit-dock-send {
   min-height: 42px;
   padding: 0 14px;
+  flex-shrink: 0;
 }
 
 .cockpit-dock .cockpit-composer .ui-field-help {

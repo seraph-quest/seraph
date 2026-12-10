@@ -473,10 +473,6 @@ async def test_artifact_storage_settings_exposes_safe_operator_posture(client, t
         patch.object(settings, "email_reports_from", ""),
         patch.object(settings, "email_reports_to_allowlist", "hash-value"),
         patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
-        patch.object(settings, "local_llm_api_base", ""),
-        patch.object(settings, "local_vlm_base_url", ""),
-        patch.object(settings, "local_vlm_model", ""),
-        patch.object(settings, "seraph_vlm_base_url", ""),
         patch.object(settings, "screen_analysis_provider", ""),
     ):
         resp = await client.get("/api/settings/artifact-storage")
@@ -497,14 +493,7 @@ async def test_artifact_storage_settings_exposes_safe_operator_posture(client, t
     assert stat.S_IMODE((tmp_path / "reports").stat().st_mode) == 0o700
     assert data["reports"]["analysis_provider"] == "llm_disabled"
     assert data["reports"]["receipt_count"] == 0
-    assert data["local_runtime"]["gateway_configured"] is False
-    assert {profile["id"] for profile in data["local_runtime"]["profiles"]} >= {
-        "screenshot_fast",
-        "report_thinking",
-        "chat_thinking",
-    }
-    assert data["local_runtime"]["profile_proof"]["status"] == "missing"
-    assert data["local_runtime"]["profile_proof"]["safe_for_single_backend_profile_routing"] is False
+    assert "local_runtime" not in data  # ADR-040: the env-driven local path is retired
     assert data["email"]["enabled"] is True
     assert data["email"]["smtp_configured"] is True
     assert data["email"]["sender_configured"] is False
@@ -519,7 +508,6 @@ async def test_screen_analysis_settings_rejects_retired_local_vlm_and_exposes_fo
     with (
         patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
         patch.object(settings, "screen_analysis_provider", "local-vlm"),
-        patch.object(settings, "local_vlm_model", "gemma-local"),
     ):
         resp = await client.get("/api/settings/screen-analysis")
 
@@ -532,62 +520,27 @@ async def test_screen_analysis_settings_rejects_retired_local_vlm_and_exposes_fo
 
 
 @pytest.mark.asyncio
-async def test_artifact_storage_marks_legacy_gpu_vlm_runtime_inactive(client, tmp_path, monkeypatch):
+async def test_artifact_storage_reports_no_local_runtime_even_with_retired_env(client, tmp_path, monkeypatch):
+    """ADR-040: retired local-model and VLM variables surface nothing."""
     screenshot_root = tmp_path / "captures"
     screenshot_root.mkdir()
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(screenshot_root))
+    monkeypatch.setenv("SERAPH_VLM_MODE", "gpu-server")
+    monkeypatch.setenv("SERAPH_VLM_BASE_URL", "http://192.168.1.26:8001")
+    monkeypatch.setenv("SERAPH_VLM_API_KEY", "secret-token")
+    monkeypatch.setenv("LOCAL_LLM_API_BASE", "http://192.168.1.26:8000/v1")
     with (
         patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
         patch.object(settings, "screen_analysis_provider", "local-vlm"),
-        patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
-        patch.object(settings, "local_llm_api_base", ""),
-        patch.object(settings, "seraph_vlm_mode", "gpu-server"),
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch.object(settings, "seraph_vlm_backend_url", "http://192.168.1.26:8000/v1"),
-        patch.object(settings, "seraph_vlm_api_key", "secret-token"),
     ):
         resp = await client.get("/api/settings/artifact-storage")
 
     assert resp.status_code == 200
     data = resp.json()
-    runtime = data["local_runtime"]["vlm_runtime"]
-    assert runtime["mode"] == "gpu-server"
-    assert runtime["active"] is False
-    assert runtime["disabled_reason"] == "local_vlm_disabled_near_tee_only"
-    assert runtime["base_url"] == "http://192.168.1.26:8001"
-    assert runtime["backend_url"] == "http://192.168.1.26:8000/v1"
-    assert runtime["chat_api_base"] == "http://192.168.1.26:8001/v1"
-    assert runtime["chat_completion_endpoint"] == "http://192.168.1.26:8001/v1/chat/completions"
-    assert runtime["chat_health_endpoint"] == "http://192.168.1.26:8001/health/chat"
-    assert runtime["queue_status_endpoint"] == "http://192.168.1.26:8001/queue/status"
-    assert runtime["api_key_configured"] is True
-    assert runtime["live_probe"]["checked"] is False
-    assert runtime["live_probe"]["reason"] == "deferred_fast_metadata"
-    assert data["screenshot_folder"]["analysis"]["runtime"] == runtime
-    assert data["local_runtime"]["gateway_configured"] is True
-    assert data["local_runtime"]["vlm_base_url_configured"] is True
+    assert "local_runtime" not in data
+    assert "runtime" not in data["screenshot_folder"]["analysis"]
+    assert "192.168.1.26" not in str(data)
     assert "secret-token" not in str(data)
-
-
-@pytest.mark.asyncio
-async def test_artifact_storage_does_not_wait_for_live_vlm_probe(client, tmp_path, monkeypatch):
-    screenshot_root = tmp_path / "captures"
-    screenshot_root.mkdir()
-    monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(screenshot_root))
-    with (
-        patch.object(settings, "workspace_dir", str(tmp_path / "workspace")),
-        patch.object(settings, "screen_analysis_provider", "local-vlm"),
-        patch.object(settings, "seraph_vlm_mode", "gpu-server"),
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch("src.vlm_runtime.probe_effective_vlm_runtime", side_effect=AssertionError("live probe should not run")),
-    ):
-        resp = await client.get("/api/settings/artifact-storage")
-
-    assert resp.status_code == 200
-    runtime = resp.json()["local_runtime"]["vlm_runtime"]
-    assert runtime["live_probe"]["checked"] is False
-    assert runtime["live_probe"]["reason"] == "deferred_fast_metadata"
-
 
 @pytest.mark.asyncio
 async def test_artifact_storage_returns_env_folder_when_pipeline_summary_times_out(
@@ -1051,52 +1004,6 @@ async def test_clear_stale_screenshot_folder_archives_only_incomplete_rows(clien
     assert rows["succeeded-row"].blocked is False
     assert rows["missing-row"].blocked is True
     assert rows["old-root-row"].blocked is True
-
-
-@pytest.mark.asyncio
-async def test_artifact_storage_exposes_latest_local_runtime_profile_proof(client, tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    receipts = workspace / "local-runtime-profile-receipts"
-    receipts.mkdir(parents=True)
-    (receipts / "proof.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "seraph.local_runtime_profiles.proof.v1",
-                "sha256": "proof-sha",
-                "conclusion": {
-                    "per_request_reasoning_control": "failed",
-                    "safe_for_single_backend_profile_routing": False,
-                    "notes": ["screenshot_fast emitted visible reasoning markers"],
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    with (
-        patch.object(settings, "workspace_dir", str(workspace)),
-        patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch.object(settings, "local_model", "openai/unsloth/gemma"),
-    ):
-        resp = await client.get("/api/settings/artifact-storage")
-
-    assert resp.status_code == 200
-    data = resp.json()
-    proof = data["local_runtime"]["profile_proof"]
-    assert data["local_runtime"]["gateway_configured"] is True
-    assert data["local_runtime"]["model"] == "openai/unsloth/gemma"
-    assert proof["status"] == "unsafe"
-    assert proof["per_request_reasoning_control"] == "failed"
-    assert proof["safe_for_single_backend_profile_routing"] is False
-    assert proof["last_receipt_sha256"] == "proof-sha"
-    assert "screenshot_fast emitted visible reasoning markers" in proof["notes"]
-    assert "latest local runtime profile proof receipt hash did not verify" in proof["notes"]
-    assert "latest local runtime profile proof receipt does not match the current profile contract" in proof["notes"]
-    assert (
-        "latest local runtime profile proof receipt does not match the configured local base URL"
-        in proof["notes"]
-    )
-    assert "latest local runtime profile proof receipt does not match the configured local model" in proof["notes"]
 
 
 @pytest.mark.asyncio

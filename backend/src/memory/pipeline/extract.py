@@ -68,7 +68,6 @@ async def extract_session_memories(
             timeout=settings.consolidation_llm_timeout,
             runtime_path="session_consolidation",
             # Canonical memory synthesis uses the governed OpenRouter route.
-            local_runtime_only=False,
             request_context=build_canonical_inference_context(
                 "session_consolidation",
                 payload=transport_messages,

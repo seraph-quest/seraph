@@ -119,6 +119,7 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   // ADR-035 route blocks (#1156): nothing was contacted; configure the route, then unblock.
   openrouter_retired: "openrouter_retired · Seraph no longer uses OpenRouter, so nothing was contacted. Choose where models run in Settings → Model, then unblock.",
   no_active_provider: "no_active_provider · No active inference provider; nothing was contacted. Choose where models run in Settings → Model, then unblock.",
+  no_governed_route: "no_governed_route · This request had no governed model route, so it was refused; nothing was contacted. Choose NEAR AI or your own server in Settings → Model.",
   near_tee_route_unsupported: "near_tee_route_unsupported · This capability is not yet available on NEAR TEE; nothing was contacted. See Settings → Model.",
   provider_policy_revoked: "provider_policy_revoked · Inference egress is revoked in Settings; nothing was contacted. Restore it in Settings, then unblock.",
   // NEAR TEE text slot reasons (#1159): local checks before any contact.

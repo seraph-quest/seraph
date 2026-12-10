@@ -10,6 +10,7 @@ from config.settings import settings
 from tests.support.application import serving_app
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.llm_runtime import FallbackLiteLLMModel, completion_with_fallback_sync
+from src.model_fabric.contracts import NoCompliantModelRouteError
 from src.operators.local_codex import (
     EXTERNAL_AGENT_RUNTIME_REMOVED,
     ExternalAgentRuntimeRemovedError,
@@ -143,10 +144,11 @@ def test_agent_model_blocks_unregistered_route_before_any_transport():
         patch("litellm.completion") as completion,
     ):
         model = FallbackLiteLLMModel(model_id="openrouter/openai/gpt-4.1-mini")
-        with pytest.raises(PermissionError, match="registered canonical runtime path"):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
             model.generate([{"role": "user", "content": "hello"}])
 
     completion.assert_not_called()
+    assert refused.value.reason_codes == ("no_governed_route",)
 
 
 def test_completion_blocks_unregistered_legacy_override_before_any_transport():
@@ -159,7 +161,7 @@ def test_completion_blocks_unregistered_legacy_override_before_any_transport():
         patch.object(settings, "fallback_models", ""),
         patch("litellm.completion") as completion,
     ):
-        with pytest.raises(PermissionError, match="registered canonical runtime path"):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
             completion_with_fallback_sync(
                 messages=[{"role": "user", "content": "hello"}],
                 temperature=0.2,
@@ -168,6 +170,7 @@ def test_completion_blocks_unregistered_legacy_override_before_any_transport():
             )
 
     completion.assert_not_called()
+    assert refused.value.reason_codes == ("no_governed_route",)
 
 
 @pytest.mark.asyncio

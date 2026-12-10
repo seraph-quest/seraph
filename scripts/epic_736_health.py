@@ -388,13 +388,34 @@ def _openrouter_config_check() -> dict[str, Any]:
     )
 
 
+# ADR-040: the env-driven local model path is retired; these names create no
+# route, so a leftover value is reported as ignored, by name only, and never
+# fails the check (as in production preflight). Kept equal to
+# ``config.settings.RETIRED_LOCAL_MODEL_ENV_NAMES`` by a test; this script does
+# not import settings, which would load a dotenv file.
+RETIRED_LOCAL_MODEL_ENV_NAMES = (
+    "LOCAL_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_API_BASE", "LOCAL_RUNTIME_PATHS",
+    "LOCAL_RUNTIME_CONTEXT_WINDOW_TOKENS", "LOCAL_RUNTIME_PROMPT_SAFETY_RATIO",
+    "LOCAL_RUNTIME_TOOL_RESERVE_TOKENS", "LOCAL_RUNTIME_MIN_SECTION_TOKENS",
+    "SERAPH_VLM_MODE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL", "SERAPH_VLM_API_KEY",
+    "SERAPH_VLM_FEEDER_WINDOW", "LOCAL_VLM_BASE_URL", "LOCAL_VLM_MODEL", "LOCAL_VLM_API_KEY",
+    "LOCAL_VLM_TIMEOUT_SECONDS",
+)
+
+
+def _ignored_retired_env() -> list[str]:
+    """Retired names that carry a value, matched case-insensitively; names only."""
+    present = {name.upper() for name, value in os.environ.items() if value.strip()}
+    return [name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if name in present]
+
+
 def _no_local_inference_check() -> dict[str, Any]:
     names = (
-        "LOCAL_MODEL", "LOCAL_LLM_API_BASE", "LOCAL_INFERENCE_URL", "OLLAMA_BASE_URL",
-        "LM_STUDIO_BASE_URL", "SERAPH_VLM_MODE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL",
+        "LOCAL_INFERENCE_URL", "OLLAMA_BASE_URL", "LM_STUDIO_BASE_URL",
         "WHISPER_MODEL", "WHISPER_BASE_URL", "PIPER_MODEL", "PIPER_BASE_URL",
     )
     configured = _nonempty_env(names)
+    ignored = _ignored_retired_env()
     profile_text = " ".join(
         os.environ.get(name, "")
         for name in ("RUNTIME_PROFILE_PREFERENCES", "RUNTIME_MODEL_OVERRIDES", "RUNTIME_FALLBACK_OVERRIDES", "FALLBACK_MODEL")
@@ -404,11 +425,15 @@ def _no_local_inference_check() -> dict[str, Any]:
     if any(token in profile_text for token in ("local", "ollama", "gpu", "whisper", "piper", "vlm")):
         configured.append("runtime-profile-local-route")
     status = "failed" if configured else "pass"
+    summary = ("No local model, GPU/VLM wrapper, Whisper, Piper, or hidden fallback route is configured."
+               if not configured else "A local inference or speech route is configured in the production environment.")
+    if ignored:
+        summary += " Ignored retired local-model settings (ADR-040): " + ", ".join(ignored) + "."
     return _check(
         "runtime.no_local_inference_dependency",
         775,
         status,
-        "No local model, GPU/VLM wrapper, Whisper, Piper, or hidden fallback route is configured." if not configured else "A local inference or speech route is configured in the production environment.",
+        summary,
         "Clear local inference variables and keep OpenRouter as the sole model route." if configured else "A later deployment probe may verify process absence; this keyless check makes no network call.",
         required=True,
         artifact_refs=("config:local-inference-absence",),

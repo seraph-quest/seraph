@@ -407,10 +407,6 @@ async def test_screenshot_folder_scan_serializes_concurrent_duplicate_checks(
         "local-vlm",
     )
     monkeypatch.setattr(
-        "src.observer.screenshot_folder_source.settings.local_vlm_base_url",
-        "http://gpu:8088",
-    )
-    monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
         lambda: True,
     )
@@ -486,10 +482,6 @@ async def test_screenshot_folder_scan_persists_local_vlm_semantic_analysis(
         "local-vlm",
     )
     monkeypatch.setattr(
-        "src.observer.screenshot_folder_source.settings.local_vlm_base_url",
-        "http://gpu:8088",
-    )
-    monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
         lambda: True,
     )
@@ -556,10 +548,6 @@ async def test_screenshot_folder_scan_keeps_metadata_when_local_vlm_fails(
         "local-vlm",
     )
     monkeypatch.setattr(
-        "src.observer.screenshot_folder_source.settings.local_vlm_base_url",
-        "http://gpu:8088",
-    )
-    monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
         lambda: True,
     )
@@ -623,10 +611,6 @@ async def test_screenshot_folder_analysis_marks_missing_file_source_missing(
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.settings.screen_analysis_provider",
         "local-vlm",
-    )
-    monkeypatch.setattr(
-        "src.observer.screenshot_folder_source.settings.local_vlm_base_url",
-        "http://gpu:8088",
     )
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
@@ -727,7 +711,6 @@ async def test_screenshot_folder_reanalysis_replaces_failed_status_without_dupli
     )
     monkeypatch.setattr("src.observer.screenshot_semantic_analysis.analyze_screenshot_image", analyzer)
     monkeypatch.setattr("src.observer.screenshot_semantic_analysis.settings.screen_analysis_provider", "local-vlm")
-    monkeypatch.setattr("src.observer.screenshot_semantic_analysis.settings.local_vlm_base_url", "http://gpu:8088")
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
         lambda: True,
@@ -1004,10 +987,6 @@ async def test_screenshot_folder_scan_suppresses_visually_identical_byte_variant
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.settings.screen_analysis_provider",
         "local-vlm",
-    )
-    monkeypatch.setattr(
-        "src.observer.screenshot_folder_source.settings.local_vlm_base_url",
-        "http://gpu:8088",
     )
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",

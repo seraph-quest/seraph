@@ -36,6 +36,7 @@ from src.model_fabric.configuration import (
 )
 from src.model_fabric.proofs import build_model_route_proof
 from src.llm_runtime import effective_runtime_model_id
+from src.model_fabric.contracts import NoCompliantModelRouteError
 from src.security.trust_contract import (
     AuthorityGrant,
     ContentOrigin,
@@ -153,10 +154,15 @@ def _proofs(profile: ProviderProfile) -> tuple:
 
 def test_active_provider_policy_is_openrouter_only_but_legacy_families_remain_known():
     assert ACTIVE_PROVIDER_KINDS == frozenset({"openrouter"})
-    for provider_kind in ("local", "ollama", "openai", "openai_compatible"):
+    for provider_kind in ("openai", "openai_compatible"):
         profile = _profile(provider_kind=provider_kind)
         assert active_provider_exclusion_reason(profile) == "provider_kind_not_allowed"
         assert profile_exclusion_reason(profile) == "provider_kind_not_allowed"
+    # ADR-040: the local/ollama kinds are retired, not merely inactive.
+    for provider_kind in ("local", "ollama"):
+        profile = _profile(provider_kind=provider_kind)
+        assert active_provider_exclusion_reason(profile) == "provider_family_excluded"
+        assert profile_exclusion_reason(profile) == "provider_family_excluded"
 
 
 @pytest.mark.parametrize(
@@ -362,7 +368,7 @@ def test_selector_never_uses_legacy_local_fallback_even_when_it_is_offered(monke
     )
     assert decision.allowed is True
     assert decision.selected.profile.id == primary.id
-    assert decision.rejections[0].reason_code == "provider_kind_not_allowed"
+    assert decision.rejections[0].reason_code == "provider_family_excluded"
 
 
 def test_governed_preflight_rejects_caller_local_endpoint_before_transport(monkeypatch):
@@ -449,7 +455,7 @@ def test_openrouter_phase_rejects_unregistered_sync_route_before_litellm(monkeyp
 
     monkeypatch.setattr(settings, "openrouter_provider_only", True)
     with patch("litellm.completion") as transport:
-        with pytest.raises(PermissionError, match="registered canonical runtime path"):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
             completion_with_fallback_sync(
                 messages=[{"role": "user", "content": "should not dispatch"}],
                 temperature=0.0,
@@ -457,6 +463,7 @@ def test_openrouter_phase_rejects_unregistered_sync_route_before_litellm(monkeyp
                 runtime_path="unregistered_route",
             )
     transport.assert_not_called()
+    assert refused.value.reason_codes == ("no_governed_route",)
 
 
 def test_historical_provider_agnostic_configuration_can_be_read_but_cannot_be_activated():
@@ -478,7 +485,7 @@ def test_historical_provider_agnostic_configuration_can_be_read_but_cannot_be_ac
     )
     assert configuration.status == "ready"
     assert configuration.profiles[0].provider_kind == "local"
-    with pytest.raises(ValueError, match="provider_kind_not_allowed"):
+    with pytest.raises(ValueError, match="provider_family_excluded"):
         validate_active_model_fabric_configuration(configuration)
 
 
@@ -557,7 +564,7 @@ def test_operator_settings_status_excludes_legacy_profiles_from_active_profiles(
     local_status = next(item for item in statuses if item["id"] == local.id)
     openrouter_status = next(item for item in statuses if item["id"] == openrouter.id)
     assert local_status["model_fabric_eligible"] is False
-    assert local_status["model_fabric_exclusion_reason"] == "provider_kind_not_allowed"
+    assert local_status["model_fabric_exclusion_reason"] == "provider_family_excluded"
     assert openrouter_status["model_fabric_eligible"] is True
 
 

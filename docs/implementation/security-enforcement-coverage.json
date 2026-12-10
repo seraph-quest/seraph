@@ -1,6 +1,6 @@
 {
   "schema": "seraph.security_enforcement_coverage.v1",
-  "as_of": "2026-07-10",
+  "as_of": "2026-12-10",
   "milestone_issue": 738,
   "critic_disposition": {
     "original_review": "changes_requested",
@@ -77,19 +77,11 @@
     },
     {
       "id": "model.local_route",
-      "boundary": "Backend to local model or VLM endpoint",
+      "boundary": "Backend to the operator's own model server (ADR-040); the env-driven local model and VLM path is retired, and a request without a governed context is refused before contact",
       "milestone_status": "owned_by_downstream",
       "existing_evidence": "partial",
       "owner_issue": 740,
-      "required_proof": "Universal capability and endpoint validation, resolver/address pinning, redirect revalidation, classified payload, actual-route receipt, and failure behavior"
-    },
-    {
-      "id": "model.strict_local_candidate_gate",
-      "boundary": "Strict-local synchronous completion candidate to primary or fallback transport",
-      "milestone_status": "enforced_in_738",
-      "existing_evidence": "real",
-      "owner_issue": 738,
-      "required_proof": "backend/src/llm_runtime.py and backend/tests/test_llm_runtime.py prove every local_runtime_only primary/fallback candidate is evaluated before transport; only trusted local provider kinds plus HTTP(S) localhost or literal RFC1918/ULA/loopback/link-local addresses pass, while free-form local capability, suffix, single-label, public, unspecified, and profile-spoof targets are not called"
+      "required_proof": "Own-server endpoint check and slot contract, universal capability and endpoint validation, classified payload, actual-route receipt, and failure behavior"
     },
     {
       "id": "model.remote_egress",

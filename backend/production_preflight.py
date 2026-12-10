@@ -45,6 +45,18 @@ NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
 # The retired route's canonical base (ADR-035): checked only so it is never
 # loosened, never required to be configured.
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+# ADR-040: the retired env-driven local model path. These names are ignored
+# (they create no route), so the preflight lists a set one by name and never
+# fails on it. Kept equal to ``config.settings.RETIRED_LOCAL_MODEL_ENV_NAMES``
+# (a test checks); this module does not import settings.
+RETIRED_LOCAL_MODEL_ENV_NAMES = (
+    "LOCAL_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_API_BASE", "LOCAL_RUNTIME_PATHS",
+    "LOCAL_RUNTIME_CONTEXT_WINDOW_TOKENS", "LOCAL_RUNTIME_PROMPT_SAFETY_RATIO",
+    "LOCAL_RUNTIME_TOOL_RESERVE_TOKENS", "LOCAL_RUNTIME_MIN_SECTION_TOKENS",
+    "SERAPH_VLM_MODE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL", "SERAPH_VLM_API_KEY",
+    "SERAPH_VLM_FEEDER_WINDOW", "LOCAL_VLM_BASE_URL", "LOCAL_VLM_MODEL", "LOCAL_VLM_API_KEY",
+    "LOCAL_VLM_TIMEOUT_SECONDS",
+)
 NATIVE_HOST_MODE = "native"
 LOOPBACK_ADDRESSES = frozenset({"127.0.0.1", "::1"})
 DEFAULT_WORKSPACE = "/app/data"
@@ -180,6 +192,13 @@ def _production_mount_check(env: Mapping[str, str]) -> Check:
     )
 
 
+def _retired_names_set(env: Mapping[str, str]) -> list[str]:
+    """Retired local-model names that carry a value, matched case-insensitively
+    like settings loading and the runtime notice. Names only, never values."""
+    present = {str(name).upper() for name in env if _value(env, str(name))}
+    return [name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if name in present]
+
+
 def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     """NEAR TEE inference receipt (ADR-035, #1398).
 
@@ -187,17 +206,15 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     operator Settings, not deployment env, so this offline check reports them
     as Settings-owned and never as live. It still fails the static
     configuration on every env value that could add a route besides NEAR TEE:
-    a fallback route, a local model or VLM endpoint, or any of the retired
-    OpenRouter route's pins being loosened (provider-only, fallbacks,
-    required parameters, data collection, API base). It no longer requires
-    OpenRouter to be configured (#1398).
+    a fallback route, or any of the retired OpenRouter route's pins being
+    loosened (provider-only, fallbacks, required parameters, data collection,
+    API base). It no longer requires OpenRouter to be configured (#1398).
+    Retired local-model variables (ADR-040) create no route: a set one is
+    listed by name under ``ignored_retired_env`` and never fails the check.
     """
     reasons: list[str] = []
     if _value(env, "FALLBACK_MODEL") or _value(env, "FALLBACK_MODELS") or _value(env, "FALLBACK_LLM_API_BASE"):
         reasons.append("fallback_route_configured")
-    if any(_value(env, name) for name in ("LOCAL_MODEL", "LOCAL_LLM_API_BASE", "SERAPH_VLM_MODE",
-                                          "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL")):
-        reasons.append("local_inference_configured")
     # Retired route pins (ADR-035): OpenRouter is not contacted, and these
     # must never be loosened while its settings still exist.
     if not _bool(_value(env, "OPENROUTER_PROVIDER_ONLY"), default=True):
@@ -233,6 +250,7 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
         "status": "configuration_required",
         "configuration_status": "configuration_required" if deduped_reasons else "settings_owned",
         "reasons": deduped_reasons,
+        "ignored_retired_env": _retired_names_set(env),
         "live_proof": "unknown",
         "probe_performed": False,
         "local_fallback": "disabled",
@@ -681,6 +699,9 @@ def _format_text(report: Mapping[str, object]) -> str:
         f"Inference reasons: {reasons}",
         "GPU/CUDA/model weights/local model server/VLM wrapper: not required",
     ))
+    if ignored := list(inference.get("ignored_retired_env") or ()):
+        lines.append("Ignored retired local-model settings (ADR-040, they create no route): "
+                     + ", ".join(str(item) for item in ignored))
     return "\n".join(lines)
 
 

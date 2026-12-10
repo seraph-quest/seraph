@@ -9,8 +9,6 @@ import {
   screenshotFolderDisplayPath,
   screenshotFolderStateTone,
   sourceLabel,
-  vlmReachabilityLabel,
-  vlmReachabilityTone,
   type ArtifactStorageSettings,
   type ArtifactStorageState,
   type ScreenshotFolderPickResult,
@@ -339,25 +337,6 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                       }
                       tone={screenshotFolderSource.analysis.provider === "not_configured" ? "warn" : "good"}
                     />
-                    {screenshotFolderSource.analysis.runtime && (
-                      <>
-                        <ArtifactRow
-                          label="Runtime"
-                          value={
-                            screenshotFolderSource.analysis.runtime.configured
-                              ? `${screenshotFolderSource.analysis.runtime.mode} · ${screenshotFolderSource.analysis.runtime.base_url}` +
-                                (screenshotFolderSource.analysis.runtime.backend_url ? ` -> ${screenshotFolderSource.analysis.runtime.backend_url}` : "")
-                              : "not configured"
-                          }
-                          tone={screenshotFolderSource.analysis.runtime.configured ? "good" : "warn"}
-                        />
-                        <ArtifactRow
-                          label="Reach"
-                          value={vlmReachabilityLabel(screenshotFolderSource.analysis.runtime)}
-                          tone={vlmReachabilityTone(screenshotFolderSource.analysis.runtime)}
-                        />
-                      </>
-                    )}
                     <ArtifactRow
                       label="Ingested"
                       value={

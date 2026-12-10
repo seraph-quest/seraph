@@ -1220,10 +1220,6 @@ async def _report_completion(transport_messages, *, root: Any = None):
         max_tokens=900,
         timeout=settings.agent_briefing_timeout,
         runtime_path="end_of_day_goal_report",
-        # The active phase has one governed OpenRouter inference route.  The
-        # workload policy, rather than a legacy local-only flag, controls
-        # whether this cloud request may dispatch.
-        local_runtime_only=False,
         request_context=build_canonical_inference_context(
             "end_of_day_goal_report",
             payload=transport_messages,

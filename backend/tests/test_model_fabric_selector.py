@@ -61,7 +61,9 @@ def _legacy_provider_compatibility_mode(monkeypatch):
 def _profile(*, remote: bool = False, **changes) -> ProviderProfile:
     values = {
         "id": "remote" if remote else "local",
-        "provider_kind": "openai_compatible" if remote else "local",
+        # ADR-040: the "local" provider kind is retired; a loopback
+        # OpenAI-compatible endpoint stands in for the local endpoint class.
+        "provider_kind": "openai_compatible",
         "model": "model-v1",
         "api_base": "https://models.example/v1" if remote else "http://127.0.0.1:8000/v1",
         "capabilities": ("text",),
@@ -170,15 +172,19 @@ def test_endpoint_classification_is_literal_and_rejects_credential_or_query_leak
 
 def test_candidate_binds_exact_adapter_transport_endpoint():
     litellm = candidate_from_profile(_profile())
-    vlm = candidate_from_profile(
+    embeddings = candidate_from_profile(
         _profile(
             api_base="http://192.168.1.26:8001/v1",
-            transport_adapter="vlm_analyze_file",
+            capabilities=("embedding",),
+            transport_adapter="openai_compatible_embeddings",
         )
     )
 
     assert litellm.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
-    assert vlm.endpoint == "http://192.168.1.26:8001/v1/analyze-file"
+    assert embeddings.endpoint == "http://192.168.1.26:8001/v1/embeddings"
+    # ADR-040: the multipart VLM file adapter is retired; it has no endpoint.
+    with pytest.raises(ValueError, match="unsupported model-fabric transport adapter"):
+        candidate_from_profile(_profile(transport_adapter="vlm_analyze_file"))
 
 
 def test_selector_requires_fresh_exact_proof_and_profile_metadata():
@@ -532,10 +538,10 @@ async def test_streaming_preflight_binds_exact_candidate_transport_body(monkeypa
         }
     )
 @pytest.mark.asyncio
-async def test_streaming_executor_rejects_vlm_adapter_with_zero_transport():
+async def test_streaming_executor_rejects_non_chat_adapter_with_zero_transport():
     profile = _profile(
         capabilities=("text", "streaming"),
-        transport_adapter="vlm_analyze_file",
+        transport_adapter="openai_compatible_embeddings",
     )
     context = _context(fallback_allowed=False)
 
@@ -722,7 +728,7 @@ def test_provider_profile_payload_migrates_into_canonical_contract():
     profile = _profile_from_payload(
         "team-local",
         {
-            "provider_kind": "local",
+            "provider_kind": "openai_compatible",
             "model": "model-v1",
             "api_base": "http://127.0.0.1:8000/v1",
             "capabilities": ["text"],
@@ -1033,7 +1039,9 @@ def test_final_payload_binding_replaces_digest_and_records_control_provenance():
         ("openai", "OPENAI_API_KEY", None),
         ("openai", "OPENROUTER_API_KEY", "credential_ref_not_allowed"),
         ("openai_compatible", "OPENAI_API_KEY", "credential_ref_not_allowed"),
-        ("ollama", "LOCAL_LLM_API_KEY", None),
+        # ADR-040: the retired local credential refs bind to nothing.
+        ("openai_compatible", "LLM_API_KEY", None),
+        ("openai_compatible", "LOCAL_LLM_API_KEY", "credential_ref_not_allowed"),
     ],
 )
 def test_provider_scoped_credential_reference_contract(provider_kind, secret_env, expected):
@@ -1047,8 +1055,6 @@ def test_provider_scoped_credential_reference_contract(provider_kind, secret_env
     [
         ("openai", "https://evil.example/v1", "OPENAI_API_KEY", "credential_destination_mismatch"),
         ("openai_compatible", "https://evil.example/v1", "OPENAI_API_KEY", "credential_ref_not_allowed"),
-        ("local", "https://evil.example/v1", "LOCAL_LLM_API_KEY", "credential_destination_mismatch"),
-        ("openai_compatible", "https://evil.example/v1", "SERAPH_VLM_API_KEY", "credential_destination_mismatch"),
         ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", None),
         # ADR-035: historical credential binding is pinned behind the explicit
         # legacy fixture; by default the retired provider is denied first.
@@ -1056,8 +1062,6 @@ def test_provider_scoped_credential_reference_contract(provider_kind, secret_env
             marks=pytest.mark.openrouter_legacy),
         ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter_retired"),
         ("openai_compatible", "https://models.example/v1", "LLM_API_KEY", None),
-        ("local", "http://127.0.0.1:8000/v1", "LOCAL_LLM_API_KEY", None),
-        ("openai_compatible", "http://192.168.1.26:8001/v1", "SERAPH_VLM_API_KEY", None),
     ],
 )
 def test_credentials_are_bound_to_provider_and_destination(
@@ -1121,7 +1125,6 @@ async def test_legacy_openrouter_profile_with_openai_credential_is_zero_transpor
     [
         ("openrouter", "openrouter/anthropic/claude-sonnet-4", "anthropic/claude-sonnet-4"),
         ("openai", "openai/gpt-4.1-mini", "gpt-4.1-mini"),
-        ("ollama", "ollama/qwen2.5:7b", "qwen2.5:7b"),
         ("openai_compatible", "openai/foo", "openai/foo"),
     ],
 )

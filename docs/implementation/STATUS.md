@@ -1929,6 +1929,19 @@ prompt JSON. Every call runs in the shared broker at zero cost; a failure
 never falls back to NEAR. Covered by `backend/tests/test_own_server_vision_embedding.py`
 against a fake server.
 
+PR 5 retires the env-driven local model path, so the own server is the only
+path to an operator-run model. A completion or agent call without a governed
+request context is refused before any contact (`no_governed_route`); the
+direct LiteLLM and model-wrapper `generate` transports are deleted, and the
+dispatch inventory test proves none remains. The `local`/`ollama` provider
+kinds, local-gemma profiles, the strict-local gate, the local runtime profile
+verifier, the GPU/VLM wrapper runtime and their settings are gone; the old
+`LOCAL_*`, `SERAPH_VLM_*` and `LOCAL_VLM_*` variables are ignored, named (never
+valued) in a startup notice and in the production preflight's
+`ignored_retired_env`. Covered by `backend/tests/test_retired_local_model_path.py`.
+The startup notice call and the `app.py` runtime-label cleanup land after the
+app-startup move (#1461).
+
 ## NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
 **Partial** until live operator use. The `near_tee` provider adapter serves the

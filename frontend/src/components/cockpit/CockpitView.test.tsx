@@ -724,9 +724,8 @@ describe("CockpitView", () => {
 
     const homeContinuityCalls = fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/observer/continuity")).length;
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
-    // #1368 slice 7: Connections opens on its list; the desktop shell and presence are folded below it.
-    expect(await screen.findByRole("heading", { name: "What's connected" })).toBeInTheDocument();
-    fireEvent.click(screen.getByText("Desktop app and Telegram capture"));
+    // #1368 slice 7: the desktop shell and presence are folded below the (signed-in only) list.
+    fireEvent.click(await screen.findByText("Desktop app and Telegram capture"));
     fireEvent.click(screen.getByText("Seraph's presence"));
     expect(await screen.findByText("Desktop shell", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     expect(await screen.findByText("Seraph presence", { selector: ".cockpit-window-title" })).toBeInTheDocument();
@@ -747,6 +746,9 @@ describe("CockpitView", () => {
         }] }));
       }
       if (url.endsWith("/api/capabilities/mail/connections")) return Promise.resolve(mockResponse({ connections: [] }));
+      if (url.endsWith("/api/auth/session")) {
+        return Promise.resolve(mockResponse({ authenticated: true, principal_id: "operator:one", session_id: "session-1" }));
+      }
       return baselineFetch?.(input, init) ?? Promise.resolve(mockResponse({}));
     });
     useCockpitLayoutStore.setState({ activeSection: "home" });
@@ -761,7 +763,7 @@ describe("CockpitView", () => {
     // A source that didn't answer in the expected shape is shown, not hidden.
     expect(within(list).getByText(/Seraph couldn't check Telegram/)).toBeInTheDocument();
 
-    const folds = ["Seraph's presence", "Desktop app and Telegram capture", "Selected item"].map((summary) => {
+    const folds = ["Permissions: what Seraph is allowed to do", "Seraph's presence", "Desktop app and Telegram capture", "Details of what you selected"].map((summary) => {
       const fold = screen.getByText(summary).closest("details") as HTMLDetailsElement;
       expect(fold.open).toBe(false);
       // The list comes before every fold.
@@ -773,11 +775,32 @@ describe("CockpitView", () => {
     expect(screen.queryByText("Desktop shell", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
     expect(screen.queryByText("Selected item", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByText("Selected item"));
-    expect(folds[2].open).toBe(true);
+    // Closed, the Permissions fold reads no grants.
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/extensions/effective-grants"))).toBe(false);
+
+    fireEvent.click(screen.getByText("Details of what you selected"));
+    expect(folds[3].open).toBe(true);
     expect(await screen.findByText("Selected item", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     // Each account endpoint is read once when the section opens.
     expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/api/calendar/connections"))).toHaveLength(1);
+  });
+
+  it("does not read the account endpoints in Connections while signed out", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/auth/session")) return Promise.resolve(mockResponse({ authenticated: false }, false, 401));
+      return baselineFetch?.(input, init) ?? Promise.resolve(mockResponse({}));
+    });
+    useCockpitLayoutStore.setState({ activeSection: "home" });
+    render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+
+    expect(await screen.findByText("Desktop app and Telegram capture")).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/auth/session"))).toBe(true));
+    expect(screen.queryByRole("heading", { name: "What's connected" })).not.toBeInTheDocument();
+    const accountPaths = ["/api/telegram/status", "/api/calendar/connections", "/api/capabilities/mail/connections", "/api/connectors"];
+    expect(fetchMock.mock.calls.filter(([input]) => accountPaths.some((path) => String(input).endsWith(path)))).toHaveLength(0);
   });
 
   it("refreshes the selected Guardian inspector when current authority changes without captured revision changes", async () => {

@@ -146,7 +146,7 @@ class RepoSandboxSettingsRequest(BaseModel):
 
 # Active screenshot semantic analysis is OpenRouter-only. Retained settings
 # from the historical local/Apple routes are normalized away by the reader.
-_VALID_SCREEN_ANALYSIS_PROVIDERS = frozenset({"", "openrouter", "near_tee"})
+_VALID_SCREEN_ANALYSIS_PROVIDERS = frozenset({"", "openrouter", "near_tee", "own_server"})
 _VALID_TOOL_POLICY_MODES = set(TOOL_POLICY_MODES)
 _VALID_MCP_POLICY_MODES = set(MCP_POLICY_MODES)
 _VALID_APPROVAL_MODES = {"off", "high_risk"}
@@ -529,12 +529,13 @@ def _strip_derived_screen_fields(payload: dict[str, object], *, explicit_provide
     state and is never persisted here."""
     selected = payload.pop("provider_selected", None)
     for derived in ("provider_blocked_reason", "daemon_cloud_provider", "daemon_capture_handoff",
-            "near_tee_vision_available", "settings_unreadable", "deprecated_compatibility_fields"):
+            "near_tee_vision_available", "own_server_vision_available", "settings_unreadable",
+            "deprecated_compatibility_fields"):
         payload.pop(derived, None)
-    if payload.get("provider") in {"", None} and selected == "near_tee" and not explicit_provider:
-        # Keep the operator's NEAR TEE choice across a temporarily unavailable slot.
-        payload["provider"] = "near_tee"
-    if payload.get("provider") == "near_tee":
+    if payload.get("provider") in {"", None} and selected in {"near_tee", "own_server"} and not explicit_provider:
+        # Keep the operator's vision-slot choice across a temporarily unavailable slot.
+        payload["provider"] = selected
+    if payload.get("provider") in {"near_tee", "own_server"}:
         payload["model"] = ""
 
 
@@ -1198,7 +1199,11 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
         from src.observer.screen_analysis_settings import selectable_screen_analysis_providers
         if body.provider == "near_tee" and body.provider not in selectable_screen_analysis_providers():
             raise HTTPException(status_code=422, detail={"code": "near_tee_vision_slot_required",
-                "message": "Configure and consent to the NEAR TEE vision slot in model settings first."})
+                "message": "Set up the vision slot (screenshots) in Settings → Model and allow it first."})
+        if body.provider == "own_server" and body.provider not in selectable_screen_analysis_providers():
+            # ADR-040: the screenshots slot on the operator's own server.
+            raise HTTPException(status_code=422, detail={"code": "own_server_vision_slot_required",
+                "message": "Set up the vision slot (screenshots) in Settings → Model and allow it first."})
         if body.provider in _VALID_SCREEN_ANALYSIS_PROVIDERS and body.provider not in selectable_screen_analysis_providers():
             raise HTTPException(status_code=422, detail={"code": OPENROUTER_RETIRED_REASON,
                 "message": "OpenRouter is retired (ADR-035); no cloud screenshot provider can be selected."})

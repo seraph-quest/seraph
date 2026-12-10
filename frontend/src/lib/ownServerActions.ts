@@ -3,12 +3,15 @@ import { apiFetch } from "./api";
 import {
   OWN_SERVER_TEST_MAX_SECONDS, normalizeModelFabricSettings, normalizeOwnServerCheck, normalizeOwnServerTest,
 } from "./modelFabric";
-import type { ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerTestResult } from "./modelFabric";
+import type {
+  ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerSlotName, OwnServerTestCapability, OwnServerTestResult,
+} from "./modelFabric";
 
 /**
  * ADR-040 settings actions for the operator's own server: "Check server"
  * (reads the model list; no inference, no operator content) and "Test" (one
- * real request with fixed text). Both run only on the operator's click.
+ * real request with fixed content), and the own-server memory re-index. All run
+ * only on the operator's click.
  */
 
 /** The page stopped waiting for a reply; the request may still be running. */
@@ -79,14 +82,65 @@ export async function postOwnServerCheck(revision: number, baseUrl?: string, api
   return { settings: normalizeModelFabricSettings(body), check };
 }
 
-/** "Test": one real request with fixed text to the text slot's model. */
-export async function postOwnServerTest(slotTimeoutSeconds: number): Promise<OwnServerTestResult> {
+/** The Test each slot runs by default. */
+const DEFAULT_CAPABILITY: Record<OwnServerSlotName, OwnServerTestCapability> = { text: "text", vision: "vision", embedding: "embedding" };
+
+/**
+ * "Test": one real request with fixed content (no operator data) to a slot's
+ * model: fixed text (text), a tiny fixed image or a fixed JSON-schema request
+ * (vision), or one fixed sentence whose vector size is reported (embedding).
+ */
+export async function postOwnServerTest(
+  slotTimeoutSeconds: number, slot: OwnServerSlotName = "text", capability: OwnServerTestCapability = DEFAULT_CAPABILITY[slot],
+): Promise<OwnServerTestResult> {
   const timeout = Math.max(1, Math.min(Math.ceil(slotTimeoutSeconds), OWN_SERVER_TEST_MAX_SECONDS));
   const response = await post("/api/settings/model-fabric/canary", {
-    profile_id: "own_server.text", capability: "text", timeout_seconds: timeout,
+    profile_id: `own_server.${slot}`, capability, timeout_seconds: timeout,
   }, timeout + 30);
   if (!response.ok) throw await refusal(response);
   const result = normalizeOwnServerTest(await response.json());
   if (!result) throw new OwnServerRequestError("own_server_response_invalid", null, response.status);
   return result;
+}
+
+/** Starting or cancelling a re-index answers quickly; the run itself is a background job. */
+const REINDEX_WAIT_SECONDS = 30;
+const REINDEX_PATH = "/api/settings/model-fabric/near-tee/embedding-reindex";
+
+/** An idempotency key for one start click. */
+export function requestUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  // A canonical RFC 4122 version 4 UUID from the platform's secure random source.
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export interface OwnServerReindexStart {
+  revision: number;
+  maxItems: number;
+  /** `destination.id` from the status the operator looked at; the backend refuses any other. */
+  destinationId: string;
+}
+
+/**
+ * Start (or resume) the memory re-index on the embedding slot's provider. Only
+ * from the operator's click with their tick naming the destination; it never
+ * starts by itself.
+ */
+export async function postOwnServerReindexStart({ revision, maxItems, destinationId }: OwnServerReindexStart): Promise<void> {
+  const response = await post(REINDEX_PATH, {
+    expected_policy_revision: revision, max_items: maxItems, memory_egress_acknowledged: true,
+    request_uuid: requestUuid(), memory_egress_destination: destinationId,
+  }, REINDEX_WAIT_SECONDS);
+  if (!response.ok) throw await refusal(response);
+}
+
+/** Cancel a running re-index; starting again later resumes from its checkpoint. */
+export async function postOwnServerReindexCancel(jobId: string): Promise<void> {
+  const response = await post(`${REINDEX_PATH}/cancel`, { job_id: jobId }, REINDEX_WAIT_SECONDS);
+  if (!response.ok) throw await refusal(response);
 }

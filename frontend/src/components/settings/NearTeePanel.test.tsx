@@ -270,3 +270,14 @@ it("hides the NEAR controls of a slot that runs on the operator's own server (AD
   expect(screen.getByTestId("near-tee-text-own-server")).toHaveTextContent("runs on your own server");
   expect(screen.getByTestId("near-tee-text-own-server")).toHaveTextContent("Settings → Model");
 });
+
+it("offers no NEAR embedding controls or NEAR re-index when memory search runs on the operator's own server (ADR-040 PR 4)", () => {
+  const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
+  render(<NearTeePanel setup={null} stale={false} policyRevision={3} onSave={vi.fn()} ownServerSlots={["embedding"]} />);
+  expect(screen.queryByRole("button", { name: "Start re-index" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save embedding slot" })).toBeNull();
+  expect(screen.queryByLabelText("Acknowledge re-index memory egress")).toBeNull();
+  expect(screen.getByTestId("near-tee-embedding-own-server")).toHaveTextContent("memory search runs on your own server");
+  expect(screen.getByTestId("near-tee-embedding-own-server")).toHaveTextContent("Settings → Model");
+  expect(fetch).not.toHaveBeenCalled();
+});

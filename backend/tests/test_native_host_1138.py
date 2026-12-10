@@ -618,7 +618,7 @@ def test_prod_local_names_both_production_paths(tmp_path):
     result = _manage(tmp_path, "local_up")
     assert result.returncode == 1
     assert "-e prod host up' (native host, recommended" in result.stderr
-    assert "-e prod up -d' (Docker, no agent commands until #1135)" in result.stderr
+    assert "-e prod up -d' (Docker; agent commands need the seraph-backend AppArmor profile on AppArmor hosts)" in result.stderr
 
 
 # ---------------------------------------------------------------- preflight

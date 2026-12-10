@@ -47,14 +47,18 @@ from src.model_fabric.remote_inference_admission import (
     get_remote_inference_admission_broker,
 )
 from src.model_fabric.near_tee import NearTeeError
+from src.model_fabric.own_server_endpoint import OwnServerError
 from src.security.trust_contract import EgressClass
 from src.workflows.inference_accounting import InferenceAccountingError
 from src.observer.screen_analysis_settings import (
     NEAR_TEE_SCREEN_ANALYSIS_PROVIDER,
+    OWN_SERVER_SCREEN_ANALYSIS_PROVIDER,
+    SLOT_SCREEN_ANALYSIS_PROVIDERS,
     effective_screen_analysis_enabled,
     effective_screen_analysis_model,
     effective_screen_analysis_provider,
     near_tee_vision_route,
+    vision_slot_route,
 )
 from src.observer.screenshot_analysis_contract import (
     ScreenshotAnalysis,
@@ -97,8 +101,10 @@ def effective_vision_route() -> str | None:
     No fallback between them.
     """
     provider = effective_screen_analysis_provider().lower()
-    if provider == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
-        return NEAR_TEE_SCREEN_ANALYSIS_PROVIDER if near_tee_vision_route() is not None else None
+    if provider in SLOT_SCREEN_ANALYSIS_PROVIDERS:
+        # ADR-040: the route follows the vision slot's provider; no fallback.
+        route = vision_slot_route()
+        return route[0] if route is not None else None
     from src.model_fabric.retirement import openrouter_retired
     if openrouter_retired():
         return None
@@ -106,8 +112,11 @@ def effective_vision_route() -> str | None:
 
 
 def _screenshot_profile_id() -> str:
-    if effective_vision_route() == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
+    route = effective_vision_route()
+    if route == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
         return "near_tee.vision"
+    if route == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER:
+        return "own_server.vision"
     profile_id = openrouter_profile_id_for_runtime_path("screenshot_image_analysis")
     return SCREENSHOT_VLM_PROFILE_ID if profile_id == "openrouter" else profile_id
 
@@ -124,12 +133,15 @@ def screenshot_semantic_analysis_enabled() -> bool:
     route = effective_vision_route()
     if route == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
         return _near_tee_vision_enabled()
+    if route == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER:
+        return _near_tee_vision_enabled(OWN_SERVER_SCREEN_ANALYSIS_PROVIDER)
     if route != "openrouter":
         return False
     return _openrouter_vision_enabled()
 
 
-def _near_tee_vision_enabled() -> bool:
+def _near_tee_vision_enabled(provider: str = NEAR_TEE_SCREEN_ANALYSIS_PROVIDER) -> bool:
+    """The canonical screenshot route is the vision slot of ``provider``."""
     try:
         policy = effective_workload_policy("screenshot_image_analysis")
     except Exception:
@@ -138,7 +150,7 @@ def _near_tee_vision_enabled() -> bool:
         policy.egress_class is EgressClass.CLOUD_ALLOWED_FULL
         and bool(policy.cloud_egress_acknowledged)
         and not policy.fallback_allowed
-        and tuple(policy.allowed_provider_kinds) == (NEAR_TEE_SCREEN_ANALYSIS_PROVIDER,)
+        and tuple(policy.allowed_provider_kinds) == (provider,)
     )
 
 
@@ -196,6 +208,10 @@ async def screenshot_semantic_analysis_ready(*, timeout_seconds: float = 2.0) ->
     """Return true when remote vision is configured without paid probing."""
     if not screenshot_semantic_analysis_enabled():
         return False
+    if effective_vision_route() == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER:
+        # ADR-040: no capability is gated on a proof for the operator's own
+        # server; it serves the request or the request fails visibly.
+        return True
     return await _vision_profile_proofs_ready(timeout_seconds=timeout_seconds)
 
 
@@ -208,7 +224,8 @@ async def screenshot_semantic_analysis_background_slots(*, timeout_seconds: floa
     """Return one bounded remote-inference feeder slot when queue capacity exists."""
     if not screenshot_semantic_analysis_enabled():
         return 0
-    proofs_ready = await _vision_profile_proofs_ready(timeout_seconds=timeout_seconds)
+    proofs_ready = (effective_vision_route() == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER
+        or await _vision_profile_proofs_ready(timeout_seconds=timeout_seconds))
     try:
         status = await get_remote_inference_admission_broker().status()
     except Exception:
@@ -316,8 +333,11 @@ async def analyze_screenshot_image(image_path: Path, artifacts: dict[str, Any]) 
         return None
     _dispatch_image.set(None)
     try:
-        if effective_vision_route() == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
+        route = effective_vision_route()
+        if route == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
             return await _analyze_with_near_tee(image_path, artifacts)
+        if route == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER:
+            return await _analyze_with_own_server(image_path, artifacts)
         return await _analyze_with_openrouter(image_path, artifacts)
     except NoCompliantModelRouteError as exc:
         raise ScreenshotSemanticAnalysisError("remote_inference_blocked:no_compliant_route") from exc
@@ -338,6 +358,9 @@ async def analyze_screenshot_image(image_path: Path, artifacts: dict[str, Any]) 
         raise ScreenshotSemanticAnalysisError(f"remote_inference_blocked:{_bounded_reason(code)}") from exc
     except NearTeeError as exc:
         # A content-safe NEAR failure code; provider bodies are never copied.
+        raise ScreenshotSemanticAnalysisError(_bounded_reason(exc.code)) from exc
+    except OwnServerError as exc:
+        # A content-safe own-server failure code (ADR-040); no fallback.
         raise ScreenshotSemanticAnalysisError(_bounded_reason(exc.code)) from exc
 
 
@@ -368,6 +391,11 @@ def screenshot_analysis_status_detail(
         payload["tee_hosting"] = _near_tee_vision_hosting_label()
         if (image := _dispatch_image.get()) is not None:
             # Dimensions only; never image bytes.
+            payload["image"] = dict(image)
+    elif payload["provider"] == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER:
+        payload["profile_id"] = "own_server.vision"
+        payload["own_server_label"] = _own_server_vision_label()
+        if (image := _dispatch_image.get()) is not None:
             payload["image"] = dict(image)
     if reason:
         payload["reason"] = _bounded_reason(reason)
@@ -805,6 +833,100 @@ async def _analyze_with_near_tee(image_path: Path, artifacts: dict[str, Any]) ->
     if analysis is None:
         # Contact happened and its cost was settled; no output is adopted.
         raise ScreenshotSemanticAnalysisError(hooks.failure_code or "near_tee_empty_output")
+    return analysis
+
+
+def _own_server_vision_label() -> str | None:
+    """The honest label of the own-server vision slot (ADR-040)."""
+    try:
+        from src.model_fabric.configuration import own_server_label
+        return own_server_label(getattr(read_model_fabric_configuration().own_server, "base_url", None), "vision")
+    except Exception:
+        return None
+
+
+def own_server_vision_max_timeout_seconds() -> float:
+    """Longest own-server vision request the background analysis job can carry
+    (job budget minus a fixed margin; the own server needs no billing lookup)."""
+    try:
+        job_budget = float(settings.screenshot_folder_analysis_job_timeout_seconds)
+    except (TypeError, ValueError):
+        job_budget = float(REMOTE_SCREENSHOT_TIMEOUT_SECONDS)
+    return max(job_budget - NEAR_TEE_VISION_JOB_MARGIN_SECONDS, 1.0)
+
+
+async def _analyze_with_own_server(image_path: Path, artifacts: dict[str, Any]) -> ScreenshotAnalysis:
+    """Send one bounded screenshot to the vision slot on the operator's own server (ADR-040).
+
+    Precontact denials persist a denied route receipt where a context exists
+    and become ``remote_inference_blocked:<reason>``. The request runs inside
+    the shared broker lease at zero cost; the answer is untrusted data parsed
+    by the strict Seraph contract inside the lease, so an invalid answer is a
+    failed attempt. A server that is down fails the analysis; there is no
+    fallback to NEAR.
+    """
+    from src.model_fabric import persist_denied_route
+    from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.own_server import OwnServerDenied, own_server_precontact_reason, own_server_transport
+    from src.model_fabric.own_server_vision import prepare_own_server_vision_call
+
+    original = image_path.read_bytes()
+    if len(original) > MAX_IMAGE_BYTES:
+        raise ScreenshotSemanticAnalysisError("remote_inference_blocked:own_server_request_too_large")
+    media_type = _sniffed_media_type(original)
+    if media_type is None:
+        raise ScreenshotSemanticAnalysisError("remote_inference_blocked:own_server_vision_media_type_unsupported")
+    original_width, original_height = _screenshot_dimensions(original, artifacts)
+    image_bytes, sent_media_type, width, height = await asyncio.to_thread(
+        _prepare_vision_image, original, media_type, original_width, original_height)
+    reencoded = image_bytes is not original
+    del original
+    _dispatch_image.set({"original_width": original_width, "original_height": original_height,
+        "sent_width": width, "sent_height": height, "sent_media_type": sent_media_type, "reencoded": reencoded})
+    metadata = {
+        "captured_at": artifacts.get("created_at"),
+        "source": artifacts.get("source") or "screenshot_folder",
+        "filename": image_path.name,
+        "image_sha256": artifacts.get("image_sha256"),
+        "file_format": artifacts.get("file_format"),
+        "width": width,
+        "height": height,
+    }
+    try:
+        call, structured = await prepare_own_server_vision_call(prompt=screenshot_analysis_prompt(metadata),
+            image_bytes=image_bytes, media_type=sent_media_type, width=width, height=height,
+            response_schema=ScreenshotAnalysis.model_json_schema(),
+            max_timeout_seconds=own_server_vision_max_timeout_seconds())
+    except OwnServerDenied as denied:
+        context = getattr(denied, "denied_context", None)
+        if context is not None:
+            await persist_denied_route(context=context, decision=denied.decision, reason_codes=(denied.code,))
+        raise ScreenshotSemanticAnalysisError(f"remote_inference_blocked:{_bounded_reason(denied.code)}") from None
+    del image_bytes
+    mode = "structured" if structured else "prompt_json"
+    hooks = _OutcomeAwareReceiptHooks(capability_proof_hashes=call.proof_hashes)
+
+    async def adapter(_candidate, follow_redirects: bool):
+        if follow_redirects:
+            raise ScreenshotSemanticAnalysisError("own_server_redirect_refused")
+        outcome = await own_server_transport(call)
+        if outcome.failure_code is not None or outcome.text is None:
+            hooks.failure_code = outcome.failure_code or "own_server_empty_output"
+            return outcome, None
+        try:
+            return outcome, parse_screenshot_analysis_output(outcome.text)
+        except ScreenshotAnalysisContractError:
+            hooks.failure_code = f"own_server_vision_output_invalid:{mode}"
+            return outcome, None
+
+    with bind_precontact_guard(lambda: own_server_precontact_reason(call)):
+        outcome, analysis = await run_preflighted_adapter(context=call.context, decision=call.decision,
+            adapter=adapter, hooks=hooks)
+    persistence = await hooks.persistence_result(call.context.request_id)
+    if persistence is None or not persistence.persisted:
+        raise ScreenshotSemanticAnalysisError("VLM route receipt persistence failed")
+    if analysis is None:
+        raise ScreenshotSemanticAnalysisError(hooks.failure_code or "own_server_empty_output")
     return analysis
 
 

@@ -223,3 +223,117 @@ describe("ModelTab", () => {
     expect(screen.queryByRole("region", { name: "NEAR TEE settings" })).not.toBeInTheDocument();
   });
 });
+
+// ADR-040 PR 4: the rows follow the slot when it runs on the operator's own server.
+describe("Rows for slots on your own server", () => {
+  const SHOT_LABEL = "Your own server — screenshots is sent unencrypted to gpu-host";
+  const MEMORY_LABEL = "Your own server — memory text is sent unencrypted to gpu-host";
+  const ownSlot = (overrides: Raw = {}): Raw => ({
+    model_id: "qwen3-vl", max_input_tokens: 16384, max_output_tokens: 2048, enabled: true, timeout_seconds: 120, temperature: null,
+    provider: "own_server", status: "ready", reason_code: null, reason_label: null, consent_current: true, label: SHOT_LABEL,
+    ...overrides,
+  });
+  const embedding = (overrides: Raw = {}): Raw => ownSlot({ model_id: "bge-m3", max_input_tokens: 8192, max_output_tokens: 1,
+    label: MEMORY_LABEL, max_batch_size: 16, test: { dimension: 1024, checked_at: "2026-12-09T12:00:00+00:00", response_model: null },
+    test_required: false, ...overrides });
+  const index = (overrides: Raw = {}): Raw => ({ provider: "own_server", recall_mode: "lexical", index_complete: false, slot_reason_code: null,
+    measured_dimension: 1024, max_items: 5000, job: null,
+    destination: { provider: "own_server", host: "gpu-host", endpoint_revision: 2, id: "own_server:2:abcdef", label: MEMORY_LABEL },
+    ...overrides });
+  function withOwn({ vision = ownSlot(), memory = embedding(), idx = index(), top = {} }: { vision?: Raw | null; memory?: Raw | null; idx?: Raw | null; top?: Raw } = {}): Raw {
+    const slots: Raw = {};
+    if (vision) slots.vision = vision;
+    if (memory) slots.embedding = memory;
+    return raw({ vision: null, top: { own_server: {
+      status: "ready", reason_code: null, reason_label: null, base_url: "http://gpu-host:18081/v1", host: "gpu-host", scheme: "http",
+      label: "Your own server — text is sent unencrypted to gpu-host", key_present: false, credential_fingerprint: null,
+      slot_providers: { text: "near_tee", vision: vision ? "own_server" : "near_tee", embedding: memory ? "own_server" : "near_tee" },
+      slots, endpoint: null, cost_label: "No charge — this is your own server.", embedding_index: memory ? idx : null,
+    }, ...top } });
+  }
+  const OWN_ON = { analysis_enabled: true, provider: "own_server" };
+
+  it.each([
+    ["off", withOwn(), OFF],
+    ["on", withOwn(), OWN_ON],
+    // A stored "near_tee" also means "analyse on the vision slot".
+    ["on", withOwn(), ON],
+    ["needs_ok", withOwn({ vision: ownSlot({ consent_current: false, status: "blocked", reason_code: "own_server_purpose_consent_required" }) }), OWN_ON],
+    ["needs_ok", withOwn({ vision: ownSlot({ enabled: false }) }), OWN_ON],
+    ["blocked", withOwn({ vision: ownSlot({ status: "blocked", reason_code: "own_server_unreachable" }) }), OWN_ON],
+    ["unreadable", withOwn({ top: { configuration_status: "degraded" } }), OWN_ON],
+  ] as const)("screenshot state %s", (expected, value, screenSettings) => {
+    expect(screenshotRowState(screenSettings, "full", settingsOf(value))).toBe(expected);
+  });
+
+  it("turns screenshot analysis on for the own server without any NEAR consent or check", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { props } = renderRow(settingsOf(withOwn()), OFF as typeof ON);
+    expect(rowStatus("Screenshot analysis")).toHaveTextContent("Off.");
+    expect(screen.queryByLabelText(TEXT_OK)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    await waitFor(() => expect(props.onScreenPatch).toHaveBeenCalledWith({ enabled: true, provider: "own_server" }));
+    expect(props.onSave).not.toHaveBeenCalled();
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("says screenshots are analysed on the own server, at no charge, and never mentions NEAR", () => {
+    renderRow(settingsOf(withOwn()), OWN_ON as typeof ON);
+    expect(rowStatus("Screenshot analysis")).toHaveTextContent("On.");
+    expect(row("Screenshot analysis")).toHaveTextContent("Screenshots are analysed by qwen3-vl on your own server at gpu-host. No charge — this is your own server.");
+    expect(row("Screenshot analysis").textContent).not.toMatch(/NEAR|private|local-only|confidential|verified/);
+    expect(screen.getByRole("button", { name: "Turn off" })).toBeEnabled();
+  });
+
+  it("points at the server settings when screenshots need the operator's OK", () => {
+    const scroll = vi.fn();
+    const target = document.createElement("div");
+    target.id = "settings-own-server";
+    target.scrollIntoView = scroll;
+    document.body.appendChild(target);
+    try {
+      renderRow(settingsOf(withOwn({ vision: ownSlot({ consent_current: false }) })), OWN_ON as typeof ON);
+      expect(rowStatus("Screenshot analysis")).toHaveTextContent("Paused. Screenshots on your own server need your OK.");
+      expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Open server settings" }));
+      expect(scroll).toHaveBeenCalled();
+    } finally { target.remove(); }
+  });
+
+  it("shows why screenshots on the own server are blocked, with no fallback to NEAR", () => {
+    renderRow(settingsOf(withOwn({ vision: ownSlot({ status: "blocked", reason_code: "own_server_unreachable" }) })), OWN_ON as typeof ON);
+    expect(rowStatus("Screenshot analysis")).toHaveTextContent("Screenshot analysis is blocked.");
+    expect(row("Screenshot analysis")).toHaveTextContent("Your own server at gpu-host did not answer.");
+  });
+
+  it.each([
+    ["needs_ok", withOwn({ memory: embedding({ consent_current: false }) })],
+    ["needs_test", withOwn({ memory: embedding({ status: "blocked", test: null, test_required: true, reason_code: "own_server_embedding_test_required" }) })],
+    ["blocked", withOwn({ memory: embedding({ status: "blocked", reason_code: "own_server_unreachable" }) })],
+    ["not_indexed", withOwn()],
+    ["not_indexed", withOwn({ idx: index({ recall_mode: "semantic", index_complete: false }) })],
+    ["on", withOwn({ idx: index({ recall_mode: "semantic", index_complete: true }) })],
+  ] as const)("memory state %s", (expected, value) => {
+    expect(memoryRowState(settingsOf(value))).toBe(expected);
+  });
+
+  it("says memory search needs a Test on the own server, never NEAR's gated wording", () => {
+    render(<MemorySearchRow settings={settingsOf(withOwn({ memory: embedding({ status: "blocked", test: null, test_required: true,
+      reason_code: "own_server_embedding_test_required" }) }))} />);
+    expect(rowStatus("Memory search")).toHaveTextContent("One Test left.");
+    expect(row("Memory search")).toHaveTextContent("Run Test for memory search on your own server at gpu-host in Settings → Model");
+    expect(row("Memory search")).toHaveTextContent("memory search matches words, not meaning.");
+    expect(row("Memory search").textContent).not.toMatch(/NEAR|nothing to turn on/);
+    expect(within(row("Memory search")).getByRole("button", { name: "Open server settings" })).toBeInTheDocument();
+  });
+
+  it("says memories are not indexed yet until the own-server index is complete, then on", () => {
+    const { unmount } = render(<MemorySearchRow settings={settingsOf(withOwn())} />);
+    expect(rowStatus("Memory search")).toHaveTextContent("Off. Your memories aren't indexed on your own server yet.");
+    expect(row("Memory search")).toHaveTextContent("memory search matches words, not meaning.");
+    unmount();
+    render(<MemorySearchRow settings={settingsOf(withOwn({ idx: index({ recall_mode: "semantic", index_complete: true }) }))} />);
+    expect(rowStatus("Memory search")).toHaveTextContent("On.");
+    expect(row("Memory search")).toHaveTextContent("Memory search finds notes by meaning, using your own server at gpu-host.");
+  });
+});

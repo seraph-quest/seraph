@@ -383,6 +383,8 @@ class OwnServerSlotInput(BaseModel):
     max_output_tokens: int = Field(strict=True, ge=1, le=131_072)
     timeout_seconds: float = Field(default=120, ge=1, le=600, allow_inf_nan=False)
     temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
+    # Embedding slot only (ADR-040 PR 4): inputs per /embeddings request.
+    max_batch_size: int | None = Field(default=None, strict=True, ge=1, le=64)
     # The explicit acknowledgement: this slot's data goes to the operator's
     # server as sent (plain HTTP or HTTPS, as the label says).
     data_egress_acknowledged: bool = Field(default=False, strict=True)
@@ -934,6 +936,10 @@ async def _put_own_server(body, persisted):
             continue
         if name not in OWN_SERVER_IMPLEMENTED_SLOTS and slot_input.enabled:
             raise HTTPException(status_code=422, detail="own_server_slot_not_implemented")
+        if name == "embedding" and slot_input.temperature is not None:
+            raise HTTPException(status_code=422, detail="own_server_embedding_temperature_unsupported")
+        if name != "embedding" and slot_input.max_batch_size is not None:
+            raise HTTPException(status_code=422, detail="own_server_batch_size_embedding_only")
         prior_slot = slots.get(name)
         fields = slot_input.model_dump(exclude={"data_egress_acknowledged"})
         slots[name] = OwnServerSlot(**fields,
@@ -1616,11 +1622,24 @@ def _own_server_label(base_url: str | None, slot: str = "text") -> str | None:
     return own_server_label(base_url, slot)
 
 
-async def _own_server_setup_status(configured) -> dict[str, object]:
+def _own_server_structured_mode(profile) -> str:
+    """The mode screenshots use for ``profile``: json_schema only while the
+    stored passing check is bound to this exact profile (ADR-040)."""
+    from src.model_fabric.configuration import own_server_vision_structured, read_model_fabric_configuration
+    try:
+        entry = own_server_vision_structured(read_model_fabric_configuration())
+    except Exception:
+        return "prompt_json"
+    bound = entry is not None and entry.get("profile_hash") == profile.contract_hash and entry.get("model") == profile.model
+    return "json_schema" if bound else "prompt_json"
+
+
+async def _own_server_setup_status(configured, *, read_key: bool = True) -> dict[str, object]:
     """Plain-language own-server status (ADR-040). Never says private,
     local-only, TEE or verified: the label says where the data goes and how."""
-    from src.model_fabric.configuration import (OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, own_server_endpoint_for,
-        own_server_slot_block_reason, read_own_server_endpoint, slot_provider)
+    from src.model_fabric.configuration import (OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, own_server_embedding_test,
+        own_server_endpoint_for, own_server_route_block_reason, own_server_slot_block_reason,
+        own_server_vision_structured, read_own_server_endpoint, slot_provider)
     from src.model_fabric.retirement import own_server_reason_label
     setup = configured.own_server
     record = read_own_server_endpoint()
@@ -1630,7 +1649,10 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
             "credential_fingerprint": None, "slot_providers": providers, "slots": {}, "endpoint": None,
             "check_endpoint": "/api/settings/model-fabric/own-server/check"}
     key_present = False
-    if setup.credential_fingerprint is not None:
+    if setup.credential_fingerprint is not None and not read_key:
+        # Runtime status: no vault read per call; the fingerprint stands in.
+        key_present = None
+    elif setup.credential_fingerprint is not None:
         try:
             key = await vault_repository.get(OWN_SERVER_VAULT_KEY)
             key_present = isinstance(key, str) and bool(key) and _fingerprint_secret(key) == setup.credential_fingerprint
@@ -1641,14 +1663,25 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
     for name, slot in sorted((setup.slots or {}).items()):
         if slot is None:
             continue
-        reason = own_server_slot_block_reason(configured, name, record) if providers[name] == "own_server" else None
+        selected_here = providers[name] == "own_server"
+        slot_reason = own_server_slot_block_reason(configured, name, record) if selected_here else None
+        reason = own_server_route_block_reason(configured, name, record) if selected_here else None
         shown = {key: value for key, value in slot.__dict__.items()
             if key not in {"purpose_consent_revision", "consent_endpoint_revision"}}
+        test = own_server_embedding_test(configured, record) if name == "embedding" else None
+        structured = own_server_vision_structured(configured, record) if name == "vision" else None
         slots[name] = {**shown, "provider": providers[name], "profile_id": f"own_server.{name}",
-            "status": ("not_selected" if providers[name] != "own_server" else "ready" if reason is None else "blocked"),
+            "status": ("not_selected" if not selected_here else "ready" if reason is None else "blocked"),
             "reason_code": reason, "reason_label": own_server_reason_label(reason, base_url=setup.base_url) if reason else None,
-            "consent_current": providers[name] == "own_server" and reason is None,
-            "label": _own_server_label(setup.base_url, name)}
+            # Consent is a slot gate; the embedding Test is a separate one-time gate.
+            "consent_current": selected_here and slot_reason is None,
+            "label": _own_server_label(setup.base_url, name),
+            "test": None if test is None else {"dimension": test.get("dimension"), "checked_at": test.get("checked_at"),
+                "response_model": test.get("response_model")},
+            "test_required": name == "embedding" and test is None,
+            "structured_output": None if name != "vision" else {
+                "mode": "json_schema" if structured is not None else "prompt_json",
+                "checked_at": structured.get("checked_at") if structured is not None else None}}
     ready = any(item["status"] == "ready" for item in slots.values())
     selected = [name for name, provider in providers.items() if provider == "own_server"]
     reason = next((slots[name]["reason_code"] for name in selected if name in slots and slots[name]["reason_code"]),
@@ -1656,7 +1689,16 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
             if name not in slots), None)
     from src.model_fabric.own_server_endpoint import parse_base_url
     base = parse_base_url(setup.base_url) if setup.base_url is not None else None
-    return {"status": "ready" if ready else "blocked" if selected else "configured",
+    embedding_index = None
+    if providers.get("embedding") == "own_server":
+        try:
+            from src.memory.near_embedding_reindex import reindex_status
+            embedding_index = await reindex_status()
+        except Exception:
+            embedding_index = {"provider": "own_server", "recall_mode": "lexical",
+                "slot_reason_code": "own_server_embedding_index_unavailable", "destination": None}
+    return {"embedding_index": embedding_index,
+        "status": "ready" if ready else "blocked" if selected else "configured",
         "reason_code": None if ready else reason,
         "reason_label": (None if ready or reason is None
             else own_server_reason_label(reason, base_url=setup.base_url)),
@@ -1674,7 +1716,7 @@ async def _own_server_setup_status(configured) -> dict[str, object]:
 async def _reindex_principal(request: Request):
     from src.auth.service import authenticate_principal
     if not _is_local_request(request):
-        raise HTTPException(status_code=403, detail="NEAR re-index requires a loopback request or an authenticated operator")
+        raise HTTPException(status_code=403, detail="Memory re-index requires a loopback request or an authenticated operator")
     principal = getattr(getattr(request.state, "operator", None), "principal", None) or get_current_trust_principal()
     if principal is None or not principal.authenticated:
         raise HTTPException(status_code=403, detail="authenticated operator required")
@@ -1927,7 +1969,9 @@ async def _near_tee_setup_status(configured, accounting):
         else "blocked" if "blocked" in statuses else "configuration_required")
     try:
         from src.memory.near_embedding_reindex import reindex_status
-        embedding_index = await reindex_status() if slots.get("embedding") is not None else None
+        from src.model_fabric.configuration import OWN_SERVER_PROVIDER_KIND, slot_provider
+        embedding_index = (await reindex_status() if slots.get("embedding") is not None
+            and slot_provider(configured, "embedding") != OWN_SERVER_PROVIDER_KIND else None)
     except Exception:
         embedding_index = {"recall_mode": "lexical", "slot_reason_code": "near_tee_embedding_index_unavailable"}
     return {**base, "configured": True, "status": status, "embedding_index": embedding_index,
@@ -2026,12 +2070,12 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
         # ADR-040 "Test": one fixed request over the pinned own-server client,
         # through the broker and ledger; never the generic canary client.
         from src.model_fabric.configuration import (capture_own_server_credential, own_server_policy_for_runtime,
-            own_server_slot_block_reason, own_server_slot_for_profile)
-        from src.model_fabric.own_server import OWN_SERVER_TEST_CAPABILITIES
+            own_server_slot_block_reason, own_server_slot_for_profile, own_server_slot_policy)
+        from src.model_fabric.own_server import OWN_SERVER_SLOT_TEST_CAPABILITIES
         slot_name = own_server_slot_for_profile(profile.id)
         if slot_name is None:
             raise HTTPException(status_code=403, detail="canary_exact_slot_required")
-        if body.capability not in OWN_SERVER_TEST_CAPABILITIES:
+        if body.capability not in OWN_SERVER_SLOT_TEST_CAPABILITIES[slot_name]:
             raise HTTPException(status_code=422, detail="own_server_capability_check_unsupported")
         if reason := own_server_slot_block_reason(configured, slot_name):
             raise HTTPException(status_code=409, detail=reason)
@@ -2040,8 +2084,13 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
                 expected_fingerprint=configured.own_server.credential_fingerprint)
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc) or "own_server_credential_unavailable") from exc
-        policy = (own_server_policy_for_runtime(configured, "chat_agent")
-            or WorkloadPolicy(runtime_path="capability_probe"))
+        if slot_name == "text":
+            policy = (own_server_policy_for_runtime(configured, "chat_agent")
+                or WorkloadPolicy(runtime_path="capability_probe"))
+        else:
+            # The slot's own exact policy: the embedding Test is what clears
+            # the embedding slot's one-time Test gate, so it never waits on it.
+            policy = own_server_slot_policy("capability_probe", slot_name)
     elif setup is not None and setup.schema_version in {OPENROUTER_SETUP_V2_SCHEMA_VERSION, OPENROUTER_SETUP_V3_SCHEMA_VERSION}:
         # This existing proof generator is an explicit target exception, never
         # an ordinary task-class mapping or an unknown-to-text fallback.
@@ -2080,8 +2129,9 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
         raise HTTPException(status_code=422, detail={"non_routable_reasons": static_reasons})
     if profile.provider_kind == "own_server":
         from src.model_fabric.own_server import own_server_test_body
-        payload = own_server_test_body(profile, max_tokens=16)
-        fixture = {"json": payload, "digest_payload": payload, "output_tokens": payload["max_tokens"]}
+        payload = own_server_test_body(profile, max_tokens=64 if body.capability == "structured_output" else 16,
+            capability=body.capability)
+        fixture = {"json": payload, "digest_payload": payload, "output_tokens": payload.get("max_tokens", 1)}
     else:
         fixture = _canary_fixture(profile, body.capability, vision_structured=vision_structured,
             output_tokens=check_output_tokens)
@@ -2211,13 +2261,35 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
         "proof_persistence": result.proof_persistence.status if result.proof_persistence else "not_persisted",
     }
     if profile.provider_kind == "own_server":
+        from src.model_fabric.own_server import record_own_server_test_result
         from src.model_fabric.retirement import own_server_reason_label
         latency = own_server_observed.get("elapsed_ms")
+        passed = result.outcome == "passed"
+        if passed or own_server_observed.get("schema_mismatch"):
+            # ADR-040: a passing Test, or a structured-output answer that did
+            # not follow the schema, is kept bound to the exact profile. A
+            # failed contact never undoes an earlier pass.
+            try:
+                record_own_server_test_result(profile, body.capability, passed=passed, observed=own_server_observed)
+            except (OSError, ValueError):
+                operator_error = operator_error or "own_server_test_record_unavailable"
+        dimension = own_server_observed.get("dimension") if passed else None
+        message = (f"Your server answered in {latency} ms." if passed and latency is not None
+            else own_server_reason_label(operator_error, default="{Server} did not give a usable answer."))
+        if dimension is not None:
+            message += f" Its vectors have {dimension} numbers."
+        if body.capability == "structured_output" and (passed or own_server_observed.get("schema_mismatch")):
+            message = ("Your server returned schema-checked JSON; screenshots now ask for it." if passed
+                else "Your server did not return schema-checked JSON; screenshots keep using strictly checked "
+                    "prompt JSON.")
         response["own_server_test"] = {
             "latency_ms": latency, "response_model": own_server_observed.get("response_model"),
             "cost_label": "No charge — this is your own server.",
-            "message": (f"Your server answered in {latency} ms." if result.outcome == "passed" and latency is not None
-                else own_server_reason_label(operator_error, default="{Server} did not give a usable answer.")),
+            "dimension": dimension,
+            # The mode screenshots use now; a failed contact leaves it as it was.
+            "structured_mode": (_own_server_structured_mode(profile)
+                if body.capability == "structured_output" else None),
+            "message": message,
         }
     return response
 
@@ -2632,7 +2704,15 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
     except Exception:
         near_tee_status = None
         degraded = True
+    try:
+        # ADR-040: every slot on the operator's own server (text, vision,
+        # embedding) with its plain reason. Local reads only.
+        own_server_status = await _own_server_setup_status(configured, read_key=False)
+    except Exception:
+        own_server_status = None
+        degraded = True
     return {
+        "own_server": own_server_status,
         "status": (
             "degraded"
             if degraded

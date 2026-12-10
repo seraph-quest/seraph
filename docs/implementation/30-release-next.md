@@ -13,7 +13,12 @@ rest of its changes.
 
 ### What you must do
 
-None yet.
+- **Docker installs ([#1135](https://github.com/seraph-quest/seraph/issues/1135)):**
+  rebuild the images. On a Docker host with AppArmor (Ubuntu, Debian), install
+  the backend profile once with `sudo deploy/apparmor/load.sh`; it is kept
+  across reboots. Run it again after updating Seraph or AppArmor. If you run
+  the image without our Compose files, give it the same security options and
+  run the ownership step yourself.
 
 ### What you will notice
 
@@ -30,13 +35,34 @@ None yet.
   management-only backend needs that name. With the `headless` profile the Home
   read model no longer starts. Saved observer, tool and approval modes still load
   in every profile.
+- **Docker installs ([#1135](https://github.com/seraph-quest/seraph/issues/1135)):**
+  `run_command` and `start_process` now work in the backend container (no
+  internet there). Without the AppArmor profile on an AppArmor host they
+  answer `container_apparmor_profile_missing` instead of `container_unsupported`.
+  The backend runs as uid/gid 10001, and on the host the data, log and
+  lifecycle folders are now owned by 10001 instead of root.
 - The **Native** card in Settings → Accounts is now called **Desktop**, and
   links and labels that pointed to "Settings → Accounts → Native" now say
   Desktop. Its controls are under the card's **Details**.
 
 ### Details
 
-None yet.
+- **The Docker backend runs agent commands in the sandbox, as a non-root user**
+  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)). `run_command`
+  and `start_process` now work in both Compose deployments, in the same
+  bubblewrap sandbox as on the native host. They have no internet there.
+  - Before each start, a short `backend-<env>-ownership` step gives the data,
+    log and lifecycle folders to uid 10001, so files the old image wrote as
+    root keep working.
+  - Until the AppArmor profile is installed on an AppArmor host, the backend
+    still starts, and the two tools answer
+    `process_isolation_unavailable:container_apparmor_profile_missing`.
+  - If you run the image without our Compose files, give it the same security
+    options and run the ownership step yourself; otherwise the tools answer
+    `container_sandbox_denied:<host reason>`, and the production preflight
+    refuses folders the runtime user does not own (`container_ownership_mismatch`).
+
+  See the [guide section](./12-current-app-guide.md#agent-command-os-sandbox-1103).
 
 ## Highlights
 
@@ -83,6 +109,15 @@ None yet.
   plain label that says whether text goes unencrypted or over HTTPS to your
   host. Test sends one fixed request on your click. The Model card shows when
   chat runs on your own server, and why it is blocked when it is not.
+- **Screenshots and memory search can run on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+  Settings → Model now offers your own server for screenshots and memory
+  search too. Memory search waits for one Test, which measures the size of
+  your server's vectors; then you start a re-index of your memories into
+  your server, after ticking a box that names it. Until that finishes, recall
+  uses plain word search. Screenshots ask for schema-checked JSON only after
+  your server passes that check; otherwise Seraph checks the answer itself.
+  If your server is down, the request fails; nothing goes to NEAR, and there
+  is no charge.
 
 ### Fixes
 

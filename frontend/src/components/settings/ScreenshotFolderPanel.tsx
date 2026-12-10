@@ -242,13 +242,13 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                 <div className="grid grid-cols-[92px_minmax(0,1fr)] gap-2 text-[9px]">
                   <div className="text-retro-text/30 uppercase tracking-wider">Provider</div>
                   <select
-                    value={settings.screen.provider}
+                    value={settings.screen.provider === "own_server" ? "near_tee" : settings.screen.provider}
                     disabled={saving || !screenshotFolderMetadataLoaded}
                     onChange={(event) => void updateScreenAnalysis({ provider: event.target.value })}
                     className="min-w-0 border border-retro-text/20 bg-retro-bg px-1 py-0.5 text-retro-text"
                   >
                     <option value="">off · no screenshot analysis</option>
-                    <option value="near_tee">NEAR TEE vision slot</option>
+                    <option value="near_tee">Vision slot (Settings → Model)</option>
                     <option value="openrouter">openrouter</option>
                   </select>
                 </div>

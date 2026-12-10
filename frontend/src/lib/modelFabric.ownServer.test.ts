@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  OWN_SERVER_WORDED_CODES, honestOwnServerLabel, normalizeModelFabricSettings, normalizeOwnServerCheck,
+  OWN_SERVER_IMPLEMENTED_SLOTS, OWN_SERVER_WORDED_CODES, honestOwnServerLabel, ownServerSlotLabelFrom, normalizeModelFabricSettings, normalizeOwnServerCheck,
   normalizeOwnServerSetup, normalizeOwnServerTest, ownServerCodeText, ownServerErrorCode, ownServerSavePayload,
 } from "./modelFabric";
 
@@ -129,5 +129,155 @@ describe("own server settings mirror", () => {
       .toEqual({ expected_policy_revision: 7, own_server: { schema_version: "seraph.own_server.setup.v1", slot_providers: { text: "near_tee" } } });
     expect(ownServerSavePayload({ revision: 7, clear_api_key: true, api_key: "  " }))
       .toEqual({ expected_policy_revision: 7, own_server: { schema_version: "seraph.own_server.setup.v1", clear_api_key: true } });
+  });
+});
+
+// ADR-040 PR 4: the vision and embedding slots, the embedding Test and the own-server re-index.
+
+const SHOT_LABEL = "Your own server — screenshots is sent unencrypted to gpu-host";
+const MEMORY_LABEL = "Your own server — memory text is sent unencrypted to gpu-host";
+const visionSlot = (overrides: Raw = {}): Raw => slot({ model_id: "qwen3-vl", profile_id: "own_server.vision", label: SHOT_LABEL,
+  max_batch_size: null, test: null, test_required: false,
+  structured_output: { mode: "json_schema", checked_at: "2026-12-09T11:00:00+00:00" }, ...overrides });
+const embeddingSlot = (overrides: Raw = {}): Raw => slot({ model_id: "bge-m3", profile_id: "own_server.embedding", label: MEMORY_LABEL,
+  max_output_tokens: 1, max_input_tokens: 8192, max_batch_size: 32, temperature: null,
+  test: { dimension: 1024, checked_at: "2026-12-09T12:00:00+00:00", response_model: "bge-m3" }, test_required: false,
+  structured_output: null, ...overrides });
+const ownIndex = (overrides: Raw = {}, destination: Raw = {}): Raw => ({
+  schema_version: "seraph.memory.embedding_reindex.v1", slot_configured: true, slot_reason_code: null,
+  namespace: "own_server:r2:bge-m3:1024:v1", provider: "own_server", model: "bge-m3", measured_dimension: 1024,
+  index_complete: false, recall_mode: "lexical", index_reason_code: null, notice: "Memory search matches words until the re-index completes.",
+  max_items: 5000, automatic: false,
+  job: { job_id: "job-1", status: "running", reason_code: null, live: true, planned_items: 120, indexed_items: 40,
+    skipped_existing: 3, oversize_items: 1, batches: 3, spent_microusd: 0, request_uuid: "should-be-dropped" },
+  destination: { provider: "own_server", host: "gpu-host", endpoint_revision: 2, id: "own_server:2:abcdef", label: MEMORY_LABEL, ...destination },
+  ...overrides,
+});
+const allSlots = (overrides: Raw = {}): Raw => setup({
+  slot_providers: { text: "own_server", vision: "own_server", embedding: "own_server" },
+  slots: { text: slot(), vision: visionSlot(), embedding: embeddingSlot() }, embedding_index: ownIndex(), ...overrides,
+});
+
+describe("own server vision and embedding slots (PR 4)", () => {
+  it("every slot can move to the operator's own server", () => {
+    expect([...OWN_SERVER_IMPLEMENTED_SLOTS]).toEqual(["text", "vision", "embedding"]);
+  });
+
+  it("reads the per-slot fields and drops anything it does not know", () => {
+    const value = normalizeOwnServerSetup(allSlots({ slots: { text: slot(), vision: visionSlot({ api_key: "secret-value" }),
+      embedding: embeddingSlot({ extra: "secret-value" }) } }));
+    expect(value?.slots.vision).toMatchObject({ label: SHOT_LABEL, max_batch_size: null, test: null, test_required: false,
+      structured_output: { mode: "json_schema", checked_at: "2026-12-09T11:00:00+00:00" }, profile_id: "own_server.vision" });
+    expect(value?.slots.embedding).toMatchObject({ label: MEMORY_LABEL, max_batch_size: 32, temperature: null, test_required: false,
+      test: { dimension: 1024, checked_at: "2026-12-09T12:00:00+00:00", response_model: "bge-m3" }, structured_output: null });
+    expect(value?.slots.text).toMatchObject({ max_batch_size: null, test: null, test_required: false, structured_output: null });
+    expect(JSON.stringify(value)).not.toContain("secret-value");
+  });
+
+  it("never claims json_schema for vision unless the backend says so", () => {
+    for (const structured of [null, { mode: "json-schema" }, { mode: "anything" }]) {
+      const value = normalizeOwnServerSetup(allSlots({ slots: { vision: visionSlot({ structured_output: structured }) } }));
+      expect(value?.slots.vision?.structured_output?.mode).toBe("prompt_json");
+    }
+  });
+
+  it("an embedding slot without a readable Test answer needs a Test", () => {
+    const value = normalizeOwnServerSetup(allSlots({ slots: { embedding: embeddingSlot({ test: null, test_required: undefined,
+      status: "blocked", reason_code: "own_server_embedding_test_required" }) } }));
+    expect(value?.slots.embedding?.test_required).toBe(true);
+    expect(value?.slots.embedding?.test).toBeNull();
+  });
+
+  it("drops a slot label that names the wrong data, wording or host", () => {
+    for (const label of [
+      "Your own server — text is sent unencrypted to gpu-host",
+      "Your own server — memory text is sent privately to gpu-host",
+      "Your own server — memory text is sent unencrypted to other-host",
+      "Your own server — memory text is sent over HTTPS to gpu-host",
+    ]) {
+      const value = normalizeOwnServerSetup(allSlots({ slots: { embedding: embeddingSlot({ label }) } }));
+      expect(value?.slots.embedding?.label).toBeNull();
+    }
+    const vision = normalizeOwnServerSetup(allSlots({ slots: { vision: visionSlot({ label: MEMORY_LABEL }) } }));
+    expect(vision?.slots.vision?.label).toBeNull();
+  });
+
+  it("reads the own-server re-index status with its destination", () => {
+    const index = normalizeOwnServerSetup(allSlots())?.embedding_index;
+    expect(index).toMatchObject({ provider: "own_server", recall_mode: "lexical", index_complete: false, max_items: 5000,
+      measured_dimension: 1024, destination: { provider: "own_server", host: "gpu-host", endpoint_revision: 2,
+        id: "own_server:2:abcdef", label: MEMORY_LABEL } });
+    expect(index?.job).toMatchObject({ job_id: "job-1", status: "running", live: true, planned_items: 120, indexed_items: 40,
+      skipped_existing: 3, oversize_items: 1, batches: 3 });
+    expect(JSON.stringify(index)).not.toContain("should-be-dropped");
+    expect(index).not.toHaveProperty("automatic");
+    // Semantic only when the index is complete.
+    expect(normalizeOwnServerSetup(allSlots({ embedding_index: ownIndex({ recall_mode: "semantic", index_complete: false }) }))
+      ?.embedding_index?.recall_mode).toBe("lexical");
+    expect(normalizeOwnServerSetup(allSlots({ embedding_index: ownIndex({ recall_mode: "semantic", index_complete: true }) }))
+      ?.embedding_index?.recall_mode).toBe("semantic");
+  });
+
+  it.each([
+    ["a label with other wording", { label: "Your own server — memory text is sent privately to gpu-host" }],
+    ["a label for another slot", { label: HTTP_LABEL }],
+    ["a host that is not the saved address", { host: "other-host" }],
+    ["a label naming another host", { label: "Your own server — memory text is sent unencrypted to other-host" }],
+    ["another provider", { provider: "near_tee" }],
+    ["no id", { id: "" }],
+    ["an id with spaces", { id: "own server 2" }],
+    ["no endpoint revision", { endpoint_revision: 0 }],
+  ])("keeps no re-index destination for %s", (_name, destination) => {
+    const index = normalizeOwnServerSetup(allSlots({ embedding_index: ownIndex({}, destination) }))?.embedding_index;
+    expect(index?.provider).toBe("own_server");
+    expect(index?.destination).toBeNull();
+  });
+
+  it("reads no own-server re-index status that names another provider", () => {
+    expect(normalizeOwnServerSetup(allSlots({ embedding_index: ownIndex({ provider: "near_tee", destination: null }) }))?.embedding_index).toBeNull();
+    expect(normalizeOwnServerSetup(allSlots({ embedding_index: null }))?.embedding_index).toBeNull();
+  });
+
+  it("derives a slot's label from the text label of the same address, re-checked", () => {
+    expect(ownServerSlotLabelFrom(HTTP_LABEL, "http://gpu-host:18081/v1", "vision")).toBe(SHOT_LABEL);
+    expect(ownServerSlotLabelFrom(HTTP_LABEL, "http://gpu-host:18081/v1", "embedding")).toBe(MEMORY_LABEL);
+    expect(ownServerSlotLabelFrom(HTTPS_LABEL, "https://gpu-host/v1", "embedding")).toBe("Your own server — memory text is sent over HTTPS to gpu-host");
+    expect(ownServerSlotLabelFrom(HTTP_LABEL, "http://other-host/v1", "vision")).toBeNull();
+    expect(ownServerSlotLabelFrom("Your own server — text is sent privately to gpu-host", "http://gpu-host/v1", "vision")).toBeNull();
+    expect(ownServerSlotLabelFrom(null, "http://gpu-host/v1", "vision")).toBeNull();
+  });
+
+  it("reads the embedding Test's vector size and the structured-output mode", () => {
+    expect(normalizeOwnServerTest({ outcome: "passed", error_code: null, own_server_test: { latency_ms: 40, response_model: "bge-m3",
+      message: null, dimension: 1024 } })).toMatchObject({ dimension: 1024, latency_ms: 40 });
+    expect(normalizeOwnServerTest({ outcome: "passed", error_code: null, own_server_test: { dimension: -3 } })?.dimension).toBeNull();
+    expect(normalizeOwnServerTest({ outcome: "passed", error_code: null, own_server_test: { structured_mode: "json_schema" } })?.structured_mode).toBe("json_schema");
+    expect(normalizeOwnServerTest({ outcome: "failed", error_code: null, own_server_test: { structured_mode: "prompt_json" } })?.structured_mode).toBe("prompt_json");
+    expect(normalizeOwnServerTest({ outcome: "passed", error_code: null, own_server_test: { structured_mode: "trust-me" } })?.structured_mode).toBeNull();
+  });
+
+  it("words the embedding and re-index codes plainly", () => {
+    expect(ownServerCodeText("own_server_embedding_test_required", "gpu-host"))
+      .toBe("Run Test for memory search on your own server at gpu-host in Settings → Model, so Seraph knows the size of its vectors.");
+    expect(ownServerCodeText("own_server_embedding_dimension_mismatch", "gpu-host"))
+      .toBe("Your own server at gpu-host returned vectors of another size than the last Test. Run Test again in Settings → Model, then re-index memory.");
+    for (const code of ["own_server_memory_egress_destination_required", "own_server_memory_egress_destination_changed"]) {
+      expect(OWN_SERVER_WORDED_CODES).toContain(code);
+      expect(ownServerCodeText(code, "gpu-host")).toContain("Settings → Model");
+    }
+  });
+
+  it("builds a per-slot PUT body: embedding sends a batch size, one output token and no temperature", () => {
+    const fields = { model_id: "bge-m3", enabled: true, max_input_tokens: 8192, max_output_tokens: 99, timeout_seconds: 60,
+      temperature: 0.5, max_batch_size: 32 };
+    expect(ownServerSavePayload({ revision: 9, providers: { embedding: "own_server" }, slots: { embedding: fields }, acknowledged: true }))
+      .toEqual({ expected_policy_revision: 9, own_server: { schema_version: "seraph.own_server.setup.v1",
+        slot_providers: { embedding: "own_server" }, slots: { embedding: { model_id: "bge-m3", enabled: true, max_input_tokens: 8192,
+          max_output_tokens: 1, timeout_seconds: 60, temperature: null, max_batch_size: 32, data_egress_acknowledged: true } } } });
+    const vision = ownServerSavePayload({ revision: 9, providers: { vision: "own_server" },
+      slots: { vision: { model_id: "qwen3-vl", enabled: true, max_input_tokens: 16384, max_output_tokens: 2048, timeout_seconds: 120 } } });
+    expect(vision).toEqual({ expected_policy_revision: 9, own_server: { schema_version: "seraph.own_server.setup.v1",
+      slot_providers: { vision: "own_server" }, slots: { vision: { model_id: "qwen3-vl", enabled: true, max_input_tokens: 16384,
+        max_output_tokens: 2048, timeout_seconds: 120, data_egress_acknowledged: false } } } });
   });
 });

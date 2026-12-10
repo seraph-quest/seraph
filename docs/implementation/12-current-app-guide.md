@@ -2618,8 +2618,9 @@ workspace owner lease is released.
 On a host without the sandbox these tools return
 `process_isolation_unavailable:<reason>` before any approval is created, and
 there is no unprotected mode. The reasons include `platform_unsupported`
-(Windows; decided without probing), `container_unsupported` (any
-container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
+(Windows; decided without probing), `container_apparmor_profile_missing`
+and `container_sandbox_denied:<host reason>` (a container without the shipped profiles, see
+the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
 Ubuntu's AppArmor user-namespace restriction; the remedy names the
 `bwrap-userns-restrict` profile), `openat2_unavailable`, `probe_failed`,
@@ -2627,7 +2628,7 @@ Ubuntu's AppArmor user-namespace restriction; the remedy names the
 Python build lacks functions the sandbox needs, as some uv-managed Linux
 builds do; rebuild `backend/.venv` with a system or python.org Python 3.12).
 The backend logs the macOS,
-Windows and container cases once at startup. A launch is also blocked with
+Windows and `container_apparmor_profile_missing` cases once at startup. A launch is also blocked with
 `workspace_view_unsafe:<reason>` when:
 - a top-level symlink points outside the workspace;
 - a DENIED file has another hard link;
@@ -2639,16 +2640,52 @@ new approval (`process_isolation_posture_changed`).
 (`status` is `ready` or the typed code, with its remedy) and never refuses;
 the [native production](#native-host-production-1138) preflight and `host status` read it.
 
-**Agent commands and Docker.** Agent command tools need the native host
-install (`./manage.sh -e dev local up`, or `./manage.sh -e prod host up` in
-production). In the Docker Compose deployments
-the backend and every other capability run normally, and these two tools
-return `process_isolation_unavailable:container_unsupported` with that
-remedy. Running the sandbox inside the container needs custom seccomp and
-AppArmor profiles, an unmasked `/proc` and a non-root image; that work is
-tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
-Inside a container, internet for agent commands will also need `/dev/net/tun`
-([#1135](https://github.com/seraph-quest/seraph/issues/1135)).
+**Agent commands and Docker (#1135).** The Docker Compose backend runs agent
+commands in the same bubblewrap sandbox as the native host (ADR-038,
+Deployment posture). Its service runs as uid/gid 10001 with no capabilities,
+`no-new-privileges`, `systempaths=unconfined` and the seccomp profile
+`deploy/seccomp/seraph-backend.json` (Docker's default plus the namespace,
+mount and agent-network `setns` calls bubblewrap needs). On a Docker host with
+AppArmor, install the profile once (into `/etc/apparmor.d`, so it is loaded again at boot):
+
+```bash
+sudo deploy/apparmor/load.sh
+```
+
+It checks that the profile compiles before installing it, and drops the
+`userns` rule on AppArmor 3. Run it again after updating Seraph or upgrading
+the distribution's AppArmor. `manage.sh` then adds `docker-compose.<env>.apparmor.yaml`; while the profile
+is not loaded it prints a warning, the backend still starts, and the two
+tools return `process_isolation_unavailable:container_apparmor_profile_missing`.
+Started without the shipped options (plain `docker run`), they return
+`process_isolation_unavailable:container_sandbox_denied:<host reason>` (for
+example `userns_denied`). Hosts without
+AppArmor (Docker Desktop's VM) need no profile. Agent commands in the
+container have no internet: the image has no pasta
+(`agent_egress_unavailable:pasta_missing`). The Docker backend on a Mac
+runs Linux in Docker Desktop's VM, so it uses this bubblewrap sandbox; the
+native macOS install uses the Seatbelt sandbox instead (`run_command` only,
+[#1129](https://github.com/seraph-quest/seraph/issues/1129)).
+
+**Upgrading a Docker install to the non-root image.** Before every backend
+start, Compose runs the one-shot `backend-<env>-ownership` service (root with
+only `CAP_CHOWN` and `CAP_DAC_READ_SEARCH`, no network). It gives every entry
+of the data and log mounts, and in production `/app/workspace-lifecycle`, to
+10001:10001, so files written by the earlier root image stay writable. It
+never follows a symlink or enters another filesystem, and it changes no mode,
+content or inode, so the production bind identity is unchanged. If it fails,
+the backend does not start; the production preflight also refuses with
+`container_ownership_mismatch` when an entry is still foreign-owned. On the
+host those directories now belong to uid 10001, as they belonged to root
+before, so host-side maintenance commands still need the same privileges.
+Docker Desktop's file sharing (macOS) records an owner only for entries
+changed through it. A file the backend creates in a bind mount shows as
+uid 10001 to the backend's later containers but as root to the root-run
+ownership step, which therefore re-owns it at every start (harmless).
+Named volumes and Linux bind mounts keep the owner. On Linux, a backend
+started without Compose's ownership step (`docker restart` right after the
+upgrade from the root image) meets the preflight's
+`container_ownership_mismatch`; `./manage.sh -e <env> up` fixes it.
 
 **macOS: the Seatbelt sandbox (#1129).** On macOS `run_command` runs under
 `sandbox-exec` with a profile built for each launch
@@ -4257,15 +4294,15 @@ NEAR not answering. The WebSocket error frame carries `code`,
 `recovery_action` and `settings_section: "model"`; the chat shows an **Open
 Settings** button that opens the Model tab with the card in view.
 
-### Run the text slot on your own server (ADR-040, #1452 PR 2 and PR 3)
+### Run the text slot on your own server (ADR-040, #1452 PR 2 to PR 4)
 
 Status: **Partial** until live operator use; nothing is enabled by default.
 In **Settings → Model → Where models run** (below the Model card):
 
-1. Each slot shows **NEAR AI** or **Your own server**. NEAR AI is selected for
-   every slot. Only text can move; Screenshots and Memory search show the
-   own-server choice as "coming soon". Choosing Your own server saves nothing
-   by itself.
+1. Each slot (text, screenshots, memory search) shows **NEAR AI** or **Your
+   own server**. NEAR AI is selected for every slot. Choosing Your own server
+   saves nothing by itself. Screenshots and memory search are described in
+   the next section.
 2. Enter the server address (for example `http://gpu-host:18081/v1`) and, if
    the server wants one, an API key. The key is write-only: afterwards the
    panel shows only "API key saved (fingerprint …)", with **Replace key** and
@@ -4332,8 +4369,8 @@ The same steps through the API (authenticated operator):
 2. `PUT /api/settings/model-fabric` with `own_server`: `base_url`, optional
    write-only `api_key` (or `clear_api_key`), `slot_providers.text =
    "own_server"` and `slots.text` (`model_id` from the list, limits, timeout up
-   to 600 s, optional temperature, `data_egress_acknowledged: true`). Vision
-   and embedding cannot be moved yet (`own_server_slot_not_implemented`).
+   to 600 s, optional temperature, `data_egress_acknowledged: true`). The
+   same shape moves `vision` and `embedding` (see the next section).
 3. `GET /api/settings/model-fabric` returns `own_server` with the honest label
    ("Your own server — text is sent unencrypted to `<host>`" for `http`, "…
    over HTTPS to `<host>`" for `https`), the slot status and a plain reason
@@ -4355,6 +4392,58 @@ allow sending the source to your own server at `<host>`. A chat that cannot
 reach the server says so with the host and opens Settings → Model. A Mail
 or Calendar draft whose request to your server fails is blocked with that
 reason, and nothing is adopted. Every call is recorded at no charge.
+
+### Screenshots and memory search on your own server (ADR-040, #1452 PR 4)
+
+Status: **Partial** until live operator use; nothing is enabled by default.
+After **Check server** (above), the Screenshots and Memory search slots can
+be set to **Your own server** in the same panel: pick the model from the
+server's list, set the limits and timeout, and tick the box under the honest
+label ("Your own server — screenshots are sent …" / "… memory text is sent
+…", unencrypted for `http`, over HTTPS for `https`). Each slot has its own
+consent.
+
+- **Screenshots.** To analyse screenshots there, choose **Vision slot
+  (Settings → Model)** under Screenshot analysis (`PUT
+  /api/settings/screen-analysis` with `provider: "near_tee"` or
+  `"own_server"`; both mean the vision slot, which follows the slot to your
+  server). **Test** sends one tiny fixed image. **Check structured output**
+  sends one fixed request asking for an answer in a JSON schema: if your
+  server follows it, screenshot analysis asks for that schema; if not, or
+  until you check, it asks for JSON in the prompt and checks every answer
+  strictly. An answer that is not valid fails that screenshot's analysis.
+- **Memory search.** The slot has no temperature and a batch size (1 to 64
+  memories per request, default 16). It stays blocked ("Run Test for memory
+  search first") until **Test** embeds one fixed sentence and records the
+  size of the vectors your server returns. That result is kept until the
+  model, the server's endpoint revision or the slot settings change; it never
+  expires by age, and a later Test that fails (for example while the server
+  is down) does not undo it. Memory search then uses a new index that belongs to that
+  server, model and vector size; it never searches vectors from NEAR or from
+  another server or model. Until the index is complete, recall matches words,
+  not meaning. Under **Memory re-index**, tick the box that names your server
+  (the host and endpoint revision memory text goes to) and **Start
+  re-index**. It runs in the background after chat, shows its progress,
+  **Cancel re-index** stops it, and starting again resumes where it stopped.
+
+Through the API: `PUT /api/settings/model-fabric` with
+`own_server.slot_providers.vision` / `.embedding = "own_server"` and the
+slot (`max_batch_size` is for `embedding` only; `temperature` must be empty
+there). `POST /api/settings/model-fabric/canary` with `profile_id`
+`own_server.vision` (`capability` `vision` or `structured_output`) or
+`own_server.embedding` (`capability` `embedding`; the reply's
+`own_server_test.dimension` is the measured size). The re-index uses the
+existing `GET`/`POST /api/settings/model-fabric/near-tee/embedding-reindex`
+and `/cancel`: with memory search on your own server the status has
+`provider: "own_server"` and a `destination`, and a start must send
+`memory_egress_destination` equal to `destination.id` (otherwise
+`own_server_memory_egress_destination_required` or
+`own_server_memory_egress_destination_changed`). `GET /api/runtime/status`
+reports every own-server slot under `model_fabric.own_server`.
+
+If the server is down or its address changed, screenshot analysis and memory
+search fail with the plain reason; nothing goes to NEAR. Every call is
+recorded at no charge.
 
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
@@ -4462,7 +4551,7 @@ Status: **Partial** until live operator use; disabled by default. In
    **Run prompt-JSON check**. The reasoning hint shows what a 4096-token
    maximum output costs at the receipt's catalog prices.
 
-Then choose **NEAR TEE vision slot** as the screen-analysis provider (choosing
+Then choose **Vision slot (Settings → Model)** as the screen-analysis provider (choosing
 "off" keeps background analysis off while the slot stays configured). The vision
 timeout is capped at the background job budget minus the billing window and a
 10 s margin (94 s by default). When NEAR starts listing structured outputs, a
@@ -4916,8 +5005,9 @@ curl -sS http://127.0.0.1:8004/api/settings/artifact-storage
 
 Production has two supported installs. The **native host** install below is
 the recommended one: agent commands run in the bubblewrap sandbox (ADR-038).
-The Docker install stays supported without agent commands
-(`process_isolation_unavailable:container_unsupported`) until #1135. For a
+The Docker install also runs agent commands in the sandbox when the
+seraph-backend AppArmor profile is loaded on an AppArmor host (see Agent
+commands and Docker). For a
 production compose configuration, inspect the same receipt before starting the
 backend:
 

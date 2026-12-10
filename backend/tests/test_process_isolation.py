@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -1152,26 +1153,76 @@ def test_container_detection_signals(tmp_path, signal_name):
 
 
 @_LINUX_ONLY
-def test_containers_block_agent_commands_with_the_host_remedy(monkeypatch, tmp_path):
-    """Native host first (ADR-038): in a container agent commands are blocked, typed."""
+def test_a_container_under_another_apparmor_profile_blocks_agent_commands_typed(monkeypatch, tmp_path):
+    """#1135: docker-default denies every mount, so commands are blocked before any probe, typed."""
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(process_isolation, "in_container", lambda: True)
+    monkeypatch.setattr(process_isolation, "apparmor_label", lambda: "docker-default")
+    monkeypatch.setattr(process_isolation, "_run_probe", lambda *a, **k: pytest.fail("probed"))
     monkeypatch.setattr(process_tools_module, "_spawn_sandboxed", lambda *a, **k: pytest.fail("launched"))
     posture = process_isolation.probe(process_isolation.process_runtime({}), use_cache=False)
-    assert posture.reason == "container_unsupported" and posture.in_container is True
-    with pytest.raises(ValueError, match=r"^process_isolation_unavailable:container_unsupported .*"
-                                         r"\./manage\.sh -e dev local up.*#1135"):
+    assert posture.reason == "container_apparmor_profile_missing" and posture.in_container is True
+    with pytest.raises(ValueError, match=r"^process_isolation_unavailable:container_apparmor_profile_missing .*"
+                                         r"sudo deploy/apparmor/load\.sh"):
         process_runtime_manager.run_command(command="git", args_json='["--version"]')
-    with pytest.raises(ValueError, match="^process_isolation_unavailable:container_unsupported"):
+    with pytest.raises(ValueError, match="^process_isolation_unavailable:container_apparmor_profile_missing"):
         process_runtime_manager.start_process(command="git", args_json='["--version"]')
     assert run_command(command="git", args_json='["--version"]').startswith(
-        "Error: process_isolation_unavailable:container_unsupported")
+        "Error: process_isolation_unavailable:container_apparmor_profile_missing")
     assert start_process.get_approval_preflight_error({}).startswith(
-        "Error: process_isolation_unavailable:container_unsupported")
+        "Error: process_isolation_unavailable:container_apparmor_profile_missing")
     # Argument validation and the other process tools keep working.
     with pytest.raises(ValueError, match="not allowed"):
         process_runtime_manager.run_command(command="curlx")
     assert process_runtime_manager.list_processes() == []
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize(("stderr", "reason"), [
+    ("bwrap: No permissions to create new namespace", "container_sandbox_denied:userns_denied"),
+    ("bwrap: Can't mount proc on /newroot/proc: Operation not permitted", "container_sandbox_denied:userns_denied"),
+    ("bwrap: something unexpected", "container_sandbox_denied:probe_failed"),
+    ("bwrap: Creating new namespace failed: No space left on device", "namespace_limit_reached"),
+])
+def test_a_container_without_the_shipped_options_gets_a_typed_container_reason(tmp_path, monkeypatch, stderr,
+                                                                               reason):
+    """#1135: a container is probed like a host; its denial names the Compose security options."""
+    fake = _fake_bwrap(tmp_path, stderr)
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+    monkeypatch.setattr(process_isolation, "in_container", lambda: True)
+    monkeypatch.setattr(process_isolation, "apparmor_label", lambda: None)
+    posture = process_isolation.probe(process_isolation.process_runtime({}), use_cache=False)
+    assert posture.isolated is False and posture.reason == reason and posture.in_container is True
+    if reason.startswith("container_sandbox_denied:"):
+        assert "seccomp=deploy/seccomp/seraph-backend.json, systempaths=unconfined" in str(
+            process_isolation.blocked(reason))
+        assert process_isolation.host_report(posture)["code"] == f"process_isolation_unavailable:{reason}"
+
+
+@pytest.mark.parametrize(("enabled", "files", "label", "blocks"), [
+    ("Y", {}, None, False),
+    ("Y", {"attr/apparmor/current": "docker-default (enforce)\n"}, "docker-default", True),
+    ("Y", {"attr/current": "docker-default (enforce)\n"}, "docker-default", True),
+    ("Y", {"attr/apparmor/current": "seraph-backend (enforce)\n"}, "seraph-backend", False),
+    ("Y", {"attr/apparmor/current": "unconfined\n"}, "unconfined", False),
+    ("Y", {"attr/apparmor/current": "containers-default-0.50.1 (enforce)\n"}, "containers-default-0.50.1", True),
+    # An SELinux host: attr/current is an SELinux context, never an AppArmor profile.
+    (None, {"attr/current": "system_u:system_r:container_t:s0:c1,c2\n"}, None, False),
+    ("N", {"attr/current": "system_u:system_r:container_t:s0:c1,c2\n"}, None, False),
+    # The AppArmor file answers even where the enabled flag cannot be read.
+    (None, {"attr/apparmor/current": "docker-default (enforce)\n"}, "docker-default", True),
+])
+def test_apparmor_label_decides_only_known_confinement(tmp_path, enabled, files, label, blocks):
+    if enabled is not None:
+        flag = tmp_path / "sys" / "module" / "apparmor" / "parameters" / "enabled"
+        flag.parent.mkdir(parents=True)
+        flag.write_text(enabled + "\n")
+    for name, text in files.items():
+        path = tmp_path / "proc" / "self" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    assert process_isolation.apparmor_label(root=tmp_path) == label
+    assert process_isolation.container_apparmor_blocks(label) is blocks
 
 
 @_LINUX_ONLY
@@ -2082,3 +2133,31 @@ def test_a_failed_anchor_is_stopped_before_its_diagnostic_is_read(tmp_path):
     finally:
         os.close(fd)
     assert calls == ["kill", "wait"]
+
+
+@pytest.mark.parametrize(("platform", "container", "label", "expected"), [
+    ("darwin", False, None, ("INFO", "run_command runs in the Seatbelt sandbox")),
+    ("win32", False, None, ("WARNING", "process_isolation_unavailable:platform_unsupported")),
+    ("linux", True, "docker-default", ("WARNING", "container_apparmor_profile_missing")),
+    ("linux", True, "seraph-backend", None),
+    ("linux", True, "unconfined", None),
+    ("linux", True, None, None),
+    ("linux", False, None, None),
+])
+def test_startup_log_names_each_hosts_agent_command_posture(monkeypatch, caplog, platform, container, label,
+                                                            expected):
+    """The merged startup log keeps both sandboxes apart: Seatbelt on macOS (#1129), the container
+    AppArmor block only under a foreign profile (#1135), and silence where the probe decides."""
+    import src.runtime_plugins.application as app_module  # the startup helpers moved here from src.app (#1211)
+
+    monkeypatch.setattr(process_isolation, "in_container", lambda: container)
+    monkeypatch.setattr(process_isolation, "apparmor_label", lambda: label)
+    monkeypatch.setattr(app_module.sys, "platform", platform)
+    with caplog.at_level(logging.INFO, logger=app_module.__name__):
+        app_module._log_agent_command_host()
+    records = [(record.levelname, record.getMessage()) for record in caplog.records
+               if record.name == app_module.__name__]
+    if expected is None:
+        assert records == []
+    else:
+        assert len(records) == 1 and records[0][0] == expected[0] and expected[1] in records[0][1]

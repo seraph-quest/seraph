@@ -3521,6 +3521,7 @@ body {
 }
 
 .cockpit-home-metrics button,
+.cockpit-home-card:not(.ui-card),
 .cockpit-home-work {
   border: 1px solid var(--cockpit-border);
   background: var(--cockpit-soft-button-bg);

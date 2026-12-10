@@ -793,7 +793,6 @@
   gap: 8px;
 }
 
-
 /* ── Conversation: composer, quiet activity, starters, Markdown (#1368) ── */
 .cockpit-dock .cockpit-composer-row {
   align-items: flex-end;
@@ -849,7 +848,6 @@
   justify-content: flex-start;
   padding: 6px 12px;
   text-align: left;
-  white-space: normal;
 }
 
 .seraph-markdown {

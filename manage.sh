@@ -1429,7 +1429,7 @@ function local_frontend_is_running() {
 function reject_prod_local_stack() {
     if [ "$ENV" = "prod" ]; then
         echo "Error: '$PROG_NAME -e prod local' is unsupported: production authentication requires HTTPS, while the managed local stack is plain HTTP." >&2
-        echo "Use '$PROG_NAME -e prod host up' (native host, recommended; agent commands run sandboxed) or '$PROG_NAME -e prod up -d' (Docker, no agent commands until #1135), each behind a configured HTTPS ingress after the production preflight passes." >&2
+        echo "Use '$PROG_NAME -e prod host up' (native host, recommended; agent commands run sandboxed) or '$PROG_NAME -e prod up -d' (Docker; agent commands need the seraph-backend AppArmor profile on AppArmor hosts), each behind a configured HTTPS ingress after the production preflight passes." >&2
         return 1
     fi
     return 0
@@ -2140,6 +2140,21 @@ if [ "$COMMAND" = "daemon" ]; then
             ;;
     esac
     exit 0
+fi
+
+# Agent command sandbox AppArmor profile (#1135): referenced only when this
+# host has it loaded, because a missing profile stops the container starting.
+# Without it agent commands get a typed block and the rest of the backend runs.
+# Only Docker Compose commands reach this point (local and host exit above).
+APPARMOR_OVERRIDE="$SCRIPT_DIR/docker-compose.$ENV.apparmor.yaml"
+if [ -f "$APPARMOR_OVERRIDE" ] && [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = "Y" ]; then
+    if compgen -G "/sys/kernel/security/apparmor/policy/profiles/seraph-backend.*" >/dev/null; then
+        COMPOSE_FILES+=(-f "$APPARMOR_OVERRIDE")
+    elif [ "$COMMAND" = "up" ] || [ "$COMMAND" = "start" ] || [ "$COMMAND" = "restart" ] || [ "$COMMAND" = "run" ]; then
+        echo "Warning: the seraph-backend AppArmor profile is not loaded, so agent commands in the backend container" >&2
+        echo "         are blocked (container_apparmor_profile_missing). Install it (kept across reboots) with:" >&2
+        echo "         sudo $SCRIPT_DIR/deploy/apparmor/load.sh" >&2
+    fi
 fi
 
 echo "=========================================================="

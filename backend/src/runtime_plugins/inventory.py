@@ -893,8 +893,8 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "SERAPH_WORKSPACE_LIFECYCLE_PATH": ("path", "production workspace lifecycle receipt path"),
     "BACKEND_DATA_PATH_PROD": ("path", "the production host workspace bind path"),
     "WORKSPACE_DIR": ("path", "the workspace root, checked against the production bind"),
-    "container": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
-    "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: agent commands answer container_unsupported"),
+    "container": ("platform", "#1103 container detection: the sandbox probe names container reasons (#1135)"),
+    "KUBERNETES_SERVICE_HOST": ("platform", "#1103 container detection: the sandbox probe names container reasons (#1135)"),
     "SERAPH_LAUNCHER_ENV_FILE": ("server_process", "the env file the managed launcher read, checked against "
                                  "the composition profile's env_file (#1417)"),
     "SERAPH_WORKER_LAUNCH_FD": ("server_process", "fd 3 holds the managed worker's launch record (#1210)"),

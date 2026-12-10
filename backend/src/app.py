@@ -657,13 +657,15 @@ async def lifespan(app: FastAPI):
 def _log_agent_command_host() -> None:
     """Say once at startup what agent command tools can do on this host (#1103, ADR-038, #1129).
 
-    Decided without probing: Windows and containers never provide the process
-    sandbox, so their typed reason is known. On macOS ``run_command`` runs in
-    the Seatbelt sandbox and ``start_process`` is always refused. Linux and
-    macOS hosts are probed at their first command and report their own
-    reason then.
+    Decided without probing: Windows never provides the process sandbox, and
+    a container under an AppArmor profile other than seraph-backend cannot
+    mount it (#1135), so their typed reason is known. On macOS ``run_command``
+    runs in the Seatbelt sandbox and ``start_process`` is always refused. Any
+    other Linux host or container, and macOS, is probed at its first command
+    and reports its own reason then.
     """
-    from src.execution.process_isolation import CONTAINER_REMEDY, in_container
+    from src.execution.process_isolation import (
+        CONTAINER_APPARMOR_REMEDY, apparmor_label, container_apparmor_blocks, in_container)
 
     if sys.platform == "darwin":
         logging.getLogger(__name__).info(
@@ -674,10 +676,10 @@ def _log_agent_command_host() -> None:
         logging.getLogger(__name__).warning(
             "Agent command tools are blocked on this host (process_isolation_unavailable:platform_unsupported): "
             "they need the Linux bubblewrap sandbox or the macOS Seatbelt sandbox")
-    elif in_container():
+    elif in_container() and container_apparmor_blocks(apparmor_label()):
         logging.getLogger(__name__).warning(
-            "Agent command tools are blocked in this container (process_isolation_unavailable:container_unsupported): "
-            "%s", CONTAINER_REMEDY)
+            "Agent command tools are blocked in this container "
+            "(process_isolation_unavailable:container_apparmor_profile_missing): %s", CONTAINER_APPARMOR_REMEDY)
 
 
 async def _stop_agent_processes() -> None:

@@ -4,8 +4,6 @@ import { apiFetch } from "../../lib/api";
 import { normalizeTelegramStatus, telegramStatusLine, type TelegramStatus } from "../../lib/accountStatus";
 import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
-export { normalizeTelegramStatus };
-
 function recordOf(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }

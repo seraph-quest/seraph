@@ -39,6 +39,13 @@ def _make_context(**overrides) -> CurrentContext:
 
 @pytest.mark.asyncio
 class TestRestChatTimeout:
+    @pytest.mark.parametrize(("route", "detail"), [
+        ({"provider": "near_tee", "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017"},
+         "NEAR took too long to answer. Try again; if it keeps happening, check Settings → Model."),
+        ({"provider": "own_server", "model": "local/model"},
+         "Your own server took too long to answer. Check that it is running, then see Settings → Model."),
+        (None, "The model took too long to answer. Try again; if it keeps happening, check Settings → Model."),
+    ])
     @patch("src.memory.vector_store.search_formatted", return_value="")
     @patch("src.api.chat.build_agent")
     @patch("src.api.chat.create_onboarding_agent")
@@ -49,6 +56,8 @@ class TestRestChatTimeout:
         mock_onboarding,
         mock_create_agent,
         mock_search,
+        route,
+        detail,
         client,
         mocked_canonical_inference_context,
     ):
@@ -57,9 +66,11 @@ class TestRestChatTimeout:
         original = settings.agent_chat_timeout
         settings.agent_chat_timeout = 0.1
         try:
-            response = await client.post("/api/chat", json={"message": "Hello"})
+            # The message names where the model runs, read after the failure (#1280).
+            with patch("src.api.chat.current_chat_route", new=AsyncMock(return_value=route)):
+                response = await client.post("/api/chat", json={"message": "Hello"})
             assert response.status_code == 504
-            assert "timed out" in response.json()["detail"]
+            assert response.json()["detail"] == detail
         finally:
             settings.agent_chat_timeout = original
 

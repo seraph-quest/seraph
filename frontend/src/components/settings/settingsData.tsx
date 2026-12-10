@@ -550,7 +550,7 @@ export function screenshotFolderDisplayPath(path: string | null): string {
 
 export function vlmReachabilityLabel(runtime?: VlmRuntimeStatus): string {
   if (runtime?.active === false) {
-    return "not used · screenshots use the vision model in Settings → Model";
+    return "inactive · OpenRouter-only";
   }
   const probe = runtime?.live_probe;
   if (!runtime?.configured) {

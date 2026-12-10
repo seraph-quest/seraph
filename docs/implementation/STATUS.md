@@ -2038,7 +2038,7 @@ Evidence is intercepted-transport tests only: no live NEAR call, provider
 availability, price or model quality is established.
 
 The Model card ([#1280](https://github.com/seraph-quest/seraph/issues/1280)
-slice 1): Settings opens on the **Model** tab,
+slice 1) is **Partial** on this branch: Settings opens on the **Model** tab,
 whose first element names chat's state in plain words with one button, and
 **Allow and turn on chat** saves the operator's own tick (never pre-ticked) on
 the unchanged stored slot without re-entering the key, runs the free catalog
@@ -2062,8 +2062,8 @@ intercepted-transport tests only. See the
 [app guide](./12-current-app-guide.md#the-model-card-1280).
 
 The Settings redesign ([#1280](https://github.com/seraph-quest/seraph/issues/1280))
-is **Shipped**: all of its slices are on `develop`, and #1280 is complete.
-Its slices, in order:
+is **Partial** on this branch: the last slice is in review, and #1280 is
+complete once it merges. Its slices, in order:
 
 - **Tabs (slice 2).** 17 tabs became six: Model, General, Accounts,
   Automation, Extensions and Diagnostics. Settings always opens on Model.
@@ -2086,22 +2086,26 @@ Its slices, in order:
   again; none saves, switches, installs or gives consent. A failed read keeps
   the last state seen and says so. Extensions reads start only when you open
   the tab.
-- **Final wording and chrome (the last slice).** On General, the operator
+- **Final wording and chrome (the last slice, in review).** On General, the operator
   session (who is signed in, when the session ends, Refresh and Sign out)
   sits under a closed **Session details**. "Policies" is now
   **Permissions**, with one plain line per option. The footer shows the real
   release version from `frontend/src/config/release.ts`, the tab bar text is
   12px, and the Settings window keeps one height on every tab, scrolling
-  inside and fitting short screens. Chat timeout, interrupted-stream and
-  sign-in errors, background-job text, calendar prep, the research dossier,
-  the Work Board's `openrouter_retired` text and the proposal and planning
+  inside and fitting short screens. Chat timeout and interrupted-stream
+  errors name where the model runs (NEAR or your own server, read from the
+  effective chat route after the failure, or "the model" when it can't be
+  read), and the sign-in error says "Sign in to Seraph before you chat."
+  Background-job text, calendar prep, the research dossier, the Work Board's
+  `openrouter_retired` and NEAR route texts, and the proposal and planning
   errors no longer name OpenRouter; they point to Settings → Model. Codes and
   identifiers are unchanged. Since #1284
   ([ADR-037](./decisions/037-no-local-cost-limits.md)) there is no budget row.
 
-The validation receipt is component and intercepted-transport tests for every
-slice, run in CI, and mocked-API browser checks at 1440, 1024 and 390 px in dark and light for the
-card slices. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
+Evidence is component and intercepted-transport tests for every slice. The
+Accounts, Automation and Extensions card slices also had mocked-API browser
+checks at 1440, 1024 and 390 px in dark and light; the last slice's window
+changes have not been checked in a browser yet. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 

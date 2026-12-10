@@ -303,8 +303,8 @@ describe("WorkBoardPanel M4 review and triage controls", () => {
 
   it.each([
     ["openrouter_retired", /Seraph no longer uses OpenRouter, so nothing was contacted\. Choose where models run in Settings → Model/],
-    ["no_active_provider", /No active inference provider; nothing was contacted/],
-    ["near_tee_route_unsupported", /not yet available on NEAR TEE \(tracked in #1159\)/],
+    ["no_active_provider", /No active inference provider; nothing was contacted\. Choose where models run in Settings → Model/],
+    ["near_tee_route_unsupported", /not yet available on NEAR TEE; nothing was contacted\. See Settings → Model/],
     ["provider_policy_revoked", /Inference egress is revoked in Settings; nothing was contacted/],
     ["near_tee_slot_unconfigured", /NEAR TEE text slot is not configured; nothing was contacted/],
     ["near_tee_slot_disabled", /NEAR TEE text slot is disabled; nothing was contacted/],

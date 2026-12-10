@@ -987,12 +987,12 @@ async def continue_verified_plan(service, jobs, parent, task, attempt, envelope,
         from src.model_fabric.retirement import openrouter_retired
         if near_tee_vertical_route("general_task_planner") is None:
             if openrouter_retired():
-                raise BoardError("general_task_planning_route_unavailable", "Reviewed text route is unavailable", status_code=409)
+                raise BoardError("general_task_planning_route_unavailable", "The text model for planning isn't available, so nothing was sent. Check Settings → Model.", status_code=409)
             configured, _ = current_inference_policy()
             setup = configured.openrouter_setup
             route = (setup.routes or {}).get("text") if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION else setup
             if route is None or not getattr(route, "enabled", True):
-                raise BoardError("general_task_planning_route_unavailable", "Reviewed text route is unavailable", status_code=409)
+                raise BoardError("general_task_planning_route_unavailable", "The text model for planning isn't available, so nothing was sent. Check Settings → Model.", status_code=409)
         exhausted = len(members) >= group.max_inference_calls
     if exhausted:
         trace_key = "general:continuation-budget:" + digest([manifest.creation_digest, manifest.group_id])

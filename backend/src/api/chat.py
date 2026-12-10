@@ -126,10 +126,12 @@ def _chat_provider(route: object) -> str | None:
 
 
 def chat_timeout_message(route: object) -> str:
+    """Describe the current chat route, read after the failure, not the route the turn started on."""
     return _CHAT_TIMEOUT_TEXT[_chat_provider(route)]
 
 
 def chat_stream_uncertain_message(route: object) -> str:
+    """Like ``chat_timeout_message``: names the current route, read after the stream broke."""
     return _CHAT_STREAM_UNCERTAIN_TEXT[_chat_provider(route)]
 
 

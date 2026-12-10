@@ -4799,8 +4799,8 @@ costs, and embedding usefulness remain externally unverified.
   `remote_outcome: contacted_before_block`) whose message says earlier calls
   may be billed and their tool actions stand. Only explicit exception causes
   are unwrapped, never an earlier handled route error.
-- **Background inference.** `GET/PUT /api/settings/background-inference` and
-  the **Background inference** panel list the scheduled jobs that may call the
+- **Background jobs.** `GET/PUT /api/settings/background-inference` and
+  the **Background jobs** card list the scheduled jobs that may call the
   text route (strategist tick, memory consolidation, daily briefing, evening
   review, activity digest, weekly review, end-of-day report analysis,
   screenshot observation digest) with approximate calls/day. All default ON.

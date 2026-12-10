@@ -259,14 +259,14 @@ def _route_binding() -> tuple[str, str]:
     if bool(getattr(policy, "fallback_allowed", False)):
         raise BoardError(
             "openrouter_fallback_forbidden",
-            "The proposal route has a configured fallback and is blocked",
+            "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     allowed_provider_kinds = tuple(getattr(policy, "allowed_provider_kinds", ()) or ())
     if allowed_provider_kinds and set(allowed_provider_kinds) != {"openrouter"}:
         raise BoardError(
             "openrouter_policy_unavailable",
-            "Proposals are set to a provider Seraph doesn't use, so nothing was sent. Check Settings → Model.",
+            "Proposals aren't set to a model Seraph can use here, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     profile_id = resolve_runtime_profile(runtime_path=_PROPOSAL_ROUTE, profile="openrouter")
@@ -288,7 +288,7 @@ def _route_binding() -> tuple[str, str]:
     if profile.fallback_models or fallback_model_ids(runtime_path=_PROPOSAL_ROUTE):
         raise BoardError(
             "openrouter_fallback_forbidden",
-            "The proposal route has a configured fallback and is blocked",
+            "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     # ``strategist_agent`` is the canonical Seraph route identity used by the

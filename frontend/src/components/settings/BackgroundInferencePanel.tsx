@@ -234,7 +234,7 @@ export function BackgroundInferencePanel() {
       action={cardButton(card, details, () => void load())} details={details} body={body}>
     <div className="border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="background-inference-panel">
       <div className="flex items-center justify-between gap-2 mb-1">
-        <div className="text-[10px] text-retro-text">Background inference</div>
+        <div className="text-[10px] text-retro-text">Background jobs</div>
         <div className="text-retro-text/60">{status ? `up to ~${Math.round(enabledCalls)} scheduled calls/day enabled${eventDriven ? " plus per-item jobs" : ""}` : "loading"}{stale ? " · stale retained" : ""}</div>
       </div>
       <div className="mb-1 text-retro-text/50">

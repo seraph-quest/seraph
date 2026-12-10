@@ -107,8 +107,8 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   board_worker_settlement_refused: "board_worker_settlement_refused · Inference was spent, no external effect was made; safe to retry.",
   // ADR-035 route blocks (#1156): nothing was contacted; configure the route, then unblock.
   openrouter_retired: "openrouter_retired · Seraph no longer uses OpenRouter, so nothing was contacted. Choose where models run in Settings → Model, then unblock.",
-  no_active_provider: "no_active_provider · No active inference provider; nothing was contacted. Configure the NEAR TEE slot in Settings.",
-  near_tee_route_unsupported: "near_tee_route_unsupported · This capability is not yet available on NEAR TEE (tracked in #1159); nothing was contacted.",
+  no_active_provider: "no_active_provider · No active inference provider; nothing was contacted. Choose where models run in Settings → Model, then unblock.",
+  near_tee_route_unsupported: "near_tee_route_unsupported · This capability is not yet available on NEAR TEE; nothing was contacted. See Settings → Model.",
   provider_policy_revoked: "provider_policy_revoked · Inference egress is revoked in Settings; nothing was contacted. Restore it in Settings, then unblock.",
   // NEAR TEE text slot reasons (#1159): local checks before any contact.
   near_tee_slot_unconfigured: "near_tee_slot_unconfigured · The NEAR TEE text slot is not configured; nothing was contacted. Configure it in Settings.",

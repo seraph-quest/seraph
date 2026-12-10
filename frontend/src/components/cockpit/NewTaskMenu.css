@@ -77,3 +77,12 @@
 .new-task-menu-reason {
   color: var(--cockpit-warning);
 }
+
+/* Under 640px the conversation dock is stacked above Work at z-index 1000,
+   and a menu opened upward would slide under it. While it is open, the menu
+   sits above the dock; it closes before any dialog or drawer opens. */
+@media (max-width: 639.98px) {
+  .new-task-menu-popup {
+    z-index: 1001;
+  }
+}

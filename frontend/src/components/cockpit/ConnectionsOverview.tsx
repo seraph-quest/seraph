@@ -57,11 +57,14 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   const controllerRef = useRef<AbortController | null>(null);
   const readSourcesRef = useRef<readonly ConnectionSource[] | null>(null);
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
-  const retriedRef = useRef(false);
+  // The request id of a Try again's read, until that retry recovers or all its answers fail.
+  const retryRequestRef = useRef<number | null>(null);
   const titleId = useId();
 
   const load = useCallback(() => {
     const request = ++requestRef.current;
+    // A newer read supersedes a retry still in flight; only the retry's own answers count.
+    if (retryRequestRef.current !== request) retryRequestRef.current = null;
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -69,10 +72,16 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
     const sameSources = readSourcesRef.current === sources;
     readSourcesRef.current = sources;
     setStates((current) => sources.map((_, index) => ({ answer: sameSources ? current[index]?.answer ?? null : null, busy: true })));
+    let pending = sources.length;
+    let failed = 0;
     sources.forEach((source, index) => {
       const settle = (answer: NonNullable<SourceState["answer"]>) => {
         if (request !== requestRef.current) return;
         setStates((current) => current.map((value, at) => (at === index ? { answer, busy: false } : value)));
+        pending -= 1;
+        if (answer.state === "failed") failed += 1;
+        // A retry whose answers all failed again is over: a later recovery must not move focus.
+        if (pending === 0 && failed === sources.length && retryRequestRef.current === request) retryRequestRef.current = null;
       };
       readConnectionSource(source, controller.signal).then(
         (rows) => settle({ state: "ready", rows }),
@@ -114,16 +123,10 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   // Try again lives in the all-failed alert. When answers land and the alert goes,
   // focus that fell to the page moves to Refresh rather than being lost.
   useEffect(() => {
-    if (!retriedRef.current) return;
-    if (allFailed) {
-      // The retry's answers landed and every source still failed: the alert stays, so a
-      // later recovery must not move focus unprompted.
-      if (!reading) retriedRef.current = false;
-      return;
-    }
-    retriedRef.current = false;
+    if (allFailed || retryRequestRef.current === null) return;
+    retryRequestRef.current = null;
     if (!document.activeElement || document.activeElement === document.body) refreshButtonRef.current?.focus();
-  }, [allFailed, reading]);
+  }, [allFailed]);
   // Decided only from rows that have answered: never "nothing" while one is still checking.
   const empty = !allFailed && !checking && !rows.some(shows);
 
@@ -135,7 +138,7 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
       </div>
       {waiting ? <LoadState state="loading" loading="Checking your connections…" /> : null}
       {!waiting && allFailed ? (
-        <LoadState state="error" error="Seraph couldn't check your connections." onRetry={() => { retriedRef.current = true; refresh(); }} />
+        <LoadState state="error" error="Seraph couldn't check your connections." onRetry={() => { retryRequestRef.current = requestRef.current + 1; refresh(); }} />
       ) : null}
       {waiting ? null : empty ? (
         <EmptyState

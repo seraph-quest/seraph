@@ -150,6 +150,32 @@ describe("ConnectionsOverview", () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  it("does not move focus when a later Refresh recovers after a Try again that failed again", async () => {
+    let healthy = false;
+    serve({
+      "/api/test/telegram": () => (healthy ? response({ paired: true }) : response({}, false)),
+      "/api/test/mail": () => (healthy ? response({ labels: [] }) : response({}, false)),
+    });
+    render(<ConnectionsOverview sources={SOURCES} />);
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    const section = screen.getByRole("heading", { name: "What's connected" }).closest("section");
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    // Every answer of the retry failed again: the alert stays and nothing is still reading.
+    await waitFor(() => expect(section).toHaveAttribute("aria-busy", "false"));
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    healthy = true;
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh connections" }));
+    expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh connections" })).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("shows the empty state, whose one action opens Settings → Accounts, when nothing is connected", async () => {
     serve({ "/api/test/telegram": () => response({ paired: false }), "/api/test/mail": () => response({ labels: [] }) });
     const opened = vi.fn();

@@ -133,3 +133,26 @@ def test_native_reference_reconciliation_preserves_only_exact_metadata(tmp_path)
         store._commit(state)
     result=store.reconcile(PACK,**OWNER)
     assert result["changes"][0]["status"]=="cancelled"
+
+
+@pytest.mark.parametrize("state",["never-activated","revoked"])
+async def test_task_or_artifact_entry_for_an_unavailable_package_is_a_typed_refusal(tmp_path,monkeypatch,state):
+    # Found by the #1211 native journey: a task made after the exact revoke was a 500 (an uncaught ValueError).
+    from types import SimpleNamespace
+    import src.work_board.authored_packages as authored
+    from src.work_board.repository import BoardError
+    store=CapabilityPackLifecycle(tmp_path/"lifecycle.json")
+    if state=="revoked":
+        root,manifest=candidate(tmp_path,"1.0.0");digest=install(store,root,manifest)
+        revoke=approval(store,manifest,digest,"revoke")
+        store.revoke(PACK,approval_id=revoke,digest=digest,content_digest=digest,authority_digest=manifest.authority_digest,**OWNER)
+    monkeypatch.setattr(authored,"CapabilityPackLifecycle",lambda:store)
+    entered=[]
+    @authored.stage_package_request
+    async def create(db,request):
+        entered.append(request)
+    request=SimpleNamespace(capability_id=CAP,goal_id="goal-one",goal_revision=1)
+    with pytest.raises(BoardError) as refused:
+        await create(None,request)
+    assert (refused.value.code,refused.value.status_code)==("authored_package_review_required",409)
+    assert isinstance(refused.value.__cause__,ValueError) and entered==[]

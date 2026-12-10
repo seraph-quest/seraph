@@ -1,5 +1,5 @@
 """Derived package metadata staged outside writers; never a second registry."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,7 +8,7 @@ from functools import wraps
 import inspect
 
 from src.extensions.authored_adapter import load_adapter, read_member, sha256
-from src.extensions.capability_pack import CapabilityPackLifecycle, capability_pack_digest, parse_capability_pack_manifest
+from src.extensions.capability_pack import CapabilityPackLifecycle, CapabilityPackLifecycleBusy, capability_pack_digest, parse_capability_pack_manifest
 
 _STAGED = ContextVar("authored_package_stage", default={})
 
@@ -121,11 +121,21 @@ def stage_package_request(function):
         capability_id = getattr(request, "capability_id", None)
         if not is_authored(capability_id):
             return await function(*args, **kwargs)
-        with package_scope(capability_id):
+        from src.work_board.repository import BoardError
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(package_scope(capability_id))
+            except CapabilityPackLifecycleBusy as exc:
+                raise BoardError("capability_pack_lifecycle_busy", "The package lifecycle is busy; retry",
+                                 status_code=503) from exc
+            except (ValueError, OSError) as exc:
+                # A revoked, inactive or changed package is a typed refusal, not a server error. An observed
+                # integrity failure was already quarantined by the fence before it reached here.
+                raise BoardError("authored_package_review_required",
+                                 "The exact active reviewed package is unavailable") from exc
             registration=staged_registration(capability_id)
             if (getattr(request,"goal_id",None)!=registration.pointer["goal_id"] or
                 getattr(request,"goal_revision",None)!=registration.pointer.get("goal_revision")):
-                from src.work_board.repository import BoardError
                 raise BoardError("authored_package_goal_review_stale","Review and approve the exact package for the current Goal revision")
             result = await function(*args, **kwargs)
             # Authoritative publication finishes while the lifecycle lock

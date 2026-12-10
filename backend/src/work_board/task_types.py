@@ -5,9 +5,11 @@ in the dispatcher decides what exists: an entry here is listed only while the
 capability it creates is registered there as task input, and it is offered as
 unavailable while that registration carries a ``blocked_reason``. Two entries
 create through the typed task service (``dispatcher.general_tasks``), so they
-are unavailable while that service is not running. Reviewed packages you added
-yourself use the authored-package namespace (``authored_packages.is_authored``),
-and a hand-written board task needs no capability at all.
+are unavailable while that service is not running. Two entries are listed
+unconditionally, as their buttons were: a reviewed package you added yourself
+(the authored-package namespace, ``authored_packages.is_authored``; its form
+says when no package is ready) and a hand-written board task, which needs no
+capability at all.
 
 What this module adds is only the words a person reads, and which cockpit form
 opens each kind. It never writes, contacts a provider or starts work.
@@ -77,12 +79,8 @@ OPERATOR_TASK_TYPES: tuple[TaskType, ...] = (
              BUILTIN, "engineering.repo-repair.v1"),
 )
 
-# Plain sentences for the registry's block codes. Anything else gets the fallback.
-_BLOCK_REASONS = {
-    "selected_context_exact_operator_control_required": "Start this from the text you selected, not from this menu.",
-    "calendar_exact_operator_control_required": "Start this from the meeting in your calendar, not from this menu.",
-}
-_BLOCKED_FALLBACK = "This kind of task is switched off in this Seraph."
+# No offered kind carries a block code today; any code it gains reads as this.
+BLOCKED_REASON = "This kind of task is switched off in this Seraph."
 TASK_SERVICE_INACTIVE = "Seraph's task planner isn't running. Restart Seraph, then try again."
 
 
@@ -113,7 +111,7 @@ def task_types_payload(*, task_service_active: bool, registry: Mapping[str, Any]
         spec = _registered(entry, registry)
         blocked = getattr(spec, "blocked_reason", None) if spec is not None else None
         if blocked:
-            reason = _BLOCK_REASONS.get(str(blocked), _BLOCKED_FALLBACK)
+            reason = BLOCKED_REASON
         elif entry.needs_task_service and not task_service_active:
             reason = TASK_SERVICE_INACTIVE
         items.append({

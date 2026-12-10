@@ -14,10 +14,12 @@ from sqlalchemy import select
 
 from config.settings import settings
 from src.api import work_board as work_board_api
-from src.db.models import WorkBoardEvent, WorkBoardTask
+from src.db.models import AuditEvent, WorkBoardAttempt, WorkBoardEvent, WorkBoardInputArtifact, WorkBoardTask
+from src.work_board.authored_packages import capability_spec
 from src.work_board.dispatcher import REGISTERED_CAPABILITIES
 from src.work_board.task_types import (
     AUTHORED,
+    BLOCKED_REASON,
     BOARD,
     BUILTIN,
     OPERATOR_TASK_TYPES,
@@ -63,7 +65,8 @@ async def test_lists_exactly_the_types_the_registry_lets_an_operator_create(clie
     for item, entry in zip(items, expected):
         assert item["capability_id"] == entry.capability_id
         if entry.capability_id is not None:
-            assert REGISTERED_CAPABILITIES[entry.capability_id].input_category == "task"
+            # The spec validate_capability_input checks before it accepts task input.
+            assert capability_spec(entry.capability_id).input_category == "task"
         assert item["available"] is True and item["unavailable_reason"] is None
         assert set(item) == {"id", "label", "description", "capability_id", "available", "unavailable_reason"}
 
@@ -92,7 +95,7 @@ async def test_a_blocked_registration_is_listed_unavailable_with_a_plain_reason(
     monkeypatch.setitem(REGISTERED_CAPABILITIES, entry.capability_id, dataclasses.replace(spec, blocked_reason="adapter_blocked"))
     item = _by_id(await client.get(PATH))[entry.id]
     assert item["available"] is False
-    assert item["unavailable_reason"] and "_" not in item["unavailable_reason"]
+    assert item["unavailable_reason"] == BLOCKED_REASON
 
 
 @pytest.mark.asyncio
@@ -127,8 +130,11 @@ async def test_is_read_only_and_contacts_no_provider(client, async_db, task_serv
     monkeypatch.setattr(socket.socket, "connect", no_network)
 
     async def counts():
+        found = []
         async with async_db() as db:
-            return tuple(len((await db.execute(select(model))).all()) for model in (WorkBoardTask, WorkBoardEvent))
+            for model in (WorkBoardTask, WorkBoardEvent, WorkBoardAttempt, WorkBoardInputArtifact, AuditEvent):
+                found.append(len((await db.execute(select(model))).all()))
+        return tuple(found)
 
     before = await counts()
     assert (await client.get(PATH)).status_code == 200

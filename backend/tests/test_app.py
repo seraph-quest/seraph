@@ -30,11 +30,11 @@ def test_runtime_endpoint_sanitizer_preserves_safe_absolute_value():
     assert _safe_runtime_endpoint("HTTP://[::1]:8000/v1") == "http://[::1]:8000/v1"
 
 
-def test_active_runtime_ignores_legacy_local_preference_and_uses_openrouter():
+def test_active_runtime_ignores_unknown_profile_preference_and_uses_openrouter():
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "openrouter_provider_only", False),
-        patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
+        patch.object(settings, "runtime_profile_preferences", "chat_agent=missing-profile"),
         patch.object(settings, "runtime_model_overrides", ""),
     ):
         runtime = _active_chat_runtime_status()
@@ -150,11 +150,11 @@ async def test_runtime_status_rejects_removed_local_codex_when_selected(client):
 
 
 @pytest.mark.asyncio
-async def test_runtime_status_reports_openrouter_when_local_preference_is_stale(client):
+async def test_runtime_status_reports_openrouter_when_profile_preference_is_unknown(client):
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "openrouter_provider_only", False),
-        patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
+        patch.object(settings, "runtime_profile_preferences", "chat_agent=missing-profile"),
     ):
         response = await client.get("/api/runtime/status")
 
@@ -175,7 +175,7 @@ async def test_runtime_status_reports_openrouter_and_historical_vlm_metadata(cli
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "openrouter_provider_only", False),
-        patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
+        patch.object(settings, "runtime_profile_preferences", "chat_agent=missing-profile"),
     ):
         response = await client.get("/api/runtime/status")
 
@@ -206,7 +206,7 @@ async def test_runtime_status_reports_openrouter_and_historical_vlm_metadata(cli
 async def test_runtime_status_does_not_activate_direct_gpu_text(client):
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
-        patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
+        patch.object(settings, "runtime_profile_preferences", "chat_agent=missing-profile"),
         patch.object(settings, "openrouter_provider_only", False),
     ):
         response = await client.get("/api/runtime/status")

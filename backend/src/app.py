@@ -143,7 +143,6 @@ def _sanitize_runtime_endpoints(value: object, *, key: str = "") -> object:
 def _runtime_provider_label(
     model: str | None = None,
     *,
-    profile: str | None = None,
     api_base: str | None = None,
 ) -> str:
     model = (model or settings.default_model).strip()
@@ -179,7 +178,7 @@ def _active_chat_runtime_status() -> dict[str, str]:
         model = profile.model.strip()
     api_base = _safe_runtime_endpoint(profile.api_base if profile is not None else settings.llm_api_base)
     return {
-        "provider": _runtime_provider_label(model, profile=active_profile, api_base=api_base),
+        "provider": _runtime_provider_label(model, api_base=api_base),
         "model": model,
         "model_label": _runtime_model_label(model),
         "api_base": api_base,

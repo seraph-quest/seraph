@@ -18,8 +18,8 @@ interface Props {
 /**
  * Raw model-route output (#1280 PR 3): the inference gateway, model-fabric
  * topology, configured and excluded profiles, last text and VLM routes,
- * fallback policy, proof counts and the inactive local runtime. Moved
- * unchanged from the old first tab into a Diagnostics fold.
+ * fallback policy and proof counts. Moved from the old first tab into a
+ * Diagnostics fold.
  */
 export function ModelRoutesPanel({ settings, modelFabric, modelFabricRuntime, modelFabricStale, modelFabricError }: Props) {
   return (

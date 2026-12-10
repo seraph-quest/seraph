@@ -5898,31 +5898,45 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // replaces them. Loads still in flight for the old session are dropped by the
   // session and generation guards above.
   //
-  // Focus: draft actions move focus to the composer, which never unmounts. If focus
-  // sat on a workflow row (e.g. "open thread") that the clear removes, it moves to the
-  // loading row in that same area instead of falling to the page.
+  // Focus: draft actions move focus to the composer, which never unmounts. A workflow
+  // row the operator acted on can still disappear under them: "open thread" hides
+  // itself once its thread is the active session, and the clear removes the old
+  // session's rows. Focus then falls to the page, so it is put back on the area the row
+  // was in (triage or the timeline, both focusable and mounted while loading and once
+  // loaded). Focus is only ever restored when it fell to the page because the last
+  // focused element in such an area was removed, so it never takes focus from anything.
+  const lastWorkflowRegionFocusRef = useRef<{ element: Element; region: HTMLElement } | null>(null);
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const region = target?.closest<HTMLElement>("[data-workflow-runs-region]") ?? null;
+      lastWorkflowRegionFocusRef.current = target && region ? { element: target, region } : null;
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
+  const restoreWorkflowRegionFocus = useCallback(() => {
+    const last = lastWorkflowRegionFocusRef.current;
+    if (!last || last.element.isConnected) return;
+    lastWorkflowRegionFocusRef.current = null;
+    // Chrome can still report the removed element as active until its focus fixup runs.
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    if (last.region.isConnected) last.region.focus({ preventScroll: true });
+  }, []);
   const workflowLoadRequested = deepPaneLoadState.workflows !== "idle";
   const hasWorkflowRuns = workflowRuns.length > 0;
-  const workflowRunsFocusRegionRef = useRef<Element | null>(null);
   useLayoutEffect(() => {
     if (latestSessionIdRef.current === sessionId) return;
     latestSessionIdRef.current = sessionId;
-    if (hasWorkflowRuns) {
-      // Only a clear that removes rows can drop focus; remember where it was.
-      workflowRunsFocusRegionRef.current = document.activeElement?.closest("[data-workflow-runs-region]") ?? null;
-      setWorkflowRuns([]);
-    }
+    // Rows tied to the old session (such as "open thread" for the new one) are already gone.
+    restoreWorkflowRegionFocus();
+    if (hasWorkflowRuns) setWorkflowRuns([]);
     if (workflowLoadRequested) void loadWorkflowRuns();
-  }, [hasWorkflowRuns, loadWorkflowRuns, sessionId, workflowLoadRequested]);
+  }, [hasWorkflowRuns, loadWorkflowRuns, restoreWorkflowRegionFocus, sessionId, workflowLoadRequested]);
   useLayoutEffect(() => {
-    const region = workflowRunsFocusRegionRef.current;
-    if (!region) return;
-    workflowRunsFocusRegionRef.current = null;
-    const active = document.activeElement;
-    if (active && active !== document.body) return;
-    const loadingRow = region.querySelector<HTMLElement>("[data-workflow-runs-loading]");
-    loadingRow?.focus();
-  }, [workflowRuns]);
+    restoreWorkflowRegionFocus();
+  }, [restoreWorkflowRegionFocus, workflowRuns]);
 
   const loadGuardianMemory = useCallback(async () => {
     updateDeepPaneState("guardian_memory", "loading");

@@ -2882,13 +2882,13 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
           )}
         </section>
 
-        <section className="cockpit-operator-section" aria-label="Active triage" data-workflow-runs-region="">
+        <section className="cockpit-operator-section" aria-label="Active triage" data-workflow-runs-region="" tabIndex={-1}>
           <div className="cockpit-operator-row">
             <span className="cockpit-key">active triage</span>
             <span className="cockpit-operator-link">{operatorTriageEntries.length} requiring action</span>
           </div>
           {renderDeepLoadState("workflows") === "loading" && (
-            <div className="cockpit-operator-row" tabIndex={-1} data-workflow-runs-loading="">
+            <div className="cockpit-operator-row">
               <span className="cockpit-operator-note">Loading workflow runs…</span>
             </div>
           )}

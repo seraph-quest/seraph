@@ -3750,7 +3750,10 @@ describe("CockpitView", () => {
     expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
   });
 
-  it("keeps focus and shows loading in place when a triage draft opens another thread", async () => {
+  it.each([
+    ["a draft (focus moves to the composer)", "Continue queued: advisory", "composer"],
+    ["open thread (its own button goes away)", "Open thread for queued: advisory", "triage"],
+  ] as const)("keeps focus and shows loading in place when triage %s opens another thread", async (_label, actionName, focusTarget) => {
     mockCockpitBaselineFetch(fetchMock, {});
     const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
     const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
@@ -3781,6 +3784,12 @@ describe("CockpitView", () => {
           queued_insight_count: 1,
           recent_interventions: [],
           reach: { route_statuses: [] },
+          summary: {
+            continuity_health: "attention",
+            primary_surface: "presence",
+            actionable_thread_count: 1,
+            pending_notification_count: 0,
+          },
         }));
       }
       return baselineFetch(input, init);
@@ -3789,6 +3798,13 @@ describe("CockpitView", () => {
       runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
     });
 
+    // Open thread is offered only for a thread the cockpit knows about.
+    useChatStore.setState({
+      sessions: [
+        ...useChatStore.getState().sessions,
+        { id: "session-2", title: "Atlas thread", created_at: "", updated_at: "", last_message: null, last_message_role: null },
+      ],
+    });
     await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane", "desktop_shell_pane"]);
     // The queued item comes from presence continuity, a deep pane in the Desktop shell.
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load presence continuity" })); });
@@ -3801,15 +3817,18 @@ describe("CockpitView", () => {
     expect(screen.getAllByText("session-one-workflow").length).toBeGreaterThan(0);
 
     const triage = await screen.findByLabelText("Active triage");
-    const continueQueued = await within(triage).findByRole("button", { name: "Continue queued: advisory" });
+    const action = await within(triage).findByRole("button", { name: actionName });
     // A real click focuses the button first, so the switch starts with focus inside triage.
-    act(() => { continueQueued.focus(); });
-    await act(async () => { fireEvent.click(continueQueued); });
+    act(() => { action.focus(); });
+    await act(async () => { fireEvent.click(action); });
 
-    // The draft lands in the other thread's composer, which keeps focus.
-    const composer = await screen.findByDisplayValue("Continue Atlas queued item");
-    expect(composer).toHaveFocus();
-    expect(useChatStore.getState().sessionId).toBe("session-2");
+    // A draft lands in the other thread's composer, which keeps focus. Open thread
+    // removes its own button once the thread is active, so focus stays on triage.
+    await waitFor(() => expect(useChatStore.getState().sessionId).toBe("session-2"));
+    const focused = focusTarget === "composer"
+      ? await screen.findByDisplayValue("Continue Atlas queued item")
+      : triage;
+    expect(focused).toHaveFocus();
     // Triage and the timeline show the reload in place; nothing from session 1 remains.
     expect(within(triage).getByText("Loading workflow runs…")).toBeInTheDocument();
     expect(screen.getAllByText("Loading workflow runs…")).toHaveLength(2);
@@ -3827,10 +3846,10 @@ describe("CockpitView", () => {
     expect(screen.getAllByText("session-two-workflow").length).toBeGreaterThan(0);
     expect(screen.queryByText("session-one-workflow")).not.toBeInTheDocument();
     expect(screen.queryByText("Loading workflow runs…")).not.toBeInTheDocument();
-    expect(composer).toHaveFocus();
+    expect(focused).toHaveFocus();
   });
 
-  it("moves focus to the loading row when the clear removes the focused workflow row", async () => {
+  it("keeps focus in the workflow area when the clear removes the focused workflow row", async () => {
     mockCockpitBaselineFetch(fetchMock, {});
     const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
     const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
@@ -3857,8 +3876,22 @@ describe("CockpitView", () => {
 
     await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
 
+    // The row is gone; focus moved to its area (the timeline section), not the page.
     expect(rowButton).not.toBeInTheDocument();
-    expect(screen.getByText("Loading workflow runs…")).toHaveFocus();
+    const loading = screen.getByText("Loading workflow runs…");
+    const area = loading.closest("[data-workflow-runs-region]") as HTMLElement;
+    expect(area).toHaveFocus();
+
+    // Focus stays on the area when the new session's runs replace the loading row.
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({
+        runs: [{ id: "session-2-run", workflow_name: "session-two-workflow", status: "succeeded", summary: "done", updated_at: "2026-12-01T09:00:00Z" }],
+      }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    expect(screen.getByText("session-two-workflow")).toBeInTheDocument();
+    expect(area).toHaveFocus();
   });
 
   it("does not load workflow runs on a session switch when they were never loaded", async () => {

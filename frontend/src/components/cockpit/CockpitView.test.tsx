@@ -763,7 +763,7 @@ describe("CockpitView", () => {
     // A source that didn't answer in the expected shape is shown, not hidden.
     expect(within(list).getByText(/Seraph couldn't check Telegram/)).toBeInTheDocument();
 
-    const folds = ["Permissions: what Seraph is allowed to do", "Seraph's presence", "Desktop app and Telegram capture", "Details of what you selected"].map((summary) => {
+    const folds = ["Permissions: what Seraph is allowed to do", "Seraph's presence", "Desktop app and Telegram capture", "Last item you selected elsewhere"].map((summary) => {
       const fold = screen.getByText(summary).closest("details") as HTMLDetailsElement;
       expect(fold.open).toBe(false);
       // The list comes before every fold.
@@ -778,29 +778,45 @@ describe("CockpitView", () => {
     // Closed, the Permissions fold reads no grants.
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/extensions/effective-grants"))).toBe(false);
 
-    fireEvent.click(screen.getByText("Details of what you selected"));
+    fireEvent.click(screen.getByText("Last item you selected elsewhere"));
     expect(folds[3].open).toBe(true);
     expect(await screen.findByText("Selected item", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     // Each account endpoint is read once when the section opens.
     expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/api/calendar/connections"))).toHaveLength(1);
   });
 
-  it("does not read the account endpoints in Connections while signed out", async () => {
+  const ACCOUNT_PATHS = [
+    "/api/telegram/status", "/api/calendar/connections", "/api/capabilities/mail/connections",
+    "/api/capabilities/github/connection", "/api/capabilities/forgejo/connection",
+    "/api/capabilities/moltbook/connection", "/api/connectors",
+  ];
+  const accountReads = () => fetchMock.mock.calls.filter(([input]) => ACCOUNT_PATHS.some((path) => String(input).endsWith(path)));
+
+  it.each([
+    ["signed out", () => mockResponse({ authenticated: false }, false, 401), false],
+    ["the sign-in check is degraded", () => mockResponse({}, false, 500), true],
+  ] as const)("Connections' list when %s", async (_label, authAnswer, shown) => {
     mockCockpitBaselineFetch(fetchMock, {});
     const baselineFetch = fetchMock.getMockImplementation();
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/api/auth/session")) return Promise.resolve(mockResponse({ authenticated: false }, false, 401));
+      if (String(input).endsWith("/api/auth/session")) return Promise.resolve(authAnswer());
       return baselineFetch?.(input, init) ?? Promise.resolve(mockResponse({}));
     });
     useCockpitLayoutStore.setState({ activeSection: "home" });
     render(<CockpitView onSend={() => {}} />);
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
-
     expect(await screen.findByText("Desktop app and Telegram capture")).toBeInTheDocument();
-    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/auth/session"))).toBe(true));
-    expect(screen.queryByRole("heading", { name: "What's connected" })).not.toBeInTheDocument();
-    const accountPaths = ["/api/telegram/status", "/api/calendar/connections", "/api/capabilities/mail/connections", "/api/connectors"];
-    expect(fetchMock.mock.calls.filter(([input]) => accountPaths.some((path) => String(input).endsWith(path)))).toHaveLength(0);
+
+    if (shown) {
+      // Degraded (a 5xx, network error or timeout) is not signed out: the list shows and reads.
+      expect(await screen.findByRole("heading", { name: "What's connected" })).toBeInTheDocument();
+      await waitFor(() => expect(accountReads()).toHaveLength(ACCOUNT_PATHS.length));
+    } else {
+      // While the sign-in check runs the list's place is held under its heading, so the heading
+      // going away shows the signed-out state was applied.
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "What's connected" })).not.toBeInTheDocument());
+      expect(accountReads()).toHaveLength(0);
+    }
   });
 
   it("refreshes the selected Guardian inspector when current authority changes without captured revision changes", async () => {

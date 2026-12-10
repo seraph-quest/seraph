@@ -24,6 +24,8 @@ export interface ConnectionsOverviewProps {
   onRefresh?: () => void;
   /** The sources to read; tests pass their own. */
   sources?: readonly ConnectionSource[];
+  /** Hold every read (for example while the sign-in check is still running); the list reads once this turns false. */
+  waiting?: boolean;
 }
 
 /** A source's last answer (null until it first answers), and whether a newer read is in flight. */
@@ -49,7 +51,7 @@ function shows(row: ConnectionRow): boolean {
  * During a refresh each source keeps its last answer on screen (marked busy),
  * so rows don't collapse and a focused button is not unmounted.
  */
-export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_SOURCES }: ConnectionsOverviewProps) {
+export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_SOURCES, waiting = false }: ConnectionsOverviewProps) {
   const [states, setStates] = useState<SourceState[]>(() => sources.map(() => FIRST_READ));
   const requestRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
@@ -80,17 +82,18 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   }, [sources]);
 
   useEffect(() => {
+    if (waiting) return;
     load();
     return () => {
       requestRef.current += 1;
       controllerRef.current?.abort();
     };
-  }, [load]);
+  }, [load, waiting]);
 
   // Refresh is never disabled: a new read supersedes whatever is still in flight.
   const refresh = () => {
     onRefresh?.();
-    load();
+    if (!waiting) load();
   };
 
   const busyRows = new Set<string>();
@@ -122,10 +125,11 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
         <h2 id={titleId}>What's connected</h2>
         <Button ref={refreshButtonRef} size="compact" onClick={refresh} aria-label="Refresh connections">Refresh</Button>
       </div>
-      {allFailed ? (
+      {waiting ? <LoadState state="loading" loading="Checking your connections…" /> : null}
+      {!waiting && allFailed ? (
         <LoadState state="error" error="Seraph couldn't check your connections." onRetry={() => { retriedRef.current = true; refresh(); }} />
       ) : null}
-      {empty ? (
+      {waiting ? null : empty ? (
         <EmptyState
           title="Nothing is connected yet"
           action={<Button variant="primary" onClick={() => openSettingsSection("accounts")}>Open Settings → Accounts</Button>}

@@ -8127,8 +8127,8 @@ list and its readers; it was not checked in a live managed cockpit.
   it can't read counts as a failed check. When Telegram reports a problem, the
   line says so beside the raised pill.
 - **Order.** What needs attention first, then anything that couldn't be
-  checked, then what is connected, then what isn't; Accounts order within
-  each.
+  checked, then what is connected, then rows still checking, then what isn't
+  connected; Accounts order within each.
 - **States.** Each source's row says **Checking** until that source answers,
   then fills in at once; a slow source holds only its own row. A source that
   fails shows a **Couldn't check** row and the others still show; when none
@@ -8140,18 +8140,23 @@ list and its readers; it was not checked in a live managed cockpit.
   **Refresh** (which also re-reads the desktop app's continuity); there is no
   polling, timer or time limit. **Refresh** is never disabled: it aborts the
   reads in flight, leaves their response bodies unread and ignores their late
-  answers. Leaving the section aborts them the same way. The list is shown
-  only to a signed-in operator, so a signed-out cockpit makes none of these
-  reads.
+  answers. While a refresh reads, each row keeps its last answer, marked busy,
+  until its new answer lands, so rows don't jump and a focused button stays;
+  when **Try again**'s alert goes, focus moves to **Refresh**. Leaving the
+  section aborts the reads the same way. The list is not shown when you're
+  signed out, so a signed-out cockpit makes none of these reads; while the
+  sign-in check is still running, its place is held and nothing is read. A
+  sign-in check that fails for another reason (a server error, the network or
+  its time limit) still shows the list.
 - **Accessibility.** The rows are a list named **Connections**; the pill's
   word is text; each action's name keeps "Open in Settings" and adds the
   service and account, such as "Open in Settings: Gmail, x@example.com".
 - **Below the list.** **Permissions: what Seraph is allowed to do** (the
   grants panel), **Seraph's presence** (the presence animation),
   **Desktop app and Telegram capture** (the desktop shell, its continuity
-  details and the Telegram capture form) and **Details of what you selected**
-  (the **Selected item** inspector) are closed folds that mount their content
-  when first opened. Selecting a new item while in Connections opens its fold.
+  details and the Telegram capture form) and **Last item you selected
+  elsewhere** (the **Selected item** inspector; nothing in Connections selects
+  an item) are closed folds that mount their content when first opened.
   Their contents and loaders are unchanged. The floating Windows workspace
   (More → Workspace windows) shows these panes as windows, as before.
 

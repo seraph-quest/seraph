@@ -10594,15 +10594,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const isConnectionsCurrent = () => (
     cockpitMountedRef.current && useCockpitLayoutStore.getState().activeSection === "connections"
   );
-  // Selecting something new while in Connections opens its fold, so the selection is seen.
-  const [connectionsSelectionOpen, setConnectionsSelectionOpen] = useState(false);
-  const connectionsDockedRef = useRef(connectionsDocked);
-  useEffect(() => {
-    connectionsDockedRef.current = connectionsDocked;
-  }, [connectionsDocked]);
-  useEffect(() => {
-    if (selectedInspector && connectionsDockedRef.current) setConnectionsSelectionOpen(true);
-  }, [selectedInspector]);
   const desktopShellMeta = presenceMetadataUnavailable
     ? "presence unknown · alerts unknown"
     : presenceMetadataStale
@@ -15002,13 +14993,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
    * panel below "What's connected" sits in a closed fold that mounts its
    * content on first open (#1368 slice 7). Windows mode is unchanged.
    */
-  function foldInConnections(
-    summary: string,
-    content: ReactNode,
-    control?: { open: boolean; onOpenChange: (open: boolean) => void },
-  ): ReactNode {
+  function foldInConnections(summary: string, content: ReactNode): ReactNode {
     if (!connectionsDocked) return content;
-    return <Fold framed lazy summary={summary} open={control?.open} onOpenChange={control?.onOpenChange}>{content}</Fold>;
+    return <Fold framed lazy summary={summary}>{content}</Fold>;
   }
 
   function renderInspector() {
@@ -18446,9 +18433,12 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         )}
 
         {/* Connections opens on what's connected (#1368 slice 7); the rest is folded below it. */}
-        {/* Signed out, the account endpoints would only answer 401; the sign-in state covers it. */}
-        {connectionsDocked && operatorAuth.status === "authenticated" && (
+        {/* Not shown when signed out (the account endpoints would only answer 401). While the
+            sign-in check runs, its place is held and nothing is read; a degraded check (5xx,
+            network, timeout) still shows the list. */}
+        {connectionsDocked && operatorAuth.status !== "unauthorized" && (
           <ConnectionsOverview
+            waiting={operatorAuth.status === "loading"}
             desktop={connectionsDesktop}
             onRefresh={() => void loadPresenceContinuity(isConnectionsCurrent)}
           />
@@ -18862,11 +18852,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               </CockpitWorkspaceWindow>,
             )}
 
-            {/* The window inside keeps its "Selected item" title; the fold says what it holds in other words. */}
+            {/* Nothing in docked Connections selects an item, so this only shows what was selected
+                elsewhere; it stays a closed fold. The window inside keeps its "Selected item" title. */}
             {connectionsDocked && visibleSections.inspector && foldInConnections(
-              "Details of what you selected",
+              "Last item you selected elsewhere",
               renderInspectorWindow(),
-              { open: connectionsSelectionOpen, onOpenChange: setConnectionsSelectionOpen },
             )}
 
             {(advancedWorkspaceOpen ? paneVisibility.operator_surface_pane : activeSection === "library" && libraryCapabilitiesOpen) && (

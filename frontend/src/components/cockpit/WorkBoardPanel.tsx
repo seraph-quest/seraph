@@ -108,6 +108,7 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   // ADR-035 route blocks (#1156): nothing was contacted; configure the route, then unblock.
   openrouter_retired: "openrouter_retired · OpenRouter is retired (ADR-035); nothing was contacted. Configure the NEAR TEE slot in Settings.",
   no_active_provider: "no_active_provider · No active inference provider; nothing was contacted. Configure the NEAR TEE slot in Settings.",
+  no_governed_route: "no_governed_route · This request had no governed model route, so it was refused; nothing was contacted. Choose NEAR AI or your own server in Settings → Model.",
   near_tee_route_unsupported: "near_tee_route_unsupported · This capability is not yet available on NEAR TEE (tracked in #1159); nothing was contacted.",
   provider_policy_revoked: "provider_policy_revoked · Inference egress is revoked in Settings; nothing was contacted. Restore it in Settings, then unblock.",
   // NEAR TEE text slot reasons (#1159): local checks before any contact.

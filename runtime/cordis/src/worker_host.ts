@@ -58,6 +58,17 @@ const PERMISSION = NODE_MAJOR > 22 || NODE_MINOR >= 13 ? ['--permission']
 /** The tree's argv: its program under Node's permission model. It may start no process and no thread (so a plugin
  * can never hand the channel on), load no addon, write no file and read only its own package (`program` is
  * `<package>/dist/src/…`) and, on Linux, its own descriptor table (to close what it inherited). */
+/** What to signal to kill the tree: its group and itself, only while Node has not reaped it. Node reaps a child
+ * and records `exitCode`/`signalCode` in one callback, before any script runs, so while both are null the tree is
+ * alive or a zombie and its pid (and so its group id) can name nothing else. Once reaped, nothing is signalled: the
+ * number may have been reused. Nothing of the group outlives the tree, which under the permission model starts no
+ * process, thread or addon and cannot `execve`. */
+type TreeHandle = { pid?: number | undefined; exitCode: number | null; signalCode: string | null };
+export function treeKillTargets(tree: TreeHandle | undefined): number[] {
+  if (tree?.pid === undefined || tree.exitCode !== null || tree.signalCode !== null) return [];
+  return [-tree.pid, tree.pid];
+}
+
 export function treeArgv(program: string): string[] {
   // A directory grant covers everything under it. `/proc/self/fd` is not granted: it is a prefix of
   // `/proc/self/fdinfo`, which lists the same descriptors.
@@ -152,8 +163,8 @@ export class WorkerHost {
     }
     tree.once('error', () => { if (tree.pid === undefined) this.treeEnded ??= { code: EXIT.treeLost, reason: 'plugin_tree_crashed' }; });
     tree.once('exit', (code, signal) => {
-      // Anything the tree left in its group dies with it, in the same turn that learned of the exit.
-      this.killTree();
+      // Nothing is signalled now: Node has reaped the tree, so its number may already name another process or
+      // group (treeKillTargets). Its group was the tree alone: under the permission model it starts no process.
       // A stop that is already under way, a tree whose channel ended and this process's own kill after the worker
       // exited have nothing to report: the worker's own exit says how it went.
       if (this.stopping || code === 0 || (this.killingTree && signal === 'SIGKILL')) return;
@@ -161,15 +172,10 @@ export class WorkerHost {
     });
   }
 
-  /** Kill the tree's group, and the tree itself in case a plugin moved it out of its group. Before its `exit` the
-   * tree is unreaped, so its pid names no other process; after it, only the group is signalled, and its id stays
-   * reserved while any member lives (an empty group gives ESRCH). */
+  /** Kill the tree's group and the tree, only while it is unreaped (`treeKillTargets`). */
   private killTree(): void {
-    const tree = this.treeProcess;
-    if (tree?.pid === undefined) return;
-    try { process.kill(-tree.pid, 'SIGKILL'); } catch { /* ESRCH: the group is already empty. */ }
-    if (tree.exitCode === null && tree.signalCode === null) {
-      try { process.kill(tree.pid, 'SIGKILL'); } catch { /* ESRCH: already gone. */ }
+    for (const target of treeKillTargets(this.treeProcess)) {
+      try { process.kill(target, 'SIGKILL'); } catch { /* ESRCH: already gone. */ }
     }
   }
 
@@ -201,6 +207,7 @@ export class WorkerHost {
   }
 
   private killGroup(): void {
+    // Safe after the worker is reaped (unlike the tree): survivors keep its group id reserved, since no pid is reused while its group has members; with none left this runs in the reap's own callback, so -pid gets ESRCH.
     const pid = this.child?.pid;
     if (pid === undefined) return;
     try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH: the group is already empty. */ }

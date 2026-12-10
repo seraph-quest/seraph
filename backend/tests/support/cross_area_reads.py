@@ -59,9 +59,12 @@ test's source does not name, and anything done while ``backend/conftest.py``
 and the module-level imports of ``tests/conftest.py`` load, before this
 plugin installs its hook (a ``src`` module that read ``docs/`` on import).
 
-A copy of the backend with neither ``frontend/`` nor ``docs/`` beside it (the
-container image, where the backend is ``/app`` and the "checkout root" would be
-``/``) has nothing to read, so the plugin records nothing there.
+When the checkout root has neither ``frontend/`` nor ``docs/``, nothing can
+read them and the plugin records nothing, saying so on stderr. That is a copy
+of the backend on its own, such as the container image, where the backend is
+``/app`` and its parent is ``/``. An explicit ``SERAPH_CROSS_AREA_REPO_ROOT``
+with neither tree is a usage error instead, so a wrong path cannot switch the
+check off.
 """
 from __future__ import annotations
 
@@ -390,7 +393,7 @@ class CrossAreaReads:
 
     def __init__(self, config: pytest.Config) -> None:
         self.rootpath = Path(config.rootpath)
-        repo_root = Path(os.environ.get(REPO_ROOT_ENV) or DEFAULT_REPO_ROOT)
+        repo_root, _ = _repo_root()
         manifest_path = Path(os.environ.get(MANIFEST_ENV) or DEFAULT_MANIFEST)
         self.manifest = frozenset(load_manifest(manifest_path)) if manifest_path.is_file() else frozenset()
         report_dir = os.environ.get(REPORT_DIR_ENV)
@@ -513,16 +516,27 @@ class CrossAreaReads:
 _previous: list[Recorder | None] = []
 
 
+def _repo_root() -> tuple[Path, bool]:
+    """The checkout root, and whether it was set explicitly."""
+    explicit = os.environ.get(REPO_ROOT_ENV)
+    return Path(explicit or DEFAULT_REPO_ROOT), bool(explicit)
+
+
 def _has_area_trees(repo_root: Path) -> bool:
     return any((repo_root / area).is_dir() for area in ("frontend", "docs"))
 
 
 def pytest_configure(config: pytest.Config) -> None:
     global _recorder, _hook_installed
+    repo_root, explicit = _repo_root()
+    has_trees = _has_area_trees(repo_root)
+    if explicit and not has_trees:
+        raise pytest.UsageError(f"{REPO_ROOT_ENV}={repo_root} has neither frontend/ nor docs/")
     _previous.append(_recorder)
-    if not _has_area_trees(Path(os.environ.get(REPO_ROOT_ENV) or DEFAULT_REPO_ROOT)):
-        # Without those trees beside the backend nothing can read them, and the
-        # parent directory is not a checkout (in the image it is ``/``).
+    if not has_trees:
+        # Nothing here can read those trees, and the parent directory is not a
+        # checkout (in the image it is ``/``); see the module docstring.
+        sys.stderr.write(f"[cross-area-reads] off: {repo_root} has neither frontend/ nor docs/\n")
         _recorder = None
         return
     plugin = CrossAreaReads(config)

@@ -355,7 +355,9 @@ def pytest_collection_finish(session):
     result.stdout.fnmatch_lines(["*cross-area audit hook failed*RuntimeError: boom*"])
 
 
-def test_a_nested_run_hands_recording_back():
+def test_a_nested_run_hands_recording_back(monkeypatch, tmp_path):
+    (tmp_path / "docs").mkdir()
+    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(tmp_path))
     outer = plugin._recorder
     config = SimpleNamespace(rootpath=BACKEND_ROOT, args=[], option=SimpleNamespace(collectonly=False),
                              pluginmanager=SimpleNamespace(register=lambda *_: None))
@@ -372,21 +374,50 @@ def test_a_backend_copy_without_frontend_or_docs_records_nothing(area_pytester, 
     # child process started there would otherwise look like a checkout-root read.
     bare = area_pytester.path / "bare-root"
     bare.mkdir()
-    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(bare))
+    monkeypatch.delenv(plugin.REPO_ROOT_ENV)
     monkeypatch.setenv(plugin.REPORT_DIR_ENV, str(area_pytester.path / "reports"))
+    area_pytester.makeconftest(f"""
+from pathlib import Path
+import tests.support.cross_area_reads as plugin
+plugin.DEFAULT_REPO_ROOT = Path({str(bare)!r})
+""")
     result = _run(area_pytester, {"test_child": f"""
 import subprocess, sys
 def test_child_at_root():
     subprocess.run([sys.executable, "-c", "pass"], cwd={str(bare)!r}, check=True)
 """}, [])
     result.assert_outcomes(passed=1)
-    assert "cross-area-reads" not in result.stdout.str()
+    result.stderr.fnmatch_lines([f"[[]cross-area-reads[]] off: {bare} has neither frontend/ nor docs/"])
+    assert "NOT LISTED" not in result.stdout.str()
     assert not (area_pytester.path / "reports").exists()
+
+
+def test_an_explicit_root_without_frontend_or_docs_is_a_usage_error(area_pytester, monkeypatch):
+    bare = area_pytester.path / "typo-root"
+    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(bare))
+    result = _run(area_pytester, {"test_quiet": QUIET}, [])
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines([f"*{plugin.REPO_ROOT_ENV}={bare} has neither frontend/ nor docs/*"])
+
+
+def test_a_checkout_with_only_frontend_still_records(area_pytester, monkeypatch):
+    checkout = area_pytester.path / "frontend-only"
+    (checkout / "frontend").mkdir(parents=True)
+    (checkout / "frontend" / "a.js").write_text("js")
+    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(checkout))
+    result = _run(area_pytester, {"test_fe": f"""
+from pathlib import Path
+def test_reads_frontend():
+    assert (Path({str(checkout)!r}) / ("front" + "end") / "a.js").read_text() == "js"
+"""}, [])
+    result.stdout.fnmatch_lines(["*test_fe.py*NOT LISTED*"])
+    assert result.ret != 0
 
 
 def test_a_backend_copy_without_area_trees_keeps_nested_runs_balanced(monkeypatch, tmp_path):
     outer = plugin._recorder
-    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(tmp_path))
+    monkeypatch.delenv(plugin.REPO_ROOT_ENV, raising=False)
+    monkeypatch.setattr(plugin, "DEFAULT_REPO_ROOT", tmp_path)
     config = SimpleNamespace(rootpath=BACKEND_ROOT, args=[], option=SimpleNamespace(collectonly=False),
                              pluginmanager=SimpleNamespace(register=lambda *_: None))
     plugin.pytest_configure(config)

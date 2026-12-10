@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 
 import pytest
 
@@ -44,6 +45,23 @@ _PRINTS = ("import { writeSync } from 'node:fs';\n"
            "Composition.prototype.start = async function () { print(); return start.call(this); };\n"
            "Composition.prototype.dispose = async function () { print(); return dispose.call(this); };\n")
 _COMPOSITION_URL = Path(os.path.realpath(PACKAGE_ROOT / "dist/src/composition.js")).as_uri()
+# A plugin that tries to start a process and a thread while the plugins start. The permission model refuses both,
+# so the channel (descriptors 3 and 4, which Node cannot mark close-on-exec) can never be handed on; anything else
+# blocks the boot, which the test would see.
+_SPAWNS = ("import { spawn } from 'node:child_process';\n"
+           "import { Worker } from 'node:worker_threads';\n"
+           "import { Composition } from %r;\n"
+           "const refused = attempt => {\n"
+           "  try { attempt(); } catch (error) { return error.code === 'ERR_ACCESS_DENIED'; }\n"
+           "  return false;\n"
+           "};\n"
+           "const start = Composition.prototype.start;\n"
+           "Composition.prototype.start = async function () {\n"
+           "  if (!refused(() => spawn('/bin/sh', ['-c', 'exit 0'], { stdio: 'inherit' }))\n"
+           "      || !refused(() => new Worker('process.exit(0)', { eval: true })))\n"
+           "    this.context.logger('plugin').error('a process or thread was started');\n"
+           "  return start.call(this);\n"
+           "};\n")
 
 
 def _node() -> Path:
@@ -67,16 +85,25 @@ class Tree:
         to_tree_read, self.to_tree = os.pipe()
         self.from_tree, from_tree_write = os.pipe()
         imports = []
+        # The supervisor's permissions (worker_host.ts treeArgv): read the package and, on Linux, the tree's own
+        # descriptor table; nothing else. A stand-in plugin's module is readable too.
+        major, minor = (int(part) for part in reviewed_composition(node_path=node).node_version[1:].split(".")[:2])
+        readable = [os.path.realpath(PACKAGE_ROOT)]
+        if sys.platform == "linux":
+            readable += ["/proc/self/fd", "/proc/self/fdinfo"]
         if preamble:
             assert directory is not None
             module = directory / "preamble.mjs"
             module.write_text(preamble)
             imports = ["--import", module.as_uri()]
+            readable.append(os.path.realpath(directory))
+        flags = ["--permission" if major > 22 or minor >= 13 else "--experimental-permission",
+                 *(f"--allow-fs-read={path}{suffix}" for path in readable for suffix in ("", "/*"))]
         program = os.path.realpath(PACKAGE_ROOT / "dist/src/tree_process.js")
         try:
             self.process = spawned.popen(
-                ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{to_tree_read} 4>&{from_tree_write}', str(node), *imports,
-                 program],
+                ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{to_tree_read} 4>&{from_tree_write}', str(node), *flags,
+                 *imports, program],
                 cwd="/", env=dict(CHILD_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, pass_fds=(to_tree_read, from_tree_write))
         finally:
@@ -205,6 +232,25 @@ async def test_a_plugin_that_prints_never_touches_the_channel(spawned, tmp_path)
     """The tree's stdout is not the channel: a plugin printing anything, any way, leaves every session working and
     the tree serving, with nothing fenced."""
     tree = Tree(_node(), spawned, _PRINTS % _COMPOSITION_URL, directory=tmp_path)
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost = []
+    host.on_session_lost = lost.append
+    try:
+        for _ in range(2):
+            assert await host.start(), host.snapshot()
+            assert (await host.request())["state"] == "ready"
+            await host.stop()
+            assert host.snapshot()["cleanup"]["state"] == "clean"
+        assert lost == [] and tree.process.poll() is None
+    finally:
+        await _stop(host)
+
+
+async def test_a_plugin_can_start_no_process_and_no_thread(spawned, tmp_path):  # noqa: F811
+    """The tree runs under Node's permission model: a plugin's `child_process.spawn` and `new Worker` are refused
+    (`ERR_ACCESS_DENIED`), so the channel cannot be handed on, and the refusal is the plugin's alone: every session
+    still starts and stops in order, and nothing is fenced."""
+    tree = Tree(_node(), spawned, _SPAWNS % _COMPOSITION_URL, directory=tmp_path)
     host = CordisHost(node_path=_node(), channel=tree.channel())
     lost = []
     host.on_session_lost = lost.append
@@ -358,6 +404,8 @@ def test_the_supervisor_starts_the_tree_and_the_worker_starts_none():
     tree = (root / "tree_process.ts").read_text()
     assert "serveTree(input, output, undefined, false, fenced)" in tree and "process.exit(TREE_FENCED)" in tree
     assert "fromWorker: 3, toWorker: 4" in tree
+    # Under the permission model: no process, no thread, no addon, no write; it reads its own package only.
+    assert "spawn(process.execPath, treeArgv(program)" in host and "'--permission'" in host
     # The tree's fenced exit is mirrored in the supervisor, which cannot import it without loading the plugins.
     assert "export const TREE_FENCED = 2;" in tree and "const TREE_FENCED = 2;" in host
     assert "TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 })" in host
@@ -413,14 +461,16 @@ def _line(stream, what: str) -> dict:
 def _supervise(spawned, tmp_path, plugin: str) -> tuple[subprocess.Popen, int, int]:  # noqa: F811
     """Start the stand-in supervisor; return it, its worker's pid and its tree's pid once both are running."""
     import json
-    import sys
 
     root = tmp_path / "backend"
     (root / "src" / "runtime_plugins").mkdir(parents=True)
     (root / "src" / "runtime_plugins" / "worker.py").write_text(_WORKER)
-    fifo = tmp_path / "never-written"
+    # Laid out as the package is: the permission model lets the tree read only `<package>` (two levels above it).
+    package = tmp_path / "package"
+    (package / "dist" / "src").mkdir(parents=True)
+    fifo = package / "never-written"
     os.mkfifo(fifo)
-    tree = tmp_path / "tree.mjs"
+    tree = package / "dist" / "src" / "tree.mjs"
     tree.write_text(plugin.replace("{fifo!r}", json.dumps(str(fifo))))
     launch_read, launch_write = os.pipe()
     try:

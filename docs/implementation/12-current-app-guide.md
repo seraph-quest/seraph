@@ -1979,12 +1979,14 @@ is `/dev/null` and its stdout is the supervisor's stderr, so nothing a plugin pr
 tree exits at once, so the worker sees its channel end without waiting for any cleanup. The
 supervisor keeps no copy, so either side's exit is the other's end of input. The tree is
 launched closed: the supervisor's own Node, one fixed program, no shell, the environment
-`LANG` and `TZ`, `/` as its directory, and only stdio and the channel. Node cannot mark the
-channel close-on-exec, so a process a plugin starts inherits descriptors 3 and 4 too; the
-reviewed plugins start none. On Linux the tree closes any other descriptor it inherited
-(such as the start lock of `host run`) before a plugin loads; Node cannot read descriptor
-flags on macOS, so there a descriptor the supervisor inherited stays open in the tree too. The tree ignores SIGTERM, SIGINT and SIGHUP: a stop that signals every
-process (`local down`) still stops the worker in order, and the tree ends with its channel
+`LANG` and `TZ`, `/` as its directory, and only stdio and the channel. It runs under Node's
+permission model (`--permission`): it may read only its own package (and, on Linux, its own
+descriptor table) and may start no process or thread, load no addon and write no file. So no
+plugin can hand the channel on, although Node cannot mark descriptors 3 and 4
+close-on-exec. On Linux the tree closes any other descriptor it inherited (such as the start
+lock of `host run`) before a plugin loads; Node cannot read descriptor flags on macOS, so
+there a descriptor the supervisor inherited stays open in the tree too. The tree ignores
+SIGTERM, SIGINT and SIGHUP: a stop that signals every process (`local down`) still stops the worker in order, and the tree ends with its channel
 or the supervisor's SIGKILL. It inherits the supervisor's confinement (seccomp, AppArmor,
 Seatbelt), as every child does. The frames, digests, nonces and fencing are the ones the old Cordis
 child used; only the transport changed. The worker starts no tree; its only Node process

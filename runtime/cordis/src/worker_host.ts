@@ -12,6 +12,7 @@
  * blocks blocks only the tree: when the worker exits, this process kills the tree's group, reaps it and exits
  * with the worker's code. Losing the tree is parent loss to the worker. */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { closeSync } from 'node:fs';
@@ -51,6 +52,19 @@ export const TREE_PROGRAM = fileURLToPath(new URL('./tree_process.js', import.me
 const TREE_FENCED = 2;
 /** The tree's whole environment: the names this process was itself allowed (managed.ALLOWED_ENV). */
 const TREE_ENV = ['LANG', 'TZ'];
+/** Node's permission model, named `--experimental-permission` before Node 22.13 (the package allows 22.12). */
+const [NODE_MAJOR = 0, NODE_MINOR = 0] = process.versions.node.split('.').map(Number);
+const PERMISSION = NODE_MAJOR > 22 || NODE_MINOR >= 13 ? '--permission' : '--experimental-permission';
+
+/** The tree's argv: its program under Node's permission model. It may start no process and no thread (so a plugin
+ * can never hand the channel on), load no addon, write no file and read only its own package (`program` is
+ * `<package>/dist/src/…`) and, on Linux, its own descriptor table (to close what it inherited). */
+export function treeArgv(program: string): string[] {
+  const readable = [resolve(dirname(program), '..', '..'),
+    ...(process.platform === 'linux' ? ['/proc/self/fd', '/proc/self/fdinfo'] : [])];
+  // Each directory and everything under it.
+  return [PERMISSION, ...readable.flatMap(path => [`--allow-fs-read=${path}`, `--allow-fs-read=${path}/*`]), program];
+}
 
 export class WorkerHost {
   private child: ChildProcess | undefined;
@@ -115,11 +129,11 @@ export class WorkerHost {
     for (const name of TREE_ENV) { const value = process.env[name]; if (value !== undefined) env[name] = value; }
     let tree: ChildProcess;
     try {
-      // Closed: this Node, one fixed program, no shell, the root as its directory, the closed environment, stdin
-      // on /dev/null, stdout and stderr on this process's stderr, and the channel on 3 (from the worker) and 4 (to
-      // it), apart from stdio so that nothing printed reaches it. The tree closes anything else inherited before a
-      // plugin loads.
-      tree = this.treeProcess = spawn(process.execPath, [program], { cwd: '/', env, detached: true,
+      // Closed: this Node, one fixed program under the permission model, no shell, the root as its directory, the
+      // closed environment, stdin on /dev/null, stdout and stderr on this process's stderr, and the channel on 3
+      // (from the worker) and 4 (to it), apart from stdio so that nothing printed reaches it. The tree closes
+      // anything else inherited before a plugin loads.
+      tree = this.treeProcess = spawn(process.execPath, treeArgv(program), { cwd: '/', env, detached: true,
         stdio: ['ignore', 2, 'inherit', fromWorker as never, toWorker as never] });
     } catch {
       // No tree: the worker is told by parent loss, as for a tree that crashed.

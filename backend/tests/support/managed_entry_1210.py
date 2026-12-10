@@ -71,7 +71,12 @@ def check_tree_closed(supervisor: int, tree: int) -> None:
     """The plugin tree leads its own process group and, on Linux, has the supervisor's closed environment, `/` as
     its directory, stdin on /dev/null, stdout on the supervisor's stderr, the channel on 3 and 4, and no other
     open descriptor but Node's own close-on-exec ones."""
-    assert processes()[tree][1] == tree
+    _parent, group, command = processes()[tree]
+    assert group == tree
+    # Under Node's permission model, with nothing allowed but reading (#1211): no process, thread, addon or write.
+    assert "-permission " in command and "--allow-fs-read=" in command
+    assert not any(flag in command for flag in ("--allow-child-process", "--allow-worker", "--allow-addons",
+                                                "--allow-fs-write", "--allow-wasi"))
     if sys.platform != "linux":
         return
 

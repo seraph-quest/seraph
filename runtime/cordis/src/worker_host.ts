@@ -10,7 +10,7 @@
  * frames on 4 and writes them on 5. The tree is this process's only other child (`tree_process.ts`), in a process
  * group of its own and holding the other ends as its descriptors 3 and 4; this process keeps none. A plugin that
  * blocks blocks only the tree: when the worker exits, this process kills the tree's group, reaps it and exits
- * with the worker's code. Losing the tree is parent loss to the worker. */
+ * with the worker's code. The worker reads its channel at all times and judges the tree's end itself. */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';

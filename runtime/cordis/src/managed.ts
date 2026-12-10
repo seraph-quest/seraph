@@ -5,8 +5,9 @@
  * It validates its own invocation and the reviewed package, starts the worker, reports readiness, passes a stop on
  * and waits for it. It also starts the plugin tree (#1211) as its only other child (`tree_process.ts`), in a process
  * group of its own, and gives it the other ends of the worker's two channel descriptors: the worker composes nothing
- * in Node itself. It reads no setting and no secret and opens no socket. If the tree fails, the worker is told by
- * parent loss and this process ends with `treeLost`; if this process dies, the worker sees the same parent loss.
+ * in Node itself. It reads no setting and no secret and opens no socket. If the tree ends after it served, the
+ * worker sees its channel end and stops (77), and this process ends with `treeLost`; a tree that never served did not
+ * start, and the worker keeps serving with Cordis blocked. If this process dies, the worker sees parent loss.
  * When the worker exits, this process kills the tree's group, reaps it and exits with the worker's code, whatever
  * a plugin is doing. */
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';

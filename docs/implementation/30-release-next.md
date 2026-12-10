@@ -51,7 +51,7 @@ rest of its changes.
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). The Python backend
   no longer starts a Cordis Node process: the supervisor starts it beside the backend,
   in its own process group, with only `LANG` and `TZ` and the channel to the backend.
-  Commands are unchanged. If the plugin tree fails, or the backend loses its Cordis
+  Commands are unchanged. If the plugin tree fails after it started, or the backend loses its Cordis
   session, the backend stops in order (exit 76 or 77) and systemd or you start it
   again. When the backend exits, the supervisor kills the tree and exits with the
   backend's code, so a plugin that hangs never keeps it running. A required plugin that does not start blocks

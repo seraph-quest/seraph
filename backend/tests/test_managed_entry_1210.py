@@ -148,6 +148,24 @@ def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, sp
 
 
 @needs_runtime
+def test_an_idle_worker_notices_at_once_that_its_tree_died(tmp_path, spawned):  # noqa: F811
+    """#1211: the worker reads its channel at all times. With no call in flight, a killed tree (one that had
+    answered its hello) is noticed straight away: the worker stops in order with plugin_tree_lost (77), and the
+    supervisor then exits 76 with why the tree ended. Nothing waits for a next call to find out."""
+    base = tmp_path.resolve()
+    backend = support.start(spawned, base)
+    worker = backend.wait_ready()["worker"]
+    tree = support.managed_children(backend.process.pid)[1]
+    os.kill(tree, signal.SIGKILL)
+    assert backend.wait_exit() == 76
+    assert backend.exit_record("seraph_managed_exit")["reason"] == "plugin_tree_crashed"
+    assert backend.exit_record("seraph_worker_exit")["exit"] == "plugin_tree_lost"
+    wait_until_blocking(lambda: support.group_members(worker) == [], what="the worker's group to be empty")
+    with runtime_workspace_owner(base / "workspace"):
+        pass
+
+
+@needs_runtime
 def test_a_killed_supervisor_leaves_no_worker_and_no_lease(tmp_path, spawned):  # noqa: F811
     """A supervisor killed outright cannot stop anything (#1211): the worker sees parent loss and stops in order,
     and the plugin tree, which shares only the channel with it, then sees its channel end and exits too."""

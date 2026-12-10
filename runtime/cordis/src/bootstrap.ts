@@ -8,8 +8,8 @@
  * nonce, composes a fresh tree, and ends with `runtime.shutdown`; the next hello may then start the next session
  * (the #1344 maintenance restart). A plugin that does not start answers the hello with `blocked`; that session admits
  * nothing and ends at the worker's shutdown like any other. Anything else that breaks the protocol fences the tree:
- * both directions close at once and `serveTree` rejects; the supervisor closes its worker's stdin (parent loss) and
- * ends after the worker. */
+ * both directions close at once and `serveTree` rejects; the worker sees its channel end and stops, and the
+ * supervisor ends after it. */
 import type { Readable, Writable } from 'node:stream';
 import { Composition, DROPPABLE_BUNDLES, packageIdentity, PACKAGE_ROOT, parseDropped } from './composition.js';
 import { InputEnded, MAX_PENDING, ProtocolError, readFrames, writeFrame, validateFacadeRequest, validateIncomingDeadline, validateProviderReport, type FacadeActivate, type Frame, type Json, type Method } from './protocol.js';

@@ -120,6 +120,10 @@ def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str
                 f"start path when the step resumes successfully. If the step failed, restart with {restart}.")
     if state == "cleanup_unknown":
         return f"Reconcile the unknown Cordis cleanup, then restart with {restart}."
+    if reason in {PLUGIN_TREE_NOT_STARTED, PLUGIN_START_FAILED}:
+        log = "journalctl for your systemd unit" if native else "the backend's log"
+        return (f"A Cordis plugin did not start; why is in {log}, at the start. Fix that, then restart with "
+                f"{restart}; {manage} cordis probe checks it first.")
     return f"Restart with {restart}; if it stays blocked run {manage} cordis probe."
 
 
@@ -281,6 +285,14 @@ class CordisHost:
         self._tasks[name] = task
         return task
 
+    def _tree_channel_lost(self) -> None:
+        """The supervisor's tree ended its end of the channel, whether a session was open or not (#1211). A tree
+        that ever answered a hello is lost: nothing can start it again while this worker runs, so the worker stops
+        (77) and the supervisor restarts both. One that never answered did not start; the session that was waiting
+        for its hello ends blocked (``_stop_owned``) and the worker keeps serving."""
+        if self._tree_served and self.on_session_lost is not None:
+            self.on_session_lost("plugin_tree_channel_closed")
+
     def _fence(self, reason: str) -> None:
         lost = self._session_admitted and getattr(self.process, "orderly_only", False)
         self._session_admitted = False
@@ -391,6 +403,8 @@ class CordisHost:
                                                          env=dict(CHILD_ENV)))
         try:
             self.process = await asyncio.shield(spawn)
+            if hasattr(channel, "on_lost"):
+                channel.on_lost = self._tree_channel_lost
             # The loop that owns the child's pipes; other loops must hop onto it (#1020).
             self.owner_loop = asyncio.get_running_loop()
             self._task("stdout", self._read_loop())
@@ -817,6 +831,8 @@ class CordisHost:
         self._session_admitted = False
         previous_reason = self.reason
         process = self.process
+        # Whether the tree's end had gone before this stop closes the worker's own.
+        channel_ended = getattr(process, "channel_ended", False)
         if process is None:
             if self._cleanup_state == "pending":
                 self._cleanup_state = "clean"
@@ -878,9 +894,10 @@ class CordisHost:
             except (HostBlocked, ProtocolError, asyncio.TimeoutError, OSError):
                 self._cordis_disposal = "unconfirmed"
         if not self._reaped:
-            if getattr(process, "orderly_only", False) and not self._tree_served:
-                # The tree never answered a hello: it did not start. Cordis stays blocked and the worker keeps
-                # serving management, settings and repair; restarting would only fail the same way.
+            if getattr(process, "orderly_only", False) and not self._tree_served and channel_ended:
+                # The tree ended without ever answering a hello: it did not start. Cordis stays blocked and the
+                # worker keeps serving management, settings and repair; restarting would only fail the same way.
+                # (A tree that is alive but did not answer in time is not this: the worker stops, below.)
                 self._tree_not_started = True
             elif getattr(process, "orderly_only", False) and self.on_session_lost is not None:
                 # Closing the supervisor's channel is final (#1211): no later session can start while this

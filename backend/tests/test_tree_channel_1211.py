@@ -47,7 +47,7 @@ _PRINTS = ("import { writeSync } from 'node:fs';\n"
            "Composition.prototype.dispose = async function () { print(); return dispose.call(this); };\n")
 _COMPOSITION_URL = Path(os.path.realpath(PACKAGE_ROOT / "dist/src/composition.js")).as_uri()
 # A plugin that tries to start a process and a thread, and to replace its own process (`process.execve`, where Node
-# has it), while the plugins start. The permission model refuses both,
+# has it), while the plugins start. The permission model refuses all three,
 # so the channel (descriptors 3 and 4, which Node cannot mark close-on-exec) can never be handed on; anything else
 # blocks the boot, which the test would see.
 _SPAWNS = ("import { spawn } from 'node:child_process';\n"
@@ -285,6 +285,30 @@ async def test_a_tree_that_never_answers_a_hello_did_not_start_and_keeps_the_wor
         assert lost == [] and tree.process.wait(timeout=60) == 1  # a hang guard, never the synchronisation
         assert not await host.start()
         assert (host.state, host.reason) == ("blocked", PLUGIN_TREE_NOT_STARTED) and lost == []
+    finally:
+        await _stop(host)
+
+
+async def test_a_tree_lost_between_sessions_stops_the_worker_at_once(tree):
+    """#1211: the channel is read between sessions too. A tree that served and then dies while no session is
+    open (here after a clean stop) tells the worker at once, without any later call or start."""
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost: list[str] = []
+    told = asyncio.Event()
+
+    def session_lost(reason: str) -> None:
+        lost.append(reason)
+        told.set()
+
+    host.on_session_lost = session_lost
+    try:
+        assert await host.start(), host.snapshot()
+        await host.stop()
+        assert host.state == "stopped" and lost == []
+        tree.process.send_signal(signal.SIGKILL)
+        tree.process.wait(timeout=60)  # a hang guard, never the synchronisation
+        await asyncio.wait_for(told.wait(), 60)  # a hang guard, never the synchronisation
+        assert lost == ["plugin_tree_channel_closed"]
     finally:
         await _stop(host)
 

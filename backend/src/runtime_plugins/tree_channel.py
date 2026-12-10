@@ -13,8 +13,10 @@ A session looks to ``CordisHost`` like the child it used to own (``stdin``, ``st
 * Nothing else can end a session in a way the worker can check. ``terminate`` closes the worker's end, so the
   tree sees the end of its input and disposes, but the worker cannot see that happen: ``wait`` then raises, the
   host reports ``cleanup_unknown``, and only a restart of the whole tree gets Cordis back.
-* If the supervisor's tree fails, the channel closes and the supervisor closes the worker's stdin; the worker stops
-  in order on whichever it sees first (``plugin_tree_lost`` or ``parent_lost``), and the supervisor ends after it.
+* The channel is read at all times, between sessions too, so the worker learns at once that the tree ended:
+  ``on_lost`` is called when the tree's end closes (never for a close of the worker's own). ``CordisHost`` then
+  stops the worker (``plugin_tree_lost``, 77) if the tree had ever answered a hello, and otherwise reports a tree
+  that did not start. The supervisor only records why the tree ended and reports it once the worker has gone.
 
 ``SpawnedTree`` runs ``bootstrap.js`` as a separate program for one session. Only the ``cli.py probe`` diagnostic
 and the tests use it; the application never does.
@@ -25,7 +27,7 @@ import asyncio
 import fcntl
 import os
 import stat
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 TREE_READ_FD = 4
 TREE_WRITE_FD = 5
@@ -64,6 +66,26 @@ def tree_descriptors_valid(read_fd: int = TREE_READ_FD, write_fd: int = TREE_WRI
         return read_mode in (os.O_RDONLY, os.O_RDWR) and write_mode in (os.O_WRONLY, os.O_RDWR)
     except OSError:
         return False
+
+
+class _ReadProtocol(asyncio.StreamReaderProtocol):
+    def __init__(self, reader: asyncio.StreamReader, channel: InheritedChannel):
+        super().__init__(reader)
+        self._tree_channel = channel
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        super().connection_lost(exc)
+        self._tree_channel._peer_lost()
+
+
+class _WriteProtocol(asyncio.streams.FlowControlMixin):
+    def __init__(self, channel: InheritedChannel):
+        super().__init__()
+        self._tree_channel = channel
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        super().connection_lost(exc)
+        self._tree_channel._peer_lost()
 
 
 class _SessionWriter:
@@ -106,6 +128,11 @@ class _InheritedSession:
         self.returncode: int | None = None
         self._aborted = False
 
+    @property
+    def channel_ended(self) -> bool:
+        """The tree's end of the channel is gone (it ended), as opposed to a session that only went quiet."""
+        return self._channel.peer_closed
+
     async def wait(self) -> int:
         """The session is over. Only a confirmed shutdown (checked by the host) ends one cleanly."""
         if self._aborted or self._channel.writer is None:
@@ -134,6 +161,24 @@ class InheritedChannel:
         self._read_transport: asyncio.BaseTransport | None = None
         self.closed = False
         self._session: _InheritedSession | None = None
+        # Called once, with no argument, when the tree's end of the channel closes; never after the worker closed it.
+        self.on_lost: Callable[[], None] | None = None
+        self._lost = False
+
+    @property
+    def peer_closed(self) -> bool:
+        if self.closed:
+            return self._lost
+        return (self._lost or (self.reader is not None and self.reader.at_eof())
+                or (self.writer is not None and self.writer.is_closing()))
+
+    def _peer_lost(self) -> None:
+        # A transport the worker closed itself reports connection_lost too: that is not the tree ending.
+        if self.closed or self._lost:
+            return
+        self._lost = True
+        if self.on_lost is not None:
+            self.on_lost()
 
     async def _attach(self) -> None:
         if self.closed:
@@ -149,9 +194,9 @@ class InheritedChannel:
         try:
             read_file = os.fdopen(self.read_fd, "rb", 0)
             write_file = os.fdopen(self.write_fd, "wb", 0)
-            self._read_transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader),
-                                                                   read_file)
-            transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, write_file)
+            # Read at all times, between sessions too: the end of the tree's output is noticed when it happens.
+            self._read_transport, _ = await loop.connect_read_pipe(lambda: _ReadProtocol(reader, self), read_file)
+            transport, protocol = await loop.connect_write_pipe(lambda: _WriteProtocol(self), write_file)
         except Exception as exc:
             # Never attach again: a descriptor number given up here may be reused by something else. The host
             # treats this like any closed channel, so the worker stops (#1211).

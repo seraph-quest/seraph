@@ -533,6 +533,11 @@ function envelope<T>(value: unknown, key: string, parse: (input: unknown) => T, 
   return parse(value[key]);
 }
 
+/** The connection list payload, as `GET /api/capabilities/mail/connections` returns it. */
+export function validateMailConnectionsResponse(value: unknown): MailConnectionMetadata[] {
+  return connectionsResponse(value);
+}
+
 function connectionsResponse(value: unknown): MailConnectionMetadata[] {
   if (!isRecord(value)) fail("The connection list response was not an object.");
   exactKeys(value, ["connections"], "connection list");

@@ -592,8 +592,8 @@
   font-size: 13px;
 }
 
-.cockpit-goals-surface input,
-.cockpit-goals-surface select {
+/* Non-kit fields only (the loop and programme panels); kit controls keep the kit's size. */
+.cockpit-goals-surface :is(input, select):where(:not(.ui-control)):where(:not(.ui-check)) {
   min-height: 32px;
   padding: 4px 8px;
 }
@@ -622,18 +622,12 @@
   padding-top: 12px;
 }
 
-.cockpit-dock-reopen {
-  display: flex;
+/* The dock's controls are kit buttons, fields and dots (components/ui, #1368
+   slice 5). The rules below only place them, scoped under .cockpit-dock so they
+   win over the kit's one-class rules whatever order the stylesheets load in. */
+.cockpit-dock .cockpit-dock-reopen {
   flex-direction: column;
-  align-items: center;
-  gap: 8px;
   padding: 10px 6px;
-  border: 1px solid var(--cockpit-border);
-  background: var(--cockpit-action-bg);
-  color: var(--cockpit-text);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
 }
 
 .cockpit-dock-reopen-label {
@@ -666,15 +660,10 @@
   gap: 6px;
 }
 
-.cockpit-dock-thread select {
-  width: 100%;
-  min-height: 30px;
-  padding: 4px 8px;
-  border: 1px solid var(--cockpit-border);
-  background: var(--cockpit-input-bg);
-  color: var(--cockpit-text);
-  font: inherit;
-  font-size: 13px;
+.cockpit-dock .cockpit-dock-thread .ui-control {
+  min-height: var(--control-h-sm);
+  padding: 2px 8px;
+  font-size: var(--text-sm);
 }
 
 .cockpit-dock-activity {
@@ -718,21 +707,8 @@
   min-width: 0;
 }
 
-.cockpit-dock-banner-action,
-.cockpit-dock-banner-dismiss {
-  padding: 2px 8px;
-  border: 1px solid var(--cockpit-border);
-  background: transparent;
-  color: var(--cockpit-text);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.cockpit-dock-banner-dismiss {
-  padding: 0 7px;
+.cockpit-dock-banner .cockpit-dock-banner-dismiss {
   font-size: 15px;
-  line-height: 1.4;
 }
 
 .cockpit-dock-feed {
@@ -795,13 +771,6 @@
 
 .cockpit-dock-message-action {
   margin-top: 6px;
-  padding: 3px 10px;
-  border: 1px solid var(--cockpit-state-warning-border);
-  background: transparent;
-  color: var(--cockpit-text);
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
 }
 
 .cockpit-dock-empty {
@@ -824,18 +793,6 @@
   gap: 8px;
 }
 
-.cockpit-dock .cockpit-input {
-  padding: 10px 12px;
-  font-family: var(--cockpit-ui-font);
-  font-size: 14px;
-}
-
-.cockpit-dock .cockpit-send {
-  padding: 0 14px;
-  font-family: var(--cockpit-ui-font);
-  letter-spacing: 0.04em;
-}
-
 /* ── Conversation: composer, quiet activity, starters, Markdown (#1368) ── */
 .cockpit-dock .cockpit-composer-row {
   align-items: flex-end;
@@ -843,6 +800,8 @@
 
 .cockpit-dock .cockpit-composer-field {
   display: block;
+  flex: 1 1 auto;
+  padding: 10px 12px;
   min-height: 42px;
   max-height: 200px;
   resize: none;
@@ -850,15 +809,14 @@
   line-height: 1.45;
 }
 
-.cockpit-dock .cockpit-send {
+.cockpit-dock .cockpit-dock-send {
   min-height: 42px;
+  padding: 0 14px;
+  flex-shrink: 0;
 }
 
-.cockpit-composer-hint {
-  margin: 6px 0 0;
-  color: var(--cockpit-muted);
-  font-family: var(--cockpit-ui-font);
-  font-size: 12px;
+.cockpit-dock .cockpit-composer .ui-field-help {
+  margin-top: 2px;
 }
 
 .cockpit-dock-activity--quiet {
@@ -887,20 +845,10 @@
   margin-top: 12px;
 }
 
-.cockpit-dock-starter {
-  padding: 9px 12px;
-  border: 1px solid var(--cockpit-border);
-  background: var(--cockpit-soft-button-bg);
-  color: var(--cockpit-text);
-  font: inherit;
-  font-size: 13px;
+.cockpit-dock .cockpit-dock-starter {
+  justify-content: flex-start;
+  padding: 6px 12px;
   text-align: left;
-  cursor: pointer;
-}
-
-.cockpit-dock-starter:hover {
-  border-color: var(--cockpit-state-selected-border);
-  background: var(--cockpit-state-selected-fill);
 }
 
 .seraph-markdown {
@@ -1041,7 +989,7 @@
   .cockpit-dock .cockpit-composer-row { flex-direction: row; }
   .cockpit-main-stage > .cockpit-section-content { flex: 1 1 0; min-height: 0; }
   .cockpit-dock--collapsed { flex-direction: row; padding: 6px; }
-  .cockpit-dock-reopen { flex-direction: row; }
+  .cockpit-dock .cockpit-dock-reopen { flex-direction: row; }
   .cockpit-dock-reopen-label { writing-mode: horizontal-tb; }
   .cockpit-section-nav-attention { display: none; }
   .cockpit-brand-section { display: none; }

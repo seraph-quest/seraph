@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { GoalUpdateError, useQuestStore } from "../../stores/questStore";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
@@ -134,9 +134,12 @@ export function GoalForm({ goal, onClose }: Props) {
   const formSnapshot = JSON.stringify([title, level, domain, description, dueDate, criterionEnabled, criterionId,
     criterionDescription, verifierKind, criterionTarget, evidenceRefs, proactiveEnabled, budget]);
   const openedWith = useRef(formSnapshot);
-  // The programme panel keeps its own draft (brief, days, notifications).
-  const [programmeDraftChanged, setProgrammeDraftChanged] = useState(false);
-  const dirtyRef = useRef(false); dirtyRef.current = formSnapshot !== openedWith.current || programmeDraftChanged;
+  // The programme panel keeps its own draft (brief, days, notifications). It
+  // reports changes into a ref, read when closing, so the answer is current
+  // without waiting for this form to render again.
+  const programmeDraftChangedRef = useRef(false);
+  const onProgrammeDraftChange = useCallback((changed: boolean) => { programmeDraftChangedRef.current = changed; }, []);
+  const formDirtyRef = useRef(false); formDirtyRef.current = formSnapshot !== openedWith.current;
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const confirmDiscardRef = useRef(confirmDiscard); confirmDiscardRef.current = confirmDiscard;
   const keepEditingRef = useRef<HTMLButtonElement>(null);
@@ -157,7 +160,7 @@ export function GoalForm({ goal, onClose }: Props) {
   }, [confirmDiscard]);
   /** Every way out (Escape, backdrop, close, Cancel) asks first when there are unsaved edits. */
   const requestClose = () => {
-    if (!dirtyRef.current) { onClose(); return; }
+    if (!formDirtyRef.current && !programmeDraftChangedRef.current) { onClose(); return; }
     const current = document.activeElement;
     focusBeforeConfirm.current = current instanceof HTMLElement && current !== document.body ? current : null;
     setConfirmDiscard(true);
@@ -606,7 +609,7 @@ export function GoalForm({ goal, onClose }: Props) {
             title !== goal.title || description !== (goal.description ?? "") || level !== goal.level
             || domain !== goal.domain || dueDate !== dateInputValue(goal.due_date)
             || criterionTouched || proactiveTouched
-          } onDraftChange={setProgrammeDraftChanged} /> : <p className="text-xs">Save your priority, then reopen it to configure a finite public programme.</p>}
+          } onDraftChange={onProgrammeDraftChange} /> : <p className="text-xs">Save your priority, then reopen it to configure a finite public programme.</p>}
 
           {error && <div className="text-[10px] text-rose-400" role="alert">{error}</div>}
 

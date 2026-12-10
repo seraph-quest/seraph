@@ -139,9 +139,9 @@ export function BackgroundInferencePanel() {
   async function load() {
     try {
       const response = await apiFetch(API_URL + ENDPOINT, { signal: AbortSignal.timeout(5_000) });
-      if (!response.ok) throw new Error("Background inference settings are unavailable (" + response.status + ").");
+      if (!response.ok) throw new Error("Seraph can't read the background jobs settings right now (" + response.status + ").");
       const next = normalizeBackgroundInference(await response.json());
-      if (!next) throw new Error("Background inference settings response is invalid.");
+      if (!next) throw new Error("Seraph got an answer it can't read for the background jobs settings.");
       if (!mounted.current) return;
       setStatus(next);
       setStale(false);
@@ -149,7 +149,7 @@ export function BackgroundInferencePanel() {
     } catch (failure) {
       if (!mounted.current) return;
       setStale(true);
-      setLoadError(failure instanceof Error ? failure.message : "Background inference settings are unavailable.");
+      setLoadError(failure instanceof Error ? failure.message : "Seraph can't read the background jobs settings right now.");
     }
   }
 
@@ -234,11 +234,11 @@ export function BackgroundInferencePanel() {
       action={cardButton(card, details, () => void load())} details={details} body={body}>
     <div className="border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="background-inference-panel">
       <div className="flex items-center justify-between gap-2 mb-1">
-        <div className="text-[10px] text-retro-text">Background inference</div>
+        <div className="text-[10px] text-retro-text">Background jobs</div>
         <div className="text-retro-text/60">{status ? `up to ~${Math.round(enabledCalls)} scheduled calls/day enabled${eventDriven ? " plus per-item jobs" : ""}` : "loading"}{stale ? " · stale retained" : ""}</div>
       </div>
       <div className="mb-1 text-retro-text/50">
-        Scheduled jobs that may call the OpenRouter text route once it is ready. Each call is billed.
+        Scheduled jobs that may call the models set in Settings → Model once they are ready. NEAR bills each call it answers; a call to your own server costs whatever your server costs.
         A switched-off job makes no model call and shows "skipped: disabled by operator". Estimates are upper bounds from the configured cadence.
       </div>
       {status && !status.scheduler_enabled && <div className="mb-1 text-retro-text/60">Scheduler is off for this deployment; no background job runs.</div>}

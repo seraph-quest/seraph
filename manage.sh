@@ -866,11 +866,6 @@ function host_backend_env() {
         "LLM_API_BASE=https://openrouter.ai/api/v1"
         "OPENROUTER_PROVIDER_ONLY=true"
         "OPENROUTER_ALLOW_FALLBACKS=false"
-        # No local inference or VLM endpoint, as in Compose.
-        "LOCAL_LLM_API_BASE="
-        "SERAPH_VLM_BASE_URL="
-        "SERAPH_VLM_BACKEND_URL="
-        "SERAPH_VLM_MODE="
         # Native host: loopback listener, loopback-only proxy trust, no dotenv.
         "BACKEND_BIND_HOST=127.0.0.1"
         "OPERATOR_AUTH_TRUSTED_PROXY_IPS=$HOST_LOOPBACK_TRUST"

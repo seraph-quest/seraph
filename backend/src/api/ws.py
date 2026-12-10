@@ -38,6 +38,8 @@ from src.audit.repository import audit_repository
 from src.api.profile import get_or_create_profile, mark_onboarding_complete, reset_onboarding
 from src.api.chat import (
     ChatAuthorityError,
+    chat_stream_uncertain_message,
+    chat_timeout_message,
     ChatIngressValidationError,
     _bind_chat_principal,
     build_chat_ingress_envelope,
@@ -1155,7 +1157,7 @@ async def websocket_chat(websocket: WebSocket):
                     await websocket.send_text(
                         WSResponse(
                             type="error",
-                            content="OpenRouter chat timed out — try again",
+                            content=chat_timeout_message(await current_chat_route()),
                             session_id=session.id,
                             seq=_next_seq(),
                         ).model_dump_json()
@@ -1201,11 +1203,7 @@ async def websocket_chat(websocket: WebSocket):
                         exc_info=True,
                     )
                     safe_error = await redact_secrets_in_text(str(exc) or "provider stream failed")
-                    uncertain_message = (
-                        "OpenRouter streaming ended before Seraph received a confirmed complete response. "
-                        "The remote outcome is uncertain, so Seraph did not retry automatically. "
-                        "Retry this message explicitly if you want to try again."
-                    )
+                    uncertain_message = chat_stream_uncertain_message(await current_chat_route())
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",
@@ -1537,7 +1535,10 @@ async def websocket_chat(websocket: WebSocket):
                         "request_id": llm_request_id,
                     },
                 )
-                final_result = "I'm taking too long on this one. Let me try a simpler approach — could you rephrase or narrow your request?"
+                # The reply names where the model runs (#1280) and keeps the old
+                # suggestion to narrow the request.
+                final_result = (f"{chat_timeout_message(await current_chat_route())} "
+                                "You can also rephrase or narrow your request.")
 
             except ApprovalRequired as exc:
                 await _cordis_blocked("approval_required")

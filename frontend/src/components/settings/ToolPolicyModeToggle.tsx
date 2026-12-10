@@ -8,7 +8,7 @@ type ToolPolicyMode = "safe" | "balanced" | "full";
 const MODES: { value: ToolPolicyMode; label: string; desc: string }[] = [
   { value: "safe", label: "Safe", desc: "Read-focused tools only" },
   { value: "balanced", label: "Balanced", desc: "Allow edits, block high-risk tools" },
-  { value: "full", label: "Full", desc: "Current behavior, including shell and vault access" },
+  { value: "full", label: "Full", desc: "All tools, including shell commands and the vault" },
 ];
 
 export function ToolPolicyModeToggle() {

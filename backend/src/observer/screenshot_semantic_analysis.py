@@ -938,16 +938,6 @@ def _sniffed_media_type(content: bytes) -> str | None:
     return None
 
 
-async def _analyze_with_local_vlm(image_path: Path, artifacts: dict[str, Any]) -> ScreenshotAnalysis:
-    """Retain the old symbol as a hard-failing migration diagnostic.
-
-    Keeping this name avoids an import-time break for archived tooling while
-    making the former local wrapper route impossible to execute.  Active
-    screenshot analysis has one provider path: the governed NEAR TEE vision slot (ADR-035).
-    """
-    raise ScreenshotSemanticAnalysisError("local_vlm_disabled_near_tee_only")
-
-
 async def _run_governed_vlm_adapter(*, context, profile: ProviderProfile, transport):
     """Preflight and receipt-wrap a governed OpenRouter chat vision transport."""
     candidate = candidate_from_profile(profile)

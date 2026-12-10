@@ -110,7 +110,6 @@ async def test_screenshot_digest_groups_window_and_links_evidence(async_db):
     completion.assert_awaited_once()
     prompt = completion.await_args.kwargs["messages"][0]["content"]
     assert completion.await_args.kwargs["runtime_path"] == "screenshot_observation_digest"
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert "api_key=super-secret-token" in prompt
     async with async_db() as db:
         episodes = list((await db.execute(select(MemoryEpisode))).scalars().all())
@@ -245,12 +244,6 @@ async def test_screenshot_digest_blocks_generic_local_profile_even_with_safe_pro
     ), patch(
         "src.scheduler.screen_llm_policy.settings.runtime_profile_preferences",
         "screenshot_observation_digest=local",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_model",
-        "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_llm_api_base",
-        "http://127.0.0.1:8000/v1",
     ), patch(
         "src.scheduler.jobs.screenshot_observation_digest.completion_with_fallback",
         new=AsyncMock(),

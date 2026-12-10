@@ -4,7 +4,7 @@ import importlib
 import os
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 import time
 
 import pytest
@@ -375,23 +375,6 @@ def reset_llm_target_health():
     _reset_target_health()
     yield
     _reset_target_health()
-
-
-@pytest.fixture(autouse=True)
-def stub_vlm_runtime_probe():
-    async def _probe(*, timeout_seconds: float = 0.75):
-        return {
-            "checked": False,
-            "reachable": False,
-            "reason": "test_stub",
-            "health": {"checked": False, "ok": False, "status_code": None, "error": ""},
-            "backend_health": {"checked": False, "ok": False, "status_code": None, "error": ""},
-            "queue_status": {"checked": False, "ok": False, "status_code": None, "error": ""},
-            "chat_proxy": {"checked": False, "ok": False, "status_code": None, "error": ""},
-        }
-
-    with patch("src.vlm_runtime.probe_effective_vlm_runtime", _probe):
-        yield
 
 
 @pytest.fixture(autouse=True)

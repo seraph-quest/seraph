@@ -75,7 +75,7 @@ describe("CalendarPrepForm", () => {
     render(<CalendarPrepForm goals={[goal]} ownerPrincipalId="operator" ownerSessionId="root" onCreated={onCreated} onClose={vi.fn()} />);
     await screen.findByText("Work calendar · active · revision 2");
     fireEvent.click(screen.getByRole("button", { name: "Verify calendars" })); await screen.findByRole("option", { name: "Work" });
-    expect(screen.getByRole("checkbox", { name: /Allow the governed OpenRouter model/ })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /Let the model set in Settings → Model see the allowed fields/ })).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Create finite consent and read events" })); await screen.findByRole("option", { name: /Planning/ });
     expect(JSON.parse(String(fetchMock.mock.calls[2][1].body)).allow_remote_model).toBe(false);
     fireEvent.change(screen.getByLabelText("Event binding"), { target: { value: "binding-1" } });
@@ -100,7 +100,7 @@ describe("CalendarPrepForm", () => {
     await screen.findByText("Work calendar · active · revision 2");
     fireEvent.click(screen.getByRole("button", { name: "Verify calendars" }));
     await screen.findByRole("option", { name: "Work" });
-    fireEvent.click(screen.getByRole("checkbox", { name: /Allow the governed OpenRouter model/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Let the model set in Settings → Model see the allowed fields/i }));
     fireEvent.click(screen.getByLabelText(/Also grant bounded metadata sync/));
     fireEvent.click(screen.getByRole("button", { name: "Create finite consent and read events" }));
     await screen.findByText(/Consent consent-1/);
@@ -138,7 +138,7 @@ describe("CalendarPrepForm", () => {
     await screen.findByText("Work calendar · active · revision 2");
     fireEvent.click(screen.getByRole("button", { name: "Verify calendars" }));
     await screen.findByRole("option", { name: "Work" });
-    fireEvent.click(screen.getByRole("checkbox", { name: /Allow the governed OpenRouter model/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Let the model set in Settings → Model see the allowed fields/i }));
     fireEvent.click(screen.getByRole("button", { name: "Create finite consent and read events" }));
     await screen.findByText(/Consent consent-1/);
     fireEvent.change(screen.getByLabelText("Event binding"), { target: { value: "binding-1" } });
@@ -240,7 +240,7 @@ describe("CalendarPrepForm", () => {
     expect(screen.getByRole("checkbox", { name: "start (required)" })).toBeDisabled();
     expect(screen.getByRole("checkbox", { name: "end (required)" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText("Expires at (UTC)"), { target: { value: "2020-01-01T00:00" } });
-    fireEvent.click(screen.getByRole("checkbox", { name: /Allow the governed OpenRouter model/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Let the model set in Settings → Model see the allowed fields/i }));
     fireEvent.click(screen.getByRole("button", { name: "Create finite consent and read events" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/future and within seven days/i);
     fireEvent.change(screen.getByRole("combobox", { name: "Verified calendar" }), { target: { value: "foreign-calendar" } });
@@ -261,7 +261,7 @@ describe("CalendarPrepForm", () => {
     await screen.findByText("Work calendar · active · revision 2");
     fireEvent.click(screen.getByRole("button", { name: "Verify calendars" }));
     await screen.findByRole("option", { name: "Work" });
-    fireEvent.click(screen.getByRole("checkbox", { name: /Allow the governed OpenRouter model/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Let the model set in Settings → Model see the allowed fields/i }));
     fireEvent.click(screen.getByRole("button", { name: "Create finite consent and read events" }));
     await screen.findByText(/Consent consent-1/);
     fireEvent.change(screen.getByLabelText("Event binding"), { target: { value: "binding-1" } });
@@ -321,7 +321,7 @@ describe("CalendarPrepForm", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Verify calendars" }));
     await screen.findByRole("option", { name: "Work" });
-    fireEvent.click(screen.getByRole("checkbox", { name: /Allow the governed OpenRouter model/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Let the model set in Settings → Model see the allowed fields/i }));
     fireEvent.click(screen.getByRole("button", { name: "Create finite consent and read events" }));
     await screen.findByText(/Consent consent-1/);
     fireEvent.change(screen.getByLabelText("Event binding"), { target: { value: "binding-1" } });

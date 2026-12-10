@@ -13,13 +13,23 @@ through an explicit fixture (``tests/conftest.py::openrouter_legacy_reenabled``)
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
+import logging
+import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .contracts import NoCompliantModelRouteError
 
 OPENROUTER_RETIRED_REASON = "openrouter_retired"
 NO_ACTIVE_PROVIDER_REASON = "no_active_provider"
+# ADR-040: a request with no governed context has no route. Only the NEAR TEE
+# and own-server adapters (and the selector-gated governed transport) carry
+# inference; there is no ungoverned LiteLLM transport.
+NO_GOVERNED_ROUTE_REASON = "no_governed_route"
+NO_GOVERNED_ROUTE_LABEL = ("This request has no model route: only NEAR AI or your own server, "
+    "chosen in Settings → Model, can answer it")
 OPENROUTER_RETIRED_LABEL = "Retired (ADR-035) — no new requests; existing costs can still be settled"
 
 # Test-only override seam; production code never assigns this.
@@ -97,8 +107,8 @@ PROVIDER_POLICY_REVOKED_REASON = "provider_policy_revoked"
 # vertical has one and nothing new is refused with it; the code stays so
 # Tasks already blocked with it keep their stable label.
 NEAR_TEE_ROUTE_UNSUPPORTED_REASON = "near_tee_route_unsupported"
-NEAR_TEE_ROUTE_UNSUPPORTED_LABEL = ("This capability is not yet available on NEAR TEE; tracked in #1159. "
-    "Its model step still uses the retired OpenRouter adapter, so nothing was contacted")
+NEAR_TEE_ROUTE_UNSUPPORTED_LABEL = ("This capability is not yet available on NEAR TEE; nothing was contacted. "
+    "See Settings → Model")
 
 # Local NEAR TEE slot reasons ``near_tee_slot_block_reason`` can return for a
 # configured slot (status ready). With the fixed codes above they are the whole
@@ -171,7 +181,7 @@ OWN_SERVER_SLOT_BLOCK_REASONS = frozenset({"own_server_slot_unconfigured", "own_
     "own_server_address_changed", "own_server_model_not_listed", "own_server_purpose_consent_required",
     "own_server_embedding_test_required"})
 ROUTE_BLOCK_REASONS = frozenset({OPENROUTER_RETIRED_REASON, NO_ACTIVE_PROVIDER_REASON,
-    PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS \
+    NO_GOVERNED_ROUTE_REASON, PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS \
     | OWN_SERVER_SLOT_BLOCK_REASONS
 
 
@@ -266,7 +276,54 @@ def inactive_route_label(reason: str) -> str:
     """Operator text for a route block; carries the stable code verbatim."""
     label = {OPENROUTER_RETIRED_REASON: OPENROUTER_RETIRED_LABEL,
         NO_ACTIVE_PROVIDER_REASON: NO_ACTIVE_PROVIDER_LABEL,
+        NO_GOVERNED_ROUTE_REASON: NO_GOVERNED_ROUTE_LABEL,
         PROVIDER_POLICY_REVOKED_REASON: "Inference egress is revoked in Settings",
         NEAR_TEE_ROUTE_UNSUPPORTED_REASON: NEAR_TEE_ROUTE_UNSUPPORTED_LABEL,
     }.get(reason) or own_server_reason_label(reason) or "The NEAR TEE slot for this route is not ready — see Settings"
     return f"{label} ({reason})"
+
+
+def retired_local_model_env_names(environ: Mapping[str, str] | None = None,
+                                  env_file: Path | None = None) -> tuple[str, ...]:
+    """Names of retired local-model variables that still carry a value (ADR-040).
+
+    Looks at the process environment and the dotenv file this process's
+    settings load. Returns names only; values are never returned or logged.
+    Matching is case-insensitive, as settings loading is.
+    """
+    from config.settings import RETIRED_LOCAL_MODEL_ENV_NAMES, resolve_settings_env_file
+
+    source = os.environ if environ is None else environ
+    present = {str(name).upper() for name, value in source.items() if str(value or "").strip()}
+    path = resolve_settings_env_file(source) if env_file is None else env_file
+    try:
+        if path is not None and path.is_file():
+            import dotenv
+
+            present |= {str(name).upper() for name, value in dotenv.dotenv_values(path).items()
+                        if str(value or "").strip()}
+    except (OSError, ValueError):
+        # An unreadable dotenv file is reported by settings loading, not here;
+        # the notice must never stop startup (UnicodeDecodeError is a ValueError).
+        pass
+    return tuple(name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if name in present)
+
+
+def log_retired_local_model_env(environ: Mapping[str, str] | None = None,
+                                env_file: Path | None = None) -> tuple[str, ...]:
+    """Log, by name only, each retired local-model variable that is still set.
+
+    The variables are ignored: they never create a route. The own server,
+    chosen per slot in Settings → Model, replaces them. It runs at startup
+    and never raises: a failure to read the names only skips the notice.
+    """
+    try:
+        names = retired_local_model_env_names(environ, env_file)
+    except Exception:
+        logging.getLogger(__name__).debug("retired local-model env check skipped", exc_info=True)
+        return ()
+    for name in names:
+        logging.getLogger(__name__).warning(
+            "%s is set but ignored: the env-driven local model path is retired (ADR-040). "
+            "To run models on your own server, choose \"Your own server\" in Settings → Model.", name)
+    return names

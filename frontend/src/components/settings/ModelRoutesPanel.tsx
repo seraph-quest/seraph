@@ -1,12 +1,9 @@
 import type { ModelFabricRuntimeStatus, ModelFabricSettingsStatus } from "../../lib/modelFabric";
 import {
   ArtifactRow,
-  localRuntimeProofTone,
   modelFabricProofLabel,
   modelFabricWorkloadLabel,
   modelFabricWorkloadTone,
-  vlmReachabilityLabel,
-  vlmReachabilityTone,
   type ArtifactStorageSettings,
 } from "./settingsData";
 
@@ -21,8 +18,8 @@ interface Props {
 /**
  * Raw model-route output (#1280 PR 3): the inference gateway, model-fabric
  * topology, configured and excluded profiles, last text and VLM routes,
- * fallback policy, proof counts and the inactive local runtime. Moved
- * unchanged from the old first tab into a Diagnostics fold.
+ * fallback policy and proof counts. Moved from the old first tab into a
+ * Diagnostics fold.
  */
 export function ModelRoutesPanel({ settings, modelFabric, modelFabricRuntime, modelFabricStale, modelFabricError }: Props) {
   return (
@@ -146,84 +143,6 @@ export function ModelRoutesPanel({ settings, modelFabric, modelFabricRuntime, mo
                 }
               />
             </div>
-
-            {settings?.local_runtime && (
-              <div className="border-t border-retro-text/10 pt-2 mt-1">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <div className="text-[10px] text-retro-text">
-                    {settings.local_runtime.active === false ? "Local runtime (inactive)" : "Local Gemma runtime"}
-                  </div>
-                  <div
-                    className={`text-[9px] uppercase tracking-wider ${
-                      localRuntimeProofTone(settings.local_runtime.profile_proof) === "good"
-                        ? "text-green-400"
-                        : localRuntimeProofTone(settings.local_runtime.profile_proof) === "warn"
-                          ? "text-yellow-400"
-                          : "text-retro-text/40"
-                    }`}
-                  >
-                    {settings.local_runtime.active === false
-                      ? "disabled · OpenRouter-only"
-                      : settings.local_runtime.profile_proof.status.replace(/_/g, " ")}
-                  </div>
-                </div>
-                <ArtifactRow
-                  label="Gateway"
-                  value={settings.local_runtime.gateway_configured ? "configured" : "not configured"}
-                  tone={settings.local_runtime.gateway_configured ? "good" : "warn"}
-                />
-                <ArtifactRow
-                  label="Model"
-                  value={settings.local_runtime.model || "not configured"}
-                  tone={settings.local_runtime.model ? "good" : "warn"}
-                />
-                <ArtifactRow
-                  label="Reach"
-                  value={vlmReachabilityLabel(settings.local_runtime.vlm_runtime)}
-                  tone={vlmReachabilityTone(settings.local_runtime.vlm_runtime)}
-                />
-                <ArtifactRow
-                  label="Proof"
-                  value={settings.local_runtime.profile_proof.per_request_reasoning_control.replace(/_/g, " ")}
-                  tone={localRuntimeProofTone(settings.local_runtime.profile_proof)}
-                />
-                <ArtifactRow
-                  label="Routing"
-                  value={
-                    settings.local_runtime.profile_proof.safe_for_single_backend_profile_routing
-                      ? "single backend profile routing safe"
-                      : "single backend profile routing not safe"
-                  }
-                  tone={localRuntimeProofTone(settings.local_runtime.profile_proof)}
-                />
-                <ArtifactRow
-                  label="Profiles"
-                  value={
-                    settings.local_runtime.profiles.length > 0
-                      ? settings.local_runtime.profiles
-                          .map((profile) => `${profile.id}:${profile.priority}/${profile.reasoning}`)
-                          .join(" · ")
-                      : "none"
-                  }
-                  tone={settings.local_runtime.profiles.length > 0 ? "good" : "normal"}
-                />
-                <ArtifactRow
-                  label="Receipt"
-                  value={
-                    settings.local_runtime.profile_proof.last_receipt_sha256
-                      ? `${settings.local_runtime.profile_proof.last_receipt_sha256.slice(0, 12)} · ${settings.local_runtime.profile_proof.last_receipt_at ?? "time unknown"}`
-                      : `${settings.local_runtime.profile_proof.receipt_count} receipts`
-                  }
-                />
-                {settings.local_runtime.profile_proof.notes.length > 0 && (
-                  <ArtifactRow
-                    label="Note"
-                    value={settings.local_runtime.profile_proof.notes.slice(0, 2).join(" · ")}
-                    tone="warn"
-                  />
-                )}
-              </div>
-            )}
     </div>
   );
 }

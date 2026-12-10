@@ -349,7 +349,6 @@ OWNERS = (*OWNERS,
         # an admitted owner-transition request.
         "src.runtime_plugins.interfaces:InterfaceGate._wait_drained": "background_task",
         "src.api.settings:_choose_screenshot_folder_with_native_dialog": "subprocess",
-        "src.api.settings:_local_runtime_profile_proof_summary_fast": "thread",
         "src.api.settings:_report_receipt_summary_fast": "thread",
         "src.api.settings:_screenshot_folder_summary_fast": "thread",
         "src.api.settings:get_repo_sandbox_settings": "thread",
@@ -708,6 +707,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.runtime_plugins.application:compose_application[step=_provider_worker]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
         f"{_PW}_full_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
         f"{_PW}management_only_cause]": ("lifespan_step", _BOOTSTRAP + "reads the launcher's management-only reason (#1210)"),
+        f"{_PW}log_retired_local_model_env]": ("lifespan_step", _BOOTSTRAP + "logs retired local-model env names, never values (ADR-040)"),
         f"{_PW}_management_only_services]": ("lifespan_step", _BOOTSTRAP + "the same wiring for a management-only boot (#1210)"),
         f"{_MO}management_only_reason]": ("lifespan_step", _BOOTSTRAP + "names the typed management-only reason"),
         f"{_MO}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
@@ -858,7 +858,6 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
     # String selectors (not found by the boolean scan; listed by review).
     _flag("SCREEN_ANALYSIS_PROVIDER", "security_switch",
           _PINNED_INFERENCE + "selects the screenshot analysis provider, behind its consent"),
-    _flag("SERAPH_VLM_MODE", "security_switch", _PINNED_INFERENCE + "selects the retired local VLM route"),
     _flag("SERAPH_HOST_MODE", "security_switch",
           "operator authentication boundary: native host mode (#1138) refuses /api and /ws requests that "
           "bypassed the loopback HTTPS ingress (https_ingress_required)"),
@@ -884,8 +883,7 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
 )
 # String settings fields that select composition. Hand-kept and review-only:
 # no scan finds these, so review adds each new selector here.
-STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_VLM_MODE", "SERAPH_HOST_MODE",
-                              "SERAPH_MANAGEMENT_ONLY"})
+STRING_SELECTORS = frozenset({"SCREEN_ANALYSIS_PROVIDER", "SERAPH_HOST_MODE", "SERAPH_MANAGEMENT_ONLY"})
 _LAUNCHER_FLAG = re.compile(r"\$\{?([A-Z][A-Z0-9_]*_ENABLED)\b")
 _ENV = "src.observer.screen_analysis_settings"
 

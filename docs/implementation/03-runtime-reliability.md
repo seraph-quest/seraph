@@ -80,7 +80,7 @@ This sequence is the finished Runtime Reliability execution order on `develop`.
 3. [x] `behavioral-evals-tool-heavy-flow`:
    add one delegated tool-heavy workflow contract covering routing, tool execution, audit, and degraded or failure handling
 4. [x] `provider-policy-capabilities`:
-   add provider capability metadata and runtime-path policy intents such as `fast`, `cheap`, `reasoning`, and `local_first`
+   add provider capability metadata and runtime-path policy intents such as `fast`, `cheap` and `reasoning`
 5. [x] `provider-routing-decision-audit`:
    log structured routing decisions that explain the chosen target, rejected targets, and rejection reasons
 6. [x] `local-routing-gap-closure`:

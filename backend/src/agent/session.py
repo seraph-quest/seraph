@@ -1528,9 +1528,6 @@ class SessionManager:
                 temperature=0.3,
                 max_tokens=20,
                 runtime_path="session_title_generation",
-                # Active inference is OpenRouter-only; legacy local preference
-                # settings must not reintroduce a local model dependency.
-                local_runtime_only=False,
                 request_context=build_canonical_inference_context(
                     "session_title_generation",
                     payload=transport_messages,

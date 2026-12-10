@@ -1509,7 +1509,8 @@ three scans:
 Non-flag environment reads (credentials, paths, platform and server-process
 variables, a test canary) are listed in `inventory.ENV_READS`. Reads whose name
 is computed at runtime are listed in `DYNAMIC_ENV_READS`. The string selectors
-`SCREEN_ANALYSIS_PROVIDER` and `SERAPH_VLM_MODE` are hand-kept and review-only.
+(`SCREEN_ANALYSIS_PROVIDER`, `SERAPH_HOST_MODE`, `SERAPH_MANAGEMENT_ONLY`) are
+hand-kept and review-only; the retired `SERAPH_VLM_MODE` is no longer one (ADR-040).
 Each flag is a `row`, a `security_switch`, `removed` or `not_composition`, and
 `tests/test_composition_env_flags_1206.py` fails on an unclassified or stale
 name. The security switches stay startup-validated environment settings:
@@ -1517,7 +1518,7 @@ name. The security switches stay startup-validated environment settings:
   `OPERATOR_AUTH_ALLOW_UNAUTHENTICATED_TESTS`, `OPERATOR_AUTH_COOKIE_SECURE`;
 - pinned inference (ADR-036 §3): the `OPENROUTER_*` routing booleans,
   `NEAR_TEE_CATALOG_REFRESH_ENABLED`, `LLM_LOG_ENABLED`,
-  `SCREEN_ANALYSIS_PROVIDER`, `SERAPH_VLM_MODE`;
+  `SCREEN_ANALYSIS_PROVIDER`;
 - consent and privacy: `SCREEN_DERIVED_LLM_ALLOW_REMOTE`,
   `SCREEN_DERIVED_LLM_REQUIRE_PROFILE_PROOF`, `END_OF_DAY_REPORT_LLM_ENABLED`,
   `LLM_LOG_CONTENT`, the observer's direct reads `SERAPH_SCREEN_ANALYSIS_PROVIDER`
@@ -1916,9 +1917,9 @@ new connection again and shows the banner again. Any other close keeps its
 bounded backoff reconnect. Even a *successful* WebSocket-domain owner
 transition disconnects the open sockets (they were admitted under the old
 owner): the cockpit shows the block and the operator reconnects with Reconnect
-or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
+or Dismiss. Settings → Diagnostics → Runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
-settings order; in Settings, Diagnostics it reads the owner rows from
+settings order; in Settings → Diagnostics → Runtime host it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
 Since #1211 the Home read model starts only when the booted profile selects
@@ -2305,7 +2306,7 @@ and delivery; for those two the gate decides the domain and reports consent.
 **Status.** `/api/runtime/status` reports `adapter_runtime`: `managed`,
 `degraded`, each domain (`required: false`, state, owner, epoch, provider,
 reason, fix) and each adapter. Boot writes one `runtime_adapters_activated`
-audit event. Settings, Diagnostics, Cordis runtime host lists the adapters that
+audit event. Settings → Diagnostics → Runtime host lists the adapters that
 are not running with their fix; an optional adapter never raises the
 cockpit-wide interface banner.
 
@@ -3780,7 +3781,7 @@ latter is set before the closing reactivation runs.
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,
 `owner_epoch` and `owner_state`, in-flight and live-worker counts, and the
-scheduler's `blocked_jobs`). Settings → Cordis runtime host lists both domains
+scheduler's `blocked_jobs`). Settings → Diagnostics → Runtime host lists both domains
 (state, owner and epoch, the fix, the last transition and the blocked jobs),
 and the cockpit's runtime-owner banner shows a domain that is not active (a
 disabled scheduler is not shown). Entering `blocked` raises one notification
@@ -3807,7 +3808,7 @@ blocks, missed fires (`EVENT_JOB_MISSED`) and the `disabled` scheduler all use
 it. The #1020 JSON status file (`background-inference-status.json`) is folded
 into the table once per workspace on first use and removed; an unreadable or
 invalid file is left in place and not imported. Settings →
-Automation → Background inference reads it; a lifecycle block is cleared only
+Automation → Background jobs reads it; a lifecycle block is cleared only
 by that job's next tick under an active domain.
 
 Proof limits: verified with temporary SQLite state and, for the Cordis owner,
@@ -4022,7 +4023,7 @@ and independent full-journey review determine availability. The generation
 subsection of [ADR-031](./decisions/031-bounded-general-documents.md#explicit-operator-authored-generation)
 owns this contract separately from literal source extraction.
 
-In Work → Describe a task, select **Build a local editable document and PDF**.
+In Work → **New task** → **Describe a task**, select **Build a local editable document and PDF**.
 The editor authors report, brief or workbook fields and
 validates their finite specification. Optional citations choose exact adopted
 source leaves; private discovery and selection reuse the original evidence.
@@ -4149,9 +4150,11 @@ adapter/profile must report its actual proof and availability. Ordinary
 text, vision, and embedding inference is admitted through the governed
 OpenRouter profile. A missing key, empty upstream allow-list, missing cloud
 consent, or unverified capability blocks the request and is
-reported as configuration-required or degraded. Local model servers and the
-VLM wrapper are retained only for historical diagnostics; they are not active
-runtime prerequisites.
+reported as configuration-required or degraded. The env-driven local model
+path and the VLM wrapper are retired (ADR-040): their `LOCAL_*`,
+`SERAPH_VLM_*` and `LOCAL_VLM_*` variables are ignored, and startup logs a
+notice naming any that is still set. "Your own server" in Settings → Model is
+the only path to an operator-run model.
 
 The keyless implementation and health paths do not call OpenRouter or any local
 GPU/VLM service. Deterministic tests, intercepted transport tests, static
@@ -4208,19 +4211,41 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 
 ### Settings tabs (#1280)
 
-Settings has six tabs and always opens on **Model**. The panels moved from the
-earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
-above each panel it absorbed, except where the panel already shows that name
-(General, and every Accounts, Automation and Extensions card).
+Settings has six tabs and always opens on **Model**. #1280 is complete: every
+tab now follows the card rule (a plain status, at most one button, the rest
+under a closed **Details**), or, on Diagnostics, closed folds. A merged tab adds
+a heading naming the old tab only where the panel doesn't already show that
+name; the old **Policies** group is now called **Permissions**.
 
 | Tab | Holds (old tab) |
 | --- | --- |
-| **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
-| **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
+| **Model** | Model card, **Where models run** (NEAR AI or your own server for text, screenshots and memory search), then one-line **Screenshot analysis** and **Memory search** rows (Model) |
+| **General** | Theme, workspace hints, interruption mode, and the operator session under a closed **Session details** (General); **Permissions**: tool policy, MCP access and approval mode (old Policies) |
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
 | **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+On **General**, theme, workspace hints and interruption mode stay on top. The
+operator session (who is signed in, when the session ends, **Refresh** and
+**Sign out**) sits under a closed **Session details** that only you open; a
+deep link to General doesn't unfold it. In a local no-login session it shows
+the no-login badge and no buttons. **Permissions** holds three switches, each
+option with one plain line:
+
+| Switch | Options |
+| --- | --- |
+| Tool Policy | Safe: read-focused tools only · Balanced: allow edits, block high-risk tools · Full: all tools, including shell commands and the vault |
+| MCP Access | Disabled: hide external MCP tools completely · Ask First: allow MCP tools, but approve every call · Full: allow MCP tools; High-Risk Approval decides when to ask |
+| High-Risk Approval | High Risk: approve shell, secret and MCP actions · Off: run risky tools without confirmation |
+
+The Settings window keeps one height on every tab (at most 820px, or the
+screen height less the margin on a short screen), so switching tabs doesn't
+resize it; the content scrolls inside under the sticky tab bar, whose labels
+are 12px. Under 640px wide the tabs stay one row that scrolls sideways, and
+the active tab is scrolled into view in that row. The footer shows the release version from
+`frontend/src/config/release.ts` (for example "Seraph v2026.12.2"), not a fixed
+number.
 
 Each Accounts card (#1280 PR 4, `AccountCard` in
 `frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
@@ -4322,9 +4347,9 @@ has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
 and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
-its Details open, `policies` opens General at Policies, `audit` opens Diagnostics, and
+its Details open, `policies` opens General at Permissions, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
-background inference. The panel stays in view while panels above it load their
+Background jobs. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
 types, touches or clicks inside Settings, or focus moves into it by any route
 (`focusin`), switches tab or closes Settings. The
@@ -4339,7 +4364,7 @@ was removed and every control saves through the same endpoint as before:
 | Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder card's closed **Details**) | Automation → Screenshot folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
-| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs, local runtime | Diagnostics → Model routes | `model-routes` |
+| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs | Diagnostics → Model routes | `model-routes` |
 | NEAR TEE text, vision and embedding slot editors, catalog receipts, re-index | Diagnostics → NEAR slots | `near-slots` |
 | OpenRouter setup (retired) | Diagnostics → Retired OpenRouter | `openrouter` |
 | NEAR text (legacy) | Diagnostics → NEAR text (legacy) | `near-text` |
@@ -4849,8 +4874,8 @@ costs, and embedding usefulness remain externally unverified.
   `remote_outcome: contacted_before_block`) whose message says earlier calls
   may be billed and their tool actions stand. Only explicit exception causes
   are unwrapped, never an earlier handled route error.
-- **Background inference.** `GET/PUT /api/settings/background-inference` and
-  the **Background inference** panel list the scheduled jobs that may call the
+- **Background jobs.** `GET/PUT /api/settings/background-inference` and
+  the **Background jobs** card list the scheduled jobs that may call the
   text route (strategist tick, memory consolidation, daily briefing, evening
   review, activity digest, weekly review, end-of-day report analysis,
   screenshot observation digest) with approximate calls/day. All default ON.
@@ -5025,8 +5050,8 @@ archive; if another program has the database in use so that this cannot finish,
 the backup is refused. Archives enforce both
 per-member and cumulative uncompressed payload bounds. Public lifecycle
 helpers require the production maintenance-fence context. No archive holds the
-memory vector index, the copies kept for rolling back an extension update, or
-the local runtime profile receipts; a restore leaves those directories empty.
+memory vector index or the copies kept for rolling back an extension update;
+a restore leaves those directories empty.
 Memories themselves are in the database: recall is lexical until you start a
 re-index (Diagnostics, NEAR slots). Any other stored derived file blocks promotion. A
 rollback brings the previous generation back with its index. Staged operator sessions and durable workflow
@@ -5153,8 +5178,9 @@ runtime receipt and may report inference `configuration_required` while the
 local core remains healthy. The preflight's inference receipt names NEAR TEE
 (ADR-035, #1398): the NEAR key and slot models are Settings, so it reports them
 as `settings_owned` and fails the static configuration only on an extra route
-(a fallback, a local model or VLM endpoint, or a loosened retired-OpenRouter
-pin). A live provider or host receipt requires a separate
+(a fallback or a loosened retired-OpenRouter pin). A leftover retired
+local-model variable (ADR-040) creates no route: it is listed by name under
+`ignored_retired_env` and never fails the check. A live provider or host receipt requires a separate
 operator-approved probe and is outside this offline launch check.
 
 The managed health command is a read-only, keyless release-gate collector. It
@@ -5481,7 +5507,7 @@ provider usefulness remains externally unverified.
 
 `/api/runtime/status` and `/api/settings/artifact-storage` are the active
 operator receipts. They expose the effective OpenRouter route, consent,
-allow-list, budget, admission state, and disabled local-runtime reason. A
+allow-list, budget and admission state. A
 configured key or model is not evidence that a live provider route is healthy.
 
 Cockpit reads do not queue behind another SQLite writer (#702). Every
@@ -5590,7 +5616,9 @@ authority, route or consent returns the current blocked reason rather
 than silently selecting a fallback.
 
 `GET /api/work-board/general-tasks/tools` reports descriptors, their digest and
-excluded tools with reasons. `GET /api/work-board/tasks/{id}/plan` reads the
+excluded tools with reasons. `GET /api/work-board/task-types` lists the kinds of
+task Work's **New task** menu offers; see
+[Work: one New task menu](#work-one-new-task-menu-1368). `GET /api/work-board/tasks/{id}/plan` reads the
 owner's plan and acceptance state. `POST /api/work-board/tasks/{id}/plan` edits
 the same unattempted Triage card using exact task and plan revisions; it stages
 a new immutable artifact and revokes the previous binding. The existing promote
@@ -6505,7 +6533,7 @@ acceptance tests is intercepted at the governed boundary; no live provider or
 paid-inference proof is claimed.
 
 The M4 capability adds a bounded repository-repair path to the existing Work Board
-execution boundary. In **Work → Repository repair**, an authenticated operator
+execution boundary. In **Work → New task → Fix code in a repository**, an authenticated operator
 selects an owned active Goal and current revision, then supplies the strict
 repository-relative source and focused-test input. The form rejects protected
 paths, unsafe references, out-of-scope tests, and unbounded values before the
@@ -7337,17 +7365,10 @@ operator controls. Their local deterministic and intercepted-transport checks
 do not require a provider key or network call; a live canary remains an
 operator-authorised optional check.
 
-The transport detail below documents the pre-#775 GPU topology for historical
-evidence and rollback diagnosis. It is not an active setup path:
-
-- `LOCAL_LLM_API_BASE=http://192.168.1.26:8000/v1` is the chosen direct GPU text
-  endpoint for Seraph text workloads;
-- `SERAPH_VLM_BASE_URL=http://192.168.1.26:8001` also exposes an optional
-  OpenAI-compatible text chat proxy under `/v1`;
-- that same wrapper performs screenshot vision through `/v1/analyze-file`.
-
-They share the model-fabric selection, trust, proof, and receipt vocabulary but
-remain separate transport adapters. `/api/settings/model-fabric` reports
+The pre-#775 GPU topology (a direct GPU text endpoint and a VLM wrapper,
+configured through `LOCAL_LLM_API_BASE` and `SERAPH_VLM_*`) is retired by
+ADR-040: those variables are ignored and create no route. The operator's own
+server, chosen per slot in Settings → Model, replaces it. `/api/settings/model-fabric` reports
 configured profiles and policies. The `model_fabric` field in
 `/api/runtime/status` reports
 selected and attempted routes, the last actual successful route, fallback,
@@ -7725,7 +7746,8 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
 
 ### Permissions in Connections
 
-**Partial.** The Connections section's **Permissions** panel lists the current login's grants from
+**Partial.** The Connections section's **Permissions** panel (folded under
+[What's connected](#connections-whats-connected-1368) since #1368) lists the current login's grants from
 `GET /api/extensions/effective-grants`, each with its revoke control. Every
 grant's `limits` is a flat map: a value is null, text, a boolean or a finite
 number. The cockpit checks the whole inventory against that rule and shows
@@ -8040,8 +8062,8 @@ Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 
 The cockpit reads in one type system. This is **Partial**: it is a stylesheet
 change checked by a stylesheet test and in the offline fixture preview, not in a
-live managed cockpit, and the component kit that replaces the floor is not
-built.
+live managed cockpit. The component kit below replaces the floor in Settings,
+Home and the conversation dock; other sections still rely on the floor.
 
 - **Fonts.** `frontend/src/styles/tokens.css` names two stacks: the operating
   system's UI sans (`--font-ui`, Inter when the machine has it) and its
@@ -8070,6 +8092,208 @@ built.
 `frontend/styles.readability.test.ts` fails if a stylesheet sets a size under
 the floor, names a font outside the tokens, loads a remote font or stylesheet,
 or restores global pixel rendering.
+
+### Cockpit component kit (#1368)
+
+Settings, Home and the conversation dock draw their controls from one small
+kit in `frontend/src/components/ui/`, so each kind of control looks the same
+in all three. This is **Partial**: component tests cover every piece and its
+states, and a stylesheet test checks its colours; it was not checked in a live
+managed cockpit. Goals' priority list has moved onto it. In Goals, the
+priority editor (`GoalForm`), the goal loop panel, the programme panel
+(`GoalProgrammePanel`) and the section header's **New goal** button have not
+moved yet, nor have Inbox, Work, Library and Reports. Connections' **What's
+connected** list is drawn by the kit; the panels folded under it have not moved.
+
+| Piece | What it draws |
+| --- | --- |
+| `Button` | One button in four variants: **primary** (the one main action, such as **Send** or **Get your first result** on an empty Home), **secondary** (every other action), **quiet** (a lesser action beside a stronger one, and icon-only buttons such as collapse and dismiss) and **danger**. A default and a compact size; disabled buttons are dimmed and do not act. It never submits a form unless it is the form's submit button. `buttonClassName` gives the same look to a button another component draws. |
+| `Field` with `Input`, `Select`, `Textarea` | A real `<label>` tied to its control, optional help text and error text. The control reads the help and error as its description and is marked invalid when there is an error. The label can be kept for screen readers only. |
+| `Pill`, `ToneDot` | A status word in a tinted pill, and the small coloured dot: good, info (working), warn (needs you), bad (blocked) or off. The word always carries the state; the dot is decorative. |
+| `Card` | A framed block with an optional heading and actions. |
+| `Checkbox` | A native checkbox in the cockpit accent with a visible focus ring, dimmed when disabled. It has no label of its own; the owner names it. |
+| `Fold` | A closed disclosure on `<details>`/`<summary>`, open or closed by its owner or by itself; content can mount on first open. |
+| `EmptyState` | A heading, what will appear, one action and an optional quiet line. |
+| `LoadState` | Loading, empty, error (with **Try again** when the owner can read again) and ready. It draws the state it is given and never waits on a timer. |
+
+- **Look.** Sans text from the type tokens, nothing under 12 px, square
+  hairline frames, and a visible 2 px focus ring. Colours come only from the
+  cockpit's own tokens, which the dark and light themes both define;
+  `frontend/src/components/ui/ui.css` names no colour of its own. The
+  Settings and Goals size overrides no longer reach kit controls.
+- **Settings.** The shared pieces in
+  `frontend/src/components/settings/settingsLayout.tsx` (`SettingsRow`,
+  `AccountCard`, `SettingsDetails`, `SettingsFold`, `SettingsGroup`,
+  `cardButton`, `settingsActionClass`, `settingsLinkClass`) are drawn by the
+  kit with the same names, props, labels and test ids. Each card's one button
+  is a compact secondary button; lesser actions are compact quiet buttons;
+  the status dot uses the theme's colours instead of fixed green, yellow and
+  red.
+- **Home.** Refresh, the paging and onward buttons, and the shortcuts shown
+  when Home could not load are kit buttons; each section is a kit card; the
+  calm first-run state is a kit empty state whose one action is **Get your
+  first result**; a failed or partial read is a kit error line; row details
+  and **About this snapshot** are kit folds. Continuation rows stay list rows.
+- **Conversation dock.** **New thread**, collapse, the **Chat** tab, starter
+  messages, **Review approval** and **Open Settings** in messages, the
+  onboarding **Skip onboarding** and dismiss buttons and **Send** are kit
+  buttons; the thread picker and the composer are kit fields (the composer
+  keeps its "Enter to send · Shift+Enter for a new line" help as its
+  description); the activity dots are kit tone dots.
+- **Goals (slice 9).** Each priority's status is a real checkbox named
+  "Done:" and the priority's title, checked when the priority is completed.
+  Ticking or clearing it sends the same status change as the old "[ ]" / "[x]"
+  toggle (active to completed and back, with the stored revision), and it is
+  disabled for recovered read-only priorities, as before. Paused and abandoned
+  priorities show that word beside an unticked box, and the word is the
+  checkbox's description for screen readers; ticking one completes it, as
+  before. The row actions are compact kit buttons with words: **Inspect**,
+  **Edit** and **Delete**, each named with the priority's title for screen
+  readers; **Delete** still asks for confirmation first. On phones (below the
+  `sm` width) they are always shown on their own line under the title, since a
+  touch screen cannot hover. From `sm` up they appear on hover or keyboard
+  focus, and a narrow row (deep in the tree) still drops them under the title
+  instead of squeezing it. In the priorities modal the list's **+** is now
+  **New goal**; the inline Goals section shows only its header's **New goal**.
+  Search, level and domain filters are kit fields with screen-reader labels.
+  Priority domains list only the domains that hold at least one priority; when
+  none does, one line says "No domain has a priority yet." instead of five
+  bars at 0%, and the completed count is hidden while there are no
+  priorities. The numbers are the dashboard's, unchanged. Goals and Settings
+  scope styles, including the Goals section's own field rule in
+  `CockpitShell.css`, no longer reach kit controls.
+- **Removed.** The unused `PixelBorder` component and its `.pixel-border`
+  style.
+
+### Work: one New task menu (#1368)
+
+Work opens on the task board. Its header has one **New task** button and
+**Refresh board**, instead of the eleven task buttons it had before. **New
+task** opens a menu of the kinds of task you can start; each shows a plain
+name and one line about what it does. Choosing one opens the same form its
+old button opened, with the same steps. This is **Partial**: backend and
+component tests cover it; it was not checked in a live managed cockpit.
+
+| Menu entry | Opens | Was the button |
+| --- | --- | --- |
+| Describe a task | the typed task form | Describe a task |
+| Prepare replies and meeting notes | the communications preparation form | Prepare communications |
+| Add a task by hand | the goal-linked task form | Create task |
+| Check public web pages | the public browser task form | Public browser task |
+| Research a question | the research form | Research dossier |
+| Tidy up JSON | the fixed JSON formatter | Isolated JSON formatter |
+| Run a tool you added | the reviewed authored package form | Reviewed authored package |
+| Compare two invoices | the private invoice comparison | Private invoice comparison |
+| Ask a private model | the NEAR text question | NEAR text question |
+| Prepare for a meeting | the calendar meeting preparation form | Calendar meeting prep |
+| Fix code in a repository | the repository repair form | Repository repair |
+
+- **Where the list comes from.** The menu reads
+  `GET /api/work-board/task-types` (operator session required, like the rest
+  of `/api/work-board`). The backend projects it read-only from the Work
+  Board's capability registry, `REGISTERED_CAPABILITIES` in
+  `backend/src/work_board/dispatcher.py`, in
+  `backend/src/work_board/task_types.py`: an entry is listed only while the
+  capability it creates is registered there as task input. **Run a tool you
+  added** uses the authored-package namespace, and **Add a task by hand**
+  needs no capability. The endpoint writes nothing, contacts no provider and
+  starts no work.
+- **Response.** `{"task_types": [{"id", "label", "description",
+  "capability_id", "available", "unavailable_reason"}]}`. `id` is a stable
+  code the cockpit keys its forms on (`describe`, `communications`,
+  `board-task`, `browser`, `research`, `json-format`, `authored-package`,
+  `document-compare`, `near-text`, `calendar-prep`, `repo-repair`);
+  `capability_id` is the registry's kind code, or `null` for the hand-written
+  task and the authored namespace.
+- **Can't start now.** An entry whose registration carries a block reason, or
+  that needs the typed task planner while it isn't running (**Describe a
+  task**, **Prepare replies and meeting notes**), is listed but cannot be
+  chosen, and its line says why in plain words. An id this cockpit has no form
+  for is shown the same way. Everything else each form checks (goals,
+  consent, connections, a configured model) is still checked by the form, as
+  before.
+- **Keyboard.** The button says it opens a menu and whether it is open.
+  Arrow Down or Up opens it on the first or last entry; the arrow keys, Home
+  and End move; Enter or Space chooses (Space on release, so the release
+  never lands on **New task**); Escape or a press outside closes it, and
+  Escape puts focus back on **New task**; Tab closes the menu and moves on
+  from **New task**. The menu is drawn over the page next to the button, so
+  the short Work panel never cuts it off: it opens toward the side of the
+  window with more room, upward when there is little room below, scrolls
+  inside itself when long, and follows the button when you scroll or resize. Choosing an entry also leaves
+  focus on **New task** while its form opens, and the hand-written task form
+  returns focus there when it closes.
+- **States.** The list is read when Work opens and again each time the menu
+  opens, so availability is current; a list already shown stays on screen
+  while it is read again, and stays if that read fails. Before the first list
+  arrives the menu says it is loading; if there is no list yet and the read
+  fails it says so with **Try again**; if the server offers none it says
+  that. These use the kit's `LoadState` and `EmptyState`.
+
+### Connections: what's connected (#1368)
+
+The cockpit's **Connections** section opens on **What's connected**: one row
+per account or connection that Seraph's existing status endpoints report. Each
+row has the account's name (a calendar or Gmail label, a login, a repository)
+and its service, a status pill (**Connected**, **Needs attention**, **Not
+connected** or **Couldn't check**), one plain line, and one action, **Open in
+Settings**, which opens that account's card in Settings → Accounts. Nothing on
+this page changes an account. This is **Partial**: component tests cover the
+list and its readers; it was not checked in a live managed cockpit.
+
+| Source | Endpoint | Rows |
+| --- | --- | --- |
+| Telegram | `GET /api/telegram/status` | One; "Not paired." when there is no pairing |
+| Calendar | `GET /api/calendar/connections` | One per saved calendar that isn't disconnected, else one "Not connected." |
+| Gmail | `GET /api/capabilities/mail/connections` | One per saved Gmail account that isn't disconnected, else one "Not connected." |
+| GitHub | `GET /api/capabilities/github/connection` | One, named by its repository; "Not set up." when nothing is chosen or allowed |
+| Forgejo | `GET /api/capabilities/forgejo/connection` | One, named by its login; "Not set up." when off, and the card's "disconnected" line when revoked |
+| Moltbook | `GET /api/capabilities/moltbook/connection` | One, named by its account; "Not set up." when off |
+| Connectors | `GET /api/connectors` | One per SDK connector listed; none when none is listed |
+| Desktop app | the `daemon` block of `GET /api/observer/continuity`, which Connections already reads | One; after a failed refresh it says **Couldn't check** with the last state seen, never that state as current |
+
+- **Same words as Settings.** The status lines come from
+  `frontend/src/lib/accountStatus.ts`, which the Accounts cards use too, and
+  from the connector card's own `cardView`. The list reads the same sources
+  as Settings → Accounts; a test checks that every Accounts card has a source
+  here and every row opens an Accounts card that exists. The readers are in
+  `frontend/src/lib/connectionsOverview.ts`; each checks its payload as the
+  card does (Calendar and Gmail with the cards' own validators), and a payload
+  it can't read counts as a failed check. When Telegram reports a problem, the
+  line says so beside the raised pill.
+- **Order.** What needs attention first, then anything that couldn't be
+  checked, then what is connected, then rows still checking, then what isn't
+  connected; Accounts order within each.
+- **States.** Each source's row says **Checking** until that source answers,
+  then fills in at once; a slow source holds only its own row. A source that
+  fails shows a **Couldn't check** row and the others still show; when none
+  answers, one line says so with **Try again** (the desktop row still shows).
+  Once every row has answered and nothing is connected, an empty state whose
+  one action is **Open Settings → Accounts**; it never appears while a row is
+  still checking.
+- **Reading.** Each source is read once when Connections opens and again on
+  **Refresh** (which also re-reads the desktop app's continuity); there is no
+  polling, timer or time limit. **Refresh** is never disabled: it aborts the
+  reads in flight, leaves their response bodies unread and ignores their late
+  answers. While a refresh reads, each row keeps its last answer, marked busy,
+  until its new answer lands, so rows don't jump and a focused button stays;
+  when **Try again**'s alert goes, focus moves to **Refresh**. Leaving the
+  section aborts the reads the same way. The list is not shown when you're
+  signed out, so a signed-out cockpit makes none of these reads; while the
+  sign-in check is still running, its place is held and nothing is read. A
+  sign-in check that fails for another reason (a server error, the network or
+  its time limit) still shows the list.
+- **Accessibility.** The rows are a list named **Connections**; the pill's
+  word is text; each action's name keeps "Open in Settings" and adds the
+  service and account, such as "Open in Settings: Gmail, x@example.com".
+- **Below the list.** **Permissions: what Seraph is allowed to do** (the
+  grants panel), **Seraph's presence** (the presence animation),
+  **Desktop app and Telegram capture** (the desktop shell, its continuity
+  details and the Telegram capture form) and **Last item you selected
+  elsewhere** (the **Selected item** inspector; nothing in Connections selects
+  an item) are closed folds that mount their content when first opened.
+  Their contents and loaders are unchanged. The floating Windows workspace
+  (More → Workspace windows) shows these panes as windows, as before.
 
 ### Cockpit navigation and canonical inspector
 
@@ -8126,7 +8350,7 @@ The earlier attention/recovery journey is mechanically verified through real ASG
 This remains **Partial**; live provider and external-account usefulness remain
 explicitly **external-unverified**.
 
-Connections labels Seraph presence as unknown until a complete continuity
+Connections labels Seraph presence (in its **Seraph's presence** fold) as unknown until a complete continuity
 payload has been confirmed. A failed refresh retains previously confirmed
 values with explicit stale and last-confirmed labels. Missing metadata does
 not establish a clear queue, ready reach, or active proactive guidance; the
@@ -8212,7 +8436,7 @@ Constitution's [standing no-evals direction](./00-project-constitution.md#no-eva
 **Status:** Partial; availability requires the installed reviewed program
 revision and the declared host/profile proof. [ADR-013](./decisions/013-fixed-reviewed-local-tool-package.md)
 defines one optional fixed package, `seraph.tool.json-format` v1.0.0, exposed as
-`work.json-format.v1`. Work → **Isolated JSON formatter** shows its exact manifest,
+`work.json-format.v1`. Work → **New task** → **Tidy up JSON** shows its exact manifest,
 content digest, permissions and limits. Select a current Goal, review and
 approve that exact package, then create a JSON task. The existing dispatcher
 owns Ready/admission, priority and execution; there is no installer or registry.

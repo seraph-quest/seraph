@@ -30,7 +30,7 @@ input, not a claim about the latest release.
 
 ## Request a bounded repair
 
-In Work → Repository repair, choose an owned active Goal and current revision,
+In Work → New task → Fix code in a repository, choose an owned active Goal and current revision,
 then provide the repository-relative source paths, allowed patch paths and
 acceptance criteria. Package/lock/config and dependency inputs are immutable;
 repairs change approved source files.

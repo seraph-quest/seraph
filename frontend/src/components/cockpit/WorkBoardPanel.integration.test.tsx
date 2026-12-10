@@ -13,6 +13,7 @@ import type {
   OpportunityPlanReference,
 } from "../../types";
 import { WorkBoardPanel } from "./WorkBoardPanel";
+import { TASK_TYPES_RESPONSE, isTaskTypesUrl } from "./__fixtures__/taskTypes";
 
 function response(payload: unknown, ok = true, status = ok ? 200 : 500) {
   return {
@@ -737,6 +738,7 @@ describe("WorkBoardPanel integration", () => {
       if (url.includes("/api/work-board/events?")) return Promise.resolve(response(emptyEvents(10)));
       if (url.endsWith("/api/goals/tree")) return Promise.resolve(response([goal]));
       if (url.endsWith("/api/work-board/tasks/task-repair-existing")) return Promise.resolve(response(detail(currentTask)));
+      if (isTaskTypesUrl(url)) return Promise.resolve(response(TASK_TYPES_RESPONSE));
       if (url.includes("/api/work-board/goals/goal-1/execution-limits")) return Promise.resolve(response({ goal_id: "goal-1", goal_revision: 3, effective_max_runtime_seconds: 300, default_max_runtime_seconds: 300, hard_max_runtime_seconds: 900, attempt_limit: 2, limit_source: "default" }));
       return Promise.resolve(response({}));
     });
@@ -744,7 +746,8 @@ describe("WorkBoardPanel integration", () => {
     await waitFor(() => expect(IntegrationBoardSocket.instances).toHaveLength(1));
     act(() => IntegrationBoardSocket.instances[0]?.open());
 
-    fireEvent.click(await screen.findByRole("button", { name: "Repository repair" }));
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Fix code in a repository" }));
     expect(await screen.findByRole("dialog", { name: "Repository repair" })).toBeInTheDocument();
     expect(screen.getByLabelText("Repair goal")).toHaveDisplayValue(/Repair project/);
     expect(screen.queryByLabelText("Typed input reference")).not.toBeInTheDocument();

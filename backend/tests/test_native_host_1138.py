@@ -62,7 +62,9 @@ def _env_file(tmp_path: Path, workspace: Path, **extra: str) -> Path:
         "SERAPH_SETTINGS_ENV_FILE": "/should/be/overridden",
         "LD_PRELOAD": "/should/not/pass",
         "PYTHONPATH": "/should/not/pass",
-        "LOCAL_LLM_API_BASE": "http://should-be-emptied",
+        # ADR-040: a retired local-model name is no longer pinned by the
+        # launcher; the backend ignores it (and names it in a notice).
+        "LOCAL_LLM_API_BASE": "http://retired-and-ignored",
         "NODE_OPTIONS": "--require=/should/not/pass.js",
         "GCONV_PATH": "/should/not/pass",
         **extra,
@@ -191,7 +193,7 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
     assert environment["LLM_LOG_DIR"] == str(tmp_path / "logs")
     assert environment["SERAPH_WORKSPACE_LIFECYCLE_PATH"] == "/life"
     assert environment["SERAPH_PRODUCTION_BIND_IDENTITY"] == "abc123"
-    assert environment["LOCAL_LLM_API_BASE"] == ""
+    assert environment["LOCAL_LLM_API_BASE"] == "http://retired-and-ignored"
     assert environment["BACKEND_BIND_HOST"] == "127.0.0.1"
     assert environment["OPERATOR_AUTH_TRUSTED_PROXY_IPS"] == environment["FORWARDED_ALLOW_IPS"] == "127.0.0.1,::1"
     base = {"PATH", "HOME", "USER", "LANG", "TZ", "CORDIS_NODE_PATH"}
@@ -224,8 +226,8 @@ def test_every_compose_forced_key_has_a_native_override_or_is_named_container_on
     assert not missing, f"Compose forces these keys with no native override: {missing}"
     assert set(CONTAINER_ONLY) <= forced
     # The literal pins agree with Compose.
-    for name in ("DEPLOYMENT_ENVIRONMENT", "SERAPH_LAUNCHER_ENV_FILE", "LLM_API_BASE", "OPENROUTER_PROVIDER_ONLY", "OPENROUTER_ALLOW_FALLBACKS",
-                 "LOCAL_LLM_API_BASE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL", "SERAPH_VLM_MODE"):
+    for name in ("DEPLOYMENT_ENVIRONMENT", "SERAPH_LAUNCHER_ENV_FILE", "LLM_API_BASE", "OPENROUTER_PROVIDER_ONLY",
+                 "OPENROUTER_ALLOW_FALLBACKS"):
         value = re.search(rf"^      {name}: (.*)$", environment, re.M).group(1).strip().strip('"')
         assert overrides[name] == value, name
 
@@ -1120,4 +1122,3 @@ def test_create_app_installs_the_native_host_middlewares_outermost():
     assert after.count("app.add_middleware(") == 1
     assert "app.add_middleware(ApplicationCompositionMiddleware)" in after
     assert create.index("app.add_middleware(\n        CORSMiddleware") < install
-

@@ -104,7 +104,6 @@ async def test_build_report_uses_llm_over_screen_observations_and_goals(async_db
     assert "Critical Goal Comparison" not in prompt
     assert report["body"] == "Useful LLM-authored report with token=hidden-value"
     assert completion.await_args.kwargs["runtime_path"] == "end_of_day_goal_report"
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert report["analysis_provider"].startswith("llm:")
 
 
@@ -151,22 +150,12 @@ async def test_build_report_ignores_retired_local_routing_preferences(async_db):
         "src.scheduler.screen_llm_policy.settings.runtime_profile_preferences",
         "",
     ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_runtime_paths",
-        "",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_model",
-        "",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_llm_api_base",
-        "",
-    ), patch(
         "src.scheduler.jobs.end_of_day_goal_report.completion_with_fallback",
         new=AsyncMock(return_value=_llm_response("OpenRouter report")),
     ) as completion:
         report = await build_end_of_day_goal_report(date(2026, 6, 20))
 
     completion.assert_awaited_once()
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert report["body"] == "OpenRouter report"
     assert report["analysis_provider"].startswith("llm:openrouter:")
 
@@ -182,12 +171,6 @@ async def test_build_report_blocks_generic_local_profile_even_with_safe_proof(as
     ), patch(
         "src.scheduler.screen_llm_policy.settings.runtime_profile_preferences",
         "end_of_day_goal_report=local",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_model",
-        "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_llm_api_base",
-        "http://127.0.0.1:8000/v1",
     ), patch(
         "src.scheduler.jobs.end_of_day_goal_report.screen_derived_llm_decision",
         new=AsyncMock(
@@ -221,7 +204,6 @@ async def test_build_report_labels_governed_openrouter_profile(async_db):
         report = await build_end_of_day_goal_report(date(2026, 6, 20))
 
     completion.assert_awaited_once()
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert report["analysis_provider"].startswith("llm:openrouter:")
 
 

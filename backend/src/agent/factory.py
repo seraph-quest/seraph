@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from config.settings import settings
 from src.agent.tool_calling_agent import ToolCallingAgent
 from src.guardian.state import GuardianState
-from src.agent.prompt_compaction import PromptSection, compact_prompt_sections
 from src.llm_runtime import (
     FallbackLiteLLMModel as LiteLLMModel,
     build_model_kwargs,
-    is_local_runtime_profile,
 )
 from src.native_tools.loader import discover_tools
 from src.skills.manager import skill_manager
@@ -17,6 +17,14 @@ from src.tools.policy import filter_tools, get_current_mcp_policy_mode, get_curr
 from src.tools.mcp_manager import mcp_manager
 from src.tools.secret_ref_tools import wrap_tools_for_secret_refs
 from src.workflows.manager import workflow_manager
+
+
+@dataclass(frozen=True)
+class PromptSection:
+    """One named part of an agent's instructions, joined in order."""
+
+    name: str
+    content: str
 
 
 def get_model(*, runtime_path: str = "chat_agent") -> LiteLLMModel:
@@ -45,13 +53,6 @@ def _finalize_agent_instructions(
     runtime_path: str,
     sections: list[PromptSection],
 ) -> str:
-    if is_local_runtime_profile(getattr(model, "_runtime_profile", None)):
-        return compact_prompt_sections(
-            sections,
-            runtime_path=runtime_path,
-            runtime_profile=getattr(model, "_runtime_profile", "default"),
-            reserved_output_tokens=settings.model_max_tokens,
-        ).text
     return "\n\n".join(section.content.strip() for section in sections if section.content.strip())
 
 
@@ -170,7 +171,7 @@ def create_agent(
         "another supported domain fits better. Be concise, exact, strategic, and useful."
     )
     sections = [
-        PromptSection("base_instructions", base_instructions, shrinkable=False),
+        PromptSection("base_instructions", base_instructions),
     ]
     if guardian_state is not None:
         soul_context = guardian_state.soul_context
@@ -180,7 +181,6 @@ def create_agent(
             PromptSection(
                 "guardian_state",
                 f"--- GUARDIAN STATE ---\n{guardian_state.to_prompt_block()}",
-                min_tokens=1200,
             )
         )
     elif observer_context:
@@ -188,33 +188,30 @@ def create_agent(
             PromptSection(
                 "observer_context",
                 f"--- CURRENT CONTEXT ---\n{observer_context}",
-                min_tokens=500,
             )
         )
 
     if soul_context:
         sections.append(
-            PromptSection("user_identity", f"--- USER IDENTITY ---\n{soul_context}", min_tokens=700)
+            PromptSection("user_identity", f"--- USER IDENTITY ---\n{soul_context}")
         )
     if memory_context:
         sections.append(
             PromptSection(
                 "relevant_memories",
                 f"--- RELEVANT MEMORIES ---\n{memory_context}",
-                min_tokens=700,
             )
         )
 
     skill_instructions = _active_skill_instructions(tool_names)
     if skill_instructions:
-        sections.append(PromptSection("active_skills", skill_instructions, min_tokens=1000))
+        sections.append(PromptSection("active_skills", skill_instructions))
 
     if additional_context:
         sections.append(
             PromptSection(
                 "conversation_history",
                 f"--- CONVERSATION HISTORY ---\n{additional_context}",
-                min_tokens=1200,
             )
         )
 
@@ -275,7 +272,7 @@ def create_orchestrator(
         "- Synthesize specialist results into a natural response."
     )
     sections = [
-        PromptSection("base_instructions", base_instructions, shrinkable=False),
+        PromptSection("base_instructions", base_instructions),
     ]
     if guardian_state is not None:
         soul_context = guardian_state.soul_context
@@ -285,7 +282,6 @@ def create_orchestrator(
             PromptSection(
                 "guardian_state",
                 f"--- GUARDIAN STATE ---\n{guardian_state.to_prompt_block()}",
-                min_tokens=1200,
             )
         )
     elif observer_context:
@@ -293,33 +289,30 @@ def create_orchestrator(
             PromptSection(
                 "observer_context",
                 f"--- CURRENT CONTEXT ---\n{observer_context}",
-                min_tokens=500,
             )
         )
 
     if soul_context:
         sections.append(
-            PromptSection("user_identity", f"--- USER IDENTITY ---\n{soul_context}", min_tokens=700)
+            PromptSection("user_identity", f"--- USER IDENTITY ---\n{soul_context}")
         )
     if memory_context:
         sections.append(
             PromptSection(
                 "relevant_memories",
                 f"--- RELEVANT MEMORIES ---\n{memory_context}",
-                min_tokens=700,
             )
         )
 
     skill_instructions = _active_skill_instructions(all_tool_names)
     if skill_instructions:
-        sections.append(PromptSection("active_skills", skill_instructions, min_tokens=1000))
+        sections.append(PromptSection("active_skills", skill_instructions))
 
     if additional_context:
         sections.append(
             PromptSection(
                 "conversation_history",
                 f"--- CONVERSATION HISTORY ---\n{additional_context}",
-                min_tokens=1200,
             )
         )
 

@@ -6,7 +6,6 @@ import asyncio
 import contextvars
 from dataclasses import dataclass, replace
 import hashlib
-import ipaddress
 import json
 from decimal import Decimal
 import logging
@@ -19,7 +18,7 @@ from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from smolagents import LiteLLMModel as BaseLiteLLMModel, Tool
@@ -32,13 +31,11 @@ from smolagents.models import (
 )
 
 from config.settings import settings
-from src.agent.prompt_compaction import compact_messages_for_local_runtime
 from src.utils.clock import get_clock
 from src.utils.http_body import closing_body
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.audit.repository import audit_repository
-from src.local_runtime_profiles import local_runtime_profile
 from src.model_fabric.contracts import (
     InferenceRequestContext,
     NoCompliantModelRouteError,
@@ -60,18 +57,7 @@ from src.model_fabric.remote_inference_admission import (
 )
 from src.operators.local_codex import reject_legacy_external_agent_model
 from src.utils.background import track_task
-from src.security.trust_contract import (
-    DestinationClass,
-    TrustDecision,
-    TrustDestination,
-    evaluate_trust,
-    strict_local_inference_request,
-)
-from src.vlm_runtime import (
-    SCREENSHOT_VLM_PROFILE_ID,
-    effective_vlm_api_key,
-    effective_vlm_chat_api_base,
-)
+from src.vlm_runtime import SCREENSHOT_VLM_PROFILE_ID
 
 logger = logging.getLogger(__name__)
 _runtime_request_lock = Lock()
@@ -83,7 +69,11 @@ _runtime_request_contacts: set[str] = set()
 _target_health_lock = Lock()
 _unhealthy_targets: dict[tuple[str, str | None, str | None], float] = {}
 _target_feedback_lock = Lock()
-_BUILT_IN_RUNTIME_PROFILES = {"default", "local"}
+_BUILT_IN_RUNTIME_PROFILES = {"default"}
+# The context window the built-in (retired) profiles declare.
+_DEFAULT_CONTEXT_WINDOW_TOKENS = 32768
+# ADR-040: provider kinds of the retired env-driven local path.
+_RETIRED_PROVIDER_KINDS = frozenset({"local", "ollama"})
 _GUARDRAIL_TIERS = {"low": 0, "medium": 1, "high": 2}
 _RECENT_FEEDBACK_WINDOW_SECONDS = 900.0
 _FAILURE_KIND_SCORES = {
@@ -140,9 +130,6 @@ def _redact_text(value: str | None) -> str | None:
         settings.openrouter_api_key,
         settings.openai_api_key,
         settings.anthropic_api_key,
-        settings.local_llm_api_key,
-        settings.local_vlm_api_key,
-        settings.seraph_vlm_api_key,
         settings.fallback_llm_api_key,
     ):
         if secret:
@@ -188,10 +175,6 @@ def _secret_value(env_name: str) -> str:
         return settings.anthropic_api_key or os.getenv(env_name, "")
     if env_name == "LLM_API_KEY":
         return settings.llm_api_key or os.getenv(env_name, "")
-    if env_name == "LOCAL_LLM_API_KEY":
-        return settings.local_llm_api_key or os.getenv(env_name, "")
-    if env_name == "SERAPH_VLM_API_KEY":
-        return settings.seraph_vlm_api_key or settings.local_vlm_api_key or settings.local_llm_api_key or os.getenv(env_name, "")
     raise ProviderProfileConfigurationError("provider profile references an unsupported secret")
 
 
@@ -226,8 +209,6 @@ def _provider_default_api_base(provider_kind: str) -> str:
         return "https://api.openai.com/v1"
     if provider_kind == "openrouter":
         return "https://openrouter.ai/api/v1"
-    if provider_kind in {"local", "ollama"}:
-        return "http://localhost:11434/v1"
     return ""
 
 
@@ -318,6 +299,10 @@ def _profile_from_payload(profile_id: str, payload: Any) -> ProviderProfile | No
     model = str(payload.get("model") or payload.get("default_model") or "").strip()
     if not provider_kind or not model:
         return None
+    if provider_kind in _RETIRED_PROVIDER_KINDS:
+        # ADR-040: the local/ollama provider kinds are retired; a leftover
+        # configured profile of that kind never creates a route.
+        return None
     options = payload.get("options")
     if not isinstance(options, dict):
         options = {}
@@ -371,7 +356,7 @@ def _profile_from_payload(profile_id: str, payload: Any) -> ProviderProfile | No
         budget_class=_normalize_guardrail_tier(str(payload.get("budget") or payload.get("budget_class") or "")),
         fallback_models=_profile_models(payload.get("fallback", payload.get("fallback_models"))),
         enabled=_profile_bool(payload.get("enabled"), default=True),
-        keyless=_profile_bool(payload.get("keyless"), default=provider_kind in {"local", "ollama"}),
+        keyless=_profile_bool(payload.get("keyless"), default=False),
         safety_notes=str(payload.get("safety_notes") or "").strip(),
         transport_adapter=_normalize_policy_tag(
             str(payload.get("transport_adapter") or "openai_compatible_chat")
@@ -563,7 +548,7 @@ def _builtin_provider_profiles() -> dict[str, ProviderProfile]:
                 "capability proofs, and cloud-egress consent."
             ),
             transport_adapter="openai_compatible_embeddings",
-            context_window_tokens=int(settings.local_runtime_context_window_tokens),
+            context_window_tokens=_DEFAULT_CONTEXT_WINDOW_TOKENS,
             max_output_tokens=1,
             max_latency_ms=max(int(settings.consolidation_llm_timeout * 1000), 1),
         )
@@ -588,77 +573,10 @@ def _builtin_provider_profiles() -> dict[str, ProviderProfile]:
             options=_openrouter_policy_options(vision=True),
             safety_notes="Governed OpenRouter screenshot profile; requires explicit vision consent and ZDR policy.",
             transport_adapter="openai_compatible_chat",
-            context_window_tokens=int(settings.local_runtime_context_window_tokens),
+            context_window_tokens=_DEFAULT_CONTEXT_WINDOW_TOKENS,
             max_output_tokens=int(settings.model_max_tokens),
             max_latency_ms=max(int(settings.agent_chat_timeout * 1000), 1),
         )
-    if has_local_model_profile():
-        local_chat_api_base = effective_vlm_chat_api_base()
-        profiles["local-ollama"] = ProviderProfile(
-            id="local-ollama",
-            provider_kind="local",
-            model=settings.local_model.strip(),
-            api_base=settings.local_llm_api_base.strip() or "http://localhost:11434/v1",
-            capabilities=("text", "streaming", "local", "private"),
-            cost_tier="low",
-            latency_tier="low",
-            task_class="general",
-            task_classes=(
-                "interactive_chat",
-                "report_synthesis",
-                "memory_synthesis",
-                "agent_reasoning",
-            ),
-            budget_class="low",
-            keyless=True,
-            safety_notes="Local Ollama-compatible profile.",
-            context_window_tokens=int(settings.local_runtime_context_window_tokens),
-            max_output_tokens=int(settings.model_max_tokens),
-            local_resource_ms=max(int(settings.agent_chat_timeout * 1000), 1),
-            max_latency_ms=max(int(settings.agent_chat_timeout * 1000), 1),
-        )
-        if local_chat_api_base:
-            for profile_id in ("screenshot_fast", "report_thinking", "chat_thinking", "strategist_fast"):
-                runtime_profile = local_runtime_profile(profile_id)
-                profiles[f"local-gemma-{profile_id.replace('_', '-')}"] = ProviderProfile(
-                    id=f"local-gemma-{profile_id.replace('_', '-')}",
-                    provider_kind="local",
-                    model=settings.local_model.strip(),
-                    api_base=local_chat_api_base,
-                    capabilities=(
-                        "text",
-                        "streaming",
-                        "structured_output",
-                        "local",
-                        "private",
-                        "reasoning_profile",
-                        runtime_profile.reasoning,
-                    ),
-                    cost_tier="low",
-                    latency_tier="low" if runtime_profile.priority != "background" else "medium",
-                    task_class=runtime_profile.runtime_path,
-                    task_classes=(
-                        "vision_analysis"
-                        if profile_id == "screenshot_fast"
-                        else "interactive_chat"
-                        if profile_id == "chat_thinking"
-                        else "agent_reasoning"
-                        if profile_id == "strategist_fast"
-                        else "report_synthesis",
-                    ) + (("memory_synthesis",) if profile_id == "report_thinking" else ()),
-                    budget_class="low",
-                    keyless=not bool(effective_vlm_api_key()),
-                    secret_env="SERAPH_VLM_API_KEY",
-                    options=_local_gemma_profile_options(profile_id),
-                    safety_notes=(
-                        "Local Gemma profile contract. Treat as unsafe for production "
-                        "profile routing until the local runtime proof receipt says safe."
-                    ),
-                    context_window_tokens=int(settings.local_runtime_context_window_tokens),
-                    max_output_tokens=int(runtime_profile.max_tokens),
-                    local_resource_ms=max(int(runtime_profile.timeout_seconds * 1000), 1),
-                    max_latency_ms=max(int(runtime_profile.timeout_seconds * 1000), 1),
-                )
     return {
         profile_id: replace(
             profile,
@@ -667,66 +585,6 @@ def _builtin_provider_profiles() -> dict[str, ProviderProfile]:
         )
         for profile_id, profile in profiles.items()
     }
-
-
-def _local_gemma_profile_options(profile_id: str) -> dict[str, Any]:
-    options = dict(local_runtime_profile(profile_id).options)
-    options.pop("response_shape", None)
-    return options
-
-
-def _local_gemma_runtime_profile_id(profile: str | None) -> str | None:
-    if not profile:
-        return None
-    normalized = _normal_profile_id(profile)
-    prefix = "local-gemma-"
-    if not normalized.startswith(prefix):
-        return None
-    profile_id = normalized.removeprefix(prefix).replace("-", "_")
-    try:
-        local_runtime_profile(profile_id)
-    except ValueError:
-        return None
-    return profile_id
-
-
-def _apply_local_runtime_request_metadata(kwargs: dict[str, Any], profile: str | None) -> None:
-    profile_id = _local_gemma_runtime_profile_id(profile)
-    if not profile_id:
-        return
-    runtime_profile = local_runtime_profile(profile_id)
-    metadata = dict(kwargs.get("metadata") or {})
-    metadata.update(
-        {
-            "runtime_profile": runtime_profile.id,
-            "runtime_path": runtime_profile.runtime_path,
-            "priority": runtime_profile.priority,
-        }
-    )
-    kwargs["metadata"] = metadata
-    extra_headers = dict(kwargs.get("extra_headers") or {})
-    extra_headers.setdefault("X-Seraph-Runtime-Profile", runtime_profile.id)
-    extra_headers.setdefault("X-Seraph-Runtime-Path", runtime_profile.runtime_path)
-    extra_headers.setdefault("X-Seraph-Priority", runtime_profile.priority)
-    extra_headers.setdefault("X-Seraph-Reasoning", runtime_profile.reasoning)
-    kwargs["extra_headers"] = extra_headers
-
-
-def _local_runtime_profile_max_tokens(profile: str | None) -> int | None:
-    profile_id = _local_gemma_runtime_profile_id(profile)
-    if not profile_id:
-        return None
-    runtime_profile = local_runtime_profile(profile_id)
-    if runtime_profile.id == "chat_thinking":
-        return int(settings.model_max_tokens)
-    return int(runtime_profile.max_tokens)
-
-
-def _effective_max_tokens_for_profile(max_tokens: int, profile: str | None) -> int:
-    local_max_tokens = _local_runtime_profile_max_tokens(profile)
-    if local_max_tokens is None:
-        return max_tokens
-    return min(max_tokens, max(local_max_tokens, 1))
 
 
 def provider_profiles() -> dict[str, ProviderProfile]:
@@ -742,24 +600,6 @@ def _provider_profile(profile: str | None) -> ProviderProfile | None:
         return None
     normalized = _normal_profile_id(profile)
     return provider_profiles().get(normalized)
-
-
-def _is_local_profile(profile: str | None) -> bool:
-    if profile == "local":
-        return True
-    provider_profile = _provider_profile(profile)
-    return bool(
-        provider_profile is not None
-        and (
-            provider_profile.provider_kind in {"local", "ollama"}
-            or "local" in provider_profile.capabilities
-        )
-    )
-
-
-def is_local_runtime_profile(profile: str | None) -> bool:
-    """Return whether a resolved runtime profile stays on a local provider."""
-    return _is_local_profile(profile)
 
 
 def provider_profile_statuses() -> list[dict[str, Any]]:
@@ -815,46 +655,8 @@ def provider_profile_statuses() -> list[dict[str, Any]]:
         exclusion_reason = active_provider_exclusion_reason(profile)
         status["model_fabric_eligible"] = exclusion_reason is None
         status["model_fabric_exclusion_reason"] = exclusion_reason
-        profile_id = _local_gemma_runtime_profile_id(profile.id)
-        if profile_id:
-            runtime_profile = local_runtime_profile(profile_id)
-            safe_ctx = math.floor(
-                max(int(settings.local_runtime_context_window_tokens), 1024)
-                * min(max(float(settings.local_runtime_prompt_safety_ratio), 0.25), 1.0)
-            )
-            effective_max_tokens = _effective_max_tokens_for_profile(
-                int(settings.model_max_tokens),
-                profile.id,
-            )
-            status.update({
-                "context_window_tokens": int(settings.local_runtime_context_window_tokens),
-                "prompt_safety_ratio": float(settings.local_runtime_prompt_safety_ratio),
-                "tool_reserve_tokens": int(settings.local_runtime_tool_reserve_tokens),
-                "prompt_budget_tokens": max(
-                    safe_ctx
-                    - effective_max_tokens
-                    - max(int(settings.local_runtime_tool_reserve_tokens), 0),
-                    0,
-                ),
-                "runtime_path": runtime_profile.runtime_path,
-                "runtime_priority": runtime_profile.priority,
-            })
         statuses.append(status)
     return statuses
-
-
-def has_local_model_profile() -> bool:
-    """Return whether a local-model profile is configured."""
-    return bool(settings.local_model.strip())
-
-
-def local_runtime_paths() -> set[str]:
-    """Return the configured runtime-path names that should prefer the local profile."""
-    return {
-        path.strip()
-        for path in settings.local_runtime_paths.split(",")
-        if path.strip()
-    }
 
 
 def _runtime_path_match_kind(pattern: str, runtime_path: str | None) -> str | None:
@@ -906,14 +708,6 @@ def _select_runtime_entry(raw_entries: str, *, runtime_path: str | None, separat
     return wildcard_value
 
 
-def prefers_local_runtime_path(runtime_path: str | None) -> bool:
-    """Return whether the runtime path should prefer the local profile."""
-    return any(
-        _runtime_path_match_kind(path, runtime_path)
-        for path in local_runtime_paths()
-    )
-
-
 def _runtime_model_override(runtime_path: str | None) -> tuple[str | None, str] | None:
     """Return an optional runtime-path-specific profile/model override."""
     value = _select_runtime_entry(
@@ -935,8 +729,6 @@ def _runtime_model_override(runtime_path: str | None) -> tuple[str | None, str] 
 def _normalize_runtime_profile(profile: str) -> str | None:
     normalized = _normal_profile_id(profile)
     if normalized in _BUILT_IN_RUNTIME_PROFILES:
-        if normalized == "local" and not has_local_model_profile():
-            return None
         return normalized
     provider_profile = _provider_profile(normalized)
     if provider_profile is None or not provider_profile.enabled:
@@ -1068,8 +860,6 @@ def provider_capabilities(
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         capabilities = list(provider_profile.capabilities)
-        if provider_profile.provider_kind == "ollama" and "local" not in capabilities:
-            capabilities.append("local")
         return capabilities
     capabilities = _parse_policy_tags(
         _select_runtime_entry(
@@ -1078,8 +868,6 @@ def provider_capabilities(
             separator=";",
         )
     )
-    if profile == "local" and "local" not in capabilities:
-        capabilities.append("local")
     return capabilities
 
 
@@ -1187,7 +975,6 @@ def runtime_profile_candidates(
     override_profile = override[0] if override else None
     configured_preferences = runtime_profile_preferences(runtime_path)
     ordered_preferences = configured_preferences
-    policy_intents = runtime_policy_intents(runtime_path)
 
     if override_profile:
         if override_profile in configured_preferences:
@@ -1206,17 +993,7 @@ def runtime_profile_candidates(
             candidates.append(normalized)
 
     if not candidates:
-        if (
-            not override_profile
-            and not configured_preferences
-            and "local_first" in policy_intents
-            and has_local_model_profile()
-        ):
-            candidates.extend(["local", "default"])
-        elif prefers_local_runtime_path(runtime_path) and has_local_model_profile():
-            candidates.append("local")
-        else:
-            candidates.append("default")
+        candidates.append("default")
 
     return candidates
 
@@ -1265,8 +1042,6 @@ def reject_removed_external_agent_route(*, runtime_path: str, profile: str | Non
 
 
 def _profile_model_id(profile: str) -> str:
-    if profile == "local" and has_local_model_profile():
-        return settings.local_model
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         return provider_profile.routing_model or provider_profile.model
@@ -1276,8 +1051,6 @@ def _profile_model_id(profile: str) -> str:
 
 
 def _profile_api_key(profile: str) -> str:
-    if profile == "local" and has_local_model_profile():
-        return settings.local_llm_api_key or _primary_api_key()
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         if not provider_profile.enabled:
@@ -1298,8 +1071,6 @@ def _profile_api_key(profile: str) -> str:
 
 
 def _profile_api_base(profile: str) -> str:
-    if profile == "local" and has_local_model_profile():
-        return _sanitized_api_base(settings.local_llm_api_base or settings.llm_api_base)
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         return _sanitized_api_base(provider_profile.api_base)
@@ -1427,7 +1198,7 @@ def build_model_kwargs(
             profile=resolved_profile,
         )
     )
-    effective_max_tokens = _effective_max_tokens_for_profile(max_tokens, resolved_profile)
+    effective_max_tokens = max_tokens
     kwargs: dict[str, Any] = {
         "model_id": model_id or resolved_model_id,
         "temperature": temperature,
@@ -1441,7 +1212,6 @@ def build_model_kwargs(
         profile=resolved_profile,
         requested_max_tokens=max_tokens,
     )
-    _apply_local_runtime_request_metadata(kwargs, resolved_profile)
     api_key = _profile_api_key(resolved_profile)
     if api_key:
         kwargs["api_key"] = api_key
@@ -1466,7 +1236,7 @@ def build_completion_kwargs(
     runtime_path: str | None = None,
     profile: str | None = None,
 ) -> dict[str, Any]:
-    """Build litellm.completion kwargs for either the primary or fallback path."""
+    """Build completion kwargs for either the primary or fallback route."""
     if use_fallback:
         fallback_model = fallback_model_id or next(iter(fallback_model_ids(runtime_path=runtime_path)), "")
         if not fallback_model:
@@ -1475,7 +1245,7 @@ def build_completion_kwargs(
             "model": model_id or fallback_model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": _effective_max_tokens_for_profile(max_tokens, fallback_profile),
+            "max_tokens": max_tokens,
         }
         kwargs.update(_transport_options(fallback_options or {}))
         api_key = (
@@ -1502,7 +1272,7 @@ def build_completion_kwargs(
             "model": model_id or resolved_model_id,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": _effective_max_tokens_for_profile(max_tokens, resolved_profile),
+            "max_tokens": max_tokens,
         }
         kwargs.update(_transport_options(_profile_options(resolved_profile)))
         _apply_openrouter_runtime_controls(
@@ -1510,7 +1280,6 @@ def build_completion_kwargs(
             profile=resolved_profile,
             requested_max_tokens=max_tokens,
         )
-        _apply_local_runtime_request_metadata(kwargs, resolved_profile)
         api_key = _profile_api_key(resolved_profile)
         api_base = _profile_api_base(resolved_profile)
 
@@ -1631,7 +1400,7 @@ def _transport_options(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 def _target_transport_model(target: dict[str, Any]) -> str:
     profile_id = str(target.get("profile") or "")
-    resolved_id = "local-ollama" if profile_id == "local" else profile_id
+    resolved_id = profile_id
     profile = _provider_profile(resolved_id)
     if profile is not None:
         return profile.model
@@ -1641,8 +1410,6 @@ def _target_transport_model(target: dict[str, Any]) -> str:
         if "openrouter.ai" in api_base
         else "openai"
         if "api.openai.com" in api_base
-        else "local"
-        if _strict_local_endpoint(api_base)
         else "openai_compatible"
     )
     return transport_model_for_provider(provider_kind, str(target.get("model_id") or ""))
@@ -1857,16 +1624,12 @@ def has_fallback_model(*, runtime_path: str | None = None) -> bool:
 def _fallback_api_key(primary_api_key: str | None, *, primary_profile: str = "default") -> str:
     if settings.fallback_llm_api_key:
         return settings.fallback_llm_api_key
-    if _is_local_profile(primary_profile):
-        return _primary_api_key()
     return primary_api_key or _primary_api_key()
 
 
 def _fallback_api_base(primary_api_base: str | None, *, primary_profile: str = "default") -> str:
     if settings.fallback_llm_api_base:
         return settings.fallback_llm_api_base
-    if _is_local_profile(primary_profile):
-        return settings.llm_api_base
     return primary_api_base or settings.llm_api_base
 
 
@@ -1971,95 +1734,6 @@ def _fallback_targets(
             }
         )
     return _order_targets_by_policy(targets, runtime_path=runtime_path)
-
-
-def _target_uses_local_runtime_profile(target: dict[str, Any]) -> bool:
-    profile = target.get("profile")
-    if not profile:
-        return False
-    profile_id = _normal_profile_id(str(profile))
-    if profile_id == "local":
-        return True
-    resolved = _provider_profile(profile_id)
-    if resolved is None:
-        return False
-    if resolved.provider_kind in {"local", "ollama"}:
-        return True
-    builtin = _builtin_provider_profiles().get(profile_id)
-    return bool(
-        profile_id.startswith("local-gemma-")
-        and builtin is not None
-        and resolved == builtin
-    )
-
-
-_STRICT_LOCAL_PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(cidr)
-    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
-)
-
-
-def _strict_local_endpoint(api_base: object) -> bool:
-    """Return whether an inference endpoint is a literal local/private target."""
-    parsed = urlparse(str(api_base or ""))
-    hostname = (parsed.hostname or "").strip().lower()
-    if parsed.scheme not in {"http", "https"} or not hostname:
-        return False
-    if hostname == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        return False
-    if address.is_unspecified:
-        return False
-    return (
-        address.is_loopback
-        or address.is_link_local
-        or any(address in network for network in _STRICT_LOCAL_PRIVATE_NETWORKS)
-    )
-
-
-def _strict_local_target_destination_class(target: dict[str, Any]) -> DestinationClass:
-    if _target_uses_local_runtime_profile(target) and _strict_local_endpoint(target.get("api_base")):
-        return DestinationClass.TRUSTED_LAN_RUNTIME
-    return DestinationClass.REMOTE_PROVIDER
-
-
-def _strict_local_inference_decision(
-    target: dict[str, Any],
-    *,
-    messages: list[dict[str, Any]],
-    runtime_path: str,
-) -> TrustDecision:
-    """Evaluate one candidate for a caller that declared a strict-local boundary."""
-    data_digest = hashlib.sha256(
-        json.dumps(messages, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    ).hexdigest()
-    destination_identity = hashlib.sha256(
-        json.dumps(
-            {
-                "profile": str(target.get("profile") or ""),
-                "model_id": str(target.get("model_id") or ""),
-                "api_base": str(target.get("api_base") or ""),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    destination = TrustDestination(
-        destination_id=f"model:{destination_identity}",
-        destination_class=_strict_local_target_destination_class(target),
-        endpoint=str(target.get("api_base") or ""),
-    )
-    request = strict_local_inference_request(
-        principal_id=f"seraph-runtime:{runtime_path}",
-        capability_id=f"llm:{runtime_path}",
-        data_digest=data_digest,
-        destination=destination,
-        source_id=runtime_path,
-    )
-    return evaluate_trust(request)
 
 
 def _target_cooldown_seconds() -> int:
@@ -2437,8 +2111,7 @@ def _order_targets_by_policy(
     ):
         return [target for _, target in annotated_targets]
 
-    desired_capabilities = [intent for intent in intents if intent != "local_first"]
-    prefer_local = "local_first" in intents
+    desired_capabilities = _desired_capabilities(intents)
 
     def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, float, tuple[int, ...], float, float, int]:
         index, target = item
@@ -2452,7 +2125,6 @@ def _order_targets_by_policy(
             target=target,
             policy_intents=intents,
             score_weights=score_weights,
-            prefer_local=prefer_local,
             desired_capabilities=desired_capabilities,
             any_compliant=any_compliant,
             healthy=healthy,
@@ -2462,7 +2134,7 @@ def _order_targets_by_policy(
         return (
             int(priority["compliance_penalty"] > 0.0),
             int(priority["guardrail_penalty"]),
-            -float(priority["local_preference_score"] + priority["policy_score"]),
+            -float(priority["policy_score"]),
             tuple(int(value) for value in priority["capability_priority"]),
             float(priority["live_feedback_penalty"]),
             -float(priority["budget_preference_score"]),
@@ -2475,6 +2147,15 @@ def _order_targets_by_policy(
     ]
 
 
+# ADR-040: a leftover "local_first" intent from old settings is ignored; no
+# profile is local, so it must add no capability gap penalty.
+_RETIRED_POLICY_INTENTS = frozenset({"local_first"})
+
+
+def _desired_capabilities(intents: list[str]) -> list[str]:
+    return [intent for intent in intents if intent not in _RETIRED_POLICY_INTENTS]
+
+
 def _matched_policy_intents(
     *,
     model_id: str,
@@ -2483,12 +2164,10 @@ def _matched_policy_intents(
 ) -> list[str]:
     capabilities = provider_capabilities(model_id, profile=profile)
     matched: list[str] = []
-    if "local_first" in policy_intents and _is_local_profile(profile):
-        matched.append("local_first")
     matched.extend(
         intent
         for intent in policy_intents
-        if intent != "local_first" and intent in capabilities
+        if intent in capabilities
     )
     return matched
 
@@ -2537,18 +2216,12 @@ def _candidate_priority_components(
     target: dict[str, Any],
     policy_intents: list[str],
     score_weights: dict[str, float],
-    prefer_local: bool,
     desired_capabilities: list[str],
     any_compliant: bool,
     healthy: bool,
     live_feedback: dict[str, Any],
 ) -> dict[str, Any]:
     assessment = target["policy_assessment"]
-    local_preference_score = (
-        score_weights.get("local_first", 1.0)
-        if prefer_local and _is_local_profile(target.get("profile"))
-        else 0.0
-    )
     capability_priority = _capability_priority(
         model_id=str(target["model_id"]),
         profile=target.get("profile"),
@@ -2578,7 +2251,7 @@ def _candidate_priority_components(
         if not assessment["within_budget_guardrail"]:
             guardrail_penalty += 1.0
         compliance_penalty = 100.0
-    preference_score = local_preference_score + policy_score + budget_preference_score
+    preference_score = policy_score + budget_preference_score
     planning_score = (
         preference_score
         - capability_gap_penalty
@@ -2588,7 +2261,6 @@ def _candidate_priority_components(
         - compliance_penalty
     )
     return {
-        "local_preference_score": local_preference_score,
         "policy_score": policy_score,
         "capability_priority": capability_priority,
         "capability_gap_count": capability_gap_count,
@@ -2754,8 +2426,7 @@ def _build_routing_decision_details(
         policy_intents=policy_intents,
         max_budget_class=max_budget_class,
     )
-    prefer_local = "local_first" in policy_intents
-    desired_capabilities = [intent for intent in policy_intents if intent != "local_first"]
+    desired_capabilities = _desired_capabilities(policy_intents)
     primary_unhealthy = not _is_target_healthy(
         model_id=primary_model,
         api_base=primary_api_base,
@@ -2809,7 +2480,6 @@ def _build_routing_decision_details(
                 target=target,
                 policy_intents=policy_intents,
                 score_weights=policy_scores,
-                prefer_local=prefer_local,
                 desired_capabilities=desired_capabilities,
                 any_compliant=compliant_targets_present,
                 healthy=healthy,
@@ -2851,7 +2521,6 @@ def _build_routing_decision_details(
                 "budget_steering_mode": budget_steering_mode,
                 "budget_headroom": budget_headroom,
                 "budget_preference_score": priority["budget_preference_score"],
-                "local_preference_score": priority["local_preference_score"],
                 "preference_score": priority["preference_score"],
                 "capability_gap_count": priority["capability_gap_count"],
                 "capability_gap_penalty": priority["capability_gap_penalty"],
@@ -3107,7 +2776,7 @@ async def _governed_preflight_target_async(
     from src.model_fabric.repository import model_fabric_repository
 
     profile_id = str(target.get("profile") or "")
-    resolved_id = "local-ollama" if profile_id == "local" else profile_id
+    resolved_id = profile_id
     base_profile = _provider_profile(resolved_id)
     if base_profile is None:
         return None, ()
@@ -3230,7 +2899,7 @@ def _openrouter_retired_target(target: dict[str, Any]) -> bool:
     if not openrouter_retired():
         return False
     profile_id = str(target.get("profile") or "")
-    resolved_id = "local-ollama" if profile_id == "local" else profile_id
+    resolved_id = profile_id
     profile = _provider_profile(resolved_id) if resolved_id else None
     if profile is not None and profile.provider_kind == "openrouter":
         return True
@@ -4000,29 +3669,6 @@ def _reserved_output_tokens_from_kwargs(
         return max(int(settings.model_max_tokens), 0)
 
 
-def _messages_for_local_target(
-    messages: list[Any],
-    *,
-    target: dict[str, Any],
-    runtime_path: str,
-    reserved_output_tokens: int,
-) -> list[Any]:
-    profile = target.get("profile")
-    if not is_local_runtime_profile(str(profile) if profile else None):
-        return messages
-    profile_max_tokens = _local_runtime_profile_max_tokens(str(profile) if profile else None)
-    if profile_max_tokens is not None:
-        reserved_output_tokens = min(reserved_output_tokens, profile_max_tokens)
-    compacted, _receipt = compact_messages_for_local_runtime(
-        list(messages),
-        runtime_path=runtime_path,
-        runtime_profile=str(profile or "local"),
-        reserved_output_tokens=reserved_output_tokens,
-        session_id=get_current_session_id(),
-    )
-    return compacted
-
-
 def _register_request(request_id: str) -> None:
     with _runtime_request_lock:
         _runtime_requests[request_id] = False
@@ -4205,14 +3851,14 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
             flatten_messages_as_text=flatten_messages_as_text,
             **kwargs,
         )
-        self._fallback_models: tuple[BaseLiteLLMModel, ...] = ()
-        self._fallback_model: BaseLiteLLMModel | None = None
+        self._fallback_models: tuple[SimpleNamespace, ...] = ()
+        self._fallback_model: SimpleNamespace | None = None
         fallback_kwargs = dict(kwargs)
         fallback_kwargs.pop("runtime_path", None)
         if flatten_messages_as_text is not None:
             fallback_kwargs["flatten_messages_as_text"] = flatten_messages_as_text
 
-        fallback_models: list[BaseLiteLLMModel] = []
+        fallback_models: list[SimpleNamespace] = []
         for target in _fallback_targets(
             primary_model_id=self.model_id,
             primary_api_base=self.api_base,
@@ -4220,32 +3866,23 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
             primary_profile=self._runtime_profile,
             runtime_path=self._runtime_path,
         ):
-            target_kwargs = {
-                **fallback_kwargs,
-                **dict(target.get("options") or {}),
-            }
-            # BaseLiteLLMModel is retained only as the transitional, ungoverned
-            # completion transport.  Its model id must remain the provider-
-            # prefixed routing label expected by LiteLLM.  Governed requests do
-            # not trust this value: they resolve the canonical profile and use
-            # profile.model when finalizing and proving the transport body.
+            # ADR-040: a fallback is only a route descriptor. No model object
+            # that could send a request itself is built; governed requests
+            # resolve the canonical profile and use profile.model.
             fallback_profile = _provider_profile(str(target.get("profile") or ""))
             legacy_model_id = (
                 fallback_profile.routing_model
                 if fallback_profile is not None and fallback_profile.routing_model
                 else str(target["model_id"])
             )
-            fallback_model = BaseLiteLLMModel(
+            fallback_models.append(SimpleNamespace(
                 model_id=legacy_model_id,
                 api_base=target["api_base"] or None,
                 api_key=target["api_key"] or None,
-                custom_role_conversions=custom_role_conversions,
-                **target_kwargs,
-            )
-            setattr(fallback_model, "runtime_profile", target.get("profile"))
-            setattr(fallback_model, "runtime_source", target.get("source"))
-            setattr(fallback_model, "runtime_options", dict(target.get("options") or {}))
-            fallback_models.append(fallback_model)
+                runtime_profile=target.get("profile"),
+                runtime_source=target.get("source"),
+                runtime_options=dict(target.get("options") or {}),
+            ))
 
         self._fallback_models = tuple(fallback_models)
         self._fallback_model = self._fallback_models[0] if self._fallback_models else None
@@ -4303,6 +3940,17 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         reserved = _reserved_output_tokens_from_kwargs(kwargs=kwargs, fallback=getattr(self, "_seraph_max_tokens", None))
         return (float(settings.model_temperature if temperature is None else temperature),
             min(reserved, int(near_controls["output_limit"])))
+
+    def generate_stream(self, *args, **kwargs):
+        """Refuse before contact: there is no governed streaming agent turn.
+
+        The inherited smolagents ``generate_stream`` calls LiteLLM directly,
+        which is an ungoverned transport (ADR-040). Streaming chat runs
+        through ``stream_completion_with_fallback`` instead.
+        """
+        from src.model_fabric.retirement import NO_GOVERNED_ROUTE_REASON
+
+        raise NoCompliantModelRouteError((NO_GOVERNED_ROUTE_REASON,))
 
     def generate(
         self,
@@ -4387,13 +4035,9 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                     extra_capabilities=tuple(extra_capabilities),
                 )
             else:
-                # An unregistered route has no caller-owned authority
-                # envelope and must not fall through to raw LiteLLM transport
-                # during the OpenRouter-only phase.
-                if bool(getattr(settings, "openrouter_provider_only", True)):
-                    raise PermissionError(
-                        "active OpenRouter-only inference requires a registered canonical runtime path"
-                    )
+                # ADR-040: an unregistered route has no governed context, so
+                # it has no route; it is refused before any contact.
+                _refuse_ungoverned_request(None)
         request_id = _current_llm_request_id()
         if _own_server_context(request_context):
             # ADR-040: the chat agent's tool turns on the operator's own
@@ -4545,12 +4189,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 continue
             route_attempt_started = False
             try:
-                target_messages = _messages_for_local_target(
-                    messages,
-                    target=target,
-                    runtime_path=runtime_path,
-                    reserved_output_tokens=reserved_output_tokens,
-                )
+                target_messages = messages
                 effective_temperature = kwargs.get(
                     "temperature",
                     dict(getattr(self, "kwargs", {}) or {}).get("temperature"),
@@ -4576,15 +4215,11 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 from src.workflows.repo_repair_source import verify_repository_iteration_transport_body
                 verify_repository_iteration_transport_body(transport_body, target=target,
                     runtime_path=runtime_path)
-                governed_context = request_context
-                if request_context is not None:
-                    from src.model_fabric import bind_final_inference_payload
+                from src.model_fabric import bind_final_inference_payload
 
-                    governed_context = bind_final_inference_payload(request_context, transport_body)
+                governed_context = bind_final_inference_payload(request_context, transport_body)
                 route_decision, proof_hashes = _governed_preflight_target(target, governed_context)
-                if request_context is not None and (
-                    route_decision is None or not route_decision.allowed
-                ):
+                if route_decision is None or not route_decision.allowed:
                     if is_primary:
                         primary_preflight_rejected = True
                     denied_decision = route_decision
@@ -4608,33 +4243,21 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                                 capability_proof_hashes=proof_hashes,
                             )
                             route_attempt_started = True
-                        governed_attempted = request_context is not None
+                        governed_attempted = True
                         _note_provider_contact()
-                        if governed_context is not None:
-                            governed_response, raw_payload = _governed_openai_chat_completion(
-                                decision=route_decision,
-                                context=governed_context,
-                                body=transport_body,
-                                api_key=target.get("api_key"),
-                            )
-                            return (
-                                _governed_agent_chat_message(
-                                    governed_response,
-                                    raw=raw_payload,
-                                    stop_sequences=stop_sequences,
-                                ),
-                                raw_payload,
-                            )
+                        governed_response, raw_payload = _governed_openai_chat_completion(
+                            decision=route_decision,
+                            context=governed_context,
+                            body=transport_body,
+                            api_key=target.get("api_key"),
+                        )
                         return (
-                            BaseLiteLLMModel.generate(
-                                self,
-                                target_messages,
+                            _governed_agent_chat_message(
+                                governed_response,
+                                raw=raw_payload,
                                 stop_sequences=stop_sequences,
-                                response_format=response_format,
-                                tools_to_call_from=tools_to_call_from,
-                                **kwargs,
                             ),
-                            None,
+                            raw_payload,
                         )
 
                     response, raw_payload = _execute_sync_with_gpu_admission(
@@ -4688,32 +4311,21 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                             capability_proof_hashes=proof_hashes,
                         )
                         route_attempt_started = True
-                    governed_attempted = request_context is not None
+                    governed_attempted = True
                     _note_provider_contact()
-                    if governed_context is not None:
-                        governed_response, raw_payload = _governed_openai_chat_completion(
-                            decision=route_decision,
-                            context=governed_context,
-                            body=transport_body,
-                            api_key=target.get("api_key"),
-                        )
-                        return (
-                            _governed_agent_chat_message(
-                                governed_response,
-                                raw=raw_payload,
-                                stop_sequences=stop_sequences,
-                            ),
-                            raw_payload,
-                        )
+                    governed_response, raw_payload = _governed_openai_chat_completion(
+                        decision=route_decision,
+                        context=governed_context,
+                        body=transport_body,
+                        api_key=target.get("api_key"),
+                    )
                     return (
-                        fallback_model.generate(
-                            target_messages,
+                        _governed_agent_chat_message(
+                            governed_response,
+                            raw=raw_payload,
                             stop_sequences=stop_sequences,
-                            response_format=response_format,
-                            tools_to_call_from=tools_to_call_from,
-                            **kwargs,
                         ),
-                        None,
+                        raw_payload,
                     )
 
                 response, raw_payload = _execute_sync_with_gpu_admission(
@@ -4849,7 +4461,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                         exc_info=True,
                     )
 
-        if request_context is not None and not governed_attempted:
+        if not governed_attempted:
             _persist_denied_route_sync(
                 request_context,
                 denied_decision,
@@ -4902,6 +4514,19 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         raise last_error
 
 
+def _refuse_ungoverned_request(request_context: Any | None) -> None:
+    """Refuse, before any contact, a request that has no governed context (ADR-040).
+
+    Only the NEAR TEE and own-server adapters and the selector-gated governed
+    transport carry inference. A caller without a governed request context
+    (a non-canonical route) gets no route: there is no ungoverned LiteLLM
+    transport any more.
+    """
+    if request_context is None:
+        from src.model_fabric.retirement import NO_GOVERNED_ROUTE_REASON
+        raise NoCompliantModelRouteError((NO_GOVERNED_ROUTE_REASON,))
+
+
 def _refuse_bound_near_tee_egress() -> None:
     """Refuse a non-NEAR-TEE provider call made under a consented egress binding.
 
@@ -4923,12 +4548,9 @@ def completion_with_fallback_sync(
     request_id: str | None = None,
     runtime_path: str = "completion",
     profile: str | None = None,
-    local_runtime_only: bool = False,
     request_context: Any | None = None,
 ):
-    """Execute a completion with governed canonical or transitional legacy routing."""
-    import litellm
-
+    """Execute a completion on the governed route only (ADR-035, ADR-040)."""
     assert_runtime_not_revoked()
     resolved_profile = resolve_runtime_profile(runtime_path=runtime_path, profile=profile)
     runtime_controls = _openrouter_runtime_controls(resolved_profile)
@@ -4975,10 +4597,9 @@ def completion_with_fallback_sync(
                 job_id=principal.job_id,
             )
         else:
-            if bool(getattr(settings, "openrouter_provider_only", True)):
-                raise PermissionError(
-                    "active OpenRouter-only inference requires a registered canonical runtime path"
-                )
+            # ADR-040: an unregistered route has no governed context, so it
+            # has no route; it is refused before any contact.
+            _refuse_ungoverned_request(None)
 
     if _own_server_context(request_context):
         try:
@@ -5038,40 +4659,6 @@ def completion_with_fallback_sync(
             runtime_path=runtime_path,
             profile=profile,
         )
-        if local_runtime_only:
-            allowed_fallback_targets: list[dict[str, Any]] = []
-            for target in [primary_target, *fallback_targets]:
-                decision = _strict_local_inference_decision(
-                    target,
-                    messages=messages,
-                    runtime_path=runtime_path,
-                )
-                if decision.allowed:
-                    if target is not primary_target:
-                        allowed_fallback_targets.append(target)
-                    continue
-                if _can_log_request(request_id):
-                    _log_llm_runtime_event_sync(
-                        event_type="llm_target_policy_denied",
-                        summary=f"Strict-local inference denied {target['model_id']}",
-                        details={
-                            "runtime_path": runtime_path,
-                            "runtime_profile": resolved_profile,
-                            "model": str(target["model_id"]),
-                            "target_source": str(target.get("source") or "unknown"),
-                            "trust_schema_version": decision.schema_version,
-                            "trust_decision_id": decision.decision_id,
-                            "trust_reason": decision.reason_code,
-                            "destination_class": decision.destination_class,
-                        },
-                        request_id=request_id,
-                    )
-                if target is primary_target:
-                    raise ProviderProfileConfigurationError(
-                        f"Runtime path '{runtime_path}' strict-local inference denied primary target: "
-                        f"{decision.reason_code}"
-                    )
-            fallback_targets = allowed_fallback_targets
         ordered_targets = _ordered_candidate_targets(
             primary_target=primary_target,
             fallback_targets=fallback_targets,
@@ -5162,12 +4749,7 @@ def completion_with_fallback_sync(
                 continue
             route_attempt_started = False
             try:
-                target_messages = _messages_for_local_target(
-                    messages,
-                    target=target,
-                    runtime_path=runtime_path,
-                    reserved_output_tokens=effective_max_tokens,
-                )
+                target_messages = messages
                 transport_body = finalized_openai_compatible_body(
                     model_id=_target_transport_model(target),
                     messages=[_openai_message_payload(message) for message in target_messages],
@@ -5175,15 +4757,11 @@ def completion_with_fallback_sync(
                     temperature=effective_temperature,
                     max_tokens=effective_max_tokens,
                 )
-                governed_context = request_context
-                if request_context is not None:
-                    from src.model_fabric import bind_final_inference_payload
+                from src.model_fabric import bind_final_inference_payload
 
-                    governed_context = bind_final_inference_payload(request_context, transport_body)
+                governed_context = bind_final_inference_payload(request_context, transport_body)
                 route_decision, proof_hashes = _governed_preflight_target(target, governed_context)
-                if request_context is not None and (
-                    route_decision is None or not route_decision.allowed
-                ):
+                if route_decision is None or not route_decision.allowed:
                     if is_primary:
                         primary_preflight_rejected = True
                     denied_decision = route_decision
@@ -5207,20 +4785,13 @@ def completion_with_fallback_sync(
                                 capability_proof_hashes=proof_hashes,
                             )
                             route_attempt_started = True
-                        governed_attempted = request_context is not None
+                        governed_attempted = True
                         _note_provider_contact()
-                        if governed_context is not None:
-                            return _governed_openai_chat_completion(
-                                decision=route_decision,
-                                context=governed_context,
-                                body=transport_body,
-                                api_key=target.get("api_key"),
-                            )
-                        return (
-                            litellm.completion(
-                                **{**primary_kwargs, "messages": target_messages}
-                            ),
-                            None,
+                        return _governed_openai_chat_completion(
+                            decision=route_decision,
+                            context=governed_context,
+                            body=transport_body,
+                            api_key=target.get("api_key"),
                         )
 
                     response, _raw_payload = _execute_sync_with_gpu_admission(
@@ -5287,16 +4858,14 @@ def completion_with_fallback_sync(
                             capability_proof_hashes=proof_hashes,
                         )
                         route_attempt_started = True
-                    governed_attempted = request_context is not None
+                    governed_attempted = True
                     _note_provider_contact()
-                    if governed_context is not None:
-                        return _governed_openai_chat_completion(
-                            decision=route_decision,
-                            context=governed_context,
-                            body=transport_body,
-                            api_key=target.get("api_key"),
-                        )
-                    return litellm.completion(**fallback_kwargs), None
+                    return _governed_openai_chat_completion(
+                        decision=route_decision,
+                        context=governed_context,
+                        body=transport_body,
+                        api_key=target.get("api_key"),
+                    )
 
                 response, _raw_payload = _execute_sync_with_gpu_admission(
                     context=governed_context,
@@ -5420,7 +4989,7 @@ def completion_with_fallback_sync(
                         exc_info=True,
                     )
 
-        if request_context is not None and not governed_attempted:
+        if not governed_attempted:
             _persist_denied_route_sync(
                 request_context,
                 denied_decision,
@@ -5487,7 +5056,6 @@ async def completion_with_fallback(
     model_id: str | None = None,
     runtime_path: str = "completion",
     profile: str | None = None,
-    local_runtime_only: bool = False,
     request_context: Any | None = None,
 ):
     """Async wrapper around the shared completion fallback flow."""
@@ -5503,7 +5071,6 @@ async def completion_with_fallback(
         request_id=request_id,
         runtime_path=runtime_path,
         profile=profile,
-        local_runtime_only=local_runtime_only,
         request_context=request_context,
     )
     try:
@@ -5585,7 +5152,7 @@ async def stream_completion_with_fallback(
     )
     candidates = []
     for index, profile_id in enumerate(profile_ids):
-        resolved_id = "local-ollama" if profile_id == "local" else profile_id
+        resolved_id = profile_id
         provider_profile = _provider_profile(resolved_id)
         if provider_profile is None:
             continue

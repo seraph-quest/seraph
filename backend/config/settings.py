@@ -86,10 +86,6 @@ class Settings(BaseSettings):
     fallback_models: str = ""  # comma-separated ordered fallback chain
     fallback_llm_api_key: str = ""
     fallback_llm_api_base: str = ""
-    local_model: str = ""
-    local_llm_api_key: str = ""
-    local_llm_api_base: str = ""
-    local_runtime_paths: str = ""  # comma-separated runtime paths that should prefer local profile
     runtime_profile_preferences: str = ""  # semicolon-separated runtime_path=profile_a|profile_b entries
     runtime_model_overrides: str = ""  # comma-separated runtime_path=model or runtime_path=profile:model entries
     runtime_fallback_overrides: str = ""  # semicolon-separated runtime_path=model_a|model_b entries
@@ -165,10 +161,6 @@ class Settings(BaseSettings):
     context_window_token_budget: int = 12000  # max tokens for conversation history
     context_window_keep_first: int = 2        # always keep first N messages
     context_window_keep_recent: int = 20      # always keep last N messages
-    local_runtime_context_window_tokens: int = 32768  # configured ctx-size for local Gemma-compatible backends
-    local_runtime_prompt_safety_ratio: float = 0.9    # keep prompt+output below ctx to leave tokenizer/server margin
-    local_runtime_tool_reserve_tokens: int = 14000    # reserve for smolagents tool schemas and step traces
-    local_runtime_min_section_tokens: int = 256       # minimum retained text budget per compacted section
 
     # Phase 2 — Capable Executor
     sandbox_url: str = "http://sandbox:8060"
@@ -245,15 +237,6 @@ class Settings(BaseSettings):
     screen_derived_llm_require_profile_proof: bool = True
     screen_analysis_provider: str = ""  # openrouter enables governed semantic screenshot analysis
     screen_analysis_model: str = ""
-    seraph_vlm_mode: str = ""  # gpu-server, mac-wrapper, or empty for legacy local VLM config
-    seraph_vlm_base_url: str = ""  # wrapper base URL, e.g. http://192.168.1.26:8001
-    seraph_vlm_backend_url: str = ""  # model backend behind the wrapper, e.g. http://192.168.1.26:8000/v1
-    seraph_vlm_api_key: str = ""
-    seraph_vlm_feeder_window: int = 2  # active + queued jobs Seraph may keep in the one-GPU wrapper
-    local_vlm_base_url: str = ""
-    local_vlm_model: str = ""
-    local_vlm_api_key: str = ""
-    local_vlm_timeout_seconds: int = 120
     report_archive_dir: str = ""
     end_of_day_report_enabled: bool = True
     end_of_day_report_hour: int = 21
@@ -289,6 +272,30 @@ class Settings(BaseSettings):
         env_nested_delimiter="__",
         extra="ignore",
     )
+
+
+# ADR-040: the env-driven local model path is retired. These names are
+# ignored (they create no route); a value left in the environment or the
+# dotenv file is reported by name at startup, never by value.
+RETIRED_LOCAL_MODEL_ENV_NAMES: tuple[str, ...] = (
+    "LOCAL_MODEL",
+    "LOCAL_LLM_API_KEY",
+    "LOCAL_LLM_API_BASE",
+    "LOCAL_RUNTIME_PATHS",
+    "LOCAL_RUNTIME_CONTEXT_WINDOW_TOKENS",
+    "LOCAL_RUNTIME_PROMPT_SAFETY_RATIO",
+    "LOCAL_RUNTIME_TOOL_RESERVE_TOKENS",
+    "LOCAL_RUNTIME_MIN_SECTION_TOKENS",
+    "SERAPH_VLM_MODE",
+    "SERAPH_VLM_BASE_URL",
+    "SERAPH_VLM_BACKEND_URL",
+    "SERAPH_VLM_API_KEY",
+    "SERAPH_VLM_FEEDER_WINDOW",
+    "LOCAL_VLM_BASE_URL",
+    "LOCAL_VLM_MODEL",
+    "LOCAL_VLM_API_KEY",
+    "LOCAL_VLM_TIMEOUT_SECONDS",
+)
 
 
 settings = Settings()

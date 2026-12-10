@@ -8112,37 +8112,46 @@ list and its readers; it was not checked in a live managed cockpit.
 | Calendar | `GET /api/calendar/connections` | One per saved calendar that isn't disconnected, else one "Not connected." |
 | Gmail | `GET /api/capabilities/mail/connections` | One per saved Gmail account that isn't disconnected, else one "Not connected." |
 | GitHub | `GET /api/capabilities/github/connection` | One, named by its repository; "Not set up." when nothing is chosen or allowed |
-| Forgejo | `GET /api/capabilities/forgejo/connection` | One, named by its login; "Not set up." when off or disconnected |
+| Forgejo | `GET /api/capabilities/forgejo/connection` | One, named by its login; "Not set up." when off, and the card's "disconnected" line when revoked |
 | Moltbook | `GET /api/capabilities/moltbook/connection` | One, named by its account; "Not set up." when off |
 | Connectors | `GET /api/connectors` | One per SDK connector listed; none when none is listed |
-| Desktop app | the `daemon` block of `GET /api/observer/continuity`, which Connections already reads | One |
+| Desktop app | the `daemon` block of `GET /api/observer/continuity`, which Connections already reads | One; after a failed refresh it says **Couldn't check** with the last state seen, never that state as current |
 
 - **Same words as Settings.** The status lines come from
   `frontend/src/lib/accountStatus.ts`, which the Accounts cards use too, and
-  from the connector card's own `cardView`; the list keeps no account list of
-  its own. The readers are in `frontend/src/lib/connectionsOverview.ts`; each
-  checks its payload as the card does (Calendar and Gmail with the cards'
-  own validators), and a payload it can't read counts as a failed check.
+  from the connector card's own `cardView`. The list reads the same sources
+  as Settings → Accounts; a test checks that every Accounts card has a source
+  here and every row opens an Accounts card that exists. The readers are in
+  `frontend/src/lib/connectionsOverview.ts`; each checks its payload as the
+  card does (Calendar and Gmail with the cards' own validators), and a payload
+  it can't read counts as a failed check. When Telegram reports a problem, the
+  line says so beside the raised pill.
 - **Order.** What needs attention first, then anything that couldn't be
   checked, then what is connected, then what isn't; Accounts order within
   each.
-- **States.** "Checking your connections…" until every source has answered.
-  A source that fails shows a **Couldn't check** row and the others still
-  show; when none answers, one line says so with **Try again**. When nothing
-  is connected, an empty state whose one action is **Open Settings →
-  Accounts**.
+- **States.** Each source's row says **Checking** until that source answers,
+  then fills in at once; a slow source holds only its own row. A source that
+  fails shows a **Couldn't check** row and the others still show; when none
+  answers, one line says so with **Try again** (the desktop row still shows).
+  Once every row has answered and nothing is connected, an empty state whose
+  one action is **Open Settings → Accounts**; it never appears while a row is
+  still checking.
 - **Reading.** Each source is read once when Connections opens and again on
   **Refresh** (which also re-reads the desktop app's continuity); there is no
-  polling or timer. Leaving the section, or a newer read, aborts the reads in
-  flight, and their response bodies are left unread.
+  polling, timer or time limit. **Refresh** is never disabled: it aborts the
+  reads in flight, leaves their response bodies unread and ignores their late
+  answers. Leaving the section aborts them the same way. The list is shown
+  only to a signed-in operator, so a signed-out cockpit makes none of these
+  reads.
 - **Accessibility.** The rows are a list named **Connections**; the pill's
   word is text; each action's name keeps "Open in Settings" and adds the
   service and account, such as "Open in Settings: Gmail, x@example.com".
 - **Below the list.** **Permissions: what Seraph is allowed to do** (the
   grants panel), **Seraph's presence** (the presence animation),
   **Desktop app and Telegram capture** (the desktop shell, its continuity
-  details and the Telegram capture form) and **Selected item** (the
-  inspector) are closed folds that mount their content when first opened.
+  details and the Telegram capture form) and **Details of what you selected**
+  (the **Selected item** inspector) are closed folds that mount their content
+  when first opened. Selecting a new item while in Connections opens its fold.
   Their contents and loaders are unchanged. The floating Windows workspace
   (More → Workspace windows) shows these panes as windows, as before.
 

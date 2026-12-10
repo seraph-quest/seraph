@@ -3789,6 +3789,10 @@ describe("CockpitView", () => {
             primary_surface: "presence",
             actionable_thread_count: 1,
             pending_notification_count: 0,
+            queued_insight_count: 1,
+            degraded_route_count: 0,
+            degraded_source_adapter_count: 0,
+            attention_family_count: 0,
           },
         }));
       }
@@ -3824,7 +3828,8 @@ describe("CockpitView", () => {
 
     // A draft lands in the other thread's composer, which keeps focus. Open thread
     // removes its own button once the thread is active, so focus stays on triage.
-    await waitFor(() => expect(useChatStore.getState().sessionId).toBe("session-2"));
+    await act(async () => {});
+    expect(useChatStore.getState().sessionId).toBe("session-2");
     const focused = focusTarget === "composer"
       ? await screen.findByDisplayValue("Continue Atlas queued item")
       : triage;

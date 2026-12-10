@@ -5912,8 +5912,18 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       const region = target?.closest<HTMLElement>("[data-workflow-runs-region]") ?? null;
       lastWorkflowRegionFocusRef.current = target && region ? { element: target, region } : null;
     };
+    // A press outside these areas is the operator moving on, even when it focuses
+    // nothing, so a later removal must not pull focus back.
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest("[data-workflow-runs-region]")) lastWorkflowRegionFocusRef.current = null;
+    };
     document.addEventListener("focusin", onFocusIn);
-    return () => document.removeEventListener("focusin", onFocusIn);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
   }, []);
   const restoreWorkflowRegionFocus = useCallback(() => {
     const last = lastWorkflowRegionFocusRef.current;

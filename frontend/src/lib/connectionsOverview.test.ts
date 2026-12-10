@@ -24,11 +24,15 @@ const mailConnection = (id: string, label: string, state: string) => ({
 });
 const GITHUB = { id: "preview", repository: "example/preview", revision: 1, mode: "active", credential_configured: true,
   active_job_id: null, consent: { state: "active", actions: ["github_issue_write"], root_bound: true } };
-const GITHUB_EMPTY = { id: null, repository: null, revision: 0, mode: "inactive", credential_configured: false,
-  active_job_id: null, consent: { state: "missing", actions: [], root_bound: false } };
-const FORGEJO_OFF = { configured: false, connection_id: null, revision: 0, state: "unconfigured", provider_user_id: null,
+// With nothing saved, the backend's own values: github_followthrough._connection_payload with
+// github_consent.projection, forgejo_controls.connection_view and moltbook_controls.connection_view.
+const GITHUB_EMPTY = { id: null, repository: null, revision: 0, mode: "disabled", credential_configured: false,
+  active_job_id: null, active_fence: null,
+  consent: { state: "needs_consent", actions: [], root_bound: false, credential_is_consent: false } };
+const FORGEJO_OFF = { configured: false, connection_id: null, revision: 0, state: "configured", provider_user_id: null,
   provider_login: "", read_consent_revision: 0, read_consent_active: false, available: false, no_learning: true };
-const MOLTBOOK_OFF = { configured: false, mode: "off", credential_is_consent: false, no_learning: true };
+const MOLTBOOK_OFF = { configured: false, mode: "disabled", credential_is_consent: false,
+  remote_refresh: "explicit_finite_inspect_required", no_learning: true };
 
 function source(id: string): ConnectionSource {
   const found = CONNECTION_SOURCES.find((entry) => entry.id === id);
@@ -58,6 +62,9 @@ describe("connection status readers", () => {
     const ready = { ...TELEGRAM, live_transport: true, consent: { telegram_transit: { state: "active", expires_at: null } } };
     expect(source("telegram").rows(ready)[0]).toMatchObject({ status: "connected", line: "Paired. Seraph may send you notices." });
     expect(source("telegram").rows({ ...TELEGRAM, pairing_state: "unpaired" })[0]).toMatchObject({ status: "not_connected", line: "Not paired." });
+    // A reported problem raises the pill, and the line says so.
+    expect(source("telegram").rows({ ...ready, last_error: "poll_failed" })[0])
+      .toMatchObject({ status: "needs_attention", line: "Paired. Seraph may send you notices. Telegram reported a problem." });
     expect(() => source("telegram").rows({})).toThrow();
   });
 
@@ -100,6 +107,8 @@ describe("connection status readers", () => {
     expect(source("forgejo").rows(FORGEJO_OFF)).toMatchObject([{ id: "forgejo", status: "not_connected", line: "Not set up." }]);
     expect(source("forgejo").rows({ ...FORGEJO_OFF, configured: true, state: "active", provider_login: "nat", read_consent_active: true, available: true }))
       .toMatchObject([{ name: "nat", status: "connected", line: "Connected as nat." }]);
+    expect(source("forgejo").rows({ ...FORGEJO_OFF, configured: true, state: "revoked", provider_login: "nat" }))
+      .toMatchObject([{ status: "not_connected", line: "Forgejo was disconnected. Set it up again to use it." }]);
     expect(source("moltbook").rows(MOLTBOOK_OFF)).toMatchObject([{ id: "moltbook", status: "not_connected", line: "Not set up." }]);
     expect(source("moltbook").rows({ ...MOLTBOOK_OFF, configured: true, mode: "pending_claim", account_name: "seraph-bot" }))
       .toMatchObject([{ name: "seraph-bot", status: "needs_attention", line: "Set up as seraph-bot, but the account isn't claimed yet." }]);
@@ -124,7 +133,9 @@ describe("connection status readers", () => {
     expect(desktopRow({ status: { connected: true }, failed: false })).toMatchObject({ id: "desktop", status: "connected", line: "Desktop link is live.", section: "native" });
     expect(desktopRow({ status: null, failed: false })).toMatchObject({ status: "checking" });
     expect(desktopRow({ status: null, failed: true })).toMatchObject({ status: "unavailable" });
-    expect(desktopRow({ status: { connected: false }, failed: true }).line).toContain("last state it saw");
+    // A failed refresh never shows the last state as current.
+    expect(desktopRow({ status: { connected: true }, failed: true }))
+      .toMatchObject({ status: "unavailable", line: "Seraph can't refresh this right now. Last seen: Desktop link is live." });
   });
 
   it("sorts what needs you first, then what is connected, keeping source order", () => {

@@ -96,7 +96,9 @@ const telegram: ConnectionSource = {
     const status = normalizeTelegramStatus(payload) ?? invalid("Telegram");
     const line = telegramStatusLine(status);
     if (line.kind === "not-paired") return [notConnected(this, "Not paired.")];
-    return [{ id: this.id, name: this.kind, kind: this.kind, status: statusFromTone(line.tone), line: line.status, section: this.section }];
+    // A reported problem raises the tone; the line says why, so the pill never sits beside an all-good sentence.
+    const words = line.detail ? `${line.status} Telegram reported a problem.` : line.status;
+    return [{ id: this.id, name: this.kind, kind: this.kind, status: statusFromTone(line.tone), line: words, section: this.section }];
   },
 };
 
@@ -175,8 +177,10 @@ const forgejo: ConnectionSource = {
       read_consent_active: value.read_consent_active as boolean,
       available: value.available as boolean,
     };
-    if (!connection.configured || connection.state === "revoked") return [notConnected(this, "Not set up.")];
+    if (!connection.configured) return [notConnected(this, "Not set up.")];
     const line = forgejoStatusLine(connection);
+    // Revoked reads as the card does: disconnected, set it up again.
+    if (connection.state === "revoked") return [notConnected(this, line.status)];
     return [{ id: this.id, name: connection.provider_login || this.kind, kind: this.kind, status: statusFromTone(line.tone), line: line.status, section: this.section }];
   },
 };
@@ -237,6 +241,11 @@ const connectors: ConnectionSource = {
 /** Every source, in the order Settings → Accounts lists their cards. */
 export const CONNECTION_SOURCES: readonly ConnectionSource[] = [telegram, calendar, mail, github, forgejo, moltbook, connectors];
 
+/** The row a source shows while its read has not answered. */
+export function checkingRow(source: ConnectionSource): ConnectionRow {
+  return { id: source.id, name: source.kind, kind: source.kind, status: "checking", line: "Checking…", section: source.section };
+}
+
 /** The row a source shows when its read failed. */
 export function unavailableRow(source: ConnectionSource): ConnectionRow {
   return {
@@ -258,6 +267,9 @@ export async function readConnectionSource(source: ConnectionSource, signal: Abo
   return source.rows(payload);
 }
 
+/** The Accounts card the desktop row opens; its state comes from continuity, not from a source here. */
+export const DESKTOP_SECTION = "native" satisfies SettingsSectionId;
+
 /** The desktop app, from the continuity read the cockpit already makes for Connections. */
 export interface DesktopConnectionInput {
   /** The daemon block of the last confirmed continuity read, or null when none was confirmed. */
@@ -267,14 +279,14 @@ export interface DesktopConnectionInput {
 }
 
 export function desktopRow(input: DesktopConnectionInput): ConnectionRow {
-  const base = { id: "desktop", name: "Desktop app", kind: "This computer", section: "native" as const };
+  const base = { id: "desktop", name: "Desktop app", kind: "This computer", section: DESKTOP_SECTION };
   if (input.status) {
     const line = desktopAppStatusLine(input.status);
-    return {
-      ...base,
-      status: statusFromTone(line.tone),
-      line: input.failed ? `${line.status} Seraph can't refresh this right now; this is the last state it saw.` : line.status,
-    };
+    // A failed refresh never shows the last state as current.
+    if (input.failed) {
+      return { ...base, status: "unavailable", line: `Seraph can't refresh this right now. Last seen: ${line.status}` };
+    }
+    return { ...base, status: statusFromTone(line.tone), line: line.status };
   }
   if (input.failed) return { ...base, status: "unavailable", line: "Seraph couldn't check the desktop app. Try Refresh." };
   return { ...base, status: "checking", line: "Checking the desktop app…" };

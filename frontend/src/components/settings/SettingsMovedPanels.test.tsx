@@ -785,7 +785,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     // The plain first line (#1280 PR 3); the counters moved under Details.
     expect(await screen.findByTestId("screenshot-folder-status")).toHaveTextContent(/^On\. 15 images, \d+ waiting for analysis\.$/);
     expect(screen.getByTestId("screenshot-folder-details")).not.toHaveAttribute("open");
-    expect(screen.getByText("Screenshot Folder")).toBeInTheDocument();
+    expect(screen.getByText("Screenshot folder")).toBeInTheDocument();
     expect(screen.getByText("scans a local screenshot folder; reports stay in Seraph")).toBeInTheDocument();
     expect(screen.getByText("Local screenshot images")).toBeInTheDocument();
     expect(screen.getByText("every 5m · up to 100 images")).toBeInTheDocument();
@@ -1315,7 +1315,9 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(await screen.findByDisplayValue("openrouter")).toBeInTheDocument();
     expect(screen.queryByDisplayValue("on_switch")).not.toBeInTheDocument();
     expect(screen.queryByText("Artifact storage settings unavailable.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Only the screen-analysis fallback answered: the card says the folder details are missing, not that nothing could be read.
+    expect(screen.getByText("Seraph can't read the folder details right now.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the screenshot folder settings.")).not.toBeInTheDocument();
     // Fallback metadata carries no capture_store: the row is omitted, not invented.
     expect(screen.queryByText("Stored captures")).not.toBeInTheDocument();
   });
@@ -1350,7 +1352,9 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
       await screen.findByText("Folder metadata is unavailable; analysis controls are live."),
     ).toBeInTheDocument();
     expect(screen.queryByText("Folder metadata loading; analysis controls are live.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Only the screen-analysis fallback answered: the card says the folder details are missing, not that nothing could be read.
+    expect(screen.getByText("Seraph can't read the folder details right now.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the screenshot folder settings.")).not.toBeInTheDocument();
   });
 
   it("aborts hung artifact metadata and keeps analysis controls visible", async () => {
@@ -1391,7 +1395,9 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.getByDisplayValue("openrouter")).toBeInTheDocument();
     expect(artifactSignal?.aborted).toBe(true);
     expect(screen.queryByText("Artifact storage settings unavailable.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Only the screen-analysis fallback answered: the card says the folder details are missing, not that nothing could be read.
+    expect(screen.getByText("Seraph can't read the folder details right now.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the screenshot folder settings.")).not.toBeInTheDocument();
   }, 7_000);
 
   it("does not present fallback screenshot folder metadata as editable truth", async () => {
@@ -1400,7 +1406,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     render(<ArtifactStorageScope>{(storage) => <ScreenshotFolderPanel storage={storage} />}</ArtifactStorageScope>);
 
     expect(await screen.findByText("Seraph analysis", undefined, { timeout: 1_000 })).toBeInTheDocument();
-    expect(screen.getByLabelText("Screenshot folder")).toBeDisabled();
+    expect(screen.getByRole("textbox", { name: "Screenshot folder" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Scan folder" })).toBeDisabled();
     expect(screen.queryByText("Seraph workspace artifacts/screenshot-folder")).not.toBeInTheDocument();
@@ -1408,6 +1414,8 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(
       await screen.findByText("Settings metadata is unavailable; folder controls are disabled."),
     ).toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Nothing ever answered: the card says so in red and offers Try again.
+    expect(screen.getByText("Seraph can't read the screenshot folder settings.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again for Screenshot folder" })).toBeInTheDocument();
   });
 });

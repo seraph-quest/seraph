@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { AccountCard, cardButton, markLastSeen, markMaybeStale, useCardDetails, type CardState } from "./settingsLayout";
 
 export interface BackgroundInferenceJob {
   job_id: string;
@@ -67,6 +68,56 @@ function callsLabel(value: number | null): string {
   return "~" + (Number.isInteger(value) ? value : value.toFixed(1)) + "/day";
 }
 
+/** DOM ids under Details that the card's button can land on. */
+export const BACKGROUND_JOBS_CONFIRM_ID = "background-jobs-confirm-replace";
+export const backgroundJobReasonId = (jobId: string) => `background-job-reason-${jobId}`;
+
+type BackgroundJobsCard = CardState<"checking" | "unreadable" | "scheduler-off" | "choices-unreadable" | "none" | "blocked" | "on" | "off">;
+
+const jobs = (count: number) => `${count} job${count === 1 ? "" : "s"}`;
+
+/**
+ * The Background jobs card (#1280 design §3), from the same read the rows use.
+ * `loadFailed` says the latest read failed; `saveFailed` that the latest
+ * switch did not go through.
+ */
+export function backgroundJobsCard(status: BackgroundInferenceStatus | null, loadFailed: boolean, saveFailed = false): BackgroundJobsCard {
+  if (!status) {
+    return loadFailed
+      ? { kind: "unreadable", status: "Seraph can't read the background jobs.", tone: "bad", action: "Try again", retry: true }
+      : { kind: "checking", status: "Checking background jobs…", tone: "off" };
+  }
+  const card = jobsCard(status);
+  if (loadFailed) return markLastSeen(card);
+  return saveFailed ? markMaybeStale(card) : card;
+}
+
+function jobsCard(status: BackgroundInferenceStatus): BackgroundJobsCard {
+  if (status.error_code) {
+    return {
+      kind: "choices-unreadable", status: "Your saved choices can't be read, so every job is paused.", tone: "warn",
+      detail: "Set each job, then confirm under Details.", action: "Review", reveal: BACKGROUND_JOBS_CONFIRM_ID,
+    };
+  }
+  if (!status.scheduler_enabled) return { kind: "scheduler-off", status: "The scheduler is off, so no background job runs.", tone: "off" };
+  if (status.jobs.length === 0) return { kind: "none", status: "No background jobs.", tone: "off" };
+  const blocked = status.jobs.filter((job) => job.enabled && job.blocked && job.last_skip);
+  if (blocked.length > 0) {
+    return {
+      kind: "blocked", status: `${jobs(blocked.length)} ${blocked.length === 1 ? "is" : "are"} blocked.`, tone: "warn",
+      detail: "The reason is under Details.", action: "Review", reveal: backgroundJobReasonId(blocked[0].job_id),
+    };
+  }
+  const on = status.jobs.filter((job) => job.enabled).length;
+  const total = status.jobs.length;
+  if (on === 0) return { kind: "off", status: total === 1 ? "The job is off." : `All ${total} jobs are off.`, tone: "off" };
+  return {
+    kind: "on",
+    status: on === total ? (total === 1 ? "The job is on." : `All ${total} jobs are on.`) : `${on} of ${total} jobs are on.`,
+    tone: "good",
+  };
+}
+
 /**
  * Per-job switches for scheduled jobs that may call the governed text route.
  * Jobs default ON; a switched-off job makes no model call and reports a
@@ -74,6 +125,8 @@ function callsLabel(value: number | null): string {
  */
 export function BackgroundInferencePanel() {
   const mounted = useRef(true);
+  const details = useCardDetails();
+  const [saveFailed, setSaveFailed] = useState(false);
   const [status, setStatus] = useState<BackgroundInferenceStatus | null>(null);
   const [stale, setStale] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
@@ -110,6 +163,7 @@ export function BackgroundInferencePanel() {
     if (saving) return;
     setSaving(savingKey);
     setError(null);
+    setSaveFailed(false);
     try {
       const response = await apiFetch(API_URL + ENDPOINT, {
         method: "PUT", headers: { "Content-Type": "application/json" },
@@ -126,7 +180,10 @@ export function BackgroundInferencePanel() {
       setRepairDraft({});
       setRepairConfirmed(false);
     } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : "Toggle was not saved.");
+      if (mounted.current) {
+        setError(failure instanceof Error ? failure.message : "Toggle was not saved.");
+        setSaveFailed(true);
+      }
     } finally {
       if (mounted.current) setSaving(null);
     }
@@ -153,19 +210,11 @@ export function BackgroundInferencePanel() {
   const enabledCalls = status?.jobs.filter((job) => job.enabled).reduce((total, job) => total + (job.approx_calls_per_day ?? 0), 0) ?? 0;
   const eventDriven = status?.jobs.some((job) => job.enabled && job.approx_calls_per_day === null) ?? false;
 
-  return (
-    <div className="mt-2 border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="background-inference-panel">
-      <div className="flex items-center justify-between gap-2 mb-1">
-        <div className="text-[10px] text-retro-text">Background inference</div>
-        <div className="text-retro-text/60">{status ? `up to ~${Math.round(enabledCalls)} scheduled calls/day enabled${eventDriven ? " plus per-item jobs" : ""}` : "loading"}{stale ? " · stale retained" : ""}</div>
-      </div>
-      <div className="mb-1 text-retro-text/50">
-        Scheduled jobs that may call the OpenRouter text route once it is ready. Each call is billed.
-        A switched-off job makes no model call and shows "skipped: disabled by operator". Estimates are upper bounds from the configured cadence.
-      </div>
-      {status && !status.scheduler_enabled && <div className="mb-1 text-retro-text/60">Scheduler is off for this deployment; no background job runs.</div>}
-      {status?.error_code && <div role="status" className="mb-1 text-yellow-400">{status.error_code.replace(/_/g, " ")} · every scheduled model call is paused. Your earlier choices are unknown: set every job below, then confirm replacing the stored toggles.</div>}
-      {status?.jobs.map((job) => (
+  const card = backgroundJobsCard(status, loadError !== null, saveFailed);
+  // On top: one row per job with its switch. Everything else is under Details.
+  const body = status && status.jobs.length > 0 ? (
+    <div className="flex flex-col px-1 text-[9px]">
+      {status.jobs.map((job) => (
         <label key={job.job_id} className="flex flex-wrap items-center gap-1 py-0.5 text-retro-text/70">
           <input
             type="checkbox"
@@ -175,19 +224,41 @@ export function BackgroundInferencePanel() {
             onChange={(event) => toggle(job, event.target.checked)}
           />
           <span className="text-retro-text">{job.label}</span>
+        </label>
+      ))}
+    </div>
+  ) : null;
+
+  return (
+    <AccountCard label="Background jobs" status={card.status} tone={card.tone} detail={card.detail}
+      action={cardButton(card, details, () => void load())} details={details} body={body}>
+    <div className="border border-retro-text/10 px-2 py-2 text-[9px]" data-testid="background-inference-panel">
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <div className="text-[10px] text-retro-text">Background inference</div>
+        <div className="text-retro-text/60">{status ? `up to ~${Math.round(enabledCalls)} scheduled calls/day enabled${eventDriven ? " plus per-item jobs" : ""}` : "loading"}{stale ? " · stale retained" : ""}</div>
+      </div>
+      <div className="mb-1 text-retro-text/50">
+        Scheduled jobs that may call the OpenRouter text route once it is ready. Each call is billed.
+        A switched-off job makes no model call and shows "skipped: disabled by operator". Estimates are upper bounds from the configured cadence.
+      </div>
+      {status && !status.scheduler_enabled && <div className="mb-1 text-retro-text/60">Scheduler is off for this deployment; no background job runs.</div>}
+      {status?.error_code && <div role="status" className="mb-1 text-yellow-400">{status.error_code.replace(/_/g, " ")} · every scheduled model call is paused. Your earlier choices are unknown: set every job above, then confirm replacing the stored toggles.</div>}
+      {status?.jobs.map((job) => (
+        <div key={job.job_id} className="flex flex-wrap items-center gap-1 py-0.5 text-retro-text/70">
+          <span className="text-retro-text">{`${job.label}: details`}</span>
           <span className="text-retro-text/50">{callsLabel(job.approx_calls_per_day)} · {job.estimate_basis}</span>
           {!unreadable && !job.enabled && <span className="text-yellow-400">{job.last_skip && job.last_skip.status === "skipped" ? `skipped: ${job.last_skip.reason.replace(/_/g, " ")} · ${job.last_skip.at}` : "off: skipped: disabled by operator"}</span>}
           {!unreadable && job.enabled && job.blocked && job.last_skip && (
-            <span role="status" className="text-yellow-400">
+            <span role="status" id={backgroundJobReasonId(job.job_id)} tabIndex={-1} className="text-yellow-400">
               {`blocked: ${job.last_skip.reason.replace(/_/g, " ")} · ${job.last_skip.at}`}{job.last_skip.recovery ? ` · fix: ${job.last_skip.recovery}` : ""}
             </span>
           )}
-        </label>
+        </div>
       ))}
       {unreadable && status && (
         <div className="mt-1 flex flex-wrap items-center gap-2 border border-yellow-400/30 px-1 py-1">
           <label className="flex items-center gap-1 text-retro-text/70">
-            <input type="checkbox" aria-label="Confirm replacing unreadable background toggles" checked={repairConfirmed} onChange={(event) => setRepairConfirmed(event.target.checked)} />
+            <input type="checkbox" id={BACKGROUND_JOBS_CONFIRM_ID} aria-label="Confirm replacing unreadable background toggles" checked={repairConfirmed} onChange={(event) => setRepairConfirmed(event.target.checked)} />
             Replace the unreadable toggles with exactly the {status.jobs.filter(repairChoice).length} job(s) checked above
           </label>
           <button type="button" disabled={!repairConfirmed || saving !== null} onClick={replaceUnreadable} className="border border-retro-text/20 px-2 py-0.5 text-retro-text/70 disabled:opacity-40">
@@ -207,5 +278,6 @@ export function BackgroundInferencePanel() {
       )}
       {error && <div role="alert" className="mt-1 text-red-400">{error}</div>}
     </div>
+    </AccountCard>
   );
 }

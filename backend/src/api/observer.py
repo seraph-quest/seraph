@@ -1334,7 +1334,7 @@ def _classify_daemon_status(
             "state": "disabled",
             "last_error": "Native daemon is configured off for this environment.",
             "last_error_kind": "configured_off",
-            "status_reason": "Native desktop presence is disabled by DAEMON_ENABLED=false.",
+            "status_reason": "The desktop link is turned off (DAEMON_ENABLED=false).",
             "recovery_hint": _DAEMON_DISABLED_HINT,
         }
 

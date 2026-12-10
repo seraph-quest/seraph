@@ -1509,7 +1509,8 @@ three scans:
 Non-flag environment reads (credentials, paths, platform and server-process
 variables, a test canary) are listed in `inventory.ENV_READS`. Reads whose name
 is computed at runtime are listed in `DYNAMIC_ENV_READS`. The string selectors
-`SCREEN_ANALYSIS_PROVIDER` and `SERAPH_VLM_MODE` are hand-kept and review-only.
+(`SCREEN_ANALYSIS_PROVIDER`, `SERAPH_HOST_MODE`, `SERAPH_MANAGEMENT_ONLY`) are
+hand-kept and review-only; the retired `SERAPH_VLM_MODE` is no longer one (ADR-040).
 Each flag is a `row`, a `security_switch`, `removed` or `not_composition`, and
 `tests/test_composition_env_flags_1206.py` fails on an unclassified or stale
 name. The security switches stay startup-validated environment settings:
@@ -1517,7 +1518,7 @@ name. The security switches stay startup-validated environment settings:
   `OPERATOR_AUTH_ALLOW_UNAUTHENTICATED_TESTS`, `OPERATOR_AUTH_COOKIE_SECURE`;
 - pinned inference (ADR-036 §3): the `OPENROUTER_*` routing booleans,
   `NEAR_TEE_CATALOG_REFRESH_ENABLED`, `LLM_LOG_ENABLED`,
-  `SCREEN_ANALYSIS_PROVIDER`, `SERAPH_VLM_MODE`;
+  `SCREEN_ANALYSIS_PROVIDER`;
 - consent and privacy: `SCREEN_DERIVED_LLM_ALLOW_REMOTE`,
   `SCREEN_DERIVED_LLM_REQUIRE_PROFILE_PROOF`, `END_OF_DAY_REPORT_LLM_ENABLED`,
   `LLM_LOG_CONTENT`, the observer's direct reads `SERAPH_SCREEN_ANALYSIS_PROVIDER`
@@ -3951,7 +3952,7 @@ and independent full-journey review determine availability. The generation
 subsection of [ADR-031](./decisions/031-bounded-general-documents.md#explicit-operator-authored-generation)
 owns this contract separately from literal source extraction.
 
-In Work → Describe a task, select **Build a local editable document and PDF**.
+In Work → **New task** → **Describe a task**, select **Build a local editable document and PDF**.
 The editor authors report, brief or workbook fields and
 validates their finite specification. Optional citations choose exact adopted
 source leaves; private discovery and selection reuse the original evidence.
@@ -4078,9 +4079,11 @@ adapter/profile must report its actual proof and availability. Ordinary
 text, vision, and embedding inference is admitted through the governed
 OpenRouter profile. A missing key, empty upstream allow-list, missing cloud
 consent, or unverified capability blocks the request and is
-reported as configuration-required or degraded. Local model servers and the
-VLM wrapper are retained only for historical diagnostics; they are not active
-runtime prerequisites.
+reported as configuration-required or degraded. The env-driven local model
+path and the VLM wrapper are retired (ADR-040): their `LOCAL_*`,
+`SERAPH_VLM_*` and `LOCAL_VLM_*` variables are ignored, and startup logs a
+notice naming any that is still set. "Your own server" in Settings → Model is
+the only path to an operator-run model.
 
 The keyless implementation and health paths do not call OpenRouter or any local
 GPU/VLM service. Deterministic tests, intercepted transport tests, static
@@ -4290,7 +4293,7 @@ was removed and every control saves through the same endpoint as before:
 | Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder card's closed **Details**) | Automation → Screenshot folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
-| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs, local runtime | Diagnostics → Model routes | `model-routes` |
+| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs | Diagnostics → Model routes | `model-routes` |
 | NEAR TEE text, vision and embedding slot editors, catalog receipts, re-index | Diagnostics → NEAR slots | `near-slots` |
 | OpenRouter setup (retired) | Diagnostics → Retired OpenRouter | `openrouter` |
 | NEAR text (legacy) | Diagnostics → NEAR text (legacy) | `near-text` |
@@ -4976,8 +4979,8 @@ archive; if another program has the database in use so that this cannot finish,
 the backup is refused. Archives enforce both
 per-member and cumulative uncompressed payload bounds. Public lifecycle
 helpers require the production maintenance-fence context. No archive holds the
-memory vector index, the copies kept for rolling back an extension update, or
-the local runtime profile receipts; a restore leaves those directories empty.
+memory vector index or the copies kept for rolling back an extension update;
+a restore leaves those directories empty.
 Memories themselves are in the database: recall is lexical until you start a
 re-index (Diagnostics, NEAR slots). Any other stored derived file blocks promotion. A
 rollback brings the previous generation back with its index. Staged operator sessions and durable workflow
@@ -5104,8 +5107,9 @@ runtime receipt and may report inference `configuration_required` while the
 local core remains healthy. The preflight's inference receipt names NEAR TEE
 (ADR-035, #1398): the NEAR key and slot models are Settings, so it reports them
 as `settings_owned` and fails the static configuration only on an extra route
-(a fallback, a local model or VLM endpoint, or a loosened retired-OpenRouter
-pin). A live provider or host receipt requires a separate
+(a fallback or a loosened retired-OpenRouter pin). A leftover retired
+local-model variable (ADR-040) creates no route: it is listed by name under
+`ignored_retired_env` and never fails the check. A live provider or host receipt requires a separate
 operator-approved probe and is outside this offline launch check.
 
 The managed health command is a read-only, keyless release-gate collector. It
@@ -5432,7 +5436,7 @@ provider usefulness remains externally unverified.
 
 `/api/runtime/status` and `/api/settings/artifact-storage` are the active
 operator receipts. They expose the effective OpenRouter route, consent,
-allow-list, budget, admission state, and disabled local-runtime reason. A
+allow-list, budget and admission state. A
 configured key or model is not evidence that a live provider route is healthy.
 
 Cockpit reads do not queue behind another SQLite writer (#702). Every
@@ -5541,7 +5545,9 @@ authority, route or consent returns the current blocked reason rather
 than silently selecting a fallback.
 
 `GET /api/work-board/general-tasks/tools` reports descriptors, their digest and
-excluded tools with reasons. `GET /api/work-board/tasks/{id}/plan` reads the
+excluded tools with reasons. `GET /api/work-board/task-types` lists the kinds of
+task Work's **New task** menu offers; see
+[Work: one New task menu](#work-one-new-task-menu-1368). `GET /api/work-board/tasks/{id}/plan` reads the
 owner's plan and acceptance state. `POST /api/work-board/tasks/{id}/plan` edits
 the same unattempted Triage card using exact task and plan revisions; it stages
 a new immutable artifact and revokes the previous binding. The existing promote
@@ -6456,7 +6462,7 @@ acceptance tests is intercepted at the governed boundary; no live provider or
 paid-inference proof is claimed.
 
 The M4 capability adds a bounded repository-repair path to the existing Work Board
-execution boundary. In **Work → Repository repair**, an authenticated operator
+execution boundary. In **Work → New task → Fix code in a repository**, an authenticated operator
 selects an owned active Goal and current revision, then supplies the strict
 repository-relative source and focused-test input. The form rejects protected
 paths, unsafe references, out-of-scope tests, and unbounded values before the
@@ -7288,17 +7294,10 @@ operator controls. Their local deterministic and intercepted-transport checks
 do not require a provider key or network call; a live canary remains an
 operator-authorised optional check.
 
-The transport detail below documents the pre-#775 GPU topology for historical
-evidence and rollback diagnosis. It is not an active setup path:
-
-- `LOCAL_LLM_API_BASE=http://192.168.1.26:8000/v1` is the chosen direct GPU text
-  endpoint for Seraph text workloads;
-- `SERAPH_VLM_BASE_URL=http://192.168.1.26:8001` also exposes an optional
-  OpenAI-compatible text chat proxy under `/v1`;
-- that same wrapper performs screenshot vision through `/v1/analyze-file`.
-
-They share the model-fabric selection, trust, proof, and receipt vocabulary but
-remain separate transport adapters. `/api/settings/model-fabric` reports
+The pre-#775 GPU topology (a direct GPU text endpoint and a VLM wrapper,
+configured through `LOCAL_LLM_API_BASE` and `SERAPH_VLM_*`) is retired by
+ADR-040: those variables are ignored and create no route. The operator's own
+server, chosen per slot in Settings → Model, replaces it. `/api/settings/model-fabric` reports
 configured profiles and policies. The `model_fabric` field in
 `/api/runtime/status` reports
 selected and attempted routes, the last actual successful route, fallback,
@@ -8095,6 +8094,71 @@ connected** list is drawn by the kit; the panels folded under it have not moved.
 - **Removed.** The unused `PixelBorder` component and its `.pixel-border`
   style.
 
+### Work: one New task menu (#1368)
+
+Work opens on the task board. Its header has one **New task** button and
+**Refresh board**, instead of the eleven task buttons it had before. **New
+task** opens a menu of the kinds of task you can start; each shows a plain
+name and one line about what it does. Choosing one opens the same form its
+old button opened, with the same steps. This is **Partial**: backend and
+component tests cover it; it was not checked in a live managed cockpit.
+
+| Menu entry | Opens | Was the button |
+| --- | --- | --- |
+| Describe a task | the typed task form | Describe a task |
+| Prepare replies and meeting notes | the communications preparation form | Prepare communications |
+| Add a task by hand | the goal-linked task form | Create task |
+| Check public web pages | the public browser task form | Public browser task |
+| Research a question | the research form | Research dossier |
+| Tidy up JSON | the fixed JSON formatter | Isolated JSON formatter |
+| Run a tool you added | the reviewed authored package form | Reviewed authored package |
+| Compare two invoices | the private invoice comparison | Private invoice comparison |
+| Ask a private model | the NEAR text question | NEAR text question |
+| Prepare for a meeting | the calendar meeting preparation form | Calendar meeting prep |
+| Fix code in a repository | the repository repair form | Repository repair |
+
+- **Where the list comes from.** The menu reads
+  `GET /api/work-board/task-types` (operator session required, like the rest
+  of `/api/work-board`). The backend projects it read-only from the Work
+  Board's capability registry, `REGISTERED_CAPABILITIES` in
+  `backend/src/work_board/dispatcher.py`, in
+  `backend/src/work_board/task_types.py`: an entry is listed only while the
+  capability it creates is registered there as task input. **Run a tool you
+  added** uses the authored-package namespace, and **Add a task by hand**
+  needs no capability. The endpoint writes nothing, contacts no provider and
+  starts no work.
+- **Response.** `{"task_types": [{"id", "label", "description",
+  "capability_id", "available", "unavailable_reason"}]}`. `id` is a stable
+  code the cockpit keys its forms on (`describe`, `communications`,
+  `board-task`, `browser`, `research`, `json-format`, `authored-package`,
+  `document-compare`, `near-text`, `calendar-prep`, `repo-repair`);
+  `capability_id` is the registry's kind code, or `null` for the hand-written
+  task and the authored namespace.
+- **Can't start now.** An entry whose registration carries a block reason, or
+  that needs the typed task planner while it isn't running (**Describe a
+  task**, **Prepare replies and meeting notes**), is listed but cannot be
+  chosen, and its line says why in plain words. An id this cockpit has no form
+  for is shown the same way. Everything else each form checks (goals,
+  consent, connections, a configured model) is still checked by the form, as
+  before.
+- **Keyboard.** The button says it opens a menu and whether it is open.
+  Arrow Down or Up opens it on the first or last entry; the arrow keys, Home
+  and End move; Enter or Space chooses (Space on release, so the release
+  never lands on **New task**); Escape or a press outside closes it, and
+  Escape puts focus back on **New task**; Tab closes the menu and moves on
+  from **New task**. The menu is drawn over the page next to the button, so
+  the short Work panel never cuts it off: it opens toward the side of the
+  window with more room, upward when there is little room below, scrolls
+  inside itself when long, and follows the button when you scroll or resize. Choosing an entry also leaves
+  focus on **New task** while its form opens, and the hand-written task form
+  returns focus there when it closes.
+- **States.** The list is read when Work opens and again each time the menu
+  opens, so availability is current; a list already shown stays on screen
+  while it is read again, and stays if that read fails. Before the first list
+  arrives the menu says it is loading; if there is no list yet and the read
+  fails it says so with **Try again**; if the server offers none it says
+  that. These use the kit's `LoadState` and `EmptyState`.
+
 ### Connections: what's connected (#1368)
 
 The cockpit's **Connections** section opens on **What's connected**: one row
@@ -8301,7 +8365,7 @@ Constitution's [standing no-evals direction](./00-project-constitution.md#no-eva
 **Status:** Partial; availability requires the installed reviewed program
 revision and the declared host/profile proof. [ADR-013](./decisions/013-fixed-reviewed-local-tool-package.md)
 defines one optional fixed package, `seraph.tool.json-format` v1.0.0, exposed as
-`work.json-format.v1`. Work → **Isolated JSON formatter** shows its exact manifest,
+`work.json-format.v1`. Work → **New task** → **Tidy up JSON** shows its exact manifest,
 content digest, permissions and limits. Select a current Goal, review and
 approve that exact package, then create a JSON task. The existing dispatcher
 owns Ready/admission, priority and execution; there is no installer or registry.

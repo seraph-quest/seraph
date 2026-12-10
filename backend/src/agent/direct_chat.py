@@ -10,7 +10,6 @@ from typing import Any
 from config.settings import settings
 from src.llm_runtime import (
     completion_with_fallback_sync,
-    is_local_runtime_profile,
     resolve_runtime_profile,
     stream_completion_with_fallback,
 )
@@ -301,10 +300,6 @@ def _stream_chunk_delta(chunk: Any) -> str:
     return str(text or "")
 
 
-def _uses_local_gemma_profile(runtime_path: str) -> bool:
-    return is_local_runtime_profile(resolve_runtime_profile(runtime_path=runtime_path))
-
-
 def _uses_openrouter_profile(runtime_path: str) -> bool:
     """Return whether the bounded direct-chat path uses the active provider.
 
@@ -401,7 +396,6 @@ async def run_direct_local_chat(
         max_tokens=min(settings.model_max_tokens, 512),
         runtime_path=runtime_path,
         request_id=request_id,
-        local_runtime_only=False,
         request_context=_retired_safe_context(
             runtime_path,
             payload=messages,

@@ -143,18 +143,12 @@ def _sanitize_runtime_endpoints(value: object, *, key: str = "") -> object:
 def _runtime_provider_label(
     model: str | None = None,
     *,
-    profile: str | None = None,
     api_base: str | None = None,
 ) -> str:
-    normalized_profile = (profile or "").strip()
-    if normalized_profile.startswith("local-gemma-"):
-        return "local-gemma"
     model = (model or settings.default_model).strip()
     api_base = (api_base if api_base is not None else settings.llm_api_base).strip()
     if model.startswith("openrouter/") or "openrouter" in api_base:
         return "openrouter"
-    if normalized_profile == "local" or model.startswith("ollama/") or settings.local_model.strip().startswith("ollama/"):
-        return "local"
     if "127.0.0.1" in api_base or "localhost" in api_base:
         return "local"
     if api_base:
@@ -184,7 +178,7 @@ def _active_chat_runtime_status() -> dict[str, str]:
         model = profile.model.strip()
     api_base = _safe_runtime_endpoint(profile.api_base if profile is not None else settings.llm_api_base)
     return {
-        "provider": _runtime_provider_label(model, profile=active_profile, api_base=api_base),
+        "provider": _runtime_provider_label(model, api_base=api_base),
         "model": model,
         "model_label": _runtime_model_label(model),
         "api_base": api_base,
@@ -197,58 +191,6 @@ def _effective_runtime_route_status(runtime: dict[str, str], vlm_status: dict[st
     model = runtime.get("model", "")
     model_label = runtime.get("model_label", "")
     profile = runtime.get("active_profile", "")
-    if provider == "local-gemma":
-        mode = str(vlm_status.get("mode") or "not_configured")
-        text_api_base = _safe_runtime_endpoint(runtime.get("api_base", ""))
-        wrapper_base_url = _safe_runtime_endpoint(vlm_status.get("base_url", ""))
-        advertised_backend_url = _safe_runtime_endpoint(vlm_status.get("backend_url", ""))
-        wrapper_chat_api_base = (
-            wrapper_base_url
-            if wrapper_base_url.rstrip("/").endswith("/v1")
-            else f"{wrapper_base_url.rstrip('/')}/v1" if wrapper_base_url else ""
-        )
-        uses_wrapper_chat = bool(
-            text_api_base and wrapper_chat_api_base and text_api_base == wrapper_chat_api_base
-        )
-        text_hostname = urlparse(text_api_base).hostname if text_api_base else ""
-        uses_direct_gpu_text = bool(
-            mode == "gpu-server"
-            and text_api_base
-            and advertised_backend_url
-            and text_api_base == advertised_backend_url
-            and text_hostname not in {"localhost", "127.0.0.1", "::1"}
-            and not uses_wrapper_chat
-        )
-        if uses_direct_gpu_text:
-            route_label = "GPU text"
-            provider_label = "local-gemma/gpu-text"
-        elif uses_wrapper_chat and mode == "gpu-server":
-            route_label = "GPU wrapper chat"
-            provider_label = "local-gemma/gpu-wrapper-chat"
-        elif uses_wrapper_chat and mode == "mac-wrapper":
-            route_label = "Mac wrapper chat"
-            provider_label = "local-gemma/mac-wrapper-chat"
-        else:
-            route_label = "local Gemma"
-            provider_label = "local-gemma"
-        return {
-            "runtime_path": "chat_agent",
-            "active_profile": profile,
-            "provider": provider,
-            "provider_label": provider_label,
-            "model": model,
-            "model_label": model_label,
-            "mode": mode,
-            "route_label": route_label,
-            "summary_label": f"{route_label} · {model_label or model or 'unknown'}",
-            "api_base": runtime.get("api_base", ""),
-            "vlm_base_url": str(vlm_status.get("base_url") or ""),
-            "vlm_backend_url": str(vlm_status.get("backend_url") or ""),
-            "vlm_configured": bool(vlm_status.get("configured")),
-            "queue_status_endpoint": str(vlm_status.get("queue_status_endpoint") or ""),
-            "health_endpoint": str(vlm_status.get("health_endpoint") or ""),
-            "backend_health_endpoint": str(vlm_status.get("backend_health_endpoint") or ""),
-        }
 
     from src.model_fabric.own_server import own_server_chat_route_status  # ADR-040: text slot on own server
     if (own_server_route := own_server_chat_route_status(vlm_status)) is not None:

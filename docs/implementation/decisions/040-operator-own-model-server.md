@@ -41,8 +41,8 @@ still carries inert code from the earlier local-model phase (listed under
 and none of it meets the endpoint, consent and accounting rules below.
 
 The endpoint classifier (`classify_endpoint` in
-`backend/src/model_fabric/selector.py`) and the strict-local check in
-`llm_runtime.py` treat only loopback, `localhost`, link-local, RFC 1918 and
+`backend/src/model_fabric/selector.py`) and, before this decision, the
+strict-local check in `llm_runtime.py` treat only loopback, `localhost`, link-local, RFC 1918 and
 ULA addresses as local or trusted LAN. They class every hostname, and the Tailscale range `100.64.0.0/10`,
 as remote. A Tailscale MagicDNS name such as the operator's GPU host is
 therefore remote to both.
@@ -125,8 +125,9 @@ The operator enters one base URL, for example `http://gpu-host:18081/v1`.
   new address silently. A base URL with an IP literal is not resolved, so it
   has no address-change check: the address is the pin.
 - **Scope of the trust.** The global endpoint classification is not widened:
-  `classify_endpoint` and the strict-local check keep classing
-  `100.64.0.0/10` and host names as remote. Only this one operator-entered,
+  `classify_endpoint` keeps classing `100.64.0.0/10` and host names as
+  remote. (The strict-local check in `llm_runtime.py` went away with the
+  legacy local path; see "Retiring the old local path".) Only this one operator-entered,
   checked and pinned endpoint is trusted, and only for the `own_server`
   provider kind.
 
@@ -269,7 +270,7 @@ lexical search, as today.
 
 ### Retiring the old local path
 
-As the implementation lands, these are removed, so `own_server` is the only
+These are removed (PR 5), so `own_server` is the only
 path to an operator-run model:
 
 - the env-driven local profiles in `backend/src/llm_runtime.py`
@@ -383,6 +384,50 @@ enforcement coverage record) are updated in the same change.
 - `/api/runtime/status` (`model_fabric.own_server`) and the settings payload
   report every own-server slot with its plain state, Test result
   (`test`, `test_required`) and, for vision, `structured_output.mode`.
+
+### Implementation notes (PR 5, retiring the old local path)
+
+- `completion_with_fallback_sync` and `FallbackLiteLLMModel.generate` refuse a
+  request without a governed request context before any contact, with the
+  reason `no_governed_route`. The four ungoverned call sites (the direct
+  `litellm.completion` primary and fallback, and the wrapper's primary and
+  fallback `generate`) are deleted; the governed HTTP adapter is the only
+  transport. The dispatch inventory test asserts that no `litellm.*` or
+  model-wrapper `generate` site remains. The refusal does not depend on the
+  retired `openrouter_provider_only` flag, and the wrapper's inherited
+  `generate_stream` (a direct LiteLLM stream) refuses the same way.
+- The multipart `vlm_analyze_file` adapter and its capability canary are
+  removed; a profile naming it has no transport endpoint and is rejected as
+  an unsupported adapter. The `local_first` policy intent is removed.
+- The multi-target ordering in the wrapper (policy guardrails, health
+  reroute, live feedback, routing log) is kept: NEAR TEE and own-server
+  contexts return before it runs, and with OpenRouter retired every target it
+  orders is denied by the selector. It stays only for the retired OpenRouter
+  path's pinned regression tests and goes with that path.
+- The `local`/`ollama` provider kinds leave the selector's supported kinds and
+  the credential map, so a leftover profile of that kind is excluded with
+  `provider_family_excluded`, and a configured payload of that kind is not
+  loaded. Only NEAR TEE and own-server slot profiles can be active.
+- Deleted: `local_runtime_profiles.py`, `local_runtime_profile_verifier.py`,
+  `agent/prompt_compaction.py` (local-only prompt budgeting),
+  `scripts/verify_local_gemma_profiles.py`,
+  `scripts/diagnose_gpu_vlm_route.py`, the strict-local inference gate and
+  `local_runtime_only`, the local-gemma profiles and the artifact-storage
+  `local_runtime` block. `vlm_runtime.py` is a stub with a fixed `retired`
+  status (`local_vlm_retired`) that reads no settings.
+- The settings fields are removed. `config.settings.RETIRED_LOCAL_MODEL_ENV_NAMES`
+  lists the retired names; `log_retired_local_model_env` (in
+  `model_fabric/retirement.py`) logs one warning per name still set in the
+  environment or the settings dotenv file, never its value. The production
+  preflight lists them under `ignored_retired_env` and never fails on them;
+  the launcher, Compose and the production env example no longer pin them.
+- Settings → Diagnostics drops the local runtime card and the screenshot
+  folder's VLM runtime and reach rows.
+- After the app-startup move (#1461): the provider worker calls
+  `log_retired_local_model_env` at startup (it never raises, so it cannot
+  block startup); the local-gemma runtime labels leave `app.py`;
+  `settings.local_model` is removed; and the `SERAPH_VLM_MODE` selector and
+  the deleted proof summary's owner leave the runtime inventory.
 
 ## Verification
 

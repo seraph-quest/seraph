@@ -46,7 +46,7 @@ from .contracts import (
 from .retirement import OPENROUTER_RETIRED_REASON, provider_retirement_reason
 
 
-SUPPORTED_PROVIDER_KINDS = frozenset({"local", "ollama", "openrouter", "openai", "openai_compatible", NEAR_TEE_PROVIDER_KIND,
+SUPPORTED_PROVIDER_KINDS = frozenset({"openrouter", "openai", "openai_compatible", NEAR_TEE_PROVIDER_KIND,
     OWN_SERVER_PROVIDER_KIND})
 # The provider kinds whose structural contract this selector knows how to
 # admit. ADR-035 retires OpenRouter by policy, so membership here is not
@@ -325,12 +325,6 @@ def _credential_destination_reason(candidate: ModelRouteCandidate) -> str | None
     if secret_ref == "OPENROUTER_API_KEY":
         trusted_host = host == "openrouter.ai" or host.endswith(".openrouter.ai")
         return None if profile.provider_kind == "openrouter" and trusted_host else "credential_destination_mismatch"
-    if secret_ref in {"LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}:
-        return (
-            None
-            if candidate.endpoint_class in {EndpointClass.LOCAL, EndpointClass.TRUSTED_LAN}
-            else "credential_destination_mismatch"
-        )
     if secret_ref == "LLM_API_KEY":
         return None if profile.provider_kind == "openai_compatible" else "credential_destination_mismatch"
     return "credential_destination_mismatch"

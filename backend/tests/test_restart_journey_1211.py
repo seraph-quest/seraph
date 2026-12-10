@@ -173,7 +173,9 @@ def test_the_bounded_local_journey_survives_a_whole_tree_restart_and_rejects_rev
     workspace = base / "workspace"
     workspace.mkdir(mode=0o700)
     _install_runtime(workspace)
-    package_root = workspace / "selected-package"
+    # The operator's selected package lives outside the workspace: it is the operator's directory, not workspace
+    # state, and the pre-retirement backup refuses a writable path the workspace does not declare.
+    package_root = base / "selected-package"
     scaffold_adapter(package_root, package_id="local.time-ledger-summary", display_name="Time ledger summary")
     vector = json.loads((package_root / "evals/known-answer.json").read_bytes())
 

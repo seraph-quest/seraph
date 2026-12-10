@@ -70,15 +70,16 @@ export interface PopupBounds {
  * narrow windows, the sticky section bar at the bottom are drawn over anything
  * at 1001, so the popup must stay clear of both.
  */
-export function measurePopupBounds(button: HTMLElement, viewportHeight: number): PopupBounds {
-  const rect = button.getBoundingClientRect();
+export function measurePopupBounds(button: HTMLElement, rect: Pick<DOMRect, "top">, viewportHeight: number): PopupBounds {
   const shell = button.closest(".cockpit-shell");
   let top = 0;
   let bottom = viewportHeight;
   const header = shell?.querySelector(".cockpit-shell-header")?.getBoundingClientRect();
-  if (header && header.height > 0 && header.bottom <= rect.top) top = Math.max(top, header.bottom);
+  // Starts above the button, even if the button has scrolled partly under it.
+  if (header && header.height > 0 && header.top <= rect.top) top = Math.max(top, header.bottom);
   const nav = shell?.querySelector(".cockpit-section-nav")?.getBoundingClientRect();
-  if (nav && nav.height > 0 && nav.top >= rect.bottom) bottom = Math.min(bottom, nav.top);
+  // Starts below the button's top: the bottom bar, not the desktop sidebar.
+  if (nav && nav.height > 0 && nav.top > rect.top) bottom = Math.min(bottom, nav.top);
   return { top, bottom };
 }
 
@@ -214,9 +215,9 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
 
   const measure = () => {
     const button = ownButtonRef.current;
-    return button
-      ? placePopup(button.getBoundingClientRect(), window.innerWidth, window.innerHeight, measurePopupBounds(button, window.innerHeight))
-      : null;
+    if (!button) return null;
+    const rect = button.getBoundingClientRect();
+    return placePopup(rect, window.innerWidth, window.innerHeight, measurePopupBounds(button, rect, window.innerHeight));
   };
 
   // Follow the button while open: any scroll (capture, so scrolling the Work

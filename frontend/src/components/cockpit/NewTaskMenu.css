@@ -7,8 +7,9 @@
   /* Drawn in a portal with fixed coordinates from the button (set inline when
    * it opens and on scroll or resize), so the Work panel's scroll box never
    * clips it. Above the board, under the task drawer (z 190)
-   * and dialogs (200 and up). Its height cap is set inline from the room left
-   * in the window; it scrolls inside itself. */
+   * and dialogs (200 and up). Its height cap is set inline from the measured
+   * band between the shell header and, on narrow windows, the section bar at
+   * the bottom; it scrolls inside itself. */
   position: fixed;
   z-index: 180;
   width: max-content;

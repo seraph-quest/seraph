@@ -8028,8 +8028,9 @@ Settings, Home and the conversation dock draw their controls from one small
 kit in `frontend/src/components/ui/`, so each kind of control looks the same
 in all three. This is **Partial**: component tests cover every piece and its
 states, and a stylesheet test checks its colours; it was not checked in a live
-managed cockpit. Goals' priority list has moved onto it; Inbox, Work,
-Library, Connections and Reports have not yet.
+managed cockpit. Goals' priority list has moved onto it; the priority editor
+(`GoalForm`) and the goal loop panel in Goals have not, nor have Inbox, Work,
+Library, Connections and Reports.
 
 | Piece | What it draws |
 | --- | --- |
@@ -8071,12 +8072,15 @@ Library, Connections and Reports have not yet.
   Ticking or clearing it sends the same status change as the old "[ ]" / "[x]"
   toggle (active to completed and back, with the stored revision), and it is
   disabled for recovered read-only priorities, as before. Paused and abandoned
-  priorities show that word beside an unticked box; ticking one completes it,
-  as before. The row actions are compact kit buttons with words: **Inspect**,
+  priorities show that word beside an unticked box, and the word is the
+  checkbox's description for screen readers; ticking one completes it, as
+  before. The row actions are compact kit buttons with words: **Inspect**,
   **Edit** and **Delete**, each named with the priority's title for screen
-  readers; **Delete** still asks for confirmation first. The list's **+** is now
-  **Add priority**, and search, level and domain filters are kit fields with
-  screen-reader labels. Priority domains list only the domains that hold at
+  readers; **Delete** still asks for confirmation first. They still appear on
+  hover or keyboard focus, and on a narrow row (390 px, or deep in the tree)
+  they drop under the title instead of squeezing it. The list's **+** is now
+  **New goal**, the same words as the section's own button, and search, level
+  and domain filters are kit fields with screen-reader labels. Priority domains list only the domains that hold at
   least one priority; when none does, one line says "No domain has a priority
   yet." instead of five bars at 0%, and the completed count is hidden while
   there are no priorities. The numbers are the dashboard's, unchanged.

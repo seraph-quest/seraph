@@ -185,7 +185,7 @@ rest of its changes.
 - **Goals no longer reads like a terminal** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
   A priority's status is a real checkbox instead of "[ ]" / "[x]", and its
   actions say **Inspect**, **Edit** and **Delete** instead of "?", "/" and
-  "x"; the list's **+** is **Add priority**. Priority domains show only the
+  "x"; the list's **+** is **New goal**. Priority domains show only the
   domains that hold a priority, or one plain line when none does, instead of
   five bars at 0%. Ticking, editing and deleting work as before, and **Delete**
   still asks first.

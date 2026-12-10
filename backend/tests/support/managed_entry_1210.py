@@ -57,6 +57,40 @@ def group_members(group: int) -> list[str]:
     return [command for _parent, pgid, command in processes().values() if pgid == group]
 
 
+def managed_children(supervisor: int) -> tuple[int, int]:
+    """The supervisor's only two children (#1211): its worker and its plugin tree, as ``(worker, tree)``."""
+    children = {pid: row for pid, row in processes().items() if row[0] == supervisor}
+    trees = [pid for pid, row in children.items() if "dist/src/tree_process.js" in row[2]]
+    assert len(children) == 2 and len(trees) == 1, children
+    (tree,) = trees
+    (worker,) = set(children) - {tree}
+    return worker, tree
+
+
+def check_tree_closed(supervisor: int, tree: int) -> None:
+    """The plugin tree leads its own process group and, on Linux, has the supervisor's closed environment, `/` as
+    its directory and no open descriptor but stdio, the channel (4, 5) and Node's own close-on-exec ones."""
+    assert processes()[tree][1] == tree
+    if sys.platform != "linux":
+        return
+
+    def names(pid: int) -> set[bytes]:
+        return {item.split(b"=", 1)[0] for item in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if item}
+
+    assert names(tree) == names(supervisor) and names(tree) <= {b"LANG", b"TZ"}
+    assert os.readlink(f"/proc/{tree}/cwd") == "/"
+    assert all(os.readlink(f"/proc/{tree}/fd/{fd}").startswith("socket:") for fd in (4, 5))
+    for name in os.listdir(f"/proc/{tree}/fd"):
+        if int(name) in {0, 1, 2, 4, 5}:
+            continue
+        try:
+            info = Path(f"/proc/{tree}/fdinfo/{name}").read_text()
+        except FileNotFoundError:
+            continue  # closed by Node meanwhile
+        flags = next(int(line.split()[1], 8) for line in info.splitlines() if line.startswith("flags:"))
+        assert flags & os.O_CLOEXEC, (name, os.readlink(f"/proc/{tree}/fd/{name}"))
+
+
 @dataclass
 class Managed:
     process: subprocess.Popen

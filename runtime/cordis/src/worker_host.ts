@@ -62,12 +62,12 @@ export class WorkerHost {
   private stopping = false;
   private forced = false;
   private abandoned: WorkerExit | undefined;
-  private tree_: ChildProcess | undefined;
+  private treeProcess: ChildProcess | undefined;
 
   /** `onReady` gets the worker's pid once it holds the workspace and listens. A provider that failed meanwhile does
-   * not change that: the application serves its status and repair routes with typed blocks. `tree` is the tree's
+   * not change that: the application serves its status and repair routes with typed blocks. `treeProgram` is the tree's
    * program, run with this process's own Node (`TREE_PROGRAM` in production). */
-  constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void, private readonly tree?: string) {}
+  constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void, private readonly treeProgram?: string) {}
 
   /** Start the worker and resolve when it is gone and its process group is empty of survivors. Call once. */
   run(): Promise<WorkerExit> {
@@ -76,7 +76,7 @@ export class WorkerHost {
       const launch = workerLaunch(this.spec, process.pid);
       // `detached` makes the worker the leader of its own session and group: a terminal's Ctrl-C reaches only
       // this process, and the whole group can be killed without touching anything else.
-      const stdio = this.tree ? ['pipe', 'pipe', 'inherit', LAUNCH_FD, 'pipe', 'pipe'] as const : ['pipe', 'pipe', 'inherit', LAUNCH_FD] as const;
+      const stdio = this.treeProgram ? ['pipe', 'pipe', 'inherit', LAUNCH_FD, 'pipe', 'pipe'] as const : ['pipe', 'pipe', 'inherit', LAUNCH_FD] as const;
       const child = this.child = spawn(launch.command, launch.args, { cwd: launch.cwd, env: launch.env, detached: true, stdio: [...stdio] });
       // Only the worker keeps the launch record's read end.
       closeSync(LAUNCH_FD);
@@ -92,14 +92,14 @@ export class WorkerHost {
         // Whatever the tree is doing (a plugin may block forever), its group is killed and reaped now, and this
         // process then exits with the worker's code.
         const outcome = this.outcome(code, signal);
-        const tree = this.tree_;
+        const tree = this.treeProcess;
         if (tree?.pid === undefined || tree.exitCode !== null || tree.signalCode !== null) { resolve(outcome); return; }
         tree.once('exit', () => { resolve(outcome); });
         this.killTree();
       });
       if (child.pid !== undefined) {
         this.send('worker.hello');
-        if (this.tree) this.serveTree(child, this.tree);
+        if (this.treeProgram) this.serveTree(child, this.treeProgram);
       }
     });
   }
@@ -115,8 +115,9 @@ export class WorkerHost {
     for (const name of TREE_ENV) { const value = process.env[name]; if (value !== undefined) env[name] = value; }
     let tree: ChildProcess;
     try {
-      // Closed: this Node, one fixed program, no shell, the closed environment, and only stderr and the channel.
-      tree = this.tree_ = spawn(process.execPath, [program], { env, detached: true,
+      // Closed: this Node, one fixed program, no shell, the root as its directory, the closed environment, and only
+      // stderr and the channel (the tree closes anything else inherited before a plugin loads).
+      tree = this.treeProcess = spawn(process.execPath, [program], { cwd: '/', env, detached: true,
         stdio: ['ignore', 'ignore', 'inherit', 'ignore', fromWorker as never, toWorker as never] });
     } catch {
       // No tree: the worker is told by parent loss, as for a tree that crashed.
@@ -128,6 +129,8 @@ export class WorkerHost {
     }
     tree.once('error', () => { if (tree.pid === undefined) this.treeCrashed(); });
     tree.once('exit', code => {
+      // Anything the tree left in its group dies with it, in the same turn that learned of the exit.
+      this.killTree();
       // A stop that is already under way is not a lost tree, and a tree whose channel ended has nothing to report:
       // the worker's own exit says how it went.
       if (this.stopping || code === 0) return;
@@ -136,10 +139,15 @@ export class WorkerHost {
     });
   }
 
+  /** Kill the tree's group, and the tree itself in case a plugin moved it out of its group. The tree is this
+   * process's child and is not reaped before its `exit`, so its pid cannot name another process. */
   private killTree(): void {
-    const pid = this.tree_?.pid;
-    if (pid === undefined) return;
-    try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH: the group is already empty. */ }
+    const tree = this.treeProcess;
+    if (tree?.pid === undefined) return;
+    try { process.kill(-tree.pid, 'SIGKILL'); } catch { /* ESRCH: the group is already empty. */ }
+    if (tree.exitCode === null && tree.signalCode === null) {
+      try { process.kill(tree.pid, 'SIGKILL'); } catch { /* ESRCH: already gone. */ }
+    }
   }
 
   private workerAlive(): boolean {

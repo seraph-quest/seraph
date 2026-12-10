@@ -1976,7 +1976,8 @@ child and hands it the other ends of two descriptors it gave the worker (socket 
 one per direction (descriptors 4 and 5 of both); the supervisor keeps no copy, so either
 side's exit is the other's end of input. The tree is launched closed: the supervisor's own
 Node, one fixed program, no shell, the environment `LANG` and `TZ`, and no descriptor but
-stderr and the channel. It inherits the supervisor's confinement (seccomp, AppArmor,
+stderr and the channel; on Linux it closes any other descriptor it inherited before a plugin
+loads, and its directory is `/`. It inherits the supervisor's confinement (seccomp, AppArmor,
 Seatbelt), as every child does. The frames, digests, nonces and fencing are the ones the old Cordis
 child used; only the transport changed. The worker starts no tree; its only Node process
 is the `node --version` check that the reviewed composition records. A boot is
@@ -2013,10 +2014,11 @@ whole process tree and that group.
 
 | What happens | Result |
 | --- | --- |
-| The worker exits or is killed | the rest of its process group is killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
+| The worker exits or is killed | the rest of its process group and the plugin tree's group are killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
-| The supervisor is killed (and with it the plugin tree) | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
-| The plugin tree fails (a protocol error, a failed cleanup or a plugin crash) | the tree closes its channel at once. The worker sees that and exits 77, or the supervisor tells it by parent loss first; either way the worker shuts down in order and the supervisor exits 76 (`plugin_tree_lost`) |
+| The supervisor is killed outright | the worker notices, shuts down in order and releases the lease last; the plugin tree then sees its channel end and exits (a plugin blocking it is left to Compose or systemd, which kill the whole container or cgroup). A start before that is refused (73) |
+| The plugin tree fences its channel (a protocol error or a failed cleanup) | the tree closes its channel at once and exits. The worker sees that and exits 77, or the supervisor tells it by parent loss first; either way the worker shuts down in order and the supervisor exits 76 (`plugin_tree_lost`) |
+| The plugin tree crashes (a plugin throws outside any call, or the tree is killed) | the supervisor tells the worker by parent loss; it shuts down in order and the supervisor exits 76 (`plugin_tree_crashed`). A tree that exits cleanly ends only its channel, so the worker exits 77 and the supervisor 76 (`plugin_tree_lost`) |
 | The worker loses or fences its Cordis session (the channel ends, a frame is wrong, a call runs past its deadline), or has to close the channel because a session's shutdown could not be confirmed, admitted or not | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor exits 76; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its session lost; a boot that ends blocked is not a lost session (see Proof-gated cutover) |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
@@ -2034,9 +2036,10 @@ own. A plugin that blocks (a busy loop, or a native call that never returns) hol
 the tree: its calls pass their deadlines, the worker's session fences and the worker stops
 (exit 77). Whenever the worker exits, for any reason, the supervisor kills the tree's
 group, reaps it and exits with the worker's code. On SIGTERM or SIGINT the supervisor
-stops the worker in order first, so the same holds. A tree that exits or crashes while
-the worker serves is `plugin_tree_crashed` (exit 76), and one that fenced its channel is
-`plugin_tree_lost` (76): the worker is told by parent loss and stops in order. Only a
+stops the worker in order first, so the same holds. A tree that crashes or is killed
+while the worker serves is `plugin_tree_crashed` (exit 76): the worker is told by parent
+loss and stops in order. One that fenced its channel, or ended it cleanly, is
+`plugin_tree_lost` (76): the worker sees its session end and stops in order (77). Only a
 supervisor killed outright (SIGKILL) cannot clean up; the worker then sees parent loss,
 and the tree sees the end of its channel and exits, unless a plugin is blocking it.
 Compose and systemd kill the whole container or cgroup in that case.

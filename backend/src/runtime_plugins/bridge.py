@@ -769,15 +769,16 @@ class CordisHost:
             remaining = (pending.frame["deadline_at"] - int(get_clock().time() * 1000)) / 1000
             await get_clock().wait_for(asyncio.shield(pending.future), max(0.001, remaining))
         except asyncio.TimeoutError:
-            if self._pending.get(request_id) is pending:
+            # Still unanswered and still this call's; a stop under way settles it itself (as the reader does).
+            if self._pending.get(request_id) is pending and self.state not in {"quiescing", "stopped", "cleanup_unknown"}:
                 self._fence("rpc_failed_or_deadline_expired")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - a fenced or stopped session already settled this call
             pass
         finally:
+            # The reply, the fence or the stop that removed the entry released its invocation; only that one may.
             self._tasks.pop(name, None)
-            self._release_abandoned_key(pending)
 
     def _release_abandoned_key(self, pending: Pending) -> None:
         """An abandoned service call holds its invocation until it is settled (no second original may run)."""

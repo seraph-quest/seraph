@@ -45,13 +45,16 @@ def test_the_managed_backend_starts_serves_alone_and_stops_in_order(tmp_path, sp
     assert backend.ready_file.stat().st_mode & 0o777 == 0o600
     assert backend.health() == 200
 
-    # One supervisor (the pid the launcher started), one worker that leads its own group.
+    # One supervisor (the pid the launcher started), one worker that leads its own group, and the plugin tree
+    # (#1211), launched closed in a group of its own.
     table = support.processes()
     assert "dist/src/managed.js" in table[backend.process.pid][2]
     assert table[worker][0] == backend.process.pid and table[worker][1] == worker
-    assert [pid for pid, row in table.items() if row[0] == backend.process.pid] == [worker]
-    # No value of the backend's environment is an argument of either process.
-    for pid in (backend.process.pid, worker):
+    child, tree = support.managed_children(backend.process.pid)
+    assert child == worker
+    support.check_tree_closed(backend.process.pid, tree)
+    # No value of the backend's environment is an argument of any of them.
+    for pid in (backend.process.pid, worker, tree):
         assert support.SECRET not in table[pid][2] and str(base / "workspace") not in table[pid][2]
     if sys.platform == "linux":
         names = {item.split(b"=", 1)[0] for item in
@@ -79,7 +82,7 @@ def test_the_managed_backend_starts_serves_alone_and_stops_in_order(tmp_path, sp
     record = backend.exit_record("seraph_worker_exit")
     assert (record["exit"], record["reason_code"], record["workspace_lock"]) == (
         "stopped", "worker_shutdown_requested", "released")
-    assert not backend.ready_file.exists() and support.group_members(worker) == []
+    assert not backend.ready_file.exists() and support.group_members(worker) == [] and _gone(tree)
     with runtime_workspace_owner(base / "workspace"):
         pass
     assert support.SECRET not in backend.text() + second.text() + third.text()
@@ -107,10 +110,13 @@ def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, sp
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
-    # #1211: the plugin tree runs in the supervisor; the worker starts no Cordis child of its own.
-    assert not any("dist/src/bootstrap.js" in command for command in support.group_members(worker))
+    # #1211: the supervisor starts the plugin tree; the worker starts no Cordis child of its own.
+    assert not any("dist/src/bootstrap.js" in command or "dist/src/tree_process.js" in command
+                   for command in support.group_members(worker))
+    tree = support.managed_children(backend.process.pid)[1]
     os.kill(worker, signal.SIGKILL)
     assert backend.wait_exit() == 128 + signal.SIGKILL
+    assert _gone(tree)  # killed and reaped before the supervisor exited
     assert backend.exit_record("seraph_managed_exit")["reason"] == "worker_killed"
     wait_until_blocking(lambda: support.group_members(worker) == [], what="the worker's group to be empty")
     assert not backend.ready_file.exists()
@@ -120,18 +126,20 @@ def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, sp
 
 @needs_runtime
 def test_a_killed_supervisor_leaves_no_worker_and_no_lease(tmp_path, spawned):  # noqa: F811
-    """Killing the supervisor kills the plugin tree it runs (#1211): the worker sees parent loss and stops in
-    order, so nothing of it can act or read back without the tree."""
+    """A supervisor killed outright cannot stop anything (#1211): the worker sees parent loss and stops in order,
+    and the plugin tree, which shares only the channel with it, then sees its channel end and exits too."""
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
+    tree = support.managed_children(backend.process.pid)[1]
     backend.process.kill()
     backend.wait_exit()
-    wait_until_blocking(lambda: support.group_members(worker) == [], what="the orphaned worker to stop by itself",
+    wait_until_blocking(lambda: support.group_members(worker) == [] and _gone(tree),
+                        what="the orphaned worker and tree to stop by themselves",
                         state=lambda: backend.text()[-2000:], bound=120.0)
     record = backend.exit_record("seraph_worker_exit")
-    # The supervisor is also the plugin tree (#1211): the kernel closes its descriptors before the worker is
-    # reparented, so the worker sees either loss first. Both are its orderly stop, with the lease released last.
+    # The worker learns of its parent's loss on its stdin and may first see its session end; both are its
+    # orderly stop, with the lease released last.
     assert record["exit"] in {"parent_lost", "plugin_tree_lost"} and record["workspace_lock"] == "released"
     # The stale ready file belongs to the dead supervisor; the next start replaces it.
     again = support.start(spawned, base)

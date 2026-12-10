@@ -310,14 +310,17 @@ def test_only_pipes_or_socket_pairs_are_a_channel(tmp_path):
     assert not tree_descriptors_valid(read_end, write_end)
 
 
-def test_the_tree_is_composed_by_the_supervisor_not_a_child():
+def test_the_supervisor_starts_the_tree_and_the_worker_starts_none():
     """The supervisor starts the tree as its only other child, with this Node and one fixed program; the worker
     host names the two channel descriptors."""
     root = PACKAGE_ROOT / "src"
     managed = (root / "managed.ts").read_text()
     host = (root / "worker_host.ts").read_text()
     assert "TREE_PROGRAM" in managed and "spawn(process.execPath, [program]" in host
-    assert "serveTree(input, output)" in (root / "tree_process.ts").read_text()
+    tree = (root / "tree_process.ts").read_text()
+    assert "serveTree(input, output)" in tree
+    # The tree's fenced exit is mirrored in the supervisor, which cannot import it without loading the plugins.
+    assert "export const TREE_FENCED = 2;" in tree and "const TREE_FENCED = 2;" in host
     assert "TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 })" in host
     assert asyncio.iscoroutinefunction(InheritedChannel.open_session)
 

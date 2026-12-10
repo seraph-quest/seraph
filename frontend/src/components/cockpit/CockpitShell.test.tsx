@@ -62,7 +62,7 @@ const continuity = {
     pending_notification_count: 0,
     daemon_state: "disabled",
     last_error_kind: "configured_off",
-    status_reason: "Native desktop presence is disabled by DAEMON_ENABLED=false.",
+    status_reason: "The desktop link is turned off (DAEMON_ENABLED=false).",
     recovery_hint: "Set DAEMON_ENABLED=true in .env.dev and start it with ./manage.sh -e dev daemon start when native desktop presence is wanted.",
   },
   notifications: [],

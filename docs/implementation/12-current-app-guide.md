@@ -4140,15 +4140,15 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 Settings has six tabs and always opens on **Model**. The panels moved from the
 earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
 above each panel it absorbed, except where the panel already shows that name
-(General, Workflows, Repo Sandbox, background inference, Skills, Discover, MCP).
+(General, and every Accounts, Automation and Extensions card).
 
 | Tab | Holds (old tab) |
 | --- | --- |
 | **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
 | **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
-| **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
-| **Extensions** | Skills, Discover, MCP |
+| **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
+| **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
 
 Each Accounts card (#1280 PR 4, `AccountCard` in
@@ -4186,6 +4186,66 @@ the result beside the current waiting count. A Settings deep link to an
 Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
 Desktop**) opens that card's Details.
 
+The Automation tab uses the same card (#1280, design section 3). Each card's
+line comes from a pure function over the panel's own reads (`workflowsCard`,
+`goalWatchesCard`, `repoSandboxCard`, `agentNetworkCard`,
+`screenshotFolderCard`, `backgroundJobsCard`, `reportsCard`), and the first
+state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Workflows | Each workflow's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No workflows yet · N workflows can't run right now (**Review**, which lands on the first one's entry) · all off · N of M on, or all on | Step count, risk, approval, tools and skills, what is missing, the draft button, Reload |
+| Goal watches | Each watch's goal, what it watches (only the host for a web address), and its next run (worked out from its schedule in its own time zone), or paused, runs only when you start it, or blocked | Checking · can't read your goals or the watches (**Try again**, which reads both) · No goals to watch yet · No goal watches yet (**New watch**) · the watch is blocked, or N of M are blocked (**Review**, which selects the blocked watch's goal and lands on that watch) · N goal watches (**New watch**) | The goal picker and new-watch form, legacy 15-minute schedules, each watch's record and its run, approve, cancel, recover and correction buttons, Refresh watches, Refresh goal labels |
+| Repo sandbox | Status only | Checking · can't read (**Try again**) · Off · Ready (Docker), or Ready with each job asking for your OK (local runner) · Blocked: not verified yet (**Check sandbox**, which reads the status again) | Backend and profile selectors, the boundary and posture text, save selectors, refresh status |
+| Agent network | Status only | Checking · can't read (**Try again**) · the saved list can't be read, so nothing is allowed (**Review**, on the add field) · Nothing allowed (the default) · N allowed but not in effect, or some not in effect (**Review**, on the reason) · N local services allowed | The list with Remove, the add form, the approvals note, always-refused ports |
+| Screenshot folder | Status, and the folder path as the second line | Checking · can't read (**Try again**) · can't read the folder details (**Try again**) · No folder chosen, or Seraph can't read this folder (**Choose folder**, which lands on the folder picker; none while the path is locked by the environment) · Automatic scanning is off · On, with image and waiting counts | Folder field, Choose and Save, analysis switch, provider, the counter rows, inspect address, Scan folder, Clear stale |
+| Background jobs | One on/off switch per job | Checking · can't read (**Try again**) · saved choices can't be read, so every job is paused (**Review**, on the confirm tick) · the scheduler is off · No background jobs · N jobs are blocked (**Review**, on the block reason) · all off · N of M on, or all on | Call estimates, last run and skip, block reasons and fixes, the replace-unreadable confirmation, what the switches don't cover |
+| Reports | Status, and where reports go (kept in Seraph, also emailed, or email not fully set up) | Checking · can't read (**Try again**) · Off · On, but the report folder can't be written · On, every day at HH:00 (no button) | Report folder, provider, hour, receipts, Preview, Send and Test, email delivery rows |
+
+A switch on top saves exactly as it did before; a card button never saves,
+runs, toggles or gives consent. Choosing a folder, adding a watch and
+replacing unreadable job choices all stay under Details. When a read fails
+after an earlier one succeeded, an Automation card keeps its last line, turns
+amber, says it shows the last state seen and offers **Try again**; Screenshot
+folder and Reports do the same when a later read reaches only the
+screen-analysis fallback; while Seraph can't read the folder settings, the
+screenshot folder's Choose and Save wait and say why. When a switch, save or report action fails, a card
+turns amber and says it may be out of date; an Agent network entry the server
+refuses is not such a failure, since nothing changed, so it neither sets nor
+clears that mark: only a save that goes through, or a fresh read of the list
+(**Refresh list** under Details after a save with no clear answer, or
+**Try again**), clears it. Workflow on/off
+switches and the draft button are named like the Extensions ones below. A Settings deep link to an Automation card (for example
+`openSettingsSection("guardian")`) opens its Details.
+
+The Extensions tab uses the same card (#1280, design section 3), from
+`frontend/src/components/settings/ExtensionsCards.tsx`. Each card's line comes
+from a pure function over the tab's own reads (`skillsCard`, `findMoreCard`,
+`mcpCard`), and the first state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Skills | Each skill's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No skills yet · N skills, all off · N skills, M on (no button) | Each skill's "needs:" tool list, Reload skills |
+| Find more | Each catalog entry's name, description and its own **install** (or **update**) button | Checking · can't read (**Try again**) · Nothing to add right now · one or more can't be installed (**Review**, which lands on the first one's entry) · N extensions, M installed, and how many have an update (no button) | Each entry's kind, "needs:" tool list, what a pack adds, why one can't be installed, the last install failure |
+| MCP servers | Each server's name, status dot, description and tool count, and on/off switch | Checking · can't read (**Try again**) · No MCP servers yet (**Add server**) · N servers need a token (**Set up**, which lands on the first one's token button) · N servers can't connect (**Review**, on that server's reason) · all off (**Add server**) · N servers, M connected (**Add server**) | Each server's address and error, its token, test and remove buttons, the token form, the new-server form and its **Save server** button |
+
+**Add server** on the card only opens Details on the new-server form's name
+field; **Save server** in the form is what adds the server. Install stays a
+per-row button, and the on/off switches save exactly as before. When a read
+fails after an earlier one succeeded, an Extensions card keeps its last line,
+turns amber and offers **Try again**; when a switch, reload, install, add or
+remove fails, it turns amber and says it may be out of date, with the reason
+under Details until the next such action. A failed MCP test does not mark the
+card: its answer shows under Details for a few seconds, and the server's row
+and the card's "can't connect" line already say when a server fails. Each
+on/off switch is a screen-reader switch named for its item, with its on or off
+state read apart ("research, switch, on"), so its name never flips. Every
+install, update, test, token, remove and draft button's name starts with the
+word it shows, then its item ("install for notes", "test for files", "setup
+for files", "key for files", "remove for files", "draft for brief"). The tab mounts only while it is shown, so the skills,
+catalog and MCP reads (and the five-second MCP poll) start only then. A deep
+link to `skills`, `discover` or `mcp` opens that card's Details.
+
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
@@ -4205,7 +4265,7 @@ was removed and every control saves through the same endpoint as before:
 
 | Control (old place: Model → Advanced and diagnostics) | Now | Deep link |
 | --- | --- | --- |
-| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder's closed **Details**) | Automation → Screenshot Folder | `screenshot-folder` |
+| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder card's closed **Details**) | Automation → Screenshot folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
 | Inference gateway, model-fabric topology, profiles, routes, fallback, proofs, local runtime | Diagnostics → Model routes | `model-routes` |

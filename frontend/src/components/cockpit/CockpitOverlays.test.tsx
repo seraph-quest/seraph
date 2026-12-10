@@ -180,7 +180,7 @@ describe("cockpit overlays", () => {
       useChatStore.setState({ settingsPanelOpen: false });
     });
     await waitFor(() => {
-      expect(screen.queryByText("MCP Servers")).not.toBeInTheDocument();
+      expect(screen.queryByText("MCP servers")).not.toBeInTheDocument();
     });
     fetchMock.mockClear();
     await act(async () => {

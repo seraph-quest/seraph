@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -237,6 +237,60 @@ describe("MailConnectionPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify (provider read)" }));
     await waitFor(() => expect(screen.getByText(/Provider verification completed/)).toBeInTheDocument());
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/verify"))).toBe(true);
+  });
+
+  // The first labels and consents reads belong to the metadata load and answer
+  // at once, so the panel is usable. The second pair is the selected
+  // connection's cached read; it is held until released, then lands with a
+  // label and a consent the test can tell apart.
+  function holdCachedRead() {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const base = fetchMock.getMockImplementation()!;
+    let labelReads = 0;
+    let consentReads = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/capabilities/mail/labels") && method === "GET" && ++labelReads === 2) {
+        return held.then(() => response({ connection_id: "connection-1", connection_revision: 2, labels: [{ ...label, label_id: "label-later", name: "Later label" }], provider_contact: false }));
+      }
+      if (url.includes("/api/capabilities/mail/read-consents") && method === "GET" && ++consentReads === 2) {
+        return held.then(() => response({ consents: [{ ...consent, consent_id: "consent-later" }], provider_contact: false }));
+      }
+      return base(input, init);
+    });
+    return { release: () => release(), labelReads: () => labelReads };
+  }
+
+  it("keeps the Verify result when the cached-labels read from opening lands after it", async () => {
+    const cached = holdCachedRead();
+    render(<MailConnectionPanel ownerPrincipalId="operator:single" ownerSessionId="session-1" />);
+    await screen.findByText("Personal read-only");
+    fireEvent.click(screen.getByRole("button", { name: "Verify (provider read)" }));
+    expect(await screen.findByText(/Provider verification completed/)).toBeInTheDocument();
+    expect(cached.labelReads()).toBe(2);
+    act(() => cached.release());
+    // The held read has landed once its consent shows.
+    expect(await screen.findByText("consent-later")).toBeInTheDocument();
+    // Verify owns the line, so it stays; Verify sets no labels, so the list updates.
+    expect(screen.getByText(/Provider verification completed/)).toBeInTheDocument();
+    expect(screen.queryByText("Cached labels loaded; no provider contact.")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /Later label/ })).toBeInTheDocument();
+  });
+
+  it("keeps a Refresh labels result and its list when the older cached read lands after it", async () => {
+    const cached = holdCachedRead();
+    render(<MailConnectionPanel ownerPrincipalId="operator:single" ownerSessionId="session-1" />);
+    await screen.findByText("Personal read-only");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh labels (provider read)" }));
+    expect(await screen.findByText("Cached 1 labels loaded after explicit provider contact.")).toBeInTheDocument();
+    act(() => cached.release());
+    expect(await screen.findByText("consent-later")).toBeInTheDocument();
+    // The refreshed line and list stay; the older list does not replace them.
+    expect(screen.getByText("Cached 1 labels loaded after explicit provider contact.")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /Inbox/ })).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Later label/ })).not.toBeInTheDocument();
   });
 
   it("renders active saved watches and verifies pause through the exact CAS receipt and readback", async () => {

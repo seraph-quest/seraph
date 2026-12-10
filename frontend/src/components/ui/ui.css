@@ -1,5 +1,5 @@
-/* Component kit (#1368 slice 5). Every button, field, pill, card, fold,
- * empty state and load state in the surfaces that use the kit is drawn here,
+/* Component kit (#1368 slice 5). Every button, field, checkbox, pill, card,
+ * fold, empty state and load state in the surfaces that use the kit is drawn here,
  * one way.
  *
  * Rules:
@@ -177,6 +177,26 @@
 .ui-control--textarea {
   min-height: 96px;
   resize: vertical;
+}
+
+/* ── Checkbox ───────────────────────────────────────────── */
+.ui-check {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--cockpit-accent);
+  cursor: pointer;
+}
+
+.ui-check:focus-visible {
+  outline: 2px solid var(--cockpit-accent);
+  outline-offset: 2px;
+}
+
+.ui-check:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* ── Pill and tone dot ──────────────────────────────────── */

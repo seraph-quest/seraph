@@ -3810,8 +3810,7 @@ describe("CockpitView", () => {
       ],
     });
     await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane", "desktop_shell_pane"]);
-    // The queued item comes from presence continuity, a deep pane in the Desktop shell.
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load presence continuity" })); });
+    // The queued item comes from presence continuity, which the Desktop shell window loads when shown.
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
     await act(async () => {
       const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);

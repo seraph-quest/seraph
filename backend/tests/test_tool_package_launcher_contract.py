@@ -55,7 +55,8 @@ def test_launcher_enforces_everything_before_python_starts():
     source = LAUNCHER.read_text(encoding="utf-8")
     enforce = source[source.index("static int enforce(void)"):source.index("static int checked(")]
     steps = ["uname(&host)", 'strcmp(host.machine, "x86_64")', "sizeof(void *) != 8",
-             "getrlimit(RLIMIT_NOFILE", "close_range(3, end - 1, 0)",
+             "close_range(3, ~0U, 0)", "errno != ENOSYS",
+             'refuse("tool_package_descriptor_close_unavailable")', "getrlimit(RLIMIT_NOFILE",
              "set_limit(RLIMIT_CPU, 2)", "set_limit(RLIMIT_AS, 128 * 1024 * 1024)",
              "set_limit(RLIMIT_FSIZE, 65536)", "set_limit(RLIMIT_NOFILE, 64)", "set_limit(RLIMIT_CORE, 0)",
              "descriptor < 64", "PR_SET_NO_NEW_PRIVS, 1", "PR_SET_SECCOMP, SECCOMP_MODE_FILTER"]

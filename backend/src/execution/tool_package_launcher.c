@@ -86,15 +86,20 @@ static int enforce(void) {
     struct utsname host;
     if (uname(&host) != 0 || strcmp(host.machine, "x86_64") != 0 || sizeof(void *) != 8)
         return refuse("tool_package_unsupported_platform");
-    /* Even a trusted launcher must not forward its internal descriptors. */
-    struct rlimit files;
-    if (getrlimit(RLIMIT_NOFILE, &files) != 0)
-        return refuse("tool_package_rlimit_unavailable");
-    /* Linux caps the descriptor limit at fs.nr_open, which fits in 32 bits. */
-    unsigned int end = files.rlim_max == RLIM_INFINITY ? 1048576U : (unsigned int)files.rlim_max;
-    if (end > 3 && close_range(3, end - 1, 0) != 0)
+    /* Even a trusted launcher must not forward its internal descriptors,
+     * including one numbered above the current descriptor limit. */
+    if (close_range(3, ~0U, 0) != 0) {
+        if (errno != ENOSYS)
+            return refuse("tool_package_descriptor_close_unavailable");
+        /* Kernels before 5.9: close up to the hard limit, as CPython does. */
+        struct rlimit files;
+        if (getrlimit(RLIMIT_NOFILE, &files) != 0)
+            return refuse("tool_package_rlimit_unavailable");
+        /* Linux caps the descriptor limit at fs.nr_open, which fits in 32 bits. */
+        unsigned int end = files.rlim_max == RLIM_INFINITY ? 1048576U : (unsigned int)files.rlim_max;
         for (unsigned int descriptor = 3; descriptor < end; ++descriptor)
             close((int)descriptor);
+    }
     if (!set_limit(RLIMIT_CPU, 2) || !set_limit(RLIMIT_AS, 128 * 1024 * 1024)
         || !set_limit(RLIMIT_FSIZE, 65536) || !set_limit(RLIMIT_NOFILE, 64)
         || !set_limit(RLIMIT_CORE, 0))

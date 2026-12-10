@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { GoalInfo } from "../../types";
 import { displayReason, isGoalProgramme, PROGRAMME_PAUSED_NO_ALLOWANCE, PROGRAMME_PAUSED_NO_ALLOWANCE_NOTE, isDiscoveryRun, isResearchPlanning, isResearchRuntime, ProgrammeError, programmeApi } from "./goalProgrammeApi";
 import type { GoalProgramme, ProgrammePreview, ProgrammeRequest, DiscoveryRun, ResearchPlanning, ResearchRuntime } from "./goalProgrammeApi";
@@ -12,7 +12,10 @@ export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgra
   // accepted programme, or a stored brief loaded to resume, is not unsaved.
   const [committed, setCommitted] = useState({ brief: "", days: "7", notifications: "0" });
   const draftChanged = brief.trim() !== committed.brief.trim() || days !== committed.days || notifications !== committed.notifications;
-  useEffect(() => { onDraftChange?.(draftChanged); }, [draftChanged, onDraftChange]);
+  // A layout effect reports in the same commit that changes the draft, so the
+  // editor never acts on the previous answer: once Accept's commit removes the
+  // review, a click on Cancel already sees the draft as saved.
+  useLayoutEffect(() => { onDraftChange?.(draftChanged); }, [draftChanged, onDraftChange]);
   const [programmes, setProgrammes] = useState<GoalProgramme[]>([]);
   const [grantRevision, setGrantRevision] = useState<number | null>(null);
   const [review, setReview] = useState<{ preview: ProgrammePreview; request: ProgrammeRequest } | null>(null);

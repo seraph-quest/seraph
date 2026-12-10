@@ -7,9 +7,11 @@
 .new-task-menu-popup {
   position: absolute;
   top: calc(100% + var(--space-1));
-  /* The button sits at the right of the Work header, so open toward the left. */
-  right: 0;
-  left: auto;
+  /* The Work header wraps, so the button can sit at either edge. On opening,
+   * the menu measures the button against its scroll container and sets
+   * data-align: "start" opens toward the right, "end" toward the left. */
+  left: 0;
+  right: auto;
   z-index: 60;
   width: max-content;
   max-width: min(26rem, calc(100vw - 2 * var(--space-4)));
@@ -21,8 +23,12 @@
   color: var(--cockpit-text);
   font-family: var(--font-ui);
   font-size: var(--text-sm);
-  /* No shadow token exists; this literal is the one place the menu needs one. */
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--cockpit-popover-shadow);
+}
+
+.new-task-menu-popup[data-align="end"] {
+  left: auto;
+  right: 0;
 }
 
 .new-task-menu-list {

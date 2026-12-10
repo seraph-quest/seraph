@@ -8120,15 +8120,18 @@ component tests cover it; it was not checked in a live managed cockpit.
 - **Keyboard.** The button says it opens a menu and whether it is open.
   Arrow Down or Up opens it on the first or last entry; the arrow keys, Home
   and End move; Enter or Space chooses (Space on release, so the release
-  never lands on **New task**); Escape, Tab or a press outside closes it, and
-  Escape and Tab put focus back on **New task**. Choosing an entry also leaves
+  never lands on **New task**); Escape or a press outside closes it, and
+  Escape puts focus back on **New task**; Tab closes the menu and moves on
+  from **New task**. The menu opens toward the side of the button with more
+  room, since the Work header wraps on narrow windows. Choosing an entry also leaves
   focus on **New task** while its form opens, and the hand-written task form
   returns focus there when it closes.
 - **States.** The list is read when Work opens and again each time the menu
   opens, so availability is current; a list already shown stays on screen
-  while it is read again. Before the first list arrives the menu says it is
-  loading; if a read fails it says so with **Try again**; if the server offers
-  none it says that. These use the kit's `LoadState` and `EmptyState`.
+  while it is read again, and stays if that read fails. Before the first list
+  arrives the menu says it is loading; if there is no list yet and the read
+  fails it says so with **Try again**; if the server offers none it says
+  that. These use the kit's `LoadState` and `EmptyState`.
 
 ### Cockpit navigation and canonical inspector
 

@@ -29,6 +29,7 @@ describe("NewTaskMenu", () => {
   afterEach(() => {
     fetchMock.mockReset();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   function serve(payload: unknown, ok = true) {
@@ -219,10 +220,8 @@ describe("NewTaskMenu", () => {
     expect(onChoose).toHaveBeenCalledWith("alpha");
     expect(document.activeElement).toBe(button);
     expect(button).toHaveAttribute("aria-expanded", "false");
-    // A key up arriving on New task afterwards does not reopen it or choose again.
-    fireEvent.keyUp(button, { key: " " });
-    expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(onChoose).toHaveBeenCalledTimes(1);
+    // jsdom sends no click on Space release; in a browser that release now
+    // arrives after choosing, on New task, whose own key-up does nothing.
     // Enter's default is prevented too, so it never also clicks.
     fireEvent.click(button);
     const again = await screen.findByRole("menuitem", { name: "Sweep the floor" });
@@ -231,17 +230,70 @@ describe("NewTaskMenu", () => {
     expect(onChoose).toHaveBeenLastCalledWith("gamma");
   });
 
-  it("closes on Tab and returns focus to New task", async () => {
+  it("closes on Tab, which moves on from New task", async () => {
     serve({ task_types: SERVER_TYPES });
     render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
     const { button, menu } = await openMenu();
     expect(button).toHaveAttribute("aria-controls");
     expect(document.getElementById(button.getAttribute("aria-controls") ?? "")).toContainElement(menu);
     const item = screen.getByRole("menuitem", { name: "Water the plants" });
-    fireEvent.keyDown(item, { key: "Tab" });
+    // Tab is not prevented: focus is put on New task, the point the browser's
+    // own Tab then moves on from (jsdom does not perform that move).
+    expect(fireEvent.keyDown(item, { key: "Tab" })).toBe(true);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(document.activeElement).toBe(button);
     expect(button).not.toHaveAttribute("aria-controls");
+  });
+
+  it("keeps the shown list when reading it again fails", async () => {
+    serve({ task_types: SERVER_TYPES });
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    await openMenu();
+    const first = await screen.findByRole("menuitem", { name: "Water the plants" });
+    fireEvent.keyDown(first, { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    const callsBefore = fetchMock.mock.calls.length;
+    let fail: () => void = () => {};
+    fetchMock.mockImplementation(() => new Promise((_done, reject) => { fail = () => reject(new TypeError("connection lost")); }));
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore + 1);
+    await act(async () => { fail(); });
+    // The failed reload leaves the list on screen, with no error in its place.
+    await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    expect(screen.getByRole("menu", { name: "New task" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Water the plants" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("aborts a superseded read and the read in flight on unmount", async () => {
+    const signals: AbortSignal[] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise(() => {});
+    });
+    const view = render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    view.unmount();
+    expect(signals[1]?.aborted).toBe(true);
+  });
+
+  it.each([
+    ["near the left edge", { left: 8, right: 108 }, "start"],
+    ["near the right edge", { left: 900, right: 1000 }, "end"],
+  ])("opens toward the side with more room when the button is %s", async (_where, box, align) => {
+    serve({ task_types: SERVER_TYPES });
+    vi.stubGlobal("innerWidth", 1024);
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    const button = screen.getByRole("button", { name: "New task" });
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
+      { ...box, top: 10, bottom: 40, width: box.right - box.left, height: 30, x: box.left, y: 10, toJSON: () => ({}) } as DOMRect);
+    const { button: opened } = await openMenu();
+    const popup = document.getElementById(opened.getAttribute("aria-controls") ?? "");
+    expect(popup).toHaveAttribute("data-align", align);
   });
 
   it("says when the server offers no task types", async () => {

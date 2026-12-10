@@ -60,9 +60,11 @@ export interface NewTaskMenuProps {
  * (#1368). A kind that can't be started now is shown with its reason and
  * cannot be chosen. The list is read on mount and again each time the menu
  * opens, so availability is current; a list already shown stays on screen
- * while it is read again. Arrow keys, Home and End move; Enter (on key down)
- * or Space (on key up, so its click never lands on New task) chooses; Escape
- * and Tab close and return focus to the button.
+ * while it is read again, and stays if that read fails. Arrow keys, Home and
+ * End move; Enter (on key down) or Space (on key up, so its click never lands
+ * on New task) chooses; Escape closes and returns focus to the button; Tab
+ * closes the menu and moves on from New task. The menu opens toward the side
+ * of the button with more room.
  */
 export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps) {
   const [open, setOpen] = useState(false);
@@ -74,36 +76,49 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
   const shownRef = useRef(false);
   const focusOnOpen = useRef<"first" | "last" | null>(null);
   const requestRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const [align, setAlign] = useState<"start" | "end">("start");
   const baseId = useId();
   const menuId = `${baseId}-menu`;
 
   const load = useCallback(async (keepShown = false) => {
     const request = ++requestRef.current;
-    if (!(keepShown && shownRef.current)) setStatus("loading");
+    // One request at a time: a newer read supersedes and aborts the older one.
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    // A list already on screen stays there while it is read again, and stays
+    // if that read fails; the error is shown only when there is no list yet.
+    const kept = keepShown && shownRef.current;
+    if (!kept) setStatus("loading");
+    const fail = () => {
+      if (request !== requestRef.current || kept) return;
+      shownRef.current = false;
+      setStatus("error");
+    };
     try {
-      const response = await apiFetch(`${API_URL}${TASK_TYPES_PATH}`);
+      const response = await apiFetch(`${API_URL}${TASK_TYPES_PATH}`, { signal: controller.signal });
       const payload: unknown = await response.json().catch(() => null);
       if (request !== requestRef.current) return;
       const parsed = response.ok ? parseTaskTypes(payload) : null;
       if (parsed === null) {
-        shownRef.current = false;
-        setStatus("error");
+        fail();
         return;
       }
       shownRef.current = true;
       setItems(parsed);
       setStatus(parsed.length ? "ready" : "empty");
     } catch {
-      if (request === requestRef.current) {
-        shownRef.current = false;
-        setStatus("error");
-      }
+      fail();
     }
   }, []);
 
   useEffect(() => {
     void load();
-    return () => { requestRef.current += 1; };
+    return () => {
+      requestRef.current += 1;
+      controllerRef.current?.abort();
+    };
   }, [load]);
 
   const setButton = useCallback((node: HTMLButtonElement | null) => {
@@ -140,8 +155,28 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
     target?.focus();
   }, [open, status, items]);
 
+  // Open toward the side of the button with more room inside its scroll
+  // container (or the window), since the Work header wraps.
+  const measureAlign = (): "start" | "end" => {
+    const button = ownButtonRef.current;
+    if (!button) return "start";
+    const rect = button.getBoundingClientRect();
+    let left = 0;
+    let right = window.innerWidth || document.documentElement.clientWidth;
+    for (let node = button.parentElement; node; node = node.parentElement) {
+      if (/(auto|scroll|hidden|clip)/.test(window.getComputedStyle(node).overflowX)) {
+        const box = node.getBoundingClientRect();
+        left = box.left;
+        right = box.right;
+        break;
+      }
+    }
+    return right - rect.left >= rect.right - left ? "start" : "end";
+  };
+
   const openMenu = (focus: "first" | "last") => {
     focusOnOpen.current = focus;
+    setAlign(measureAlign());
     setOpen(true);
     void load(true);
   };
@@ -183,6 +218,7 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
       close(true);
       return;
     } else if (event.key === "Tab") {
+      // Not prevented: the menu closes and Tab moves on from New task.
       close(true);
       return;
     } else if (event.key === "Enter") {
@@ -217,6 +253,8 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
 
   return (
     <div className="new-task-menu">
+      {/* aria-controls names the popup wrapper, which exists whenever the menu is
+          open; the role="menu" list inside it is drawn only once a list is ready. */}
       <Button
         ref={setButton}
         variant="primary"
@@ -229,7 +267,7 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
         New task
       </Button>
       {open && (
-        <div ref={popupRef} id={menuId} className="new-task-menu-popup" onKeyDown={onMenuKeyDown} onKeyUp={onMenuKeyUp}>
+        <div ref={popupRef} id={menuId} className="new-task-menu-popup" data-align={align} onKeyDown={onMenuKeyDown} onKeyUp={onMenuKeyUp}>
           <LoadState
             state={status}
             loading="Loading the kinds of task you can start…"

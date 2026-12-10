@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ConnectionSyncPanel } from "../cockpit/ConnectionSyncPanel";
+import { accountStateSentence } from "../../lib/accountStatus";
 import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 import {
@@ -126,12 +127,6 @@ export interface CalendarConnectionPanelProps {
 
 type CalendarCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "signed-out" | "none"; status: string; tone: SettingsTone; detail?: string };
 
-const CALENDAR_STATE_WORDS: Record<string, string> = {
-  preparing: "is still being set up",
-  expired: "has expired",
-  blocked: "is blocked",
-  blocked_cleanup: "is blocked until stored results are cleaned up",
-};
 
 /** The card's plain status, from the same connection list the controls use. */
 export function calendarCard(connections: CalendarConnectionMetadata[], loading: boolean, metadataError: string | null, setupUnconfirmed: boolean, signedOut = false): CalendarCard {
@@ -145,7 +140,7 @@ export function calendarCard(connections: CalendarConnectionMetadata[], loading:
   if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} calendars.`, tone: stale ? "warn" : "good", detail: stale ?? "Read-only." };
   const stuck = connections.find((connection) => connection.state !== "revoked");
   if (stuck) {
-    const words = `${stuck.label} ${CALENDAR_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.`;
+    const words = accountStateSentence(stuck.label, stuck.state);
     return { kind: "attention", status: "Calendar needs attention.", tone: "warn", detail: stale ? `${words} ${stale}` : words };
   }
   if (signedOut) return { kind: "signed-out", status: "Sign in to connect a calendar.", tone: "off" };

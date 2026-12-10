@@ -3,6 +3,7 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import type { GoalInfo } from "../../types";
 import { ForgejoFormsPanel, type ForgejoFormConnection } from "./ForgejoFormsPanel";
+import { forgejoStatusLine } from "../../lib/accountStatus";
 import { AccountCard, markMaybeStale, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 type Target = { owner: string; repository: string; repository_id: number; issue_id: number;
@@ -307,20 +308,6 @@ export function forgejoCard(scope: string | null, connection: Connection | null,
   }
   if (unconfirmed) return { status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review", reveal: "forgejo-retry" };
   if (!connection) return { status: "Checking Forgejo…", tone: "off" };
-  const card = forgejoConnectionCard(connection);
+  const card = forgejoStatusLine(connection);
   return error ? markMaybeStale(card) : card;
-}
-
-function forgejoConnectionCard(connection: Connection): ForgejoCard {
-  if (!connection.configured) return { status: "Off (optional).", tone: "off", action: "Set up", reveal: "forgejo-vault-key" };
-  // A revoked connection keeps its login, but a new OK would be refused: it needs setting up again.
-  if (connection.state === "revoked") return { status: "Forgejo was disconnected. Set it up again to use it.", tone: "off", action: "Set up", reveal: "forgejo-vault-key" };
-  // The login appears once the backend session job has run; with reading already allowed, that job is the next step.
-  // Verifying runs a backend session job, which needs Forgejo available.
-  if (!connection.provider_login && !connection.available) return { status: "Set up, but Forgejo isn't available to verify the account.", tone: "warn", detail: "Open Details for the reason.", action: "Review", reveal: "forgejo-read-state" };
-  // With reading already allowed, the session job is next, and it needs a Goal first.
-  if (!connection.provider_login) return { status: "Set up, account not verified.", tone: "warn", action: "Verify account", reveal: connection.read_consent_active ? "forgejo-goal" : "forgejo-read-ack" };
-  if (!connection.read_consent_active) return { status: `Signed in as ${connection.provider_login}. Reading needs your OK.`, tone: "warn", action: "Give your OK", reveal: "forgejo-read-ack" };
-  if (!connection.available || connection.state !== "active") return { status: `Signed in as ${connection.provider_login}, but Forgejo isn't available right now.`, tone: "warn", detail: "Open Details for the reason.", action: "Review", reveal: "forgejo-read-state" };
-  return { status: `Connected as ${connection.provider_login}.`, tone: "good", detail: "Each title change still asks for your approval." };
 }

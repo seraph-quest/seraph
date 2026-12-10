@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { accountStateSentence } from "../../lib/accountStatus";
 import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 import { API_URL } from "../../config/constants";
@@ -219,12 +220,6 @@ function activeConsent(consent: MailConsentMetadata | null): boolean {
 
 type MailCard = { kind: "checking" | "unreadable" | "unconfirmed" | "connected" | "attention" | "signed-out" | "none"; status: string; tone: SettingsTone; detail?: string };
 
-const MAIL_STATE_WORDS: Record<string, string> = {
-  preparing: "is still being set up",
-  expired: "has expired",
-  blocked: "is blocked",
-  blocked_cleanup: "is blocked until stored results are cleaned up",
-};
 
 /** The card's plain status, from the same connection list the controls use. */
 export function mailCard(connections: MailConnectionMetadata[], loading: boolean, connectionError: string | null, setupUnconfirmed: boolean, signedOut = false): MailCard {
@@ -238,7 +233,7 @@ export function mailCard(connections: MailConnectionMetadata[], loading: boolean
   if (active.length > 1) return { kind: "connected", status: `Connected: ${active.length} Gmail accounts.`, tone: stale ? "warn" : "good", detail: stale };
   const stuck = connections.find((connection) => connection.state !== "revoked");
   if (stuck) {
-    const words = `${stuck.label} ${MAIL_STATE_WORDS[stuck.state] ?? stuck.state.replace(/_/g, " ")}.`;
+    const words = accountStateSentence(stuck.label, stuck.state);
     return { kind: "attention", status: "Gmail needs attention.", tone: "warn", detail: stale ? `${words} ${stale}` : words };
   }
   if (signedOut) return { kind: "signed-out", status: "Sign in to connect Gmail.", tone: "off" };

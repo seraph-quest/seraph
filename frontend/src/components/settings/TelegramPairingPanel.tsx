@@ -1,42 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { normalizeTelegramStatus, telegramStatusLine, type TelegramStatus } from "../../lib/accountStatus";
 import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
-
-interface ConsentState { state: string; expires_at: string | null }
-interface TelegramStatus {
-  configured: boolean;
-  pairing_state: string;
-  operator_id: number | null;
-  chat_id: number | null;
-  token_fingerprint: string | null;
-  transit: ConsentState | null;
-  transport_mode: string;
-  live_transport: boolean;
-  last_error: string | null;
-}
 
 function recordOf(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
-export function normalizeTelegramStatus(value: unknown): TelegramStatus | null {
-  const record = recordOf(value);
-  if (!record || typeof record.pairing_state !== "string") return null;
-  const transit = recordOf(recordOf(record.consent)?.telegram_transit);
-  return {
-    configured: record.configured === true,
-    pairing_state: record.pairing_state,
-    operator_id: typeof record.operator_id === "number" ? record.operator_id : null,
-    chat_id: typeof record.chat_id === "number" ? record.chat_id : null,
-    token_fingerprint: typeof record.token_fingerprint === "string" ? record.token_fingerprint : null,
-    transit: transit && typeof transit.state === "string"
-      ? { state: transit.state, expires_at: typeof transit.expires_at === "string" ? transit.expires_at : null }
-      : null,
-    transport_mode: typeof record.transport_mode === "string" ? record.transport_mode : "unknown",
-    live_transport: record.live_transport === true,
-    last_error: typeof record.last_error === "string" && record.last_error.length <= 128 ? record.last_error : null,
-  };
 }
 
 const inputClass = "min-w-0 border border-retro-text/20 bg-retro-bg px-1 py-0.5 text-retro-text disabled:opacity-40";
@@ -127,27 +96,15 @@ export function TelegramPairingPanel() {
     cardStatus = message ? "Seraph can't read Telegram's status." : "Checking Telegram…";
     tone = message ? "bad" : "off";
     if (message) action = <button type="button" className={settingsActionClass} onClick={() => { setMessage(null); setFailed(false); void refresh(); }}>Try again</button>;
-  } else if (!paired) {
-    cardStatus = "Not paired.";
-    tone = "off";
-    // A button that only opens Details steps aside once Details is open.
-    if (!details.open) action = <button type="button" className={settingsActionClass} onClick={() => details.reveal("telegram-operator-id")}>Pair Telegram</button>;
-  } else if (!transitActive) {
-    cardStatus = "Paired. Notices need your OK.";
-    tone = "warn";
-    // Consent is given only under Details, next to its explanation.
-    if (!details.open) action = <button type="button" className={settingsActionClass} onClick={() => details.reveal("telegram-grant-transit")}>Allow notices</button>;
-  } else if (!status.live_transport) {
-    cardStatus = "Paired and allowed, but Telegram delivery isn't available yet.";
-    tone = "warn";
   } else {
-    cardStatus = "Paired. Seraph may send you notices.";
-    tone = "good";
-  }
-  // last_error also holds poll and control problems, and outlives an unpairing.
-  if (status?.last_error && paired) {
-    tone = "warn";
-    cardDetail = "Telegram reported a problem. See Details.";
+    const line = telegramStatusLine(status);
+    cardStatus = line.status;
+    tone = line.tone;
+    cardDetail = line.detail;
+    // A button that only opens Details steps aside once Details is open.
+    // Consent is given only under Details, next to its explanation.
+    if (!details.open && line.kind === "not-paired") action = <button type="button" className={settingsActionClass} onClick={() => details.reveal("telegram-operator-id")}>Pair Telegram</button>;
+    if (!details.open && line.kind === "needs-ok") action = <button type="button" className={settingsActionClass} onClick={() => details.reveal("telegram-grant-transit")}>Allow notices</button>;
   }
   // A failure is flagged on the card while Details is closed; its raw reason, and
   // any success message, stay under Details (the status line already shows the result).

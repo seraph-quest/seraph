@@ -3,6 +3,7 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import type { GoalInfo } from "../../types";
 import { MoltbookWriteControls } from "./MoltbookWriteControls";
+import { moltbookStatusLine } from "../../lib/accountStatus";
 import { AccountCard, markMaybeStale, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 import { clearMoltbookPending, moltbookRequest, moltbookStorageKey, readMoltbookPending,
   submitMoltbook, originalExecution, pendingApplied, equalMoltbookBody, readMoltbookLastJob, type MoltbookConnection, type MoltbookJob, type MoltbookPending } from "../../lib/moltbook";
@@ -230,20 +231,6 @@ export function moltbookCard(storageKey: string | null, connection: MoltbookConn
   if ((!connection && error) || (!loaded && (error || connection))) return { kind: "unreadable", status: "Seraph can't read Moltbook's status.", tone: "bad", detail: unconfirmed ? "A request isn't confirmed yet. Try again, then check it under Details." : undefined };
   if (unconfirmed) return { kind: "unconfirmed", status: "A request isn't confirmed yet.", tone: "warn", detail: "Open Details to check it. Nothing is repeated on its own.", action: "Review" };
   if (!connection) return { kind: "checking", status: "Checking Moltbook…", tone: "off" };
-  const card = moltbookConnectionCard(connection);
+  const card = moltbookStatusLine(connection);
   return error ? markMaybeStale(card) : card;
-}
-
-function moltbookConnectionCard(connection: MoltbookConnection): MoltbookCard {
-  if (!connection.configured) return { kind: "off", status: "Off (optional).", tone: "off", action: "Set up" };
-  // The backend keeps the account name after a disable, so mode decides.
-  if (connection.mode === "disabled") return { kind: "off", status: "Off.", tone: "off", detail: "Moltbook was turned off. Set it up again to use it.", action: "Set up" };
-  // Every import starts as pending_claim with no account name; only a check reads the real claim.
-  if (connection.mode === "pending_claim" && connection.account_name) return { kind: "set-up", status: `Set up as ${connection.account_name}, but the account isn't claimed yet.`, tone: "warn", detail: "Posting waits until the account is claimed on Moltbook." };
-  return {
-    kind: "set-up",
-    status: connection.account_name ? `Set up as ${connection.account_name}.` : "Set up. Account not checked yet.",
-    tone: connection.account_name ? "good" : "warn",
-    detail: "Each read and post asks for your OK.",
-  };
 }

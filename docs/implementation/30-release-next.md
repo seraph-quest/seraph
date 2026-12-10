@@ -197,6 +197,15 @@ rest of its changes.
   hold a priority, or one plain line when none does, instead of five bars at
   0%. Ticking, editing and deleting work as before, and **Delete** still asks
   first.
+- **Connections says what's connected** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  The Connections page now opens on a list with one row per connected
+  account (Telegram, each calendar and Gmail account, GitHub, Forgejo,
+  Moltbook, connectors and the desktop app), each with a status, one plain
+  line and **Open in Settings**, which opens that account in Settings →
+  Accounts. An account Seraph couldn't check says so; the others still show.
+  Permissions, Seraph's presence, the desktop shell with Telegram capture and
+  the selected item are now closed folds below the list. Nothing they do has
+  changed.
 
 - **Work opens on the board, with one New task menu**
   ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). The eleven

@@ -1,7 +1,7 @@
 /** The plugin tree: a trusted finite two-way channel; native state and execution remain Python-owned.
  *
- * The managed supervisor (`managed.ts`, #1211) runs the tree in a thread of its own process (`tree_thread.ts`) and
- * serves it to its one worker over a pair of inherited pipes. Run as a program, this file serves one session on stdin and stdout and then exits, as
+ * The managed supervisor (`managed.ts`, #1211) runs the tree as its only other child (`tree_process.ts`), which
+ * serves its one worker over a pair of inherited descriptors. Run as a program, this file serves one session on stdin and stdout and then exits, as
  * the old Cordis child did; only the `cli.py probe` diagnostic and the tests start it that way.
  *
  * One channel carries successive sessions. A session starts with `bootstrap.hello` at sequence 1 and a fresh boot

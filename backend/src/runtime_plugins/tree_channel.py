@@ -1,7 +1,7 @@
 """Where ``CordisHost`` finds the plugin tree (#1211).
 
-The managed supervisor (``runtime/cordis/src/managed.ts``) runs the plugin tree in its own process and hands its
-worker one channel: two inherited descriptors, frames to the worker on ``TREE_READ_FD`` and from it on
+The managed supervisor (``runtime/cordis/src/managed.ts``) starts the plugin tree as a process of its own and
+joins it to its worker by one channel: two inherited descriptors, frames to the worker on ``TREE_READ_FD`` and from it on
 ``TREE_WRITE_FD`` (``worker_host.ts`` ``TREE_FDS``). ``CordisHost`` never starts a process. Each boot is one
 session on that channel: ``bootstrap.hello`` starts it and ``runtime.shutdown`` ends it, so the #1344 maintenance
 restart is a new hello on the same channel.

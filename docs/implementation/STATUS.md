@@ -655,8 +655,9 @@ killed, and a killed supervisor leaves no worker and no lease behind. The Cordis
 child composes only the bundles of the booted profile. Tests start the real backend
 this way and, on Linux, run the real `manage.sh -e prod host` lifecycle in a
 temporary install with no inference configured. Both Compose backends were started,
-stopped and restarted once by hand on Docker Desktop. Since #1211 the supervisor runs the Cordis plugin tree and
-serves it to the worker over two inherited pipes; losing the tree ends the worker as well. Partial because no
+stopped and restarted once by hand on Docker Desktop. Since #1211 the supervisor starts the Cordis plugin tree as
+a second child, joined to the worker by two inherited descriptors; losing the tree ends the worker as well, and the
+worker's exit ends the tree. Partial because no
 long-running install has used it yet. See the
 [guide section](./12-current-app-guide.md#managed-entry-1210).
 

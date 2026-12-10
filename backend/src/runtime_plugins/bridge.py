@@ -287,6 +287,7 @@ class CordisHost:
                 # Nobody awaits it: lost before its reply, its outcome is the session's (cleanup_unknown).
                 pending.future.exception()
                 self._pending.pop(request_id, None)
+                self._release_abandoned_key(pending)
         if self.process is not None and (self._cleanup_task is None or self._cleanup_task.done()):
             self._tasks.pop("cleanup", None)
             self._cleanup_task = self._task("cleanup", self.stop(preserve_blocked=True))
@@ -503,6 +504,7 @@ class CordisHost:
                 pending.future.set_result(frame)
                 if pending.abandoned:
                     self._pending.pop(frame["request_id"], None)
+                    self._release_abandoned_key(pending)
         except asyncio.CancelledError:
             raise
         except (ProtocolError, HostBlocked, OSError, ValueError, TypeError, KeyError):
@@ -568,7 +570,8 @@ class CordisHost:
                                        payload=payload, native_binding=original_scope)
             return validate_result(method, response["payload"])
         finally:
-            self._native_inflight.discard(key)
+            if not any(entry.abandoned and entry.frame["invocation_ref"] == key for entry in self._pending.values()):
+                self._native_inflight.discard(key)
 
     async def _stderr_loop(self) -> None:
         assert self.process is not None and self.process.stderr is not None
@@ -732,12 +735,16 @@ class CordisHost:
                                               max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
         except asyncio.CancelledError:
             pending = self._pending.get(request_id) if request_id is not None else None
-            if pending is not None and not internal and not future.done():
-                # A caller that went away (a closed WebSocket, a cancelled turn) is not a broken session: the
-                # request is already on the channel, so its reply is read and dropped (#1211).
-                pending.abandoned = True
-            elif pending is not None:
-                self._fence("rpc_cancelled")
+            # A reply that already arrived leaves nothing open: no fence, nothing to wait for.
+            if pending is not None and not future.done():
+                if internal:
+                    self._fence("rpc_cancelled")
+                else:
+                    # A caller that went away (a closed WebSocket, a cancelled turn) is not a broken session: the
+                    # request is already on the channel, so its reply is read and dropped (#1211). The call's own
+                    # deadline still holds.
+                    pending.abandoned = True
+                    self._task(f"abandoned-{request_id}", self._watch_abandoned(request_id, pending))
             raise
         except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
             if request_id in self._pending:
@@ -754,6 +761,28 @@ class CordisHost:
                 future.exception()  # Retrieve fenced write failures even before awaiting.
             elif not future.done() and not abandoned:
                 future.cancel()
+
+    async def _watch_abandoned(self, request_id: str, pending: Pending) -> None:
+        """The deadline of a call whose caller went away: past it with no reply, the session fences as for any call."""
+        name = f"abandoned-{request_id}"
+        try:
+            remaining = (pending.frame["deadline_at"] - int(get_clock().time() * 1000)) / 1000
+            await get_clock().wait_for(asyncio.shield(pending.future), max(0.001, remaining))
+        except asyncio.TimeoutError:
+            if self._pending.get(request_id) is pending:
+                self._fence("rpc_failed_or_deadline_expired")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a fenced or stopped session already settled this call
+            pass
+        finally:
+            self._tasks.pop(name, None)
+            self._release_abandoned_key(pending)
+
+    def _release_abandoned_key(self, pending: Pending) -> None:
+        """An abandoned service call holds its invocation until it is settled (no second original may run)."""
+        if pending.native_binding is not None:
+            self._native_inflight.discard(pending.frame["invocation_ref"])
 
     async def stop(self, *, preserve_blocked: bool = False) -> None:
         try:
@@ -799,6 +828,12 @@ class CordisHost:
                                             and reader is not None and not reader.done()))
         if process.returncode is None and orderly:
             try:
+                abandoned = [entry.future for entry in self._pending.values() if entry.abandoned]
+                if abandoned:
+                    # Calls whose callers went away may still be running in the tree, and a shutdown with a call
+                    # in flight cannot be confirmed: let them answer, within the drain deadline.
+                    await get_clock().wait_for(asyncio.wait(abandoned),
+                                               max(0.001, (drain_deadline - int(get_clock().time() * 1000)) / 1000))
                 for domain, activation in list(self._facade_activations.items()):
                     # Best effort: the facade stops forwarding before the child quiesces.
                     try:
@@ -856,9 +891,13 @@ class CordisHost:
                 pass  # The OS already closed this pipe.
             except (OSError, asyncio.TimeoutError):
                 self._cleanup_state = "unknown"
-        for pending in self._pending.values():
+        for request_id, pending in list(self._pending.items()):
             if not pending.future.done():
                 pending.future.set_exception(HostBlocked("runtime_stopped"))
+            if pending.abandoned:
+                pending.future.exception()  # nobody awaits it
+                self._pending.pop(request_id, None)
+                self._release_abandoned_key(pending)
         for name, task in self._tasks.items():
             if name != "cleanup" and task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()

@@ -19,6 +19,7 @@ from src.runtime_plugins.bridge import CordisHost, HostBlocked
 from src.runtime_plugins.contracts import succeeded
 from src.runtime_plugins.dispatch import OriginalServiceInvocation
 from src.runtime_plugins.protocol import encode_frame
+from tests.support.clock import fake_clock, timers_pending  # noqa: F401 - fixture
 
 BLOCKED = {"status": "blocked", "reason_code": "native_fixture_denied", "memory_status": "no_learning"}
 
@@ -190,6 +191,28 @@ async def test_a_session_lost_before_the_reply_of_an_abandoned_call_is_still_fen
         assert not host.admitting and host._pending == {}
         with pytest.raises(HostBlocked):
             await host.request_service("audit.append", {"event_ref": "candidate:after"}, original_scope=scope)
+    finally:
+        if host._cleanup_task is not None:
+            host._cleanup_task.cancel()
+            await asyncio.gather(host._cleanup_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_call_still_ends_at_its_own_deadline(fake_clock):  # noqa: F811
+    """The caller went away, but the call keeps its deadline: with no reply by then the session fences, as for
+    any call past its deadline, and the invocation is released."""
+    host, session, lost = _host(dispatch=object())
+    scope = _scope(host)
+    try:
+        request = await _cancelled(host, session, scope)
+        watch = host._tasks[f"abandoned-{request['request_id']}"]
+        assert "job:original" in host._native_inflight  # no second original while this one may still run
+        [remaining] = await timers_pending(fake_clock, what="the abandoned call waits on its own deadline")
+        assert remaining <= (request["deadline_at"] - int(fake_clock.time() * 1000)) / 1000
+        fake_clock.advance(remaining)
+        await watch
+        assert lost[0] == "rpc_failed_or_deadline_expired"
+        assert host._pending == {} and host._native_inflight == set()
     finally:
         if host._cleanup_task is not None:
             host._cleanup_task.cancel()

@@ -1627,7 +1627,7 @@ or an exclusion. How the former gaps were closed:
   the daemon-pairing consent read are `OWNERS` rows of `seraph.observer.v1`
   (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
   both `required: false`;
-- since #1211 the Cordis plugin tree runs in the managed supervisor; `CordisHost`
+- since #1211 the managed supervisor starts the Cordis plugin tree; `CordisHost`
   starts no tree and only opens sessions on the supervisor's channel, so it and
   its composition steps are `bootstrap` exclusions. `tree_channel.SpawnedTree`, which
   runs `bootstrap.js` as its own program for `cordis probe` and the tests, is a
@@ -1965,22 +1965,27 @@ files start the backend the same way (#1026 §7 phase 2):
 
 ```text
 launcher step (backend/managed_entry.py)  checks Node and the package, then becomes
-  Node supervisor (runtime/cordis/dist/src/managed.js)   the PID in the PID file; runs the Cordis plugin tree
+  Node supervisor (runtime/cordis/dist/src/managed.js)   the PID in the PID file
     Python worker (src.runtime_plugins.worker)   the application, the owner lease, the port
       agent-command sandboxes
+    Cordis plugin tree (runtime/cordis/dist/src/tree_process.js)   in a process group of its own
 ```
 
-**Plugin tree (#1211).** The supervisor runs the Cordis plugin tree itself and serves
-it to the worker over two inherited descriptors (socket pairs), one per direction (descriptors 4 and 5 of
-the worker). The frames, digests, nonces and fencing are the ones the old Cordis
+**Plugin tree (#1211).** The supervisor starts the Cordis plugin tree as its only other
+child and hands it the other ends of two descriptors it gave the worker (socket pairs),
+one per direction (descriptors 4 and 5 of both); the supervisor keeps no copy, so either
+side's exit is the other's end of input. The tree is launched closed: the supervisor's own
+Node, one fixed program, no shell, the environment `LANG` and `TZ`, and no descriptor but
+stderr and the channel. It inherits the supervisor's confinement (seccomp, AppArmor,
+Seatbelt), as every child does. The frames, digests, nonces and fencing are the ones the old Cordis
 child used; only the transport changed. The worker starts no tree; its only Node process
 is the `node --version` check that the reviewed composition records. A boot is
 one session on that channel: it starts with `bootstrap.hello` and ends with
 `runtime.shutdown`, so the #1344 maintenance restart is a new hello on the same
 channel. The hello names its composition by digest, and the tree composes the
-booted profile's scope that has that digest; it reads no setting. The supervisor
-now holds the tree's in-memory call data while a call runs, as the child did (same
-user, same platform protections); its environment is still only `LANG` and `TZ`.
+booted profile's scope that has that digest; it reads no setting. The tree's
+process holds the in-memory call data while a call runs, as the old child did (same
+user, same platform protections).
 
 **Environment.** The supervisor's environment is `LANG` and `TZ`, and it refuses to
 start with any other name. The launcher step writes the backend's environment and
@@ -2024,12 +2029,17 @@ HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a do
 to Cordis is refused with `composition_bundle_not_selected` while the profile drops
 it; moving it back to legacy still works.
 
-The plugin tree runs in a thread of the supervisor (`tree_thread.ts`), never a process
-of its own; the supervisor's own thread only relays the channel and watches the worker.
-A plugin that blocks (a busy loop, or a native call that never returns) holds up only the
-tree: its calls pass their deadlines, the worker's session fences and the worker stops
-(exit 77), and the supervisor, which sees the worker exit at once, ends the tree thread
-and exits with the worker's code without waiting for it.
+The plugin tree runs in its own process (`tree_process.ts`), in a process group of its
+own. A plugin that blocks (a busy loop, or a native call that never returns) holds up only
+the tree: its calls pass their deadlines, the worker's session fences and the worker stops
+(exit 77). Whenever the worker exits, for any reason, the supervisor kills the tree's
+group, reaps it and exits with the worker's code. On SIGTERM or SIGINT the supervisor
+stops the worker in order first, so the same holds. A tree that exits or crashes while
+the worker serves is `plugin_tree_crashed` (exit 76), and one that fenced its channel is
+`plugin_tree_lost` (76): the worker is told by parent loss and stops in order. Only a
+supervisor killed outright (SIGKILL) cannot clean up; the worker then sees parent loss,
+and the tree sees the end of its channel and exits, unless a plugin is blocking it.
+Compose and systemd kill the whole container or cgroup in that case.
 
 **Limits.** Evidence is for Linux native
 hosts, plus one manual start, stop and restart of both Compose backends on Docker

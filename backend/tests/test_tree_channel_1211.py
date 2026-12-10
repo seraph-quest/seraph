@@ -25,12 +25,13 @@ from src.runtime_plugins.tree_channel import InheritedChannel, tree_descriptors_
 # The supervisor's tree, outside the supervisor: every session the channel carries, on stdin and stdout.
 _SERVE = ("import { serveTree } from %r;\n"
           "await serveTree(process.stdin, process.stdout);\n")
-# A required plugin that does not start: every composition starts its plugins and then fails.
+# A required plugin that does not start: Cordis reports an error while the plugins start (as it does for a
+# plugin whose apply throws), so the composition is not ready and its start fails.
 _START_FAILS = ("import { Composition } from %r;\n"
                 "const start = Composition.prototype.start;\n"
                 "Composition.prototype.start = async function () {\n"
-                "  await start.call(this);\n"
-                "  throw new Error('required plugin failed to start');\n"
+                "  this.context.logger('plugin').error('apply failed');\n"
+                "  return start.call(this);\n"
                 "};\n")
 
 
@@ -310,109 +311,128 @@ def test_only_pipes_or_socket_pairs_are_a_channel(tmp_path):
 
 
 def test_the_tree_is_composed_by_the_supervisor_not_a_child():
-    """The supervisor serves the tree itself, in a thread and never a process; the worker host names the two
-    channel descriptors."""
+    """The supervisor starts the tree as its only other child, with this Node and one fixed program; the worker
+    host names the two channel descriptors."""
     root = PACKAGE_ROOT / "src"
     managed = (root / "managed.ts").read_text()
     host = (root / "worker_host.ts").read_text()
-    assert "TREE_THREAD" in managed and "new Worker(entry" in host
-    assert "serveTree(input, output)" in (root / "tree_thread.ts").read_text()
+    assert "TREE_PROGRAM" in managed and "spawn(process.execPath, [program]" in host
+    assert "serveTree(input, output)" in (root / "tree_process.ts").read_text()
     assert "TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 })" in host
     assert asyncio.iscoroutinefunction(InheritedChannel.open_session)
 
 
-# ------------------------------------------------------------------ the tree thread
+# ------------------------------------------------------------------ the tree's process
 
-# The supervisor's own worker host, with a stand-in worker and a stand-in tree thread: what the supervisor does
-# when its worker exits while a plugin blocks the tree thread. The production supervisor's argv and environment are
-# closed, so the stand-ins come in here, never through it.
+# The supervisor's own worker host, with a stand-in worker and a stand-in tree program, and the supervisor's own
+# stop handling: what it does when its worker exits, or it is told to stop, while a plugin blocks the tree. The
+# production supervisor's argv and environment are closed, so the stand-ins come in here, never through it.
 _SUPERVISE = ("import { WorkerHost } from %r;\n"
               "const host = new WorkerHost({ interpreter: process.env.T_PY, backendRoot: process.env.T_ROOT },\n"
-              "  worker => { process.stdout.write(JSON.stringify({ worker }) + '\\n'); }, new URL(process.env.T_THREAD));\n"
+              "  worker => { process.stdout.write(JSON.stringify({ worker }) + '\\n'); }, process.env.T_TREE);\n"
+              "process.on('SIGTERM', () => host.stop());\n"
               "const outcome = await host.run();\n"
               "process.exit(outcome.code);\n")
-# The worker answers its hello, exits with 3 when told to (SIGTERM) and with 71 on parent loss (its stdin closes).
+# The worker answers its hello and its shutdown (then exits 0), exits 3 on SIGTERM and 71 on parent loss.
 _WORKER = ("import json, os, signal, struct, sys\n"
            "signal.signal(signal.SIGTERM, lambda *_: os._exit(3))\n"
-           "length = struct.unpack('>I', sys.stdin.buffer.read(4))[0]\n"
-           "hello = json.loads(sys.stdin.buffer.read(length))\n"
-           "body = json.dumps({'protocol': 1, 'boot_nonce': hello['boot_nonce'], 'request_id': hello['request_id'],\n"
-           "                   'seq': 1, 'kind': 'response', 'method': 'worker.hello', 'payload': {'state': 'ready',\n"
-           "                   'workspace_lock': 'held', 'mandatory_ready': True, 'pid': os.getpid()}}).encode()\n"
-           "sys.stdout.buffer.write(struct.pack('>I', len(body)) + body)\n"
-           "sys.stdout.buffer.flush()\n"
-           "sys.stdin.buffer.read()\n"
-           "os._exit(71)  # parent loss: the supervisor closed its stdin\n")
-# A plugin that never yields: once it has said so on the readiness pipe, a JS busy loop, or a blocking read on a
-# pipe that never gets data.
+           "def read():\n"
+           "    header = sys.stdin.buffer.read(4)\n"
+           "    if len(header) < 4:\n"
+           "        os._exit(71)  # parent loss: the supervisor closed its stdin\n"
+           "    return json.loads(sys.stdin.buffer.read(struct.unpack('>I', header)[0]))\n"
+           "def answer(frame, payload):\n"
+           "    body = json.dumps({'protocol': 1, 'boot_nonce': frame['boot_nonce'], 'request_id': frame['request_id'],\n"
+           "                       'seq': frame['seq'], 'kind': 'response', 'method': frame['method'],\n"
+           "                       'payload': payload}).encode()\n"
+           "    sys.stdout.buffer.write(struct.pack('>I', len(body)) + body)\n"
+           "    sys.stdout.buffer.flush()\n"
+           "answer(read(), {'state': 'ready', 'workspace_lock': 'held', 'mandatory_ready': True, 'pid': os.getpid()})\n"
+           "answer(read(), {'state': 'stopped', 'workspace_lock': 'released'})\n"
+           "os._exit(0)\n")
+# A plugin that never yields, once it has said so (with its pid) on stderr: a JS busy loop, or a blocking read of a
+# FIFO that it holds open itself, so no end of input ever comes (`{fifo}` is the test's FIFO).
+_SAYS_SO = "process.stderr.write(JSON.stringify({ tree: process.pid }) + '\\n');\n"
 _BLOCKING_PLUGINS = {
-    "busy_loop": "import { writeSync } from 'node:fs';\nwriteSync(Number(process.env.T_READY), 'x');\nfor (;;) {}\n",
-    "native_call": ("import { readSync, writeSync } from 'node:fs';\nwriteSync(Number(process.env.T_READY), 'x');\n"
-                    "readSync(Number(process.env.T_BLOCK), Buffer.alloc(1));\n"),
+    "busy_loop": _SAYS_SO + "for (;;) {}\n",
+    "native_call": ("import { openSync, readSync } from 'node:fs';\n"
+                    "const fd = openSync({fifo!r}, 'r+');\n" + _SAYS_SO + "readSync(fd, Buffer.alloc(1));\n"),
 }
 
 
-def _supervise(spawned, tmp_path, plugin: str, block_read: int) -> tuple[subprocess.Popen, int]:  # noqa: F811
-    """Start the stand-in supervisor; return it and its worker's pid once the plugin has said it is running."""
+def _line(stream, what: str) -> dict:
     import json
     import select
+    readable, _, _ = select.select([stream], [], [], 60)  # a hang guard, never the synchronisation
+    assert readable, what
+    return json.loads(stream.readline())
+
+
+def _supervise(spawned, tmp_path, plugin: str) -> tuple[subprocess.Popen, int, int]:  # noqa: F811
+    """Start the stand-in supervisor; return it, its worker's pid and its tree's pid once both are running."""
+    import json
     import sys
 
     root = tmp_path / "backend"
     (root / "src" / "runtime_plugins").mkdir(parents=True)
     (root / "src" / "runtime_plugins" / "worker.py").write_text(_WORKER)
-    thread = tmp_path / "plugin.mjs"
-    thread.write_text(plugin)
-    ready = spawned.ready_pipe()
+    fifo = tmp_path / "never-written"
+    os.mkfifo(fifo)
+    tree = tmp_path / "tree.mjs"
+    tree.write_text(plugin.replace("{fifo!r}", json.dumps(str(fifo))))
     launch_read, launch_write = os.pipe()
     try:
         supervisor = spawned.popen(
             ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{launch_read}', str(_node()), "--input-type=module", "-e",
              _SUPERVISE % str(PACKAGE_ROOT / "dist/src/worker_host.js")],
-            ready=ready, pass_fds=(launch_read, block_read), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env={**CHILD_ENV, "T_PY": sys.executable, "T_ROOT": str(root), "T_THREAD": thread.as_uri(),
-                 "T_READY": str(ready.child_fd), "T_BLOCK": str(block_read)})
+            pass_fds=(launch_read,), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**CHILD_ENV, "T_PY": sys.executable, "T_ROOT": str(root), "T_TREE": str(tree)})
     finally:
         os.close(launch_read)
         os.close(launch_write)
-    assert ready.wait() == b"x"
-    readable, _, _ = select.select([supervisor.stdout], [], [], 60)  # a hang guard, never the synchronisation
-    assert readable, "the worker never became ready"
-    return supervisor, json.loads(supervisor.stdout.readline())["worker"]
+    worker = _line(supervisor.stdout, "the worker never became ready")["worker"]
+    tree_pid = _line(supervisor.stderr, "the tree never started")["tree"]
+    return supervisor, worker, tree_pid
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 @pytest.mark.parametrize("plugin", sorted(_BLOCKING_PLUGINS))
 def test_a_blocked_tree_never_keeps_the_supervisor_after_its_worker_exits(spawned, tmp_path, plugin):  # noqa: F811
-    """Fifth review of #1211 PR B: the tree runs in a thread, so a plugin that blocks (a busy loop or a native
-    call that never returns) cannot stop the supervisor seeing its worker exit. It exits at once with the
-    worker's code, so Compose and systemd restart it as usual."""
-    block_read, block_write = os.pipe()  # never written: a read on it never returns
-    try:
-        supervisor, worker = _supervise(spawned, tmp_path, _BLOCKING_PLUGINS[plugin], block_read)
-        # The plugin now blocks the tree thread.
-        os.kill(worker, signal.SIGTERM)
-        assert supervisor.wait(timeout=60) == 3  # a hang guard: without the thread this never returns
-    finally:
-        os.close(block_read)
-        os.close(block_write)
+    """Fifth review of #1211 PR B: a plugin that blocks (a busy loop, or a native call that never returns) cannot
+    keep the supervisor: when the worker exits it kills the tree's process group, reaps it and exits with the
+    worker's code, so Compose and systemd restart it as usual. No tree process is left."""
+    supervisor, worker, tree = _supervise(spawned, tmp_path, _BLOCKING_PLUGINS[plugin])
+    os.kill(worker, signal.SIGTERM)
+    assert supervisor.wait(timeout=60) == 3  # a hang guard, never the synchronisation
+    assert _gone(tree)
 
 
-def test_a_plugin_that_crashes_the_tree_thread_stops_the_worker_in_order(spawned, tmp_path):  # noqa: F811
-    """A plugin that throws outside any call ends the tree thread: the worker is told by parent loss, stops in
+def test_a_stopped_supervisor_stops_in_order_and_leaves_no_tree(spawned, tmp_path):  # noqa: F811
+    """SIGTERM to the supervisor: the worker stops in order, then the tree's group is killed and reaped, even with a
+    plugin blocking the tree, and the supervisor exits with the worker's clean stop."""
+    supervisor, _worker, tree = _supervise(spawned, tmp_path, _BLOCKING_PLUGINS["busy_loop"])
+    supervisor.send_signal(signal.SIGTERM)
+    assert supervisor.wait(timeout=60) == 0  # a hang guard, never the synchronisation
+    assert _gone(tree)
+
+
+def test_a_plugin_that_crashes_the_tree_stops_the_worker_in_order(spawned, tmp_path):  # noqa: F811
+    """A plugin that throws outside any call ends the tree's process: the worker is told by parent loss, stops in
     order, and the supervisor then ends with plugin_tree_crashed (76)."""
-    block_read, block_write = os.pipe()
-    try:
-        # The plugin throws when the test says so, once the worker is ready.
-        supervisor, _worker = _supervise(spawned, tmp_path, (
-            "import { createReadStream, writeSync } from 'node:fs';\n"
-            "createReadStream('', { fd: Number(process.env.T_BLOCK) })"
-            ".on('data', () => { throw new Error('plugin crashed'); });\n"
-            "writeSync(Number(process.env.T_READY), 'x');\n"), block_read)
-        os.write(block_write, b"x")
-        assert supervisor.wait(timeout=60) == 76  # a hang guard, never the synchronisation
-    finally:
-        os.close(block_read)
-        os.close(block_write)
+    supervisor, worker, tree = _supervise(spawned, tmp_path, (
+        "import { Socket } from 'node:net';\n"
+        "new Socket({ fd: 4, readable: true, writable: false }).resume();  // the channel keeps it running\n"
+        "process.on('SIGUSR2', () => { throw new Error('plugin crashed'); });\n" + _SAYS_SO))
+    os.kill(tree, signal.SIGUSR2)
+    assert supervisor.wait(timeout=60) == 76  # a hang guard, never the synchronisation
+    assert _gone(tree) and _gone(worker)
 
 
 def test_a_serving_worker_without_the_tree_channel_is_refused(tmp_path):

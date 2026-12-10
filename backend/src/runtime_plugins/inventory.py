@@ -718,6 +718,10 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_PW}asyncio.to_thread]": ("lifespan_step", _BOOTSTRAP + "shutdown join of tracked threads"),
         "src.runtime_plugins.application:_provider_worker": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
+        f"{_LS}app.state.provider_worker.activate_facades]": (
+            "lifespan_step", _BOOTSTRAP + "asks the facades again after the boot cutover moved a facade domain (#1211)"),
+        f"{_LS}run_legacy_retirement]": (
+            "lifespan_step", _BOOTSTRAP + "the once-only legacy owner retirement after a verified backup (#1211 R2/R3)"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
         f"{_LS}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
         "src.runtime_plugins.cli:_run_build": ("subprocess process_hook", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build); its SIGTERM/SIGHUP stop the build group"),

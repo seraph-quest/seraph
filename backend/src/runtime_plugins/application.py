@@ -577,11 +577,27 @@ async def _full_services(app: FastAPI):
                     try:
                         # Default Cordis owner cutover (#1019): once per workspace and domain,
                         # forward-only; a missing runtime leaves the domain blocked with its fix.
-                        from src.runtime_plugins.cutover import run_boot_cutover
-                        for receipt in await run_boot_cutover(cordis_host):
+                        from src.runtime_plugins.cutover import FACADE_CUTOVER_DOMAINS, run_boot_cutover
+                        receipts = await run_boot_cutover(cordis_host)
+                        for receipt in receipts:
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
+                        if any(receipt["runtime_domain"] in FACADE_CUTOVER_DOMAINS and "epoch" in receipt
+                               for receipt in receipts):
+                            # #1211: a facade domain moved in this boot, after the host asked its facades;
+                            # ask again so the provider serves under the new owner now, not next start.
+                            await app.state.provider_worker.activate_facades(cordis_host)
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
+                    try:
+                        # #1211 R2/R3: retire the legacy owner as a target, once, after a verified backup.
+                        from src.runtime_plugins.cutover import run_legacy_retirement
+                        retirement = await run_legacy_retirement(app.state.provider_worker.maintenance_backup)
+                        if retirement["state"] != "retired":
+                            logging.getLogger(__name__).warning("Legacy owner retirement %s: %s %s",
+                                                                retirement["state"], retirement["reason"],
+                                                                retirement["domains"])
+                    except Exception:
+                        logging.getLogger(__name__).exception("Legacy owner retirement deferred")
                     # #1209: the optional observer and channel adapters are decided right after
                     # the boot cutover and before any scheduler tick can run (the screenshot
                     # jobs consult this gate), only where consented; a failure degrades them

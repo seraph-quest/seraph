@@ -19,6 +19,13 @@ rest of its changes.
   across reboots. Run it again after updating Seraph or AppArmor. If you run
   the image without our Compose files, give it the same security options and
   run the ownership step yourself.
+- **Keep the pre-retirement backup if you might go back
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)).** The first
+  start of this release takes a workspace backup, then retires the legacy
+  owner. After that, v2026.12.2 and older refuse the workspace ("workspace
+  requires a newer compatible runtime; restore backup for downgrade"). To go
+  back, restore the backup Settings names (Cordis runtime host) with the older
+  release's host CLI.
 
 ### What you will notice
 
@@ -70,7 +77,17 @@ rest of its changes.
   and is never replayed. If a later start ends with Cordis blocked (for example a
   provider report fails), the backend keeps serving settings and repair, but the
   cut-over cockpit API answers `cordis_boot_proof_missing` until a start proves the
-  tree again or you roll the interfaces back to the legacy owner.
+  tree again.
+- **The legacy owner is retired**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Goals, memory,
+  artifacts, capabilities, research, source extraction, conversation and
+  connections now move to Cordis at boot too, on the same proof; inference
+  stays on Python. After its backup, the first start retires the legacy owner:
+  the "Roll ... back to legacy" buttons go, the composition API refuses
+  `legacy` with 409 `composition_legacy_retired`, and Settings shows the backup.
+  If you rolled a domain back to legacy, the retirement waits. That domain keeps
+  its legacy path, Settings names it, and the next start tries again once you
+  cut it over to Cordis.
 
 ### Details
 

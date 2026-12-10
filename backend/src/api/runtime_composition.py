@@ -60,8 +60,10 @@ async def _client_gone(request: Request) -> None:
 
 @router.get("/runtime/composition/domains")
 async def list_domains(request: Request):
+    from src.runtime_plugins.cutover import legacy_retirement_status
     _operator(request)
-    return {"domains": await _domains()}
+    # #1211: whether legacy is still a rollback target here, and what blocks its retirement.
+    return {"domains": await _domains(), "legacy_retirement": legacy_retirement_status()}
 
 
 @router.get("/runtime/composition/dump")
@@ -92,6 +94,11 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     if body.confirm_domain != domain:
         raise HTTPException(status_code=422, detail={"code": "composition_confirmation_required",
                                                      "recovery_action": "confirm_domain"})
+    from src.runtime_plugins.cutover import LEGACY_RETIRED_REASON, legacy_retired
+    if body.target == "legacy" and await legacy_retired():
+        # #1211: refused before a lifecycle drain starts; ``transition_domain`` refuses it too.
+        raise HTTPException(status_code=409, detail={"code": LEGACY_RETIRED_REASON,
+                                                     "recovery_action": "restore_pre_retirement_backup"})
     from src.runtime_plugins.lifecycle import LIFECYCLE_DOMAINS, runtime_lifecycle
     if domain in LIFECYCLE_DOMAINS and runtime_lifecycle.managed:
         # #1025: drain at E, flip, reactivate at E+1, as one bounded background

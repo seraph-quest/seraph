@@ -661,6 +661,23 @@ worker's exit ends the tree. Partial because no
 long-running install has used it yet. See the
 [guide section](./12-current-app-guide.md#managed-entry-1210).
 
+**Legacy owner retirement** from
+[#1211](https://github.com/seraph-quest/seraph/issues/1211) (A3.3 slice 8 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+Every runtime domain is now either in the cutover manifest or pinned:
+`seraph.inference.v1` is pinned to Python, and the other eight domains that had no
+entry move to Cordis at boot on that boot's proof. Once per workspace, a process
+holding the owner lease takes a verified in-process backup, then raises the SQLite
+`user_version` to 901 with one audit event naming the backup, so older releases
+refuse the workspace. It refuses (and Seraph still starts) while any domain is
+rolled back to legacy or when the backup fails. After it, legacy is no longer a
+target and the chat, guardian and draft loops give `legacy_owner_retired` instead
+of a legacy turn. The process tree is the Node supervisor, one Python worker and
+the plugin tree; nothing outside composition starts a runtime owner. Partial
+because the journey's native `local_authored_json` step has run only where the
+pinned tool-package profile is supplied, and no operator install has a receipt.
+See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
+
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
 [#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.

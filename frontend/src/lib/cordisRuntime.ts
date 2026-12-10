@@ -118,6 +118,27 @@ export function normalizeRuntimeDomains(value: unknown): RuntimeDomainStatus[] {
       state: item.state as RuntimeDomainStatus["state"], reason: item.reason as string | null, recovery: item.recovery as string | null }];
   });
 }
+/** The legacy owner retirement (#1211): once retired, legacy is no longer a rollback target. */
+export interface LegacyRetirementStatus {
+  state: "pending" | "deferred" | "refused" | "backup_failed" | "retired";
+  reason: string | null; domains: string[]; backup_path: string | null;
+}
+export function normalizeLegacyRetirement(value: unknown): LegacyRetirementStatus | null {
+  if (!record(value) || !["pending", "deferred", "refused", "backup_failed", "retired"].includes(String(value.state))
+    || !nullableText(value.reason) || !Array.isArray(value.domains) || value.domains.length > 64
+    || !value.domains.every(item => typeof item === "string" && item.length <= 64)
+    || !(value.backup_path === null || (typeof value.backup_path === "string" && value.backup_path.length <= 4096))) return null;
+  return { state: value.state as LegacyRetirementStatus["state"], reason: value.reason as string | null,
+    domains: value.domains as string[], backup_path: value.backup_path as string | null };
+}
+/** The Settings line for the retirement; null when there is nothing to say. */
+export function legacyRetirementLabel(status: LegacyRetirementStatus | null): string | null {
+  if (!status) return null;
+  if (status.state === "retired") return `Legacy owner retired. Pre-retirement backup: ${status.backup_path ?? "not recorded"}. To go back to an older release, restore that backup.`;
+  if (status.state === "refused") return `Legacy owner retirement waits: cut ${status.domains.join(", ")} over to Cordis again; it runs at the next start.`;
+  if (status.state === "backup_failed") return `Legacy owner retirement waits: the pre-retirement backup failed (${status.reason ?? "unknown"}); it runs again at the next start.`;
+  return null;
+}
 /** Domains an operator must act on: anything not ready, except a never-seeded inventory. */
 export function blockedRuntimeDomains(domains: RuntimeDomainStatus[]): RuntimeDomainStatus[] {
   return domains.filter(item => item.state !== "ready" && item.state !== "unseeded");

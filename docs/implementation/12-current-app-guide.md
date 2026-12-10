@@ -763,7 +763,8 @@ on the running child's boot proof) every chat ingress runs through the Cordis
 agent loop; a Cordis owner that is not ready, a host that is not admitting, or
 `use_delegation=true` without a ready Cordis delegation owner
 (`delegation_owner_not_ready`, #1020 part 2) blocks chat visibly with the exact
-fix and never falls back to legacy. Rollback is another higher epoch.
+fix and never falls back to legacy. Rollback is another higher epoch, until the
+[legacy owner retirement](#legacy-owner-retirement-1211) removes legacy as a target.
 `/api/runtime/status` reports `chat_runtime {loop, route, owner_epoch, reason,
 recovery}` and the Settings Cordis panel shows it. The WS status line names the
 effective chat route, not the loop: "Chat is using DeepSeek V4.1 Flash via
@@ -1916,7 +1917,8 @@ new connection again and shows the banner again. Any other close keeps its
 bounded backoff reconnect. Even a *successful* WebSocket-domain owner
 transition disconnects the open sockets (they were admitted under the old
 owner): the cockpit shows the block and the operator reconnects with Reconnect
-or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
+or Dismiss. Until the [legacy owner retirement](#legacy-owner-retirement-1211),
+Settings, Diagnostics, Cordis runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
 settings order; in Settings, Diagnostics it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
@@ -2042,7 +2044,8 @@ whole process tree and that group.
 `headless` drops `seraph-cockpit` and `seraph-edge`, so the tree has no settings,
 HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a domain
 to Cordis is refused with `composition_bundle_not_selected` while the profile drops
-it; moving it back to legacy still works.
+it; moving it back to legacy still works until the
+[legacy owner retirement](#legacy-owner-retirement-1211).
 
 The plugin tree runs in its own process (`tree_process.ts`), in a process group of its
 own. A plugin that blocks (a busy loop, or a native call that never returns) holds up only
@@ -2111,6 +2114,59 @@ built cockpit itself, so it needs no Node for that.
 This mode runs without the managed entry: the launcher starts the server directly,
 because there is no Node to supervise it. It holds the workspace owner lease like a full start. A Cordis child lost
 after a full start keeps its per-domain blocks; it does not become management-only.
+
+### Legacy owner retirement (#1211)
+
+The last #1211 slice (#1026 §7 phase 3) ends the legacy owner as a target.
+
+**Every domain is transferable or pinned (decision R1).** The nine domains that had
+no manifest entry are settled. `seraph.inference.v1` is pinned to its Python owner
+like the other trust services (`trust.TRUST_SERVICES`); its row never left the
+legacy owner, so pinning changes no epoch. goals, memory, artifacts, capabilities,
+research, source-extraction, conversation and connections join the cutover manifest
+(`cutover.R1_DOMAINS`), proof-gated like the interfaces: boot moves each only when the
+running plugin tree proves its plugin, and otherwise it keeps its legacy owner, the
+same Python mechanism, ready. When boot moves goals, memory or artifacts, it asks the
+facades again (`ProviderWorker.activate_facades`) so their providers serve under the
+new owner in that boot.
+
+**The retirement (decisions R2, R3).** Right after the boot cutover,
+`cutover.run_legacy_retirement` runs once per workspace:
+
+1. It runs only in a process that holds the workspace owner lease (the managed entry,
+   production). Elsewhere it reports `deferred` (`composition_owner_lease_missing`).
+2. If an operator rolled any manifest domain back to legacy, it refuses
+   (`refused`, `legacy_retirement_domains_rolled_back`) and Seraph still starts.
+   That install keeps its legacy path; Settings names the domains to cut over again,
+   and the next start tries again.
+3. It takes a workspace backup through the state provider's in-process maintenance
+   backup (the same `backup_workspace` archive the host CLI restores, published only
+   once a restore accepts it). If the backup fails or leaves no archive, it refuses
+   (`backup_failed`) and changes nothing; the next start tries again.
+4. In one composition writer it checks the rollbacks again, raises the SQLite
+   `user_version` from 900 to 901 (`LEGACY_RETIRED_SCHEMA`) and records one
+   `runtime_composition_legacy_retired` audit event with the backup path, its
+   manifest digest and every owner row.
+
+v2026.12.2 and older refuse a workspace above 900 at start ("workspace requires a
+newer compatible runtime; restore backup for downgrade"), so going back to them
+needs the pre-retirement backup. Restoring that backup gives a workspace at 900,
+which the new release retires again at its next start.
+
+**After it.** `POST /api/runtime/composition/domains/{domain}/owner` refuses
+`target: "legacy"` with 409 `composition_legacy_retired` (recovery
+`restore_pre_retirement_backup`), before any lifecycle drain starts;
+`transition_domain` refuses it too, also inside its writer. Settings hides "Roll
+chat back to legacy" and "Roll interfaces back to legacy" and shows the backup path.
+Rollback is a re-cut over to Cordis at a higher epoch, or the previous release with
+the pre-retirement backup. A chat, guardian or WorkBoard draft owner row that is
+still legacy after the retirement runs no in-process loop: it is a typed block,
+`legacy_owner_retired`, whose fix is a restart (so boot moves it) or that backup.
+Pinned rows keep `owner_kind = legacy` and their digest (D2).
+
+`/api/runtime/status` and `GET /api/runtime/composition/domains` report
+`legacy_retirement {state, reason, domains, backup_path}`; `state` is `pending`,
+`deferred`, `refused`, `backup_failed` or `retired`.
 
 ### Browser capability seam (#1327)
 

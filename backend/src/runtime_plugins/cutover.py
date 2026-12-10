@@ -45,6 +45,20 @@ OPERATOR_EVENT = "runtime_composition_operator_transition"
 # A boot step on an already marked domain: finishing its cutover or refreshing its digest.
 BOOT_EVENT = "runtime_composition_domain_boot_transition"
 TARGETS = frozenset({"legacy", "cordis"})
+# #1211 decision R2/R3: the once-only retirement of the legacy owner as a target.
+RETIREMENT_EVENT = "runtime_composition_legacy_retired"
+LEGACY_RETIRED_REASON = "composition_legacy_retired"
+# The typed block a legacy in-process loop gives once the legacy owner is retired.
+LEGACY_LOOP_RETIRED_REASON = "legacy_owner_retired"
+LEGACY_LOOP_RETIRED_RECOVERY = ("The legacy owner is retired on this workspace (#1211), so this domain no longer "
+                                "runs the in-process loop. Restart Seraph so the boot cutover moves it to Cordis "
+                                "(./manage.sh -e dev local up, or ./manage.sh -e prod up -d --build under Docker); "
+                                "to go back to an older release, restore the pre-retirement backup named in Settings.")
+
+
+def legacy_loop_retired_status(owner_epoch: int, **extra) -> dict:
+    return {"loop": "blocked", "owner_epoch": owner_epoch, "reason": LEGACY_LOOP_RETIRED_REASON,
+            "recovery": LEGACY_LOOP_RETIRED_RECOVERY, **extra}
 
 
 @dataclass(frozen=True)
@@ -119,6 +133,16 @@ register_cutover_domain("seraph.mail.v1")  # #1333
 register_cutover_domain("seraph.calendar.v1")  # #1334
 register_cutover_domain("seraph.github.v1")  # #1335
 register_cutover_domain("seraph.connectors.v1")  # #1309
+# #1211 decision R1: the remaining transferable domains. goals, memory and artifacts use the facade
+# activation #1342 built (``ProviderWorker.activate_facades``); the other five are decided by their
+# plugins in the running tree. Inference is pinned instead (``trust.TRUST_SERVICES``). Proof-gated:
+# each moves only on this boot's proof, so a host without a running tree keeps its legacy owner,
+# the same Python mechanism, ready.
+FACADE_CUTOVER_DOMAINS = ("seraph.goals.v1", "seraph.memory.v1", "seraph.artifacts.v1")
+R1_DOMAINS = (*FACADE_CUTOVER_DOMAINS, "seraph.capabilities.v1", "seraph.research.v1",
+              "seraph.source-extraction.v1", "seraph.conversation.v1", "seraph.connections.v1")
+for _domain in R1_DOMAINS:
+    register_cutover_domain(_domain)
 
 
 # ---------------------------------------------------------------- legacy turn gate
@@ -219,7 +243,8 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1",
                                  "seraph.mail.v1",  # #1333
                                  "seraph.calendar.v1",  # #1334
                                  "seraph.github.v1",  # #1335
-                                 "seraph.connectors.v1"})  # #1309
+                                 "seraph.connectors.v1",  # #1309
+                                 *R1_DOMAINS})  # #1211
 
 
 def _proved_now(host, domain: str) -> bool:
@@ -290,6 +315,10 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
         raise CompositionBindingError(PIN_REFUSED_REASON)
     if domain not in {entry.domain for entry in _MANIFEST} or target not in TARGETS:
         raise CompositionBindingError("composition_cutover_domain_invalid")
+    if target == "legacy" and await legacy_retired():
+        # #1211: after the retirement no transferable domain moves back to the legacy owner. Rollback is a
+        # re-cut over at a new epoch, or the previous release with the pre-retirement backup.
+        raise CompositionBindingError(LEGACY_RETIRED_REASON)
     if target == "cordis" and not _selected_by_profile(domain):
         # #1210: this boot's child does not compose the plugin, so no boot proof can arrive. The row would
         # stay blocked, also after going back to a profile that selects it.
@@ -305,6 +334,9 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
                 if expected_epoch is not None and row.epoch != expected_epoch:
                     raise CompositionBindingError("composition_owner_changed")
                 _check_dependencies(rows, domain, target)
+                if target == "legacy" and await _retired_in(db):
+                    # Re-checked in the writer: the retirement and this move never interleave.
+                    raise CompositionBindingError(LEGACY_RETIRED_REASON)
                 prior = _checked_row(row).payload() | {"state": row.state}
                 await _move(db, domain, target, host)
                 current = (await inventory(db))[domain]
@@ -400,5 +432,110 @@ async def run_boot_cutover(host) -> list[dict]:
     return receipts
 
 
-__all__ = ["BOOT_EVENT", "CUTOVER_EVENT", "OPERATOR_EVENT", "PROOF_GATED_DOMAINS", "RECOVERY_EVENT", "CompositionDependency", "CutoverDomain",
+# ---------------------------------------------------------------- retirement (#1211 R2/R3)
+
+_retirement: dict = {"state": "pending", "reason": None, "domains": [], "backup_path": None}
+
+
+def legacy_retirement_status() -> dict:
+    """This process's view of the retirement, for status and Settings."""
+    return dict(_retirement, domains=list(_retirement["domains"]))
+
+
+def _set_retirement(state: str, *, reason: str | None = None, domains=(), backup_path: str | None = None) -> dict:
+    _retirement.update(state=state, reason=reason, domains=sorted(domains), backup_path=backup_path)
+    return legacy_retirement_status()
+
+
+async def _retired_in(db) -> bool:
+    from sqlalchemy import text
+    from src.db.engine import LEGACY_RETIRED_SCHEMA
+    return (await db.execute(text("PRAGMA user_version"))).scalar_one() >= LEGACY_RETIRED_SCHEMA
+
+
+async def legacy_retired() -> bool:
+    """Whether this workspace recorded the retirement (its forward-only schema marker)."""
+    from src.db.engine import get_session
+    async with get_session() as db:
+        return await _retired_in(db)
+
+
+async def _rolled_back_domains(db) -> list[str]:
+    """Manifest domains an operator moved back to legacy: marked, and legacy-owned now."""
+    rows = await inventory(db)
+    marked = await _cut_over_domains(db)
+    return [entry.domain for entry in _MANIFEST
+            if entry.domain in marked and rows.get(entry.domain) is not None
+            and rows[entry.domain].owner_kind == "legacy"]
+
+
+async def _last_retirement_backup(db) -> str | None:
+    from sqlalchemy import select
+    from src.db.models import AuditEvent
+    raw = (await db.execute(select(AuditEvent.details_json).where(AuditEvent.event_type == RETIREMENT_EVENT)
+                            .order_by(AuditEvent.created_at.desc()).limit(1))).scalar_one_or_none()
+    try:
+        return json.loads(raw or "{}").get("backup_path")
+    except ValueError:
+        return None
+
+
+async def run_legacy_retirement(backup) -> dict:
+    """Retire the legacy owner as a target, once per workspace (#1211 R2/R3).
+
+    Runs after the boot cutover. It refuses, and Seraph still starts, while any manifest domain is
+    rolled back to legacy: that install keeps its legacy path, status and Settings name the domains
+    to re-cut over, and the next start tries again. Otherwise it first takes a verified workspace
+    backup through ``backup`` (the state provider's in-process maintenance backup) and refuses when
+    that fails. Then, in one composition writer, it re-checks the rollbacks, raises the SQLite
+    ``user_version`` to ``LEGACY_RETIRED_SCHEMA`` and records one audit event naming the backup.
+    Older releases refuse a workspace above their schema (``workspace requires a newer compatible
+    runtime``), so going back needs that backup. It runs only in a process that holds the workspace
+    owner lease (the managed entry or production): a backup and a one-way schema change need it.
+    """
+    from config.settings import settings  # noqa: F401 - settings load before the lease check
+    from src.db.engine import LEGACY_RETIRED_SCHEMA, get_session
+    from src.workspace.lifecycle import lifecycle_fence_marker
+    from src.workspace.production import runtime_workspace_owner_held
+    from sqlalchemy import text
+    if not runtime_workspace_owner_held():
+        return _set_retirement("deferred", reason="composition_owner_lease_missing")
+    async with get_session() as db:
+        if await _retired_in(db):
+            return _set_retirement("retired", backup_path=await _last_retirement_backup(db))
+        rolled_back = await _rolled_back_domains(db)
+    if rolled_back:
+        logger.warning("Legacy owner retirement refused: re-cut over %s from Settings", ", ".join(rolled_back))
+        return _set_retirement("refused", reason="legacy_retirement_domains_rolled_back", domains=rolled_back)
+    try:
+        receipt = await backup()
+    except Exception as exc:  # noqa: BLE001 - any failed backup refuses the one-way step
+        reason = getattr(exc, "reason_code", None) or "legacy_retirement_backup_failed"
+        logger.warning("Legacy owner retirement refused: the pre-retirement backup failed (%s)", reason)
+        return _set_retirement("backup_failed", reason=reason)
+    archive = (receipt or {}).get("archive_path")
+    from pathlib import Path
+    if (receipt or {}).get("status") != "created" or not archive or not Path(archive).is_file():
+        return _set_retirement("backup_failed", reason="legacy_retirement_backup_unverified")
+    with lifecycle_fence_marker():
+        async with get_session() as db:
+            async with composition_writer(db):
+                rolled_back = await _rolled_back_domains(db)
+                if rolled_back:
+                    return _set_retirement("refused", reason="legacy_retirement_domains_rolled_back",
+                                           domains=rolled_back)
+                rows = await inventory(db)
+                await db.execute(text(f"PRAGMA user_version = {int(LEGACY_RETIRED_SCHEMA)}"))
+                await _audit(db, RETIREMENT_EVENT, {
+                    "schema": LEGACY_RETIRED_SCHEMA, "backup_path": archive,
+                    "backup_manifest_sha256": receipt.get("archive_manifest_sha256"),
+                    "owners": {domain: {"owner_kind": row.owner_kind, "epoch": row.epoch, "state": row.state}
+                               for domain, row in sorted(rows.items())}}, actor="runtime")
+    logger.warning("Legacy owner retired; the pre-retirement backup is %s", archive)
+    return _set_retirement("retired", backup_path=archive)
+
+
+__all__ = ["BOOT_EVENT", "FACADE_CUTOVER_DOMAINS", "LEGACY_LOOP_RETIRED_REASON", "LEGACY_RETIRED_REASON",
+           "legacy_loop_retired_status", "R1_DOMAINS", "RETIREMENT_EVENT",
+           "legacy_retired", "legacy_retirement_status", "run_legacy_retirement", "CUTOVER_EVENT", "OPERATOR_EVENT", "PROOF_GATED_DOMAINS", "RECOVERY_EVENT", "CompositionDependency", "CutoverDomain",
            "cutover_manifest", "legacy_turns", "register_cutover_domain", "run_boot_cutover", "transition_domain"]

@@ -16,8 +16,8 @@ from tests.test_inference_accounting import accounting_db  # noqa: F401
 from tests.test_research_native_vertical import real_auth  # noqa: F401
 from src.runtime_plugins.agent_turns import AGENT_LOOP_DOMAIN, chat_runtime_status
 from src.runtime_plugins.bridge import CordisHost
-from src.runtime_plugins.cutover import (BOOT_EVENT, CUTOVER_EVENT, OPERATOR_EVENT, LegacyTurnGate, legacy_turns,
-                                         run_boot_cutover, transition_domain)
+from src.runtime_plugins.cutover import (BOOT_EVENT, CUTOVER_EVENT, OPERATOR_EVENT, R1_DOMAINS, LegacyTurnGate,
+                                         legacy_turns, run_boot_cutover, transition_domain)
 from src.runtime_plugins.guardian_turns import GUARDIAN_DOMAIN
 from src.runtime_plugins.ownership import PRESETS_DOMAIN, CompositionBindingError
 from src.workflows.job_runtime import DurableJobRepository
@@ -43,7 +43,8 @@ OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.
                      "seraph.mail.v1",  # #1333 capability seam
                      "seraph.calendar.v1",  # #1334 capability seam
                      "seraph.github.v1",  # #1335 capability seam
-                     "seraph.connectors.v1"]  # #1309 capability seam
+                     "seraph.connectors.v1",  # #1309 capability seam
+                     *R1_DOMAINS]  # #1211 decision R1: the remaining transferable domains, proof-gated
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 # #1211: proof-gated like the lifecycle domains. Without proof the ones with no prerequisite are deferred;

@@ -44,7 +44,9 @@ TRUST_SERVICES: tuple[TrustService, ...] = (
     TrustService("authority", "seraph.authority.v1", "seraph.authority.v1", True, "#1024"),
     TrustService("audit", "seraph.audit.v1", "seraph.audit.v1", True, "#1024"),
     TrustService("job_and_effect_ledger", "seraph.tasks.v1", "seraph.tasks.v1", True, "#1198"),
-    TrustService("inference_policy", "seraph.inference.v1", "seraph.inference.v1", False, "target (ADR-036 §5)"),
+    # #1211 decision R1: inference policy is pinned like the other trust services. Its row never left
+    # the legacy Python owner (it was never in the cutover manifest), so pinning changes no epoch or digest.
+    TrustService("inference_policy", "seraph.inference.v1", "seraph.inference.v1", True, "#1211"),
     TrustService("execution_guard", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("operator_authentication", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("credential_vault", "seraph.vault.v1", "seraph.vault.v1", True, "#1199"),

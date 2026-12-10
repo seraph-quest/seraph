@@ -193,6 +193,10 @@ async def chat_runtime_status(host=None) -> dict:
                              "back to the legacy loop from Settings.") if row.owner_kind == "cordis"
                 else "Finish the agent-loop owner transition (cutover or rollback) from Settings."}
     if row.owner_kind == "legacy":
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1211: no legacy in-process loop after the retirement; a typed block with the fix.
+            return legacy_loop_retired_status(row.epoch, route="chat_agent", owner_kind="legacy")
         return {"loop": LOOP_NAMES["legacy"], "route": "chat_agent", "owner_epoch": row.epoch, "reason": None,
                 "recovery": None, "owner_kind": "legacy"}
     presets = rows.get(PRESETS_DOMAIN)

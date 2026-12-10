@@ -341,12 +341,16 @@ describe("Settings tabs (#1280 PR 2)", () => {
   });
 
   it("keeps the active tab in view when the narrow tab bar resizes", () => {
-    const callbacks: ResizeObserverCallback[] = [];
+    const observers: Array<{ callback: ResizeObserverCallback; live: boolean }> = [];
     vi.stubGlobal("ResizeObserver", class {
-      constructor(callback: ResizeObserverCallback) { callbacks.push(callback); }
+      private entry: { callback: ResizeObserverCallback; live: boolean };
+      constructor(callback: ResizeObserverCallback) {
+        this.entry = { callback, live: true };
+        observers.push(this.entry);
+      }
       observe() {}
       unobserve() {}
-      disconnect() {}
+      disconnect() { this.entry.live = false; }
     });
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
@@ -364,8 +368,13 @@ describe("Settings tabs (#1280 PR 2)", () => {
     expect(bar.scrollLeft).toBe(0);
     // The bar narrows (a rotated phone): the resize brings Diagnostics back into view.
     width = 300;
-    act(() => { for (const callback of callbacks) callback([], {} as ResizeObserver); });
+    // Only observers still connected run: the ones from earlier tabs were disconnected.
+    act(() => { for (const o of observers) if (o.live) o.callback([], {} as ResizeObserver); });
     expect(bar.scrollLeft).toBe(300);
+    expect(observers.some((o) => o.live)).toBe(true);
+    // Closing Settings disconnects the tab bar's observer.
+    act(() => { useChatStore.setState({ settingsPanelOpen: false }); });
+    expect(observers.every((o) => !o.live)).toBe(true);
   });
 
   it("shows the release version in the footer, not a fixed v0.1", () => {

@@ -88,7 +88,7 @@ export function CapabilityChecksPanel({ modelFabric, modelFabricStale, onRefresh
     }
   }
 
-  // Runs every capability the selected route needs, one billed canary at a
+  // Runs every capability the selected route needs, one canary at a
   // time on the shared single-flight lane, and stops at the first failure so
   // a broken route does not keep spending.
   async function proveRoute() {

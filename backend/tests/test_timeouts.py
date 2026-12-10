@@ -102,7 +102,6 @@ class TestRestChatTimeout:
         assert response.json()["response"] == "hello back"
         mock_build_agent.assert_called_once_with()
 
-
     @patch("src.api.chat.get_current_tool_policy_mode", return_value="safe")
     @patch("src.api.chat.log_agent_run_event", new_callable=AsyncMock)
     @patch("src.api.chat.get_or_create_profile", new_callable=AsyncMock)

@@ -2408,3 +2408,12 @@ async def test_stale_verified_handoff_is_rejected_after_newer_failed_attempt(asy
         assert await review_service.backfill_verified_handoffs(db) == 0
         assert child_backfill.status is WorkBoardStatus.blocked
         assert child_backfill.block_reason == review_service._HANDOFF_RECONCILIATION_REASON
+
+
+def test_near_tee_unsupported_route_label_says_where_to_look():
+    from src.model_fabric import retirement
+
+    assert retirement.inactive_route_label(retirement.NEAR_TEE_ROUTE_UNSUPPORTED_REASON) == (
+        "This capability is not yet available on NEAR TEE; nothing was contacted. "
+        "See Settings → Model (near_tee_route_unsupported)"
+    )

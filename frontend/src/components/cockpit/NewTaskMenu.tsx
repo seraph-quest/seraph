@@ -130,6 +130,8 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
     };
     try {
       const response = await apiFetch(`${API_URL}${TASK_TYPES_PATH}`, { signal: controller.signal });
+      // A superseded or unmounted read leaves its body unread.
+      if (request !== requestRef.current) return;
       const payload: unknown = await response.json().catch(() => null);
       if (request !== requestRef.current) return;
       const parsed = response.ok ? parseTaskTypes(payload) : null;
@@ -320,6 +322,9 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
                 const reason = reasonFor(item);
                 const labelId = `${baseId}-label-${index}`;
                 const descriptionId = `${baseId}-description-${index}`;
+                // Separate ids, so the description and the reason are read
+                // with a space between them.
+                const reasonId = `${baseId}-reason-${index}`;
                 return (
                   <li key={item.id} role="none">
                     <button
@@ -328,15 +333,15 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
                       tabIndex={-1}
                       className="new-task-menu-item"
                       aria-labelledby={labelId}
-                      aria-describedby={descriptionId}
+                      aria-describedby={reason ? `${descriptionId} ${reasonId}` : descriptionId}
                       aria-disabled={reason ? true : undefined}
                       data-task-type={item.id}
                       onClick={() => choose(item)}
                     >
                       <span id={labelId} className="new-task-menu-label">{item.label}</span>
-                      <span id={descriptionId} className="new-task-menu-description">
-                        {item.description}
-                        {reason ? <span className="new-task-menu-reason"> {reason}</span> : null}
+                      <span className="new-task-menu-description">
+                        <span id={descriptionId}>{item.description}</span>
+                        {reason ? <> <span id={reasonId} className="new-task-menu-reason">{reason}</span></> : null}
                       </span>
                     </button>
                   </li>

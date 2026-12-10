@@ -217,3 +217,22 @@ async def test_an_abandoned_call_still_ends_at_its_own_deadline(fake_clock):  # 
         if host._cleanup_task is not None:
             host._cleanup_task.cancel()
             await asyncio.gather(host._cleanup_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_deadline_during_a_stop_leaves_the_call_to_the_stop(fake_clock):  # noqa: F811
+    """A stop under way (quiescing) owns every call still open: an abandoned call's deadline passing then does not
+    fence the session, and the call keeps its invocation until the stop settles it."""
+    host, session, lost = _host(dispatch=object())
+    scope = _scope(host)
+    try:
+        request = await _cancelled(host, session, scope)
+        watch = host._tasks[f"abandoned-{request['request_id']}"]
+        [remaining] = await timers_pending(fake_clock, what="the abandoned call waits on its own deadline")
+        host.state = "quiescing"  # what stop() sets before it drains
+        fake_clock.advance(remaining)
+        await watch
+        assert lost == [] and host._cleanup_task is None
+        assert request["request_id"] in host._pending and "job:original" in host._native_inflight
+    finally:
+        await _close(host)

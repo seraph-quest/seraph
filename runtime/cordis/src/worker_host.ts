@@ -8,7 +8,7 @@
  *
  * The plugin tree's channel (#1211) is two more inherited descriptors, one per direction: the worker reads
  * frames on 4 and writes them on 5. The tree is this process's only other child (`tree_process.ts`), in a process
- * group of its own and holding the other ends; this process keeps none. A plugin that blocks blocks only the tree:
+ * group of its own and holding the other ends as its stdin and stdout; this process keeps none. A plugin that blocks blocks only the tree:
  * when the worker exits, this process kills the tree's group, reaps it and exits with the worker's code. Losing the
  * tree is parent loss to the worker. */
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -115,10 +115,10 @@ export class WorkerHost {
     for (const name of TREE_ENV) { const value = process.env[name]; if (value !== undefined) env[name] = value; }
     let tree: ChildProcess;
     try {
-      // Closed: this Node, one fixed program, no shell, the root as its directory, the closed environment, and only
-      // stderr and the channel (the tree closes anything else inherited before a plugin loads).
+      // Closed: this Node, one fixed program, no shell, the root as its directory, the closed environment, the
+      // channel as stdin and stdout, and stderr (the tree closes anything else inherited before a plugin loads).
       tree = this.treeProcess = spawn(process.execPath, [program], { cwd: '/', env, detached: true,
-        stdio: ['ignore', 'ignore', 'inherit', 'ignore', fromWorker as never, toWorker as never] });
+        stdio: [fromWorker as never, toWorker as never, 'inherit'] });
     } catch {
       // No tree: the worker is told by parent loss, as for a tree that crashed.
       this.treeCrashed();
@@ -139,8 +139,9 @@ export class WorkerHost {
     });
   }
 
-  /** Kill the tree's group, and the tree itself in case a plugin moved it out of its group. The tree is this
-   * process's child and is not reaped before its `exit`, so its pid cannot name another process. */
+  /** Kill the tree's group, and the tree itself in case a plugin moved it out of its group. Before its `exit` the
+   * tree is unreaped, so its pid names no other process; after it, only the group is signalled, and its id stays
+   * reserved while any member lives (an empty group gives ESRCH). */
   private killTree(): void {
     const tree = this.treeProcess;
     if (tree?.pid === undefined) return;

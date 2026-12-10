@@ -69,7 +69,8 @@ def managed_children(supervisor: int) -> tuple[int, int]:
 
 def check_tree_closed(supervisor: int, tree: int) -> None:
     """The plugin tree leads its own process group and, on Linux, has the supervisor's closed environment, `/` as
-    its directory and no open descriptor but stdio, the channel (4, 5) and Node's own close-on-exec ones."""
+    its directory, the channel as its stdin and stdout, and no other open descriptor but stderr and Node's own
+    close-on-exec ones."""
     assert processes()[tree][1] == tree
     if sys.platform != "linux":
         return
@@ -79,16 +80,24 @@ def check_tree_closed(supervisor: int, tree: int) -> None:
 
     assert names(tree) == names(supervisor) and names(tree) <= {b"LANG", b"TZ"}
     assert os.readlink(f"/proc/{tree}/cwd") == "/"
-    assert all(os.readlink(f"/proc/{tree}/fd/{fd}").startswith("socket:") for fd in (4, 5))
+    assert all(os.readlink(f"/proc/{tree}/fd/{fd}").startswith("socket:") for fd in (0, 1))
+    assert tree_inherited_descriptors(tree) == []
+
+
+def tree_inherited_descriptors(tree: int) -> list[str]:
+    """The tree's open descriptors beyond stdio that are not close-on-exec (Linux): what it inherited and kept."""
+    found = []
     for name in os.listdir(f"/proc/{tree}/fd"):
-        if int(name) in {0, 1, 2, 4, 5}:
+        if int(name) in {0, 1, 2}:
             continue
         try:
             info = Path(f"/proc/{tree}/fdinfo/{name}").read_text()
         except FileNotFoundError:
             continue  # closed by Node meanwhile
         flags = next(int(line.split()[1], 8) for line in info.splitlines() if line.startswith("flags:"))
-        assert flags & os.O_CLOEXEC, (name, os.readlink(f"/proc/{tree}/fd/{name}"))
+        if not flags & os.O_CLOEXEC:
+            found.append(name)
+    return found
 
 
 @dataclass
@@ -128,7 +137,8 @@ class Managed:
         return json.loads(lines[-1])
 
 
-def start(spawned, base: Path, *, name: str = "backend", port: int | None = None, environment=None) -> Managed:
+def start(spawned, base: Path, *, name: str = "backend", port: int | None = None, environment=None,
+          pass_fds: tuple[int, ...] = ()) -> Managed:
     port = port or free_port()
     ready, log = base / f"{name}.ready", base / f"{name}.log"
     environment = environment if environment is not None else backend_environment(base, port)
@@ -136,7 +146,8 @@ def start(spawned, base: Path, *, name: str = "backend", port: int | None = None
         process = spawned.popen(
             [sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", str(port),
              "--ready-file", str(ready)],
-            cwd=str(BACKEND), env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            cwd=str(BACKEND), env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+            pass_fds=pass_fds)
     return Managed(process, ready, log, port)
 
 

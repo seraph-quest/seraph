@@ -106,6 +106,29 @@ def test_a_stop_during_startup_is_neither_lost_nor_cuts_the_activation(tmp_path,
 
 
 @needs_runtime
+@pytest.mark.skipif(sys.platform != "linux", reason="descriptor flags are read from /proc")
+def test_the_plugin_tree_keeps_no_descriptor_the_supervisor_inherited(tmp_path, spawned):  # noqa: F811
+    """`host run` (systemd) leaves its start lock open in the supervisor. The tree closes that and anything else it
+    inherited before a plugin loads (#1211)."""
+    read, write = os.pipe()
+    try:
+        backend = support.start(spawned, tmp_path.resolve(), pass_fds=(write,))
+    finally:
+        os.close(write)
+    try:
+        backend.wait_ready()
+        supervisor = backend.process.pid
+        assert str(write) in os.listdir(f"/proc/{supervisor}/fd")  # the supervisor did inherit it
+        _worker, tree = support.managed_children(supervisor)
+        assert support.tree_inherited_descriptors(tree) == []
+        backend.process.send_signal(signal.SIGTERM)
+        assert backend.wait_exit() == 0, backend.text()[-4000:]
+        assert _gone(tree)
+    finally:
+        os.close(read)
+
+
+@needs_runtime
 def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, spawned):  # noqa: F811
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
@@ -526,13 +549,16 @@ def test_local_up_and_down_run_the_managed_backend(tmp_path):
         assert ready["supervisor"] == supervisor
         worker, table = ready["worker"], support.processes()
         assert "dist/src/managed.js" in table[supervisor][2] and table[worker][:2] == (supervisor, worker)
+        tree = support.managed_children(supervisor)[1]
         assert local.health() == 200
         assert f"running (PID {supervisor})" in local.run("status").stdout
         assert "already running" in local.run("up").stdout and int(local.pid_file.read_text()) == supervisor
     finally:
         down = local.run("down")
     assert down.returncode == 0 and "SIGKILL" not in down.stdout, (down, local.log())
-    assert _gone(supervisor) and support.group_members(worker) == []
+    assert _gone(supervisor) and support.group_members(worker) == [] and _gone(tree)
+    # `down` signals every process of the stack; the tree ignores the stop signals, so it is not a crashed tree.
+    assert "plugin_tree_crashed" not in local.log(), local.log()
     assert not local.pid_file.exists() and not local.pid_file.with_suffix(".ready").exists()
     with runtime_workspace_owner(local.workspace):
         pass

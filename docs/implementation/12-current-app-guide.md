@@ -1973,11 +1973,16 @@ launcher step (backend/managed_entry.py)  checks Node and the package, then beco
 
 **Plugin tree (#1211).** The supervisor starts the Cordis plugin tree as its only other
 child and hands it the other ends of two descriptors it gave the worker (socket pairs),
-one per direction (descriptors 4 and 5 of both); the supervisor keeps no copy, so either
-side's exit is the other's end of input. The tree is launched closed: the supervisor's own
-Node, one fixed program, no shell, the environment `LANG` and `TZ`, and no descriptor but
-stderr and the channel; on Linux it closes any other descriptor it inherited before a plugin
-loads, and its directory is `/`. It inherits the supervisor's confinement (seccomp, AppArmor,
+one per direction: descriptors 4 and 5 of the worker, the stdin and stdout of the tree, as
+the old Cordis child had them, so a process a plugin starts never gets the channel. The
+supervisor keeps no copy, so either side's exit is the other's end of input. The tree is
+launched closed: the supervisor's own Node, one fixed program, no shell, the environment
+`LANG` and `TZ`, `/` as its directory, and only stdio. On Linux it closes any other
+descriptor it inherited (such as the start lock of `host run`) before a plugin loads; Node
+cannot read descriptor flags on macOS, so there a descriptor the supervisor inherited stays
+open in the tree too. The tree ignores SIGTERM, SIGINT and SIGHUP: a stop that signals every
+process (`local down`) still stops the worker in order, and the tree ends with its channel
+or the supervisor's SIGKILL. It inherits the supervisor's confinement (seccomp, AppArmor,
 Seatbelt), as every child does. The frames, digests, nonces and fencing are the ones the old Cordis
 child used; only the transport changed. The worker starts no tree; its only Node process
 is the `node --version` check that the reviewed composition records. A boot is

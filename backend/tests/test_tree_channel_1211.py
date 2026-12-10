@@ -318,7 +318,7 @@ def test_the_supervisor_starts_the_tree_and_the_worker_starts_none():
     host = (root / "worker_host.ts").read_text()
     assert "TREE_PROGRAM" in managed and "spawn(process.execPath, [program]" in host
     tree = (root / "tree_process.ts").read_text()
-    assert "serveTree(input, output)" in tree
+    assert "serveTree(process.stdin, process.stdout)" in tree
     # The tree's fenced exit is mirrored in the supervisor, which cannot import it without loading the plugins.
     assert "export const TREE_FENCED = 2;" in tree and "const TREE_FENCED = 2;" in host
     assert "TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 })" in host
@@ -430,8 +430,7 @@ def test_a_plugin_that_crashes_the_tree_stops_the_worker_in_order(spawned, tmp_p
     """A plugin that throws outside any call ends the tree's process: the worker is told by parent loss, stops in
     order, and the supervisor then ends with plugin_tree_crashed (76)."""
     supervisor, worker, tree = _supervise(spawned, tmp_path, (
-        "import { Socket } from 'node:net';\n"
-        "new Socket({ fd: 4, readable: true, writable: false }).resume();  // the channel keeps it running\n"
+        "process.stdin.resume();  // the channel keeps it running\n"
         "process.on('SIGUSR2', () => { throw new Error('plugin crashed'); });\n" + _SAYS_SO))
     os.kill(tree, signal.SIGUSR2)
     assert supervisor.wait(timeout=60) == 76  # a hang guard, never the synchronisation

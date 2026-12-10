@@ -59,16 +59,39 @@ export interface PopupPlace {
   style: CSSProperties;
 }
 
-/** Fixed coordinates for the popup from the button's box and the window size. */
-export function placePopup(rect: Pick<DOMRect, "top" | "bottom" | "left" | "right">, width: number, height: number): PopupPlace {
-  const below = height - rect.bottom - POPUP_GAP - POPUP_MARGIN;
-  const above = rect.top - POPUP_GAP - POPUP_MARGIN;
+/** The band of the window the popup may use: below the header, above the bottom section bar. */
+export interface PopupBounds {
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Measures the band around the button: the shell header (z-index 1200) and, on
+ * narrow windows, the sticky section bar at the bottom are drawn over anything
+ * at 1001, so the popup must stay clear of both.
+ */
+export function measurePopupBounds(button: HTMLElement, viewportHeight: number): PopupBounds {
+  const rect = button.getBoundingClientRect();
+  const shell = button.closest(".cockpit-shell");
+  let top = 0;
+  let bottom = viewportHeight;
+  const header = shell?.querySelector(".cockpit-shell-header")?.getBoundingClientRect();
+  if (header && header.height > 0 && header.bottom <= rect.top) top = Math.max(top, header.bottom);
+  const nav = shell?.querySelector(".cockpit-section-nav")?.getBoundingClientRect();
+  if (nav && nav.height > 0 && nav.top >= rect.bottom) bottom = Math.min(bottom, nav.top);
+  return { top, bottom };
+}
+
+/** Fixed coordinates for the popup from the button's box, the window width and the usable band. */
+export function placePopup(rect: Pick<DOMRect, "top" | "bottom" | "left" | "right">, width: number, viewportHeight: number, bounds: PopupBounds = { top: 0, bottom: viewportHeight }): PopupPlace {
+  const below = bounds.bottom - rect.bottom - POPUP_GAP - POPUP_MARGIN;
+  const above = rect.top - bounds.top - POPUP_GAP - POPUP_MARGIN;
   const side = below < POPUP_MIN_BELOW && above > below ? "above" : "below";
   const align = width - rect.left >= rect.right ? "start" : "end";
   const style: CSSProperties = {
     position: "fixed",
     maxHeight: Math.max(side === "above" ? above : below, POPUP_MIN_HEIGHT),
-    ...(side === "above" ? { bottom: height - rect.top + POPUP_GAP } : { top: rect.bottom + POPUP_GAP }),
+    ...(side === "above" ? { bottom: viewportHeight - rect.top + POPUP_GAP } : { top: rect.bottom + POPUP_GAP }),
     ...(align === "start" ? { left: rect.left } : { right: width - rect.right }),
   };
   return { align, side, style };
@@ -191,7 +214,9 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
 
   const measure = () => {
     const button = ownButtonRef.current;
-    return button ? placePopup(button.getBoundingClientRect(), window.innerWidth, window.innerHeight) : null;
+    return button
+      ? placePopup(button.getBoundingClientRect(), window.innerWidth, window.innerHeight, measurePopupBounds(button, window.innerHeight))
+      : null;
   };
 
   // Follow the button while open: any scroll (capture, so scrolling the Work

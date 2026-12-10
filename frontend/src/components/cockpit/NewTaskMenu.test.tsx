@@ -347,6 +347,38 @@ describe("NewTaskMenu", () => {
     expect(popup()?.style.top).toBe("134px");
   });
 
+  it("keeps the popup clear of the shell header and the bottom section bar", async () => {
+    serve({ task_types: SERVER_TYPES });
+    setViewport(390, 844);
+    render(
+      <div className="cockpit-shell">
+        <header className="cockpit-shell-header" data-testid="header" />
+        <NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />
+        <nav className="cockpit-section-nav" data-testid="nav" />
+      </div>,
+    );
+    vi.spyOn(screen.getByTestId("header"), "getBoundingClientRect").mockReturnValue(boxAt(0, 390, 0, 70));
+    const navBox = vi.spyOn(screen.getByTestId("nav"), "getBoundingClientRect").mockReturnValue(boxAt(0, 390, 790, 844));
+    const rect = vi.spyOn(screen.getByRole("button", { name: "New task" }), "getBoundingClientRect").mockReturnValue(boxAt(20, 120, 580, 610));
+    const { button } = await openMenu();
+    const popup = () => document.getElementById(button.getAttribute("aria-controls") ?? "");
+    // Room below is 790 - 610 - 4 - 16 = 160, above is 580 - 70 - 4 - 16 = 490.
+    expect(popup()).toHaveAttribute("data-side", "above");
+    expect(popup()?.style.maxHeight).toBe("490px");
+    expect(popup()?.style.bottom).toBe(`${844 - 580 + 4}px`);
+
+    // Opening downward, the bar at the bottom caps the height instead of the window.
+    rect.mockReturnValue(boxAt(20, 120, 200, 230));
+    act(() => { document.body.dispatchEvent(new Event("scroll")); });
+    expect(popup()).toHaveAttribute("data-side", "below");
+    expect(popup()?.style.maxHeight).toBe(`${790 - 230 - 4 - 16}px`);
+
+    // A section bar beside the button (the desktop sidebar) does not cap it.
+    navBox.mockReturnValue(boxAt(0, 200, 0, 844));
+    act(() => { document.body.dispatchEvent(new Event("scroll")); });
+    expect(popup()?.style.maxHeight).toBe(`${844 - 230 - 4 - 16}px`);
+  });
+
   it("says when the server offers no task types", async () => {
     serve({ task_types: [] });
     render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);

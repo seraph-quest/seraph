@@ -126,7 +126,7 @@ def own_server_contract_exclusion_reason(profile: ProviderProfile) -> str | None
         return "own_server_not_checked"
     if profile.follow_redirects:
         return "redirects_forbidden"
-    if profile.transport_adapter != "openai_compatible_chat":
+    if profile.transport_adapter != ("openai_compatible_embeddings" if slot == "embedding" else "openai_compatible_chat"):
         return "own_server_transport_adapter_not_allowed"
     if profile.secret_env not in ("", OWN_SERVER_SECRET_REF) or profile.keyless != (profile.secret_env == ""):
         return "own_server_credential_invalid"

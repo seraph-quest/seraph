@@ -63,7 +63,7 @@ async function checkTyped(fetch: ReturnType<typeof vi.fn>, url = URL_HTTP) {
 }
 
 describe("Where models run", () => {
-  it("defaults to NEAR AI for every slot, offers the own server only for text, and contacts nothing", () => {
+  it("defaults to NEAR AI for every slot, offers the own server for every slot (PR 4), and contacts nothing", () => {
     const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
     renderPanel(settingsOf(raw()));
     expect(statusLine()).toHaveTextContent("Text, screenshots and memory search use NEAR AI.");
@@ -72,9 +72,11 @@ describe("Where models run", () => {
     expect(screen.getByRole("radio", { name: "Text: Your own server" })).toBeEnabled();
     for (const name of ["Screenshots", "Memory search"]) {
       expect(screen.getByRole("radio", { name: `${name}: NEAR AI` })).toBeChecked();
-      expect(screen.getByRole("radio", { name: `${name}: Your own server` })).toBeDisabled();
+      // PR 3 marked these "coming soon" and disabled them; PR 4 implements both slots.
+      expect(screen.getByRole("radio", { name: `${name}: Your own server` })).toBeEnabled();
+      expect(screen.getByRole("radio", { name: `${name}: Your own server` })).not.toBeChecked();
     }
-    expect(panel()).toHaveTextContent("Your own server (coming soon)");
+    expect(panel()).not.toHaveTextContent("coming soon");
     expect(screen.queryByTestId("own-server-editor")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -444,5 +446,324 @@ describe("Saved own server", () => {
     renderPanel(settingsOf(raw({ ...ownReady(), slot_providers: { text: "somewhere" } })));
     expect(statusLine()).toHaveTextContent("Seraph can't read where its models run.");
     expect(screen.queryByRole("radio")).toBeNull();
+  });
+});
+
+// ---- ADR-040 PR 4: screenshots and memory search on the operator's own server.
+
+const SHOT_LABEL = "Your own server — screenshots is sent unencrypted to gpu-host";
+const MEMORY_LABEL = "Your own server — memory text is sent unencrypted to gpu-host";
+const SHOT_CONSENT = `${SHOT_LABEL}. I allow this for screenshots.`;
+const MEMORY_CONSENT = `${MEMORY_LABEL}. I allow this for memory search.`;
+const REINDEX_CONSENT = `${MEMORY_LABEL}. I allow re-indexing my memories there.`;
+const DESTINATION_ID = "own_server:2:abcdef";
+const ALL_MODELS = ["qwen3-32b", "parked-model", "qwen3-vl", "bge-m3"];
+
+const visionSlot = (overrides: Raw = {}): Raw => ownSlot({ model_id: "qwen3-vl", max_input_tokens: 16384, profile_id: "own_server.vision",
+  label: SHOT_LABEL, max_batch_size: null, test: null, test_required: false, structured_output: { mode: "prompt_json", checked_at: null }, ...overrides });
+const embeddingSlot = (overrides: Raw = {}): Raw => ownSlot({ model_id: "bge-m3", max_input_tokens: 8192, max_output_tokens: 1,
+  profile_id: "own_server.embedding", label: MEMORY_LABEL, max_batch_size: 16, temperature: null,
+  test: { dimension: 1024, checked_at: "2026-12-09T12:00:00+00:00", response_model: "bge-m3" }, test_required: false,
+  structured_output: null, ...overrides });
+const reindex = (overrides: Raw = {}, job: Raw | null = null): Raw => ({
+  schema_version: "seraph.memory.embedding_reindex.v1", slot_configured: true, slot_reason_code: null,
+  namespace: "own_server:r2:bge-m3:1024:v1", provider: "own_server", model: "bge-m3", measured_dimension: 1024,
+  index_complete: false, recall_mode: "lexical", index_reason_code: null, notice: null, max_items: 5000, automatic: false, job,
+  destination: { provider: "own_server", host: "gpu-host", endpoint_revision: 2, id: DESTINATION_ID, label: MEMORY_LABEL },
+  ...overrides,
+});
+const runningJob: Raw = { job_id: "job-1", status: "running", reason_code: null, live: true, planned_items: 120, indexed_items: 40,
+  skipped_existing: 3, oversize_items: 0, batches: 3, spent_microusd: 0 };
+/** Text on NEAR AI; screenshots and/or memory search on the own server. */
+const ownSlots = ({ vision = visionSlot(), embedding = embeddingSlot(), index = reindex(), top = {} }:
+  { vision?: Raw | null; embedding?: Raw | null; index?: Raw | null; top?: Raw } = {}): Raw => {
+  const slots: Raw = {};
+  if (vision) slots.vision = vision;
+  if (embedding) slots.embedding = embedding;
+  const own = ownReady({
+    slot_providers: { text: "near_tee", vision: vision ? "own_server" : "near_tee", embedding: embedding ? "own_server" : "near_tee" },
+    slots, embedding_index: embedding ? index : null,
+  });
+  (own.endpoint as Raw).models = ALL_MODELS;
+  return raw(own, top);
+};
+
+describe("Screenshots and memory search on your own server (PR 4)", () => {
+  it("saves the screenshot slot on its own, with its own label and tick", async () => {
+    const fetch = vi.fn(async () => json(checkReply({ models: ALL_MODELS }))); vi.stubGlobal("fetch", fetch);
+    const { props } = renderPanel(settingsOf(raw()));
+    fireEvent.click(screen.getByRole("radio", { name: "Screenshots: Your own server" }));
+    expect(screen.getByTestId("own-server-editor")).toBeInTheDocument();
+    expect(screen.getByTestId("own-server-vision-no-label")).toHaveTextContent("where your screenshots goes");
+    fireEvent.change(screen.getByLabelText("Server address"), { target: { value: URL_HTTP } });
+    fireEvent.click(screen.getByRole("button", { name: "Check server" }));
+    await screen.findByTestId("own-server-check-result");
+    fireEvent.change(screen.getByLabelText("Screenshot model on your server"), { target: { value: "qwen3-vl" } });
+    const tick = screen.getByRole("checkbox", { name: SHOT_CONSENT });
+    expect(tick).not.toBeChecked();
+    expect(screen.getByTestId("own-server-vision-consent")).toHaveTextContent(SHOT_LABEL);
+    expect(screen.getByTestId("own-server-vision-consent").textContent).not.toMatch(/private|local-only|confidential|TEE|verified/i);
+    const save = screen.getByRole("button", { name: "Save and use for screenshots" });
+    expect(save).toBeDisabled();
+    fireEvent.click(tick);
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(props.onSave).mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
+      schema_version: "seraph.own_server.setup.v1", base_url: URL_HTTP, slot_providers: { vision: "own_server" },
+      slots: { vision: { model_id: "qwen3-vl", enabled: true, max_input_tokens: 16384, max_output_tokens: 2048,
+        timeout_seconds: 120, data_egress_acknowledged: true } } } });
+    // Check and Save only: no inference request was made.
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves the memory search slot with a batch size, one output token and no temperature", async () => {
+    const fetch = vi.fn(async () => json(checkReply({ models: ALL_MODELS }))); vi.stubGlobal("fetch", fetch);
+    const { props } = renderPanel(settingsOf(raw()));
+    fireEvent.click(screen.getByRole("radio", { name: "Memory search: Your own server" }));
+    fireEvent.change(screen.getByLabelText("Server address"), { target: { value: URL_HTTP } });
+    fireEvent.click(screen.getByRole("button", { name: "Check server" }));
+    await screen.findByTestId("own-server-check-result");
+    fireEvent.change(screen.getByLabelText("Memory search model on your server"), { target: { value: "bge-m3" } });
+    expect(screen.queryByLabelText("Memory search: temperature (optional, 0–2)")).toBeNull();
+    expect(screen.queryByLabelText("Memory search: max output tokens")).toBeNull();
+    expect(screen.getByTestId("own-server-embedding-timeout-note")).toHaveTextContent(OWN_SERVER_TIMEOUT_NOTE);
+    const batch = screen.getByLabelText("Memory search: inputs per request (1–64)");
+    expect(batch).toHaveValue("16");
+    const save = screen.getByRole("button", { name: "Save and use for memory search" });
+    fireEvent.change(batch, { target: { value: "65" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: MEMORY_CONSENT }));
+    expect(save).toBeDisabled();
+    fireEvent.change(batch, { target: { value: "32" } });
+    // The tick was given for another batch size: it is asked again.
+    expect(screen.getByRole("checkbox", { name: MEMORY_CONSENT })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: MEMORY_CONSENT }));
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(props.onSave).mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
+      schema_version: "seraph.own_server.setup.v1", base_url: URL_HTTP, slot_providers: { embedding: "own_server" },
+      slots: { embedding: { model_id: "bge-m3", enabled: true, max_input_tokens: 8192, max_output_tokens: 1,
+        timeout_seconds: 120, temperature: null, max_batch_size: 32, data_egress_acknowledged: true } } } });
+  });
+
+  it("says which slots run on the own server while text stays on NEAR AI", () => {
+    renderPanel(settingsOf(ownSlots()));
+    expect(statusLine()).toHaveTextContent("Text uses NEAR AI. Screenshots and memory search are set to your own server at gpu-host.");
+    expect(screen.getByRole("radio", { name: "Screenshots: Your own server" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Memory search: Your own server" })).toBeChecked();
+    expect(screen.getByTestId("own-server-vision-status")).toHaveTextContent("No charge — this is your own server.");
+    // Saved and consented: no slot tick is asked.
+    expect(screen.queryByRole("checkbox", { name: SHOT_CONSENT })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: MEMORY_CONSENT })).toBeNull();
+    for (const text of [statusLine().textContent, screen.getByTestId("own-server-vision-status").textContent,
+      screen.getByTestId("own-server-embedding-status").textContent, screen.getByTestId("own-server-reindex-consent").textContent]) {
+      expect(text).not.toMatch(/private|local-only|confidential|\bTEE\b|verified/i);
+    }
+  });
+
+  it.each([
+    ["Memory search: max input tokens", "4096"], ["Memory search: timeout (seconds)", "30"], ["Memory search: inputs per request (1–64)", "8"],
+  ])("changing %s asks for the memory search OK again, bound to the new value", (field, value) => {
+    renderPanel(settingsOf(ownSlots()));
+    const save = screen.getByRole("button", { name: "Save memory search" });
+    expect(save).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(field), { target: { value } });
+    const tick = screen.getByRole("checkbox", { name: MEMORY_CONSENT });
+    expect(tick).not.toBeChecked();
+    expect(save).toBeDisabled();
+    fireEvent.click(tick);
+    expect(save).toBeEnabled();
+    // The screenshot slot's consent is its own and is untouched.
+    expect(screen.queryByRole("checkbox", { name: SHOT_CONSENT })).toBeNull();
+  });
+
+  it("offers the memory search Test when the only reason is that it needs one, and shows the vector size", async () => {
+    const fetch = vi.fn(async () => json({ profile_id: "own_server.embedding", capability: "embedding", outcome: "passed", error_code: null,
+      own_server_test: { latency_ms: 25, response_model: null, message: "Your server answered in 25 ms.", dimension: 1024 } }));
+    vi.stubGlobal("fetch", fetch);
+    renderPanel(settingsOf(ownSlots({ vision: null, embedding: embeddingSlot({ status: "blocked", test: null, test_required: true,
+      reason_code: "own_server_embedding_test_required", reason_label: null }) })));
+    expect(screen.getByTestId("own-server-embedding-status")).toHaveTextContent(
+      "Run Test for memory search on your own server at gpu-host in Settings → Model, so Seraph knows the size of its vectors.");
+    expect(screen.getByTestId("own-server-embedding-saved-test")).toHaveTextContent("needs one passing Test");
+    expect(fetch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Test memory search" }));
+    expect(await screen.findByTestId("own-server-embedding-test-result")).toHaveTextContent("Your server answered in 25 ms. Its vectors have 1024 numbers.");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String((fetch.mock.calls[0] as unknown as [string])[0])).toContain("/api/settings/model-fabric/canary");
+    expect(bodyOf(fetch.mock.calls[0])).toEqual({ profile_id: "own_server.embedding", capability: "embedding", timeout_seconds: 120 });
+  });
+
+  it("offers no memory search Test for any other block", () => {
+    renderPanel(settingsOf(ownSlots({ vision: null, embedding: embeddingSlot({ status: "blocked", reason_code: "own_server_model_not_listed" }) })));
+    expect(screen.queryByRole("button", { name: "Test memory search" })).toBeNull();
+    expect(screen.getByTestId("own-server-embedding-status")).toHaveTextContent("no longer lists the model");
+  });
+
+  it("tests screenshots with the fixed image request", async () => {
+    const fetch = vi.fn(async () => json({ outcome: "passed", error_code: null, own_server_test: { latency_ms: 300, message: null } }));
+    vi.stubGlobal("fetch", fetch);
+    renderPanel(settingsOf(ownSlots({ embedding: null })));
+    expect(screen.getByTestId("own-server-vision-test")).toHaveTextContent("a tiny fixed image (none of your screenshots)");
+    fireEvent.click(screen.getByRole("button", { name: "Test screenshots" }));
+    expect(await screen.findByTestId("own-server-vision-test-result")).toHaveTextContent("Your server answered in 300 ms.");
+    expect(bodyOf(fetch.mock.calls[0])).toEqual({ profile_id: "own_server.vision", capability: "vision", timeout_seconds: 120 });
+  });
+
+  it.each([
+    ["json_schema", "passed", null, "Your server followed the JSON schema."],
+    ["prompt_json", "failed", "own_server_structured_output_invalid",
+      "Your server did not follow the JSON schema. Screenshot analysis keeps asking for JSON in the prompt and checks every answer strictly."],
+  ])("Check structured output (%s) says in plain words what screenshot analysis now asks for", async (mode, outcome, code, text) => {
+    const fetch = vi.fn(async () => json({ outcome, error_code: code,
+      own_server_test: { latency_ms: 500, structured_mode: mode } }));
+    vi.stubGlobal("fetch", fetch);
+    renderPanel(settingsOf(ownSlots({ embedding: null })));
+    expect(screen.getByTestId("own-server-vision-structured")).toHaveTextContent("Seraph asks for JSON in the prompt and checks every answer strictly.");
+    expect(fetch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Check structured output" }));
+    expect(await screen.findByTestId("own-server-vision-structured-result")).toHaveTextContent(text);
+    expect(bodyOf(fetch.mock.calls[0])).toEqual({ profile_id: "own_server.vision", capability: "structured_output", timeout_seconds: 120 });
+  });
+
+  it.each([
+    ["json_schema", "Screenshots keep using the JSON schema."],
+    ["prompt_json", "Screenshots keep asking for JSON in the prompt and checking every answer strictly."],
+  ])("a structured-output check that never reached the server leaves %s as it was", async (mode, keeps) => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ outcome: "failed", error_code: "own_server_unreachable",
+      own_server_test: { latency_ms: null, structured_mode: mode } })));
+    renderPanel(settingsOf(ownSlots({ embedding: null, vision: visionSlot({ structured_output: { mode,
+      checked_at: mode === "json_schema" ? "2026-12-09T11:00:00+00:00" : null } }) })));
+    fireEvent.click(screen.getByRole("button", { name: "Check structured output" }));
+    const result = await screen.findByTestId("own-server-vision-structured-result");
+    expect(result).toHaveTextContent("Your own server at gpu-host did not answer.");
+    expect(result).toHaveTextContent(keeps);
+    expect(result.textContent).not.toMatch(/followed the JSON schema|did not follow/);
+    expect(result).not.toHaveClass("text-green-400");
+  });
+
+  it("shows the schema mode once a structured-output check passed for the exact profile", () => {
+    renderPanel(settingsOf(ownSlots({ embedding: null, vision: visionSlot({ structured_output: { mode: "json_schema", checked_at: "2026-12-09T11:00:00+00:00" } }) })));
+    expect(screen.getByTestId("own-server-vision-structured")).toHaveTextContent("in a JSON schema your server followed (checked 2026-12-09T11:00:00+00:00)");
+  });
+
+  it("switching memory search back to NEAR AI is one explicit save", async () => {
+    const { props } = renderPanel(settingsOf(ownSlots()));
+    fireEvent.click(screen.getByRole("radio", { name: "Memory search: NEAR AI" }));
+    expect(props.onSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Use NEAR AI for memory search" }));
+    await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(props.onSave).mock.calls[0][0]).toEqual({ expected_policy_revision: 8, own_server: {
+      schema_version: "seraph.own_server.setup.v1", slot_providers: { embedding: "near_tee" } } });
+  });
+});
+
+describe("Memory re-index on your own server (PR 4)", () => {
+  const start = () => screen.getByRole("button", { name: "Start re-index" });
+
+  it("starts only on click, with a tick naming the destination that is never pre-ticked", async () => {
+    const fetch = vi.fn(async () => json({ job_id: "job-1" }, 202)); vi.stubGlobal("fetch", fetch);
+    const { props } = renderPanel(settingsOf(ownSlots({ vision: null })));
+    expect(screen.getByTestId("own-server-recall")).toHaveTextContent("memory search matches words, not meaning");
+    const tick = screen.getByRole("checkbox", { name: REINDEX_CONSENT });
+    expect(tick).not.toBeChecked();
+    expect(screen.getByTestId("own-server-reindex-consent")).toHaveTextContent("gpu-host");
+    expect(start()).toBeDisabled();
+    expect(fetch).not.toHaveBeenCalled();
+    fireEvent.click(tick);
+    // The tick is bound to the run size too.
+    fireEvent.change(screen.getByLabelText("Memories to index this run"), { target: { value: "500" } });
+    expect(screen.getByRole("checkbox", { name: REINDEX_CONSENT })).not.toBeChecked();
+    expect(start()).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: REINDEX_CONSENT }));
+    expect(start()).toBeEnabled();
+    fireEvent.click(start());
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    const [url] = fetch.mock.calls[0] as unknown as [string];
+    expect(url).toContain("/api/settings/model-fabric/near-tee/embedding-reindex");
+    expect(bodyOf(fetch.mock.calls[0])).toMatchObject({ expected_policy_revision: 8, max_items: 500,
+      memory_egress_acknowledged: true, memory_egress_destination: DESTINATION_ID });
+    await waitFor(() => expect(props.onRefresh).toHaveBeenCalled());
+    expect(await screen.findByTestId("own-server-reindex-message")).toHaveTextContent("Re-index started at background priority");
+    // No tick outlives the start.
+    expect(screen.getByRole("checkbox", { name: REINDEX_CONSENT })).not.toBeChecked();
+  });
+
+  it("a refused start says why in plain words", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ detail: "own_server_memory_egress_destination_changed" }, 409)));
+    renderPanel(settingsOf(ownSlots({ vision: null })));
+    fireEvent.click(screen.getByRole("checkbox", { name: REINDEX_CONSENT }));
+    fireEvent.click(start());
+    expect(await screen.findByTestId("own-server-failure")).toHaveTextContent("Where memory text would go changed");
+  });
+
+  it("shows progress while a run is live, and cancels it", async () => {
+    const fetch = vi.fn(async () => json({})); vi.stubGlobal("fetch", fetch);
+    renderPanel(settingsOf(ownSlots({ vision: null, index: reindex({}, runningJob) })));
+    expect(screen.getByRole("status", { name: "Re-index progress" })).toHaveTextContent("Re-index running: 40 of 120 memories indexed in 3 batches, 3 already current.");
+    expect(screen.queryByRole("button", { name: "Start re-index" })).toBeNull();
+    expect(screen.getByTestId("own-server-recall")).toHaveTextContent("not meaning");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel re-index" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    expect(String((fetch.mock.calls[0] as unknown as [string])[0])).toContain("/embedding-reindex/cancel");
+    expect(bodyOf(fetch.mock.calls[0])).toEqual({ job_id: "job-1" });
+  });
+
+  it("a cancelled run resumes when started again", () => {
+    renderPanel(settingsOf(ownSlots({ vision: null, index: reindex({}, { ...runningJob, status: "cancelled", live: false }) })));
+    expect(screen.getByRole("button", { name: "Resume re-index" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: REINDEX_CONSENT }));
+    expect(screen.getByRole("button", { name: "Resume re-index" })).toBeEnabled();
+  });
+
+  it("recall is by meaning only once the index is complete", () => {
+    renderPanel(settingsOf(ownSlots({ vision: null, index: reindex({ recall_mode: "semantic", index_complete: true },
+      { ...runningJob, status: "succeeded", live: false, indexed_items: 120 }) })));
+    expect(screen.getByTestId("own-server-recall")).toHaveTextContent("Recall: by meaning, using vectors from your own server (1024 numbers each).");
+  });
+
+  it("offers no consent and no start when the destination does not read as honest", () => {
+    renderPanel(settingsOf(ownSlots({ vision: null, index: reindex({ destination: { provider: "own_server", host: "gpu-host",
+      endpoint_revision: 2, id: DESTINATION_ID, label: "Your own server — memory text is sent privately to gpu-host" } }) })));
+    expect(screen.queryByRole("checkbox", { name: /re-indexing my memories/ })).toBeNull();
+    expect(start()).toBeDisabled();
+    expect(screen.getByTestId("own-server-reindex-blocker")).toHaveTextContent("Seraph can't say where memory text would go");
+  });
+
+  it.each([
+    ["running", { ...runningJob }],
+    ["blocked", { ...runningJob, status: "blocked", live: false, reason_code: "own_server_unreachable" }],
+    ["cancelled", { ...runningJob, status: "cancelled", live: false, reason_code: "operator_cancelled" }],
+    ["succeeded", { ...runningJob, status: "succeeded", live: false, reason_code: null }],
+    ["failed", { ...runningJob, status: "blocked", live: false, reason_code: "own_server_reindex_failed" }],
+    ["interrupted", { ...runningJob, status: "cancelled", live: false, reason_code: "own_server_reindex_interrupted" }],
+    // A code the panel has no wording for is never shown raw.
+    ["unworded", { ...runningJob, status: "blocked", live: false, reason_code: "near_tee_reindex_failed" }],
+  ] as const)("never names NEAR for a re-index into the own server (%s)", (_state, job) => {
+    renderPanel(settingsOf(ownSlots({ vision: null, index: reindex({ index_reason_code: "own_server_reindex_items_remaining",
+      notice: "Semantic recall is unavailable: memory recall uses lexical search until the re-index of your memories on your own server completes." },
+    job) })));
+    const text = screen.getByTestId("own-server-reindex").textContent ?? "";
+    expect(text).not.toMatch(/NEAR|near[ _-]?tee/i);
+    expect(text).toMatch(/your own server|gpu-host/);
+  });
+
+  it("a refused start or cancel never names NEAR", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ detail: "own_server_reindex_already_running" }, 409)));
+    renderPanel(settingsOf(ownSlots({ vision: null })));
+    fireEvent.click(screen.getByRole("checkbox", { name: REINDEX_CONSENT }));
+    fireEvent.click(start());
+    const failure = await screen.findByTestId("own-server-failure");
+    expect(failure).toHaveTextContent("A re-index into your own server at gpu-host is already running.");
+    expect(failure.textContent).not.toMatch(/NEAR|near[ _-]?tee/i);
+  });
+
+  it("cannot start before memory search has passed its Test", () => {
+    renderPanel(settingsOf(ownSlots({ vision: null, embedding: embeddingSlot({ status: "blocked", test: null, test_required: true,
+      reason_code: "own_server_embedding_test_required" }) })));
+    fireEvent.click(screen.getByRole("checkbox", { name: REINDEX_CONSENT }));
+    expect(start()).toBeDisabled();
+    expect(screen.getByTestId("own-server-reindex-blocker")).toHaveTextContent("Run Test for memory search first");
   });
 });

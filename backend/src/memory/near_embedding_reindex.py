@@ -21,6 +21,14 @@ namespace is marked complete only then.
 Source text is the canonical local memory (``Memory`` rows that are active,
 not tombstoned and ordinary model memory). NEAR receives it in plaintext;
 the vectors are derived workspace state.
+
+ADR-040 (PR 4): the job follows the embedding slot's provider. With the slot
+on the operator's own server it indexes into that server's namespace
+(provider + endpoint revision, model, the dimension the slot's Test
+measured, schema version) over the pinned own-server client, at zero cost.
+Its memory-egress consent names the destination (the server's host and
+endpoint revision); a start whose named destination is not the current one
+is refused. The NEAR path is unchanged.
 """
 
 from __future__ import annotations
@@ -52,6 +60,8 @@ STATE_SCHEMA = "seraph.near.tee.embedding.index.v1"
 STATE_FILE = "near-tee-embedding-index.json"
 LEXICAL_NOTICE = ("Semantic recall is unavailable: memory recall uses lexical search until the NEAR "
     "embedding re-index completes.")
+OWN_SERVER_LEXICAL_NOTICE = ("Semantic recall is unavailable: memory recall uses lexical search until the "
+    "re-index of your memories on your own server completes.")
 # Reasons that mean contact happened without an authoritative cost.
 UNKNOWN_REASONS = frozenset({"remote_inference_uncertain"})
 _TERMINAL = {"succeeded", "blocked", "cancelled", "failed", "cost_liability", "degraded", "unknown_external_effect"}
@@ -65,6 +75,9 @@ class ReindexStartRequest(BaseModel):
     max_items: int = Field(ge=1, le=MAX_REINDEX_ITEMS)
     memory_egress_acknowledged: bool = False
     request_uuid: str = Field(min_length=36, max_length=36)
+    # ADR-040: the destination the operator's memory-egress consent names
+    # (``destination.id`` of the status). Required for the own server.
+    memory_egress_destination: str | None = Field(default=None, min_length=1, max_length=512)
 
     @field_validator("request_uuid")
     @classmethod
@@ -420,13 +433,50 @@ def _batches(items, *, max_batch: int, max_tokens: int):
 # ── Projection ──────────────────────────────────────────────────────────
 
 
+def _reason(provider: str | None, suffix: str) -> str:
+    """The reason code of ``suffix`` for the run's provider: ``own_server_*``
+    for the operator's own server, NEAR's ``near_tee_*`` codes unchanged."""
+    return ("own_server_" if provider == "own_server" else "near_tee_") + suffix
+
+
+def own_server_reason(code: str | None) -> str | None:
+    """An index or job reason as an own-server run reports it: shared index
+    bookkeeping codes (``near_tee_index_stale`` …) name the own server."""
+    if isinstance(code, str) and code.startswith("near_tee_"):
+        return "own_server_" + code.removeprefix("near_tee_")
+    return code
+
+
+def _embedding_provider(configured) -> str:
+    from src.model_fabric.configuration import OWN_SERVER_PROVIDER_KIND, slot_provider
+    return "own_server" if (configured.status == "ready"
+        and slot_provider(configured, "embedding") == OWN_SERVER_PROVIDER_KIND) else "near_tee"
+
+
 def _slot_and_metadata():
-    from src.memory.embedder import near_tee_embedding_metadata
-    from src.model_fabric.configuration import near_tee_slot, near_tee_slot_block_reason, read_model_fabric_configuration
+    from src.memory.embedder import near_tee_embedding_metadata, own_server_embedding_metadata
+    from src.model_fabric.configuration import (near_tee_slot, near_tee_slot_block_reason, own_server_route_block_reason,
+        own_server_slot, read_model_fabric_configuration)
     configured = read_model_fabric_configuration()
+    if _embedding_provider(configured) == "own_server":
+        slot = own_server_slot(configured, "embedding")
+        return configured, slot, own_server_route_block_reason(configured, "embedding"), own_server_embedding_metadata()
     slot = near_tee_slot(configured, "embedding")
     reason = near_tee_slot_block_reason(configured, "embedding") if slot is not None else "near_tee_slot_unconfigured"
     return configured, slot, reason, near_tee_embedding_metadata()
+
+
+def own_server_destination(configured) -> dict[str, Any] | None:
+    """Where an own-server re-index sends memory text: the checked server's
+    host and endpoint revision, with the honest label (ADR-040)."""
+    from src.model_fabric.configuration import own_server_endpoint_for, own_server_label
+    record = own_server_endpoint_for(configured)
+    setup = getattr(configured, "own_server", None)
+    if record is None or setup is None or setup.base_url is None:
+        return None
+    return {"provider": "own_server", "host": record.host, "endpoint_revision": record.revision,
+        "id": f"own_server:{record.host}:{record.port}:r{record.revision}",
+        "label": own_server_label(setup.base_url, "embedding")}
 
 
 def _job_projection(job: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -451,10 +501,20 @@ def _job_projection(job: dict[str, Any] | None) -> dict[str, Any] | None:
 async def reindex_status() -> dict[str, Any]:
     """Local-only projection: never contacts NEAR."""
     from src.workflows.job_runtime import durable_job_repository
+    from src.model_fabric.configuration import read_model_fabric_configuration
+    provider, destination = "near_tee", None
     try:
-        _configured, slot, reason, metadata = _slot_and_metadata()
+        # Decided first, so an own-server operator never reads NEAR's notice
+        # or codes when the rest of the projection fails.
+        provider = _embedding_provider(read_model_fabric_configuration())
     except Exception:
-        slot, reason, metadata = None, "near_tee_embedding_metadata_unavailable", None
+        pass
+    try:
+        configured, slot, reason, metadata = _slot_and_metadata()
+        if provider == "own_server":
+            destination = own_server_destination(configured)
+    except Exception:
+        slot, reason, metadata = None, _reason(provider, "embedding_metadata_unavailable"), None
     state = read_index_state()
     job = None
     if state.get("last_job_id"):
@@ -467,15 +527,21 @@ async def reindex_status() -> dict[str, Any]:
     entry = state["namespaces"].get(metadata.namespace) if metadata else None
     complete = isinstance(entry, dict) and entry.get("status") == "complete"
     semantic = complete and reason is None
+    index_reason = None if complete else (entry or {}).get("reason_code") if isinstance(entry, dict) else None
+    if provider == "own_server":
+        # ADR-040: nothing an own-server operator reads names NEAR.
+        index_reason, reason = own_server_reason(index_reason), own_server_reason(reason)
+        if job is not None:
+            job = {**job, "reason_code": own_server_reason(job.get("reason_code"))}
     return {"schema_version": "seraph.near.tee.embedding.reindex.status.v1",
         "slot_configured": slot is not None, "slot_reason_code": reason,
         "namespace": metadata.namespace if metadata else None,
-        "provider": "near_tee", "model": metadata.model if metadata else (slot.model_id if slot else None),
+        "provider": provider, "model": metadata.model if metadata else (slot.model_id if slot else None),
         "measured_dimension": metadata.dimension if metadata else None,
         "index_complete": complete, "recall_mode": "semantic" if semantic else "lexical",
-        "index_reason_code": None if complete else (entry or {}).get("reason_code") if isinstance(entry, dict) else None,
-        "notice": None if semantic else LEXICAL_NOTICE, "job": job, "max_items": MAX_REINDEX_ITEMS,
-        "automatic": False}
+        "index_reason_code": index_reason,
+        "notice": None if semantic else OWN_SERVER_LEXICAL_NOTICE if provider == "own_server" else LEXICAL_NOTICE,
+        "job": job, "max_items": MAX_REINDEX_ITEMS, "automatic": False, "destination": destination}
 
 
 # ── Actions ─────────────────────────────────────────────────────────────
@@ -490,14 +556,15 @@ async def _retire_interrupted(job_id: str | None) -> None:
     if not job or job.get("status") in _TERMINAL:
         return
     lease = job.get("lease") or {}
+    provider = (job.get("inputs") or {}).get("provider") if isinstance(job.get("inputs"), dict) else None
     try:
         await durable_job_repository.cancel_job(job_id, owner=lease.get("owner"),
             fencing_token=lease.get("fencing_token"), expected_revision=job.get("revision"),
-            reason="near_tee_reindex_interrupted", result={"memory_status": "derived_index_only"},
+            reason=_reason(provider, "reindex_interrupted"), result={"memory_status": "derived_index_only"},
             result_summary="Interrupted run closed before a new run")
     except Exception:
-        logger.warning("could not close interrupted NEAR re-index job", exc_info=True)
-        raise ReindexRefused(409, "near_tee_reindex_interrupted_job_unclosed") from None
+        logger.warning("could not close an interrupted re-index job", exc_info=True)
+        raise ReindexRefused(409, _reason(provider, "reindex_interrupted_job_unclosed")) from None
 
 
 async def start_reindex(principal, request: ReindexStartRequest) -> dict[str, Any]:
@@ -509,8 +576,13 @@ async def start_reindex(principal, request: ReindexStartRequest) -> dict[str, An
     configured = read_model_fabric_configuration()
     if configured.status != "ready" or request.expected_policy_revision != configured.egress_revision:
         raise ReindexRefused(409, "provider_policy_revision_changed")
+    provider = _embedding_provider(configured)
+    if provider == "own_server":
+        return await _start_own_server_reindex(principal, request, configured)
     if not request.memory_egress_acknowledged:
         raise ReindexRefused(403, "near_tee_memory_egress_acknowledgement_required")
+    if request.memory_egress_destination not in (None, "near_tee"):
+        raise ReindexRefused(409, "near_tee_memory_egress_destination_changed")
     _configured, slot, reason, metadata = _slot_and_metadata()
     if reason is not None:
         raise ReindexRefused(409, reason)
@@ -555,6 +627,66 @@ async def start_reindex(principal, request: ReindexStartRequest) -> dict[str, An
     return await reindex_status()
 
 
+async def _start_own_server_reindex(principal, request: ReindexStartRequest, configured) -> dict[str, Any]:
+    """ADR-040: the same job into the own-server namespace.
+
+    The memory-egress consent must name the current destination (the checked
+    server's host, port and endpoint revision); the slot's Test must have
+    measured the dimension that keys the namespace.
+    """
+    from src.model_fabric.configuration import own_server_batch_size, own_server_endpoint_for, own_server_profile_for_slot
+    from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec, durable_job_repository
+
+    if not request.memory_egress_acknowledged:
+        raise ReindexRefused(403, "own_server_memory_egress_acknowledgement_required")
+    destination = own_server_destination(configured)
+    if request.memory_egress_destination is None:
+        raise ReindexRefused(403, "own_server_memory_egress_destination_required")
+    if destination is None or request.memory_egress_destination != destination["id"]:
+        raise ReindexRefused(409, "own_server_memory_egress_destination_changed")
+    _configured, slot, reason, metadata = _slot_and_metadata()
+    if reason is not None:
+        raise ReindexRefused(409, reason)
+    if metadata is None:
+        raise ReindexRefused(409, "own_server_embedding_test_required")
+    if any(runner.task is not None and not runner.task.done() for runner in _runners.values()):
+        raise ReindexRefused(409, "own_server_reindex_already_running")
+    await _retire_interrupted(read_index_state().get("last_job_id"))
+    profile = own_server_profile_for_slot("embedding", slot, configured.own_server, own_server_endpoint_for(configured))
+    owner = principal.principal_id
+    job_id = "near-reindex:" + hashlib.sha256(f"{owner}:{request.request_uuid}".encode()).hexdigest()[:40]
+    batch = own_server_batch_size(slot)
+    plan = {"provider": "own_server", "namespace": metadata.namespace, "model": metadata.model,
+        "dimension": metadata.dimension, "profile_hash": profile.contract_hash,
+        "policy_revision": configured.egress_revision, "endpoint_revision": destination["endpoint_revision"],
+        "max_items": request.max_items, "max_batch_size": batch, "max_input_tokens": slot.max_input_tokens}
+    authority = {"principal": owner, "session_id": principal.session_id, "owner_kind": "user",
+        "operator_session_id": principal.session_id, "capability_id": CAPABILITY_ID,
+        "permissions": ["canonical_memory_read", "own_server_embedding_egress", "derived_vector_write"],
+        "memory_egress_acknowledged": True,
+        "memory_egress_destination": {key: destination[key] for key in ("provider", "host", "endpoint_revision", "id")},
+        "limits": {"max_items": request.max_items, "max_batch_size": batch}}
+    job = await durable_job_repository.admit_job(DurableJobSpec(
+        identity=DurableJobIdentity(job_id, "user", owner, JOB_KIND, CAPABILITY_ID, "near-embedding-reindex",
+            request.request_uuid),
+        inputs=plan, session_id=principal.session_id, operator_session_id=principal.session_id,
+        priority=20, declared_authority=authority, max_attempts=1, max_outstanding_jobs=1,
+        budget_microusd=0,
+        run_fingerprint=hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()))
+    if (job.get("receipt") or {}).get("status") == "deduped":
+        return await reindex_status()
+    job = await durable_job_repository.queue_job(job_id, expected_revision=job["revision"])
+    lease_owner = f"near-reindex:{job_id}"
+    job = await durable_job_repository.claim_job(job_id, owner=lease_owner, lease_seconds=LEASE_SECONDS,
+        expected_revision=job["revision"])
+    _remember_job(job_id)
+    runner = _Runner()
+    _runners[job_id] = runner
+    runner.task = asyncio.create_task(_run(job_id, lease_owner, job["lease"]["fencing_token"], principal,
+        plan, metadata, runner))
+    return await reindex_status()
+
+
 async def cancel_reindex(request: ReindexCancelRequest) -> dict[str, Any]:
     from src.workflows.job_runtime import durable_job_repository
     runner = _runners.get(request.job_id)
@@ -566,7 +698,12 @@ async def cancel_reindex(request: ReindexCancelRequest) -> dict[str, Any]:
         return await reindex_status()
     job = await durable_job_repository.get_job(request.job_id)
     if not job or job.get("job_kind") != JOB_KIND:
-        raise ReindexRefused(404, "near_tee_reindex_job_not_found")
+        from src.model_fabric.configuration import read_model_fabric_configuration
+        try:
+            provider = _embedding_provider(read_model_fabric_configuration())
+        except Exception:
+            provider = "near_tee"
+        raise ReindexRefused(404, _reason(provider, "reindex_job_not_found"))
     await _retire_interrupted(request.job_id)
     return await reindex_status()
 
@@ -596,8 +733,10 @@ async def _finish(job_id, owner, fence, status, *, reason=None, summary, result)
 
 async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner) -> None:
     from src.memory import vector_store
-    from src.memory.embedder import EmbeddingError, embed_batch_near_tee
+    from src.memory.embedder import EmbeddingError, embed_batch_near_tee, embed_batch_own_server
     from src.workflows.job_runtime import durable_job_repository
+    # The run's provider is fixed by its plan: a run never switches provider.
+    embed_batch = embed_batch_own_server if plan.get("provider") == "own_server" else embed_batch_near_tee
 
     progress = {"kind": "near_reindex_progress", "namespace": plan["namespace"], "planned_items": 0,
         "indexed_items": 0, "skipped_existing": 0, "oversize_items": 0, "batches": 0, "spent_microusd": 0}
@@ -637,7 +776,7 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
                 lease_seconds=LEASE_SECONDS)
             await asyncio.sleep(0)
             try:
-                vectors, cost, used = await asyncio.to_thread(embed_batch_near_tee, [item[1] for item in batch],
+                vectors, cost, used = await asyncio.to_thread(embed_batch, [item[1] for item in batch],
                     principal=principal)
             except EmbeddingError as exc:
                 progress["spent_microusd"] += int(getattr(exc, "cost_microusd", None) or 0)
@@ -689,7 +828,7 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
         progress["covered_items"] = len(covered)
         if over_cap:
             # More canonical memories than one run may cover: never complete.
-            _update_namespace(metadata, status="incomplete", job_id=job_id, reason_code="near_tee_reindex_over_cap",
+            _update_namespace(metadata, status="incomplete", job_id=job_id, reason_code=_reason(plan.get("provider"), "reindex_over_cap"),
                 remaining_items=max(remaining, 0))
         elif remaining == 0:
             # Oversize memories (over the slot's input bound) are never
@@ -699,16 +838,16 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
                 completed_at=datetime.now(timezone.utc).isoformat())
         else:
             _update_namespace(metadata, status="incomplete", job_id=job_id, remaining_items=max(remaining, 0),
-                reason_code="near_tee_reindex_items_remaining", oversize_items=progress["oversize_items"])
+                reason_code=_reason(plan.get("provider"), "reindex_items_remaining"), oversize_items=progress["oversize_items"])
         await _finish(job_id, owner, fence, "succeeded", summary=f"Indexed {progress['indexed_items']} memories",
             result={**result, **progress, "remaining_items": max(remaining, 0)})
     except Exception:
-        logger.exception("NEAR re-index run failed")
+        logger.exception("re-index run failed")
         try:
-            await _finish(job_id, owner, fence, "blocked", reason="near_tee_reindex_failed",
+            await _finish(job_id, owner, fence, "blocked", reason=_reason(plan.get("provider"), "reindex_failed"),
                 summary="Re-index failed; start another run to resume", result={**result, **progress})
         except Exception:
-            logger.exception("could not record NEAR re-index failure")
+            logger.exception("could not record the re-index failure")
     finally:
         _runners.pop(job_id, None)
 

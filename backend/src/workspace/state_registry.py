@@ -1689,6 +1689,12 @@ _RUNTIME_PATH_SPECS = (
     # A check of an address not yet saved (ADR-040): kept apart so it never
     # replaces the saved slot's record; promoted on save. Same class.
     ("own-server-endpoint-candidate.json", WorkspaceStateClass.CACHE),
+    # The own server's latest Test results (ADR-040 PR 4): the embedding
+    # slot's measured dimension and the vision structured-output check, each
+    # bound to the exact profile. Re-acquirable by testing again, so cache
+    # state; a restored workspace holds none and the embedding slot stays
+    # blocked (own_server_embedding_test_required) until the next Test.
+    ("own-server-tests.json", WorkspaceStateClass.CACHE),
     ("local-runtime-profile-receipts", WorkspaceStateClass.DERIVED),
     ("lance", WorkspaceStateClass.DERIVED),
     # Audio documentation source objects (ADR-033). Re-acquirable evidence, so
@@ -1752,6 +1758,8 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     # Written by the first own-server check (ADR-040).
     "own-server-endpoint.json",
     "own-server-endpoint-candidate.json",
+    # Written by the first own-server Test of embeddings or structured output.
+    "own-server-tests.json",
     # Written by the first NEAR TEE embedding re-index.
     "near-tee-embedding-index.json",
     ".near-tee-embedding-index.json.lock",
@@ -1770,6 +1778,8 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     # configuration.write_own_server_endpoint (ADR-040).
     "own-server-endpoint.json",
     "own-server-endpoint-candidate.json",
+    # configuration.record_own_server_test (ADR-040 PR 4).
+    "own-server-tests.json",
     # agent_network_allowlist.write (#1130 slice 3).
     "agent-network-settings.json",
     # #1141: background inference toggles, the legacy model-fabric settings

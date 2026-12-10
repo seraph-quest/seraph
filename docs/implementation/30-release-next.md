@@ -96,6 +96,15 @@ rest of its changes.
   plain label that says whether text goes unencrypted or over HTTPS to your
   host. Test sends one fixed request on your click. The Model card shows when
   chat runs on your own server, and why it is blocked when it is not.
+- **Screenshots and memory search can run on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+  Settings → Model now offers your own server for screenshots and memory
+  search too. Memory search waits for one Test, which measures the size of
+  your server's vectors; then you start a re-index of your memories into
+  your server, after ticking a box that names it. Until that finishes, recall
+  uses plain word search. Screenshots ask for schema-checked JSON only after
+  your server passes that check; otherwise Seraph checks the answer itself.
+  If your server is down, the request fails; nothing goes to NEAR, and there
+  is no charge.
 
 ### Fixes
 

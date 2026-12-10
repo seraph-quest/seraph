@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ModelCard, dollars, modelName } from "./ModelCard";
-import { OwnServerPanel, scrollToOwnServerPanel } from "./OwnServerPanel";
-import { NEAR_TEE_VISION_MODELS } from "../../lib/modelFabric";
-import type { ModelFabricSettingsStatus, NearTeeSlotStatus } from "../../lib/modelFabric";
+import { OWN_SERVER_EMBEDDING_TEST_CODES, OwnServerPanel, scrollToOwnServerPanel } from "./OwnServerPanel";
+import { NEAR_TEE_VISION_MODELS, ownServerCodeText } from "../../lib/modelFabric";
+import type { ModelFabricSettingsStatus, NearTeeSlotStatus, OwnServerSlotStatus } from "../../lib/modelFabric";
 import {
   NearTeeRequestError, nearTeeSlotFields, nearTeeSlotSavePayload, postNearTeeCapabilityCheck, postNearTeeCatalogCheck,
 } from "../../lib/nearTeeActions";
@@ -18,7 +18,8 @@ import type { ArtifactSettingsSource, ArtifactStorageSettings } from "./settings
  * The Model tab (#1280 PR 3): the Model card, "Where models run" (ADR-040:
  * NEAR AI or your own server per slot), then one row each for screenshot
  * analysis and memory search. Each row says one plain thing and offers at most
- * one action. Everything raw moved to the Diagnostics tab. Seraph keeps no
+ * one action. A row whose slot runs on the operator's own server (ADR-040)
+ * reflects that slot; its model and consent live in "Where models run". Everything raw moved to the Diagnostics tab. Seraph keeps no
  * spending limit (ADR-037), so there is no budget row.
  */
 
@@ -36,6 +37,16 @@ const SCREENSHOT_CONSENT = "I agree to send my screenshots to NEAR for analysis.
 
 type ScreenSettings = Pick<ArtifactStorageSettings["screen"], "analysis_enabled" | "provider">;
 
+/** Whether the vision slot is set to the operator's own server. */
+export function visionOnOwnServer(settings: ModelFabricSettingsStatus | null): boolean {
+  return settings?.own_server?.slot_providers.vision === "own_server";
+}
+
+/** Whether a slot on the own server can serve now: ready, with the operator's current OK. */
+function ownSlotUsable(slot: OwnServerSlotStatus | null, settings: ModelFabricSettingsStatus): boolean {
+  return Boolean(slot && slot.enabled && slot.consent_current && slot.status === "ready" && !settings.egress_revoked);
+}
+
 /** First state that applies. Screen settings from the placeholder fallback are never read as truth. */
 export function screenshotRowState(
   screen: ScreenSettings | null,
@@ -43,6 +54,15 @@ export function screenshotRowState(
   settings: ModelFabricSettingsStatus | null,
 ): ScreenshotRowState {
   if (!screen || source === "fallback" || !settings) return "loading";
+  if (settings.own_server_metadata_unavailable) return "unreadable";
+  if (visionOnOwnServer(settings)) {
+    if (settings.configuration_status != null && settings.configuration_status !== "ready") return "unreadable";
+    // Stored "near_tee" or "own_server" both mean "analyse on the vision slot"; the projection names the slot's provider.
+    if (!(screen.analysis_enabled && (screen.provider === "own_server" || screen.provider === "near_tee"))) return "off";
+    const slot = settings.own_server?.slots.vision ?? null;
+    if (!slot || !slot.enabled || !slot.consent_current || settings.egress_revoked) return "needs_ok";
+    return slot.status === "ready" ? "on" : "blocked";
+  }
   if (settings.near_tee_metadata_unavailable
     || (settings.configuration_status != null && settings.configuration_status !== "ready")) return "unreadable";
   if (!(screen.analysis_enabled && screen.provider === "near_tee")) return "off";
@@ -72,7 +92,108 @@ interface ScreenshotRowProps {
   onRefresh: () => Promise<void>;
 }
 
-export function ScreenshotAnalysisRow({ screen, source, settings, stale, savingScreen, onSave, onSettings, onScreenPatch, onRefresh }: ScreenshotRowProps) {
+/** Screenshot analysis on the NEAR vision slot, or on the own server's vision slot when "Where models run" says so. */
+export function ScreenshotAnalysisRow(props: ScreenshotRowProps) {
+  return visionOnOwnServer(props.settings) ? <OwnServerScreenshotRow {...props} /> : <NearScreenshotRow {...props} />;
+}
+
+const openServerSettings = (
+  <button type="button" className={settingsActionClass} onClick={scrollToOwnServerPanel}>Open server settings</button>
+);
+
+/**
+ * The vision slot runs on the operator's own server. Its model, limits and
+ * consent are set in "Where models run"; this row only turns analysis on or
+ * off and points there for everything else. There is no fallback to NEAR.
+ */
+function OwnServerScreenshotRow({ screen, source, settings, stale, savingScreen, onScreenPatch, onRefresh }: ScreenshotRowProps) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+
+  const own = settings?.own_server ?? null;
+  const slot = own?.slots.vision ?? null;
+  const host = own?.host ?? null;
+  const state = screenshotRowState(screen, source, settings);
+  const disabled = busy !== null || stale || savingScreen;
+  const usable = settings ? ownSlotUsable(slot, settings) : false;
+
+  async function run(label: string, body: () => Promise<void>) {
+    setBusy(label); setFailure(null);
+    try { await body(); }
+    catch (reason) { if (mounted.current) setFailure(errorText(reason)); }
+    finally {
+      try { await onRefresh(); } catch { /* the Model card shows its own metadata warning */ }
+      if (mounted.current) setBusy(null);
+    }
+  }
+
+  function turnOn() {
+    void run("Turning screenshot analysis on…", async () => {
+      const ok = await onScreenPatch({ enabled: true, provider: "own_server" });
+      if (!ok) throw new Error("Screenshot analysis settings were not saved.");
+    });
+  }
+
+  function turnOff() {
+    void run("Turning screenshot analysis off…", async () => {
+      const ok = await onScreenPatch({ enabled: false });
+      if (!ok) throw new Error("Screenshot analysis settings were not saved.");
+    });
+  }
+
+  const reason = slot?.reason_code ? (slot.reason_label ?? ownServerCodeText(slot.reason_code, host))
+    : settings?.egress_revoked ? ownServerCodeText("provider_policy_revoked", host) : null;
+  let tone: SettingsTone = "warn";
+  let status = "";
+  let detail: ReactNode = null;
+  let action: ReactNode = null;
+  if (busy) {
+    status = busy;
+  } else switch (state) {
+    case "loading":
+      tone = "off"; status = "Checking screenshot analysis…"; break;
+    case "unreadable":
+      tone = "bad"; status = "Seraph can't read its screenshot settings.";
+      detail = "Nothing was sent anywhere. Reload Settings to try again.";
+      break;
+    case "off":
+      tone = "off"; status = "Off.";
+      detail = `Screenshots would be analysed on your own server${host ? ` at ${host}` : ""}.`;
+      action = usable
+        ? <button type="button" className={settingsActionClass} disabled={disabled} onClick={turnOn}>Turn on</button>
+        : openServerSettings;
+      if (!usable) detail = `Screenshots are set to your own server${host ? ` at ${host}` : ""}. Finish its setup under Where models run first.`;
+      break;
+    case "needs_ok":
+      status = "Paused. Screenshots on your own server need your OK.";
+      detail = "Give it under Where models run, above.";
+      action = openServerSettings;
+      break;
+    case "blocked":
+      tone = "bad"; status = "Screenshot analysis is blocked.";
+      detail = reason ?? ownServerCodeText(null, host);
+      action = openServerSettings;
+      break;
+    case "on":
+      tone = "good"; status = "On.";
+      detail = `Screenshots are analysed by ${slot?.model_id ?? "your model"} on your own server${host ? ` at ${host}` : ""}. ${own?.cost_label ?? "No charge — this is your own server."}`;
+      action = <button type="button" className={settingsActionClass} disabled={disabled} onClick={turnOff}>Turn off</button>;
+      break;
+    default:
+      tone = "bad"; status = "Screenshot analysis is blocked.";
+      action = openServerSettings;
+  }
+
+  return (
+    <SettingsRow label="Screenshot analysis" status={status} detail={detail} tone={tone} action={action}>
+      {failure && <p role="alert" className="text-[10px] text-red-400" data-testid="screenshot-row-failure">That did not finish: {failure}</p>}
+    </SettingsRow>
+  );
+}
+
+function NearScreenshotRow({ screen, source, settings, stale, savingScreen, onSave, onSettings, onScreenPatch, onRefresh }: ScreenshotRowProps) {
   const [asking, setAsking] = useState(false);
   const [textOk, setTextOk] = useState(false);
   const [screenshotOk, setScreenshotOk] = useState(false);
@@ -252,12 +373,27 @@ export function ScreenshotAnalysisRow({ screen, source, settings, stale, savingS
 
 // ---- Memory search
 
-export type MemoryRowState = "loading" | "unreadable" | "no_model" | "not_indexed" | "on";
+export type MemoryRowState = "loading" | "unreadable" | "no_model" | "not_indexed" | "on" | "needs_ok" | "needs_test" | "blocked";
 
 const EVIDENCE_REASON = "near_tee_embedding_evidence_required";
 
+/** Whether the embedding slot is set to the operator's own server. */
+export function embeddingOnOwnServer(settings: ModelFabricSettingsStatus | null): boolean {
+  return settings?.own_server?.slot_providers.embedding === "own_server";
+}
+
 export function memoryRowState(settings: ModelFabricSettingsStatus | null): MemoryRowState {
   if (!settings) return "loading";
+  if (settings.own_server_metadata_unavailable) return "unreadable";
+  if (embeddingOnOwnServer(settings)) {
+    if (settings.configuration_status != null && settings.configuration_status !== "ready") return "unreadable";
+    const slot = settings.own_server?.slots.embedding ?? null;
+    if (!slot || !slot.enabled || !slot.consent_current || settings.egress_revoked) return "needs_ok";
+    if (OWN_SERVER_EMBEDDING_TEST_CODES.has(slot.reason_code ?? "")) return "needs_test";
+    if (slot.status !== "ready") return "blocked";
+    const index = settings.own_server?.embedding_index ?? null;
+    return index?.recall_mode === "semantic" && index.index_complete ? "on" : "not_indexed";
+  }
   if (settings.near_tee_metadata_unavailable) return "unreadable";
   const index = settings.near_tee?.embedding_index ?? null;
   if (index?.recall_mode === "semantic") return "on";
@@ -273,6 +409,43 @@ export function memoryRowState(settings: ModelFabricSettingsStatus | null): Memo
  * says so plainly and offers nothing that would pretend to fix it.
  */
 export function MemorySearchRow({ settings }: { settings: ModelFabricSettingsStatus | null }) {
+  return embeddingOnOwnServer(settings) ? <OwnServerMemoryRow settings={settings} /> : <NearMemoryRow settings={settings} />;
+}
+
+/** Memory search on the own server's embedding slot: its Test, consent and re-index live in "Where models run". */
+function OwnServerMemoryRow({ settings }: { settings: ModelFabricSettingsStatus | null }) {
+  const state = memoryRowState(settings);
+  const own = settings?.own_server ?? null;
+  const slot = own?.slots.embedding ?? null;
+  const host = own?.host ?? null;
+  const at = host ? ` at ${host}` : "";
+  const lexical = "Until then, memory search matches words, not meaning.";
+  const reason = slot?.reason_code ? (slot.reason_label ?? ownServerCodeText(slot.reason_code, host)) : null;
+  switch (state) {
+    case "loading":
+      return <SettingsRow label="Memory search" tone="off" status="Checking memory search…" />;
+    case "on":
+      return <SettingsRow label="Memory search" tone="good" status="On."
+        detail={`Memory search finds notes by meaning, using your own server${at}. ${own?.cost_label ?? "No charge — this is your own server."}`} />;
+    case "not_indexed":
+      return <SettingsRow label="Memory search" tone="warn" status="Off. Your memories aren't indexed on your own server yet."
+        detail={`${lexical} Start the re-index under Where models run.`} action={openServerSettings} />;
+    case "needs_test":
+      return <SettingsRow label="Memory search" tone="warn" status="One Test left."
+        detail={`${reason ?? ownServerCodeText("own_server_embedding_test_required", host)} ${lexical}`} action={openServerSettings} />;
+    case "needs_ok":
+      return <SettingsRow label="Memory search" tone="warn" status="Paused. Memory search on your own server needs your OK."
+        detail={`Give it under Where models run, above. ${lexical}`} action={openServerSettings} />;
+    case "blocked":
+      return <SettingsRow label="Memory search" tone="bad" status="Memory search is blocked."
+        detail={`${reason ?? ownServerCodeText(null, host)} Memory search matches words, not meaning.`} action={openServerSettings} />;
+    default:
+      return <SettingsRow label="Memory search" tone="bad" status="Seraph can't read its memory search settings."
+        detail="Nothing was sent anywhere. Reload Settings to try again." />;
+  }
+}
+
+function NearMemoryRow({ settings }: { settings: ModelFabricSettingsStatus | null }) {
   const state = memoryRowState(settings);
   const details = <button type="button" className={settingsLinkClass} onClick={() => openSettingsSection("near-slots")}>Details</button>;
   const gated = Boolean(settings?.near_tee?.slots.embedding?.evidence_required
@@ -293,6 +466,9 @@ export function MemorySearchRow({ settings }: { settings: ModelFabricSettingsSta
           ? "Memory search matches words, not meaning. NEAR's embedding model stays off until Seraph can confirm NEAR serves exactly the model it asks for. There is nothing to turn on yet."
           : "Memory search matches words, not meaning."}
         action={details} />;
+    default:
+      // Own-server states never reach the NEAR row; if one does, it is not shown as anything usable.
+      return <SettingsRow label="Memory search" tone="off" status="Off." detail="Memory search matches words, not meaning." action={details} />;
   }
 }
 

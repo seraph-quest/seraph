@@ -145,9 +145,10 @@ def _get_or_create_table(*, metadata: EmbeddingMetadata | None = None):
 def _near_tee_mode() -> bool:
     """ADR-035: with OpenRouter retired, a configured NEAR TEE embedding slot
     owns the only active vector namespace."""
-    from src.memory.embedder import near_tee_embedding_configured
+    from src.memory.embedder import governed_embedding_configured
     from src.model_fabric.retirement import openrouter_retired
-    return openrouter_retired() and near_tee_embedding_configured()
+    # ADR-040: the operator's own server is a slot provider like NEAR TEE.
+    return openrouter_retired() and governed_embedding_configured()
 
 
 def _near_tee_index_metadata() -> EmbeddingMetadata:
@@ -156,9 +157,10 @@ def _near_tee_index_metadata() -> EmbeddingMetadata:
     Raises a typed, content-safe reason otherwise; callers degrade to lexical
     recall and nothing is embedded or re-embedded automatically.
     """
+    from src.memory.embedder import is_governed_embedding_provider
     from src.memory.near_embedding_reindex import namespace_complete
     metadata = embedding_metadata()
-    if metadata is None or metadata.provider != "near_tee":
+    if metadata is None or not is_governed_embedding_provider(metadata.provider):
         raise EmbeddingUnavailableError("embedding_proof_required", stage="metadata")
     if not namespace_complete(metadata.namespace):
         raise EmbeddingUnavailableError("embedding_target_index_required", stage="metadata")

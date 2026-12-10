@@ -135,11 +135,41 @@ OWN_SERVER_SLOT_LABELS = {
     "own_server_input_too_large": "The request is larger than this slot's input limit in Settings → Model.",
     "own_server_credential_unavailable": ("The API key for {server} could not be read. "
         "Enter it again in Settings → Model."),
+    # ADR-040 PR 4: vision and embedding.
+    "own_server_embedding_test_required": ("Run Test for memory search on {server} in Settings → Model, "
+        "so Seraph knows the size of its vectors."),
+    "own_server_embedding_dimension_mismatch": ("{Server} returned vectors of another size than the last Test. "
+        "Run Test again in Settings → Model, then re-index memory."),
+    "own_server_vision_output_invalid": ("{Server} did not return a usable screenshot analysis. "
+        "Check the screenshots model in Settings → Model."),
+    "own_server_memory_egress_destination_required": ("Confirm in Settings → Model that memory text may be "
+        "sent to {server} for the re-index."),
+    "own_server_memory_egress_destination_changed": ("The memory search server changed since you confirmed "
+        "the re-index. Confirm it again in Settings → Model."),
+    # The re-index on the own server (never NEAR wording; ADR-040).
+    "own_server_memory_egress_acknowledgement_required": ("Tick the box naming {server} before re-indexing "
+        "memory in Settings → Model."),
+    "own_server_reindex_already_running": "A re-index into {server} is already running.",
+    "own_server_reindex_interrupted": ("The last re-index into {server} was interrupted. "
+        "Start it again to resume."),
+    "own_server_reindex_interrupted_job_unclosed": ("Seraph could not close the interrupted re-index into "
+        "{server}. Try again."),
+    "own_server_reindex_job_not_found": "Seraph has no such re-index into {server}.",
+    "own_server_reindex_over_cap": ("There are more memories than one re-index into {server} covers; "
+        "recall matches words until all are indexed."),
+    "own_server_reindex_items_remaining": "Some memories are not indexed on {server} yet. Start the re-index again.",
+    "own_server_reindex_failed": "The re-index into {server} failed. Start it again to resume.",
+    "own_server_index_stale": "Memories changed since the re-index into {server}. Start it again.",
+    "own_server_index_changed_during_run": ("Memories changed during the re-index into {server}. "
+        "Start it again."),
+    "own_server_embedding_metadata_unavailable": ("Seraph can't read the memory search setup for {server}. "
+        "Reload Settings → Model."),
 }
 OWN_SERVER_FALLBACK_LABEL = "{Server} could not answer this request. Check the server in Settings → Model."
 OWN_SERVER_SLOT_BLOCK_REASONS = frozenset({"own_server_slot_unconfigured", "own_server_slot_disabled",
     "own_server_slot_not_implemented", "own_server_base_url_required", "own_server_not_checked",
-    "own_server_address_changed", "own_server_model_not_listed", "own_server_purpose_consent_required"})
+    "own_server_address_changed", "own_server_model_not_listed", "own_server_purpose_consent_required",
+    "own_server_embedding_test_required"})
 ROUTE_BLOCK_REASONS = frozenset({OPENROUTER_RETIRED_REASON, NO_ACTIVE_PROVIDER_REASON,
     PROVIDER_POLICY_REVOKED_REASON, NEAR_TEE_ROUTE_UNSUPPORTED_REASON}) | NEAR_TEE_SLOT_BLOCK_REASONS \
     | OWN_SERVER_SLOT_BLOCK_REASONS
@@ -215,7 +245,7 @@ def inactive_route_reason(runtime_path: str) -> str | None:
     except Exception:
         # An unreadable policy is never a route (same as caller_context).
         return OPENROUTER_RETIRED_REASON
-    from .configuration import OWN_SERVER_PROVIDER_KIND, own_server_slot_block_reason, slot_provider
+    from .configuration import OWN_SERVER_PROVIDER_KIND, own_server_route_block_reason, slot_provider
     near_ready = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) in (
         (NEAR_TEE_PROVIDER_KIND,), (OWN_SERVER_PROVIDER_KIND,))
     near_reason = None
@@ -226,7 +256,7 @@ def inactive_route_reason(runtime_path: str) -> str | None:
     if not near_ready and configured.status == "ready" and slot_name is not None:
         if slot_provider(configured, slot_name) == OWN_SERVER_PROVIDER_KIND:
             # ADR-040: the slot's own provider names the reason; never NEAR's.
-            near_reason = own_server_slot_block_reason(configured, slot_name)
+            near_reason = own_server_route_block_reason(configured, slot_name)
         elif configured.near_tee is not None and near_tee_slot(configured, slot_name) is not None:
             near_reason = near_tee_slot_block_reason(configured, slot_name)
     return inference_block_reason(configured, near_tee_ready=near_ready, near_tee_reason=near_reason)

@@ -3642,6 +3642,53 @@ describe("CockpitView", () => {
     expect(await screen.findByText(/Live Pack quarantine complete/i)).toBeInTheDocument();
   });
 
+  it("drops a workflow-run load that finishes after a session switch", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+    ]);
+    expect(screen.getByRole("button", { name: "loading workflow runs" })).toBeDisabled();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+    await act(async () => {
+      pendingRunLoads.splice(0).forEach((load) => load.resolve(runsResponse("old-run", "old-session-workflow")));
+    });
+
+    expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
+    expect(screen.getByText("No recent workflow executions in the current audit window.")).toBeInTheDocument();
+
+    // The dropped load released the loader, and a load for the new session lands.
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-2"),
+      expect.stringContaining("limit=40"),
+    ]);
+    await act(async () => {
+      pendingRunLoads.splice(0).forEach((load) => load.resolve(runsResponse("new-run", "new-session-workflow")));
+    });
+
+    expect(screen.getByText("new-session-workflow")).toBeInTheDocument();
+    expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+  });
+
   it("surfaces workflow runs in the cockpit inspector", async () => {
     fetchMock.mockImplementation((input: RequestInfo | URL) => {
       const url = String(input);

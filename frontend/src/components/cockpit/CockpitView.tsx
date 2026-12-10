@@ -7,7 +7,7 @@ import { githubCapacityClosure, githubCapacityClosePending, githubCapacityCloseS
 import { publicationKey } from "../../lib/repoPublication";
 import { EffectiveGrantsPanel } from "../settings/EffectiveGrantsPanel";
 import { DocumentReader } from "./DocumentReader";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { appEventBus } from "../../lib/appEventBus";
 import type { ModelFabricRuntimeStatus } from "../../lib/modelFabric";
@@ -5837,14 +5837,30 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     markDeepPaneLoaded("activity", false);
   }, [fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
 
+  // The chat session a workflow-run load was started for must still be current when
+  // it lands; a load that finishes after a session switch is dropped (#1368). A
+  // dropped load releases its loading state, unless a newer load owns it, so the
+  // operator can load the current session's runs.
+  const latestSessionIdRef = useRef(sessionId);
+  useLayoutEffect(() => {
+    latestSessionIdRef.current = sessionId;
+  }, [sessionId]);
+  const workflowRunsLoadGenerationRef = useRef(0);
   const loadWorkflowRuns = useCallback(async (isCurrent?: () => boolean) => {
-    if (isCurrent && !isCurrent()) return [];
+    const startedSessionId = sessionId;
+    const current = () => (isCurrent ? isCurrent() : true) && latestSessionIdRef.current === startedSessionId;
+    if (!current()) return [];
+    const generation = ++workflowRunsLoadGenerationRef.current;
+    const drop = (): WorkflowRunRecord[] => {
+      if (workflowRunsLoadGenerationRef.current === generation) updateDeepPaneState("workflows", "idle");
+      return [];
+    };
     updateDeepPaneState("workflows", "loading");
     const [workflowRunsResult, artifactLineageRunsResult] = await fetchCockpitBatch([
       () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=8${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000),
       () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=40`, 5000),
     ]);
-    if (isCurrent && !isCurrent()) return [];
+    if (!current()) return drop();
     let ok = false;
     let primaryRuns: WorkflowRunRecord[] = [];
     let lineageRuns: WorkflowRunRecord[] = [];
@@ -5856,7 +5872,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       setWorkflowRuns(primaryRuns);
       ok = true;
     }
-    if (isCurrent && !isCurrent()) return [];
+    if (!current()) return drop();
     if (artifactLineageRunsResult.ok && artifactLineageRunsResult.payload && typeof artifactLineageRunsResult.payload === "object") {
       const runs = (artifactLineageRunsResult.payload as { runs?: unknown }).runs;
       lineageRuns = Array.isArray(runs)
@@ -5867,7 +5883,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     } else if (!ok) {
       setArtifactLineageRuns([]);
     }
-    if (isCurrent && !isCurrent()) return [];
+    if (!current()) return drop();
     markDeepPaneLoaded("workflows", ok);
     return [...lineageRuns, ...primaryRuns];
   }, [fetchCockpitBatch, fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);

@@ -7870,7 +7870,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         || left.label.localeCompare(right.label)
       ))
       .slice(0, 8);
-  }, [sessionTitleById, workspaceWorkflowRunsWithArtifacts]);
+    // workflowBestContinuationRun also reads the approval and sign-in state.
+  }, [operatorAuth, pendingApprovals, sessionId, sessionTitleById, workspaceWorkflowRunsWithArtifacts]);
   const primaryTriageEntry = operatorTriageEntries[0] ?? null;
   const primaryApprovalTriageEntry = operatorTriageEntries.find((entry) => entry.approval) ?? null;
   const primaryWorkflowTriageEntry = operatorTriageEntries.find((entry) => entry.workflow) ?? null;

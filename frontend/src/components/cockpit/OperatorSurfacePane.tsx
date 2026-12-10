@@ -86,8 +86,9 @@ export function useOperatorSurfaceState(): OperatorSurfaceState {
  */
 export function useLatestCallbacks<T extends Record<string, (...args: any[]) => unknown>>(callbacks: T): T {
   const latest = useRef(callbacks);
-  // Updated in a layout-phase effect, not during render, so an abandoned concurrent
-  // render never leaks its callbacks; it runs before the browser can deliver an event.
+  // Updated in an insertion effect (the commit's mutation phase, before layout effects),
+  // not during render, so an abandoned concurrent render never leaks its callbacks, and
+  // it runs before the browser can deliver an event.
   useInsertionEffect(() => {
     latest.current = callbacks;
   });

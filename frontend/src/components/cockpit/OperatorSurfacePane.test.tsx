@@ -165,7 +165,9 @@ describe("useLatestCallbacks", () => {
     expect(first).not.toHaveBeenCalled();
   });
 
-  it("calls the new callback on a click straight after the rerender", () => {
+  // RTL's rerender flushes effects inside act, so this proves the latest callback is
+  // reached after an update; it does not by itself prove the commit-phase timing.
+  it("calls the new callback, not the old one, on a click after the rerender", () => {
     function Button({ onPress }: { onPress: () => void }) {
       const { onPress: stablePress } = useLatestCallbacks({ onPress });
       return <button type="button" onClick={() => stablePress()}>press</button>;

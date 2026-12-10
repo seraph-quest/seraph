@@ -576,6 +576,22 @@ remain usable. Actual Linux sandbox receipts do not establish macOS isolated
 execution. Package installation alone never grants execution authority; profile
 availability follows the reviewed installed revision described above.
 
+Creating an input or task for an authored package checks the exact active
+reviewed package first. Its refusals are typed (#1211):
+
+- `authored_package_review_required` (409): the package is revoked, inactive or
+  changed since review. `authored_package_goal_review_stale` (409): it was
+  reviewed for another Goal revision. Retrying the same request cannot succeed;
+  the cockpit says to review, approve and activate the exact package again and
+  offers to discard the pending task request.
+- `capability_pack_lifecycle_busy` (503): another short lifecycle commit holds the
+  lock. `capability_pack_lifecycle_unavailable` (503): the lifecycle state or its
+  lock could not be read (a registry or disk fault, never a review verdict). The
+  cockpit keeps the exact request for a plain retry. The capability pack API
+  reports the busy case with the same 503.
+
+Each refusal carries a `recovery` text.
+
 Private invoice PDF/CSV comparison implements the bounded profile in
 [ADR-017](./decisions/017-private-bounded-document-comparison.md) and
 [#923](https://github.com/seraph-quest/seraph/issues/923). Its one bounded literal
@@ -2149,7 +2165,11 @@ the boot cutover. Before the cutover, `cutover.prepare_legacy_retirement`:
    workspace with no stored secret gets its vault key first, as a production start
    creates it, because the backup refuses a root without one. If
    the backup fails or leaves no archive it reports `backup_failed` and changes
-   nothing. If the archive was written but the state provider did not reopen after
+   nothing. When the backup refuses an entry the workspace does not declare (an
+   agent's file tools may write one), the reason is
+   `state_maintenance_backup_unknown_workspace_path` and the status's
+   `unknown_path` names the workspace-relative entry; Settings says to move it out
+   of the workspace or remove it. The refusal stays; the next start tries again. If the archive was written but the state provider did not reopen after
    it, the reason is `state_maintenance_resume_failed`: every session fails until a
    restart, as for any failed maintenance resume.
 

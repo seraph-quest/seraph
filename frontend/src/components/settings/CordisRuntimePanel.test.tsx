@@ -377,6 +377,18 @@ it("names the domains a waiting retirement needs on Cordis, and a failed resume'
     .toContain("restart Seraph");
   expect(legacyRetirementLabel({ state: "deferred", reason: "composition_owner_lease_missing", domains: [], backup_path: null })).toBeNull();
 });
+it("names the undeclared workspace entry that refused the pre-retirement backup (#1211)", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, legacy_retirement: {
+    state: "backup_failed", reason: "state_maintenance_backup_unknown_workspace_path", domains: [], backup_path: null,
+    unknown_path: "agent-notes" } }));
+  render(<CordisRuntimePanel />);
+  const line = await screen.findByRole("status", { name: "Legacy owner retirement" });
+  expect(line).toHaveTextContent('refused an undeclared entry in the workspace, "agent-notes". Move it out of the workspace or remove it');
+  const { normalizeLegacyRetirement } = await import("../../lib/cordisRuntime");
+  expect(normalizeLegacyRetirement({ state: "backup_failed", reason: null, domains: [], backup_path: null, unknown_path: "" })).toBeNull();
+  expect(normalizeLegacyRetirement({ state: "backup_failed", reason: null, domains: [], backup_path: null, unknown_path: 7 })).toBeNull();
+  expect(normalizeLegacyRetirement({ state: "retired", reason: null, domains: [], backup_path: "/b.zip" })?.unknown_path).toBeNull();
+});
 it("drops a malformed legacy retirement status instead of guessing (#1211)", async () => {
   const { normalizeLegacyRetirement } = await import("../../lib/cordisRuntime");
   expect(normalizeLegacyRetirement({ state: "retired", reason: null, domains: [], backup_path: "/b.zip" })).not.toBeNull();

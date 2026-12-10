@@ -170,7 +170,7 @@ async def test_actual_authored_time_ledger_native_reopen_private_read(accounting
         async def post(path,payload):
             for exact_try in range(5):
                 response=await client.post(path,json=payload)
-                if response.status_code!=409 or response.json().get("detail",{}).get("code")!="capability_pack_lifecycle_busy":
+                if response.status_code!=503 or response.json().get("detail",{}).get("code")!="capability_pack_lifecycle_busy":
                     break
                 records.setdefault("lifecycle_busy_requests",[]).append({"path":path,"exact_try":exact_try,"response":response.json()})
                 # Only the exact short-lock conflict is retried; no admission,

@@ -97,12 +97,26 @@ class ProviderActivationError(RuntimeError):
         self.reason_code = reason_code
 
 
+def _unknown_workspace_path(error: BaseException, kind: type) -> BaseException | None:
+    """The undeclared-entry refusal in ``error`` or its causes that names one entry, if any."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, kind) and getattr(current, "logical_path", None):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
+
+
 class StateMaintenanceRefused(RuntimeError):
     """The in-process maintenance handoff refused before it closed anything."""
 
-    def __init__(self, reason_code: str):
+    def __init__(self, reason_code: str, *, path: str | None = None):
         super().__init__(reason_code)
         self.reason_code = reason_code
+        # The workspace-relative entry a backup refused, when the refusal names one (#1211).
+        self.path = path
 
 
 @dataclass
@@ -1022,7 +1036,9 @@ class ProviderWorker:
         from config.settings import settings
         from src.workspace import canonical_workspace_registry, canonical_workspace_root
         from src.workspace.lifecycle import WorkspaceLifecycleError, backup_workspace
+        from src.workspace.state_registry import UnknownWorkspacePathError
         cancelled = False
+        refused_path = None
         async with self.maintenance("backup", _begun=_begun) as handle:
             try:
                 root = canonical_workspace_root(self.workspace_dir or settings.workspace_dir)
@@ -1044,15 +1060,22 @@ class ProviderWorker:
                 handle["receipt"] = future.result()
             else:
                 handle["outcome"] = "failed"
-                handle["reason_code"] = ("state_maintenance_backup_failed" if isinstance(error, WorkspaceLifecycleError)
-                                         else "state_maintenance_backup_unavailable")
+                unknown = _unknown_workspace_path(error, UnknownWorkspacePathError)
+                if unknown is not None:
+                    # An undeclared entry (an agent may write one) refuses the backup; name it for the operator.
+                    handle["reason_code"] = "state_maintenance_backup_unknown_workspace_path"
+                    refused_path = unknown.logical_path
+                else:
+                    handle["reason_code"] = ("state_maintenance_backup_failed"
+                                             if isinstance(error, WorkspaceLifecycleError)
+                                             else "state_maintenance_backup_unavailable")
                 # The typed reason is all callers see; the cause stays in the log (#1211).
                 logger.warning("State maintenance backup %s: %s", handle["reason_code"], type(error).__name__,
                                exc_info=error)
         if cancelled:
             raise asyncio.CancelledError
         if handle["reason_code"] is not None:
-            raise StateMaintenanceRefused(handle["reason_code"])
+            raise StateMaintenanceRefused(handle["reason_code"], path=refused_path)
         return handle["receipt"]
 
     @staticmethod

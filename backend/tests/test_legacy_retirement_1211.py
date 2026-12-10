@@ -158,7 +158,8 @@ async def test_the_retirement_backs_up_first_then_writes_its_forward_only_marker
     cutover._set_retirement("pending")
     backup, calls = _counting(worker)
     again = await run_legacy_retirement(await prepare_legacy_retirement(backup, RUNNING), cutover_ran=True)
-    assert again == {"state": "retired", "reason": None, "domains": [], "backup_path": str(archive)}
+    assert again == {"state": "retired", "reason": None, "domains": [], "backup_path": str(archive),
+                     "unknown_path": None}
     assert calls == [] and len(await _events(RETIREMENT_EVENT)) == 1
 
 
@@ -223,6 +224,26 @@ async def test_a_failed_backup_refuses_the_one_way_step(leased, monkeypatch):
     assert not await legacy_retired()
 
 
+async def test_an_undeclared_workspace_entry_refuses_the_backup_and_is_named(leased):
+    """An agent may write an undeclared file (state_registry ``agent_workspace_access``); the backup refuses it."""
+    root, worker = leased
+    await _move_all("cordis")
+    stray = Path(root) / "agent-notes"
+    stray.mkdir(mode=0o700)
+    (stray / "draft.txt").write_text("written by an agent file tool")
+    before = await _user_version()
+    status = await _retire(worker)
+    assert (status["state"], status["reason"], status["unknown_path"], status["backup_path"]) == (
+        "backup_failed", "state_maintenance_backup_unknown_workspace_path", "agent-notes", None)
+    assert await _user_version() == before and await _events(RETIREMENT_EVENT) == []
+    assert not await legacy_retired()
+    # Once the entry is gone, the next start retires as usual.
+    (stray / "draft.txt").unlink()
+    stray.rmdir()
+    status = await _retire(worker)
+    assert (status["state"], status["unknown_path"]) == ("retired", None)
+
+
 async def test_a_backup_that_left_no_archive_refuses_too(leased):
     await _move_all("cordis")
 
@@ -256,7 +277,7 @@ async def test_a_rolled_back_domain_refuses_the_retirement_but_seraph_still_runs
     backup, calls = _counting(worker)
     status = await run_legacy_retirement(await prepare_legacy_retirement(backup, RUNNING), cutover_ran=True)
     assert status == {"state": "refused", "reason": "legacy_retirement_domains_rolled_back",
-                      "domains": ["seraph.guardian.v1"], "backup_path": None}
+                      "domains": ["seraph.guardian.v1"], "backup_path": None, "unknown_path": None}
     # No backup, no marker: this install keeps its legacy path and the next start tries again.
     assert calls == [] and not await legacy_retired() and await _events(RETIREMENT_EVENT) == []
     from src.runtime_plugins.guardian_turns import guardian_runtime_status

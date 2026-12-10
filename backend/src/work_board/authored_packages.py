@@ -8,7 +8,7 @@ from functools import wraps
 import inspect
 
 from src.extensions.authored_adapter import load_adapter, read_member, sha256
-from src.extensions.capability_pack import CapabilityPackLifecycle, CapabilityPackLifecycleBusy, capability_pack_digest, parse_capability_pack_manifest
+from src.extensions.capability_pack import CapabilityPackLifecycle, CapabilityPackLifecycleBusy, CapabilityPackLifecycleError, capability_pack_digest, parse_capability_pack_manifest
 
 _STAGED = ContextVar("authored_package_stage", default={})
 
@@ -111,6 +111,13 @@ def registration_scope(registration):
         _STAGED.reset(token)
 
 
+REVIEW_REQUIRED_RECOVERY = ("Review, approve and activate the exact package for the current Goal revision, "
+                            "or discard the pending request.")
+LIFECYCLE_BUSY_RECOVERY = "Retry the exact request after the current short authority commit finishes."
+LIFECYCLE_UNAVAILABLE_RECOVERY = ("The capability pack state or its lock could not be read. Check the workspace "
+                                  "storage, then retry the exact request.")
+
+
 def stage_package_request(function):
     """Narrow artifact/task entry stage; built-ins keep their existing path."""
     signature = inspect.signature(function)
@@ -126,17 +133,23 @@ def stage_package_request(function):
             try:
                 stack.enter_context(package_scope(capability_id))
             except CapabilityPackLifecycleBusy as exc:
-                raise BoardError("capability_pack_lifecycle_busy", "The package lifecycle is busy; retry",
-                                 status_code=503) from exc
-            except (ValueError, OSError) as exc:
+                raise BoardError("capability_pack_lifecycle_busy", "The package lifecycle is busy",
+                                 status_code=503, recovery=LIFECYCLE_BUSY_RECOVERY) from exc
+            except (CapabilityPackLifecycleError, OSError) as exc:
+                # The lifecycle state or its lock could not be read: a registry or disk fault, never a review verdict.
+                raise BoardError("capability_pack_lifecycle_unavailable", "The package lifecycle state is unavailable",
+                                 status_code=503, recovery=LIFECYCLE_UNAVAILABLE_RECOVERY) from exc
+            except ValueError as exc:
                 # A revoked, inactive or changed package is a typed refusal, not a server error. An observed
                 # integrity failure was already quarantined by the fence before it reached here.
                 raise BoardError("authored_package_review_required",
-                                 "The exact active reviewed package is unavailable") from exc
+                                 "The exact active reviewed package is unavailable",
+                                 recovery=REVIEW_REQUIRED_RECOVERY) from exc
             registration=staged_registration(capability_id)
             if (getattr(request,"goal_id",None)!=registration.pointer["goal_id"] or
                 getattr(request,"goal_revision",None)!=registration.pointer.get("goal_revision")):
-                raise BoardError("authored_package_goal_review_stale","Review and approve the exact package for the current Goal revision")
+                raise BoardError("authored_package_goal_review_stale","Review and approve the exact package for the current Goal revision",
+                                 recovery=REVIEW_REQUIRED_RECOVERY)
             result = await function(*args, **kwargs)
             # Authoritative publication finishes while the lifecycle lock
             # still pins the exact staged pointer. No lock spans execution.

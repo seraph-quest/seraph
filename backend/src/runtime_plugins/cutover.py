@@ -434,7 +434,7 @@ async def run_boot_cutover(host) -> list[dict]:
 
 # ---------------------------------------------------------------- retirement (#1211 R2/R3)
 
-_retirement: dict = {"state": "pending", "reason": None, "domains": [], "backup_path": None}
+_retirement: dict = {"state": "pending", "reason": None, "domains": [], "backup_path": None, "unknown_path": None}
 
 
 def legacy_retirement_status() -> dict:
@@ -442,8 +442,11 @@ def legacy_retirement_status() -> dict:
     return dict(_retirement, domains=list(_retirement["domains"]))
 
 
-def _set_retirement(state: str, *, reason: str | None = None, domains=(), backup_path: str | None = None) -> dict:
-    _retirement.update(state=state, reason=reason, domains=sorted(domains), backup_path=backup_path)
+def _set_retirement(state: str, *, reason: str | None = None, domains=(), backup_path: str | None = None,
+                    unknown_path: str | None = None) -> dict:
+    """``unknown_path``: the workspace-relative entry a refused pre-retirement backup named, if any."""
+    _retirement.update(state=state, reason=reason, domains=sorted(domains), backup_path=backup_path,
+                       unknown_path=unknown_path)
     return legacy_retirement_status()
 
 
@@ -500,7 +503,7 @@ async def current_legacy_retirement() -> dict:
             async with get_session() as db:
                 if await _retired_in(db):
                     return {"state": "retired", "reason": None, "domains": [],
-                            "backup_path": await _last_retirement_backup(db)}
+                            "backup_path": await _last_retirement_backup(db), "unknown_path": None}
         except Exception:  # noqa: BLE001 - an unreadable workspace keeps this process's own view
             logger.warning("Legacy owner retirement status unreadable", exc_info=True)
     return status
@@ -551,7 +554,8 @@ async def prepare_legacy_retirement(backup, host) -> dict:
         if state_gate()[0] == "failed" and not gate_failed_before:
             # The archive step ran but the state provider did not reopen: every session fails until a restart.
             reason = "state_maintenance_resume_failed"
-        return {"state": "backup_failed", "reason": reason}
+        path = getattr(exc, "path", None)
+        return {"state": "backup_failed", "reason": reason, **({"unknown_path": path} if path else {})}
     archive = (receipt or {}).get("archive_path")
     if (receipt or {}).get("status") != "created" or not archive or not Path(archive).is_file():
         return {"state": "backup_failed", "reason": "legacy_retirement_backup_unverified"}
@@ -578,7 +582,8 @@ async def run_legacy_retirement(prepared: dict, *, cutover_ran: bool) -> dict:
     if state != "ready":
         if state in {"refused", "waiting"}:
             logger.warning("Legacy owner retirement %s: %s", state, ", ".join(prepared.get("domains", ())))
-        return _set_retirement(state, reason=prepared.get("reason"), domains=prepared.get("domains", ()))
+        return _set_retirement(state, reason=prepared.get("reason"), domains=prepared.get("domains", ()),
+                               unknown_path=prepared.get("unknown_path"))
     receipt = prepared["receipt"]
     archive = receipt["archive_path"]
     if not cutover_ran:

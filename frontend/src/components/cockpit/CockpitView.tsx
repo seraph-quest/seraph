@@ -63,7 +63,6 @@ import {
   type CockpitPaneId,
 } from "./layouts";
 import {
-  OutcomeCockpitPanel,
   type OutcomeCockpitState,
   type OutcomeEvidenceSummary,
   type OutcomeGoalSummary,
@@ -121,13 +120,14 @@ import { partialInspectionKey, partialJobHasExactReceipt, type PartialArtifactIn
 import { WorkBoardPanel, type WorkBoardArtifactInspectRequest } from "./WorkBoardPanel";
 import { RUNTIME_RECEIPT_STORAGE_KEY, activitySpendBucketLabel, approvalActionLabel, buildExtensionManifestEntity, buildMcpEntity, buildSkillEntity, buildWorkflowDefinitionEntity, canOpenLedgerThread, formatAge, formatContinuityLabel, formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, readActionList, shortIdentifier, storeRuntimeReceipt, workflowStepSummary } from "./cockpitViewShared";
 import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from "./OperatorSurfacePane";
+import { GuardianStatePane } from "./GuardianStatePane";
 
 interface CockpitViewProps {
   onSend: (message: string) => boolean | void | Promise<boolean | void>;
   onSkipOnboarding?: () => void | boolean | Promise<boolean | void>;
 }
 
-interface ObserverState {
+export interface ObserverState {
   time_of_day?: string;
   day_of_week?: string;
   is_working_hours?: boolean;
@@ -633,7 +633,7 @@ interface OperatorGuardianStateObserver {
   is_working_hours?: boolean | null;
 }
 
-interface OperatorGuardianState {
+export interface OperatorGuardianState {
   summary: OperatorGuardianStateSummary;
   explanation: OperatorGuardianStateExplanation;
   user_model: OperatorGuardianUserModelProfile;
@@ -736,7 +736,7 @@ interface OperatorM8GuardianBrainReceipt {
   claim_boundary: string;
 }
 
-interface OperatorM8GuardianBrain {
+export interface OperatorM8GuardianBrain {
   summary: {
     operator_status: string;
     decision_count: number;
@@ -5035,7 +5035,7 @@ type CockpitRefreshRequest = {
   promise: Promise<void>;
   resolve: () => void;
 };
-type OperatorAuthState = {
+export type OperatorAuthState = {
   status: "loading" | "authenticated" | "unauthorized" | "degraded";
   principalId: string | null;
   sessionId: string | null;
@@ -5065,7 +5065,7 @@ export type DeepPaneKey =
   | "benchmark"
   | "m8";
 
-type CockpitGitHubFollowthrough = GitHubFollowthroughSummary & {
+export type CockpitGitHubFollowthrough = GitHubFollowthroughSummary & {
   jobId?: string | null;
   approvalId?: string | null;
 };
@@ -7958,10 +7958,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     return "active";
   })();
   const outcomeFailedStep = outcomeWorkflow ? failedWorkflowStep(outcomeWorkflow) : null;
-  const outcomeCheckpoint = outcomeWorkflow
+  // Memoized so GuardianStatePane (#1368) skips renders while the inputs are unchanged.
+  const outcomeCheckpoint = useMemo(() => (outcomeWorkflow
     ? workflowCheckpointActions(outcomeWorkflow).find((action) => action.kind !== "retry_failed_step") ?? null
-    : null;
-  const outcomeApproval = outcomeWorkflow ? approvalForWorkflow(outcomeWorkflow) : null;
+    : null), [outcomeWorkflow]);
+  // approvalForWorkflow reads pendingApprovals and the operator principal and session.
+  const outcomeApproval = useMemo(
+    () => (outcomeWorkflow ? approvalForWorkflow(outcomeWorkflow) : null),
+    [operatorAuth, outcomeWorkflow, pendingApprovals],
+  );
   const outcomeApprovalActionState = outcomeApproval ? approvalState[outcomeApproval.id] ?? null : null;
   const approvalAuthorityReady = isApprovalAuthorityReady(
     outcomeApproval,
@@ -7995,7 +8000,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         : runtimeDegraded || runtimeReadinessDegraded
           ? "degraded"
           : runtimeStatus?.effective_runtime ? "active" : "partial_metadata";
-  const outcomeRoute: OutcomeRouteSummary = {
+  const outcomeRoute = useMemo<OutcomeRouteSummary>(() => ({
     state: routeOutcomeState,
     provider: runtimeStatus?.effective_runtime?.provider_label ?? runtimeStatus?.provider ?? "unknown",
     model: runtimeModelLabel,
@@ -8015,8 +8020,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       : routeReadiness?.status && routeReadiness.status !== "ready"
         ? `Runtime readiness: ${routeReadiness.status.replace(/_/g, " ")}`
         : runtimeStatus?.effective_runtime?.summary_label ?? null,
-  };
-  const outcomeGoal: OutcomeGoalSummary | null = currentGoal
+  }), [actualFabricRoute, attemptedFabricRoute, routeOutcomeState, routeReadiness, runtimeBlocked, runtimeModelLabel, runtimeRouteLabel, runtimeStatus, selectedFabricRoute]);
+  const outcomeGoal = useMemo<OutcomeGoalSummary | null>(() => (currentGoal
     ? {
       id: currentGoal.id,
       title: currentGoal.title,
@@ -8031,8 +8036,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       latestUsefulness: latestGoalReceipt?.usefulness ?? null,
       latestLearning: latestGoalReceipt?.learning ?? null,
     }
-    : null;
-  const outcomeWork: OutcomeWorkSummary | null = outcomeWorkflow
+    : null), [currentGoal, currentGoalLoop, goalOutcomeState, latestGoalReceipt]);
+  const outcomeWork = useMemo<OutcomeWorkSummary | null>(() => (outcomeWorkflow
     ? {
       id: outcomeWorkflow.id,
       label: outcomeWorkflow.workflowName,
@@ -8067,20 +8072,22 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       canRetry: recoveryAuthorityReady && Boolean(outcomeWorkflow.retryFromStepDraft),
       canBranch: recoveryAuthorityReady && Boolean(outcomeCheckpoint),
     }
-    : null;
+    : null),
+  // workflowCanContinue reads the workflow's approval (pendingApprovals, operatorAuth).
+  [operatorAuth, outcomeApproval, outcomeBindingUnavailableReason, outcomeCheckpoint, outcomeFailedStep, outcomeWorkflow, pendingApprovals, recoveryAuthorityReady, workOutcomeState]);
   const approvalScopeRecord = outcomeApproval?.approval_scope && typeof outcomeApproval.approval_scope === "object"
     ? outcomeApproval.approval_scope
     : outcomeApproval?.approval_context && typeof outcomeApproval.approval_context === "object"
       ? outcomeApproval.approval_context
       : null;
-  const approvalScopeLabels = outcomeApproval
+  const approvalScopeLabels = useMemo(() => (outcomeApproval
     ? [
       ...(outcomeApproval.lifecycle_boundaries ?? []),
       ...displayApprovalScopeTarget(approvalScopeRecord),
       typeof outcomeApproval.goal_revision === "number" ? `goal revision ${outcomeApproval.goal_revision}` : null,
       typeof outcomeApproval.plan_revision === "number" ? `plan revision ${outcomeApproval.plan_revision}` : null,
     ].filter((value): value is string => Boolean(value))
-    : [];
+    : []), [approvalScopeRecord, outcomeApproval]);
   const approvalBoundRevision = typeof outcomeApproval?.goal_revision === "number"
     ? `goal ${outcomeApproval.goal_revision}`
     : typeof outcomeApproval?.plan_revision === "number"
@@ -8088,7 +8095,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       : typeof approvalScopeRecord?.goal_revision === "number"
         ? `goal ${approvalScopeRecord.goal_revision}`
         : typeof approvalScopeRecord?.plan_revision === "number" ? `plan ${approvalScopeRecord.plan_revision}` : null;
-  const outcomeApprovalSummary: OutcomeApprovalSummary | null = outcomeApproval
+  const outcomeApprovalSummary = useMemo<OutcomeApprovalSummary | null>(() => (outcomeApproval
     ? {
       id: outcomeApproval.id,
       toolLabel: [outcomeApproval.extension_display_name, outcomeApproval.extension_action].filter(Boolean).join(" · ") || outcomeApproval.tool_name,
@@ -8127,7 +8134,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       ) || null,
       boundRevision: approvalBoundRevision,
     }
-    : null;
+    : null), [approvalAuthorityReady, approvalBoundRevision, approvalOutcomeState, approvalScopeLabels, outcomeApproval, outcomeApprovalActionState]);
   const latestArtifact = [...artifacts]
     .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())[0] ?? null;
   const latestGuardianDossier = [...artifacts]
@@ -8398,7 +8405,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const artifactLineageBound = Boolean(
     outcomeBindingState === "matched" && artifactSourceMatchesOutcome,
   );
-  const outcomeEvidence: OutcomeEvidenceSummary = latestArtifact
+  // The lineage is rebuilt each render; the evidence reads only these two fields of it.
+  const latestArtifactLineageAmbiguous = latestArtifactLineage?.ambiguous;
+  const latestArtifactLineageSourceWorkflow = latestArtifactLineage?.sourceWorkflow;
+  const outcomeEvidence = useMemo<OutcomeEvidenceSummary>(() => (latestArtifact
     ? {
       state: artifactLineageBound ? "active" : "partial_metadata",
       label: latestArtifact.filePath,
@@ -8407,9 +8417,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       createdAt: latestArtifact.createdAt,
       provenance: artifactLineageBound
         ? artifactEvidenceEntry?.detail ?? latestArtifact.source
-        : latestArtifactLineage?.ambiguous
+        : latestArtifactLineageAmbiguous
           ? "source ambiguous; artifact is not bound to the current workflow"
-          : latestArtifactLineage?.sourceWorkflow
+          : latestArtifactLineageSourceWorkflow
             ? "artifact belongs to a different workflow than the current goal"
             : "source unresolved; artifact is not bound to the current workflow",
       handle: latestArtifact.id,
@@ -8421,7 +8431,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       source: "audit endpoint",
       provenance: null,
       handle: null,
-    };
+    }), [artifactEvidenceEntry, artifactLineageBound, auditEvents.length, latestArtifact, latestArtifactLineageAmbiguous, latestArtifactLineageSourceWorkflow]);
   const outcomeExecution = latestGoalReceipt?.execution_status ?? "unknown";
   const outcomeCriterionId = currentGoalLoop?.criterion?.criterion_id
     ?? currentGoal?.success_criterion?.criterion_id
@@ -8438,7 +8448,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         ? "partial_metadata"
         : null
     : null;
-  const outcomeResult: OutcomeResultSummary = {
+  const outcomeResult = useMemo<OutcomeResultSummary>(() => ({
     state: outcomeReceiptIdentityState
       ?? outcomeStateForReceipt(latestGoalReceipt, Boolean(currentGoalLoop?.criterion), currentGoal?.status),
     label: latestGoalReceipt?.receipt_type ?? latestGoalReceipt?.event_type ?? "No outcome receipt",
@@ -8457,7 +8467,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     criterionId: latestGoalReceipt?.criterion_id ?? null,
     artifactRef: latestGoalReceipt?.artifact_ref ?? null,
     learningRecordId: latestGoalReceipt?.learning_record_id ?? null,
-  };
+  }), [currentGoal, currentGoalLoop, latestGoalReceipt, outcomeExecution, outcomeReceiptIdentityState]);
   const approvalActionAllowed = (approval: PendingApproval | null | undefined): boolean => (
     isApprovalAuthorityReady(approval, operatorAuth, approvalLoadState)
   );
@@ -12836,6 +12846,38 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const operatorSurfaceWorkflowLatestFailureContext = useCallback(workflowLatestFailureContext, [workflowFamilyByRootIdentity, workflowRunById, workflowRunByIdentity]);
   const operatorSurfaceWorkflowPrimaryOutputPath = useCallback(workflowPrimaryOutputPath, [workflowRunById, workflowRunByIdentity]);
 
+  // GuardianStatePane is memoized (#1368), with the same split as the operator terminal:
+  // event callbacks through stable wrappers, data that keeps its identity until it changes.
+  const guardianStateActions = useLatestCallbacks({
+    cancelGitHubFollowthrough,
+    closeGitHubCapacity,
+    continueWorkflowRun,
+    executeGitHubFollowthrough,
+    handleApprovalDecision,
+    inspectGitHubCapacity,
+    inspectGuardianInboxArtifact,
+    inspectWorkflowRun,
+    loadBenchmarkProof,
+    loadM8GuardianBrain,
+    loadWorkflowRuns,
+    openThread,
+    prepareGitHubFollowthrough,
+    queueLiveWorkflowResumePlan,
+    reconcileGitHubFollowthrough,
+    refreshSelectedGuardianCandidate,
+    selectCockpitSection,
+    setSelectedGuardianCandidate,
+  });
+  // attentionOwner is rebuilt each render (its expiry check reads the clock); the pane
+  // reads only these two fields, so key a stable copy on them.
+  const attentionOwnerPrincipalId = attentionOwner?.principalId ?? null;
+  const attentionOwnerSessionId = attentionOwner?.sessionId ?? null;
+  const attentionOwnerPresent = Boolean(attentionOwner);
+  const guardianAttentionOwner = useMemo(
+    () => (attentionOwnerPresent ? { principalId: attentionOwnerPrincipalId as string, sessionId: attentionOwnerSessionId as string } : null),
+    [attentionOwnerPresent, attentionOwnerPrincipalId, attentionOwnerSessionId],
+  );
+
   return (
     <div className="cockpit-shell">
       <ChannelTaskReview handle={channelReviewHandle} ownerPrincipalId={operatorAuth.principalId}
@@ -13642,343 +13684,43 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={260}
             onClose={() => closeWindowPane("guardian_state_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <OutcomeCockpitPanel
-                goal={outcomeGoal}
-                work={outcomeWork}
-                approval={outcomeApprovalSummary}
-                route={outcomeRoute}
-                evidence={outcomeEvidence}
-                result={outcomeResult}
-                workLoadState={workflowLoadState === "failed"
-                  ? "degraded"
-                  : workflowLoadState === "idle"
-                    ? "partial_metadata"
-                    : workflowLoadState === "loaded"
-                      ? "active"
-                      : workflowLoadState}
-                approvalLoadState={approvalLoadState}
-                recoveryAuthorized={recoveryAuthorityReady}
-                sourceWatchGoal={outcomeGoal}
-                githubConnectionReady={githubConnectionReady}
-                githubConnectionLoaded={githubConnectionLoaded}
-                githubFollowthrough={githubFollowthrough}
-                onPrepareGitHubIssue={() => void prepareGitHubFollowthrough("create_issue")}
-                onPrepareGitHubComment={() => void prepareGitHubFollowthrough("create_comment")}
-                onExecuteGitHubFollowthrough={() => void executeGitHubFollowthrough()}
-                onCancelGitHubFollowthrough={() => void cancelGitHubFollowthrough()}
-                onReconcileGitHubFollowthrough={() => void reconcileGitHubFollowthrough()}
-                githubCapacityAcknowledgmentScope={operatorAuth.status === "authenticated" ? capacityScope : null}
-                onCloseGitHubCapacity={acknowledged => { void closeGitHubCapacity(acknowledged); }}
-                githubCapacityCloseInspection={capacityInspection?.scope === capacityScope ? capacityInspection.result : null}
-                onInspectGitHubCapacity={() => { void inspectGitHubCapacity(); }}
-                onDiscardRejectedGitHubCapacity={() => { void inspectGitHubCapacity(true); }}
-                onOpenPriorities={() => setQuestPanelOpen(true)}
-                onLoadWork={() => void loadWorkflowRuns()}
-                onInspectWork={() => inspectWorkflowRun(outcomeWorkflow)}
-                onOpenThread={() => {
-                  const threadId = outcomeApproval?.thread_id
-                    ?? outcomeApproval?.session_id
-                    ?? outcomeWorkflow?.threadId
-                    ?? outcomeWorkflow?.sessionId;
-                  if (threadId) void openThread(threadId);
-                }}
-                onApprove={() => {
-                  if (outcomeApproval && approvalAuthorityReady) void handleApprovalDecision(outcomeApproval, "approve");
-                }}
-                onDeny={() => {
-                  if (outcomeApproval && approvalAuthorityReady) void handleApprovalDecision(outcomeApproval, "deny");
-                }}
-                onInspectEvidence={() => {
-                  if (latestArtifact) setSelectedInspector({ kind: "artifact", artifact: latestArtifact });
-                }}
-                onInspectOutcome={() => setQuestPanelOpen(true)}
-                onContinue={() => continueWorkflowRun(outcomeWorkflow)}
-                onRetry={() => {
-                  if (outcomeWorkflow?.retryFromStepDraft) {
-                    void queueLiveWorkflowResumePlan(outcomeWorkflow, {
-                      action: "retry",
-                      stepId: outcomeFailedStep?.id ?? outcomeWorkflow.resumeFromStep,
-                      fallbackDraft: outcomeWorkflow.retryFromStepDraft,
-                      label: outcomeWorkflow.workflowName,
-                    });
-                  }
-                }}
-                onBranch={() => {
-                  if (outcomeWorkflow && outcomeCheckpoint) {
-                    void queueLiveWorkflowResumePlan(outcomeWorkflow, {
-                      action: "branch",
-                      stepId: outcomeCheckpoint.stepId,
-                      actionHandle: outcomeCheckpoint.actionHandle,
-                      fallbackDraft: outcomeCheckpoint.draft,
-                      label: outcomeWorkflow.workflowName,
-                    });
-                  }
-                }}
-              />
-              {activeSection !== "inbox" ? (
-                <GuardianInboxPanel
-                  key={attentionOwnerKey ?? "unconfirmed"}
-                  currentOwnerPrincipalId={attentionOwner?.principalId ?? null}
-                  currentRootId={attentionOwner?.sessionId ?? null}
-                  active={advancedWorkspaceOpen}
-                  pageSize={20}
-                  onSelectItem={setSelectedGuardianCandidate}
-                  selectedItemId={selectedGuardianCandidate?.id ?? null}
-                  onRefreshSelectedItem={refreshSelectedGuardianCandidate}
-                  onOpenTask={(taskId) => {
-                    setFocusTaskId(taskId);
-                    selectCockpitSection("work");
-                  }}
-                  onInspectArtifact={inspectGuardianInboxArtifact}
-                />
-              ) : null}
-              <div className="cockpit-operator-row">
-                <span className="cockpit-key">proof controls</span>
-                <span className="cockpit-operator-link">{renderDeepLoadState("benchmark")} · {renderDeepLoadState("m8")}</span>
-                <div className="cockpit-operator-actions">
-                  {renderDeepLoadButton("benchmark", "guardian proof", () => void loadBenchmarkProof())}
-                  {renderDeepLoadButton("m8", "M8 guardian brain", () => void loadM8GuardianBrain())}
-                </div>
-              </div>
-              <div className="cockpit-state-grid">
-                <div>
-                  <div className="cockpit-key">overall confidence</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState?.summary.overall_confidence ?? "pending"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">intent resolution</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState
-                      ? operatorGuardianState.summary.intent_resolution.replace(/_/g, " ")
-                      : "unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">action posture</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState
-                      ? operatorGuardianState.summary.action_posture.replace(/_/g, " ")
-                      : "unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">world confidence</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState?.summary.world_model_confidence ?? "unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">user-model confidence</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState?.summary.user_model_confidence ?? "unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">user state</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState?.observer.user_state ?? observerState?.user_state ?? "unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">interrupt mode</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState?.observer.interruption_mode ?? observerState?.interruption_mode ?? "unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">active window</div>
-                  <div className="cockpit-value">
-                    {operatorGuardianState?.observer.active_window ?? observerState?.active_window ?? "not observed"}
-                  </div>
-                </div>
-                <div>
-                  <div className="cockpit-key">work hours</div>
-                  <div className="cockpit-value">
-                    {(operatorGuardianState?.observer.is_working_hours ?? observerState?.is_working_hours)
-                      ? "within window"
-                      : "outside window"}
-                  </div>
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">current focus</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.summary.current_focus ?? "No guardian focus synthesized yet."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">judgment proof</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.explanation.judgment_proof_lines.length
-                    ? operatorGuardianState.explanation.judgment_proof_lines.join(" • ")
-                    : "No explicit proof lines surfaced yet."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">M8 guardian brain</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorM8GuardianBrain
-                    ? [
-                      `${operatorM8GuardianBrain.summary.decision_count} decisions`,
-                      `${operatorM8GuardianBrain.summary.capability_choice_count} capability choices`,
-                      `${operatorM8GuardianBrain.summary.restraint_count} restraint receipts`,
-                      `${operatorM8GuardianBrain.summary.approval_preservation_count} approval-preserving paths`,
-                      operatorM8GuardianBrain.summary.receipt_source?.replace(/_/g, " "),
-                    ].filter(Boolean).join(" • ")
-                    : "M8 guardian-brain receipts pending."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">M8 action split</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorM8GuardianBrain?.decision_receipts.length
-                    ? operatorM8GuardianBrain.decision_receipts
-                      .map((receipt) => `${receipt.action.replace(/_/g, " ")}: ${receipt.reason.replace(/_/g, " ")}`)
-                      .join(" • ")
-                    : "No M8 action receipts surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">M8 capability choice</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorM8GuardianBrain?.capability_choices.length
-                    ? operatorM8GuardianBrain.capability_choices
-                      .slice(0, 4)
-                      .map((capability) => [
-                        capability.label,
-                        capability.lane.replace(/_/g, " "),
-                        capability.risk_level.replace(/_/g, " "),
-                        capability.requires_approval ? "approval required" : null,
-                      ].filter(Boolean).join(" · "))
-                      .join(" • ")
-                    : "No M8 capability-choice receipts surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">M8 quality scores</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorM8GuardianBrain?.decision_receipts.length
-                    ? operatorM8GuardianBrain.decision_receipts
-                      .slice(0, 3)
-                      .map((receipt) => [
-                        receipt.scenario_id.replace(/_/g, " "),
-                        receipt.scores.timing ? `timing ${receipt.scores.timing}` : null,
-                        receipt.scores.usefulness ? `usefulness ${receipt.scores.usefulness}` : null,
-                        receipt.scores.trust_preservation ? `trust ${receipt.scores.trust_preservation}` : null,
-                        receipt.scores.recovery ? `recovery ${receipt.scores.recovery}` : null,
-                      ].filter(Boolean).join(" · "))
-                      .join(" • ")
-                    : "No M8 quality-score receipts surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">user-model restraint</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState
-                    ? [
-                      operatorGuardianState.user_model.restraint_posture.replace(/_/g, " "),
-                      operatorGuardianState.user_model.continuity_strategy.replace(/_/g, " "),
-                    ].join(" • ")
-                    : "User-model restraint unavailable."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">clarification watchpoints</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.user_model.clarification_watchpoints.length
-                    ? operatorGuardianState.user_model.clarification_watchpoints.join(" • ")
-                    : "No explicit watchpoints surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">restraint reasons</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.explanation.restraint_reasons.length
-                    ? operatorGuardianState.explanation.restraint_reasons.join(" • ")
-                    : "No explicit restraint reasons surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">user-model evidence</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.user_model.evidence_store.length
-                    ? operatorGuardianState.user_model.evidence_store.slice(0, 3).join(" • ")
-                    : "No explicit user-model evidence surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">user-model facets</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.user_model.facets.length
-                    ? operatorGuardianState.user_model.facets
-                      .slice(0, 3)
-                      .map((facet) => [
-                        facet.label,
-                        facet.value,
-                        facet.confidence.replace(/_/g, " "),
-                        facet.evidence_lines[0] ?? facet.evidence_sources[0] ?? null,
-                      ].filter(Boolean).join(" · "))
-                      .join(" • ")
-                    : "No explicit user-model facets surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">judgment risks</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.explanation.judgment_risks.length
-                    ? operatorGuardianState.explanation.judgment_risks.join(" • ")
-                    : "No elevated judgment risks."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">next up</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.operator_guidance.next_up.length
-                    ? operatorGuardianState.operator_guidance.next_up.join(" • ")
-                    : "No immediate next step surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">screen context</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.observer.screen_context ?? observerState?.screen_context ?? "No screen context ingested yet."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">active goals</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.observer.active_goals_summary ?? observerState?.active_goals_summary ?? "Goal summary unavailable."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">learning guidance</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.operator_guidance.learning_guidance ?? "No explicit learning guidance yet."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">user-model benchmark</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {operatorGuardianState?.explanation.user_model_benchmark_diagnostics.length
-                    ? operatorGuardianState.explanation.user_model_benchmark_diagnostics.join(" • ")
-                    : "No user-model benchmark diagnostics surfaced."}
-                </div>
-              </div>
-              <div className="cockpit-context-block">
-                <div className="cockpit-key">upcoming events</div>
-                <div className="cockpit-value cockpit-value--multiline">
-                  {observerState?.upcoming_events?.length
-                    ? observerState.upcoming_events
-                      .slice(0, 3)
-                      .map((event) => event.summary || "Untitled event")
-                      .join(" • ")
-                    : "No upcoming events loaded."}
-                </div>
-              </div>
-            </section>
+            <GuardianStatePane
+              actions={guardianStateActions}
+              renderDeepLoadButton={operatorSurfaceRenderDeepLoadButton}
+              renderDeepLoadState={operatorSurfaceRenderDeepLoadState}
+              setFocusTaskId={setFocusTaskId}
+              setQuestPanelOpen={setQuestPanelOpen}
+              setSelectedInspector={setSelectedInspector}
+              activeSection={activeSection}
+              advancedWorkspaceOpen={advancedWorkspaceOpen}
+              approvalAuthorityReady={approvalAuthorityReady}
+              approvalLoadState={approvalLoadState}
+              attentionOwner={guardianAttentionOwner}
+              attentionOwnerKey={attentionOwnerKey}
+              capacityInspection={capacityInspection}
+              capacityScope={capacityScope}
+              githubConnectionLoaded={githubConnectionLoaded}
+              githubConnectionReady={githubConnectionReady}
+              githubFollowthrough={githubFollowthrough}
+              latestArtifact={latestArtifact}
+              observerState={observerState}
+              operatorAuth={operatorAuth}
+              operatorGuardianState={operatorGuardianState}
+              operatorM8GuardianBrain={operatorM8GuardianBrain}
+              outcomeApproval={outcomeApproval}
+              outcomeApprovalSummary={outcomeApprovalSummary}
+              outcomeCheckpoint={outcomeCheckpoint}
+              outcomeEvidence={outcomeEvidence}
+              outcomeFailedStep={outcomeFailedStep}
+              outcomeGoal={outcomeGoal}
+              outcomeResult={outcomeResult}
+              outcomeRoute={outcomeRoute}
+              outcomeWork={outcomeWork}
+              outcomeWorkflow={outcomeWorkflow}
+              recoveryAuthorityReady={recoveryAuthorityReady}
+              selectedGuardianCandidate={selectedGuardianCandidate}
+              workflowLoadState={workflowLoadState}
+            />
           </CockpitWorkspaceWindow>
         )}
 

@@ -1,8 +1,27 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GoalTree } from "./GoalTree";
 import { GoalUpdateError, useQuestStore } from "../../stores/questStore";
+import type { GoalInfo } from "../../types";
+
+function makeGoal(overrides: Partial<GoalInfo> = {}): GoalInfo {
+  return {
+    id: "g1",
+    parent_id: null,
+    path: "/",
+    level: "weekly",
+    title: "Ship guardian slice",
+    description: null,
+    status: "active",
+    domain: "productivity",
+    start_date: null,
+    due_date: null,
+    sort_order: 0,
+    revision: 4,
+    ...overrides,
+  };
+}
 
 describe("GoalTree", () => {
   beforeEach(() => {
@@ -20,9 +39,9 @@ describe("GoalTree", () => {
       ownership_access: "recovered_read_only",
     }]} />);
     expect(screen.getByText(/Recovered original/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "[ ]" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "x" })).toBeDisabled();
-    expect(screen.queryByTitle("Edit priority")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Done: Original recovered priority" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete Original recovered priority" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /^Edit / })).not.toBeInTheDocument();
     expect(edit).not.toHaveBeenCalled();
   });
 
@@ -84,8 +103,88 @@ describe("GoalTree", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "[ ]" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" }));
     expect(await screen.findByRole("status")).toHaveTextContent("changed elsewhere");
     expect(updateGoal).toHaveBeenCalledWith("g1", { status: "completed", expected_revision: 1 });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("draws status as a real checkbox named by the goal and checked only when done", () => {
+    render(<GoalTree depth={0} goals={[makeGoal(), makeGoal({ id: "g2", title: "Write the notes", status: "completed" })]} />);
+    const open = screen.getByRole("checkbox", { name: "Done: Ship guardian slice" });
+    const done = screen.getByRole("checkbox", { name: "Done: Write the notes" });
+    expect(open).toHaveAttribute("type", "checkbox");
+    expect(open).not.toBeChecked();
+    expect(done).toBeChecked();
+    expect(open).toBeEnabled();
+    expect(screen.queryByText("[ ]")).not.toBeInTheDocument();
+    expect(screen.queryByText("[x]")).not.toBeInTheDocument();
+  });
+
+  it("sends the same status update from the checkbox in both directions", () => {
+    const updateGoal = vi.fn().mockResolvedValue(undefined);
+    useQuestStore.setState({ updateGoal });
+    render(<GoalTree depth={0} goals={[makeGoal(), makeGoal({ id: "g2", title: "Write the notes", status: "completed", revision: undefined })]} />);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" }));
+    expect(updateGoal).toHaveBeenCalledWith("g1", { status: "completed", expected_revision: 4 });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Done: Write the notes" }));
+    expect(updateGoal).toHaveBeenCalledWith("g2", { status: "active" });
+    expect(updateGoal).toHaveBeenCalledTimes(2);
+  });
+
+  it("says paused and abandoned in words beside an unchecked box, and completes them as before", () => {
+    const updateGoal = vi.fn().mockResolvedValue(undefined);
+    useQuestStore.setState({ updateGoal });
+    render(<GoalTree depth={0} goals={[makeGoal({ status: "paused" }), makeGoal({ id: "g2", title: "Old idea", status: "abandoned", revision: undefined })]} />);
+    expect(screen.getByTestId("goal-status-g1")).toHaveTextContent("Paused");
+    expect(screen.getByTestId("goal-status-g2")).toHaveTextContent("Abandoned");
+    expect(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" }));
+    expect(updateGoal).toHaveBeenCalledWith("g1", { status: "completed", expected_revision: 4 });
+  });
+
+  it("labels the row actions with words and the goal title, and keeps their handlers", () => {
+    const onInspect = vi.fn();
+    const onEdit = vi.fn();
+    const goal = makeGoal();
+    render(<GoalTree depth={0} goals={[goal]} onInspect={onInspect} onEdit={onEdit} />);
+
+    const inspect = screen.getByRole("button", { name: "Inspect Ship guardian slice" });
+    const edit = screen.getByRole("button", { name: "Edit Ship guardian slice" });
+    const remove = screen.getByRole("button", { name: "Delete Ship guardian slice" });
+    expect(inspect).toHaveTextContent(/^Inspect$/);
+    expect(edit).toHaveTextContent(/^Edit$/);
+    expect(remove).toHaveTextContent(/^Delete$/);
+    for (const button of [inspect, edit, remove]) expect(button).toHaveClass("ui-button");
+    expect(screen.queryByRole("button", { name: "?" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "x" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "/" })).not.toBeInTheDocument();
+
+    fireEvent.click(inspect);
+    expect(onInspect).toHaveBeenCalledWith(goal);
+    fireEvent.click(edit);
+    expect(onEdit).toHaveBeenCalledWith(goal);
+  });
+
+  it("still asks before deleting, and deletes only when confirmed", () => {
+    const deleteGoal = vi.fn().mockResolvedValue(undefined);
+    useQuestStore.setState({ deleteGoal });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    render(<GoalTree depth={0} goals={[makeGoal()]} />);
+    const remove = screen.getByRole("button", { name: "Delete Ship guardian slice" });
+
+    fireEvent.click(remove);
+    expect(confirm).toHaveBeenLastCalledWith('Delete "Ship guardian slice"?');
+    expect(deleteGoal).not.toHaveBeenCalled();
+
+    fireEvent.click(remove);
+    expect(deleteGoal).toHaveBeenCalledWith("g1");
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
 });

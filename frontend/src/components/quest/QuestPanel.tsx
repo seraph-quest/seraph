@@ -11,6 +11,7 @@ import { GoalLoopPanel } from "./GoalLoopPanel";
 import type { GoalInfo } from "../../types";
 import { useAttentionGoalFocus } from "../../hooks/useAttentionGoalFocus";
 import { useCockpitLayoutStore } from "../../stores/cockpitLayoutStore";
+import { Button, Field, Input, Select } from "../ui";
 
 /**
  * The cockpit Goals section publishes an inline host element here (#1172).
@@ -114,44 +115,37 @@ export function QuestPanel() {
           <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold">
             Active Priorities
           </div>
-          <button
-            onClick={() => setEditingGoal("new")}
-            className="text-[11px] text-retro-text/40 hover:text-retro-highlight px-1"
-            title="Add priority"
-          >
-            +
-          </button>
+          <Button variant="quiet" size="compact" onClick={() => setEditingGoal("new")}>
+            Add priority
+          </Button>
         </div>
 
         <div className="flex flex-col gap-1 mb-2">
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search priorities..."
-            className="w-full bg-transparent text-[10px] text-retro-text border border-retro-text/20 rounded-sm px-1.5 py-0.5 outline-none focus:border-retro-highlight placeholder:text-retro-text/30"
-          />
+          <Field label="Search priorities" hideLabel>
+            <Input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search priorities..."
+            />
+          </Field>
           <div className="flex gap-1">
-            <select
-              value={filterLevel}
-              onChange={(e) => setFilterLevel(e.target.value)}
-              className="flex-1 bg-retro-bg text-[9px] text-retro-text border border-retro-text/20 rounded-sm px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-            >
-              <option value="">All levels</option>
-              {LEVELS.map((l) => (
-                <option key={l} value={l}>{l}</option>
-              ))}
-            </select>
-            <select
-              value={filterDomain}
-              onChange={(e) => setFilterDomain(e.target.value)}
-              className="flex-1 bg-retro-bg text-[9px] text-retro-text border border-retro-text/20 rounded-sm px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-            >
-              <option value="">All domains</option>
-              {DOMAINS.map((d) => (
-                <option key={d} value={d}>{d}</option>
-              ))}
-            </select>
+            <Field label="Level" hideLabel className="flex-1">
+              <Select value={filterLevel} onChange={(e) => setFilterLevel(e.target.value)}>
+                <option value="">All levels</option>
+                {LEVELS.map((l) => (
+                  <option key={l} value={l}>{l}</option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Domain" hideLabel className="flex-1">
+              <Select value={filterDomain} onChange={(e) => setFilterDomain(e.target.value)}>
+                <option value="">All domains</option>
+                {DOMAINS.map((d) => (
+                  <option key={d} value={d}>{d}</option>
+                ))}
+              </Select>
+            </Field>
           </div>
         </div>
 

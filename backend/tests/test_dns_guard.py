@@ -107,7 +107,7 @@ def test_the_guard_fails_a_test_that_swallows_a_refusal_and_restores_the_resolve
     result.assert_outcomes(passed=3, errors=1)
     result.stdout.fnmatch_lines([
         "ERROR*test_swallows_a_refused_lookup*",
-        "*real resolver: [('getaddrinfo', 'example.com')]*",
+        "*real resolver: [[]('getaddrinfo', 'example.com')]*",  # [[] is a literal [ in fnmatch
     ])
     assert result.ret == pytest.ExitCode.TESTS_FAILED
     assert "left a resolver patched" not in result.stdout.str() + result.stderr.str()

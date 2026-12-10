@@ -11,6 +11,11 @@ from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrin
 from src.tools.secret_ref_tools import SecretRefResolvingTool, get_secret_ref
 from src.vault import refs
 from src.vault.refs import issue_secret_ref
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# The wrapper checks each destination host with resolve_dns=True; fixture_dns
+# answers with a public address (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 
 @pytest.fixture

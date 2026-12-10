@@ -8463,7 +8463,10 @@ repository-local private directory with `selinux=disabled`, `man=disabled`,
 `tests=false`, `bash_completion=disabled`, `zsh_completion=disabled`; leave
 `assume_kernel` unset and verify its effective empty default. The approved
 bubblewrap binary SHA-256 is
-`95a4c13e9652537a941aea7c714516f199f477312eadd4f172845e0e0b4f87f5`.
+`c0dc10821e9dcc031535bac21100880c11cc50aceb32a877e6482fbeade80036`. Both approved digests come from a build
+on Ubuntu 26.04.1 x86_64 with GCC 15.2.0, libcap 2.75, Ninja 1.13.2
+and a CPython 3.12.8 built from the python.org release tarball; another
+compiler or distribution can produce different bytes.
 A differing binary remains Blocked pending review; Seraph does not install or
 download a replacement during use.
 
@@ -8484,7 +8487,7 @@ sha256sum build/916-embedding-r5/isolated-python
 ```
 
 The approved launcher digest is
-`409611f20b3c59146155e6dad7e274e062bc9b756085c81d479bd6365da8fb54`.
+`81d81b4406a6e68cf87df42a872ce74586de649ea8187600b6abad0d4d3b106a`.
 The launcher obtains a bounded native hash seed before isolated initialization;
 no `/dev` device bind or package-controlled import path is permitted.
 

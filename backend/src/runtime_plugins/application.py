@@ -576,11 +576,22 @@ async def _full_services(app: FastAPI):
                                                                 cordis_host.reason, cordis_host.state)
                     except Exception:
                         logging.getLogger(__name__).exception("Optional Cordis lifecycle host unavailable")
+                    retirement_prepared = {"state": "waiting", "reason": "legacy_retirement_not_prepared"}
+                    try:
+                        # #1211 R2/R3: before any owner moves in this start, decide whether the legacy owner can
+                        # retire and take its verified backup, so the backup holds the owners as this start found them.
+                        from src.runtime_plugins.cutover import prepare_legacy_retirement
+                        retirement_prepared = await prepare_legacy_retirement(
+                            app.state.provider_worker.maintenance_backup, cordis_host)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Legacy owner retirement not prepared")
+                    cutover_ran = False
                     try:
                         # Default Cordis owner cutover (#1019): once per workspace and domain,
                         # forward-only; a missing runtime leaves the domain blocked with its fix.
                         from src.runtime_plugins.cutover import FACADE_CUTOVER_DOMAINS, run_boot_cutover
                         receipts = await run_boot_cutover(cordis_host)
+                        cutover_ran = True
                         for receipt in receipts:
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
                         if any(receipt["runtime_domain"] in FACADE_CUTOVER_DOMAINS and "epoch" in receipt
@@ -591,9 +602,9 @@ async def _full_services(app: FastAPI):
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
                     try:
-                        # #1211 R2/R3: retire the legacy owner as a target, once, after a verified backup.
+                        # Then retire, only if the cutover ran and left every composed domain on Cordis.
                         from src.runtime_plugins.cutover import run_legacy_retirement
-                        retirement = await run_legacy_retirement(app.state.provider_worker.maintenance_backup)
+                        retirement = await run_legacy_retirement(retirement_prepared, cutover_ran=cutover_ran)
                         if retirement["state"] != "retired":
                             logging.getLogger(__name__).warning("Legacy owner retirement %s: %s %s",
                                                                 retirement["state"], retirement["reason"],

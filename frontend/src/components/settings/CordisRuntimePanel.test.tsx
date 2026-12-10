@@ -369,6 +369,14 @@ it("names the rolled-back domains and a failed backup while the retirement waits
   expect(await screen.findByRole("status", { name: "Legacy owner retirement" })).toHaveTextContent(
     "the pre-retirement backup failed (state_maintenance_backup_failed)");
 });
+it("names the domains a waiting retirement needs on Cordis, and a failed resume's restart (#1211)", async () => {
+  const { legacyRetirementLabel } = await import("../../lib/cordisRuntime");
+  expect(legacyRetirementLabel({ state: "waiting", reason: "legacy_retirement_domains_not_cut_over", domains: ["seraph.goals.v1"], backup_path: null }))
+    .toBe("Legacy owner retirement waits: seraph.goals.v1 not on Cordis yet; it runs at a start whose plugin tree proves them.");
+  expect(legacyRetirementLabel({ state: "backup_failed", reason: "state_maintenance_resume_failed", domains: [], backup_path: null }))
+    .toContain("restart Seraph");
+  expect(legacyRetirementLabel({ state: "deferred", reason: "composition_owner_lease_missing", domains: [], backup_path: null })).toBeNull();
+});
 it("drops a malformed legacy retirement status instead of guessing (#1211)", async () => {
   const { normalizeLegacyRetirement } = await import("../../lib/cordisRuntime");
   expect(normalizeLegacyRetirement({ state: "retired", reason: null, domains: [], backup_path: "/b.zip" })).not.toBeNull();

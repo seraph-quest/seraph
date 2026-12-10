@@ -51,6 +51,15 @@ def _owners(status: dict) -> dict:
     return {row["domain"]: (row["owner_kind"], row["epoch"], row["state"]) for row in status["runtime_domains"]}
 
 
+FACADES = ("goals", "memory", "artifacts")
+
+
+def _facades(status: dict) -> dict:
+    """Each facade provider's state and facade activation, as the worker reports them."""
+    return {item["provider"]: (item["state"], item.get("facade")) for item in status["providers"]["providers"]
+            if item["provider"] in FACADES}
+
+
 def _kill_the_tree(backend) -> dict:
     """SIGKILL the plugin tree; the worker stops in order and the supervisor ends with why the tree ended."""
     worker, tree = support.managed_children(backend.process.pid)
@@ -83,6 +92,9 @@ def test_the_retired_composition_and_the_goal_survive_a_whole_tree_restart(tmp_p
         assert all(owners[domain][0::2] == ("cordis", "ready") for domain in R1_DOMAINS), owners
         assert owners[INFERENCE] == ("legacy", 1, "ready")
         assert status["chat_runtime"]["loop"] == "cordis.agent-loop.v1"
+        # The boot cutover moved the facade domains after the host first asked their facades; they were asked
+        # again, so each provider serves under its Cordis owner in this same boot.
+        assert _facades(status) == {name: ("active", "activated") for name in FACADES}, status["providers"]
         created = client.post("/api/goals", json={"title": "Survives a whole-tree restart"})
         assert created.status_code == 200, created.text
         goal = created.json()
@@ -102,6 +114,7 @@ def test_the_retired_composition_and_the_goal_survive_a_whole_tree_restart(tmp_p
         assert status["legacy_retirement"] == retirement and _backups(base) == [backup]
         # No owner moved: the restart is not a second cutover, so nothing bound to an epoch is invalidated.
         assert _owners(status) == owners
+        assert _facades(status) == {name: ("active", "activated") for name in FACADES}, status["providers"]
         listed = client.get("/api/goals")
         assert listed.status_code == 200, listed.text
         kept = [item for item in listed.json() if item["id"] == goal["id"]]
@@ -186,18 +199,26 @@ def test_the_bounded_local_journey_survives_a_whole_tree_restart_and_rejects_rev
     again = support.start(spawned, base, name="restarted")
     again.wait_ready()
     with _client(again) as client:
-        # After the restart the dispatcher runs the task under the new boot: done, or Unknown and never replayed
-        # if the tree died while it ran.
+        # After the restart the task ends under the new boot: done, or, if the kill landed while it ran, an
+        # Unknown outcome that is never replayed (one attempt, no output adopted).
         finished = wait_until_blocking(
             lambda: (task := _task(client, task_id))["status"] in {"done", "blocked", "unknown"} and task,
             what="the journey task to finish after the restart", state=lambda: again.text()[-2000:], bound=120.0)
-        assert finished["status"] == "done", finished
         state = _ok(client.get(f"/api/work-board/tasks/{task_id}/tool-package"))
+        if finished["status"] != "done":
+            assert finished["status"] == "unknown" and state.get("attempt_count", 1) == 1, (finished, state)
+            assert client.get(f"/api/work-board/tasks/{task_id}/tool-package-output").status_code != 200
+            pytest.fail(f"the kill landed while the task ran ({finished['status']}); rerun for the done path")
         assert state["no_learning"] is True, state
         output = client.get(f"/api/work-board/tasks/{task_id}/tool-package-output")
         assert output.status_code == 200 and json.loads(output.text) == vector["output"], output.text
 
-        # Revoked access: after the exact reviewed revoke, readback and a new dispatch are both refused.
+        # Revoked access: a second task is queued, then the exact reviewed revoke lands. Its dispatch, the
+        # first task's readback and any new input are all refused.
+        queued_input = _ok(client.post("/api/work-board/input-artifacts", json={
+            "schema_version": 1, "capability_id": capability, "goal_id": goal["id"], "goal_revision": 1,
+            "input": {"schema_version": 1, "json_text": json.dumps(vector["input"]), "no_learning": True},
+            "idempotency_key": "journey-1211-queued-input"}))
         pack_id = packet["pack_id"]
         prepared = _ok(client.post(f"/api/capability-packs/{pack_id}/approvals", json={
             "action": "revoke", "goal_id": goal["id"], "digest": packet["content_digest"], "version": "1.0.0",
@@ -207,6 +228,20 @@ def test_the_bounded_local_journey_survives_a_whole_tree_restart_and_rejects_rev
         _ok(client.post(f"/api/capability-packs/{pack_id}/revoke", json={
             "approval_id": revoke_id, "digest": packet["content_digest"], "content_digest": packet["content_digest"],
             "authority_digest": packet["authority_digest"], "reason": "#1211 journey revoke"}))
+        queued = client.post("/api/work-board/tasks", json={
+            "title": "Dispatched after the revoke", "capability_id": capability, "goal_id": goal["id"],
+            "goal_revision": 1, "status": "todo", "input_artifact_id": queued_input["artifact_id"],
+            "idempotency_key": "journey-1211-queued-task"})
+        if queued.status_code == 200:
+            # Admitted as a task: the dispatcher must refuse to run it under the revoked grant.
+            queued_id = queued.json()["task"]["task_id"]
+            refused = wait_until_blocking(
+                lambda: (task := _task(client, queued_id))["status"] in {"blocked", "done", "unknown"} and task,
+                what="the dispatcher to decide the task queued after the revoke", state=lambda: again.text()[-2000:],
+                bound=120.0)
+            assert refused["status"] == "blocked", refused
+        else:
+            assert queued.status_code in {403, 409}, queued.text
         assert client.get(f"/api/work-board/tasks/{task_id}/tool-package-output").status_code in {403, 409}
         second = client.post("/api/work-board/input-artifacts", json={
             "schema_version": 1, "capability_id": capability, "goal_id": goal["id"], "goal_revision": 1,

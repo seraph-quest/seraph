@@ -55,9 +55,6 @@ const [NODE_MAJOR = 0, NODE_MINOR = 0] = process.versions.node.split('.').map(Nu
 const PERMISSION = NODE_MAJOR > 22 || NODE_MINOR >= 13 ? ['--permission']
   : ['--experimental-permission', '--disable-warning=ExperimentalWarning'];
 
-/** The tree's argv: its program under Node's permission model. It may start no process and no thread (so a plugin
- * can never hand the channel on), load no addon, write no file and read only its own package (`program` is
- * `<package>/dist/src/…`) and, on Linux, its own descriptor table (to close what it inherited). */
 /** What to signal to kill the tree: its group and itself, only while Node has not reaped it. Node reaps a child
  * and records `exitCode`/`signalCode` in one callback, before any script runs, so while both are null the tree is
  * alive or a zombie and its pid (and so its group id) can name nothing else. Once reaped, nothing is signalled: the
@@ -69,6 +66,9 @@ export function treeKillTargets(tree: TreeHandle | undefined): number[] {
   return [-tree.pid, tree.pid];
 }
 
+/** The tree's argv: its program under Node's permission model. It may start no process and no thread (so a plugin
+ * can never hand the channel on), load no addon, write no file and read only its own package (`program` is
+ * `<package>/dist/src/…`) and, on Linux, its own descriptor table (to close what it inherited). */
 export function treeArgv(program: string): string[] {
   // A directory grant covers everything under it. `/proc/self/fd` is not granted: it is a prefix of
   // `/proc/self/fdinfo`, which lists the same descriptors.
@@ -207,7 +207,9 @@ export class WorkerHost {
   }
 
   private killGroup(): void {
-    // Safe after the worker is reaped (unlike the tree): survivors keep its group id reserved, since no pid is reused while its group has members; with none left this runs in the reap's own callback, so -pid gets ESRCH.
+    // Unlike the tree, this group is signalled after the reap. Survivors keep its group id reserved (a pid is not
+    // reused while its group has members); with none left -pid normally gets ESRCH. A narrow pid-reuse window
+    // remains if the id is reused between the reap and this call.
     const pid = this.child?.pid;
     if (pid === undefined) return;
     try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH: the group is already empty. */ }

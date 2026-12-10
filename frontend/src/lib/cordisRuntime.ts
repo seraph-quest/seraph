@@ -120,11 +120,11 @@ export function normalizeRuntimeDomains(value: unknown): RuntimeDomainStatus[] {
 }
 /** The legacy owner retirement (#1211): once retired, legacy is no longer a rollback target. */
 export interface LegacyRetirementStatus {
-  state: "pending" | "deferred" | "refused" | "backup_failed" | "retired";
+  state: "pending" | "deferred" | "refused" | "waiting" | "backup_failed" | "retired";
   reason: string | null; domains: string[]; backup_path: string | null;
 }
 export function normalizeLegacyRetirement(value: unknown): LegacyRetirementStatus | null {
-  if (!record(value) || !["pending", "deferred", "refused", "backup_failed", "retired"].includes(String(value.state))
+  if (!record(value) || !["pending", "deferred", "refused", "waiting", "backup_failed", "retired"].includes(String(value.state))
     || !nullableText(value.reason) || !Array.isArray(value.domains) || value.domains.length > 64
     || !value.domains.every(item => typeof item === "string" && item.length <= 64)
     || !(value.backup_path === null || (typeof value.backup_path === "string" && value.backup_path.length <= 4096))) return null;
@@ -136,6 +136,10 @@ export function legacyRetirementLabel(status: LegacyRetirementStatus | null): st
   if (!status) return null;
   if (status.state === "retired") return `Legacy owner retired. Pre-retirement backup: ${status.backup_path ?? "not recorded"}. To go back to an older release, restore that backup.`;
   if (status.state === "refused") return `Legacy owner retirement waits: cut ${status.domains.join(", ")} over to Cordis again; it runs at the next start.`;
+  if (status.state === "waiting") return status.domains.length > 0
+    ? `Legacy owner retirement waits: ${status.domains.join(", ")} not on Cordis yet; it runs at a start whose plugin tree proves them.`
+    : `Legacy owner retirement waits (${status.reason ?? "unknown"}); it runs again at the next start.`;
+  if (status.state === "backup_failed" && status.reason === "state_maintenance_resume_failed") return "Legacy owner retirement waits: the pre-retirement backup was written but the state provider did not reopen; restart Seraph.";
   if (status.state === "backup_failed") return `Legacy owner retirement waits: the pre-retirement backup failed (${status.reason ?? "unknown"}); it runs again at the next start.`;
   return null;
 }

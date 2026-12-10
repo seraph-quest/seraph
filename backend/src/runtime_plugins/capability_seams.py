@@ -84,7 +84,8 @@ def seam_recovery(capability: str, reason: str) -> tuple[str, str]:
                 f"{capability} is Cordis-owned and the running Cordis child does not prove its plugin for this "
                 "activation. Restart Seraph with the Cordis runtime built, or roll the domain back to the legacy "
                 "owner with POST /api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"}; the "
-                "legacy owner runs the same provider.")
+                "legacy owner runs the same provider. That rollback exists only until the legacy owner retirement (#1211); "
+                "after it, restart so boot proves the plugin.")
     if reason in {"capability_provider_failed", "runtime_stopped"}:
         return ("restart", f"The {capability} provider is not running; restart Seraph. Chat and settings "
                            "are unaffected.")

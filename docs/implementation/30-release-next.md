@@ -22,8 +22,9 @@ rest of its changes.
 - **Keep the pre-retirement backup if you might go back
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)).** The first
   start of this release takes a workspace backup, then retires the legacy
-  owner. After that, v2026.12.2 and older refuse the workspace ("workspace
-  requires a newer compatible runtime; restore backup for downgrade"). To go
+  owner. After that, v2026.12.2 and older refuse the workspace (their
+  `manage.sh` says "Operator schema startup blocked"; their backend says
+  "workspace requires a newer compatible runtime"). To go
   back, restore the backup that Settings → Diagnostics → Runtime host names with the older
   release's host CLI.
 

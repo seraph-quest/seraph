@@ -2131,43 +2131,59 @@ same Python mechanism, ready. When boot moves goals, memory or artifacts, it ask
 facades again (`ProviderWorker.activate_facades`) so their providers serve under the
 new owner in that boot.
 
-**The retirement (decisions R2, R3).** Right after the boot cutover,
-`cutover.run_legacy_retirement` runs once per workspace:
+**The retirement (decisions R2, R3).** It runs once per workspace, in two steps around
+the boot cutover. Before the cutover, `cutover.prepare_legacy_retirement`:
 
-1. It runs only in a process that holds the workspace owner lease (the managed entry,
+1. Runs only in a process that holds the workspace owner lease (the managed entry,
    production). Elsewhere it reports `deferred` (`composition_owner_lease_missing`).
-2. If an operator rolled any manifest domain back to legacy, it refuses
-   (`refused`, `legacy_retirement_domains_rolled_back`) and Seraph still starts.
+2. Refuses if an operator rolled any manifest domain back to legacy
+   (`refused`, `legacy_retirement_domains_rolled_back`); Seraph still starts.
    That install keeps its legacy path; Settings names the domains to cut over again,
    and the next start tries again.
-3. It takes a workspace backup through the state provider's in-process maintenance
-   backup (the same `backup_workspace` archive the host CLI restores, published only
-   once a restore accepts it). If the backup fails or leaves no archive, it refuses
-   (`backup_failed`) and changes nothing; the next start tries again.
-4. In one composition writer it checks the rollbacks again, raises the SQLite
-   `user_version` from 900 to 901 (`LEGACY_RETIRED_SCHEMA`) and records one
-   `runtime_composition_legacy_retired` audit event with the backup path, its
-   manifest digest and every owner row.
+3. Waits, with no backup, if a manifest domain the booted profile composes is still
+   legacy and no plugin tree is running to prove it (`waiting`,
+   `legacy_retirement_domains_not_cut_over`).
+4. Otherwise takes a workspace backup through the state provider's in-process
+   maintenance backup (the same `backup_workspace` archive the host CLI restores,
+   published only once a restore accepts it), before this start moves any owner. If
+   the backup fails or leaves no archive it reports `backup_failed` and changes
+   nothing. If the archive was written but the state provider did not reopen after
+   it, the reason is `state_maintenance_resume_failed`: every session fails until a
+   restart, as for any failed maintenance resume.
 
-v2026.12.2 and older refuse a workspace above 900 at start ("workspace requires a
-newer compatible runtime; restore backup for downgrade"), so going back to them
-needs the pre-retirement backup. Restoring that backup gives a workspace at 900,
-which the new release retires again at its next start.
+After the cutover, `cutover.run_legacy_retirement` retires only if the cutover step
+ran without raising and, checked again in one composition writer, no manifest domain
+is rolled back and every one the booted profile composes is Cordis-owned (a blocked
+Cordis row counts). Then it raises the SQLite `user_version` from 900 to 901
+(`LEGACY_RETIRED_SCHEMA`) and records one `runtime_composition_legacy_retired` audit
+event with the backup path, its manifest digest and every owner row. If it does not
+retire, it removes the unused archive of this start, so a waiting install does not
+collect one per start, and reports `waiting` or `refused`.
+
+v2026.12.2 and older refuse a workspace above 900 at start: their `manage.sh` guard
+stops first ("Operator schema startup blocked: workspace requires the
+principal-compatible runtime; ..."), and their backend itself refuses it ("workspace
+requires a newer compatible runtime; restore backup for downgrade"). Going back to
+them needs the pre-retirement backup. Restoring it gives a workspace at 900, which
+the new release retires again at its next start.
 
 **After it.** `POST /api/runtime/composition/domains/{domain}/owner` refuses
 `target: "legacy"` with 409 `composition_legacy_retired` (recovery
 `restore_pre_retirement_backup`), before any lifecycle drain starts;
 `transition_domain` refuses it too, also inside its writer. Settings hides "Roll
 chat back to legacy" and "Roll interfaces back to legacy" and shows the backup path.
-Rollback is a re-cut over to Cordis at a higher epoch, or the previous release with
-the pre-retirement backup. A chat, guardian or WorkBoard draft owner row that is
-still legacy after the retirement runs no in-process loop: it is a typed block,
-`legacy_owner_retired`, whose fix is a restart (so boot moves it) or that backup.
-Pinned rows keep `owner_kind = legacy` and their digest (D2).
+Recovery texts that offer a rollback to legacy say it exists only until the
+retirement. Rollback is a re-cut over to Cordis at a higher epoch, or the previous
+release with the pre-retirement backup. A chat, guardian or WorkBoard draft owner row
+that is still legacy after the retirement runs no in-process loop: it is a typed
+block, `legacy_owner_retired`, whose fix is a restart (so boot moves it) or that
+backup. Pinned rows keep `owner_kind = legacy` and their digest (D2).
 
 `/api/runtime/status` and `GET /api/runtime/composition/domains` report
 `legacy_retirement {state, reason, domains, backup_path}`; `state` is `pending`,
-`deferred`, `refused`, `backup_failed` or `retired`.
+`deferred`, `refused`, `waiting`, `backup_failed` or `retired`. A retired workspace
+reports `retired` from the database in any boot, management-only or lease-less
+included. The `manage.sh` schema guard and `scripts/reset-node-pairing.py` accept 901.
 
 ### Browser capability seam (#1327)
 

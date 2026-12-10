@@ -1399,7 +1399,7 @@ async def _ensure_vault_owner(conn) -> None:
 
 OPERATOR_PRINCIPAL_SCHEMA = 900
 # #1211 R3: written once by the legacy owner retirement (``cutover.run_legacy_retirement``), never by
-# ``init_db``. Releases up to v2026.12.1 refuse any workspace above 900, so going back needs the
+# ``init_db``. Releases up to v2026.12.2 refuse any workspace above 900, so going back needs the
 # pre-retirement backup.
 LEGACY_RETIRED_SCHEMA = 901
 

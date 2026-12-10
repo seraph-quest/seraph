@@ -190,7 +190,8 @@ def interface_recovery(reason: str) -> tuple[str, str]:
                 "Cordis runtime (npm ci --prefix runtime/cordis --ignore-scripts, ./manage.sh -e dev cordis build, "
                 "then restart), or roll the domain back to the legacy owner with POST "
                 "/api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} (websocket before http "
-                "before settings); the legacy owner serves the same routes.")
+                "before settings); the legacy owner serves the same routes. That rollback exists only until the legacy "
+                "owner retirement (#1211); after it, start the runtime.")
     if reason.startswith("interface_owner_"):
         return ("finish_owner_transition",
                 "An owner transition of this interface is in progress or blocked; finish it (cutover or rollback) "

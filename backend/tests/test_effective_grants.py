@@ -311,7 +311,11 @@ async def test_actual_host_local_command_exact_fixture_and_compatibility_guard(t
         rejected=await asyncio.to_thread(subprocess.run,args,capture_output=True,text=True,timeout=15)
         assert rejected.returncode!=0 and 'Compatible migrated workspace required' in rejected.stderr
         assert load_extension_state_payload()['revision']==revision
-        async with engine.begin() as conn:await conn.execute(text('PRAGMA user_version=900'))
+        async with engine.begin() as conn:await conn.execute(text('PRAGMA user_version=902'))
+        newer=await asyncio.to_thread(subprocess.run,args,capture_output=True,text=True,timeout=15)
+        assert newer.returncode!=0 and 'Compatible migrated workspace required' in newer.stderr
+        # #1211: a workspace past the legacy owner retirement (901) is compatible too.
+        async with engine.begin() as conn:await conn.execute(text('PRAGMA user_version=901'))
         result=await asyncio.to_thread(subprocess.run,args,capture_output=True,text=True,timeout=15)
         assert result.returncode==0,result.stderr
         assert json.loads(result.stdout)['state']=='fresh_pairing_required'

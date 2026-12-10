@@ -64,9 +64,9 @@ async def _board_worker_runtime_or_unavailable() -> dict:
                 "recovery": "Restart Seraph; the runtime inventory is unreadable."}
 
 
-def _legacy_retirement_status() -> dict:
-    from src.runtime_plugins.cutover import legacy_retirement_status
-    return legacy_retirement_status()
+async def _legacy_retirement_status() -> dict:
+    from src.runtime_plugins.cutover import current_legacy_retirement
+    return await current_legacy_retirement()
 
 
 async def _runtime_domains_or_unavailable() -> list[dict]:
@@ -722,7 +722,7 @@ def create_app() -> FastAPI:
             "board_worker_runtime": await _board_worker_runtime_or_unavailable(),
             "runtime_domains": await _runtime_domains_or_unavailable(),
             # Whether legacy is still a rollback target here, what blocks its retirement, and the backup (#1211).
-            "legacy_retirement": _legacy_retirement_status(),
+            "legacy_retirement": await _legacy_retirement_status(),
             # Which owner runs scheduled work and WorkBoard dispatch, and why not (#1025).
             "scheduler_runtime": await _lifecycle_runtime_or_unavailable("seraph.scheduler.v1"),
             "dispatch_runtime": await _lifecycle_runtime_or_unavailable("seraph.dispatch.v1"),

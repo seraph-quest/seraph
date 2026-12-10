@@ -1,5 +1,6 @@
-"""#1211 PR C: the remaining manifest entries (R1), the retirement that refuses (R2), its forward-only
-marker (R3) behind a verified backup, and the typed blocks that replace the legacy in-process loops.
+"""#1211 PR C: the remaining manifest entries (R1), the retirement that refuses or waits (R2), its forward-only
+marker (R3) behind a verified backup taken before any owner moves, and the typed blocks that replace the legacy
+in-process loops.
 
 Real SQLite and the real in-process maintenance backup (``ProviderWorker.maintenance_backup``) under the
 workspace owner lease; temporary state only.
@@ -11,24 +12,32 @@ from pathlib import Path
 import sqlite3
 import zipfile
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 
 from src.db.engine import LEGACY_RETIRED_SCHEMA, OPERATOR_PRINCIPAL_SCHEMA, get_session
-from src.db.models import AuditEvent
+from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import cutover
 from src.runtime_plugins.cutover import (LEGACY_LOOP_RETIRED_REASON, LEGACY_RETIRED_REASON, OPERATOR_EVENT,
                                          PROOF_GATED_DOMAINS, R1_DOMAINS, RETIREMENT_EVENT, cutover_manifest,
-                                         legacy_retired, legacy_retirement_status, run_boot_cutover,
-                                         run_legacy_retirement, transition_domain)
-from src.runtime_plugins.ownership import DOMAINS, CompositionBindingError, inventory
+                                         current_legacy_retirement, legacy_retired, legacy_retirement_status,
+                                         prepare_legacy_retirement, run_boot_cutover, run_legacy_retirement,
+                                         transition_domain)
+from src.runtime_plugins.ownership import (DOMAINS, CompositionBindingError, composition_writer, inventory,
+                                           legacy_composition_digest)
 from src.runtime_plugins.trust import PIN_REFUSED_REASON, is_pinned_domain
 from src.runtime_plugins.worker import ProviderWorker, attach
+from src.runtime_plugins import worker as worker_module
+from src.workspace.lifecycle import lifecycle_fence_marker
 from tests.test_provider_facades_1024 import _detached_worker, workspace_db  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 INFERENCE = "seraph.inference.v1"
+STOPPED = SimpleNamespace(admitting=False)
+RUNNING = SimpleNamespace(admitting=True)
+LOOP_DOMAINS = ("seraph.agent-loop.v1", "seraph.guardian.v1", "seraph.board-workers.v1")
 
 
 @pytest.fixture(autouse=True)
@@ -65,12 +74,34 @@ async def _events(event_type: str) -> list[dict]:
             AuditEvent.event_type == event_type))).scalars()]
 
 
-async def _roll_back(domain: str) -> None:
-    """What a sticky operator rollback leaves: a legacy-owned row whose domain carries an operator marker."""
+async def _move_all(target: str, domains=None) -> None:
+    """The fenced forward sequence for each manifest domain (Cordis without a running tree: blocked)."""
+    for domain in domains or [entry.domain for entry in cutover_manifest()]:
+        with lifecycle_fence_marker():
+            async with get_session() as db:
+                async with composition_writer(db):
+                    await cutover._move(db, domain, target, None)
+
+
+async def _mark(domain: str) -> None:
+    """An operator transition's marker: with a legacy row, that domain counts as rolled back."""
     async with get_session() as db:
-        assert (await inventory(db))[domain].owner_kind == "legacy"
         db.add(AuditEvent(session_id=None, actor="operator:test", event_type=OPERATOR_EVENT, summary="rollback",
                           details_json=json.dumps({"runtime_domain": domain, "target": "legacy"})))
+
+
+async def _retire(worker, host=RUNNING) -> dict:
+    return await run_legacy_retirement(await prepare_legacy_retirement(worker.maintenance_backup, host),
+                                       cutover_ran=True)
+
+
+def _counting(worker):
+    calls = []
+
+    async def backup():
+        calls.append(1)
+        return await worker.maintenance_backup()
+    return backup, calls
 
 
 # ------------------------------------------------------------------------- R1
@@ -102,15 +133,16 @@ async def test_without_this_boots_proof_the_r1_domains_keep_their_legacy_owner_r
 
 # ------------------------------------------------------------------------- R2 / R3
 
-async def test_the_retirement_takes_a_verified_backup_then_writes_its_forward_only_marker(leased):
+async def test_the_retirement_backs_up_first_then_writes_its_forward_only_marker(leased):
     root, worker = leased
+    await _move_all("cordis")
     assert await _user_version() < LEGACY_RETIRED_SCHEMA
-    status = await run_legacy_retirement(worker.maintenance_backup)
+    status = await _retire(worker)
     assert status["state"] == "retired" and status["reason"] is None
     archive = Path(status["backup_path"])
     assert archive.is_file()
     assert await _user_version() == LEGACY_RETIRED_SCHEMA > OPERATOR_PRINCIPAL_SCHEMA
-    # The backup is the pre-retirement workspace: an older release can restore it.
+    # The backup is the workspace before the marker: an older release can restore it.
     with zipfile.ZipFile(archive) as packed:
         name = next(item for item in packed.namelist() if item.endswith("/seraph.db"))
         copy = root.parent / "pre-retirement.db"
@@ -124,25 +156,67 @@ async def test_the_retirement_takes_a_verified_backup_then_writes_its_forward_on
     assert legacy_retirement_status() == status
     # Once per workspace: a later start reads the marker and takes no second backup.
     cutover._set_retirement("pending")
-    calls = []
-
-    async def counting_backup():
-        calls.append(1)
-        return await worker.maintenance_backup()
-    again = await run_legacy_retirement(counting_backup)
+    backup, calls = _counting(worker)
+    again = await run_legacy_retirement(await prepare_legacy_retirement(backup, RUNNING), cutover_ran=True)
     assert again == {"state": "retired", "reason": None, "domains": [], "backup_path": str(archive)}
     assert calls == [] and len(await _events(RETIREMENT_EVENT)) == 1
 
 
+async def test_the_backup_is_taken_before_this_starts_cutover_moves_any_owner(leased):
+    """The design promise: the pre-retirement backup holds the owners as the start found them."""
+    root, worker = leased
+    await _move_all("cordis", [entry.domain for entry in cutover_manifest() if entry.domain not in R1_DOMAINS])
+    prepared = await prepare_legacy_retirement(worker.maintenance_backup, RUNNING)
+    assert prepared["state"] == "ready"
+    # This start's cutover moves the R1 domains only now, after the archive was written.
+    await _move_all("cordis", R1_DOMAINS)
+    status = await run_legacy_retirement(prepared, cutover_ran=True)
+    assert status["state"] == "retired"
+    with zipfile.ZipFile(status["backup_path"]) as packed:
+        name = next(item for item in packed.namelist() if item.endswith("/seraph.db"))
+        copy = root.parent / "found.db"
+        copy.write_bytes(packed.read(name))
+    with closing(sqlite3.connect(copy)) as connection:
+        owners = dict(connection.execute("SELECT runtime_domain, owner_kind FROM runtime_composition_states"))
+    assert all(owners[domain] == "legacy" for domain in R1_DOMAINS)
+
+
+async def test_legacy_domains_make_the_retirement_wait_and_no_backup_piles_up(leased):
+    root, worker = leased
+    # No running tree and every domain still legacy: it waits without taking a backup.
+    backup, calls = _counting(worker)
+    waiting = await run_legacy_retirement(await prepare_legacy_retirement(backup, STOPPED), cutover_ran=True)
+    assert (waiting["state"], waiting["reason"]) == ("waiting", "legacy_retirement_domains_not_cut_over")
+    assert set(R1_DOMAINS) <= set(waiting["domains"]) and calls == []
+    # A running tree that still did not prove them: the backup is taken, then removed as unused.
+    prepared = await prepare_legacy_retirement(worker.maintenance_backup, RUNNING)
+    archive = Path(prepared["receipt"]["archive_path"])
+    assert archive.is_file()
+    again = await run_legacy_retirement(prepared, cutover_ran=True)
+    assert again["state"] == "waiting" and not archive.exists()
+    assert not await legacy_retired() and await _events(RETIREMENT_EVENT) == []
+
+
+async def test_a_cutover_step_that_raised_never_retires(leased):
+    _root, worker = leased
+    await _move_all("cordis")
+    prepared = await prepare_legacy_retirement(worker.maintenance_backup, RUNNING)
+    archive = Path(prepared["receipt"]["archive_path"])
+    status = await run_legacy_retirement(prepared, cutover_ran=False)
+    assert (status["state"], status["reason"]) == ("waiting", "legacy_retirement_cutover_failed")
+    assert not archive.exists() and not await legacy_retired()
+
+
 async def test_a_failed_backup_refuses_the_one_way_step(leased, monkeypatch):
     _root, worker = leased
+    await _move_all("cordis")
     from src.workspace import lifecycle
 
     def failing_backup(root, *, registry):
         raise lifecycle.WorkspaceLifecycleError("disk full")
     monkeypatch.setattr(lifecycle, "backup_workspace", failing_backup)
     before = await _user_version()
-    status = await run_legacy_retirement(worker.maintenance_backup)
+    status = await _retire(worker)
     assert (status["state"], status["reason"], status["backup_path"]) == (
         "backup_failed", "state_maintenance_backup_failed", None)
     assert await _user_version() == before and await _events(RETIREMENT_EVENT) == []
@@ -150,24 +224,37 @@ async def test_a_failed_backup_refuses_the_one_way_step(leased, monkeypatch):
 
 
 async def test_a_backup_that_left_no_archive_refuses_too(leased):
-    _root, worker = leased
+    await _move_all("cordis")
 
     async def phantom_backup():
         return {"status": "created", "archive_path": "/nonexistent/seraph-backup.zip"}
-    status = await run_legacy_retirement(phantom_backup)
+    status = await run_legacy_retirement(await prepare_legacy_retirement(phantom_backup, RUNNING), cutover_ran=True)
     assert (status["state"], status["reason"]) == ("backup_failed", "legacy_retirement_backup_unverified")
     assert not await legacy_retired() and await _events(RETIREMENT_EVENT) == []
 
 
+async def test_a_resume_that_fails_after_the_backup_says_restart(leased, monkeypatch):
+    """The archive step ran but the state provider did not reopen: every session fails until a restart."""
+    from src.db.engine import state_gate
+    _root, worker = leased
+    await _move_all("cordis")
+
+    async def broken_tasks():
+        raise RuntimeError("unexpected")
+    monkeypatch.setitem(worker_module._PREDICATES, "tasks", broken_tasks)
+    prepared = await prepare_legacy_retirement(worker.maintenance_backup, RUNNING)
+    assert prepared == {"state": "backup_failed", "reason": "state_maintenance_resume_failed"}
+    assert state_gate() == ("failed", "state_maintenance_resume_failed")
+    status = await run_legacy_retirement(prepared, cutover_ran=True)
+    assert (status["state"], status["reason"]) == ("backup_failed", "state_maintenance_resume_failed")
+
+
 async def test_a_rolled_back_domain_refuses_the_retirement_but_seraph_still_runs_it(leased):
     _root, worker = leased
-    await _roll_back("seraph.guardian.v1")
-    calls = []
-
-    async def backup():
-        calls.append(1)
-        return await worker.maintenance_backup()
-    status = await run_legacy_retirement(backup)
+    await _move_all("cordis", [entry.domain for entry in cutover_manifest() if entry.domain != "seraph.guardian.v1"])
+    await _mark("seraph.guardian.v1")
+    backup, calls = _counting(worker)
+    status = await run_legacy_retirement(await prepare_legacy_retirement(backup, RUNNING), cutover_ran=True)
     assert status == {"state": "refused", "reason": "legacy_retirement_domains_rolled_back",
                       "domains": ["seraph.guardian.v1"], "backup_path": None}
     # No backup, no marker: this install keeps its legacy path and the next start tries again.
@@ -176,25 +263,56 @@ async def test_a_rolled_back_domain_refuses_the_retirement_but_seraph_still_runs
     assert (await guardian_runtime_status())["loop"] == "legacy.guardian"
 
 
+async def test_a_rollback_between_the_backup_and_the_marker_is_seen_in_the_writer(leased, tmp_path):
+    await _move_all("cordis")
+    archive = tmp_path / "pre-retirement.zip"
+
+    async def backup_then_rollback():
+        archive.write_bytes(b"archive")
+        # An operator rollback lands after the backup, before the retirement's writer.
+        await _move_all("legacy", ["seraph.browser.v1"])
+        await _mark("seraph.browser.v1")
+        return {"status": "created", "archive_path": str(archive), "archive_manifest_sha256": "f" * 64}
+    prepared = await prepare_legacy_retirement(backup_then_rollback, RUNNING)
+    assert prepared["state"] == "ready"
+    status = await run_legacy_retirement(prepared, cutover_ran=True)
+    assert (status["state"], status["domains"]) == ("refused", ["seraph.browser.v1"])
+    assert not archive.exists() and not await legacy_retired()
+
+
 async def test_without_the_owner_lease_the_retirement_waits(workspace_db):  # noqa: F811
     async def never():
         raise AssertionError("no backup without the lease")
-    status = await run_legacy_retirement(never)
+    status = await run_legacy_retirement(await prepare_legacy_retirement(never, RUNNING), cutover_ran=True)
     assert (status["state"], status["reason"]) == ("deferred", "composition_owner_lease_missing")
     assert not await legacy_retired()
 
 
 # ------------------------------------------------------------------------- after the retirement
 
-async def test_after_the_retirement_legacy_is_no_target_and_each_legacy_loop_is_a_typed_block(leased):
+async def test_after_the_retirement_legacy_is_no_target_and_each_legacy_loop_is_a_typed_block(leased, monkeypatch):
     _root, worker = leased
-    assert (await run_legacy_retirement(worker.maintenance_backup))["state"] == "retired"
+    await _move_all("cordis")
+    assert (await _retire(worker))["state"] == "retired"
     from src.runtime_plugins.bridge import CordisHost
     for domain in ("seraph.agent-loop.v1", "seraph.browser.v1", "seraph.goals.v1"):
         with pytest.raises(CompositionBindingError) as refused:
             await transition_domain(domain, "legacy", host=CordisHost(), actor="operator:test")
         assert refused.value.reason_code == LEGACY_RETIRED_REASON
-    # A row still legacy-owned after the retirement runs no in-process loop: each says why and how to fix it.
+    # The writer checks the marker again itself, whatever the early read said.
+    async def stale() -> bool:
+        return False
+    monkeypatch.setattr(cutover, "legacy_retired", stale)
+    with pytest.raises(CompositionBindingError) as refused:
+        await transition_domain("seraph.browser.v1", "legacy", host=CordisHost(), actor="operator:test")
+    assert refused.value.reason_code == LEGACY_RETIRED_REASON
+    monkeypatch.undo()
+    # A loop owner row that is somehow legacy after the retirement (e.g. edited by hand) runs no in-process loop.
+    async with get_session() as db:
+        for domain in LOOP_DOMAINS:
+            await db.execute(update(RuntimeCompositionState).where(RuntimeCompositionState.runtime_domain == domain)
+                             .values(owner_kind="legacy", composition_digest=legacy_composition_digest(domain),
+                                     state="ready"))
     from src.runtime_plugins.agent_turns import chat_route, chat_runtime_status
     from src.runtime_plugins.board_worker_turns import board_worker_runtime_status
     from src.runtime_plugins.guardian_turns import guardian_runtime_status
@@ -205,10 +323,21 @@ async def test_after_the_retirement_legacy_is_no_target_and_each_legacy_loop_is_
     assert chat_route(await chat_runtime_status(CordisHost())) == "blocked"
 
 
+async def test_a_boot_without_the_retirement_step_still_reports_it_retired(leased):
+    """A management-only or lease-less process never runs the retirement; status reads the workspace."""
+    _root, worker = leased
+    await _move_all("cordis")
+    retired = await _retire(worker)
+    cutover._set_retirement("pending")
+    assert await current_legacy_retirement() == retired
+    cutover._set_retirement("deferred", reason="composition_owner_lease_missing")
+    assert await current_legacy_retirement() == retired
+
+
 async def test_the_api_refuses_a_legacy_target_before_any_drain(leased, monkeypatch):
     _root, worker = leased
-    assert (await run_legacy_retirement(worker.maintenance_backup))["state"] == "retired"
-    from types import SimpleNamespace
+    await _move_all("cordis")
+    assert (await _retire(worker))["state"] == "retired"
     from fastapi import HTTPException
     from src.api import runtime_composition
     operator = SimpleNamespace(ownership_continuity="stable", principal=SimpleNamespace(principal_id="operator:root:x"))

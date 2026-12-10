@@ -60,10 +60,10 @@ async def _client_gone(request: Request) -> None:
 
 @router.get("/runtime/composition/domains")
 async def list_domains(request: Request):
-    from src.runtime_plugins.cutover import legacy_retirement_status
+    from src.runtime_plugins.cutover import current_legacy_retirement
     _operator(request)
     # #1211: whether legacy is still a rollback target here, and what blocks its retirement.
-    return {"domains": await _domains(), "legacy_retirement": legacy_retirement_status()}
+    return {"domains": await _domains(), "legacy_retirement": await current_legacy_retirement()}
 
 
 @router.get("/runtime/composition/dump")

@@ -1,7 +1,7 @@
 """#1211 PR B: the plugin tree runs in the managed supervisor and CordisHost only opens sessions on its channel.
 
-The live tests run the real tree code (``serveTree`` from the built ``bootstrap.js``) in a Node process that serves
-successive sessions on two pipes, as the supervisor does, and attach a host to those pipes with ``InheritedChannel``.
+The live tests run the built tree program (``tree_process.js``) as the supervisor starts it, with the channel on its
+descriptors 3 and 4, serving successive sessions, and attach a host to the other ends with ``InheritedChannel``.
 SERAPH_CORDIS_TEST_NODE selects the Node binary, as in ``test_cordis_runtime``.
 """
 from __future__ import annotations
@@ -37,8 +37,8 @@ _PRINTS = ("import { writeSync } from 'node:fs';\n"
            "import { Composition } from %r;\n"
            "const print = () => {\n"
            "  console.log('plugin log line');\n"
-           "  process.stdout.write('\\0\\0\\0\\2{}');\n"
-           "  writeSync(1, '\\xff\\xff\\xff\\xff raw bytes');\n"
+           "  process.stdout.write('\\x00\\x00\\x00\\x02{}');\n"
+           "  writeSync(1, Buffer.from([0xff, 0xff, 0xff, 0xff]));\n"
            "};\n"
            "const start = Composition.prototype.start, dispose = Composition.prototype.dispose;\n"
            "Composition.prototype.start = async function () { print(); return start.call(this); };\n"

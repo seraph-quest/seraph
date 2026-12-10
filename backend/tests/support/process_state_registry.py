@@ -84,6 +84,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.bound_adapters:_handoff": Entry("container", RESTORE),
     "src.runtime_plugins.composition:PLUGIN_CONFIG_FIELDS": Entry("container", RESTORE),
     "src.runtime_plugins.cutover:_MANIFEST": Entry("container", RESTORE),
+    "src.runtime_plugins.cutover:_retirement": Entry("container", RESTORE),
     "src.runtime_plugins.capability_seams:_SEAMS": Entry("container", RESTORE),
     "src.runtime_plugins.governed_services:_cordis_inflight": Entry("container", RESTORE),
     "src.runtime_plugins.worker:_CURRENT": Entry("container", RESTORE),

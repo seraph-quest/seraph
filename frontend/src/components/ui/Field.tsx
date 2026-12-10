@@ -64,7 +64,7 @@ export type SelectProps = ComponentPropsWithRef<"select">;
 
 export function Select({ id, className, "aria-describedby": describedBy, "aria-invalid": ariaInvalid, ...rest }: SelectProps) {
   const field = useFieldControl(id, describedBy);
-  return <select id={field.id} aria-describedby={field.describedBy} aria-invalid={field.invalid || ariaInvalid} className={cx("ui-control", "ui-control--select", className)} {...rest} />;
+  return <select id={field.id} aria-describedby={field.describedBy} aria-invalid={field.invalid || ariaInvalid} className={cx("ui-control", className)} {...rest} />;
 }
 
 export type TextareaProps = ComponentPropsWithRef<"textarea">;

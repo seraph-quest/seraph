@@ -7,6 +7,7 @@ describe("LoadState", () => {
   it("shows a quiet loading line as a status, and not the content", () => {
     render(<LoadState state="loading" loading="Loading reports…"><p>Ready content</p></LoadState>);
     expect(screen.getByRole("status")).toHaveTextContent("Loading reports…");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByText("Ready content")).not.toBeInTheDocument();
   });
 
@@ -26,7 +27,9 @@ describe("LoadState", () => {
   it("says what failed and offers Try again", () => {
     const onRetry = vi.fn();
     render(<LoadState state="error" error="Reports didn't load." onRetry={onRetry} />);
-    expect(screen.getByRole("status")).toHaveTextContent("Reports didn't load.");
+    // An error is announced at once; loading is only a polite status.
+    expect(screen.getByRole("alert")).toHaveTextContent("Reports didn't load.");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
@@ -42,7 +45,7 @@ describe("LoadState", () => {
 
   it("offers no button when there is nothing to retry", () => {
     render(<LoadState state="error" error="Unavailable." />);
-    expect(screen.getByRole("status")).toHaveTextContent("Unavailable.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Unavailable.");
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
@@ -50,5 +53,6 @@ describe("LoadState", () => {
     render(<LoadState state="ready"><p>Ready content</p></LoadState>);
     expect(screen.getByText("Ready content")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

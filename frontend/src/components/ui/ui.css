@@ -12,6 +12,11 @@
  *   with a layout class of its own. The Settings and Goals scope overrides in
  *   index.css skip kit controls (:where(:not(.ui-button)) and friends), so a
  *   kit control looks the same inside and outside those scopes.
+ * - Load order: components import this file, and main.tsx imports index.css
+ *   (Tailwind base, components, utilities) after App, so this sheet comes
+ *   before Tailwind in the bundle. A Tailwind utility of equal specificity
+ *   (gap-3, mt-1.5, px-1 passed as className or bodyClassName) therefore wins
+ *   over the kit's one-class rules, which is how surfaces place kit pieces.
  */
 
 /* ── Button ─────────────────────────────────────────────── */
@@ -21,7 +26,7 @@
   justify-content: center;
   gap: var(--space-2);
   min-height: var(--control-h);
-  padding: 0 var(--space-3);
+  padding: 4px var(--space-3);
   border: 1px solid var(--cockpit-border);
   border-radius: 0;
   background: var(--cockpit-action-bg);
@@ -34,7 +39,9 @@
   text-align: center;
   text-transform: none;
   text-decoration: none;
-  white-space: nowrap;
+  /* Long labels wrap inside the button instead of overflowing its container. */
+  max-width: 100%;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
@@ -90,13 +97,14 @@
 
 .ui-button--compact {
   min-height: var(--control-h-sm);
-  padding: 0 var(--space-2);
+  padding: 2px var(--space-2);
   font-size: var(--text-xs);
 }
 
 .ui-button--icon {
   min-width: var(--control-h);
   padding: 0;
+  white-space: nowrap;
 }
 
 .ui-button--compact.ui-button--icon {

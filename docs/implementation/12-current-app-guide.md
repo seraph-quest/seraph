@@ -8484,13 +8484,19 @@ sha256sum build/916-embedding-r5/isolated-python
 ```
 
 The approved launcher digest is
-`81d81b4406a6e68cf87df42a872ce74586de649ea8187600b6abad0d4d3b106a`.
+`7712249fa2c8210edf803b94fe882cd2b7dbd2237af6172d8e5de3da94617b4c`.
 Both approved digests come from a build on Ubuntu 26.04.1 x86_64 with
 GCC 15.2.0, libcap 2.75, Ninja 1.13.2, Meson's default build type and a
 CPython 3.12.8 built from the python.org release tarball; another compiler
 or distribution can produce different bytes.
-The launcher obtains a bounded native hash seed before isolated initialization;
-no `/dev` device bind or package-controlled import path is permitted.
+Before the interpreter starts, the launcher itself checks the platform, closes
+inherited descriptors, sets the CPU, address-space, file-size, descriptor and
+core limits, requires exactly descriptors 0-2, sets no_new_privs and installs
+the reviewed seccomp filter. It then reads the fixed bootstrap and obtains a
+bounded native hash seed before isolated initialization. The bootstrap uses no
+extension module; it only verifies that enforcement from `/proc/self` before
+running the package. No `/dev` device bind or package-controlled import path is
+permitted.
 
 Manually prepare `<canonical workspace>/artifacts/tool-package-runtime/json-python-bwrap-v1`
 under private, owner-controlled ancestry. All directories must be mode 0700;

@@ -15,7 +15,11 @@ export function GoalProgrammePanel({ goal, goalDraftChanged = false, focusProgra
   // A layout effect reports in the same commit that changes the draft, so the
   // editor never acts on the previous answer: once Accept's commit removes the
   // review, a click on Cancel already sees the draft as saved.
-  useLayoutEffect(() => { onDraftChange?.(draftChanged); }, [draftChanged, onDraftChange]);
+  // Leaving clears the answer, so a closed panel never keeps the editor asking.
+  useLayoutEffect(() => {
+    onDraftChange?.(draftChanged);
+    return () => onDraftChange?.(false);
+  }, [draftChanged, onDraftChange]);
   const [programmes, setProgrammes] = useState<GoalProgramme[]>([]);
   const [grantRevision, setGrantRevision] = useState<number | null>(null);
   const [review, setReview] = useState<{ preview: ProgrammePreview; request: ProgrammeRequest } | null>(null);

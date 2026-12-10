@@ -75,8 +75,8 @@ describe("Goal programme cockpit journey", () => {
   });
 
   it("does not ask when Cancel is clicked in the same moment the acceptance lands", async () => {
-    // Hold the accept answer, then click Cancel from inside the commit that
-    // removes the review: before any later effect or render could catch up.
+    // Hold the accept answer, then click Cancel right after the commit that
+    // removes the review, before any later effect or render.
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const base = fetchMock.getMockImplementation()!;
@@ -95,8 +95,10 @@ describe("Goal programme cockpit journey", () => {
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     });
     observer.observe(document.body, { childList: true, subtree: true });
-    release();
-    await waitFor(() => expect(clicked).toBe(true));
+    try {
+      release();
+      await waitFor(() => expect(clicked).toBe(true));
+    } finally { observer.disconnect(); }
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(onClose).toHaveBeenCalledTimes(1);
   });

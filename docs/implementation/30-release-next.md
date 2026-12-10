@@ -122,7 +122,7 @@ rest of its changes.
 ### Fixes
 
 - **Closing a priority right after accepting its programme no longer asks about
-  unsaved changes** ([#1378](https://github.com/seraph-quest/seraph/issues/1378)).
+  unsaved changes** ([#1378](https://github.com/seraph-quest/seraph/pull/1378)).
   The programme panel told the priority editor its draft was saved one step
   late, so a quick **Cancel** after **Accept** could still ask "Discard unsaved
   changes?". The editor now hears it in the same update that accepts it.

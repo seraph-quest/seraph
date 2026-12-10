@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { CONNECTION_SOURCES, DESKTOP_SECTION } from "./connectionsOverview";
-import { resolveSettingsSection } from "./settingsNavigation";
+import { resolveSettingsSection, type SettingsSectionId } from "./settingsNavigation";
 import settingsPanel from "../components/SettingsPanel.tsx?raw";
 
 // The Connections list and Settings → Accounts must not drift (#1368 slice 7):
@@ -19,18 +19,23 @@ function accountsAnchors(): string[] {
   expect(start).toBeGreaterThan(-1);
   const end = settingsPanel.indexOf("{activeSection ===", start + 1);
   const block = settingsPanel.slice(start, end === -1 ? undefined : end);
-  return [...block.matchAll(/<SettingsGroup anchor="([^"]+)"/g)].map((match) => match[1]);
+  // Every group must name its anchor as a literal, in any attribute order; anything else fails loudly here.
+  const groups = [...block.matchAll(/<SettingsGroup\b[^>]*>/g)].map((match) => match[0]);
+  const anchors = groups.map((tag) => /\banchor="([^"]+)"/.exec(tag)?.[1]);
+  expect(groups.filter((_, index) => anchors[index] === undefined), "SettingsGroup without a literal anchor in Accounts").toEqual([]);
+  return anchors.filter((anchor): anchor is string => anchor !== undefined);
 }
 
 describe("Connections rows and Settings → Accounts", () => {
-  const rowSections = [...CONNECTION_SOURCES.map((source) => source.section), DESKTOP_SECTION];
+  const rowSections: SettingsSectionId[] = [...CONNECTION_SOURCES.map((source) => source.section), DESKTOP_SECTION];
+  const rowAnchors: readonly string[] = rowSections;
 
   it("finds the Accounts groups", () => {
     expect(accountsAnchors().length).toBeGreaterThan(5);
   });
 
   it("has a row source for every Accounts card, or a commented exclusion", () => {
-    const missing = accountsAnchors().filter((anchor) => !rowSections.includes(anchor as never) && !(anchor in EXCLUDED_ACCOUNT_ANCHORS));
+    const missing = accountsAnchors().filter((anchor) => !rowAnchors.includes(anchor) && !(anchor in EXCLUDED_ACCOUNT_ANCHORS));
     expect(missing).toEqual([]);
   });
 

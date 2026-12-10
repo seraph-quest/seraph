@@ -96,8 +96,8 @@ const telegram: ConnectionSource = {
     const status = normalizeTelegramStatus(payload) ?? invalid("Telegram");
     const line = telegramStatusLine(status);
     if (line.kind === "not-paired") return [notConnected(this, "Not paired.")];
-    // A reported problem raises the tone; the line says why, so the pill never sits beside an all-good sentence.
-    const words = line.detail ? `${line.status} Telegram reported a problem.` : line.status;
+    // A reported problem on a pairing raises the tone; the line says why, so the pill never sits beside an all-good sentence.
+    const words = status.last_error && status.pairing_state === "active" ? `${line.status} Telegram reported a problem.` : line.status;
     return [{ id: this.id, name: this.kind, kind: this.kind, status: statusFromTone(line.tone), line: words, section: this.section }];
   },
 };
@@ -268,7 +268,7 @@ export async function readConnectionSource(source: ConnectionSource, signal: Abo
 }
 
 /** The Accounts card the desktop row opens; its state comes from continuity, not from a source here. */
-export const DESKTOP_SECTION = "native" satisfies SettingsSectionId;
+export const DESKTOP_SECTION: SettingsSectionId = "native";
 
 /** The desktop app, from the continuity read the cockpit already makes for Connections. */
 export interface DesktopConnectionInput {
@@ -279,7 +279,7 @@ export interface DesktopConnectionInput {
 }
 
 export function desktopRow(input: DesktopConnectionInput): ConnectionRow {
-  const base = { id: "desktop", name: "Desktop app", kind: "This computer", section: DESKTOP_SECTION };
+  const base: Pick<ConnectionRow, "id" | "name" | "kind" | "section"> = { id: "desktop", name: "Desktop app", kind: "This computer", section: DESKTOP_SECTION };
   if (input.status) {
     const line = desktopAppStatusLine(input.status);
     // A failed refresh never shows the last state as current.

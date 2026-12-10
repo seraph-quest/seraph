@@ -7725,6 +7725,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     sessionTitleById,
     workflowRunsWithArtifacts,
   ]);
+  // The evidence entries read only the newest trace message. Chat messages are never
+  // mutated in place, so keying on that message (not the whole trace) is exact and keeps
+  // the entries stable across unrelated chat messages (#1368).
+  const latestRecentTrace = recentTrace[0];
   const operatorEvidenceEntries = useMemo<OperatorEvidenceEntry[]>(() => {
     const entries: OperatorEvidenceEntry[] = [];
     const latestArtifactEvidence = [...artifacts]
@@ -7758,7 +7762,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       });
     }
 
-    const latestTrace = recentTrace[0];
+    const latestTrace = latestRecentTrace;
     if (latestTrace) {
       const relatedAudit = auditEvents.find((event) => event.tool_name === latestTrace.toolUsed) ?? null;
       entries.push({
@@ -7810,8 +7814,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     artifactLineageRunsWithArtifacts,
     auditEvents,
     artifacts,
+    latestRecentTrace,
     pendingApprovals,
-    recentTrace,
     sessionTitleById,
     workflowRunById,
     workflowRunByIdentity,

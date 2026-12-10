@@ -1,6 +1,6 @@
 // Operator terminal window of the cockpit (#1368): split out of CockpitView so it
 // re-renders only when its own props change. Behaviour and DOM are unchanged.
-import { memo, useCallback, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { memo, useCallback, useInsertionEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import { useChatStore } from "../../stores/chatStore";
@@ -86,7 +86,11 @@ export function useOperatorSurfaceState(): OperatorSurfaceState {
  */
 export function useLatestCallbacks<T extends Record<string, (...args: any[]) => unknown>>(callbacks: T): T {
   const latest = useRef(callbacks);
-  latest.current = callbacks;
+  // Updated in a layout-phase effect, not during render, so an abandoned concurrent
+  // render never leaks its callbacks; it runs before the browser can deliver an event.
+  useInsertionEffect(() => {
+    latest.current = callbacks;
+  });
   const [stable] = useState(() => {
     const wrappers: Record<string, (...args: unknown[]) => unknown> = {};
     for (const key of Object.keys(callbacks)) {
@@ -925,7 +929,7 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
         compareOutputPath,
       };
     });
-  }, [operatorWorkflowOrchestration, orchestrationWorkflowRunByIdentity, workflowRunByIdentity]);
+  }, [operatorWorkflowOrchestration, orchestrationWorkflowRunByIdentity, workflowLatestBranchRun, workflowLatestFailureContext, workflowPrimaryOutputPath, workflowRunByIdentity]);
   const operatorBackgroundSupervisionEntries = useMemo<OperatorBackgroundSupervisionEntry[]>(() => {
     if (!operatorBackgroundSessions) return [];
     return operatorBackgroundSessions.sessions.map((entry) => {
@@ -966,7 +970,7 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
         outputPath: workflow ? workflowPrimaryOutputPath(workflow) : null,
       };
     });
-  }, [continuityGraphSessionByThreadId, operatorBackgroundSessions, orchestrationWorkflowRunByIdentity, workflowRunByIdentity]);
+  }, [continuityGraphSessionByThreadId, operatorBackgroundSessions, orchestrationWorkflowRunByIdentity, workflowLatestBranchRun, workflowPrimaryOutputPath, workflowRunByIdentity]);
   const operatorEngineeringMemoryEntries = useMemo<OperatorEngineeringMemoryEntry[]>(() => {
     if (!operatorEngineeringMemory) return [];
     return operatorEngineeringMemory.bundles.slice(0, 3).map((entry) => ({

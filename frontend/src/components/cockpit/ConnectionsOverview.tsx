@@ -61,10 +61,10 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   const retryRequestRef = useRef<number | null>(null);
   const titleId = useId();
 
-  const load = useCallback(() => {
+  const load = useCallback((retry = false) => {
     const request = ++requestRef.current;
-    // A newer read supersedes a retry still in flight; only the retry's own answers count.
-    if (retryRequestRef.current !== request) retryRequestRef.current = null;
+    // Only a Try again's own read is tracked; any newer read supersedes a retry still in flight.
+    retryRequestRef.current = retry ? request : null;
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -90,6 +90,8 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
     });
   }, [sources]);
 
+  // Declared before the focus effect below: when the sources change, load() must drop a pending
+  // retry before that effect sees the alert go, or focus would move unprompted.
   useEffect(() => {
     if (waiting) return;
     load();
@@ -100,11 +102,11 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   }, [load, waiting]);
 
   // Refresh is never disabled: a new read supersedes whatever is still in flight.
-  const refresh = () => {
+  const refresh = (retry = false) => {
     onRefresh?.();
     // While waiting (sign-in still being checked) the accounts are not read here: they are read
     // once when waiting ends, and a read now could hit the signed-out (401) path.
-    if (!waiting) load();
+    if (!waiting) load(retry);
   };
 
   const busyRows = new Set<string>();
@@ -134,11 +136,11 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
     <section className="cockpit-connections-overview" aria-labelledby={titleId} aria-busy={reading}>
       <div className="cockpit-connections-overview-head">
         <h2 id={titleId}>What's connected</h2>
-        <Button ref={refreshButtonRef} size="compact" onClick={refresh} aria-label="Refresh connections">Refresh</Button>
+        <Button ref={refreshButtonRef} size="compact" onClick={() => refresh()} aria-label="Refresh connections">Refresh</Button>
       </div>
       {waiting ? <LoadState state="loading" loading="Checking your connections…" /> : null}
       {!waiting && allFailed ? (
-        <LoadState state="error" error="Seraph couldn't check your connections." onRetry={() => { retryRequestRef.current = requestRef.current + 1; refresh(); }} />
+        <LoadState state="error" error="Seraph couldn't check your connections." onRetry={() => refresh(true)} />
       ) : null}
       {waiting ? null : empty ? (
         <EmptyState

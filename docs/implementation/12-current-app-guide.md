@@ -8539,7 +8539,7 @@ repository-local private directory with `selinux=disabled`, `man=disabled`,
 `tests=false`, `bash_completion=disabled`, `zsh_completion=disabled`; leave
 `assume_kernel` unset and verify its effective empty default. The approved
 bubblewrap binary SHA-256 is
-`95a4c13e9652537a941aea7c714516f199f477312eadd4f172845e0e0b4f87f5`.
+`c0dc10821e9dcc031535bac21100880c11cc50aceb32a877e6482fbeade80036`.
 A differing binary remains Blocked pending review; Seraph does not install or
 download a replacement during use.
 
@@ -8560,9 +8560,19 @@ sha256sum build/916-embedding-r5/isolated-python
 ```
 
 The approved launcher digest is
-`409611f20b3c59146155e6dad7e274e062bc9b756085c81d479bd6365da8fb54`.
-The launcher obtains a bounded native hash seed before isolated initialization;
-no `/dev` device bind or package-controlled import path is permitted.
+`7712249fa2c8210edf803b94fe882cd2b7dbd2237af6172d8e5de3da94617b4c`.
+Both approved digests come from a build on Ubuntu 26.04.1 x86_64 with
+GCC 15.2.0, libcap 2.75, Ninja 1.13.2, Meson's default build type and a
+CPython 3.12.8 built from the python.org release tarball; another compiler
+or distribution can produce different bytes.
+Before the interpreter starts, the launcher itself checks the platform, closes
+inherited descriptors, sets the CPU, address-space, file-size, descriptor and
+core limits, requires exactly descriptors 0-2, sets no_new_privs and installs
+the reviewed seccomp filter. It then reads the fixed bootstrap and obtains a
+bounded native hash seed before isolated initialization. The bootstrap uses no
+extension module; it only verifies that enforcement from `/proc/self` before
+running the package. No `/dev` device bind or package-controlled import path is
+permitted.
 
 Manually prepare `<canonical workspace>/artifacts/tool-package-runtime/json-python-bwrap-v1`
 under private, owner-controlled ancestry. All directories must be mode 0700;

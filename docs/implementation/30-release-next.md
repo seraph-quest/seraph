@@ -277,6 +277,21 @@ rest of its changes.
 
 ### Internal
 
+- **CI runs only the suites a pull request can affect**
+  ([#1493](https://github.com/seraph-quest/seraph/issues/1493)). A pull
+  request into `develop` (or any branch other than `main`) that changes only
+  the interface or the docs no longer runs the backend suites: the 16 backend
+  test shards (about 4.5 runner-hours), changed-test stress, the quarantine
+  lane, the container sandbox and the determinism check. It runs
+  `docs-contract`, `frontend-tests` when the interface changed, and one job
+  with the backend tests that read `frontend/` or `docs/` files, listed in
+  `backend/tests/cross_area_reads.txt`. A backend-only pull request no longer
+  runs `frontend-tests` or `daemon-tests`. Workflow, CI script, deployment,
+  dependency and toolchain changes, and any path CI does not recognise, still
+  run everything, as do pull requests into `main` and every push to `develop`
+  and `main`. Every backend test run checks the list: a test that reads
+  `frontend/` or `docs/` without being listed fails and says so.
+
 - **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
   `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,
   `Textarea`), `Checkbox`, `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with

@@ -23,9 +23,11 @@ def pytest_configure(config):
     # Process-global state (#1223): every test starts from the same registered
     # module state, and fails if it leaves a task, thread or child process
     # running. Registered as plugins so their autouse fixtures wrap every
-    # conftest fixture.
-    from tests.support import leaks, state_isolation
-    for plugin, name in ((state_isolation, "seraph-state-isolation"), (leaks, "seraph-leak-checks")):
+    # conftest fixture. The cross-area check keeps tests/cross_area_reads.txt
+    # (the backend tests CI runs for frontend/docs-only changes) exact.
+    from tests.support import cross_area_reads, leaks, state_isolation
+    for plugin, name in ((state_isolation, "seraph-state-isolation"), (leaks, "seraph-leak-checks"),
+                         (cross_area_reads, "seraph-cross-area-reads")):
         if not config.pluginmanager.is_registered(plugin):
             config.pluginmanager.register(plugin, name)
 

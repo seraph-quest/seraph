@@ -109,11 +109,13 @@ def _show_tree_stderr():
     _TREES.clear()
     yield
     for tree in _TREES:
-        tree.errors.seek(0)
-        text = tree.errors.read().decode(errors="replace")
-        if text:
-            print(f"--- stderr of tree {tree.process.args[-1]} (exit {tree.process.poll()}):\n{text[-6000:]}")
-        tree.errors.close()
+        try:
+            tree.errors.seek(0)
+            text = tree.errors.read().decode(errors="replace")
+            if text:
+                print(f"--- stderr of tree {tree.process.args[-1]} (exit {tree.process.poll()}):\n{text[-6000:]}")
+        finally:
+            tree.errors.close()
     _TREES.clear()
 
 
@@ -143,12 +145,16 @@ class Tree:
         flags += [f"--allow-fs-read={path}" for path in readable]
         program = os.path.realpath(PACKAGE_ROOT / "dist/src/tree_process.js")
         self.errors = tempfile.TemporaryFile()
-        _TREES.append(self)
         try:
             self.process = spawned.popen(
                 _on_fds({to_tree_read: 3, from_tree_write: 4}, [str(node), *flags, *imports, program]),
                 cwd="/", env=dict(CHILD_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=self.errors, pass_fds=(to_tree_read, from_tree_write))
+        except BaseException:
+            self.errors.close()
+            raise
+        else:
+            _TREES.append(self)
         finally:
             os.close(to_tree_read)
             os.close(from_tree_write)
@@ -552,8 +558,11 @@ def _line(stream, what: str, supervisor: subprocess.Popen) -> dict:
     line = stream.readline()
     if not line.strip():
         # The supervisor ended first: its stderr (and the tree's, which is the same) says why.
+        # What it wrote so far, without waiting for the end of the pipe: a tree it left may still hold it open.
         supervisor.kill()
-        _out, errors = supervisor.communicate(timeout=60)  # a hang guard, never the synchronisation
+        supervisor.wait(timeout=60)  # a hang guard, never the synchronisation
+        os.set_blocking(supervisor.stderr.fileno(), False)
+        errors = supervisor.stderr.read() or b""
         pytest.fail(f"{what} (exit {supervisor.returncode}): {errors.decode(errors='replace')[-6000:]}")
     return json.loads(line)
 

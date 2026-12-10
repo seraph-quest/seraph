@@ -293,7 +293,7 @@ class CordisHost:
             self.on_session_lost("plugin_tree_channel_closed")
 
     def _fence(self, reason: str) -> None:
-        lost = self._session_admitted and getattr(self.process, "orderly_only", False)
+        lost = self._session_admitted and getattr(self.process, "orderly_only", False) is True
         self._session_admitted = False
         if lost and self.on_session_lost is not None:
             # Nothing on this channel can be restarted provably while the worker runs: the worker stops.
@@ -852,7 +852,7 @@ class CordisHost:
         # A session on the supervisor's channel cannot be ended any other provable way (#1211): while its frames
         # are still in step, even a blocked boot (a deferred handshake, #1344) ends it with the orderly shutdown.
         reader = self._tasks.get("stdout")
-        orderly = (not preserve_blocked or (getattr(process, "orderly_only", False) and self._hello_answered
+        orderly = (not preserve_blocked or (getattr(process, "orderly_only", False) is True and self._hello_answered
                                             and reader is not None and not reader.done()))
         if process.returncode is None and orderly:
             try:
@@ -899,7 +899,7 @@ class CordisHost:
                 # worker keeps serving management, settings and repair; restarting would only fail the same way.
                 # (A tree that is alive but did not answer in time is not this: the worker stops, below.)
                 self._tree_not_started = True
-            elif getattr(process, "orderly_only", False) and self.on_session_lost is not None:
+            elif getattr(process, "orderly_only", False) is True and self.on_session_lost is not None:
                 # Closing the supervisor's channel is final (#1211): no later session can start while this
                 # worker runs, admitted or not, so the worker stops and the launcher restarts it.
                 self.on_session_lost("plugin_tree_channel_closed")

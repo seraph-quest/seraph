@@ -1,6 +1,7 @@
 """Tests for MCP manager (src/tools/mcp_manager.py)."""
 
 import asyncio
+import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -8,9 +9,34 @@ import pytest
 from src.audit.repository import audit_repository
 from src.tools.mcp_manager import MCPManager
 from src.utils.background import drain_tracked_tasks
+from tests.support.network import deny_sockets  # noqa: F401 - fixture
 
 # Every test here reaches the database (#1222).
 pytestmark = pytest.mark.usefixtures("db")
+
+# A public address, so the endpoint policy admits every named host. Tests of
+# private endpoints use literal addresses, which the policy blocks before DNS.
+_FIXTURE_PUBLIC_ADDRESS = "93.184.216.34"
+
+
+@pytest.fixture(autouse=True)
+def fixture_dns(deny_sockets, monkeypatch):
+    """Answer the endpoint policy's DNS lookups with fixture data.
+
+    ``MCPManager.connect`` checks each URL with ``resolve_dns=True``. With live
+    DNS the result came from the runner's resolver: a GitHub runner once
+    answered ``api.github.com`` with an internal address, the policy blocked the
+    server, and a test failed with no code change. ``deny_sockets`` still fails
+    a test that tries any other network use.
+    """
+    lookups: list[str] = []
+
+    def resolve(host, port, *args, **kwargs):
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (_FIXTURE_PUBLIC_ADDRESS, port or 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    return lookups
 
 
 @pytest.mark.parametrize("case", ["valid", "missing", "malformed", "duplicate", "sanitized_collision", "sanitized_name", "cross_session", "unguarded", "unsafe_schema", "oversized_schema", "missing_output_schema", "open_input", "unbounded_input", "reference_input"])
@@ -92,7 +118,7 @@ class TestMCPManager:
         assert approval_context["execution_boundaries"] == ["external_mcp"]
 
     @patch("src.tools.mcp_manager.MCPClient")
-    def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient):
+    def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient, fixture_dns):
         mock_client = MagicMock()
         tool = MagicMock()
         tool.name = "mcp_list_issues"
@@ -113,6 +139,7 @@ class TestMCPManager:
             headers={"Authorization": "Bearer token"},
         )
 
+        assert fixture_dns == ["api.github.com"]
         connected_tool = mgr.get_tools()[0]
         assert connected_tool.seraph_source_context["server_name"] == "github"
         assert connected_tool.seraph_source_context["authenticated_source"] is True

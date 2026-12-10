@@ -1,21 +1,18 @@
 /* Work's one "New task" menu (#1368). Theme tokens only; nothing under 12 px. */
 .new-task-menu {
-  position: relative;
   display: inline-block;
 }
 
 .new-task-menu-popup {
-  position: absolute;
-  top: calc(100% + var(--space-1));
-  /* The Work header wraps, so the button can sit at either edge. On opening,
-   * the menu measures the button against its scroll container and sets
-   * data-align: "start" opens toward the right, "end" toward the left. */
-  left: 0;
-  right: auto;
-  z-index: 60;
+  /* Drawn in a portal with fixed coordinates from the button (set inline when
+   * it opens and on scroll or resize), so the Work panel's scroll box never
+   * clips it. Above the board, under the task drawer (z 190)
+   * and dialogs (200 and up). Its height cap is set inline from the room left
+   * in the window; it scrolls inside itself. */
+  position: fixed;
+  z-index: 180;
   width: max-content;
   max-width: min(26rem, calc(100vw - 2 * var(--space-4)));
-  max-height: min(32rem, 70dvh);
   overflow-y: auto;
   padding: var(--space-2);
   border: 1px solid var(--cockpit-border-strong);
@@ -24,11 +21,6 @@
   font-family: var(--font-ui);
   font-size: var(--text-sm);
   box-shadow: var(--cockpit-popover-shadow);
-}
-
-.new-task-menu-popup[data-align="end"] {
-  left: auto;
-  right: 0;
 }
 
 .new-task-menu-list {

@@ -8122,8 +8122,10 @@ component tests cover it; it was not checked in a live managed cockpit.
   and End move; Enter or Space chooses (Space on release, so the release
   never lands on **New task**); Escape or a press outside closes it, and
   Escape puts focus back on **New task**; Tab closes the menu and moves on
-  from **New task**. The menu opens toward the side of the button with more
-  room, since the Work header wraps on narrow windows. Choosing an entry also leaves
+  from **New task**. The menu is drawn over the page next to the button, so
+  the short Work panel never cuts it off: it opens toward the side of the
+  window with more room, upward when there is little room below, scrolls
+  inside itself when long, and follows the button when you scroll or resize. Choosing an entry also leaves
   focus on **New task** while its form opens, and the hand-written task form
   returns focus there when it closes.
 - **States.** The list is read when Work opens and again each time the menu

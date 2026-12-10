@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, Ref } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, Ref } from "react";
+import { createPortal } from "react-dom";
 
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
@@ -46,6 +47,33 @@ export function parseTaskTypes(payload: unknown): TaskTypeItem[] | null {
   return items;
 }
 
+const POPUP_GAP = 4;
+const POPUP_MARGIN = 16;
+const POPUP_MIN_BELOW = 240;
+const POPUP_MIN_HEIGHT = 120;
+
+export interface PopupPlace {
+  /** start: left edge on the button's left edge; end: right edge on its right edge. */
+  align: "start" | "end";
+  side: "below" | "above";
+  style: CSSProperties;
+}
+
+/** Fixed coordinates for the popup from the button's box and the window size. */
+export function placePopup(rect: Pick<DOMRect, "top" | "bottom" | "left" | "right">, width: number, height: number): PopupPlace {
+  const below = height - rect.bottom - POPUP_GAP - POPUP_MARGIN;
+  const above = rect.top - POPUP_GAP - POPUP_MARGIN;
+  const side = below < POPUP_MIN_BELOW && above > below ? "above" : "below";
+  const align = width - rect.left >= rect.right ? "start" : "end";
+  const style: CSSProperties = {
+    position: "fixed",
+    maxHeight: Math.max(side === "above" ? above : below, POPUP_MIN_HEIGHT),
+    ...(side === "above" ? { bottom: height - rect.top + POPUP_GAP } : { top: rect.bottom + POPUP_GAP }),
+    ...(align === "start" ? { left: rect.left } : { right: width - rect.right }),
+  };
+  return { align, side, style };
+}
+
 export interface NewTaskMenuProps {
   /** Ids this cockpit has a form for; any other id is listed but cannot be chosen. */
   supported: ReadonlySet<string>;
@@ -63,8 +91,12 @@ export interface NewTaskMenuProps {
  * while it is read again, and stays if that read fails. Arrow keys, Home and
  * End move; Enter (on key down) or Space (on key up, so its click never lands
  * on New task) chooses; Escape closes and returns focus to the button; Tab
- * closes the menu and moves on from New task. The menu opens toward the side
- * of the button with more room.
+ * closes the menu and moves on from New task.
+ *
+ * The popup is drawn in a portal with fixed coordinates taken from the
+ * button, so the Work panel's short scroll box never clips it. It opens toward
+ * the side of the window with more room, upward when there is little room
+ * below, and follows the button on scroll and resize.
  */
 export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps) {
   const [open, setOpen] = useState(false);
@@ -77,7 +109,7 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
   const focusOnOpen = useRef<"first" | "last" | null>(null);
   const requestRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
-  const [align, setAlign] = useState<"start" | "end">("start");
+  const [place, setPlace] = useState<PopupPlace | null>(null);
   const baseId = useId();
   const menuId = `${baseId}-menu`;
 
@@ -155,28 +187,27 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
     target?.focus();
   }, [open, status, items]);
 
-  // Open toward the side of the button with more room inside its scroll
-  // container (or the window), since the Work header wraps.
-  const measureAlign = (): "start" | "end" => {
+  const measure = () => {
     const button = ownButtonRef.current;
-    if (!button) return "start";
-    const rect = button.getBoundingClientRect();
-    let left = 0;
-    let right = window.innerWidth || document.documentElement.clientWidth;
-    for (let node = button.parentElement; node; node = node.parentElement) {
-      if (/(auto|scroll|hidden|clip)/.test(window.getComputedStyle(node).overflowX)) {
-        const box = node.getBoundingClientRect();
-        left = box.left;
-        right = box.right;
-        break;
-      }
-    }
-    return right - rect.left >= rect.right - left ? "start" : "end";
+    return button ? placePopup(button.getBoundingClientRect(), window.innerWidth, window.innerHeight) : null;
   };
+
+  // Follow the button while open: any scroll (capture, so scrolling the Work
+  // panel counts) or resize places the popup again.
+  useEffect(() => {
+    if (!open) return undefined;
+    const follow = () => setPlace(measure());
+    window.addEventListener("resize", follow);
+    window.addEventListener("scroll", follow, true);
+    return () => {
+      window.removeEventListener("resize", follow);
+      window.removeEventListener("scroll", follow, true);
+    };
+  }, [open]);
 
   const openMenu = (focus: "first" | "last") => {
     focusOnOpen.current = focus;
-    setAlign(measureAlign());
+    setPlace(measure());
     setOpen(true);
     void load(true);
   };
@@ -266,8 +297,17 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
       >
         New task
       </Button>
-      {open && (
-        <div ref={popupRef} id={menuId} className="new-task-menu-popup" data-align={align} onKeyDown={onMenuKeyDown} onKeyUp={onMenuKeyUp}>
+      {open && place && createPortal(
+        <div
+          ref={popupRef}
+          id={menuId}
+          className="new-task-menu-popup"
+          data-align={place.align}
+          data-side={place.side}
+          style={place.style}
+          onKeyDown={onMenuKeyDown}
+          onKeyUp={onMenuKeyUp}
+        >
           <LoadState
             state={status}
             loading="Loading the kinds of task you can start…"
@@ -304,7 +344,10 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
               })}
             </ul>
           </LoadState>
-        </div>
+        </div>,
+        // The cockpit shell carries the theme variables; fixed positioning
+        // escapes every scroll box below it (nothing above sets a transform).
+        ownButtonRef.current?.closest(".cockpit-shell") ?? document.body,
       )}
     </div>
   );

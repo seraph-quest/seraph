@@ -281,19 +281,70 @@ describe("NewTaskMenu", () => {
     expect(signals[1]?.aborted).toBe(true);
   });
 
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  function setViewport(width: number, height: number) {
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: height });
+  }
+  afterEach(() => setViewport(viewport.width, viewport.height));
+
+  function boxAt(left: number, right: number, top: number, bottom: number): DOMRect {
+    return { left, right, top, bottom, width: right - left, height: bottom - top, x: left, y: top, toJSON: () => ({}) } as DOMRect;
+  }
+
   it.each([
-    ["near the left edge", { left: 8, right: 108 }, "start"],
-    ["near the right edge", { left: 900, right: 1000 }, "end"],
-  ])("opens toward the side with more room when the button is %s", async (_where, box, align) => {
+    ["near the left edge", boxAt(8, 108, 10, 40), "start", { left: "8px", right: "" }],
+    ["near the right edge", boxAt(900, 1000, 10, 40), "end", { left: "", right: "24px" }],
+  ])("opens toward the side of the window with more room when the button is %s", async (_where, box, align, edges) => {
     serve({ task_types: SERVER_TYPES });
-    vi.stubGlobal("innerWidth", 1024);
+    setViewport(1024, 768);
     render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
-    const button = screen.getByRole("button", { name: "New task" });
-    vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
-      { ...box, top: 10, bottom: 40, width: box.right - box.left, height: 30, x: box.left, y: 10, toJSON: () => ({}) } as DOMRect);
-    const { button: opened } = await openMenu();
-    const popup = document.getElementById(opened.getAttribute("aria-controls") ?? "");
+    vi.spyOn(screen.getByRole("button", { name: "New task" }), "getBoundingClientRect").mockReturnValue(box);
+    const { button } = await openMenu();
+    const popup = document.getElementById(button.getAttribute("aria-controls") ?? "");
     expect(popup).toHaveAttribute("data-align", align);
+    expect(popup).toHaveAttribute("data-side", "below");
+    expect(popup?.style.left).toBe(edges.left);
+    expect(popup?.style.right).toBe(edges.right);
+    // 4 px under the button, capped to the room left above a 16 px margin.
+    expect(popup?.style.top).toBe("44px");
+    expect(popup?.style.maxHeight).toBe(`${768 - 40 - 4 - 16}px`);
+  });
+
+  it("draws the popup in a portal outside its panel, with fixed coordinates from the button", async () => {
+    serve({ task_types: SERVER_TYPES });
+    setViewport(1024, 768);
+    const view = render(<section aria-label="Work panel" style={{ overflow: "auto", height: 100 }}><NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} /></section>);
+    vi.spyOn(screen.getByRole("button", { name: "New task" }), "getBoundingClientRect").mockReturnValue(boxAt(200, 300, 100, 130));
+    const { button, menu } = await openMenu();
+    const popup = document.getElementById(button.getAttribute("aria-controls") ?? "");
+    expect(popup?.parentElement).toBe(document.body);
+    expect(view.container.contains(popup)).toBe(false);
+    expect(popup).toContainElement(menu);
+    expect(popup?.style.position).toBe("fixed");
+    expect(popup?.style.top).toBe("134px");
+    expect(popup?.style.left).toBe("200px");
+    // A press on the portalled popup is inside the menu, not outside it.
+    fireEvent.mouseDown(screen.getByRole("menuitem", { name: "Water the plants" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+  });
+
+  it("opens upward when there is little room below, and follows the button on scroll", async () => {
+    serve({ task_types: SERVER_TYPES });
+    setViewport(1024, 600);
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    const rect = vi.spyOn(screen.getByRole("button", { name: "New task" }), "getBoundingClientRect").mockReturnValue(boxAt(20, 120, 500, 530));
+    const { button } = await openMenu();
+    const popup = () => document.getElementById(button.getAttribute("aria-controls") ?? "");
+    expect(popup()).toHaveAttribute("data-side", "above");
+    expect(popup()?.style.bottom).toBe(`${600 - 500 + 4}px`);
+    expect(popup()?.style.maxHeight).toBe(`${500 - 4 - 16}px`);
+
+    // Scrolling any container (captured on window) places it again.
+    rect.mockReturnValue(boxAt(20, 120, 100, 130));
+    act(() => { document.body.dispatchEvent(new Event("scroll")); });
+    expect(popup()).toHaveAttribute("data-side", "below");
+    expect(popup()?.style.top).toBe("134px");
   });
 
   it("says when the server offers no task types", async () => {

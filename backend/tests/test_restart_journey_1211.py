@@ -84,9 +84,10 @@ def test_the_retired_composition_and_the_goal_survive_a_whole_tree_restart(tmp_p
         status = _status(client)
         retirement = status["legacy_retirement"]
         # The managed worker holds the owner lease, so boot retires the legacy owner after a verified backup.
-        log = backend.text()
-        assert retirement["state"] == "retired", (retirement, log[log.find("State maintenance backup"):][:4000]
-                                                  if "State maintenance backup" in log else log[-4000:])
+        if retirement["state"] != "retired":
+            log = backend.text()
+            cause = log.find("State maintenance backup")
+            pytest.fail(f"{retirement}\n" + (log[cause:cause + 6000] if cause >= 0 else log[-4000:]), pytrace=False)
         backup = Path(retirement["backup_path"])
         assert backup.is_file() and _backups(base) == [backup]
         owners = _owners(status)

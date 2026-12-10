@@ -1,3 +1,4 @@
+// CI canary for #1493 (frontend-only path); throwaway, never merged.
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";

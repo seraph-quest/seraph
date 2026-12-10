@@ -3218,34 +3218,11 @@ body {
   color: var(--cockpit-muted);
 }
 
-.cockpit-send {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  border: none;
-  border-radius: 0;
-  padding: 0 20px;
-  background: linear-gradient(135deg, var(--cockpit-accent), var(--cockpit-accent-strong));
-  color: var(--cockpit-send-text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  cursor: pointer;
-}
-
 .cockpit-send-spinner {
   display: inline-flex;
   gap: 1px;
   font-size: 12px;
   line-height: 1;
-}
-
-.cockpit-send:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
 }
 
 @media (max-width: 1280px) {
@@ -3318,10 +3295,6 @@ body {
 
   .cockpit-composer-row {
     flex-direction: column;
-  }
-
-  .cockpit-send {
-    min-height: 48px;
   }
 }
 

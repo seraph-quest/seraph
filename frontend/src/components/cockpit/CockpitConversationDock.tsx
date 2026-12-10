@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, type FormEvent, type KeyboardEvent,
 
 import { Markdown } from "../chat/Markdown";
 import { OpenSettingsButton } from "../chat/OpenSettingsButton";
+import { Button, buttonClassName, Field, Select, Textarea, ToneDot } from "../ui";
 import type { ChatMessage } from "../../types";
 
 export interface ConversationActivity {
@@ -136,16 +137,15 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
   if (!open) {
     return (
       <aside className="cockpit-dock cockpit-dock--collapsed" aria-label="Conversation">
-        <button
-          type="button"
+        <Button
           className="cockpit-dock-reopen"
           onClick={onToggle}
           aria-label={activity.tone === "error" || activity.tone === "warning" ? `Open conversation. Seraph · ${activity.label}: ${activity.detail}` : "Open conversation"}
           title="Open conversation (Shift+C)"
         >
-          <span className={`cockpit-status-dot cockpit-status-dot--${activity.tone === "error" ? "error" : activity.tone === "warning" ? "warning" : "ok"}`} aria-hidden="true" />
+          <ToneDot tone={activity.tone === "error" ? "bad" : activity.tone === "warning" ? "warn" : "good"} />
           <span className="cockpit-dock-reopen-label">Chat</span>
-        </button>
+        </Button>
       </aside>
     );
   }
@@ -156,28 +156,27 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
         <div className="cockpit-dock-title-row">
           <h2 className="cockpit-dock-title">Conversation</h2>
           <div className="cockpit-dock-actions">
-            <button type="button" className="cockpit-shell-button cockpit-shell-button--compact" onClick={onNewSession} title="Start a blank thread. Earlier threads stay in the list.">
+            <Button size="compact" onClick={onNewSession} title="Start a blank thread. Earlier threads stay in the list.">
               New thread
-            </button>
-            <button
-              type="button"
-              className="cockpit-shell-button cockpit-shell-button--compact cockpit-shell-button--icon"
+            </Button>
+            <Button
+              variant="quiet"
+              size="compact"
+              iconOnly
               onClick={onToggle}
               aria-label="Collapse conversation"
               title="Collapse conversation"
             >
               <span aria-hidden="true">→</span>
-            </button>
+            </Button>
           </div>
         </div>
-        <label className="cockpit-dock-thread">
-          <span className="cockpit-visually-hidden">Thread</span>
-          <select
+        <Field label="Thread" hideLabel className="cockpit-dock-thread">
+          <Select
             value={currentSessionId ?? ""}
             onChange={(event) => {
               if (event.target.value) onSwitchSession(event.target.value);
             }}
-            aria-label="Thread"
           >
             {currentSessionId === null || !sessions.some((session) => session.id === currentSessionId) ? (
               <option value="">{sessionTitle}</option>
@@ -185,11 +184,11 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             {sessions.slice(0, 20).map((session) => (
               <option key={session.id} value={session.id}>{threadLabel(session)}</option>
             ))}
-          </select>
-        </label>
+          </Select>
+        </Field>
         {quietActivity ? (
           <div className="cockpit-dock-activity cockpit-dock-activity--quiet" role="status" aria-live="polite" data-testid="cockpit-seraph-activity" title={`${activity.label}: ${activity.detail}`}>
-            <span className="cockpit-status-dot cockpit-status-dot--ok" aria-hidden="true" />
+            <ToneDot tone="good" />
             <span className="cockpit-dock-activity-label">Seraph is ready</span>
             <span className="sr-only">{`${activity.label}: ${activity.detail}`}</span>
           </div>
@@ -215,15 +214,15 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             ) : (
               <div className="cockpit-dock-message-body">{message.content}</div>
             )}
-            <OpenSettingsButton message={message} className="cockpit-dock-message-action" />
+            <OpenSettingsButton message={message} className={buttonClassName({ size: "compact", className: "cockpit-dock-message-action" })} />
             {message.role === "approval" && onOpenApprovals ? (
-              <button
-                type="button"
+              <Button
+                size="compact"
                 className="cockpit-dock-message-action"
                 onClick={() => onOpenApprovals(message.approvalId)}
               >
                 Review approval
-              </button>
+              </Button>
             ) : null}
           </article>
         ))}
@@ -245,9 +244,9 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             <p>Ask in your own words, or start with one of these.</p>
             <div className="cockpit-dock-starters" role="group" aria-label="Suggested first messages">
               {STARTER_PROMPTS.map((prompt) => (
-                <button key={prompt} type="button" className="cockpit-dock-starter" onClick={() => fillComposer(prompt)}>
+                <Button key={prompt} className="cockpit-dock-starter" onClick={() => fillComposer(prompt)}>
                   {prompt}
-                </button>
+                </Button>
               ))}
             </div>
           </div>
@@ -255,40 +254,38 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
       </div>
 
       <form className="cockpit-composer" onSubmit={onSubmit}>
-        <div className="cockpit-composer-row">
-          <label className="cockpit-visually-hidden" htmlFor="cockpit-composer-input">Message Seraph</label>
-          <textarea
-            id="cockpit-composer-input"
-            ref={inputRef}
-            rows={1}
-            value={composerValue}
-            onChange={(event) => onComposerChange(event.target.value)}
-            onKeyDown={handleComposerKeyDown}
-            onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={() => { composing.current = false; }}
-            onBlur={() => { composing.current = false; }}
-            placeholder={placeholder}
-            className="cockpit-input cockpit-composer-field"
-            disabled={isAgentBusy}
-            autoComplete="off"
-            aria-describedby="cockpit-composer-hint"
-          />
-          <button type="submit" className="cockpit-send" disabled={submitDisabled}>
-            {isAgentBusy ? (
-              <>
-                <span className="cockpit-send-spinner" aria-hidden="true">
-                  <span className="thinking-dot">.</span>
-                  <span className="thinking-dot">.</span>
-                  <span className="thinking-dot">.</span>
-                </span>
-                <span>Working</span>
-              </>
-            ) : (
-              "Send"
-            )}
-          </button>
-        </div>
-        <p id="cockpit-composer-hint" className="cockpit-composer-hint">Enter to send · Shift+Enter for a new line</p>
+        <Field id="cockpit-composer-input" label="Message Seraph" hideLabel help="Enter to send · Shift+Enter for a new line">
+          <div className="cockpit-composer-row">
+            <Textarea
+              ref={inputRef}
+              rows={1}
+              value={composerValue}
+              onChange={(event) => onComposerChange(event.target.value)}
+              onKeyDown={handleComposerKeyDown}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onBlur={() => { composing.current = false; }}
+              placeholder={placeholder}
+              className="cockpit-composer-field"
+              disabled={isAgentBusy}
+              autoComplete="off"
+            />
+            <Button type="submit" variant="primary" className="cockpit-dock-send" disabled={submitDisabled}>
+              {isAgentBusy ? (
+                <>
+                  <span className="cockpit-send-spinner" aria-hidden="true">
+                    <span className="thinking-dot">.</span>
+                    <span className="thinking-dot">.</span>
+                    <span className="thinking-dot">.</span>
+                  </span>
+                  <span>Working</span>
+                </>
+              ) : (
+                "Send"
+              )}
+            </Button>
+          </div>
+        </Field>
       </form>
     </aside>
   );

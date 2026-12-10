@@ -39,17 +39,20 @@ test('one channel serves successive sessions, each from hello to shutdown, in an
 
 test('a hello that names no reviewed scope fences the tree', async () => {
   const input = new PassThrough(), output = new PassThrough();
-  const served = serveTree(input, output);
+  const fences: boolean[] = [];
+  const served = serveTree(input, output, undefined, false, () => { fences.push(input.destroyed && output.destroyed); });
   const identity = { ...packageIdentity(PACKAGE_ROOT, []), composition_digest: 'b'.repeat(64) };
   input.write(encodeFrame(request(identity, 'a'.repeat(64), 1, 'bootstrap.hello')));
   await assert.rejects(served, /identity/);
-  // Refused before the session began, the tree still closes both directions.
+  // Refused before the session began, the tree still closes both directions, and then tells its caller once.
   assert.ok(input.destroyed && output.destroyed);
+  assert.deepEqual(fences, [true]);
 });
 
 test('a session repeats no hello and a fenced tree closes its output at once', async () => {
   const input = new PassThrough(), output = new PassThrough();
-  const served = serveTree(input, output);
+  const fences: boolean[] = [];
+  const served = serveTree(input, output, undefined, false, () => { fences.push(input.destroyed && output.destroyed); });
   const identity = packageIdentity(PACKAGE_ROOT, []);
   const nonce = 'a'.repeat(64);
   input.write(encodeFrame(request(identity, nonce, 1, 'bootstrap.hello')));
@@ -58,6 +61,8 @@ test('a session repeats no hello and a fenced tree closes its output at once', a
   input.write(encodeFrame(request(identity, nonce, 2, 'bootstrap.hello')));
   await assert.rejects(served, /repeated hello/);
   assert.equal(output.destroyed, true);
+  // The session's fence and the tree's own both tell the caller, each after closing both directions.
+  assert.ok(fences.length >= 1 && fences.every(Boolean));
 });
 
 test('every droppable-bundle scope is a candidate, the full profile first', () => {

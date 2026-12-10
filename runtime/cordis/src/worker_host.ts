@@ -8,7 +8,7 @@
  *
  * The plugin tree's channel (#1211) is two more inherited descriptors, one per direction: the worker reads
  * frames on 4 and writes them on 5. The tree is this process's only other child (`tree_process.ts`), in a process
- * group of its own and holding the other ends as its stdin and stdout; this process keeps none. A plugin that
+ * group of its own and holding the other ends as its descriptors 3 and 4; this process keeps none. A plugin that
  * blocks blocks only the tree: when the worker exits, this process kills the tree's group, reaps it and exits
  * with the worker's code. Losing the tree is parent loss to the worker. */
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -115,10 +115,12 @@ export class WorkerHost {
     for (const name of TREE_ENV) { const value = process.env[name]; if (value !== undefined) env[name] = value; }
     let tree: ChildProcess;
     try {
-      // Closed: this Node, one fixed program, no shell, the root as its directory, the closed environment, the
-      // channel as stdin and stdout, and stderr (the tree closes anything else inherited before a plugin loads).
+      // Closed: this Node, one fixed program, no shell, the root as its directory, the closed environment, stdin
+      // on /dev/null, stdout and stderr on this process's stderr, and the channel on 3 (from the worker) and 4 (to
+      // it), apart from stdio so that nothing printed reaches it. The tree closes anything else inherited before a
+      // plugin loads.
       tree = this.treeProcess = spawn(process.execPath, [program], { cwd: '/', env, detached: true,
-        stdio: [fromWorker as never, toWorker as never, 'inherit'] });
+        stdio: ['ignore', 2, 'inherit', fromWorker as never, toWorker as never] });
     } catch {
       // No tree: the worker is told by parent loss, as for a tree that crashed.
       this.treeCrashed();

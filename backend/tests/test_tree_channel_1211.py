@@ -22,9 +22,6 @@ from src.runtime_plugins.bridge import (PROVIDER_HANDSHAKE_DEFERRED, CordisHost,
 from src.runtime_plugins.composition import CHILD_ENV, PACKAGE_ROOT, CompositionBlocked, reviewed_composition
 from src.runtime_plugins.tree_channel import InheritedChannel, tree_descriptors_valid
 
-# The supervisor's tree, outside the supervisor: every session the channel carries, on stdin and stdout.
-_SERVE = ("import { serveTree } from %r;\n"
-          "await serveTree(process.stdin, process.stdout);\n")
 # A required plugin that does not start: Cordis reports an error while the plugins start (as it does for a
 # plugin whose apply throws), so the composition is not ready and its start fails.
 _START_FAILS = ("import { Composition } from %r;\n"
@@ -33,6 +30,20 @@ _START_FAILS = ("import { Composition } from %r;\n"
                 "  this.context.logger('plugin').error('apply failed');\n"
                 "  return start.call(this);\n"
                 "};\n")
+
+# A plugin that prints while the plugins start and stop: by `console`, `process.stdout` and a raw write to
+# descriptor 1. Bytes on the channel would be a malformed frame and fence the tree.
+_PRINTS = ("import { writeSync } from 'node:fs';\n"
+           "import { Composition } from %r;\n"
+           "const print = () => {\n"
+           "  console.log('plugin log line');\n"
+           "  process.stdout.write('\\0\\0\\0\\2{}');\n"
+           "  writeSync(1, '\\xff\\xff\\xff\\xff raw bytes');\n"
+           "};\n"
+           "const start = Composition.prototype.start, dispose = Composition.prototype.dispose;\n"
+           "Composition.prototype.start = async function () { print(); return start.call(this); };\n"
+           "Composition.prototype.dispose = async function () { print(); return dispose.call(this); };\n")
+_COMPOSITION_URL = Path(os.path.realpath(PACKAGE_ROOT / "dist/src/composition.js")).as_uri()
 
 
 def _node() -> Path:
@@ -48,17 +59,26 @@ def _node() -> Path:
 
 
 class Tree:
-    """A Node process serving the tree on two pipes, and the worker's ends of them."""
+    """The supervisor's tree program (`tree_process.js`) outside the supervisor, as the supervisor starts it: the
+    channel on its descriptors 3 and 4, stdin on /dev/null and stdout apart from the channel. A ``preamble`` module
+    is loaded first (``--import``), to stand in for a plugin."""
 
-    def __init__(self, node: Path, spawned, preamble: str = ""):
+    def __init__(self, node: Path, spawned, preamble: str = "", *, directory: Path | None = None):
         to_tree_read, self.to_tree = os.pipe()
         self.from_tree, from_tree_write = os.pipe()
+        imports = []
+        if preamble:
+            assert directory is not None
+            module = directory / "preamble.mjs"
+            module.write_text(preamble)
+            imports = ["--import", module.as_uri()]
+        program = os.path.realpath(PACKAGE_ROOT / "dist/src/tree_process.js")
         try:
             self.process = spawned.popen(
-                [str(node), "--input-type=module", "-e",
-                 preamble + _SERVE % str(PACKAGE_ROOT / "dist/src/bootstrap.js")],
-                cwd=str(PACKAGE_ROOT), env=dict(CHILD_ENV), stdin=to_tree_read, stdout=from_tree_write,
-                stderr=subprocess.DEVNULL, close_fds=True)
+                ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{to_tree_read} 4>&{from_tree_write}', str(node), *imports,
+                 program],
+                cwd="/", env=dict(CHILD_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, pass_fds=(to_tree_read, from_tree_write))
         finally:
             os.close(to_tree_read)
             os.close(from_tree_write)
@@ -157,11 +177,11 @@ async def test_a_blocked_boot_still_ends_its_session_in_order(tree, monkeypatch)
         await _stop(host)
 
 
-async def test_a_required_plugin_that_does_not_start_blocks_cordis_and_keeps_the_worker(spawned):  # noqa: F811
+async def test_a_required_plugin_that_does_not_start_blocks_cordis_and_keeps_the_worker(spawned, tmp_path):  # noqa: F811
     """Fifth review of #1211 PR B: a plugin failing to start is a blocked boot, not a broken channel. The tree
     answers the hello with ``blocked``, the session ends in order, and the worker is never told to stop, so it
     keeps serving management, settings and repair instead of restarting in a loop."""
-    tree = Tree(_node(), spawned, _START_FAILS % str(PACKAGE_ROOT / "dist/src/composition.js"))
+    tree = Tree(_node(), spawned, _START_FAILS % _COMPOSITION_URL, directory=tmp_path)
     host = CordisHost(node_path=_node(), channel=tree.channel())
     lost = []
     host.on_session_lost = lost.append
@@ -177,6 +197,24 @@ async def test_a_required_plugin_that_does_not_start_blocks_cordis_and_keeps_the
             assert lost == [] and tree.process.poll() is None
             with pytest.raises(HostBlocked):
                 await host.request()
+    finally:
+        await _stop(host)
+
+
+async def test_a_plugin_that_prints_never_touches_the_channel(spawned, tmp_path):  # noqa: F811
+    """The tree's stdout is not the channel: a plugin printing anything, any way, leaves every session working and
+    the tree serving, with nothing fenced."""
+    tree = Tree(_node(), spawned, _PRINTS % _COMPOSITION_URL, directory=tmp_path)
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost = []
+    host.on_session_lost = lost.append
+    try:
+        for _ in range(2):
+            assert await host.start(), host.snapshot()
+            assert (await host.request())["state"] == "ready"
+            await host.stop()
+            assert host.snapshot()["cleanup"]["state"] == "clean"
+        assert lost == [] and tree.process.poll() is None
     finally:
         await _stop(host)
 
@@ -318,7 +356,8 @@ def test_the_supervisor_starts_the_tree_and_the_worker_starts_none():
     host = (root / "worker_host.ts").read_text()
     assert "TREE_PROGRAM" in managed and "spawn(process.execPath, [program]" in host
     tree = (root / "tree_process.ts").read_text()
-    assert "serveTree(process.stdin, process.stdout)" in tree
+    assert "serveTree(input, output, undefined, false, fenced)" in tree and "process.exit(TREE_FENCED)" in tree
+    assert "fromWorker: 3, toWorker: 4" in tree
     # The tree's fenced exit is mirrored in the supervisor, which cannot import it without loading the plugins.
     assert "export const TREE_FENCED = 2;" in tree and "const TREE_FENCED = 2;" in host
     assert "TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 })" in host
@@ -430,7 +469,7 @@ def test_a_plugin_that_crashes_the_tree_stops_the_worker_in_order(spawned, tmp_p
     """A plugin that throws outside any call ends the tree's process: the worker is told by parent loss, stops in
     order, and the supervisor then ends with plugin_tree_crashed (76)."""
     supervisor, worker, tree = _supervise(spawned, tmp_path, (
-        "process.stdin.resume();  // the channel keeps it running\n"
+        "setInterval(() => {}, 1 << 30);  // keeps it running\n"
         "process.on('SIGUSR2', () => { throw new Error('plugin crashed'); });\n" + _SAYS_SO))
     os.kill(tree, signal.SIGUSR2)
     assert supervisor.wait(timeout=60) == 76  # a hang guard, never the synchronisation

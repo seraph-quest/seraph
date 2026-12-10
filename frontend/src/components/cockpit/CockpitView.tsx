@@ -99,7 +99,8 @@ import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
 import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
-import { Button } from "../ui";
+import { Button, Fold } from "../ui";
+import { ConnectionsOverview } from "./ConnectionsOverview";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
 import { CockpitPaneMessage } from "./CockpitPaneMessage";
@@ -1563,6 +1564,7 @@ function normalizePendingApprovals(value: unknown): PendingApproval[] {
 
 interface DaemonPresenceState {
   connected: boolean;
+  daemon_alive?: boolean;
   pending_notification_count: number;
   last_native_notification_outcome?: string | null;
   daemon_state?: string | null;
@@ -10582,6 +10584,16 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   );
   const presenceMetadataUnavailable = presenceMetadataState === "unavailable";
   const presenceMetadataStale = presenceMetadataState === "stale";
+  // Connections, outside the floating Windows workspace (#1368 slice 7).
+  const connectionsDocked = activeSection === "connections" && !advancedWorkspaceOpen;
+  // The desktop row reuses the continuity read Connections already makes.
+  const connectionsDesktop = {
+    status: continuityHasConfirmedPayload ? daemonPresence : null,
+    failed: deepPaneLoadState.presence === "stale",
+  };
+  const isConnectionsCurrent = () => (
+    cockpitMountedRef.current && useCockpitLayoutStore.getState().activeSection === "connections"
+  );
   const desktopShellMeta = presenceMetadataUnavailable
     ? "presence unknown · alerts unknown"
     : presenceMetadataStale
@@ -14957,6 +14969,35 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     }
   }
 
+  function renderInspectorWindow() {
+    return (
+      <CockpitWorkspaceWindow
+        panelId="inspector_pane"
+        title="Selected item"
+        meta={selectedInspector ? selectedInspector.kind : "nothing selected"}
+        hint={COCKPIT_WINDOW_HINTS.inspector}
+        showHint={cockpitHintsEnabled}
+        minWidth={480}
+        minHeight={240}
+        onClose={() => closeWindowPane("inspector_pane")}
+      >
+        <section className="cockpit-panel cockpit-panel--embedded">
+          <div className="cockpit-feed">{renderInspector()}</div>
+        </section>
+      </CockpitWorkspaceWindow>
+    );
+  }
+
+  /**
+   * In the Connections section (not the floating Windows workspace), each
+   * panel below "What's connected" sits in a closed fold that mounts its
+   * content on first open (#1368 slice 7). Windows mode is unchanged.
+   */
+  function foldInConnections(summary: string, content: ReactNode): ReactNode {
+    if (!connectionsDocked) return content;
+    return <Fold framed lazy summary={summary}>{content}</Fold>;
+  }
+
   function renderInspector() {
     if (!selectedInspector) {
       return (
@@ -18391,28 +18432,25 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           </CockpitWorkspaceWindow>
         )}
 
-        {visibleSections.inspector && (
-          <CockpitWorkspaceWindow
-            panelId="inspector_pane"
-            title="Selected item"
-            meta={selectedInspector ? selectedInspector.kind : "nothing selected"}
-            hint={COCKPIT_WINDOW_HINTS.inspector}
-            showHint={cockpitHintsEnabled}
-            minWidth={480}
-            minHeight={240}
-            onClose={() => closeWindowPane("inspector_pane")}
-          >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <div className="cockpit-feed">{renderInspector()}</div>
-            </section>
-          </CockpitWorkspaceWindow>
+        {/* Connections opens on what's connected (#1368 slice 7); the rest is folded below it. */}
+        {connectionsDocked && (
+          <ConnectionsOverview
+            desktop={connectionsDesktop}
+            onRefresh={() => void loadPresenceContinuity(isConnectionsCurrent)}
+          />
         )}
 
-        {activeSection === "connections" && operatorAuth.status === "authenticated" && <EffectiveGrantsPanel key={operatorAuth.sessionId ?? "none"} sessionId={operatorAuth.sessionId} />}
+        {visibleSections.inspector && !connectionsDocked && renderInspectorWindow()}
+
+        {activeSection === "connections" && operatorAuth.status === "authenticated" && foldInConnections(
+          "Permissions: what Seraph is allowed to do",
+          <EffectiveGrantsPanel key={operatorAuth.sessionId ?? "none"} sessionId={operatorAuth.sessionId} />,
+        )}
 
         {visibleSections.conversation && (
           <>
-            {(advancedWorkspaceOpen ? paneVisibility.presence_pane : activeSection === "connections") && (
+            {(advancedWorkspaceOpen ? paneVisibility.presence_pane : activeSection === "connections") && foldInConnections(
+              "Seraph's presence",
               <CockpitWorkspaceWindow
                 panelId="presence_pane"
                 title="Seraph presence"
@@ -18424,7 +18462,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 onClose={() => closeWindowPane("presence_pane")}
               >
                 {({ isFront }) => <SeraphPresencePane snapshot={seraphPresenceSnapshot} isSelected={isFront} />}
-              </CockpitWorkspaceWindow>
+              </CockpitWorkspaceWindow>,
             )}
 
             {advancedWorkspaceOpen && paneVisibility.conversation_pane && (
@@ -18469,7 +18507,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               </CockpitWorkspaceWindow>
             )}
 
-            {(advancedWorkspaceOpen ? paneVisibility.desktop_shell_pane : activeSection === "connections") && (
+            {(advancedWorkspaceOpen ? paneVisibility.desktop_shell_pane : activeSection === "connections") && foldInConnections(
+              "Desktop app and Telegram capture",
               <CockpitWorkspaceWindow
                 panelId="desktop_shell_pane"
                 title="Desktop shell"
@@ -18806,8 +18845,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   )}
                 </div>
               </section>
-              </CockpitWorkspaceWindow>
+              </CockpitWorkspaceWindow>,
             )}
+
+            {connectionsDocked && visibleSections.inspector && foldInConnections("Selected item", renderInspectorWindow())}
 
             {(advancedWorkspaceOpen ? paneVisibility.operator_surface_pane : activeSection === "library" && libraryCapabilitiesOpen) && (
               <CockpitWorkspaceWindow

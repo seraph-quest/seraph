@@ -724,11 +724,60 @@ describe("CockpitView", () => {
 
     const homeContinuityCalls = fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/observer/continuity")).length;
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    // #1368 slice 7: Connections opens on its list; the desktop shell and presence are folded below it.
+    expect(await screen.findByRole("heading", { name: "What's connected" })).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Desktop app and Telegram capture"));
+    fireEvent.click(screen.getByText("Seraph's presence"));
     expect(await screen.findByText("Desktop shell", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     expect(await screen.findByText("Seraph presence", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     await waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/observer/continuity"))).toHaveLength(homeContinuityCalls + 1));
     expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
     expect(screen.queryByText("Operator terminal", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+  });
+
+  it("opens Connections on what's connected, with presence, the desktop shell and the inspector folded below", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/calendar/connections")) {
+        return Promise.resolve(mockResponse({ connections: [{
+          connection_id: "preview-calendar-1", service: "calendar_readonly", label: "Work calendar", credential_fingerprint: "preview",
+          state: "active", revision: 2, created_at: "2026-12-01T09:00:00Z", updated_at: "2026-12-01T09:30:00Z",
+        }] }));
+      }
+      if (url.endsWith("/api/capabilities/mail/connections")) return Promise.resolve(mockResponse({ connections: [] }));
+      return baselineFetch?.(input, init) ?? Promise.resolve(mockResponse({}));
+    });
+    useCockpitLayoutStore.setState({ activeSection: "home" });
+    render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+
+    const heading = await screen.findByRole("heading", { name: "What's connected" });
+    const list = await screen.findByRole("list", { name: "Connections" });
+    const calendarRow = within(list).getByText("Work calendar").closest("li") as HTMLElement;
+    expect(calendarRow).toHaveTextContent("Connected. Read-only.");
+    expect(within(calendarRow).getByRole("button")).toHaveAccessibleName("Open in Settings: Calendar, Work calendar");
+    // A source that didn't answer in the expected shape is shown, not hidden.
+    expect(within(list).getByText(/Seraph couldn't check Telegram/)).toBeInTheDocument();
+
+    const folds = ["Seraph's presence", "Desktop app and Telegram capture", "Selected item"].map((summary) => {
+      const fold = screen.getByText(summary).closest("details") as HTMLDetailsElement;
+      expect(fold.open).toBe(false);
+      // The list comes before every fold.
+      expect(heading.compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      return fold;
+    });
+    // Closed folds mount nothing yet: no presence animation, desktop shell or inspector window.
+    expect(screen.queryByText("Seraph presence", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Desktop shell", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Selected item", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Selected item"));
+    expect(folds[2].open).toBe(true);
+    expect(await screen.findByText("Selected item", { selector: ".cockpit-window-title" })).toBeInTheDocument();
+    // Each account endpoint is read once when the section opens.
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/api/calendar/connections"))).toHaveLength(1);
   });
 
   it("refreshes the selected Guardian inspector when current authority changes without captured revision changes", async () => {
@@ -969,6 +1018,8 @@ describe("CockpitView", () => {
 
     render(<CockpitView onSend={() => {}} />);
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    // #1368 slice 7: the presence pane is folded under the Connections list.
+    fireEvent.click(await screen.findByText("Seraph's presence"));
     const pane = await screen.findByRole("region", { name: "Seraph presence" });
 
     await waitFor(() => expect(within(pane).getAllByText("UNKNOWN")).toHaveLength(3));
@@ -1022,6 +1073,8 @@ describe("CockpitView", () => {
 
     render(<CockpitView onSend={() => {}} />);
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    // #1368 slice 7: the presence pane is folded under the Connections list.
+    fireEvent.click(await screen.findByText("Seraph's presence"));
     const pane = await screen.findByRole("region", { name: "Seraph presence" });
 
     await waitFor(() => expect(within(pane).getAllByText("UNKNOWN")).toHaveLength(3));
@@ -1064,6 +1117,9 @@ describe("CockpitView", () => {
     useCockpitLayoutStore.setState({ activeSection: "connections" });
 
     render(<CockpitView onSend={() => {}} />);
+    // #1368 slice 7: presence and the desktop shell (with its refresh) are folded under the Connections list.
+    fireEvent.click(await screen.findByText("Seraph's presence"));
+    fireEvent.click(screen.getByText("Desktop app and Telegram capture"));
     const pane = await screen.findByRole("region", { name: "Seraph presence" });
     await waitFor(() => expect(within(pane).getByText("GOOD")).toBeInTheDocument());
 

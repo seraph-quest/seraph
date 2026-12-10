@@ -44,9 +44,7 @@ export interface GuardianStateActions {
     },
   ) => Promise<unknown>;
   reconcileGitHubFollowthrough: () => Promise<void>;
-  refreshSelectedGuardianCandidate: (itemId: string, item: GuardianInboxItem | null) => void;
   selectCockpitSection: (section: CockpitSection) => void;
-  setSelectedGuardianCandidate: (item: GuardianInboxItem | null) => void;
 }
 
 export interface GuardianStatePaneProps {
@@ -58,6 +56,14 @@ export interface GuardianStatePaneProps {
   /* State setters: stable by construction. */
   setFocusTaskId: Dispatch<SetStateAction<string | null>>;
   setQuestPanelOpen: (open: boolean) => void;
+  /*
+   * Inbox selection writers, passed directly (not through useLatestCallbacks).
+   * Each closure stamps the attention-owner key it was created under, so an
+   * inbox action that resolves after the owner changes still writes under the
+   * old key and stays hidden from the new owner.
+   */
+  setSelectedGuardianCandidate: (item: GuardianInboxItem | null) => void;
+  refreshSelectedGuardianCandidate: (itemId: string, item: GuardianInboxItem | null) => void;
   setSelectedInspector: Dispatch<SetStateAction<InspectorSelection | null>>;
   /* Data: CockpitView keeps each one's identity until its inputs change. */
   activeSection: CockpitSection;
@@ -98,6 +104,8 @@ export const GuardianStatePane = memo(function GuardianStatePane({
   setFocusTaskId,
   setQuestPanelOpen,
   setSelectedInspector,
+  setSelectedGuardianCandidate,
+  refreshSelectedGuardianCandidate,
   activeSection,
   advancedWorkspaceOpen,
   approvalAuthorityReady,
@@ -144,9 +152,7 @@ export const GuardianStatePane = memo(function GuardianStatePane({
     prepareGitHubFollowthrough,
     queueLiveWorkflowResumePlan,
     reconcileGitHubFollowthrough,
-    refreshSelectedGuardianCandidate,
     selectCockpitSection,
-    setSelectedGuardianCandidate,
   } = actions;
   return (
     <section className="cockpit-panel cockpit-panel--embedded">

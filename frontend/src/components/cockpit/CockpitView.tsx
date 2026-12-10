@@ -12864,9 +12864,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     prepareGitHubFollowthrough,
     queueLiveWorkflowResumePlan,
     reconcileGitHubFollowthrough,
-    refreshSelectedGuardianCandidate,
     selectCockpitSection,
-    setSelectedGuardianCandidate,
   });
   // attentionOwner is rebuilt each render (its expiry check reads the clock); the pane
   // reads only these two fields, so key a stable copy on them.
@@ -13686,6 +13684,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           >
             <GuardianStatePane
               actions={guardianStateActions}
+              setSelectedGuardianCandidate={setSelectedGuardianCandidate}
+              refreshSelectedGuardianCandidate={refreshSelectedGuardianCandidate}
               renderDeepLoadButton={operatorSurfaceRenderDeepLoadButton}
               renderDeepLoadState={operatorSurfaceRenderDeepLoadState}
               setFocusTaskId={setFocusTaskId}

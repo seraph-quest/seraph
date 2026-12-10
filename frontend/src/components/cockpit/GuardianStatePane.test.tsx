@@ -20,6 +20,8 @@ function paneProps(renderDeepLoadState: GuardianStatePaneProps["renderDeepLoadSt
     setFocusTaskId: vi.fn(),
     setQuestPanelOpen: vi.fn(),
     setSelectedInspector: vi.fn(),
+    setSelectedGuardianCandidate: vi.fn(),
+    refreshSelectedGuardianCandidate: vi.fn(),
     // The inbox section hides the embedded inbox panel, which would fetch on mount.
     activeSection: "inbox",
     advancedWorkspaceOpen: false,

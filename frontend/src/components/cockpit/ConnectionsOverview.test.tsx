@@ -45,10 +45,13 @@ describe("ConnectionsOverview", () => {
     });
   }
 
-  it("says it is checking, then lists one row per connection with a status pill and one action", async () => {
+  it("shows each source as Checking, then one row per connection with a status pill and one action", async () => {
     serve({ "/api/test/telegram": () => response({ paired: true }), "/api/test/mail": () => response({ labels: ["x@example.com", "y@example.com"] }) });
     render(<ConnectionsOverview sources={SOURCES} />);
-    expect(screen.getByRole("status")).toHaveTextContent("Checking your connections…");
+    const first = within(screen.getByRole("list", { name: "Connections" })).getAllByRole("listitem");
+    expect(first).toHaveLength(2);
+    first.forEach((item) => expect(item).toHaveTextContent("Checking"));
+    await waitFor(() => expect(screen.queryByText("Checking…")).not.toBeInTheDocument());
 
     const list = await screen.findByRole("list", { name: "Connections" });
     const items = within(list).getAllByRole("listitem");
@@ -114,7 +117,8 @@ describe("ConnectionsOverview", () => {
 
     healthy = true;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("list", { name: "Connections" })).toHaveTextContent("Paired. Notices need your OK.");
+    expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
@@ -133,7 +137,7 @@ describe("ConnectionsOverview", () => {
     }
   });
 
-  it("reads again only on Refresh, keeping the list on screen meanwhile, and calls onRefresh", async () => {
+  it("reads again only on Refresh, and calls onRefresh", async () => {
     let labels = ["x@example.com"];
     serve({ "/api/test/telegram": () => response({ paired: false }), "/api/test/mail": () => response({ labels }) });
     const onRefresh = vi.fn();
@@ -147,6 +151,76 @@ describe("ConnectionsOverview", () => {
     expect(await screen.findByText("z@example.com")).toBeInTheDocument();
     expect(screen.queryByText("x@example.com")).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("fills each row as its source answers: a source that never answers leaves only its own row on Checking", async () => {
+    fetchMock.mockImplementation((input: RequestInfo | URL) => (String(input).endsWith("/api/test/telegram")
+      ? new Promise(() => {})
+      : Promise.resolve(response({ labels: ["x@example.com"] }))));
+    render(<ConnectionsOverview sources={SOURCES} />);
+    const list = screen.getByRole("list", { name: "Connections" });
+    const mailRow = await within(list).findByText("x@example.com");
+    expect(mailRow.closest("li")).toHaveTextContent("Connected");
+    const items = within(list).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(items.filter((item) => item.textContent?.includes("Checking…"))).toHaveLength(1);
+    expect(within(list).getByText("Telegram").closest("li")).toHaveTextContent("Checking…");
+    // Never decide "nothing is connected" while a row is still checking.
+    expect(screen.queryByRole("heading", { name: "Nothing is connected yet" })).not.toBeInTheDocument();
+  });
+
+  it("does not show the empty state while a row is still checking", async () => {
+    let answer: (value: unknown) => void = () => {};
+    fetchMock.mockImplementation((input: RequestInfo | URL) => (String(input).endsWith("/api/test/telegram")
+      ? new Promise((resolve) => { answer = resolve; })
+      : Promise.resolve(response({ labels: [] }))));
+    render(<ConnectionsOverview sources={SOURCES} />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("heading", { name: "Nothing is connected yet" })).not.toBeInTheDocument();
+    expect(screen.getByText("Telegram").closest("li")).toHaveTextContent("Checking…");
+    await act(async () => { answer(response({ paired: false })); });
+    expect(await screen.findByRole("heading", { name: "Nothing is connected yet" })).toBeInTheDocument();
+  });
+
+  it("Refresh is never disabled; it aborts a stuck read, supersedes it and ignores its late answer", async () => {
+    const telegramReads: Array<{ resolve: (value: unknown) => void; signal?: AbortSignal | null }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => (String(input).endsWith("/api/test/telegram")
+      ? new Promise((resolve) => telegramReads.push({ resolve, signal: init?.signal }))
+      : Promise.resolve(response({ labels: ["x@example.com"] }))));
+    render(<ConnectionsOverview sources={SOURCES} />);
+    const refreshButton = screen.getByRole("button", { name: "Refresh connections" });
+    expect(refreshButton).toBeEnabled();
+    expect(refreshButton).not.toHaveAttribute("aria-disabled");
+    expect(refreshButton).toHaveTextContent("Refresh");
+    await screen.findByText("x@example.com");
+    expect(screen.getByText("Telegram").closest("li")).toHaveTextContent("Checking…");
+
+    fireEvent.click(refreshButton);
+    expect(refreshButton).toBeEnabled();
+    await waitFor(() => expect(telegramReads).toHaveLength(2));
+    expect(telegramReads[0].signal?.aborted).toBe(true);
+    expect(telegramReads[1].signal?.aborted).toBe(false);
+
+    const late = response({ paired: true });
+    await act(async () => {
+      telegramReads[0].resolve(late);
+      await Promise.resolve();
+    });
+    expect(late.json).not.toHaveBeenCalled();
+    expect(screen.getByText("Telegram").closest("li")).toHaveTextContent("Checking…");
+    expect(screen.queryByText("Paired. Notices need your OK.")).not.toBeInTheDocument();
+
+    await act(async () => { telegramReads[1].resolve(response({ paired: true })); });
+    expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
+  });
+
+  it("still shows the desktop row when every account source fails", async () => {
+    serve({ "/api/test/telegram": () => response({}, false), "/api/test/mail": () => response({}, false) });
+    render(<ConnectionsOverview sources={SOURCES} desktop={{ status: { connected: true }, failed: false }} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Seraph couldn't check your connections.");
+    const items = within(screen.getByRole("list", { name: "Connections" })).getAllByRole("listitem");
+    expect(items).toHaveLength(1);
+    expect(items[0]).toHaveTextContent("Desktop link is live.");
   });
 
   it("adds the desktop row it is given and opens the desktop card", async () => {

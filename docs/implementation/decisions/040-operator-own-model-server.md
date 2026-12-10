@@ -269,7 +269,7 @@ lexical search, as today.
 
 ### Retiring the old local path
 
-As the implementation lands, these are removed, so `own_server` is the only
+These are removed (PR 5), so `own_server` is the only
 path to an operator-run model:
 
 - the env-driven local profiles in `backend/src/llm_runtime.py`
@@ -383,6 +383,39 @@ enforcement coverage record) are updated in the same change.
 - `/api/runtime/status` (`model_fabric.own_server`) and the settings payload
   report every own-server slot with its plain state, Test result
   (`test`, `test_required`) and, for vision, `structured_output.mode`.
+
+### Implementation notes (PR 5, retiring the old local path)
+
+- `completion_with_fallback_sync` and `FallbackLiteLLMModel.generate` refuse a
+  request without a governed request context before any contact, with the
+  reason `no_governed_route`. The four ungoverned call sites (the direct
+  `litellm.completion` primary and fallback, and the wrapper's primary and
+  fallback `generate`) are deleted; the governed HTTP adapter is the only
+  transport. The dispatch inventory test asserts that no `litellm.*` or
+  model-wrapper `generate` site remains.
+- The `local`/`ollama` provider kinds leave the selector's supported kinds and
+  the credential map, so a leftover profile of that kind is excluded with
+  `provider_family_excluded`, and a configured payload of that kind is not
+  loaded. Only NEAR TEE and own-server slot profiles can be active.
+- Deleted: `local_runtime_profiles.py`, `local_runtime_profile_verifier.py`,
+  `agent/prompt_compaction.py` (local-only prompt budgeting),
+  `scripts/verify_local_gemma_profiles.py`,
+  `scripts/diagnose_gpu_vlm_route.py`, the strict-local inference gate and
+  `local_runtime_only`, the local-gemma profiles and the artifact-storage
+  `local_runtime` block. `vlm_runtime.py` is a stub with a fixed `retired`
+  status (`local_vlm_retired`) that reads no settings.
+- The settings fields are removed. `config.settings.RETIRED_LOCAL_MODEL_ENV_NAMES`
+  lists the retired names; `log_retired_local_model_env` (in
+  `model_fabric/retirement.py`) logs one warning per name still set in the
+  environment or the settings dotenv file, never its value. The production
+  preflight lists them under `ignored_retired_env` and never fails on them;
+  the launcher, Compose and the production env example no longer pin them.
+- Settings → Diagnostics drops the local runtime card and the screenshot
+  folder's VLM runtime and reach rows.
+- Follow-up in the same PR, after the app-startup move (#1461): the call to
+  `log_retired_local_model_env` at startup, the local-gemma runtime labels in
+  `app.py` (and `settings.local_model`, kept until then), and the inventory
+  entries for `SERAPH_VLM_MODE` and the deleted proof summary.
 
 ## Verification
 

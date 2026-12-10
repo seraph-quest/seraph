@@ -1,10 +1,11 @@
 """Machine checked inventory of direct inference and provider transports.
 
-The model fabric is the runtime choke point for canonical inference, but a few
-provider transports remain in the repository for the legacy model wrapper and
-for bounded health/capability probes.  This test keeps those call sites
-explicit and reviewable.  It is a source guardrail, not proof that a live
-runtime request selected the broker.
+The model fabric is the runtime choke point for canonical inference. The
+remaining direct transports are governed leaf adapters, bounded
+health/capability probes and non-model transports; this test keeps those call
+sites explicit and reviewable. ADR-040 PR 5 deleted the last ungoverned
+LiteLLM and model-wrapper ``generate`` sites, so none may come back. It is a
+source guardrail, not proof that a live runtime request selected the broker.
 """
 
 from __future__ import annotations
@@ -340,7 +341,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        1744,
+        1511,
         "_governed_bounded_chat_transfer",
         "client.stream",
         "canonical_adapter",
@@ -349,7 +350,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        1682,
+        1449,
         "_governed_openai_chat_completion",
         "client.post",
         "canonical_adapter",
@@ -358,7 +359,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5637,
+        5211,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
@@ -442,42 +443,6 @@ _REVIEWED_EXCEPTIONS = (
         "Keep in the guarded external transport; route through model-fabric admission if this leaf becomes a model request.",
     ),
     _review(
-        "llm_runtime.py",
-        4629,
-        "FallbackLiteLLMModel.generate.invoke_primary_transport",
-        "BaseLiteLLMModel.generate",
-        "transitional_provider_call",
-        "Legacy no-context agent wrapper fallback retained for compatibility; canonical contexts use the governed HTTP adapter instead.",
-        "Keep the unreachable compatibility leaf only as a source guard; all active callers must supply an authenticated OpenRouter context and use the governed adapter.",
-    ),
-    _review(
-        "llm_runtime.py",
-        4709,
-        "FallbackLiteLLMModel.generate.invoke_fallback_transport",
-        "fallback_model.generate",
-        "transitional_provider_call",
-        "Legacy fallback model invocation retained only when the caller has not supplied a canonical request context.",
-        "Delete after all legacy no-context callers are removed; active OpenRouter routing never invokes this leaf.",
-    ),
-    _review(
-        "llm_runtime.py",
-        5220,
-        "completion_with_fallback_sync.invoke_primary_transport",
-        "litellm.completion",
-        "transitional_provider_call",
-        "Legacy completion transport is still reachable when request_context is absent; governed callers use the exact preflighted adapter.",
-        "Delete after every completion caller supplies an authenticated canonical OpenRouter context; the active guard rejects this branch.",
-    ),
-    _review(
-        "llm_runtime.py",
-        5299,
-        "completion_with_fallback_sync.invoke_fallback_transport",
-        "litellm.completion",
-        "transitional_provider_call",
-        "Delete after legacy fallback callers are removed; canonical OpenRouter execution never enters this branch.",
-        "Migrate fallback completion attempts to governed model-fabric execution and delete the direct LiteLLM branch.",
-    ),
-    _review(
         "api/model_fabric_settings.py",
         2821,
         "_execute_canary_transport",
@@ -503,24 +468,6 @@ _REVIEWED_EXCEPTIONS = (
         "capability_probe",
         "Manual non-streaming chat capability canary sends a bounded fixed fixture through run_capability_probe, which owns remote-inference admission.",
         "Retain as a leaf transport; all generating probe callers must use run_capability_probe or another shared admission adapter.",
-    ),
-    _review(
-        "local_runtime_profile_verifier.py",
-        264,
-        "_verify_profile",
-        "client.post",
-        "transitional_provider_call",
-        "Legacy profile verification sends generation only after explicit diagnostic opt-in with active OpenRouter-only mode disabled; the active path blocks before client construction.",
-        "Replace the legacy diagnostic transport with an admitted capability-probe adapter before treating local profile evidence as active routing proof.",
-    ),
-    _review(
-        "local_runtime_profile_verifier.py",
-        312,
-        "_probe_backend",
-        "client.get",
-        "health_or_metadata_probe",
-        "Read-only health and model metadata probe; it does not request generation.",
-        "Keep outside inference admission while read-only; if the probe gains generation, use capability-probe admission.",
     ),
     _review(
         "scheduler/jobs/end_of_day_goal_report.py",
@@ -591,6 +538,17 @@ def test_direct_dispatch_inventory_is_exact_and_reviewable():
     assert {_site_key(item) for item in sites} == {_site_key(item) for item in _ALL_REVIEWS}
     assert all(item.reason and item.expected_future_migration for item in _ALL_REVIEWS)
     assert render_inventory(sites, _ALL_REVIEWS) == render_inventory(tuple(reversed(sites)), tuple(reversed(_ALL_REVIEWS)))
+
+
+def test_no_ungoverned_litellm_or_model_generate_site_remains():
+    """ADR-040: inference runs only through governed adapters (NEAR TEE, own server)."""
+    sites = scan_backend_source()
+    ungoverned = [
+        site for site in sites
+        if site.operation.startswith("litellm.") or site.operation.endswith(".generate")
+    ]
+    assert ungoverned == []
+    assert not any(review.classification == "transitional_provider_call" for review in _ALL_REVIEWS)
 
 
 def test_duplicate_dispatch_keys_fail_closed():

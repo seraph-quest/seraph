@@ -355,7 +355,6 @@ class TestWebSocket:
         try:
             with (
                 patch("src.api.ws.should_use_direct_local_chat", side_effect=real_should_use_direct_local_chat),
-                patch("src.agent.direct_chat._uses_local_gemma_profile", return_value=True),
                 patch("src.api.ws.direct_local_chat_route_error", new=AsyncMock(return_value=None)),
                 patch("src.api.ws.stream_direct_local_chat", _fake_stream),
                 patch("src.api.ws.run_direct_local_chat", new=AsyncMock(return_value="Unused.")),

@@ -450,7 +450,7 @@ def test_run_runtime_evals_passes_group_4():
 
 
 def test_run_runtime_evals_can_filter_specific_scenarios():
-    summary = asyncio.run(run_runtime_evals(["agent_local_runtime_profile", "observer_delivery_gate_audit"]))
+    summary = asyncio.run(run_runtime_evals(["context_window_summary_audit", "observer_delivery_gate_audit"]))
 
     assert summary.total == 2
     failed_results = "\n".join(
@@ -460,7 +460,7 @@ def test_run_runtime_evals_can_filter_specific_scenarios():
     )
     assert summary.failed == 0, failed_results
     assert [result.name for result in summary.results] == [
-        "agent_local_runtime_profile",
+        "context_window_summary_audit",
         "observer_delivery_gate_audit",
     ]
 
@@ -3845,11 +3845,7 @@ def test_main_lists_available_scenarios(capsys):
     assert "guardian_feedback_loop" in captured.out
     assert "provider_fallback_chain" in captured.out
     assert "provider_health_reroute" in captured.out
-    assert "local_runtime_profile" in captured.out
-    assert "helper_local_runtime_paths" in captured.out
     assert "context_window_summary_audit" in captured.out
-    assert "agent_local_runtime_profile" in captured.out
-    assert "delegation_local_runtime_profile" in captured.out
     assert "delegation_secret_boundary_behavior" in captured.out
     assert "secret_ref_egress_boundary_behavior" in captured.out
     assert "delegated_tool_workflow_behavior" in captured.out
@@ -3891,7 +3887,6 @@ def test_main_lists_available_scenarios(capsys):
     assert "capability_preflight_behavior" in captured.out
     assert "activity_ledger_attribution_behavior" in captured.out
     assert "imported_capability_surface_behavior" in captured.out
-    assert "mcp_specialist_local_runtime_profile" in captured.out
     assert "embedding_runtime_audit" in captured.out
     assert "vector_store_runtime_audit" in captured.out
     assert "soul_runtime_audit" in captured.out
@@ -3924,7 +3919,6 @@ def test_main_lists_available_scenarios(capsys):
     assert "m6_long_horizon_recall_behavior" in captured.out
     assert "m6_source_trust_privacy_boundary_behavior" in captured.out
     assert "operator_m6_memory_superiority_benchmark_surface_behavior" in captured.out
-    assert "scheduled_local_runtime_profile" in captured.out
     assert "process_recovery_boundary_behavior" in captured.out
     assert "daily_briefing_delivery_behavior" in captured.out
     assert "browser_execution_task_replay_behavior" in captured.out
@@ -4639,8 +4633,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
             [
                 "provider_fallback_chain",
                 "provider_health_reroute",
-                "local_runtime_profile",
-                "helper_local_runtime_paths",
                 "context_window_summary_audit",
                 "strategist_tick_behavior",
                 "strategist_tick_learning_policy_behavior",
@@ -4660,8 +4652,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
                 "guardian_feedback_loop",
                 "guardian_outcome_learning",
                 "guardian_learning_policy_v2_behavior",
-                "agent_local_runtime_profile",
-                "delegation_local_runtime_profile",
                 "delegation_secret_boundary_behavior",
                 "secret_ref_egress_boundary_behavior",
                 "secure_host_secret_ref_fail_closed_behavior",
@@ -4685,7 +4675,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
                 "capability_preflight_behavior",
                 "activity_ledger_attribution_behavior",
                 "imported_capability_surface_behavior",
-                "mcp_specialist_local_runtime_profile",
                 "embedding_runtime_audit",
                 "vector_store_runtime_audit",
                 "soul_runtime_audit",
@@ -4715,7 +4704,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
                 "memory_decay_contradiction_cleanup_behavior",
                 "memory_reconciliation_policy_behavior",
                 "procedural_memory_adaptation_behavior",
-                "scheduled_local_runtime_profile",
                 "process_recovery_boundary_behavior",
                 "daily_briefing_delivery_behavior",
                 "shell_tool_runtime_audit",
@@ -4756,13 +4744,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
     assert details_by_name["provider_health_reroute"]["attempted_models"] == []
     assert details_by_name["provider_health_reroute"]["rerouted_model"] is None
     assert "registered canonical runtime path" in details_by_name["provider_health_reroute"]["blocked_reason"]
-    assert details_by_name["local_runtime_profile"]["runtime_profile"] == "openrouter"
-    assert details_by_name["local_runtime_profile"]["routed_model"] == "openrouter/anthropic/claude-sonnet-4"
-    assert details_by_name["helper_local_runtime_paths"]["routed_models"] == {
-        "context_window_summary": "openrouter/anthropic/claude-sonnet-4",
-        "session_title_generation": "openrouter/anthropic/claude-sonnet-4",
-        "session_consolidation": "openrouter/anthropic/claude-sonnet-4",
-    }
     assert details_by_name["context_window_summary_audit"]["routing_verification"] == (
         "not_in_scope_transport_mocked_above_model_route"
     )
@@ -5114,12 +5095,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
     assert details_by_name["guardian_learning_policy_v2_behavior"]["blocked_reason"] == "learned_blocked_state_avoidance"
     assert details_by_name["guardian_learning_policy_v2_behavior"]["available_action"] == "act"
     assert details_by_name["guardian_learning_policy_v2_behavior"]["available_reason"] == "learned_available_window"
-    assert set(details_by_name["agent_local_runtime_profile"]["routed_models"].values()) == {
-        "openrouter/anthropic/claude-sonnet-4"
-    }
-    assert set(details_by_name["delegation_local_runtime_profile"]["routed_models"].values()) == {
-        "openrouter/anthropic/claude-sonnet-4"
-    }
     assert details_by_name["delegation_secret_boundary_behavior"]["memory_excludes_secret_tools"] is True
     assert details_by_name["delegation_secret_boundary_behavior"]["vault_only_secret_tools"] is True
     assert details_by_name["delegation_secret_boundary_behavior"]["secret_task_routed_to_vault_keeper"] is True
@@ -5422,8 +5397,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
     assert "managed_connectors" in details_by_name["imported_capability_surface_behavior"][
         "installed_extension_contribution_types"
     ]
-    assert details_by_name["mcp_specialist_local_runtime_profile"]["runtime_path"] == "mcp_github_actions"
-    assert details_by_name["mcp_specialist_local_runtime_profile"]["routed_model"] == "openrouter/anthropic/claude-sonnet-4"
     assert details_by_name["embedding_runtime_audit"]["loaded_integration_type"] == "embedding_model"
     assert details_by_name["embedding_runtime_audit"]["loaded_model"] == "openrouter/openai/text-embedding-3-small"
     assert details_by_name["embedding_runtime_audit"]["vector_length"] == 2
@@ -5679,22 +5652,6 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
     assert details_by_name["procedural_memory_adaptation_behavior"]["adapted_bounded_context_has_timing_rule"] is True
     assert details_by_name["procedural_memory_adaptation_behavior"]["active_procedural_memory_count"] == 8
     assert details_by_name["procedural_memory_adaptation_behavior"]["bounded_snapshot_line_count"] <= 8
-    assert details_by_name["scheduled_local_runtime_profile"]["runtime_profile"] == "openrouter"
-    assert details_by_name["scheduled_local_runtime_profile"]["routed_models"] == {
-        "daily_briefing": "openrouter/anthropic/claude-sonnet-4",
-        "evening_review": "openrouter/anthropic/claude-sonnet-4",
-        "activity_digest": "openrouter/anthropic/claude-sonnet-4",
-        "weekly_activity_review": "openrouter/anthropic/claude-sonnet-4",
-    }
-    assert details_by_name["scheduled_local_runtime_profile"]["routed_api_bases"] == {
-        "daily_briefing": "https://openrouter.ai/api/v1",
-        "evening_review": "https://openrouter.ai/api/v1",
-        "activity_digest": "https://openrouter.ai/api/v1",
-        "weekly_activity_review": "https://openrouter.ai/api/v1",
-    }
-    assert details_by_name["scheduled_local_runtime_profile"]["delivery_count"] == 4
-    assert details_by_name["scheduled_local_runtime_profile"]["fallback_forbidden"] is True
-    assert details_by_name["scheduled_local_runtime_profile"]["route_event_count"] == 4
     assert details_by_name["process_recovery_boundary_behavior"]["session_scoped"] is True
     assert details_by_name["process_recovery_boundary_behavior"]["output_path_within_workspace"] is False
     assert details_by_name["process_recovery_boundary_behavior"]["output_path_under_runtime_tmp"] is True

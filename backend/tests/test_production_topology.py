@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
 import shlex
 import subprocess
@@ -111,9 +112,28 @@ def test_near_receipt_stays_unverified_and_names_every_extra_route(tmp_path):
     report = build_preflight_report(env)
     assert report["core"]["status"] == "ready"
     assert report["inference"]["configuration_status"] == "configuration_required"
-    assert report["inference"]["reasons"] == ["fallback_route_configured", "local_inference_configured",
+    # ADR-040: a retired local-model variable is ignored, listed by name only.
+    assert report["inference"]["reasons"] == ["fallback_route_configured",
                                               "openrouter_only_mode_disabled", "openrouter_fallbacks_enabled"]
+    assert report["inference"]["ignored_retired_env"] == ["LOCAL_LLM_API_BASE"]
     assert report["inference"]["probe_performed"] is False
+
+
+def test_retired_local_model_env_is_listed_by_name_and_never_fails(tmp_path):
+    import production_preflight
+    from config.settings import RETIRED_LOCAL_MODEL_ENV_NAMES
+
+    assert production_preflight.RETIRED_LOCAL_MODEL_ENV_NAMES == RETIRED_LOCAL_MODEL_ENV_NAMES
+    env = _production_env(tmp_path)
+    clean = build_preflight_report(env)
+    assert clean["inference"]["ignored_retired_env"] == []
+    env.update({name: "secret-value-never-shown" for name in RETIRED_LOCAL_MODEL_ENV_NAMES})
+    report = build_preflight_report(env)
+    assert report["inference"]["reasons"] == clean["inference"]["reasons"]
+    assert report["inference"]["configuration_status"] == clean["inference"]["configuration_status"]
+    assert report["inference"]["ignored_retired_env"] == list(RETIRED_LOCAL_MODEL_ENV_NAMES)
+    assert report["core"]["status"] == clean["core"]["status"]
+    assert "secret-value-never-shown" not in json.dumps(report)
 
 
 @pytest.mark.parametrize(("change", "reason"), [
@@ -184,8 +204,9 @@ def test_production_compose_keeps_backend_private_and_has_no_gpu_or_vlm_gate():
     assert "vlm-wrapper" not in compose
     assert "8000" not in compose
     assert "8001" not in compose
-    assert "LOCAL_LLM_API_BASE: \"\"" in compose
-    assert "SERAPH_VLM_BASE_URL: \"\"" in compose
+    # ADR-040: retired local-model names are ignored, so nothing pins them.
+    assert "LOCAL_LLM_API_BASE" not in compose
+    assert "SERAPH_VLM" not in compose
     assert 'SERAPH_PRODUCTION_MOUNT_CHECK: "true"' in compose
     assert "SERAPH_PRODUCTION_MOUNT_SOURCE" in compose
 
@@ -246,9 +267,9 @@ def test_managed_local_ports_bind_loopback_and_production_env_uses_prod_paths():
     assert "BACKEND_LOGS_PATH_PROD=/srv/seraph/docker-data/prod/backend/logs" in env
     assert "SERAPH_PRODUCTION_MOUNT_CHECK=false" in env
     assert "SERAPH_PRODUCTION_BIND_IDENTITY=" in env
-    assert "LOCAL_LLM_API_BASE=" in env
-    assert "SERAPH_VLM_BASE_URL=" in env
-    assert "SERAPH_VLM_BACKEND_URL=" in env
+    assert "LOCAL_LLM_API_BASE=" not in env
+    assert "SERAPH_VLM_BASE_URL=" not in env
+    assert "SERAPH_VLM_BACKEND_URL=" not in env
     assert "OPERATOR_AUTH_COOKIE_SECURE=true" in env
     assert "OPERATOR_AUTH_ALLOWED_ORIGINS=https://localhost" in env
     assert "refresh_production_bind_identity" in manage

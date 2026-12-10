@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from config.settings import settings
 from src.agent.tool_calling_agent import ToolCallingAgent
 from src.guardian.state import GuardianState
-from src.agent.prompt_compaction import PromptSection, compact_prompt_sections
 from src.llm_runtime import (
     FallbackLiteLLMModel as LiteLLMModel,
     build_model_kwargs,
-    is_local_runtime_profile,
 )
 from src.native_tools.loader import discover_tools
 from src.skills.manager import skill_manager
@@ -17,6 +17,16 @@ from src.tools.policy import filter_tools, get_current_mcp_policy_mode, get_curr
 from src.tools.mcp_manager import mcp_manager
 from src.tools.secret_ref_tools import wrap_tools_for_secret_refs
 from src.workflows.manager import workflow_manager
+
+
+@dataclass(frozen=True)
+class PromptSection:
+    """One named part of an agent's instructions, joined in order."""
+
+    name: str
+    content: str
+    shrinkable: bool = True
+    min_tokens: int = 256
 
 
 def get_model(*, runtime_path: str = "chat_agent") -> LiteLLMModel:
@@ -45,13 +55,6 @@ def _finalize_agent_instructions(
     runtime_path: str,
     sections: list[PromptSection],
 ) -> str:
-    if is_local_runtime_profile(getattr(model, "_runtime_profile", None)):
-        return compact_prompt_sections(
-            sections,
-            runtime_path=runtime_path,
-            runtime_profile=getattr(model, "_runtime_profile", "default"),
-            reserved_output_tokens=settings.model_max_tokens,
-        ).text
     return "\n\n".join(section.content.strip() for section in sections if section.content.strip())
 
 

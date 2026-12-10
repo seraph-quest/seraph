@@ -21,20 +21,8 @@ from src.db.models import MemoryEpisode, ScreenObservation, UserProfile
 from src.utils.clock import get_clock
 from src.runtime_plugins.profiles import (END_OF_DAY_REPORT_ROW, SCREENSHOT_FOLDER_INGEST_ROW, end_of_day_report_enabled,
                                           screenshot_folder_ingest_enabled)
-from src.local_runtime_profile_verifier import (
-    PROFILE_VERIFIER_VERSION,
-    latest_local_runtime_profile_proof,
-    local_runtime_profile_receipt_dir,
-)
-from src.local_runtime_profiles import local_runtime_profile_statuses
 from src.model_fabric.configuration import effective_workload_policy
 from src.security.trust_contract import EgressClass
-from src.vlm_runtime import (
-    deferred_vlm_live_probe,
-    effective_vlm_base_url,
-    effective_vlm_chat_api_base,
-    effective_vlm_status,
-)
 from src.execution.repo_sandbox import (
     RepoSandboxError,
     RepoSandboxLimits,
@@ -156,7 +144,6 @@ _SCREENSHOT_STALE_STATUSES = {"source_missing", "stale_root"}
 _SCREENSHOT_FOLDER_SUMMARY_TIMEOUT_S = 0.25
 _SCREENSHOT_PIPELINE_SUMMARY_TIMEOUT_S = 0.25
 _REPORT_RECEIPT_SUMMARY_TIMEOUT_S = 0.25
-_LOCAL_RUNTIME_PROOF_SUMMARY_TIMEOUT_S = 0.25
 
 
 def _repo_sandbox_settings_path() -> Path:
@@ -1000,90 +987,6 @@ async def _report_receipt_summary_fast(report_dir: Path) -> dict[str, object]:
         return {"receipt_count": 0, "last_receipt_at": None}
 
 
-def _local_runtime_profile_receipt_dir() -> Path:
-    return local_runtime_profile_receipt_dir()
-
-
-def _local_runtime_profile_proof_summary() -> dict[str, object]:
-    receipts_dir = _local_runtime_profile_receipt_dir()
-    summary: dict[str, object] = {
-        "schema_version": PROFILE_VERIFIER_VERSION,
-        "receipt_count": 0,
-        "last_receipt_at": None,
-        "last_receipt_sha256": None,
-        "last_receipt_path": None,
-        "status": "missing",
-        "per_request_reasoning_control": "unverified",
-        "safe_for_single_backend_profile_routing": False,
-        "notes": [],
-    }
-    try:
-        receipts = sorted((path for path in receipts_dir.glob("*.json") if path.is_file()))
-    except OSError as exc:
-        logger.warning("Local runtime profile receipt summary failed: %s", exc)
-        summary["status"] = "read_error"
-        summary["notes"] = ["profile receipt directory could not be read"]
-        return summary
-    summary["receipt_count"] = len(receipts)
-    if not receipts:
-        return summary
-
-    proof = latest_local_runtime_profile_proof(
-        expected_base_url=effective_vlm_chat_api_base() or effective_vlm_base_url(),
-        expected_model=settings.local_model or settings.local_vlm_model or settings.default_model,
-    )
-    summary.update(
-        {
-            "last_receipt_at": proof.get("finished_at"),
-            "last_receipt_sha256": proof.get("sha256"),
-            "last_receipt_path": proof.get("receipt_path"),
-            "status": proof.get("status", "unsafe"),
-            "per_request_reasoning_control": str(proof.get("per_request_reasoning_control") or "unverified"),
-            "safe_for_single_backend_profile_routing": bool(
-                proof.get("safe_for_single_backend_profile_routing") is True
-            ),
-            "notes": proof.get("notes") if isinstance(proof.get("notes"), list) else [],
-            "base_url": proof.get("base_url"),
-            "model": proof.get("model"),
-        }
-    )
-    return summary
-
-
-async def _local_runtime_profile_proof_summary_fast() -> dict[str, object]:
-    try:
-        return await get_clock().wait_for(
-            asyncio.to_thread(_local_runtime_profile_proof_summary),
-            timeout=_LOCAL_RUNTIME_PROOF_SUMMARY_TIMEOUT_S,
-        )
-    except asyncio.TimeoutError:
-        logger.warning("Local runtime profile receipt summary timed out")
-        return {
-            "schema_version": PROFILE_VERIFIER_VERSION,
-            "receipt_count": 0,
-            "last_receipt_at": None,
-            "last_receipt_sha256": None,
-            "last_receipt_path": None,
-            "status": "summary_timeout",
-            "per_request_reasoning_control": "unverified",
-            "safe_for_single_backend_profile_routing": False,
-            "notes": ["profile receipt summary timed out"],
-        }
-    except Exception as exc:
-        logger.warning("Local runtime profile receipt summary failed: %s", exc)
-        return {
-            "schema_version": PROFILE_VERIFIER_VERSION,
-            "receipt_count": 0,
-            "last_receipt_at": None,
-            "last_receipt_sha256": None,
-            "last_receipt_path": None,
-            "status": "summary_unavailable",
-            "per_request_reasoning_control": "unverified",
-            "safe_for_single_backend_profile_routing": False,
-            "notes": ["profile receipt summary unavailable"],
-        }
-
-
 def _archive_dir_status(path: Path) -> dict[str, object]:
     creation_error = None
     try:
@@ -1345,11 +1248,10 @@ async def get_artifact_storage_settings():
     report_archive_dir, report_archive_source = _report_archive_dir()
     report_dir_status = _archive_dir_status(report_archive_dir)
     screenshot_folder, screenshot_folder_source = _screenshot_folder()
-    screenshot_source_result, report_receipts_result, screenshot_pipeline_result, local_runtime_proof_result = await asyncio.gather(
+    screenshot_source_result, report_receipts_result, screenshot_pipeline_result = await asyncio.gather(
         _screenshot_folder_summary_fast(screenshot_folder),
         _report_receipt_summary_fast(report_archive_dir),
         _screenshot_folder_pipeline_summary_fast(screenshot_folder),
-        _local_runtime_profile_proof_summary_fast(),
         return_exceptions=True,
     )
     screenshot_source = (
@@ -1367,7 +1269,6 @@ async def get_artifact_storage_settings():
         if isinstance(screenshot_pipeline_result, Exception)
         else screenshot_pipeline_result
     )
-    local_runtime_proof = None if isinstance(local_runtime_proof_result, Exception) else local_runtime_proof_result
     screenshot_image_count = int(screenshot_source["image_count"] or 0)
     screenshot_observation_count = int(screenshot_pipeline["observation_count"] or 0)
     screenshot_processed_count = int(
@@ -1391,7 +1292,6 @@ async def get_artifact_storage_settings():
     capture_store_limit_values = capture_store_limits()
     capture_store_max_mb = capture_store_limit_values[0] // MIB if capture_store_limit_values else None
     capture_store_retention_days = capture_store_limit_values[1] if capture_store_limit_values else None
-    vlm_status = effective_vlm_status(live_probe=deferred_vlm_live_probe())
     chat_policy = effective_workload_policy("chat_agent")
     inference_policy = {
         "provider": "openrouter",
@@ -1461,7 +1361,6 @@ async def get_artifact_storage_settings():
                 "provider": effective_screen_analysis_provider() or "not_configured",
                 "model": effective_screen_analysis_model(),
                 "base_url_configured": bool(settings.openrouter_api_key.strip()),
-                "runtime": vlm_status,
                 **screenshot_pipeline,
             },
             # #1206: the effective value (a patch row, else the environment flag).
@@ -1478,25 +1377,6 @@ async def get_artifact_storage_settings():
                 "auto_ingest_limit": "SCREENSHOT_FOLDER_INGEST_LIMIT",
             },
             "control_row": {"auto_ingest_enabled": SCREENSHOT_FOLDER_INGEST_ROW},
-        },
-        "local_runtime": {
-            # The legacy provider flag can disable the active cloud phase, but
-            # it must never make the retired local/GPU route executable again.
-            "active": False,
-            "disabled_reason": "local_inference_disabled_near_tee_only",
-            "gateway_configured": bool(
-                settings.local_llm_api_base.strip() or effective_vlm_base_url()
-            ),
-            "llm_base_url_configured": bool(settings.local_llm_api_base.strip()),
-            "vlm_base_url_configured": bool(effective_vlm_base_url()),
-            "vlm_runtime": vlm_status,
-            "model": settings.local_model or settings.local_vlm_model or "",
-            "profiles": local_runtime_profile_statuses(),
-            "profile_proof": local_runtime_proof,
-            "proof_command": (
-                "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py "
-                "--base-url ${LOCAL_LLM_API_BASE:-${SERAPH_VLM_BASE_URL}/v1}"
-            ),
         },
         "reports": {
             "enabled": end_of_day_report_enabled(settings.end_of_day_report_enabled),

@@ -56,15 +56,10 @@ uv run python -m src.evals.harness --scenario observer_delivery_salience_confide
 uv run python -m src.evals.harness --scenario guardian_feedback_loop
 uv run python -m src.evals.harness --scenario provider_fallback_chain
 uv run python -m src.evals.harness --scenario provider_health_reroute
-uv run python -m src.evals.harness --scenario local_runtime_profile
-uv run python -m src.evals.harness --scenario helper_local_runtime_paths
 uv run python -m src.evals.harness --scenario context_window_summary_audit
-uv run python -m src.evals.harness --scenario agent_local_runtime_profile
-uv run python -m src.evals.harness --scenario delegation_local_runtime_profile
 uv run python -m src.evals.harness --scenario delegated_tool_workflow_behavior
 uv run python -m src.evals.harness --scenario delegated_tool_workflow_degraded_behavior
 uv run python -m src.evals.harness --scenario workflow_composition_behavior
-uv run python -m src.evals.harness --scenario mcp_specialist_local_runtime_profile
 uv run python -m src.evals.harness --scenario embedding_runtime_audit
 uv run python -m src.evals.harness --scenario vector_store_runtime_audit
 uv run python -m src.evals.harness --scenario soul_runtime_audit
@@ -80,7 +75,6 @@ uv run python -m src.evals.harness --scenario provider_policy_safeguards
 uv run python -m src.evals.harness --scenario provider_routing_decision_audit
 uv run python -m src.evals.harness --scenario session_bound_llm_trace
 uv run python -m src.evals.harness --scenario session_consolidation_behavior
-uv run python -m src.evals.harness --scenario scheduled_local_runtime_profile
 uv run python -m src.evals.harness --scenario daily_briefing_fallback
 uv run python -m src.evals.harness --scenario daily_briefing_delivery_behavior
 uv run python -m src.evals.harness --scenario shell_tool_runtime_audit

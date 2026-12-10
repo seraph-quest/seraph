@@ -13,17 +13,6 @@ from src.app import (
 )
 
 
-_DEFERRED_VLM_PROBE = {
-    "checked": False,
-    "reachable": False,
-    "reason": "deferred_fast_metadata",
-    "health": {"checked": False, "ok": False, "status_code": None, "error": ""},
-    "backend_health": {"checked": False, "ok": False, "status_code": None, "error": ""},
-    "queue_status": {"checked": False, "ok": False, "status_code": None, "error": ""},
-    "chat_proxy": {"checked": False, "ok": False, "status_code": None, "error": ""},
-}
-
-
 @pytest.mark.parametrize(
     "unsafe_endpoint",
     [
@@ -46,8 +35,6 @@ def test_active_runtime_ignores_legacy_local_preference_and_uses_openrouter():
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
-        patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch.object(settings, "local_llm_api_key", "not-needed"),
         patch.object(settings, "openrouter_provider_only", False),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
         patch.object(settings, "runtime_model_overrides", ""),
@@ -166,7 +153,6 @@ async def test_cors_uses_exact_origins_without_loopback_port_wildcard(client):
 async def test_runtime_status_exposes_release_and_model(client):
     with (
         patch.object(settings, "runtime_profile_preferences", ""),
-        patch.object(settings, "local_runtime_paths", ""),
     ):
         response = await client.get("/api/runtime/status")
 
@@ -212,8 +198,6 @@ async def test_runtime_status_reports_openrouter_when_local_preference_is_stale(
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
-        patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch.object(settings, "local_llm_api_key", "not-needed"),
         patch.object(settings, "openrouter_provider_only", False),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
     ):
@@ -236,11 +220,6 @@ async def test_runtime_status_reports_openrouter_and_historical_vlm_metadata(cli
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
-        patch.object(settings, "local_llm_api_base", ""),
-        patch.object(settings, "seraph_vlm_mode", "gpu-server"),
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch.object(settings, "seraph_vlm_backend_url", "http://192.168.1.26:8000/v1"),
-        patch.object(settings, "seraph_vlm_api_key", "secret-token"),
         patch.object(settings, "openrouter_provider_only", False),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
     ):
@@ -263,9 +242,9 @@ async def test_runtime_status_reports_openrouter_and_historical_vlm_metadata(cli
     assert effective["inference_readiness"]["provider"] is None
     assert {"openrouter_retired", "no_active_provider"} <= set(effective["inference_readiness"]["reasons"])
     assert payload["vlm_runtime"]["active"] is False
-    assert payload["vlm_runtime"]["disabled_reason"] == "local_vlm_disabled_near_tee_only"
+    assert payload["vlm_runtime"]["disabled_reason"] == "local_vlm_retired"
     assert payload["vlm_runtime"]["live_probe"]["checked"] is False
-    assert payload["vlm_runtime"]["live_probe"]["reason"] == "deferred_fast_metadata"
+    assert payload["vlm_runtime"]["live_probe"]["reason"] == "local_vlm_retired"
     assert "secret-token" not in str(payload)
 
 
@@ -274,11 +253,6 @@ async def test_runtime_status_does_not_activate_direct_gpu_text(client):
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
         patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
-        patch.object(settings, "local_llm_api_base", "http://192.168.1.26:8000/v1"),
-        patch.object(settings, "local_llm_api_key", "not-needed"),
-        patch.object(settings, "seraph_vlm_mode", "gpu-server"),
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch.object(settings, "seraph_vlm_backend_url", "http://192.168.1.26:8000/v1"),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
         patch.object(settings, "openrouter_provider_only", False),
     ):
@@ -291,24 +265,9 @@ async def test_runtime_status_does_not_activate_direct_gpu_text(client):
     assert payload["effective_runtime"]["route_label"] == "not configured"
     assert payload["effective_runtime"]["provider_label"] == "none"
     assert payload["vlm_runtime"]["active"] is False
-    assert payload["vlm_runtime"]["disabled_reason"] == "local_vlm_disabled_near_tee_only"
+    assert payload["vlm_runtime"]["disabled_reason"] == "local_vlm_retired"
     assert payload["vlm_runtime"]["live_probe"]["checked"] is False
-    assert payload["vlm_runtime"]["live_probe"]["reason"] == "deferred_fast_metadata"
-
-
-@pytest.mark.asyncio
-async def test_runtime_status_does_not_wait_for_live_vlm_probe(client):
-    with (
-        patch.object(settings, "seraph_vlm_mode", "gpu-server"),
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch("src.vlm_runtime.probe_effective_vlm_runtime", side_effect=AssertionError("live probe should not run")),
-    ):
-        response = await client.get("/api/runtime/status")
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["vlm_runtime"]["live_probe"]["checked"] is False
-    assert payload["vlm_runtime"]["live_probe"]["reason"] == "deferred_fast_metadata"
+    assert payload["vlm_runtime"]["live_probe"]["reason"] == "local_vlm_retired"
 
 
 @pytest.mark.asyncio
@@ -327,7 +286,6 @@ async def test_runtime_status_uses_openrouter_and_blanks_unsafe_legacy_endpoints
         patch.object(settings, "default_model", "openai-compatible/model"),
         patch.object(settings, "llm_api_base", unsafe_endpoint),
         patch.object(settings, "runtime_profile_preferences", ""),
-        patch.object(settings, "local_runtime_paths", ""),
     ):
         response = await client.get("/api/runtime/status")
 

@@ -1,68 +1,41 @@
-from unittest.mock import patch
+"""The retired VLM wrapper runtime reports a fixed status (ADR-040)."""
 
 import pytest
 
-from config.settings import settings
 from src.vlm_runtime import (
+    LOCAL_VLM_RETIRED_REASON,
     deferred_vlm_live_probe,
     direct_local_chat_route_error,
     effective_vlm_status,
-    probe_effective_vlm_runtime,
 )
 
 
-@pytest.mark.asyncio
-async def test_probe_effective_vlm_runtime_is_disabled_without_network_access():
-    """The compatibility probe must never reach a local GPU/VLM endpoint."""
-    with (
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch.object(settings, "seraph_vlm_api_key", "secret-token"),
-    ):
-        probe = await probe_effective_vlm_runtime()
+def test_effective_vlm_status_is_retired_whatever_the_environment_says(monkeypatch):
+    monkeypatch.setenv("SERAPH_VLM_BASE_URL", "http://192.168.1.26:8001")
+    monkeypatch.setenv("SERAPH_VLM_API_KEY", "secret-token")
+    status = effective_vlm_status(live_probe=deferred_vlm_live_probe())
 
-    assert probe == {
-        "checked": False,
-        "reachable": False,
-        "reason": "local_vlm_disabled_near_tee_only",
-        "health": {"checked": False, "ok": False, "status_code": None, "error": ""},
-        "backend_health": {"checked": False, "ok": False, "status_code": None, "error": ""},
-        "queue_status": {"checked": False, "ok": False, "status_code": None, "error": ""},
-        "chat_proxy": {"checked": False, "ok": False, "status_code": None, "error": ""},
-    }
-    assert "secret-token" not in str(probe)
-
-
-def test_effective_vlm_status_is_explicitly_inactive_even_when_legacy_config_exists():
-    with (
-        patch.object(settings, "seraph_vlm_base_url", "http://192.168.1.26:8001"),
-        patch.object(settings, "seraph_vlm_backend_url", "http://192.168.1.26:8000"),
-        patch.object(settings, "seraph_vlm_api_key", "secret-token"),
-        patch.object(settings, "seraph_vlm_feeder_window", 2),
-    ):
-        status = effective_vlm_status(live_probe=deferred_vlm_live_probe())
-
+    assert status["mode"] == "retired"
     assert status["active"] is False
-    assert status["disabled_reason"] == "local_vlm_disabled_near_tee_only"
-    assert status["configured"] is True
-    assert status["base_url"] == "http://192.168.1.26:8001"
-    assert status["backend_url"] == "http://192.168.1.26:8000"
-    assert status["live_probe"]["reason"] == "deferred_fast_metadata"
+    assert status["configured"] is False
+    assert status["disabled_reason"] == LOCAL_VLM_RETIRED_REASON
+    assert status["base_url"] == ""
+    assert status["live_probe"]["checked"] is False
+    assert status["live_probe"]["reason"] == LOCAL_VLM_RETIRED_REASON
+    assert "192.168.1.26" not in str(status)
     assert "secret-token" not in str(status)
 
 
 @pytest.mark.asyncio
 async def test_direct_local_chat_route_error_blocks_legacy_callers():
-    assert await direct_local_chat_route_error() == "local_vlm_disabled_near_tee_only"
+    assert await direct_local_chat_route_error() == LOCAL_VLM_RETIRED_REASON
 
 
 @pytest.mark.asyncio
-async def test_direct_local_chat_route_error_allows_canonical_openrouter_path_without_vlm():
-    with patch("src.vlm_runtime.probe_effective_vlm_runtime", side_effect=AssertionError("must not probe VLM")):
-        assert await direct_local_chat_route_error(runtime_path="chat_agent") is None
+async def test_direct_local_chat_route_error_allows_canonical_path():
+    assert await direct_local_chat_route_error(runtime_path="chat_agent") is None
 
 
 @pytest.mark.asyncio
 async def test_direct_local_chat_route_error_keeps_unknown_route_fail_closed():
-    assert await direct_local_chat_route_error(runtime_path="legacy_unknown_route") == (
-        "local_vlm_disabled_near_tee_only"
-    )
+    assert await direct_local_chat_route_error(runtime_path="legacy_unknown_route") == LOCAL_VLM_RETIRED_REASON

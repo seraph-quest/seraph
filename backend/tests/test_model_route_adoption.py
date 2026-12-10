@@ -707,29 +707,3 @@ def test_canonical_screenshot_vlm_profile_passes_real_selector_with_exact_proofs
         )
         assert missing_health.allowed is False
         assert missing_health.rejections[0].reason_code == "proof_missing:health"
-
-
-@pytest.mark.asyncio
-async def test_screenshot_vlm_missing_principal_is_zero_transport(tmp_path):
-    from src.observer.screenshot_semantic_analysis import (
-        ScreenshotSemanticAnalysisError,
-        _analyze_with_local_vlm,
-    )
-
-    image_path = tmp_path / "screen.png"
-    image_path.write_bytes(b"bounded-test-image")
-    with pytest.raises(ScreenshotSemanticAnalysisError, match="local_vlm_disabled"):
-        await _analyze_with_local_vlm(image_path, {})
-
-
-@pytest.mark.asyncio
-async def test_screenshot_vlm_binds_exact_multipart_fields_and_file_digest(tmp_path):
-    from src.observer.screenshot_semantic_analysis import (
-        ScreenshotSemanticAnalysisError,
-        _analyze_with_local_vlm,
-    )
-
-    image_path = tmp_path / "screen.png"
-    image_path.write_bytes(b"exact-image-body")
-    with pytest.raises(ScreenshotSemanticAnalysisError, match="local_vlm_disabled"):
-        await _analyze_with_local_vlm(image_path, {})

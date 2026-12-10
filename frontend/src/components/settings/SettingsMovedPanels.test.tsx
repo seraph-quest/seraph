@@ -723,40 +723,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
             llm: "END_OF_DAY_REPORT_LLM_ENABLED",
           },
         },
-        local_runtime: {
-          gateway_configured: true,
-          llm_base_url_configured: true,
-          vlm_base_url_configured: true,
-          model: "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-          profiles: [
-            {
-              id: "screenshot_fast",
-              runtime_path: "screenshot_image_analysis",
-              priority: "background",
-              reasoning: "off",
-              max_tokens: 1400,
-              timeout_seconds: 120,
-            },
-            {
-              id: "chat_thinking",
-              runtime_path: "chat_agent",
-              priority: "interactive",
-              reasoning: "on",
-              max_tokens: 4096,
-              timeout_seconds: 120,
-            },
-          ],
-          profile_proof: {
-            status: "unsafe",
-            per_request_reasoning_control: "failed",
-            safe_for_single_backend_profile_routing: false,
-            receipt_count: 2,
-            last_receipt_at: "2026-07-01T15:38:40Z",
-            last_receipt_sha256: "b1254d311dd78e92c3b7681dca2885d224e03523add6f856ea34f6bf49832748",
-            notes: ["screenshot_fast emitted visible reasoning markers"],
-          },
-          proof_command: "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py",
-        },
         email: {
           enabled: false,
           preview_required: true,
@@ -778,10 +744,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     renderDiagnostics();
 
     expect(await screen.findByText("Seraph analysis")).toBeInTheDocument();
-    // The Diagnostics tab reads artifact storage through its own hook instance. Until that
-    // response lands it renders the placeholder local_runtime (same "Local Gemma runtime"
-    // title, empty model), so wait for the real model row instead of racing it (#1336).
-    expect(await screen.findByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
     // The plain first line (#1280 PR 3); the counters moved under Details.
     expect(await screen.findByTestId("screenshot-folder-status")).toHaveTextContent(/^On\. 15 images, \d+ waiting for analysis\.$/);
     expect(screen.getByTestId("screenshot-folder-details")).not.toHaveAttribute("open");
@@ -793,10 +755,8 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.getByText("Stored captures")).toBeInTheDocument();
     expect(screen.getByText("242 MiB of 10240 MiB cap · kept 90 days")).toBeInTheDocument();
     expect(screen.getByText("openrouter · openrouter/google/gemini-2.5-flash")).toBeInTheDocument();
-    expect(screen.getByText("Local Gemma runtime")).toBeInTheDocument();
-    expect(screen.getByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
-    expect(screen.getByText("single backend profile routing not safe")).toBeInTheDocument();
-    expect(screen.getByText("screenshot_fast emitted visible reasoning markers")).toBeInTheDocument();
+    // ADR-040: the env-driven local runtime card is gone.
+    expect(screen.queryByText("Local Gemma runtime")).not.toBeInTheDocument();
     expect(screen.getByText("12 / 15 · remaining 3")).toBeInTheDocument();
     expect(screen.getByText("9 analyzed · 3 queued")).toBeInTheDocument();
     expect(screen.getByText("12 observations · 2 backlog · 1 failed · 0 blocked")).toBeInTheDocument();
@@ -812,74 +772,12 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.queryByText(/1 captures/)).not.toBeInTheDocument();
     expect(screen.getAllByText("/api/observer/screen-artifacts (localhost only)")).toHaveLength(1);
     expect(screen.queryByText("SERAPH_PRESERVE_SCREEN_CAPTURES")).not.toBeInTheDocument();
-    expect(screen.getAllByText("ready")).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByText("ready")).toHaveLength(2));
     expect(screen.getByText("End-of-day reports")).toBeInTheDocument();
     expect(screen.getByText("llm")).toBeInTheDocument();
     expect(screen.getByText("Email delivery")).toBeInTheDocument();
     expect(screen.getByText("SMTP")).toBeInTheDocument();
     expect(screen.getAllByText("Missing")).toHaveLength(3);
-  });
-
-  it("does not mark VLM direct route healthy without chat readiness proof", async () => {
-    const artifactStorage = settingsFromScreenAnalysisFixture({
-      enabled: true,
-      provider: "local-vlm",
-      model: "gemma-4-26b",
-      preserve_captures: true,
-      archive_dir: "/tmp/seraph-dev-data/artifacts/screen-captures",
-      screenshot_folder: "/Users/test/Pictures/Screenshots",
-      capture_mode: "on_switch",
-      cadence_seconds: null,
-      daemon_connected: true,
-      artifact_count: 1,
-      last_artifact_at: null,
-    });
-    (artifactStorage as any).local_runtime = {
-      gateway_configured: true,
-      llm_base_url_configured: true,
-      vlm_base_url_configured: true,
-      model: "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-      profiles: [],
-      profile_proof: {
-        status: "safe",
-        per_request_reasoning_control: "passed",
-        safe_for_single_backend_profile_routing: true,
-        receipt_count: 1,
-        last_receipt_at: "2026-07-03T18:00:00Z",
-        last_receipt_sha256: "abc123",
-        notes: [],
-      },
-      proof_command: "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py",
-    };
-    (artifactStorage as any).local_runtime.vlm_runtime = {
-      mode: "gpu-server",
-      configured: true,
-      base_url: "http://192.168.1.26:8001",
-      backend_url: "http://192.168.1.26:8000/v1",
-      chat_api_base: "http://192.168.1.26:8001/v1",
-      chat_completion_endpoint: "http://192.168.1.26:8001/v1/chat/completions",
-      chat_health_endpoint: "http://192.168.1.26:8001/health/chat",
-      queue_status_endpoint: "http://192.168.1.26:8001/queue/status",
-      health_endpoint: "http://192.168.1.26:8001/health",
-      backend_health_endpoint: "http://192.168.1.26:8001/health/backend",
-      api_key_configured: true,
-      feeder_window: 2,
-      live_probe: {
-        checked: true,
-        reachable: true,
-        health: { checked: true, ok: true, status_code: 200, error: "" },
-        backend_health: { checked: true, ok: true, status_code: 200, error: "" },
-        queue_status: { checked: true, ok: true, status_code: 200, error: "" },
-      },
-    };
-    fetchMock.mockImplementation((input: RequestInfo | URL) => String(input).includes("/api/settings/artifact-storage")
-      ? Promise.resolve(mockResponse(artifactStorage)) : Promise.reject(new Error("offline")));
-
-    renderDiagnostics();
-
-    expect(await screen.findByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
-    expect(screen.getByText("direct route failing · chat:missing")).toBeInTheDocument();
-    expect(screen.queryByText("direct route ok")).not.toBeInTheDocument();
   });
 
   it("runs manual report preview and shows safe receipt metadata", async () => {

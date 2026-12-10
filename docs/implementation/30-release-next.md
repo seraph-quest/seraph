@@ -44,6 +44,13 @@ rest of its changes.
 - The **Native** card in Settings → Accounts is now called **Desktop**, and
   links and labels that pointed to "Settings → Accounts → Native" now say
   Desktop. Its controls are under the card's **Details**.
+- **The old local model settings are ignored** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+  `LOCAL_MODEL`, `LOCAL_LLM_API_KEY`, `LOCAL_LLM_API_BASE`, `LOCAL_RUNTIME_*`,
+  `SERAPH_VLM_*` and `LOCAL_VLM_*` no longer do anything. Seraph logs a notice
+  naming each one that is still set, and the production preflight lists them
+  without failing. To run models on a machine you control, choose **Your own
+  server** in Settings → Model. The local runtime card in Settings →
+  Diagnostics and the screenshot folder's VLM runtime rows are gone.
 
 ### Details
 

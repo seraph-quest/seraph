@@ -4078,9 +4078,11 @@ adapter/profile must report its actual proof and availability. Ordinary
 text, vision, and embedding inference is admitted through the governed
 OpenRouter profile. A missing key, empty upstream allow-list, missing cloud
 consent, or unverified capability blocks the request and is
-reported as configuration-required or degraded. Local model servers and the
-VLM wrapper are retained only for historical diagnostics; they are not active
-runtime prerequisites.
+reported as configuration-required or degraded. The env-driven local model
+path and the VLM wrapper are retired (ADR-040): their `LOCAL_*`,
+`SERAPH_VLM_*` and `LOCAL_VLM_*` variables are ignored, and startup logs a
+notice naming any that is still set. "Your own server" in Settings → Model is
+the only path to an operator-run model.
 
 The keyless implementation and health paths do not call OpenRouter or any local
 GPU/VLM service. Deterministic tests, intercepted transport tests, static
@@ -4208,7 +4210,7 @@ was removed and every control saves through the same endpoint as before:
 | Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder's closed **Details**) | Automation → Screenshot Folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
-| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs, local runtime | Diagnostics → Model routes | `model-routes` |
+| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs | Diagnostics → Model routes | `model-routes` |
 | NEAR TEE text, vision and embedding slot editors, catalog receipts, re-index | Diagnostics → NEAR slots | `near-slots` |
 | OpenRouter setup (retired) | Diagnostics → Retired OpenRouter | `openrouter` |
 | NEAR text (legacy) | Diagnostics → NEAR text (legacy) | `near-text` |
@@ -4894,8 +4896,8 @@ archive; if another program has the database in use so that this cannot finish,
 the backup is refused. Archives enforce both
 per-member and cumulative uncompressed payload bounds. Public lifecycle
 helpers require the production maintenance-fence context. No archive holds the
-memory vector index, the copies kept for rolling back an extension update, or
-the local runtime profile receipts; a restore leaves those directories empty.
+memory vector index or the copies kept for rolling back an extension update;
+a restore leaves those directories empty.
 Memories themselves are in the database: recall is lexical until you start a
 re-index (Diagnostics, NEAR slots). Any other stored derived file blocks promotion. A
 rollback brings the previous generation back with its index. Staged operator sessions and durable workflow
@@ -5022,8 +5024,9 @@ runtime receipt and may report inference `configuration_required` while the
 local core remains healthy. The preflight's inference receipt names NEAR TEE
 (ADR-035, #1398): the NEAR key and slot models are Settings, so it reports them
 as `settings_owned` and fails the static configuration only on an extra route
-(a fallback, a local model or VLM endpoint, or a loosened retired-OpenRouter
-pin). A live provider or host receipt requires a separate
+(a fallback or a loosened retired-OpenRouter pin). A leftover retired
+local-model variable (ADR-040) creates no route: it is listed by name under
+`ignored_retired_env` and never fails the check. A live provider or host receipt requires a separate
 operator-approved probe and is outside this offline launch check.
 
 The managed health command is a read-only, keyless release-gate collector. It
@@ -5350,7 +5353,7 @@ provider usefulness remains externally unverified.
 
 `/api/runtime/status` and `/api/settings/artifact-storage` are the active
 operator receipts. They expose the effective OpenRouter route, consent,
-allow-list, budget, admission state, and disabled local-runtime reason. A
+allow-list, budget and admission state. A
 configured key or model is not evidence that a live provider route is healthy.
 
 Cockpit reads do not queue behind another SQLite writer (#702). Every
@@ -7206,17 +7209,10 @@ operator controls. Their local deterministic and intercepted-transport checks
 do not require a provider key or network call; a live canary remains an
 operator-authorised optional check.
 
-The transport detail below documents the pre-#775 GPU topology for historical
-evidence and rollback diagnosis. It is not an active setup path:
-
-- `LOCAL_LLM_API_BASE=http://192.168.1.26:8000/v1` is the chosen direct GPU text
-  endpoint for Seraph text workloads;
-- `SERAPH_VLM_BASE_URL=http://192.168.1.26:8001` also exposes an optional
-  OpenAI-compatible text chat proxy under `/v1`;
-- that same wrapper performs screenshot vision through `/v1/analyze-file`.
-
-They share the model-fabric selection, trust, proof, and receipt vocabulary but
-remain separate transport adapters. `/api/settings/model-fabric` reports
+The pre-#775 GPU topology (a direct GPU text endpoint and a VLM wrapper,
+configured through `LOCAL_LLM_API_BASE` and `SERAPH_VLM_*`) is retired by
+ADR-040: those variables are ignored and create no route. The operator's own
+server, chosen per slot in Settings → Model, replaces it. `/api/settings/model-fabric` reports
 configured profiles and policies. The `model_fabric` field in
 `/api/runtime/status` reports
 selected and attempted routes, the last actual successful route, fallback,

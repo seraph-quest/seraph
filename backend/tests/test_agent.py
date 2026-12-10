@@ -65,7 +65,7 @@ class TestAgentFactory:
         assert model is not None
 
     @patch("src.agent.factory.LiteLLMModel")
-    def test_get_model_uses_openrouter_for_chat_runtime_path_when_local_profile_is_configured(self, mock_litellm_cls):
+    def test_get_model_uses_openrouter_for_chat_runtime_path(self, mock_litellm_cls):
         mock_litellm_cls.return_value = MagicMock()
 
         from config.settings import settings
@@ -73,10 +73,6 @@ class TestAgentFactory:
             patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
             patch.object(settings, "llm_api_key", "primary-key"),
             patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-            patch.object(settings, "local_model", "ollama/llama3.2"),
-            patch.object(settings, "local_llm_api_key", ""),
-            patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-            patch.object(settings, "local_runtime_paths", "chat_agent"),
         ):
             get_model()
 

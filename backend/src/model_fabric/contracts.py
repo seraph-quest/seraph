@@ -35,8 +35,6 @@ SUPPORTED_SECRET_REFS = frozenset(
         "OPENROUTER_API_KEY",
         "ANTHROPIC_API_KEY",
         "LLM_API_KEY",
-        "LOCAL_LLM_API_KEY",
-        "SERAPH_VLM_API_KEY",
         "NEAR_API_KEY",
         "OWN_SERVER_API_KEY",
     }
@@ -47,8 +45,6 @@ NEAR_TEE_PROVIDER_KIND = "near_tee"
 OWN_SERVER_PROVIDER_KIND = "own_server"
 NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
 PROVIDER_CREDENTIAL_REFS: dict[str, frozenset[str]] = {
-    "local": frozenset({"LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}),
-    "ollama": frozenset({"LOCAL_LLM_API_KEY"}),
     "openai": frozenset({"OPENAI_API_KEY"}),
     "openrouter": frozenset({"OPENROUTER_API_KEY"}),
     # ADR-035: the write-only vault key, captured per request by the caller;
@@ -56,9 +52,7 @@ PROVIDER_CREDENTIAL_REFS: dict[str, frozenset[str]] = {
     "near_tee": frozenset({"NEAR_API_KEY"}),
     # ADR-040: the optional write-only vault key, captured per request.
     "own_server": frozenset({"OWN_SERVER_API_KEY"}),
-    "openai_compatible": frozenset(
-        {"LLM_API_KEY", "LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}
-    ),
+    "openai_compatible": frozenset({"LLM_API_KEY"}),
 }
 
 
@@ -152,10 +146,6 @@ class ProviderProfile:
             "OPENROUTER_API_KEY": settings.openrouter_api_key,
             "ANTHROPIC_API_KEY": settings.anthropic_api_key,
             "LLM_API_KEY": settings.llm_api_key,
-            "LOCAL_LLM_API_KEY": settings.local_llm_api_key,
-            "SERAPH_VLM_API_KEY": (
-                settings.seraph_vlm_api_key or settings.local_vlm_api_key or settings.local_llm_api_key
-            ),
         }
         return str(configured.get(self.secret_env) or os.getenv(self.secret_env, "")) if self.secret_env else ""
 
@@ -328,8 +318,6 @@ def transport_model_for_provider(provider_kind: str, configured_model: str) -> s
     allowed_prefixes = {
         "openrouter": {"openrouter"},
         "openai": {"openai"},
-        "ollama": {"ollama"},
-        "local": {"ollama", "openai"},
     }.get(str(provider_kind), set())
     return remainder if separator and prefix in allowed_prefixes and remainder else model
 

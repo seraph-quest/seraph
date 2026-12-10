@@ -367,10 +367,6 @@ async def _llm_digest_content(payload: dict[str, Any]) -> str:
         max_tokens=800,
         timeout=settings.agent_briefing_timeout,
         runtime_path="screenshot_observation_digest",
-        # The active phase has one governed OpenRouter inference route.  The
-        # workload policy, rather than a legacy local-only flag, controls
-        # whether this cloud request may dispatch.
-        local_runtime_only=False,
         request_context=build_canonical_inference_context(
             "screenshot_observation_digest",
             payload=transport_messages,

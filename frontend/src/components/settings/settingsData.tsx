@@ -21,39 +21,6 @@ import {
  * same endpoints, fallbacks and save paths the old panel used.
  */
 
-export interface VlmRuntimeStatus {
-  mode: string;
-  active?: boolean;
-  disabled_reason?: string;
-  configured: boolean;
-  base_url: string;
-  backend_url: string;
-  chat_api_base: string;
-  chat_completion_endpoint: string;
-  chat_health_endpoint: string;
-  queue_status_endpoint: string;
-  health_endpoint: string;
-  backend_health_endpoint: string;
-  api_key_configured: boolean;
-  feeder_window: number;
-  live_probe?: {
-    checked: boolean;
-    reachable: boolean;
-    reason?: string;
-    health?: VlmProbeEndpoint;
-    backend_health?: VlmProbeEndpoint;
-    queue_status?: VlmProbeEndpoint;
-    chat_proxy?: VlmProbeEndpoint;
-  };
-}
-
-export interface VlmProbeEndpoint {
-  checked: boolean;
-  ok: boolean;
-  status_code: number | null;
-  error: string;
-}
-
 export interface CaptureStoreUsage {
   bytes: number | null;
   file_count: number | null;
@@ -100,7 +67,6 @@ export interface ArtifactStorageSettings {
       provider: string;
       model: string;
       base_url_configured: boolean;
-      runtime?: VlmRuntimeStatus;
       observation_count: number;
       analysis_status: Record<string, number>;
       analysis_backlog: number;
@@ -136,33 +102,6 @@ export interface ArtifactStorageSettings {
     inspection_endpoint: string;
     inspection_visibility: string;
     control_env: Record<string, string>;
-  };
-  local_runtime?: {
-    active?: boolean;
-    disabled_reason?: string;
-    gateway_configured: boolean;
-    llm_base_url_configured: boolean;
-    vlm_base_url_configured: boolean;
-    vlm_runtime?: VlmRuntimeStatus;
-    model: string;
-    profiles: Array<{
-      id: string;
-      runtime_path: string;
-      priority: string;
-      reasoning: string;
-      max_tokens: number;
-      timeout_seconds: number;
-    }>;
-    profile_proof: {
-      status: string;
-      per_request_reasoning_control: string;
-      safe_for_single_backend_profile_routing: boolean;
-      receipt_count: number;
-      last_receipt_at: string | null;
-      last_receipt_sha256: string | null;
-      notes: string[];
-    };
-    proof_command?: string;
   };
   reports: {
     enabled: boolean;
@@ -281,14 +220,6 @@ export function screenshotAnalysisTone(
   if (analysis.analysis_failures > 0 || (analysis.analysis_blocked ?? 0) > 0) return "warn";
   if (analysis.analysis_backlog > 0) return "normal";
   return analysis.observation_count > 0 ? "good" : "normal";
-}
-
-export function localRuntimeProofTone(
-  proof: NonNullable<ArtifactStorageSettings["local_runtime"]>["profile_proof"],
-): "normal" | "good" | "warn" {
-  if (proof.safe_for_single_backend_profile_routing) return "good";
-  if (proof.status === "missing") return "normal";
-  return "warn";
 }
 
 export function isArtifactStorageSettings(value: unknown): value is ArtifactStorageSettings {
@@ -441,23 +372,6 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
         auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
       },
     },
-    local_runtime: {
-      gateway_configured: false,
-      llm_base_url_configured: false,
-      vlm_base_url_configured: false,
-      model: "",
-      profiles: [],
-      profile_proof: {
-        status: "missing",
-        per_request_reasoning_control: "unverified",
-        safe_for_single_backend_profile_routing: false,
-        receipt_count: 0,
-        last_receipt_at: null,
-        last_receipt_sha256: null,
-        notes: [],
-      },
-      proof_command: "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py",
-    },
     reports: {
       enabled: false,
       hour: 21,
@@ -548,52 +462,6 @@ export function screenshotFolderDisplayPath(path: string | null): string {
   return path && path.trim() ? path : "not set";
 }
 
-export function vlmReachabilityLabel(runtime?: VlmRuntimeStatus): string {
-  if (runtime?.active === false) {
-    return "inactive · OpenRouter-only";
-  }
-  const probe = runtime?.live_probe;
-  if (!runtime?.configured) {
-    return "not configured";
-  }
-  if (!probe?.checked) {
-    return "not checked";
-  }
-  const requiredEndpoints = [
-    ["health", probe.health],
-    ["backend", probe.backend_health],
-    ["queue", probe.queue_status],
-    ["chat", probe.chat_proxy],
-  ] as const;
-  if (probe.reachable && requiredEndpoints.every(([, endpoint]) => endpoint?.ok)) {
-    return "direct route ok";
-  }
-  const failing = requiredEndpoints.filter(([, endpoint]) => !endpoint?.ok);
-  const reason = failing
-    .map(([label, endpoint]) => {
-      const probeEndpoint = endpoint as VlmProbeEndpoint | undefined;
-      return `${label}:${probeEndpoint?.error || probeEndpoint?.status_code || "missing"}`;
-    })
-    .join(" ");
-  return reason ? `direct route failing · ${reason}` : "direct route failing";
-}
-
-export function vlmReachabilityTone(runtime?: VlmRuntimeStatus): "normal" | "good" | "warn" {
-  if (runtime?.active === false) {
-    return "normal";
-  }
-  const probe = runtime?.live_probe;
-  if (!runtime?.configured || !probe?.checked) {
-    return "normal";
-  }
-  return probe.reachable &&
-    probe.health?.ok &&
-    probe.backend_health?.ok &&
-    probe.queue_status?.ok &&
-    probe.chat_proxy?.ok
-    ? "good"
-    : "warn";
-}
 export function modelFabricWorkloadLabel(runtime: ModelFabricRuntimeStatus | null, workload: string): string {
   const route = runtime?.runtime_paths[workload]
     ?? runtime?.workloads[workload === "chat_agent" ? "interactive" : workload === "screenshot_image_analysis" ? "vision" : workload];

@@ -61,7 +61,9 @@ def _legacy_provider_compatibility_mode(monkeypatch):
 def _profile(*, remote: bool = False, **changes) -> ProviderProfile:
     values = {
         "id": "remote" if remote else "local",
-        "provider_kind": "openai_compatible" if remote else "local",
+        # ADR-040: the "local" provider kind is retired; a loopback
+        # OpenAI-compatible endpoint stands in for the local endpoint class.
+        "provider_kind": "openai_compatible",
         "model": "model-v1",
         "api_base": "https://models.example/v1" if remote else "http://127.0.0.1:8000/v1",
         "capabilities": ("text",),
@@ -722,7 +724,7 @@ def test_provider_profile_payload_migrates_into_canonical_contract():
     profile = _profile_from_payload(
         "team-local",
         {
-            "provider_kind": "local",
+            "provider_kind": "openai_compatible",
             "model": "model-v1",
             "api_base": "http://127.0.0.1:8000/v1",
             "capabilities": ["text"],
@@ -1033,7 +1035,9 @@ def test_final_payload_binding_replaces_digest_and_records_control_provenance():
         ("openai", "OPENAI_API_KEY", None),
         ("openai", "OPENROUTER_API_KEY", "credential_ref_not_allowed"),
         ("openai_compatible", "OPENAI_API_KEY", "credential_ref_not_allowed"),
-        ("ollama", "LOCAL_LLM_API_KEY", None),
+        # ADR-040: the retired local credential refs bind to nothing.
+        ("openai_compatible", "LLM_API_KEY", None),
+        ("openai_compatible", "LOCAL_LLM_API_KEY", "credential_ref_not_allowed"),
     ],
 )
 def test_provider_scoped_credential_reference_contract(provider_kind, secret_env, expected):
@@ -1047,8 +1051,6 @@ def test_provider_scoped_credential_reference_contract(provider_kind, secret_env
     [
         ("openai", "https://evil.example/v1", "OPENAI_API_KEY", "credential_destination_mismatch"),
         ("openai_compatible", "https://evil.example/v1", "OPENAI_API_KEY", "credential_ref_not_allowed"),
-        ("local", "https://evil.example/v1", "LOCAL_LLM_API_KEY", "credential_destination_mismatch"),
-        ("openai_compatible", "https://evil.example/v1", "SERAPH_VLM_API_KEY", "credential_destination_mismatch"),
         ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", None),
         # ADR-035: historical credential binding is pinned behind the explicit
         # legacy fixture; by default the retired provider is denied first.
@@ -1056,8 +1058,6 @@ def test_provider_scoped_credential_reference_contract(provider_kind, secret_env
             marks=pytest.mark.openrouter_legacy),
         ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter_retired"),
         ("openai_compatible", "https://models.example/v1", "LLM_API_KEY", None),
-        ("local", "http://127.0.0.1:8000/v1", "LOCAL_LLM_API_KEY", None),
-        ("openai_compatible", "http://192.168.1.26:8001/v1", "SERAPH_VLM_API_KEY", None),
     ],
 )
 def test_credentials_are_bound_to_provider_and_destination(
@@ -1121,7 +1121,6 @@ async def test_legacy_openrouter_profile_with_openai_credential_is_zero_transpor
     [
         ("openrouter", "openrouter/anthropic/claude-sonnet-4", "anthropic/claude-sonnet-4"),
         ("openai", "openai/gpt-4.1-mini", "gpt-4.1-mini"),
-        ("ollama", "ollama/qwen2.5:7b", "qwen2.5:7b"),
         ("openai_compatible", "openai/foo", "openai/foo"),
     ],
 )

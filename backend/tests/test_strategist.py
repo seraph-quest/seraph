@@ -176,10 +176,6 @@ def test_create_strategist_agent_uses_openrouter_profile_runtime_path(mock_model
         patch.object(settings, "llm_api_key", "primary-key"),
         patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
         patch.object(settings, "openrouter_api_key", "openrouter-key"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(settings, "local_runtime_paths", "strategist_agent"),
     ):
         create_strategist_agent("context")
 

@@ -8028,8 +8028,10 @@ Settings, Home and the conversation dock draw their controls from one small
 kit in `frontend/src/components/ui/`, so each kind of control looks the same
 in all three. This is **Partial**: component tests cover every piece and its
 states, and a stylesheet test checks its colours; it was not checked in a live
-managed cockpit, and Inbox, Work, Goals, Library, Connections and Reports have
-not moved onto it yet.
+managed cockpit. Goals' priority list has moved onto it. In Goals, the
+priority editor (`GoalForm`), the goal loop panel, the programme panel
+(`GoalProgrammePanel`) and the section header's **New goal** button have not
+moved yet, nor have Inbox, Work, Library, Connections and Reports.
 
 | Piece | What it draws |
 | --- | --- |
@@ -8037,6 +8039,7 @@ not moved onto it yet.
 | `Field` with `Input`, `Select`, `Textarea` | A real `<label>` tied to its control, optional help text and error text. The control reads the help and error as its description and is marked invalid when there is an error. The label can be kept for screen readers only. |
 | `Pill`, `ToneDot` | A status word in a tinted pill, and the small coloured dot: good, info (working), warn (needs you), bad (blocked) or off. The word always carries the state; the dot is decorative. |
 | `Card` | A framed block with an optional heading and actions. |
+| `Checkbox` | A native checkbox in the cockpit accent with a visible focus ring, dimmed when disabled. It has no label of its own; the owner names it. |
 | `Fold` | A closed disclosure on `<details>`/`<summary>`, open or closed by its owner or by itself; content can mount on first open. |
 | `EmptyState` | A heading, what will appear, one action and an optional quiet line. |
 | `LoadState` | Loading, empty, error (with **Try again** when the owner can read again) and ready. It draws the state it is given and never waits on a timer. |
@@ -8065,6 +8068,28 @@ not moved onto it yet.
   buttons; the thread picker and the composer are kit fields (the composer
   keeps its "Enter to send · Shift+Enter for a new line" help as its
   description); the activity dots are kit tone dots.
+- **Goals (slice 9).** Each priority's status is a real checkbox named
+  "Done:" and the priority's title, checked when the priority is completed.
+  Ticking or clearing it sends the same status change as the old "[ ]" / "[x]"
+  toggle (active to completed and back, with the stored revision), and it is
+  disabled for recovered read-only priorities, as before. Paused and abandoned
+  priorities show that word beside an unticked box, and the word is the
+  checkbox's description for screen readers; ticking one completes it, as
+  before. The row actions are compact kit buttons with words: **Inspect**,
+  **Edit** and **Delete**, each named with the priority's title for screen
+  readers; **Delete** still asks for confirmation first. On phones (below the
+  `sm` width) they are always shown on their own line under the title, since a
+  touch screen cannot hover. From `sm` up they appear on hover or keyboard
+  focus, and a narrow row (deep in the tree) still drops them under the title
+  instead of squeezing it. In the priorities modal the list's **+** is now
+  **New goal**; the inline Goals section shows only its header's **New goal**.
+  Search, level and domain filters are kit fields with screen-reader labels.
+  Priority domains list only the domains that hold at least one priority; when
+  none does, one line says "No domain has a priority yet." instead of five
+  bars at 0%, and the completed count is hidden while there are no
+  priorities. The numbers are the dashboard's, unchanged. Goals and Settings
+  scope styles, including the Goals section's own field rule in
+  `CockpitShell.css`, no longer reach kit controls.
 - **Removed.** The unused `PixelBorder` component and its `.pixel-border`
   style.
 

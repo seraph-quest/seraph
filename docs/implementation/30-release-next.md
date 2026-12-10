@@ -182,6 +182,14 @@ rest of its changes.
   longer small uppercase outlines, status dots follow the light and dark
   themes, and the composer's help line is now its description for screen
   readers. Nothing a button does has changed.
+- **Goals no longer reads like a terminal** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  A priority's status is a real checkbox instead of "[ ]" / "[x]", and its
+  actions say **Inspect**, **Edit** and **Delete** instead of "?", "/" and
+  "x"; the priorities modal's **+** is **New goal**. On phones the actions are
+  always shown under the title. Priority domains show only the domains that
+  hold a priority, or one plain line when none does, instead of five bars at
+  0%. Ticking, editing and deleting work as before, and **Delete** still asks
+  first.
 
 ### Fixes
 
@@ -203,7 +211,7 @@ rest of its changes.
 
 - **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
   `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,
-  `Textarea`), `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with
+  `Textarea`), `Checkbox`, `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with
   unit tests for each. The Settings layout helpers keep their names and props.
   The unused `PixelBorder` component is deleted.
 

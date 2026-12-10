@@ -1662,9 +1662,10 @@ body {
 
 /* These scope sizes are for controls the kit does not draw yet. A kit control
    (components/ui, #1368 slice 5) keeps the kit's own size in every scope;
-   :where() adds no specificity, so the rules below match only non-kit controls. */
-.cockpit-settings-scope :is(input, select, textarea):where(:not(.ui-control)),
-.cockpit-goals-scope :is(input, select, textarea):where(:not(.ui-control)) {
+   :where() adds no specificity, so the rules below match only non-kit controls.
+   A kit checkbox (.ui-check) is skipped too, so it is never stretched to 38px. */
+.cockpit-settings-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)),
+.cockpit-goals-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)) {
   min-height: 38px;
 }
 
@@ -1840,7 +1841,7 @@ body {
     0 0 0 1px var(--cockpit-tone-shadow-outline);
 }
 
-.cockpit-tone-scope :is(input, select, textarea):where(:not(.ui-control)) {
+.cockpit-tone-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)) {
   color: var(--cockpit-text);
   background-color: var(--cockpit-tone-bg);
   border-radius: 0;
@@ -1850,7 +1851,7 @@ body {
   color: var(--cockpit-tone-muted-30);
 }
 
-.cockpit-tone-scope button {
+.cockpit-tone-scope button:where(:not(.ui-button)) {
   transition:
     color 120ms ease,
     border-color 120ms ease,

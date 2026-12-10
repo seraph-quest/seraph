@@ -592,8 +592,8 @@
   font-size: 13px;
 }
 
-.cockpit-goals-surface input,
-.cockpit-goals-surface select {
+/* Non-kit fields only (the loop and programme panels); kit controls keep the kit's size. */
+.cockpit-goals-surface :is(input, select):where(:not(.ui-control)):where(:not(.ui-check)) {
   min-height: 32px;
   padding: 4px 8px;
 }

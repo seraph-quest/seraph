@@ -4,5 +4,6 @@ export { Field, Input, Select, Textarea, type FieldProps, type InputProps, type 
 export { Pill, ToneDot, type PillProps, type Tone } from "./Pill";
 export { Card, type CardElement, type CardProps, type HeadingLevel } from "./Card";
 export { Fold, type FoldProps } from "./Fold";
+export { Checkbox, type CheckboxProps } from "./Checkbox";
 export { EmptyState, type EmptyStateProps } from "./EmptyState";
 export { LoadState, type LoadStateProps, type LoadStatus } from "./LoadState";

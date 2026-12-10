@@ -5942,12 +5942,13 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     // Rows tied to the old session (such as "open thread" for the new one) are already gone.
     restoreWorkflowRegionFocus();
     if (hasWorkflowRuns) setWorkflowRuns([]);
-    // The inspector follows the same rule: a workflow selected for another thread
-    // closes rather than showing as if it belonged to this one.
+    // The inspector follows the same rule: a workflow tied to other threads closes
+    // rather than showing as if it belonged to this one. It stays when this session is
+    // its thread or the session that ran it, and when it names no thread at all.
     setSelectedInspector((current) => {
       if (current?.kind !== "workflow") return current;
-      const owner = current.workflow.threadId ?? current.workflow.sessionId ?? null;
-      return owner && owner !== sessionId ? null : current;
+      const owners = [current.workflow.threadId, current.workflow.sessionId].filter(Boolean);
+      return owners.length > 0 && !owners.includes(sessionId) ? null : current;
     });
     if (workflowLoadRequested) void loadWorkflowRuns();
   }, [hasWorkflowRuns, loadWorkflowRuns, restoreWorkflowRegionFocus, sessionId, workflowLoadRequested]);

@@ -55,8 +55,6 @@ from tests.support.brokers import use_inference_broker
 from tests.support.clock import fake_clock, timers_pending  # noqa: F401
 from tests.support.sync import Signal, settle, within
 
-# ADR-035: pins calendar vertical negatives whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def _provider_event() -> dict[str, object]:

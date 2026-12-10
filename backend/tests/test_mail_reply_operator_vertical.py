@@ -27,8 +27,6 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.support.sync import within
 from tests.support.http_clients import async_client_with_transport, client_with_transport
 
-# ADR-035: pins the operator mail-reply vertical whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def encoded(value):

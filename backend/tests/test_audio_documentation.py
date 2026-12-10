@@ -19,8 +19,6 @@ from tests.support.http_clients import async_client_with_transport, no_caller_tr
 
 # ADR-035 retired OpenRouter by policy: audio documentation metadata reads are
 # refused (tests/test_openrouter_retirement.py). This module pins the historical
-# documentary mechanics behind the explicit legacy fixture.
-pytestmark = pytest.mark.openrouter_legacy
 
 @pytest.fixture
 async def documentary(async_db,tmp_path,monkeypatch):

@@ -29,8 +29,6 @@ from tests.support.brokers import use_inference_broker
 
 # ADR-035: these pin the historical OpenRouter broker, ledger, settlement and
 # witness mechanics that still settle retained liabilities; retired-route
-# denial is covered in test_openrouter_retirement.py.
-pytestmark = pytest.mark.openrouter_legacy
 
 
 # Database and lifecycle plumbing shared by many files (#1284): it lives in

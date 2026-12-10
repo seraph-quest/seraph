@@ -478,10 +478,6 @@ async def test_screen_analysis_refuses_openrouter_and_tells_daemon_no_cloud_prov
     assert "provider_blocked_reason" not in stored
 
 
-def test_legacy_fixture_is_explicit_opt_in(openrouter_legacy_reenabled):
-    assert retirement.openrouter_retired() is False
-
-
 # ── Critic follow-ups ────────────────────────────────────────────
 
 

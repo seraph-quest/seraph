@@ -18,8 +18,6 @@ from src.vault.repository import vault_repository
 # ADR-035 retired OpenRouter by policy; saving or activating it is refused
 # (tests/test_openrouter_retirement.py). This module pins the historical
 # setup, publication and accounting mechanics that retained configuration and
-# settlement still rely on, behind the explicit legacy fixture.
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.fixture

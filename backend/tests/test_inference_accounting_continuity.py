@@ -19,8 +19,6 @@ from src.workspace.production import ProductionWorkspace, read_lifecycle_receipt
 from tests.support.brokers import use_inference_broker
 from tests.support.db import install_database
 
-# ADR-035: pins historical OpenRouter ledger continuity and restore mechanics that still settle retained liabilities
-pytestmark = pytest.mark.openrouter_legacy
 
 
 CLI = Path(__file__).resolve().parents[1] / "workspace_cli.py"

@@ -17,7 +17,6 @@ from src.utils.clock import FakeClock, set_clock
 from tests.support.clock import install_clock
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: screenshot analysis loop over the intercepted historical OpenRouter vision route
 @pytest.mark.asyncio
 async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     async_db,

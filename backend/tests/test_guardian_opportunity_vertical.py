@@ -18,8 +18,6 @@ from src.guardian.opportunity_runtime import execute_assessment, admit_assessmen
 from src.workflows.job_runtime import durable_job_repository
 from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins the guardian opportunity vertical whose setup saves the historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 class OpportunityHttpBoundary(httpx.AsyncBaseTransport):

@@ -28,8 +28,6 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.support.brokers import use_inference_broker
 from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins the native research vertical whose setup saves the historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.fixture

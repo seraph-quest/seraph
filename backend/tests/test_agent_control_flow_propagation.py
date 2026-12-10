@@ -28,7 +28,7 @@ from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalTy
 from tests.support.http_clients import client_with_transport
 
 # ADR-035: drives the real agent loop over the scripted governed OpenRouter transport; retired chat denial is covered in test_openrouter_retirement.py
-pytestmark = [pytest.mark.openrouter_legacy, pytest.mark.usefixtures("db")]
+pytestmark = pytest.mark.usefixtures("db")
 
 PRINCIPAL = TrustPrincipal(principal_id="operator:test", principal_type=PrincipalType.OPERATOR,
                            grants=(AuthorityGrant.MODEL_INFERENCE,))

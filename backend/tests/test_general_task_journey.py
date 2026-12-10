@@ -18,8 +18,6 @@ from tests.test_document_build_native_capacity import build_admission_lifecycle
 from tests.support.brokers import use_inference_broker
 from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.mark.asyncio

@@ -21,8 +21,6 @@ from tests.support.sqlite_floor import shadow_functions_newer_than_floor
 from tests.test_audio_documentation import documentary, Bundle, Source, doc
 from tests.support.http_clients import async_client_with_transport, no_caller_transport, wrapped_client_class
 
-# ADR-035: pins documentary audio cleanup over the historical OpenRouter documentation route; retired metadata reads are covered in test_openrouter_retirement.py
-pytestmark = pytest.mark.openrouter_legacy
 
 
 async def settled(documentary, async_db):

@@ -24,8 +24,6 @@ from src.workflows import inference_ledger
 from src.workflows.inference_accounting import InferenceAccountingError, _continuity_lock
 from src.workflows.job_runtime import DurableJobRepository
 
-# ADR-035: the ledger fixtures drive the retained OpenRouter broker mechanics.
-pytestmark = pytest.mark.openrouter_legacy
 
 
 async def _research_vertical(*args, **kwargs):

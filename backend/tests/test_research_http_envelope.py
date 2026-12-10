@@ -16,8 +16,6 @@ from tests.support.clock import advance_until_done, fake_clock  # noqa: F401
 from tests.support.sync import within
 from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins the bounded research HTTP envelope over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 class ResponseStream(httpx.AsyncByteStream):

@@ -28,8 +28,6 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.support.accounting import accounting_db  # noqa: F401
 
 # The intercepted legacy OpenRouter broker path is the provider-free harness
-# for the shared lane and its request records (see test_inference_accounting).
-pytestmark = pytest.mark.openrouter_legacy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

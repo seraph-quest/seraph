@@ -19,8 +19,6 @@ from src.workflows.job_runtime import DurableJobRepository
 from src.workspace.production import ProductionWorkspace, read_lifecycle_receipt
 from tests.support.clock import use_fake_clock
 
-# ADR-035: pins historical OpenRouter broker, ledger and settlement mechanics that still settle retained liabilities
-pytestmark = pytest.mark.openrouter_legacy
 
 DENIAL = "provider_policy_revision_changed"
 

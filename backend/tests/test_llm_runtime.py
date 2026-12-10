@@ -783,7 +783,6 @@ def test_build_completion_kwargs_uses_runtime_model_override():
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: routing/fallback mechanics over historical OpenRouter targets
 def test_governed_completion_reauthorizes_fallback_after_primary_failure():
     primary_decision = MagicMock(allowed=True)
     fallback_decision = MagicMock(allowed=True)
@@ -851,7 +850,6 @@ def test_governed_completion_reauthorizes_fallback_after_primary_failure():
     )
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: routing/fallback mechanics over historical OpenRouter targets
 def test_governed_fallback_receipt_distinguishes_primary_preflight_rejection():
     primary_denied = MagicMock(
         allowed=False,
@@ -909,7 +907,6 @@ def test_governed_fallback_receipt_distinguishes_primary_preflight_rejection():
     )
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: routing/fallback mechanics over historical OpenRouter targets
 def test_governed_primary_success_finalizes_bound_receipt():
     decision = MagicMock(allowed=True)
     receipt_session = MagicMock()
@@ -1027,7 +1024,6 @@ def test_canonical_completion_builds_context_before_route_selection(canonical_op
     legacy_transport.assert_not_called()
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: routing/fallback mechanics over historical OpenRouter targets
 def test_governed_agent_primary_success_finalizes_bound_receipt():
     decision = MagicMock(allowed=True)
     receipt_session = MagicMock(workload="interactive")
@@ -1084,7 +1080,6 @@ def test_governed_agent_primary_success_finalizes_bound_receipt():
     )
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: routing/fallback mechanics over historical OpenRouter targets
 def test_governed_agent_fallback_preserves_tool_only_response():
     primary_decision = MagicMock(allowed=True)
     fallback_decision = MagicMock(allowed=True)

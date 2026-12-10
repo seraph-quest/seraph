@@ -312,7 +312,6 @@ async def test_foreign_sealed_evidence_cannot_rewrite_actual_near_settlement(act
     assert len(controls["calls"]) == 2
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: OpenRouter canary/contender legs of the shared NEAR/OpenRouter serial ledger
 @pytest.mark.asyncio
 async def test_actual_or_canaries_and_near_native_share_serial_priority_and_ledger(actual_billing_journey):
     client, factory, jobs, dispatcher, controls, _engine = actual_billing_journey
@@ -415,7 +414,6 @@ async def test_manual_charge_record_never_releases_physically_running_callback(a
         await asyncio.gather(worker, return_exceptions=True)
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: OpenRouter canary/contender legs of the shared NEAR/OpenRouter serial ledger
 @pytest.mark.asyncio
 async def test_two_ready_ordinary_or_contenders_and_near_choose_highest_priority(actual_billing_journey, monkeypatch):
     from config.settings import settings

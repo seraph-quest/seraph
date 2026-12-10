@@ -24,8 +24,6 @@ from src.model_fabric.audio_contracts import (
 from src.security.trust_contract import EgressClass
 from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins the historical OpenRouter v3 audio route, admission and settings mechanics; audio is not selectable under ADR-035
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def legacy():

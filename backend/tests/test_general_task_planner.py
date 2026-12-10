@@ -16,8 +16,6 @@ from src.work_board.repository import BoardError
 from tests.support.brokers import use_inference_broker
 from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def descriptor():

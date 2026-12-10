@@ -1056,10 +1056,7 @@ def test_provider_scoped_credential_reference_contract(provider_kind, secret_env
         ("openai", "https://evil.example/v1", "OPENAI_API_KEY", "credential_destination_mismatch"),
         ("openai_compatible", "https://evil.example/v1", "OPENAI_API_KEY", "credential_ref_not_allowed"),
         ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", None),
-        # ADR-035: historical credential binding is pinned behind the explicit
-        # legacy fixture; by default the retired provider is denied first.
-        pytest.param("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", None,
-            marks=pytest.mark.openrouter_legacy),
+        # ADR-035: the retired provider is denied first.
         ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter_retired"),
         ("openai_compatible", "https://models.example/v1", "LLM_API_KEY", None),
     ],
@@ -1091,7 +1088,7 @@ def test_credentials_are_bound_to_provider_and_destination(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [pytest.param(True, marks=pytest.mark.openrouter_legacy), False])
+@pytest.mark.parametrize("legacy", [False])
 async def test_legacy_openrouter_profile_with_openai_credential_is_zero_transport(monkeypatch, legacy):
     monkeypatch.setenv("OPENAI_API_KEY", "wrong-provider-secret")
     profile = _profile(

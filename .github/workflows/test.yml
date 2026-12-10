@@ -14,6 +14,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Which suites this change can affect (#1493). Pushes run everything, and so
+  # do pull requests into main: release gating never depends on this filter,
+  # and main's branch protection requires each backend-tests (N) check, which
+  # a matrix job skipped by `if:` never reports. Otherwise a pull request's changed files are
+  # its merge commit against the first parent (the base), listed without
+  # rename detection so a move shows both paths. No third-party action. If
+  # this job fails, its outputs are empty and every suite below runs (they
+  # test `!= 'false'`); backend-cross-read then stays skipped, since the full
+  # shards include its files.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.areas.outputs.backend }}
+      frontend: ${{ steps.areas.outputs.frontend }}
+      daemon: ${{ steps.areas.outputs.daemon }}
+      cross_read: ${{ steps.areas.outputs.cross_read }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: areas
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$BASE_REF" != main ]; then
+            git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed-paths"
+            python3 scripts/ci_changed_areas.py --null --summary-file "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/changed-paths" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_changed_areas.py --all --summary-file "$GITHUB_STEP_SUMMARY" >> "$GITHUB_OUTPUT"
+          fi
+
   docs-contract:
     runs-on: ubuntu-24.04
     steps:
@@ -36,6 +69,8 @@ jobs:
         working-directory: docs
 
   test-determinism:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +88,8 @@ jobs:
       quarantined_files: ${{ steps.quarantine.outputs.files }}
 
   backend-tests:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-24.04
     # Setup (each command bounded inside the environment action), the
     # 40-minute shard step and the 30-minute classification fit inside.
@@ -83,6 +120,8 @@ jobs:
         id: shard
         env:
           OPENROUTER_API_KEY: test-key
+          # Per-run reports for the cross-area-manifest job (#1493).
+          SERAPH_CROSS_AREA_REPORT_DIR: test-results/junit/cross-area
         timeout-minutes: 40
         run: uv run python scripts/run_backend_test_shard.py --shard-count 16 --shard-index ${{ matrix.shard }} --file-timeout-seconds 900 --exclude-cancelled-eval-harness --keep-going --quarantine exclude --junit-dir test-results/junit
 
@@ -109,12 +148,38 @@ jobs:
           if [ "$SETUP_OUTCOME" != success ]; then bash ../.github/actions/backend-test-env/report_setup_failure.sh; fi
           uv run python scripts/determinism_lanes.py classify --junit-dir test-results/junit --expect-failure --max-nodes 3 --run-timeout-seconds 450 --deadline-minutes 25
 
+  # The other half of keeping backend/tests/cross_area_reads.txt exact
+  # (#1493): a listed file that no longer reads frontend/ or docs/ can only be
+  # told over the whole suite, so this reads every shard's per-run reports
+  # after all 16 passed. Each shard alone only fails a test that reads them
+  # without being listed.
+  cross-area-manifest:
+    needs: backend-tests
+    if: ${{ !cancelled() && needs.backend-tests.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backend-junit-shard-*
+          path: backend/test-results/all-shards
+      - run: python -m pip install pytest==9.0.3
+      - run: python scripts/check_cross_area_manifest.py --report-dir test-results/all-shards
+
   # Changed-test stress (#1220): the backend test files this pull request adds
   # or modifies run 20 times under 2x-core CPU contention, each run in a new
   # printed random order. All 20 must pass; failures are classified, never
   # retried. Intercepted transport only: no inference call, not an eval.
   stress-changed-tests:
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-24.04
     # Setup (~15 min) + the lane's own 95-minute hard deadline (runs stop at
     # 75 and classification uses the rest), with margin.
@@ -153,7 +218,7 @@ jobs:
   # test is still intermittent.
   quarantine-lane:
     needs: test-determinism
-    if: needs.test-determinism.outputs.quarantined_files != ''
+    if: ${{ !cancelled() && needs.test-determinism.result == 'success' && needs.test-determinism.outputs.quarantined_files != '' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -197,6 +262,8 @@ jobs:
     # AppArmor profile (starts, typed block) and Docker's defaults (typed block).
     # 24.04 has AppArmor 4 (userns mediation); 22.04 has AppArmor 3, where
     # deploy/apparmor/load.sh drops the userns rule.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -222,7 +289,60 @@ jobs:
         timeout-minutes: 50
         run: python3 scripts/check_container_process_sandbox.py --require-docker
 
+  # Backend test files that read frontend/ or docs/ (#1493), listed in
+  # backend/tests/cross_area_reads.txt, which tests/support/cross_area_reads.py
+  # keeps exact in every backend run. Runs instead of the 16 shards when a pull
+  # request changes only frontend/ and docs/.
+  backend-cross-read:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.cross_read == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # as the shards: the same files must see the same history
+
+      - name: Prepare the backend test environment
+        id: env
+        uses: ./.github/actions/backend-test-env
+
+      - name: Run backend tests that read frontend/ or docs/
+        id: shard
+        env:
+          OPENROUTER_API_KEY: test-key
+        # About 20 minutes of tests on a median runner; room for one twice as slow.
+        timeout-minutes: 60
+        run: |
+          mapfile -t files < <(uv run python -c 'from tests.support.cross_area_reads import load_manifest; print(*load_manifest(), sep="\n")')
+          test "${#files[@]}" -gt 0
+          uv run python scripts/run_backend_test_shard.py --files "${files[@]}" --file-timeout-seconds 900 --exclude-cancelled-eval-harness --keep-going --quarantine exclude --junit-dir test-results/junit
+
+      - name: Upload JUnit report
+        if: ${{ !cancelled() && steps.shard.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-junit-cross-read
+          path: backend/test-results/junit/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Classify failures (job stays red)
+        if: failure()
+        env:
+          OPENROUTER_API_KEY: test-key
+          SETUP_OUTCOME: ${{ steps.env.outcome }}
+        timeout-minutes: 30
+        run: |
+          if [ "$SETUP_OUTCOME" != success ]; then bash ../.github/actions/backend-test-env/report_setup_failure.sh; fi
+          uv run python scripts/determinism_lanes.py classify --junit-dir test-results/junit --expect-failure --max-nodes 3 --run-timeout-seconds 450 --deadline-minutes 25
+
   frontend-tests:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.frontend != 'false' }}
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -246,6 +366,8 @@ jobs:
   # Every desktop-capture boundary is patched in these tests, so they run on
   # Linux without the macOS-only PyObjC packages. The daemon is never started.
   daemon-tests:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.daemon != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:

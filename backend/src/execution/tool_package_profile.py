@@ -15,19 +15,19 @@ JOB_KIND = "local_json_format"
 BWRAP_SHA256 = "c0dc10821e9dcc031535bac21100880c11cc50aceb32a877e6482fbeade80036"
 BWRAP_SOURCE = "2a76602a8c71f36c1527cf9fc3417d9149822e0c"
 EMBEDDING_SHA256 = "81d81b4406a6e68cf87df42a872ce74586de649ea8187600b6abad0d4d3b106a"
-EMBEDDING_SOURCE_SHA256 = "79d92a7f7888116c0e3bc6ad1358419877b82e59127ed0d35091bc75c8d65d69"
+EMBEDDING_SOURCE_SHA256 = "38fe653ec7aa70cf8d69fb9e323ade2a8a0a5f094edba8fb35e352f22efe7ac3"
 MAX_INPUT = 32768
 MAX_OUTPUT = 65536
 MAX_STREAM = 8192
 MAX_SECONDS = 10
 STDLIB_FILES = (
     "_collections_abc.py", "abc.py", "codecs.py", "collections/__init__.py",
-    "copyreg.py", "ctypes/__init__.py", "ctypes/_endian.py", "encodings/__init__.py",
+    "copyreg.py", "encodings/__init__.py",
     "encodings/aliases.py", "encodings/utf_8.py", "enum.py", "functools.py",
     "genericpath.py", "importlib/_bootstrap_external.py", "io.py", "json/__init__.py",
     "json/decoder.py", "json/encoder.py", "json/scanner.py", "keyword.py", "operator.py",
     "os.py", "posixpath.py", "re/__init__.py", "re/_casefix.py", "re/_compiler.py",
-    "re/_constants.py", "re/_parser.py", "reprlib.py", "stat.py", "struct.py",
+    "re/_constants.py", "re/_parser.py", "reprlib.py", "stat.py",
     "types.py", "zipimport.py",
 )
 SYSTEM_LIBRARIES = ("libpthread.so.0", "libdl.so.2", "libutil.so.1", "libm.so.6",

@@ -11,6 +11,11 @@ from src.approval.runtime import get_current_session_id, get_current_trust_princ
 from src.audit.repository import audit_repository
 from src.auth.service import test_bypass_operator as _test_bypass_operator
 from src.security.trust_contract import PrincipalType
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# The endpoint validator resolves DNS through the site policy; fixture_dns
+# answers with a public address so no result depends on the runner (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 
 def _mcp_request(operator) -> Request:

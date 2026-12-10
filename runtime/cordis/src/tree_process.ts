@@ -28,7 +28,7 @@ const O_CLOEXEC = 0o2000000;
  * descriptor the supervisor itself inherited (from the operator's shell) stays open in the tree too. */
 export function closeInherited(): void {
   if (process.platform !== 'linux') return;
-  for (const name of readdirSync('/proc/self/fd')) {
+  for (const name of readdirSync('/proc/self/fdinfo')) {
     const fd = Number(name);
     if (KEPT.has(fd)) continue;
     let info: string;

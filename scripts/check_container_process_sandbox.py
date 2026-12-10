@@ -263,7 +263,11 @@ def _without_apparmor_profile(check: Check) -> None:
         check.receipt["start_without_profile"] = {"run": started.returncode, "health": healthy.stdout.strip()}
         check.require("starts_without_profile", started.returncode == 0 and healthy.stdout.strip() == "200")
         if healthy.stdout.strip() != "200":
-            logs = check.run(["docker", "logs", "--tail", "60", name])
+            logs = check.run(["docker", "logs", name])
+            # The start of each stream (where a child that never started, such as the plugin tree, says why) and
+            # the end.
+            check.receipt["start_without_profile"]["logs_start"] = {"stdout": logs.stdout[:2000],
+                                                                    "stderr": logs.stderr[:4000]}
             check.receipt["start_without_profile"]["logs"] = (logs.stdout + logs.stderr)[-6000:]
         probe = _decode(check.run(["docker", "exec", name, "/app/.venv/bin/python", "-c", PROBE]))
         check.receipt["start_without_profile"]["probe"] = probe

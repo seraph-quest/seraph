@@ -17,8 +17,9 @@ import sys
 import pytest
 
 from tests.support.processes import spawned  # noqa: F401 - fixture
+from tests.support.sync import wait_until_blocking
 
-from src.runtime_plugins.bridge import (PROVIDER_HANDSHAKE_DEFERRED, CordisHost, HostBlocked,
+from src.runtime_plugins.bridge import (PLUGIN_TREE_NOT_STARTED, PROVIDER_HANDSHAKE_DEFERRED, CordisHost, HostBlocked,
                                         ProviderHandshakeDeferred)
 from src.runtime_plugins.composition import CHILD_ENV, PACKAGE_ROOT, CompositionBlocked, reviewed_composition
 from src.runtime_plugins.tree_channel import InheritedChannel, tree_descriptors_valid
@@ -45,7 +46,8 @@ _PRINTS = ("import { writeSync } from 'node:fs';\n"
            "Composition.prototype.start = async function () { print(); return start.call(this); };\n"
            "Composition.prototype.dispose = async function () { print(); return dispose.call(this); };\n")
 _COMPOSITION_URL = Path(os.path.realpath(PACKAGE_ROOT / "dist/src/composition.js")).as_uri()
-# A plugin that tries to start a process and a thread while the plugins start. The permission model refuses both,
+# A plugin that tries to start a process and a thread, and to replace its own process (`process.execve`, where Node
+# has it), while the plugins start. The permission model refuses both,
 # so the channel (descriptors 3 and 4, which Node cannot mark close-on-exec) can never be handed on; anything else
 # blocks the boot, which the test would see.
 _SPAWNS = ("import { spawn } from 'node:child_process';\n"
@@ -58,7 +60,8 @@ _SPAWNS = ("import { spawn } from 'node:child_process';\n"
            "const start = Composition.prototype.start;\n"
            "Composition.prototype.start = async function () {\n"
            "  if (!refused(() => spawn('/bin/sh', ['-c', 'exit 0'], { stdio: 'inherit' }))\n"
-           "      || !refused(() => new Worker('process.exit(0)', { eval: true })))\n"
+           "      || !refused(() => new Worker('process.exit(0)', { eval: true }))\n"
+           "      || (typeof process.execve === 'function' && !refused(() => process.execve('/bin/sh', ['sh'], {}))))\n"
            "    this.context.logger('plugin').error('a process or thread was started');\n"
            "  return start.call(this);\n"
            "};\n")
@@ -90,15 +93,16 @@ class Tree:
         major, minor = (int(part) for part in reviewed_composition(node_path=node).node_version[1:].split(".")[:2])
         readable = [os.path.realpath(PACKAGE_ROOT)]
         if sys.platform == "linux":
-            readable += ["/proc/self/fd", "/proc/self/fdinfo"]
+            readable.append("/proc/self/fdinfo")
         if preamble:
             assert directory is not None
             module = directory / "preamble.mjs"
             module.write_text(preamble)
             imports = ["--import", module.as_uri()]
             readable.append(os.path.realpath(directory))
-        flags = ["--permission" if major > 22 or minor >= 13 else "--experimental-permission",
-                 *(f"--allow-fs-read={path}{suffix}" for path in readable for suffix in ("", "/*"))]
+        flags = (["--permission"] if major > 22 or minor >= 13
+                 else ["--experimental-permission", "--disable-warning=ExperimentalWarning"])
+        flags += [f"--allow-fs-read={path}" for path in readable]
         program = os.path.realpath(PACKAGE_ROOT / "dist/src/tree_process.js")
         try:
             self.process = spawned.popen(
@@ -265,6 +269,26 @@ async def test_a_plugin_can_start_no_process_and_no_thread(spawned, tmp_path):  
         await _stop(host)
 
 
+async def test_a_tree_that_never_answers_a_hello_did_not_start_and_keeps_the_worker(spawned, tmp_path):  # noqa: F811
+    """A tree that ends before it ever answered a hello (here a plugin module that throws as it loads) did not
+    start. Like a plugin that does not start, it blocks Cordis (plugin_tree_not_started) and the worker is never
+    told to stop, so management, settings and repair keep serving instead of restarting in a loop."""
+    tree = Tree(_node(), spawned, "throw new Error('plugin failed to load');\n", directory=tmp_path)
+    host = CordisHost(node_path=_node(), channel=tree.channel())
+    lost = []
+    host.on_session_lost = lost.append
+    try:
+        assert not await host.start()
+        if host._cleanup_task is not None:
+            await host._cleanup_task
+        assert (host.state, host.reason) == ("blocked", PLUGIN_TREE_NOT_STARTED)
+        assert lost == [] and tree.process.wait(timeout=60) == 1  # a hang guard, never the synchronisation
+        assert not await host.start()
+        assert (host.state, host.reason) == ("blocked", PLUGIN_TREE_NOT_STARTED) and lost == []
+    finally:
+        await _stop(host)
+
+
 async def test_a_fenced_session_stops_the_worker_even_when_its_cleanup_is_clean(tree):
     """Review of #1211 PR B: a session fenced while the tree lives (a status call past its deadline) must not
     leave a running worker whose Cordis-owned interfaces stay blocked; the worker is told to stop."""
@@ -405,7 +429,7 @@ def test_the_supervisor_starts_the_tree_and_the_worker_starts_none():
     assert "serveTree(input, output, undefined, false, fenced)" in tree and "process.exit(TREE_FENCED)" in tree
     assert "fromWorker: 3, toWorker: 4" in tree
     # Under the permission model: no process, no thread, no addon, no write; it reads its own package only.
-    assert "spawn(process.execPath, treeArgv(program)" in host and "'--permission'" in host
+    assert "spawn(process.execPath, treeArgv(program)" in host and "['--permission']" in host
     # The tree's fenced exit is mirrored in the supervisor, which cannot import it without loading the plugins.
     assert "export const TREE_FENCED = 2;" in tree and "const TREE_FENCED = 2;" in host
     assert "TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 })" in host
@@ -423,9 +447,17 @@ _SUPERVISE = ("import { WorkerHost } from %r;\n"
               "process.on('SIGTERM', () => host.stop());\n"
               "const outcome = await host.run();\n"
               "process.exit(outcome.code);\n")
-# The worker answers its hello and its shutdown (then exits 0), exits 3 on SIGTERM and 71 on parent loss.
-_WORKER = ("import json, os, signal, struct, sys\n"
+# The worker answers its hello and its shutdown (then exits 0), exits 3 on SIGTERM and 71 on parent loss. With
+# `{session}` it has a session on the tree, so the end of its channel (descriptor 4) is a lost session: it stops,
+# 77. Without, it is a worker whose tree never started: it keeps serving.
+_WORKER = ("import json, os, signal, struct, sys, threading\n"
            "signal.signal(signal.SIGTERM, lambda *_: os._exit(3))\n"
+           "def lost():\n"
+           "    while os.read(4, 4096):\n"
+           "        pass\n"
+           "    os._exit(77)\n"
+           "if {session}:\n"
+           "    threading.Thread(target=lost, daemon=True).start()\n"
            "def read():\n"
            "    header = sys.stdin.buffer.read(4)\n"
            "    if len(header) < 4:\n"
@@ -440,13 +472,12 @@ _WORKER = ("import json, os, signal, struct, sys\n"
            "answer(read(), {'state': 'ready', 'workspace_lock': 'held', 'mandatory_ready': True, 'pid': os.getpid()})\n"
            "answer(read(), {'state': 'stopped', 'workspace_lock': 'released'})\n"
            "os._exit(0)\n")
-# A plugin that never yields, once it has said so (with its pid) on stderr: a JS busy loop, or a blocking read of a
-# FIFO that it holds open itself, so no end of input ever comes (`{fifo}` is the test's FIFO).
+# A plugin that never yields, once it has said so (with its pid) on stderr: a JS busy loop, or a native call that
+# never returns: opening, for reading, a FIFO that nobody opens for writing (`{fifo}` is the test's FIFO).
 _SAYS_SO = "process.stderr.write(JSON.stringify({ tree: process.pid }) + '\\n');\n"
 _BLOCKING_PLUGINS = {
     "busy_loop": _SAYS_SO + "for (;;) {}\n",
-    "native_call": ("import { openSync, readSync } from 'node:fs';\n"
-                    "const fd = openSync({fifo!r}, 'r+');\n" + _SAYS_SO + "readSync(fd, Buffer.alloc(1));\n"),
+    "native_call": "import { openSync } from 'node:fs';\n" + _SAYS_SO + "openSync({fifo!r}, 'r');\n",
 }
 
 
@@ -458,13 +489,13 @@ def _line(stream, what: str) -> dict:
     return json.loads(stream.readline())
 
 
-def _supervise(spawned, tmp_path, plugin: str) -> tuple[subprocess.Popen, int, int]:  # noqa: F811
+def _supervise(spawned, tmp_path, plugin: str, *, session: bool = True) -> tuple[subprocess.Popen, int, int]:  # noqa: F811
     """Start the stand-in supervisor; return it, its worker's pid and its tree's pid once both are running."""
     import json
 
     root = tmp_path / "backend"
     (root / "src" / "runtime_plugins").mkdir(parents=True)
-    (root / "src" / "runtime_plugins" / "worker.py").write_text(_WORKER)
+    (root / "src" / "runtime_plugins" / "worker.py").write_text(_WORKER.replace("{session}", str(session)))
     # Laid out as the package is: the permission model lets the tree read only `<package>` (two levels above it).
     package = tmp_path / "package"
     (package / "dist" / "src").mkdir(parents=True)
@@ -516,14 +547,25 @@ def test_a_stopped_supervisor_stops_in_order_and_leaves_no_tree(spawned, tmp_pat
 
 
 def test_a_plugin_that_crashes_the_tree_stops_the_worker_in_order(spawned, tmp_path):  # noqa: F811
-    """A plugin that throws outside any call ends the tree's process: the worker is told by parent loss, stops in
-    order, and the supervisor then ends with plugin_tree_crashed (76)."""
+    """A plugin that throws outside any call ends the tree's process: the worker sees its session's channel end
+    and stops in order (77), and the supervisor then ends with why the tree ended: plugin_tree_crashed (76)."""
     supervisor, worker, tree = _supervise(spawned, tmp_path, (
         "setInterval(() => {}, 1 << 30);  // keeps it running\n"
         "process.on('SIGUSR2', () => { throw new Error('plugin crashed'); });\n" + _SAYS_SO))
     os.kill(tree, signal.SIGUSR2)
     assert supervisor.wait(timeout=60) == 76  # a hang guard, never the synchronisation
     assert _gone(tree) and _gone(worker)
+
+
+def test_a_tree_that_does_not_start_leaves_the_worker_serving(spawned, tmp_path):  # noqa: F811
+    """A tree that ends before it ever answered a hello did not start: the supervisor does not stop the worker,
+    which keeps Cordis blocked and serves management, settings and repair (here: it simply keeps running). No
+    restart loop; an ordinary stop still ends both."""
+    supervisor, worker, tree = _supervise(spawned, tmp_path, _SAYS_SO + "process.exit(1);\n", session=False)
+    wait_until_blocking(lambda: _gone(tree), what="the tree that did not start to be reaped")
+    assert supervisor.poll() is None and not _gone(worker)
+    supervisor.send_signal(signal.SIGTERM)
+    assert supervisor.wait(timeout=60) == 0  # a hang guard, never the synchronisation
 
 
 def test_a_serving_worker_without_the_tree_channel_is_refused(tmp_path):

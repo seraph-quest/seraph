@@ -1795,7 +1795,9 @@ A boot that ends blocked is different: its session ended in order (a required pl
 did not start, or a provider report or activation failed), or it never opened one (the
 Node or package check failed), so the worker keeps serving rather than restarting in a
 loop. A required plugin that does not start answers the hello with `blocked`; Cordis
-reports `required_plugin_start_failed`. Management,
+reports `required_plugin_start_failed`. A tree that ends before it ever answered a hello
+(a plugin that fails to load, or a tree the supervisor could not start) did not start
+either: Cordis reports `plugin_tree_not_started`. Management,
 settings and the repair routes stay up. An interface already cut over to Cordis
 answers `cordis_boot_proof_missing` until a start proves the tree again, or until the
 operator rolls it back with `POST /api/runtime/composition/domains/{domain}/owner`
@@ -1980,8 +1982,8 @@ tree exits at once, so the worker sees its channel end without waiting for any c
 supervisor keeps no copy, so either side's exit is the other's end of input. The tree is
 launched closed: the supervisor's own Node, one fixed program, no shell, the environment
 `LANG` and `TZ`, `/` as its directory, and only stdio and the channel. It runs under Node's
-permission model (`--permission`): it may read only its own package (and, on Linux, its own
-descriptor table) and may start no process or thread, load no addon and write no file. So no
+permission model (`--permission`; `--experimental-permission` before Node 22.13): it may
+read only its own package (and, on Linux, `/proc/self/fdinfo`) and may start no process or thread, load no addon and write no file. So no
 plugin can hand the channel on, although Node cannot mark descriptors 3 and 4
 close-on-exec. On Linux the tree closes any other descriptor it inherited (such as the start
 lock of `host run`) before a plugin loads; Node cannot read descriptor flags on macOS, so
@@ -2027,8 +2029,9 @@ whole process tree and that group.
 | The worker exits or is killed | the rest of its process group and the plugin tree's group are killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
 | The supervisor is killed outright | the worker notices, shuts down in order and releases the lease last; the plugin tree then sees its channel end and exits (a plugin blocking it is left to Compose or systemd, which kill the whole container or cgroup). A start before that is refused (73) |
-| The plugin tree fences its channel (a protocol error or a failed cleanup) | the tree closes its channel at once and exits. The worker sees that and exits 77, or the supervisor tells it by parent loss first; either way the worker shuts down in order and the supervisor exits 76 (`plugin_tree_lost`) |
-| The plugin tree crashes (a plugin throws outside any call, or the tree is killed) | the supervisor tells the worker by parent loss; it shuts down in order and the supervisor exits 76 (`plugin_tree_crashed`). A tree that exits cleanly ends only its channel, so the worker exits 77 and the supervisor 76 (`plugin_tree_lost`) |
+| The plugin tree does not start (it ends before it ever answered a hello) | nothing restarts: the worker keeps serving with Cordis blocked (`plugin_tree_not_started`), as for a required plugin that does not start |
+| The plugin tree fences its channel (a protocol error or a failed cleanup) | the tree exits at once. The worker sees its channel end, shuts down in order and exits 77; the supervisor exits 76 (`plugin_tree_lost`) |
+| The plugin tree crashes after it served (a plugin throws outside any call, or the tree is killed) | the worker sees its channel end, shuts down in order and exits 77; the supervisor exits 76 (`plugin_tree_crashed`). A tree that exits cleanly ends only its channel: 76 (`plugin_tree_lost`) |
 | The worker loses or fences its Cordis session (the channel ends, a frame is wrong, a call runs past its deadline), or has to close the channel because a session's shutdown could not be confirmed, admitted or not | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor exits 76; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its session lost; a boot that ends blocked is not a lost session (see Proof-gated cutover) |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
@@ -2046,10 +2049,12 @@ own. A plugin that blocks (a busy loop, or a native call that never returns) hol
 the tree: its calls pass their deadlines, the worker's session fences and the worker stops
 (exit 77). Whenever the worker exits, for any reason, the supervisor kills the tree's
 group, reaps it and exits with the worker's code. On SIGTERM or SIGINT the supervisor
-stops the worker in order first, so the same holds. A tree that crashes or is killed
-while the worker serves is `plugin_tree_crashed` (exit 76): the worker is told by parent
-loss and stops in order. One that fenced its channel, or ended it cleanly, is
-`plugin_tree_lost` (76): the worker sees its session end and stops in order (77). Only a
+stops the worker in order first, so the same holds. The supervisor never stops the
+worker because the tree ended: the worker judges from its channel. A tree that had served
+and crashes or is killed is `plugin_tree_crashed` (exit 76), one that fenced its channel or
+ended it cleanly is `plugin_tree_lost` (76); either way the worker sees its session end and
+stops in order (77). A tree that never answered a hello did not start: the worker keeps
+serving with Cordis blocked (`plugin_tree_not_started`). Only a
 supervisor killed outright (SIGKILL) cannot clean up; the worker then sees parent loss,
 and the tree sees the end of its channel and exits, unless a plugin is blocking it.
 Compose and systemd kill the whole container or cgroup in that case.

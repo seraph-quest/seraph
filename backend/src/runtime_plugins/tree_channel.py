@@ -73,9 +73,13 @@ class _SessionWriter:
         self._channel, self._session = channel, session
 
     def write(self, data: bytes) -> None:
-        if self._session.returncode is not None or self._channel.writer is None:
+        writer = self._channel.writer
+        if self._session.returncode is not None or writer is None or writer.is_closing():
             raise BrokenPipeError("the session ended")
-        self._channel.writer.write(data)
+        try:
+            writer.write(data)
+        except RuntimeError as exc:  # uvloop: the transport closed under us (the tree ended)
+            raise BrokenPipeError("the channel closed") from exc
 
     async def drain(self) -> None:
         if self._channel.writer is None:

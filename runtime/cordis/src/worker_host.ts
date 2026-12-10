@@ -25,8 +25,6 @@ export const WORKER_BOOTSTRAP = "import runpy,sys\nsys.path.insert(0,sys.argv[1]
 export const LAUNCH_FD = 3;
 /** The plugin tree's channel, as the worker sees it: it reads frames on the first and writes them on the second. */
 export const TREE_FDS = Object.freeze({ toWorker: 4, fromWorker: 5 });
-/** worker_entry.EXIT_CODES.parent_lost: how a worker that was abandoned stops. */
-const PARENT_LOST = 71;
 /** worker_entry.EXIT_CODES.plugin_tree_lost: the worker saw its session on the tree channel lost or fenced. */
 const WORKER_TREE_LOST = 77;
 /** Exits of the managed entry itself; every other code is the worker's own (worker_entry.EXIT_CODES). */
@@ -54,16 +52,17 @@ const TREE_FENCED = 2;
 const TREE_ENV = ['LANG', 'TZ'];
 /** Node's permission model, named `--experimental-permission` before Node 22.13 (the package allows 22.12). */
 const [NODE_MAJOR = 0, NODE_MINOR = 0] = process.versions.node.split('.').map(Number);
-const PERMISSION = NODE_MAJOR > 22 || NODE_MINOR >= 13 ? '--permission' : '--experimental-permission';
+const PERMISSION = NODE_MAJOR > 22 || NODE_MINOR >= 13 ? ['--permission']
+  : ['--experimental-permission', '--disable-warning=ExperimentalWarning'];
 
 /** The tree's argv: its program under Node's permission model. It may start no process and no thread (so a plugin
  * can never hand the channel on), load no addon, write no file and read only its own package (`program` is
  * `<package>/dist/src/…`) and, on Linux, its own descriptor table (to close what it inherited). */
 export function treeArgv(program: string): string[] {
-  const readable = [resolve(dirname(program), '..', '..'),
-    ...(process.platform === 'linux' ? ['/proc/self/fd', '/proc/self/fdinfo'] : [])];
-  // Each directory and everything under it.
-  return [PERMISSION, ...readable.flatMap(path => [`--allow-fs-read=${path}`, `--allow-fs-read=${path}/*`]), program];
+  // A directory grant covers everything under it. `/proc/self/fd` is not granted: it is a prefix of
+  // `/proc/self/fdinfo`, which lists the same descriptors.
+  const readable = [resolve(dirname(program), '..', '..'), ...(process.platform === 'linux' ? ['/proc/self/fdinfo'] : [])];
+  return [...PERMISSION, ...readable.map(path => `--allow-fs-read=${path}`), program];
 }
 
 export class WorkerHost {
@@ -76,6 +75,9 @@ export class WorkerHost {
   private stopping = false;
   private forced = false;
   private abandoned: WorkerExit | undefined;
+  /** How the tree ended while the worker lived (#1211), if it did: the reason for a worker that then lost its session. */
+  private treeEnded: WorkerExit | undefined;
+  private killingTree = false;
   private treeProcess: ChildProcess | undefined;
 
   /** `onReady` gets the worker's pid once it holds the workspace and listens. A provider that failed meanwhile does
@@ -104,11 +106,15 @@ export class WorkerHost {
         this.killGroup();
         for (const stream of child.stdio) stream?.destroy();
         // Whatever the tree is doing (a plugin may block forever), its group is killed and reaped now, and this
-        // process then exits with the worker's code.
-        const outcome = this.outcome(code, signal);
+        // process then exits with the worker's code. The outcome is read once the tree is reaped, so a tree that
+        // ended by itself (which is why a worker loses its session) is reported however the two exits interleave.
         const tree = this.treeProcess;
-        if (tree?.pid === undefined || tree.exitCode !== null || tree.signalCode !== null) { resolve(outcome); return; }
-        tree.once('exit', () => { resolve(outcome); });
+        if (tree?.pid === undefined || tree.exitCode !== null || tree.signalCode !== null) {
+          resolve(this.outcome(code, signal));
+          return;
+        }
+        tree.once('exit', () => { resolve(this.outcome(code, signal)); });
+        this.killingTree = true;
         this.killTree();
       });
       if (child.pid !== undefined) {
@@ -119,9 +125,10 @@ export class WorkerHost {
   }
 
   /** Start the tree with the other ends of the worker's channel, then let go of them: only the worker and the tree
-   * hold the channel, so either one's end is the other's end of input. A tree that fails while the worker lives is
-   * lost: the worker is told the orderly way, by parent loss, and this process ends with `treeLost` once it has
-   * gone. */
+   * hold the channel, so either one's end is the other's end of input. A tree that ends while the worker lives is
+   * the worker's to judge, from its channel: a session it had admitted is lost (the worker stops, 77, and this
+   * process ends with `treeLost` and why the tree ended), and a tree that never answered a hello did not start
+   * (Cordis stays blocked and the worker keeps serving management, settings and repair, with no restart loop). */
   private serveTree(child: ChildProcess, program: string): void {
     const streams = child.stdio as unknown as readonly ({ destroy(): void } | null | undefined)[];
     const toWorker = streams[TREE_FDS.toWorker]!, fromWorker = streams[TREE_FDS.fromWorker]!;
@@ -136,22 +143,21 @@ export class WorkerHost {
       tree = this.treeProcess = spawn(process.execPath, treeArgv(program), { cwd: '/', env, detached: true,
         stdio: ['ignore', 2, 'inherit', fromWorker as never, toWorker as never] });
     } catch {
-      // No tree: the worker is told by parent loss, as for a tree that crashed.
-      this.treeCrashed();
+      // No tree: the worker sees its channel end before any hello is answered (a tree that did not start).
+      this.treeEnded = { code: EXIT.treeLost, reason: 'plugin_tree_crashed' };
       return;
     } finally {
       toWorker.destroy();
       fromWorker.destroy();
     }
-    tree.once('error', () => { if (tree.pid === undefined) this.treeCrashed(); });
-    tree.once('exit', code => {
+    tree.once('error', () => { if (tree.pid === undefined) this.treeEnded ??= { code: EXIT.treeLost, reason: 'plugin_tree_crashed' }; });
+    tree.once('exit', (code, signal) => {
       // Anything the tree left in its group dies with it, in the same turn that learned of the exit.
       this.killTree();
-      // A stop that is already under way is not a lost tree, and a tree whose channel ended has nothing to report:
-      // the worker's own exit says how it went.
-      if (this.stopping || code === 0) return;
-      if (code === TREE_FENCED) { if (this.workerAlive()) this.abandon('plugin_tree_lost', EXIT.treeLost); }
-      else this.treeCrashed();
+      // A stop that is already under way, a tree whose channel ended and this process's own kill after the worker
+      // exited have nothing to report: the worker's own exit says how it went.
+      if (this.stopping || code === 0 || (this.killingTree && signal === 'SIGKILL')) return;
+      this.treeEnded ??= { code: EXIT.treeLost, reason: code === TREE_FENCED ? 'plugin_tree_lost' : 'plugin_tree_crashed' };
     });
   }
 
@@ -179,13 +185,6 @@ export class WorkerHost {
     if (this.child?.pid !== undefined) this.send('worker.shutdown');
   }
 
-  /** The tree's process crashed (#1211). The worker is told by parent loss and stops in order; this process ends with
-   * `treeLost` once it has gone. */
-  private treeCrashed(): void {
-    if (this.child === undefined || !this.workerAlive()) return;
-    this.abandon('plugin_tree_crashed', EXIT.treeLost);
-  }
-
   /** This process failed outside the tree. The worker is told by parent loss and stops in order, and this process
    * ends with `reason` once it has gone. Returns false when no worker was started: the caller ends now. A worker
    * that already exited reports itself through `run`. */
@@ -208,15 +207,10 @@ export class WorkerHost {
   }
 
   private outcome(code: number | null, signal: NodeJS.Signals | null): WorkerExit {
-    // A lost or crashed tree explains the exit only when the worker stopped because of it (orderly, or on parent
-    // loss): a worker that crashed or stopped for its own reason meanwhile reports that instead. Any other
-    // abandonment (a bad worker frame, an unrecorded ready, this process failing) always explains it.
-    if (this.abandoned && (this.abandoned.code !== EXIT.treeLost || (signal === null && (code === 0 || code === PARENT_LOST)))) return this.abandoned;
-    // The tree closes the channel before this process learns it failed, so the worker usually reports the loss
-    // first. Either order is the same event.
-    if (signal === null && code === WORKER_TREE_LOST) {
-      return this.abandoned?.code === EXIT.treeLost ? this.abandoned : { code: EXIT.treeLost, reason: 'plugin_tree_lost' };
-    }
+    // An abandonment (a bad worker frame, an unrecorded ready, this process failing) always explains the exit.
+    if (this.abandoned) return this.abandoned;
+    // The worker stopped because it lost its session on the tree: why the tree ended, when this process saw it.
+    if (signal === null && code === WORKER_TREE_LOST) return this.treeEnded ?? { code: EXIT.treeLost, reason: 'plugin_tree_lost' };
     if (signal !== null) return { code: 128 + constants.signals[signal], reason: this.forced ? 'worker_force_killed' : 'worker_killed' };
     if (code !== 0) return { code: code ?? EXIT.workerLost, reason: 'worker_failed' };
     // Exit 0 is a clean stop only when this process asked for it.

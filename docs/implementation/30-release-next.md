@@ -53,7 +53,8 @@ rest of its changes.
   again. When the backend exits, the supervisor kills the tree and exits with the
   backend's code, so a plugin that hangs never keeps it running. A required plugin that does not start blocks
   Cordis (`required_plugin_start_failed`) and leaves the backend serving management,
-  settings and repair, without a restart loop. A closed WebSocket or a cancelled turn
+  settings and repair, without a restart loop; so does a plugin tree that fails before it
+  ever answers (`plugin_tree_not_started`). A closed WebSocket or a cancelled turn
   during a plugin call no longer affects the session.
 - **The interfaces, adapters and capability seams move to Cordis at boot**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Settings, HTTP,

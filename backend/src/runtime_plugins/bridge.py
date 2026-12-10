@@ -143,6 +143,10 @@ class ProviderHandshakeDeferred(HostBlocked):
 # A boot whose provider reports cannot be produced or acknowledged never admits (#1024).
 # A required plugin did not start in the tree (#1211): Cordis is blocked and the worker keeps serving.
 PLUGIN_START_FAILED = "required_plugin_start_failed"
+# The supervisor's tree ended before it ever answered a hello: it did not start (#1211). Like a plugin that does not
+# start, this blocks Cordis and leaves the worker serving management, settings and repair; a restart would fail the
+# same way, so it is not a lost session.
+PLUGIN_TREE_NOT_STARTED = "plugin_tree_not_started"
 _PROVIDER_REPORT_BLOCKS = frozenset({"provider_reports_unavailable", "provider_report_invalid",
                                      "provider_report_not_acknowledged", "provider_activation_unavailable",
                                      PROVIDER_HANDSHAKE_DEFERRED})
@@ -209,6 +213,10 @@ class CordisHost:
         # Called once with the fence reason when an admitted session on the supervisor's channel is lost
         # (managed_serving sets it to the worker's typed stop).
         self.on_session_lost: Any = None
+        # Whether the tree on this host's channel ever answered a hello (#1211): losing a tree that did is a lost
+        # tree; losing one that never did is a tree that did not start, which stays so for this worker.
+        self._tree_served = False
+        self._tree_not_started = False
 
     @property
     def admitting(self) -> bool:
@@ -326,6 +334,9 @@ class CordisHost:
     async def _start_locked(self) -> bool:
         if self.admitting:
             return True
+        if self._tree_not_started:
+            self.state, self.reason = "blocked", PLUGIN_TREE_NOT_STARTED
+            return False
         if self._cleanup_state == "unknown":
             self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
             return False
@@ -387,7 +398,7 @@ class CordisHost:
                 # Only a separately run tree has its own stderr; the supervisor's tree logs to the supervisor's.
                 self._task("stderr", self._stderr_loop())
             response = await self._rpc("bootstrap.hello", internal=True)
-            self._hello_answered = True
+            self._hello_answered = self._tree_served = True
             if response["payload"]["state"] == "blocked":
                 # A plugin did not start (#1211): a blocked boot whose session still ends in order, so the worker
                 # keeps serving management, settings and repair instead of restarting in a loop.
@@ -867,7 +878,11 @@ class CordisHost:
             except (HostBlocked, ProtocolError, asyncio.TimeoutError, OSError):
                 self._cordis_disposal = "unconfirmed"
         if not self._reaped:
-            if getattr(process, "orderly_only", False) and self.on_session_lost is not None:
+            if getattr(process, "orderly_only", False) and not self._tree_served:
+                # The tree never answered a hello: it did not start. Cordis stays blocked and the worker keeps
+                # serving management, settings and repair; restarting would only fail the same way.
+                self._tree_not_started = True
+            elif getattr(process, "orderly_only", False) and self.on_session_lost is not None:
                 # Closing the supervisor's channel is final (#1211): no later session can start while this
                 # worker runs, admitted or not, so the worker stops and the launcher restarts it.
                 self.on_session_lost("plugin_tree_channel_closed")
@@ -916,7 +931,9 @@ class CordisHost:
         # pipe/listener/timer destruction even when Cordis disposal is unconfirmed.
         if self._cleanup_state != "unknown":
             self._cleanup_state = "clean"
-        if self._cleanup_state == "unknown":
+        if self._tree_not_started:
+            self.state, self.reason = "blocked", PLUGIN_TREE_NOT_STARTED
+        elif self._cleanup_state == "unknown":
             self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
         else:
             self.state, self.reason = ("blocked", previous_reason) if preserve_blocked else ("stopped", None)

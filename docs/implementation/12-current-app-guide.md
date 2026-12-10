@@ -8028,9 +8028,10 @@ Settings, Home and the conversation dock draw their controls from one small
 kit in `frontend/src/components/ui/`, so each kind of control looks the same
 in all three. This is **Partial**: component tests cover every piece and its
 states, and a stylesheet test checks its colours; it was not checked in a live
-managed cockpit. Goals' priority list has moved onto it; the priority editor
-(`GoalForm`) and the goal loop panel in Goals have not, nor have Inbox, Work,
-Library, Connections and Reports.
+managed cockpit. Goals' priority list has moved onto it. In Goals, the
+priority editor (`GoalForm`), the goal loop panel, the programme panel
+(`GoalProgrammePanel`) and the section header's **New goal** button have not
+moved yet, nor have Inbox, Work, Library, Connections and Reports.
 
 | Piece | What it draws |
 | --- | --- |
@@ -8076,14 +8077,19 @@ Library, Connections and Reports.
   checkbox's description for screen readers; ticking one completes it, as
   before. The row actions are compact kit buttons with words: **Inspect**,
   **Edit** and **Delete**, each named with the priority's title for screen
-  readers; **Delete** still asks for confirmation first. They still appear on
-  hover or keyboard focus, and on a narrow row (390 px, or deep in the tree)
-  they drop under the title instead of squeezing it. The list's **+** is now
-  **New goal**, the same words as the section's own button, and search, level
-  and domain filters are kit fields with screen-reader labels. Priority domains list only the domains that hold at
-  least one priority; when none does, one line says "No domain has a priority
-  yet." instead of five bars at 0%, and the completed count is hidden while
-  there are no priorities. The numbers are the dashboard's, unchanged.
+  readers; **Delete** still asks for confirmation first. On phones (below the
+  `sm` width) they are always shown on their own line under the title, since a
+  touch screen cannot hover. From `sm` up they appear on hover or keyboard
+  focus, and a narrow row (deep in the tree) still drops them under the title
+  instead of squeezing it. In the priorities modal the list's **+** is now
+  **New goal**; the inline Goals section shows only its header's **New goal**.
+  Search, level and domain filters are kit fields with screen-reader labels.
+  Priority domains list only the domains that hold at least one priority; when
+  none does, one line says "No domain has a priority yet." instead of five
+  bars at 0%, and the completed count is hidden while there are no
+  priorities. The numbers are the dashboard's, unchanged. Goals and Settings
+  scope styles, including the Goals section's own field rule in
+  `CockpitShell.css`, no longer reach kit controls.
 - **Removed.** The unused `PixelBorder` component and its `.pixel-border`
   style.
 

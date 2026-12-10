@@ -26,10 +26,13 @@ export interface ConnectionsOverviewProps {
   sources?: readonly ConnectionSource[];
 }
 
-/** One source's answer: still checking, its rows, or a failed read. */
-type SourceAnswer = { state: "checking" } | { state: "ready"; rows: ConnectionRow[] } | { state: "failed" };
+/** A source's last answer (null until it first answers), and whether a newer read is in flight. */
+interface SourceState {
+  answer: { state: "ready"; rows: ConnectionRow[] } | { state: "failed" } | null;
+  busy: boolean;
+}
 
-const CHECKING: SourceAnswer = { state: "checking" };
+const FIRST_READ: SourceState = { answer: null, busy: true };
 
 /** What a row counts as for the empty state: only answered rows that show something. */
 function shows(row: ConnectionRow): boolean {
@@ -43,11 +46,16 @@ function shows(row: ConnectionRow): boolean {
  * leaves only its own row on "Checking". Sources are read once when the list
  * mounts and again on Refresh, with no polling and no time limit; a newer read
  * aborts the older one, whose bodies stay unread and whose answers are ignored.
+ * During a refresh each source keeps its last answer on screen (marked busy),
+ * so rows don't collapse and a focused button is not unmounted.
  */
 export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_SOURCES }: ConnectionsOverviewProps) {
-  const [answers, setAnswers] = useState<SourceAnswer[]>(() => sources.map(() => CHECKING));
+  const [states, setStates] = useState<SourceState[]>(() => sources.map(() => FIRST_READ));
   const requestRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
+  const readSourcesRef = useRef<readonly ConnectionSource[] | null>(null);
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+  const retriedRef = useRef(false);
   const titleId = useId();
 
   const load = useCallback(() => {
@@ -55,11 +63,14 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
-    setAnswers(sources.map(() => CHECKING));
+    // Each source keeps its last answer on screen until its new answer lands (new sources start fresh).
+    const sameSources = readSourcesRef.current === sources;
+    readSourcesRef.current = sources;
+    setStates((current) => sources.map((_, index) => ({ answer: sameSources ? current[index]?.answer ?? null : null, busy: true })));
     sources.forEach((source, index) => {
-      const settle = (answer: SourceAnswer) => {
+      const settle = (answer: NonNullable<SourceState["answer"]>) => {
         if (request !== requestRef.current) return;
-        setAnswers((current) => current.map((value, at) => (at === index ? answer : value)));
+        setStates((current) => current.map((value, at) => (at === index ? { answer, busy: false } : value)));
       };
       readConnectionSource(source, controller.signal).then(
         (rows) => settle({ state: "ready", rows }),
@@ -82,26 +93,37 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
     load();
   };
 
+  const busyRows = new Set<string>();
   const sourceRows = sources.flatMap((source, index) => {
-    const answer = answers[index] ?? CHECKING;
-    if (answer.state === "ready") return answer.rows;
-    return [answer.state === "failed" ? unavailableRow(source) : checkingRow(source)];
+    const { answer, busy } = states[index] ?? FIRST_READ;
+    const rows = answer === null ? [checkingRow(source)] : answer.state === "ready" ? answer.rows : [unavailableRow(source)];
+    if (busy && answer !== null) rows.forEach((row) => busyRows.add(row.id));
+    return rows;
   });
   const desktopLine = desktop ? desktopRow(desktop) : null;
-  const allFailed = sources.length > 0 && answers.length === sources.length && answers.every((answer) => answer.state === "failed");
+  const allFailed = sources.length > 0 && states.length === sources.length && states.every((value) => value.answer?.state === "failed");
   const rows = sortConnectionRows(allFailed ? (desktopLine ? [desktopLine] : []) : [...sourceRows, ...(desktopLine ? [desktopLine] : [])]);
-  const checking = rows.some((row) => row.status === "checking") || answers.some((answer) => answer.state === "checking");
+  const checking = rows.some((row) => row.status === "checking") || states.some((value) => value.answer === null);
+  const reading = checking || states.some((value) => value.busy);
+
+  // Try again lives in the all-failed alert. When answers land and the alert goes,
+  // focus that fell to the page moves to Refresh rather than being lost.
+  useEffect(() => {
+    if (allFailed || !retriedRef.current) return;
+    retriedRef.current = false;
+    if (!document.activeElement || document.activeElement === document.body) refreshButtonRef.current?.focus();
+  }, [allFailed]);
   // Decided only from rows that have answered: never "nothing" while one is still checking.
   const empty = !allFailed && !checking && !rows.some(shows);
 
   return (
-    <section className="cockpit-connections-overview" aria-labelledby={titleId} aria-busy={checking}>
+    <section className="cockpit-connections-overview" aria-labelledby={titleId} aria-busy={reading}>
       <div className="cockpit-connections-overview-head">
         <h2 id={titleId}>What's connected</h2>
-        <Button size="compact" onClick={refresh} aria-label="Refresh connections">Refresh</Button>
+        <Button ref={refreshButtonRef} size="compact" onClick={refresh} aria-label="Refresh connections">Refresh</Button>
       </div>
       {allFailed ? (
-        <LoadState state="error" error="Seraph couldn't check your connections." onRetry={refresh} />
+        <LoadState state="error" error="Seraph couldn't check your connections." onRetry={() => { retriedRef.current = true; refresh(); }} />
       ) : null}
       {empty ? (
         <EmptyState
@@ -113,7 +135,7 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
       ) : rows.length > 0 ? (
         <ul className="cockpit-connections-list" aria-label="Connections">
           {rows.map((row) => (
-            <li key={row.id} className="cockpit-connections-row" data-status={row.status}>
+            <li key={row.id} className="cockpit-connections-row" data-status={row.status} aria-busy={busyRows.has(row.id) || undefined}>
               <div className="cockpit-connections-row-main">
                 <span className="cockpit-connections-row-name">{row.name}</span>
                 {row.kind !== row.name ? <span className="cockpit-connections-row-kind">{row.kind}</span> : null}

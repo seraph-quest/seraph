@@ -116,9 +116,16 @@ describe("ConnectionsOverview", () => {
     expect(screen.queryByRole("list")).not.toBeInTheDocument();
 
     healthy = true;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const retry = screen.getByRole("button", { name: "Try again" });
+    retry.focus();
+    fireEvent.click(retry);
+    // The alert and its button stay until the new answers land, so focus is not dropped.
+    expect(retry).toBeInTheDocument();
+    expect(retry).toHaveFocus();
     expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The alert went with its button; focus moves to Refresh instead of the page.
+    expect(screen.getByRole("button", { name: "Refresh connections" })).toHaveFocus();
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
@@ -137,20 +144,35 @@ describe("ConnectionsOverview", () => {
     }
   });
 
-  it("reads again only on Refresh, and calls onRefresh", async () => {
-    let labels = ["x@example.com"];
-    serve({ "/api/test/telegram": () => response({ paired: false }), "/api/test/mail": () => response({ labels }) });
+  it("reads again only on Refresh, keeping each row on screen (marked busy) until its new answer lands", async () => {
+    let release: (value: unknown) => void = () => {};
+    let second = false;
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/test/telegram")) return Promise.resolve(response({ paired: false }));
+      return second ? new Promise((resolve) => { release = resolve; }) : Promise.resolve(response({ labels: ["x@example.com", "y@example.com"] }));
+    });
     const onRefresh = vi.fn();
     render(<ConnectionsOverview sources={SOURCES} onRefresh={onRefresh} />);
-    await screen.findByText("x@example.com");
+    await screen.findByText("y@example.com");
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    labels = ["z@example.com"];
+    second = true;
+    const action = screen.getByRole("button", { name: "Open in Settings: Gmail, x@example.com" });
+    action.focus();
     fireEvent.click(screen.getByRole("button", { name: "Refresh connections" }));
     expect(onRefresh).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    // Both Gmail rows stay, marked busy; nothing collapses to Checking, and the focused action stays mounted.
+    expect(screen.getByText("x@example.com").closest("li")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("y@example.com").closest("li")).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+    expect(action).toBeInTheDocument();
+    expect(action).toHaveFocus();
+
+    await act(async () => { release(response({ labels: ["z@example.com"] })); });
     expect(await screen.findByText("z@example.com")).toBeInTheDocument();
     expect(screen.queryByText("x@example.com")).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(screen.getByText("z@example.com").closest("li")).not.toHaveAttribute("aria-busy");
   });
 
   it("fills each row as its source answers: a source that never answers leaves only its own row on Checking", async () => {
@@ -184,14 +206,17 @@ describe("ConnectionsOverview", () => {
 
   it("Refresh is never disabled; it aborts a stuck read, supersedes it and ignores its late answer", async () => {
     const telegramReads: Array<{ resolve: (value: unknown) => void; signal?: AbortSignal | null }> = [];
+    const mailReads: Array<(value: unknown) => void> = [];
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => (String(input).endsWith("/api/test/telegram")
       ? new Promise((resolve) => telegramReads.push({ resolve, signal: init?.signal }))
-      : Promise.resolve(response({ labels: ["x@example.com"] }))));
+      : new Promise((resolve) => mailReads.push(resolve))));
     render(<ConnectionsOverview sources={SOURCES} />);
     const refreshButton = screen.getByRole("button", { name: "Refresh connections" });
     expect(refreshButton).toBeEnabled();
     expect(refreshButton).not.toHaveAttribute("aria-disabled");
     expect(refreshButton).toHaveTextContent("Refresh");
+    await waitFor(() => expect(mailReads).toHaveLength(1));
+    await act(async () => { mailReads[0](response({ labels: ["x@example.com"] })); });
     await screen.findByText("x@example.com");
     expect(screen.getByText("Telegram").closest("li")).toHaveTextContent("Checking…");
 
@@ -201,14 +226,19 @@ describe("ConnectionsOverview", () => {
     expect(telegramReads[0].signal?.aborted).toBe(true);
     expect(telegramReads[1].signal?.aborted).toBe(false);
 
+    // The old Telegram read answers late, then the new Gmail read answers. Gmail's
+    // chain is the longer one (it reads a body), so once its new row shows, the
+    // late Telegram answer has run its course: a missing request-id guard would
+    // have turned Telegram's row into "Couldn't check" by now.
     const late = response({ paired: true });
     await act(async () => {
       telegramReads[0].resolve(late);
-      await Promise.resolve();
+      mailReads[1](response({ labels: ["w@example.com"] }));
     });
+    expect(await screen.findByText("w@example.com")).toBeInTheDocument();
     expect(late.json).not.toHaveBeenCalled();
     expect(screen.getByText("Telegram").closest("li")).toHaveTextContent("Checking…");
-    expect(screen.queryByText("Paired. Notices need your OK.")).not.toBeInTheDocument();
+    expect(screen.queryByText(/couldn't check Telegram/)).not.toBeInTheDocument();
 
     await act(async () => { telegramReads[1].resolve(response({ paired: true })); });
     expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();

@@ -256,6 +256,28 @@ def test_chat_status_line_names_the_effective_route_and_is_silent_when_blocked()
     assert chat_runtime_status_text(None) is None
 
 
+def test_chat_failure_text_names_where_the_model_runs():
+    """Timeouts and cut-off streams name NEAR or your own server, else stay neutral (#1280)."""
+    from src.api.chat import chat_stream_uncertain_message, chat_timeout_message
+
+    near = {"mode": "remote_provider", "provider": "near_tee", "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}
+    own = {**near, "provider": "own_server"}
+    assert chat_timeout_message(near) == (
+        "NEAR took too long to answer. Try again; if it keeps happening, check Settings → Model.")
+    assert chat_timeout_message(own) == (
+        "Your own server took too long to answer. Check that it is running, then see Settings → Model.")
+    assert chat_stream_uncertain_message(near).startswith("NEAR's answer stopped before Seraph knew it was complete.")
+    assert "can't tell how far NEAR got" in chat_stream_uncertain_message(near)
+    assert chat_stream_uncertain_message(own).startswith("Your own server's answer stopped")
+    assert "Check that it is running" in chat_stream_uncertain_message(own)
+    # The route can't be read, or names no usable provider: neutral words, still pointing to Settings → Model.
+    for unknown in (None, {}, {"provider": "none"}, {"provider": "openrouter"}, "not a route"):
+        assert chat_timeout_message(unknown) == (
+            "The model took too long to answer. Try again; if it keeps happening, check Settings → Model.")
+        assert chat_stream_uncertain_message(unknown).startswith("The model's answer stopped")
+        assert "Settings → Model" in chat_stream_uncertain_message(unknown)
+
+
 @pytest.mark.asyncio
 async def test_current_chat_route_runs_the_real_readiness_path(db):
     """The unpatched route helper imports and computes the full readiness (#1280)."""

@@ -107,7 +107,12 @@ describe("DaemonStatus", () => {
     expect(screen.getByText("Delivery routing")).toBeInTheDocument();
     expect(screen.getByText("Live delivery")).toBeInTheDocument();
     expect(screen.getByText(/falling back to native notification/i)).toBeInTheDocument();
+    expect(screen.getByText(/via desktop notification/)).toBeInTheDocument();
+    expect(screen.queryByText(/via native notification/)).not.toBeInTheDocument();
     expect(screen.getByText("Recent guardian continuity")).toBeInTheDocument();
+    // The continuity surface uses the same desktop wording.
+    expect(screen.getAllByText("desktop notification").length).toBeGreaterThan(0);
+    expect(screen.queryByText("native notification")).not.toBeInTheDocument();
     expect(screen.getByText("Desktop fallback is active.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
   });
@@ -125,7 +130,7 @@ describe("DaemonStatus", () => {
           daemon_state: "disabled",
           last_error: "Native daemon is configured off for this environment.",
           last_error_kind: "configured_off",
-          status_reason: "Native desktop presence is disabled by DAEMON_ENABLED=false.",
+          status_reason: "The desktop link is turned off (DAEMON_ENABLED=false).",
           recovery_hint: "Set DAEMON_ENABLED=true in .env.dev and start it with ./manage.sh -e dev daemon start when native desktop presence is wanted.",
           pending_notification_count: 0,
           last_native_notification_at: null,
@@ -143,7 +148,7 @@ describe("DaemonStatus", () => {
 
     await waitFor(() => expect(screen.getByText("Daemon disabled")).toBeInTheDocument());
     expect(screen.getByText("Disabled")).toBeInTheDocument();
-    expect(screen.getByText("Native desktop presence is disabled by DAEMON_ENABLED=false.")).toBeInTheDocument();
+    expect(screen.getByText("The desktop link is turned off (DAEMON_ENABLED=false).")).toBeInTheDocument();
     expect(screen.getByText(/Set DAEMON_ENABLED=true/)).toBeInTheDocument();
   });
 

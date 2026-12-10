@@ -99,6 +99,7 @@ import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
 import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
+import { Button } from "../ui";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
 import { CockpitPaneMessage } from "./CockpitPaneMessage";
@@ -22353,18 +22354,20 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           onboarding={onboardingCompleted === false && onSkipOnboarding && !onboardingNoticeDismissed ? (
             <div className="cockpit-dock-banner" role="group" aria-label="Onboarding actions">
               <span className="cockpit-dock-banner-text">Seraph is asking a few questions to get to know you.</span>
-              <button type="button" className="cockpit-dock-banner-action" onClick={() => void handleSkipOnboarding()}>
+              <Button size="compact" onClick={() => void handleSkipOnboarding()}>
                 Skip onboarding
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="quiet"
+                size="compact"
+                iconOnly
                 className="cockpit-dock-banner-dismiss"
                 aria-label="Dismiss onboarding notice"
                 title="Hide this notice. Skip onboarding stays in the More menu."
                 onClick={() => setOnboardingNoticeDismissed(true)}
               >
                 ×
-              </button>
+              </Button>
               {onboardingActionStatus && <span className="cockpit-onboarding-status" role="status">{onboardingActionStatus}</span>}
             </div>
           ) : onboardingActionStatus ? (

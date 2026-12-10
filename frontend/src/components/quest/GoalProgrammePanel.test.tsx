@@ -74,6 +74,35 @@ describe("Goal programme cockpit journey", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("does not ask when Cancel is clicked in the same moment the acceptance lands", async () => {
+    // Hold the accept answer, then click Cancel right after the commit that
+    // removes the review, before any later effect or render.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (url.endsWith("/accept")) await held;
+      return base(url, init);
+    });
+    const onClose = vi.fn();
+    render(<GoalForm goal={goal} onClose={onClose} />);
+    await preview(); acknowledge();
+    fireEvent.click(screen.getByRole("button", { name: "Accept reviewed finite programme" }));
+    let clicked = false;
+    const observer = new MutationObserver(() => {
+      if (clicked || screen.queryByLabelText("Exact programme review")) return;
+      clicked = true; observer.disconnect();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    try {
+      release();
+      await waitFor(() => expect(clicked).toBe(true));
+    } finally { observer.disconnect(); }
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("does not count a stored brief loaded to resume as an unsaved edit", async () => {
     stored = [{ ...programme, id: "zero", state: "paused", reason_code: "programme_paused_no_allowance",
       recovery: "Review a new programme revision before any new run.", budget: { max_inference_microusd: 0, max_outstanding_runs: 1 } }];

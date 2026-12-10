@@ -8,7 +8,7 @@ type McpPolicyMode = "disabled" | "approval" | "full";
 const MODES: { value: McpPolicyMode; label: string; desc: string }[] = [
   { value: "disabled", label: "Disabled", desc: "Hide external MCP tools completely" },
   { value: "approval", label: "Ask First", desc: "Allow MCP tools, but approve every call" },
-  { value: "full", label: "Full", desc: "Treat MCP tools like the current connected runtime" },
+  { value: "full", label: "Full", desc: "Allow MCP tools; High-Risk Approval decides when to ask" },
 ];
 
 export function McpPolicyModeToggle() {

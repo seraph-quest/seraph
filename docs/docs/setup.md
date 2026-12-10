@@ -53,7 +53,9 @@ not through environment model variables.
    bound is below it.
 5. In the canary section, choose a **proof lifetime** (1, 8 or 24 hours) and
    press **Prove route**. It runs one canary per required capability plus
-   `health` and `latency_ms`. Each canary is a real, billed OpenRouter call.
+   `health` and `latency_ms`. Each canary is one real call to the selected
+   profile: NEAR bills it; a call to your own server costs whatever your
+   server costs.
    The chat composer shows the remaining proof lifetime; when a proof expires,
    chat says which capability to re-prove instead of a generic setup error.
 
@@ -63,7 +65,7 @@ saved setup explicitly references it; a key entered in Settings is stored in the
 vault. `DEFAULT_MODEL` and the routing variables below do not select the
 governed route.
 
-### Background inference
+### Background jobs
 
 Once the text route is ready, scheduled jobs may call it: strategist tick
 (about 96 calls/day at the default 15-minute interval), memory consolidation,
@@ -72,8 +74,8 @@ report analysis, the screenshot observation digest, guardian opportunity
 assessment (one call per queued opportunity, at most 16 per tick) and
 screenshot folder analysis (one vision call per pending screenshot). They are on
 by default.
-**Settings → Automation → Background inference** lists each job with
-its approximate calls/day and lets you switch it off; a switched-off job makes
+**Settings → Automation → Background jobs** lists each job with an on/off
+switch; its approximate calls/day are under **Details**. A switched-off job makes
 no model call and shows `skipped: disabled by operator`. The memory
 consolidation switch also stops the consolidation that otherwise runs after a
 reply, after a workflow, before context compaction and when a session is

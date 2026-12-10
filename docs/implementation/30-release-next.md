@@ -43,7 +43,10 @@ rest of its changes.
   lifecycle folders are now owned by 10001 instead of root.
 - The **Native** card in Settings → Accounts is now called **Desktop**, and
   links and labels that pointed to "Settings → Accounts → Native" now say
-  Desktop. Its controls are under the card's **Details**.
+  Desktop. Its controls are under the card's **Details**. Delivery routing
+  now says "via desktop notification", and when the desktop helper is
+  switched off the card says "The desktop link is turned off
+  (DAEMON_ENABLED=false)."
 - **The old local model settings are ignored** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
   `LOCAL_MODEL`, `LOCAL_LLM_API_KEY`, `LOCAL_LLM_API_BASE`, `LOCAL_RUNTIME_*`,
   `SERAPH_VLM_*` and `LOCAL_VLM_*` no longer do anything. Seraph logs a notice
@@ -83,6 +86,58 @@ rest of its changes.
   read or action fails on GitHub, Forgejo or Moltbook, the card turns amber and
   says it may be out of date; on those three, a card that is already red stays
   red and gets the same note. A link to a card opens its Details.
+- **Settings → Automation is one short list too**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Workflows,
+  Goal watches (the old Guardian section), Repo sandbox, Agent network,
+  Screenshot folder, Background jobs and Reports each show one line saying how
+  they are, such as "Blocked: not verified yet." or "On. 15 images, 3 waiting
+  for analysis.", and at most one button, which either opens the closed
+  **Details** (**New watch**, **Choose folder**) or reads the status again
+  (**Check sandbox**, **Try again**); no card button saves anything.
+  Workflows and background jobs keep their on/off switches on top, and goal
+  watches list when each runs next. Everything else is unchanged under
+  **Details**. When a later read fails, a card keeps its last line, turns
+  amber and offers **Try again**.
+- **Settings → Extensions is three short cards**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Skills, Find
+  more (the old Discover list) and MCP servers each show one line, such as
+  "3 skills, 2 on." or "No MCP servers yet.". Skills and MCP servers keep
+  their on/off switches on top, and Find more keeps its install button on each
+  row. **Add server** opens the new-server form under **Details**, where
+  **Save server** adds it; tool lists, requirements, and the test, token and
+  remove buttons are under **Details** too. When a later read fails, a card
+  keeps its last line, turns amber and offers **Try again**.
+- **Settings → General is shorter, and the Settings redesign is complete**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
+  - Your operator session (who is signed in, when it ends, **Refresh** and
+    **Sign out**) is under a closed **Session details** on General.
+  - "Policies" is now called **Permissions**. Links to the old Policies
+    section still land there.
+  - Each permission option says in one plain line what it allows. Full tool
+    access now reads "All tools, including shell commands and the vault", and
+    Full MCP access reads "Allow MCP tools; High-Risk Approval decides when
+    to ask".
+  - The Settings footer shows the real Seraph version instead of "v0.1".
+  - The tab names are larger, and the Settings window keeps the same height
+    on every tab, so it no longer jumps when you switch tabs.
+  - On a screen narrower than 640px, the tabs stay in one row that scrolls
+    sideways, and the tab you're on is scrolled into view.
+- **Fewer mentions of OpenRouter**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). A chat
+  timeout (with or without tools), or a reply that stops early, now names where the model runs, such
+  as "NEAR took too long to answer. Try again; if it keeps happening, check
+  Settings → Model." or "Your own server took too long to answer. Check that
+  it is running, then see Settings → Model." If Seraph can't tell which, it
+  says "The model" and still points to Settings → Model. When the agent
+  times out in the chat window, the reply also says you can rephrase or
+  narrow your request. A reply that stops early also says Seraph didn't
+  retry on its own. Chat
+  without a sign-in says "Sign in to Seraph before you chat." The Background
+  jobs card, the capability checks, calendar meeting prep, the research
+  dossier, the Work Board's route-block reasons and the proposal and planning
+  errors now point to
+  Settings → Model instead of naming OpenRouter or the old "Model Fabric"
+  section. Error codes are unchanged.
 
 - **`run_command` now works on macOS** ([#1129](https://github.com/seraph-quest/seraph/issues/1129)).
   It was blocked on macOS (`platform_unsupported`). It now runs under a
@@ -126,13 +181,46 @@ rest of its changes.
   If your server is down, the request fails; nothing goes to NEAR, and there
   is no charge.
 
+- **Buttons, fields and folds look the same in Settings, Home and the
+  conversation** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  They are drawn from one small component kit: one main button per place,
+  plain secondary and quiet buttons for the rest, labelled fields with their
+  help text read aloud, and the same **Details** folds. Settings buttons are no
+  longer small uppercase outlines, status dots follow the light and dark
+  themes, and the composer's help line is now its description for screen
+  readers. Nothing a button does has changed.
+- **Goals no longer reads like a terminal** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  A priority's status is a real checkbox instead of "[ ]" / "[x]", and its
+  actions say **Inspect**, **Edit** and **Delete** instead of "?", "/" and
+  "x"; the priorities modal's **+** is **New goal**. On phones the actions are
+  always shown under the title. Priority domains show only the domains that
+  hold a priority, or one plain line when none does, instead of five bars at
+  0%. Ticking, editing and deleting work as before, and **Delete** still asks
+  first.
+
 ### Fixes
 
-None yet.
+- **Mail: a Verify or Refresh labels result no longer gets replaced right after
+  you open the card** ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
+  Opening the Mail card, or switching to another connection, reads that
+  connection's saved labels in the background. If that read finished after you
+  had pressed **Verify** or **Refresh labels**, its "Cached labels loaded" line
+  replaced your result, and after **Refresh labels** its older label list
+  replaced the fresh one. That background read now leaves your result alone.
+
+- **Closing a priority right after accepting its programme no longer asks about
+  unsaved changes** ([#1378](https://github.com/seraph-quest/seraph/pull/1378)).
+  The programme panel told the priority editor its draft was saved one step
+  late, so a quick **Cancel** after **Accept** could still ask "Discard unsaved
+  changes?". The editor now hears it in the same update that accepts it.
 
 ### Internal
 
-None yet.
+- **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
+  `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,
+  `Textarea`), `Checkbox`, `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with
+  unit tests for each. The Settings layout helpers keep their names and props.
+  The unused `PixelBorder` component is deleted.
 
 ### Decisions
 

@@ -2051,7 +2051,7 @@ Evidence is intercepted-transport tests only: no live NEAR call, provider
 availability, price or model quality is established.
 
 The Model card ([#1280](https://github.com/seraph-quest/seraph/issues/1280)
-slice 1) is **Partial** on this branch: Settings opens on the **Model** tab,
+slice 1) is **Shipped** as part of the Settings redesign below: Settings opens on the **Model** tab,
 whose first element names chat's state in plain words with one button, and
 **Allow and turn on chat** saves the operator's own tick (never pre-ticked) on
 the unchanged stored slot without re-entering the key, runs the free catalog
@@ -2074,25 +2074,60 @@ consent or check semantics changed. Evidence is component and
 intercepted-transport tests only. See the
 [app guide](./12-current-app-guide.md#the-model-card-1280).
 
-The Settings tab migration (#1280 slice 2) is **Partial** while slices 3-6
-of #1280 remain: 17 tabs became six (Model, General, Accounts, Automation, Extensions,
-Diagnostics), Settings always opens on Model, panels moved unchanged, and
-every old section id (including `artifacts` and `model`) still opens the tab
-that now holds the panel and keeps it in view while panels above it load,
-under a sticky tab bar. Background inference moved
-from the Model tab's fold to Automation; the screenshot folder and raw runtime
-output stay in that fold until a later #1280 slice. Evidence is component
-tests covering every old id and a mocked-API browser check of the Native and
-MCP deep links; the only backend changes are user-facing path strings. See the
-[app guide](./12-current-app-guide.md#settings-tabs-1280).
-#1280 PR 4 gives every Accounts panel (Telegram, Calendar, Mail, GitHub,
-Forgejo, Moltbook, Desktop) one card: a plain status line, at most one button,
-and the earlier controls unchanged under a closed Details. No request, payload
-or consent changed, and no card button gives consent. Cards read the backend's
-own mode (a disabled or unclaimed Moltbook account, a revoked Forgejo session)
-rather than only whether a row exists, and a deep link to a card opens its
-Details. Evidence is component tests per card state and a
-mocked-API browser check at 1440, 1024 and 390 px, in dark and light.
+The Settings redesign ([#1280](https://github.com/seraph-quest/seraph/issues/1280))
+is **Shipped**: all of its slices are on `develop`, the last in
+[#1487](https://github.com/seraph-quest/seraph/pull/1487). Its slices, in order:
+
+- **Tabs (slice 2).** 17 tabs became six: Model, General, Accounts,
+  Automation, Extensions and Diagnostics. Settings always opens on Model.
+  Every old section id (including `artifacts`, `model` and `policies`) still
+  opens the tab that now holds the panel and keeps it in view under a sticky
+  tab bar while panels above it load.
+- **Diagnostics folds (PR 3).** The screenshot folder and reports moved to
+  Automation. The raw runtime host, model routes, NEAR slots, Retired
+  OpenRouter, cost ledger and capability checks moved to closed Diagnostics
+  folds whose content mounts only when you open them.
+- **Accounts cards (PR 4).** Telegram, Calendar, Mail, GitHub, Forgejo,
+  Moltbook and Desktop are each one card: a plain status line, at most one
+  button, and the earlier controls unchanged under a closed Details. No
+  request, payload or consent changed, and no card button gives consent.
+- **Automation and Extensions cards
+  ([#1482](https://github.com/seraph-quest/seraph/pull/1482)).** Workflows,
+  Goal watches, Repo sandbox, Agent network, Screenshot folder, Background
+  jobs, Reports, Skills, Find more and MCP servers follow the same card
+  pattern. Card buttons only open Details on the right control or read
+  again; none saves, switches, installs or gives consent. A failed read keeps
+  the last state seen and says so. Extensions reads start only when you open
+  the tab.
+- **Final wording and chrome ([#1487](https://github.com/seraph-quest/seraph/pull/1487)).** On General, the operator
+  session (who is signed in, when the session ends, Refresh and Sign out)
+  sits under a closed **Session details**. "Policies" is now
+  **Permissions**, with one plain line per option. The footer shows the real
+  release version from `frontend/src/config/release.ts`, the tab bar text is
+  12px, and the Settings window keeps one height on every tab, scrolling
+  inside and fitting short screens; under 640px the tabs are one row that
+  scrolls sideways. Chat timeouts on both the direct and the agent path, REST
+  and WebSocket, and interrupted-stream errors name where the model runs
+  (NEAR or your own server, read from the effective chat route after the
+  failure, or "the model" when it can't be read) and point to Settings →
+  Model; the sign-in error says "Sign in to Seraph before you chat."
+  Background-job text, calendar prep, the research dossier, the Work Board's
+  `openrouter_retired` and NEAR route texts, and the proposal and planning
+  errors no longer name OpenRouter; they point to Settings → Model. Codes and
+  identifiers are unchanged. Since #1284
+  ([ADR-037](./decisions/037-no-local-cost-limits.md)) there is no budget row.
+
+Evidence is component and intercepted-transport tests for every slice. The
+Accounts, Automation and Extensions card slices also had mocked-API browser
+checks at 1440, 1024 and 390 px in dark and light. The last slice (#1487)
+passed the full CI run
+([48468610995](https://github.com/seraph-quest/seraph/actions/runs/48468610995)),
+an independent review and two delta reviews with every finding fixed, and a
+browser check with fixtures at 1440, 1280×600, 1024×768 and 390×667 in dark
+and light: the window keeps one height, the body scrolls under a one-row tab
+bar, the version stays at the bottom, and deep links land below the tab bar.
+Still to come: a run of the frontend and backend suites on the operator's
+jupyter test host. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 
@@ -2534,7 +2569,8 @@ they do not establish real-account or production usefulness. See the
 - [ ] Conversation dock ease of use (#1368): a multi-line composer (Enter sends, Shift+Enter adds a line), Markdown rendering of Seraph's replies with no HTML injection and http/https/mailto links only, plain speaker labels, starter messages in an empty thread, dated names for untitled threads, a single quiet line when Seraph is idle, and a plain-language welcome. Component tests and the offline fixture preview cover it; no live turn was sent. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
 - [ ] Local task evidence working sets remain **Partial**, available with the installed reviewed program revision: canonical citation references, verified output lineage, exclusion and exact rendered-packet adoption use owner/task/goal/revision checks. Recovered history is read only; private and historic source egress stays blocked for generic strategist use. Focused API, SQLite, artifact and inspector checks establish local mechanics, not live provider usefulness. See [Task Evidence Working Sets](./task-evidence-working-sets.md).
 - [ ] Cockpit shell layout (#1172): an always-visible conversation dock, a "Needs you" rail, one status popover whose non-ready items say why and link to the fix, and a More menu for rarely used controls. Fixes the empty Goals canvas, the stale chat model and version labels (now from `effective_runtime` and a live `build_id`), and shows expected configuration (daemon off, an operator scope the observer has not refreshed yet) as not-a-fault, while `/api/observer/state.data_quality_reason` lets observer source errors raise a warning. Focused component tests cover the fixes; visual checks used an offline fixture preview only. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
-- [ ] Cockpit type and control floor (#1368): one sans type system from local system fonts (no Google Fonts request, no pixel body font), nothing under 12 px, Settings and modals in the same face as the shell, and no browser-default buttons, inputs or selects. A stylesheet test holds the floor; visual checks used the offline fixture preview only. This remains **Partial**: the component kit and the plain-language pass are not built; see [Current App Guide](./12-current-app-guide.md#cockpit-type-and-control-floor-1368).
+- [ ] Cockpit type and control floor (#1368): one sans type system from local system fonts (no Google Fonts request, no pixel body font), nothing under 12 px, Settings and modals in the same face as the shell, and no browser-default buttons, inputs or selects. A stylesheet test holds the floor; visual checks used the offline fixture preview only. This remains **Partial**: the component kit covers only Settings, Home and the conversation dock so far; see [Current App Guide](./12-current-app-guide.md#cockpit-type-and-control-floor-1368).
+- [ ] Cockpit component kit (#1368): `frontend/src/components/ui/` (Button, Field with Input/Select/Textarea, Pill and ToneDot, Card, Fold, EmptyState, LoadState) draws the controls of Settings, Home and the conversation dock, using only theme tokens defined in dark and light; the Settings layout helpers keep their names, props and test ids, and the unused `PixelBorder` is deleted. Component tests cover each piece; it was not checked in a live managed cockpit, and the other sections have not moved onto it. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-component-kit-1368).
 - [x] Voice input removed (#1179, operator decision 2026-11-14): the push-to-talk control and the dock's "Voice input" section, `/api/audio/*`, the audio ingress worker, the `audio_ingress_cleanup` job, the audio documentation settings endpoints and UI and the audio effective grants are gone; [ADR-033](./decisions/033-governed-optional-audio-route.md) is retired. The audio tables and their rows are kept unused, with no destructive migration. Startup removes any recordings left in the fixed default quarantine directory `realpath($TMPDIR)/seraph-audio` once, best effort, refusing symlinks. See [Current App Guide](./12-current-app-guide.md#local-cockpit-interaction-boundaries).
 - [ ] Permissions (effective grants) stay readable with a NEAR TEE slot configured (#1368): the `provider_policy:near_tee` row reports flat per-slot limits instead of a nested object that made the cockpit discard the whole inventory, the inventory lists a provider row with a non-scalar limit as unavailable instead of returning it, and the panel says in plain words when a request timed out. Backend and component tests cover it; it was not re-checked in a live cockpit. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#permissions-in-connections).
 - [x] Seraph is usable today as a real guardian workspace with a browser cockpit, memory, screen awareness, proactive behavior, and a real action layer.

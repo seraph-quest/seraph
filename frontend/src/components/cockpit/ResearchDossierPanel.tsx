@@ -132,7 +132,7 @@ export function ResearchDossierPanel({ ownerPrincipalId, ownerSessionId, task, g
       <ul className="my-2 text-xs">{state.children.map((child) => <li key={child.job_id} className="break-all">{child.job_id}: {child.status}{child.reason ? ` · ${child.reason}` : ""}{child.lease_present ? " · worker lease present" : ""}</li>)}</ul>
       <ul className="my-2 text-xs">{state.costs.map((cost) => <li key={cost.operation_id}>{spendStateLabel(cost.state, cost.reason)}{cost.state === "settled" && cost.actual_cost_microusd !== null ? ` · ${dollars(cost.actual_cost_microusd)}` : ""}{cost.reason && cost.state !== "unknown" ? ` · ${cost.reason}` : ""}</li>)}</ul>
       <p className="text-xs">{state.recovery_limit}</p>
-      <p className="text-xs">Spend that is not priced yet blocks nothing. You can record the charge in Settings → Model Fabric → Spend history.</p>
+      <p className="text-xs">Spend that isn't priced yet blocks nothing. You can record the charge in Settings → Diagnostics → Cost ledger.</p>
     </>}
     <div className="mt-2 flex flex-wrap gap-2">
       <button type="button" className="cockpit-feedback-button" onClick={() => void refresh()} disabled={busy}>Refresh research</button>
@@ -152,7 +152,7 @@ export function ResearchDossierPanel({ ownerPrincipalId, ownerSessionId, task, g
     <form className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded border border-white/20 bg-slate-950 p-4" onSubmit={create}>
       <h2 className="font-semibold">Create finite research dossier</h2>
       <p className="my-2 text-xs">One parent, at most two research perspectives and four explicit sources. One provider contact per perspective; parent synthesis is deterministic. Original deadline at most 300 seconds. No tools, account access or learning.</p>
-      <p className="my-2 text-xs">Existing governed OpenRouter consent, capability proof, budget and serial priority gates apply. Source acknowledgement below does not approve model egress; configure that separately in Settings → Model Fabric.</p>
+      <p className="my-2 text-xs">Research uses the model you set in Settings → Model, with the same consent and checks. Acknowledging the sources below doesn't let the model receive them; you allow that in Settings → Model.</p>
       <fieldset disabled={busy || Boolean(pending || storageError)} className="grid gap-3">
         <label className="text-xs">Current Goal<select aria-label="Research Goal" className="cockpit-input mt-1 w-full" value={goalId} onChange={(event) => setGoalId(event.target.value)}><option value="">Choose Goal</option>{goals.filter((item) => item.ownership_access !== "recovered_read_only" && item.status === "active" && item.revision).map((item) => <option key={item.id} value={item.id}>{item.title} · revision {item.revision}</option>)}</select></label>
         <label className="text-xs">Title<input className="cockpit-input mt-1 w-full" value={title} onChange={(event) => setTitle(event.target.value)} maxLength={100} /></label>

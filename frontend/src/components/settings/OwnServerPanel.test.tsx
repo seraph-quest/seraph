@@ -214,12 +214,13 @@ describe("Where models run", () => {
 const OWN_ROUTE = { inference_ready: true, reasons: [], policy: "own_server_only", reason_label: null };
 
 describe("Saved own server", () => {
-  const dotOf = () => panel().querySelector("[aria-hidden='true']")?.className ?? "";
+  // The row's tone dot (kit ToneDot since #1368 slice 5): good is green, warn amber, bad red.
+  const dotOf = () => panel().querySelector("[aria-hidden='true']")?.getAttribute("data-tone") ?? "";
 
   it("stale settings are only a last-known statement, never green", () => {
     renderPanel(settingsOf(raw(ownReady())), { stale: true, route: OWN_ROUTE });
     expect(statusLine()).toHaveTextContent("Last known: text is set to your own server at gpu-host.");
-    expect(dotOf()).not.toContain("green");
+    expect(dotOf()).not.toBe("good");
   });
 
   it.each([
@@ -231,7 +232,7 @@ describe("Saved own server", () => {
     expect(statusLine()).toHaveTextContent("Text is set to your own server at gpu-host.");
     expect(statusLine()).not.toHaveTextContent("runs");
     expect(screen.getByTestId("own-server-reason")).toHaveTextContent(label);
-    expect(dotOf()).not.toContain("green");
+    expect(dotOf()).not.toBe("good");
   });
 
   it.each(["own_server_purpose_consent_required", "provider_policy_revoked"])(
@@ -239,25 +240,25 @@ describe("Saved own server", () => {
       renderPanel(settingsOf(raw(ownReady())), { route: { inference_ready: false, reasons: [code], policy: "own_server_only",
         reason_label: "Seraph needs your OK before sending text to your own server." } });
       expect(screen.getByTestId("own-server-reason")).toHaveTextContent("Seraph needs your OK before sending text to your own server.");
-      expect(dotOf()).toContain("yellow");
+      expect(dotOf()).toBe("warn");
     });
 
   it("a blocked route that is not about consent is red", () => {
     renderPanel(settingsOf(raw(ownReady())), { route: { inference_ready: false, reasons: ["own_server_route_inactive"],
       policy: "own_server_only", reason_label: null } });
-    expect(dotOf()).toContain("red");
+    expect(dotOf()).toBe("bad");
   });
 
   it("without the chat route it says it can't confirm it, and is not green", () => {
     renderPanel(settingsOf(raw(ownReady())), { route: null });
     expect(statusLine()).toHaveTextContent("Text is set to your own server at gpu-host.");
     expect(panel()).toHaveTextContent("Seraph can't confirm the chat route right now.");
-    expect(dotOf()).not.toContain("green");
+    expect(dotOf()).not.toBe("good");
   });
 
   it("a ready chat route is green", () => {
     renderPanel(settingsOf(raw(ownReady())), { route: OWN_ROUTE });
-    expect(dotOf()).toContain("green");
+    expect(dotOf()).toBe("good");
   });
 
   it("reports text set to the own server, the key only as a fingerprint, and the honest label", () => {

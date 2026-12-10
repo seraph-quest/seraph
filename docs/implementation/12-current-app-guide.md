@@ -1895,9 +1895,9 @@ new connection again and shows the banner again. Any other close keeps its
 bounded backoff reconnect. Even a *successful* WebSocket-domain owner
 transition disconnects the open sockets (they were admitted under the old
 owner): the cockpit shows the block and the operator reconnects with Reconnect
-or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
+or Dismiss. Settings → Diagnostics → Runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
-settings order; in Settings, Diagnostics it reads the owner rows from
+settings order; in Settings → Diagnostics → Runtime host it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
 Since #1211 the Home read model starts only when the booted profile selects
@@ -2235,7 +2235,7 @@ and delivery; for those two the gate decides the domain and reports consent.
 **Status.** `/api/runtime/status` reports `adapter_runtime`: `managed`,
 `degraded`, each domain (`required: false`, state, owner, epoch, provider,
 reason, fix) and each adapter. Boot writes one `runtime_adapters_activated`
-audit event. Settings, Diagnostics, Cordis runtime host lists the adapters that
+audit event. Settings → Diagnostics → Runtime host lists the adapters that
 are not running with their fix; an optional adapter never raises the
 cockpit-wide interface banner.
 
@@ -3710,7 +3710,7 @@ latter is set before the closing reactivation runs.
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,
 `owner_epoch` and `owner_state`, in-flight and live-worker counts, and the
-scheduler's `blocked_jobs`). Settings → Cordis runtime host lists both domains
+scheduler's `blocked_jobs`). Settings → Diagnostics → Runtime host lists both domains
 (state, owner and epoch, the fix, the last transition and the blocked jobs),
 and the cockpit's runtime-owner banner shows a domain that is not active (a
 disabled scheduler is not shown). Entering `blocked` raises one notification
@@ -3737,7 +3737,7 @@ blocks, missed fires (`EVENT_JOB_MISSED`) and the `disabled` scheduler all use
 it. The #1020 JSON status file (`background-inference-status.json`) is folded
 into the table once per workspace on first use and removed; an unreadable or
 invalid file is left in place and not imported. Settings →
-Automation → Background inference reads it; a lifecycle block is cleared only
+Automation → Background jobs reads it; a lifecycle block is cleared only
 by that job's next tick under an active domain.
 
 Proof limits: verified with temporary SQLite state and, for the Cordis owner,
@@ -4140,19 +4140,41 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 
 ### Settings tabs (#1280)
 
-Settings has six tabs and always opens on **Model**. The panels moved from the
-earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
-above each panel it absorbed, except where the panel already shows that name
-(General, Workflows, Repo Sandbox, background inference, Skills, Discover, MCP).
+Settings has six tabs and always opens on **Model**. #1280 is complete: every
+tab now follows the card rule (a plain status, at most one button, the rest
+under a closed **Details**), or, on Diagnostics, closed folds. A merged tab adds
+a heading naming the old tab only where the panel doesn't already show that
+name; the old **Policies** group is now called **Permissions**.
 
 | Tab | Holds (old tab) |
 | --- | --- |
-| **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
-| **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
+| **Model** | Model card, **Where models run** (NEAR AI or your own server for text, screenshots and memory search), then one-line **Screenshot analysis** and **Memory search** rows (Model) |
+| **General** | Theme, workspace hints, interruption mode, and the operator session under a closed **Session details** (General); **Permissions**: tool policy, MCP access and approval mode (old Policies) |
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
-| **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
-| **Extensions** | Skills, Discover, MCP |
+| **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
+| **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+On **General**, theme, workspace hints and interruption mode stay on top. The
+operator session (who is signed in, when the session ends, **Refresh** and
+**Sign out**) sits under a closed **Session details** that only you open; a
+deep link to General doesn't unfold it. In a local no-login session it shows
+the no-login badge and no buttons. **Permissions** holds three switches, each
+option with one plain line:
+
+| Switch | Options |
+| --- | --- |
+| Tool Policy | Safe: read-focused tools only · Balanced: allow edits, block high-risk tools · Full: all tools, including shell commands and the vault |
+| MCP Access | Disabled: hide external MCP tools completely · Ask First: allow MCP tools, but approve every call · Full: allow MCP tools; High-Risk Approval decides when to ask |
+| High-Risk Approval | High Risk: approve shell, secret and MCP actions · Off: run risky tools without confirmation |
+
+The Settings window keeps one height on every tab (at most 820px, or the
+screen height less the margin on a short screen), so switching tabs doesn't
+resize it; the content scrolls inside under the sticky tab bar, whose labels
+are 12px. Under 640px wide the tabs stay one row that scrolls sideways, and
+the active tab is scrolled into view in that row. The footer shows the release version from
+`frontend/src/config/release.ts` (for example "Seraph v2026.12.2"), not a fixed
+number.
 
 Each Accounts card (#1280 PR 4, `AccountCard` in
 `frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
@@ -4189,14 +4211,74 @@ the result beside the current waiting count. A Settings deep link to an
 Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
 Desktop**) opens that card's Details.
 
+The Automation tab uses the same card (#1280, design section 3). Each card's
+line comes from a pure function over the panel's own reads (`workflowsCard`,
+`goalWatchesCard`, `repoSandboxCard`, `agentNetworkCard`,
+`screenshotFolderCard`, `backgroundJobsCard`, `reportsCard`), and the first
+state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Workflows | Each workflow's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No workflows yet · N workflows can't run right now (**Review**, which lands on the first one's entry) · all off · N of M on, or all on | Step count, risk, approval, tools and skills, what is missing, the draft button, Reload |
+| Goal watches | Each watch's goal, what it watches (only the host for a web address), and its next run (worked out from its schedule in its own time zone), or paused, runs only when you start it, or blocked | Checking · can't read your goals or the watches (**Try again**, which reads both) · No goals to watch yet · No goal watches yet (**New watch**) · the watch is blocked, or N of M are blocked (**Review**, which selects the blocked watch's goal and lands on that watch) · N goal watches (**New watch**) | The goal picker and new-watch form, legacy 15-minute schedules, each watch's record and its run, approve, cancel, recover and correction buttons, Refresh watches, Refresh goal labels |
+| Repo sandbox | Status only | Checking · can't read (**Try again**) · Off · Ready (Docker), or Ready with each job asking for your OK (local runner) · Blocked: not verified yet (**Check sandbox**, which reads the status again) | Backend and profile selectors, the boundary and posture text, save selectors, refresh status |
+| Agent network | Status only | Checking · can't read (**Try again**) · the saved list can't be read, so nothing is allowed (**Review**, on the add field) · Nothing allowed (the default) · N allowed but not in effect, or some not in effect (**Review**, on the reason) · N local services allowed | The list with Remove, the add form, the approvals note, always-refused ports |
+| Screenshot folder | Status, and the folder path as the second line | Checking · can't read (**Try again**) · can't read the folder details (**Try again**) · No folder chosen, or Seraph can't read this folder (**Choose folder**, which lands on the folder picker; none while the path is locked by the environment) · Automatic scanning is off · On, with image and waiting counts | Folder field, Choose and Save, analysis switch, provider, the counter rows, inspect address, Scan folder, Clear stale |
+| Background jobs | One on/off switch per job | Checking · can't read (**Try again**) · saved choices can't be read, so every job is paused (**Review**, on the confirm tick) · the scheduler is off · No background jobs · N jobs are blocked (**Review**, on the block reason) · all off · N of M on, or all on | Call estimates, last run and skip, block reasons and fixes, the replace-unreadable confirmation, what the switches don't cover |
+| Reports | Status, and where reports go (kept in Seraph, also emailed, or email not fully set up) | Checking · can't read (**Try again**) · Off · On, but the report folder can't be written · On, every day at HH:00 (no button) | Report folder, provider, hour, receipts, Preview, Send and Test, email delivery rows |
+
+A switch on top saves exactly as it did before; a card button never saves,
+runs, toggles or gives consent. Choosing a folder, adding a watch and
+replacing unreadable job choices all stay under Details. When a read fails
+after an earlier one succeeded, an Automation card keeps its last line, turns
+amber, says it shows the last state seen and offers **Try again**; Screenshot
+folder and Reports do the same when a later read reaches only the
+screen-analysis fallback; while Seraph can't read the folder settings, the
+screenshot folder's Choose and Save wait and say why. When a switch, save or report action fails, a card
+turns amber and says it may be out of date; an Agent network entry the server
+refuses is not such a failure, since nothing changed, so it neither sets nor
+clears that mark: only a save that goes through, or a fresh read of the list
+(**Refresh list** under Details after a save with no clear answer, or
+**Try again**), clears it. Workflow on/off
+switches and the draft button are named like the Extensions ones below. A Settings deep link to an Automation card (for example
+`openSettingsSection("guardian")`) opens its Details.
+
+The Extensions tab uses the same card (#1280, design section 3), from
+`frontend/src/components/settings/ExtensionsCards.tsx`. Each card's line comes
+from a pure function over the tab's own reads (`skillsCard`, `findMoreCard`,
+`mcpCard`), and the first state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Skills | Each skill's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No skills yet · N skills, all off · N skills, M on (no button) | Each skill's "needs:" tool list, Reload skills |
+| Find more | Each catalog entry's name, description and its own **install** (or **update**) button | Checking · can't read (**Try again**) · Nothing to add right now · one or more can't be installed (**Review**, which lands on the first one's entry) · N extensions, M installed, and how many have an update (no button) | Each entry's kind, "needs:" tool list, what a pack adds, why one can't be installed, the last install failure |
+| MCP servers | Each server's name, status dot, description and tool count, and on/off switch | Checking · can't read (**Try again**) · No MCP servers yet (**Add server**) · N servers need a token (**Set up**, which lands on the first one's token button) · N servers can't connect (**Review**, on that server's reason) · all off (**Add server**) · N servers, M connected (**Add server**) | Each server's address and error, its token, test and remove buttons, the token form, the new-server form and its **Save server** button |
+
+**Add server** on the card only opens Details on the new-server form's name
+field; **Save server** in the form is what adds the server. Install stays a
+per-row button, and the on/off switches save exactly as before. When a read
+fails after an earlier one succeeded, an Extensions card keeps its last line,
+turns amber and offers **Try again**; when a switch, reload, install, add or
+remove fails, it turns amber and says it may be out of date, with the reason
+under Details until the next such action. A failed MCP test does not mark the
+card: its answer shows under Details for a few seconds, and the server's row
+and the card's "can't connect" line already say when a server fails. Each
+on/off switch is a screen-reader switch named for its item, with its on or off
+state read apart ("research, switch, on"), so its name never flips. Every
+install, update, test, token, remove and draft button's name starts with the
+word it shows, then its item ("install for notes", "test for files", "setup
+for files", "key for files", "remove for files", "draft for brief"). The tab mounts only while it is shown, so the skills,
+catalog and MCP reads (and the five-second MCP poll) start only then. A deep
+link to `skills`, `discover` or `mcp` opens that card's Details.
+
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
 and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
-its Details open, `policies` opens General at Policies, `audit` opens Diagnostics, and
+its Details open, `policies` opens General at Permissions, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
-background inference. The panel stays in view while panels above it load their
+Background jobs. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
 types, touches or clicks inside Settings, or focus moves into it by any route
 (`focusin`), switches tab or closes Settings. The
@@ -4208,7 +4290,7 @@ was removed and every control saves through the same endpoint as before:
 
 | Control (old place: Model → Advanced and diagnostics) | Now | Deep link |
 | --- | --- | --- |
-| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder's closed **Details**) | Automation → Screenshot Folder | `screenshot-folder` |
+| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder card's closed **Details**) | Automation → Screenshot folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
 | Inference gateway, model-fabric topology, profiles, routes, fallback, proofs | Diagnostics → Model routes | `model-routes` |
@@ -4721,8 +4803,8 @@ costs, and embedding usefulness remain externally unverified.
   `remote_outcome: contacted_before_block`) whose message says earlier calls
   may be billed and their tool actions stand. Only explicit exception causes
   are unwrapped, never an earlier handled route error.
-- **Background inference.** `GET/PUT /api/settings/background-inference` and
-  the **Background inference** panel list the scheduled jobs that may call the
+- **Background jobs.** `GET/PUT /api/settings/background-inference` and
+  the **Background jobs** card list the scheduled jobs that may call the
   text route (strategist tick, memory consolidation, daily briefing, evening
   review, activity digest, weekly review, end-of-day report analysis,
   screenshot observation digest) with approximate calls/day. All default ON.
@@ -7906,8 +7988,8 @@ Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 
 The cockpit reads in one type system. This is **Partial**: it is a stylesheet
 change checked by a stylesheet test and in the offline fixture preview, not in a
-live managed cockpit, and the component kit that replaces the floor is not
-built.
+live managed cockpit. The component kit below replaces the floor in Settings,
+Home and the conversation dock; other sections still rely on the floor.
 
 - **Fonts.** `frontend/src/styles/tokens.css` names two stacks: the operating
   system's UI sans (`--font-ui`, Inter when the machine has it) and its
@@ -7936,6 +8018,77 @@ built.
 `frontend/styles.readability.test.ts` fails if a stylesheet sets a size under
 the floor, names a font outside the tokens, loads a remote font or stylesheet,
 or restores global pixel rendering.
+
+### Cockpit component kit (#1368)
+
+Settings, Home and the conversation dock draw their controls from one small
+kit in `frontend/src/components/ui/`, so each kind of control looks the same
+in all three. This is **Partial**: component tests cover every piece and its
+states, and a stylesheet test checks its colours; it was not checked in a live
+managed cockpit. Goals' priority list has moved onto it. In Goals, the
+priority editor (`GoalForm`), the goal loop panel, the programme panel
+(`GoalProgrammePanel`) and the section header's **New goal** button have not
+moved yet, nor have Inbox, Work, Library, Connections and Reports.
+
+| Piece | What it draws |
+| --- | --- |
+| `Button` | One button in four variants: **primary** (the one main action, such as **Send** or **Get your first result** on an empty Home), **secondary** (every other action), **quiet** (a lesser action beside a stronger one, and icon-only buttons such as collapse and dismiss) and **danger**. A default and a compact size; disabled buttons are dimmed and do not act. It never submits a form unless it is the form's submit button. `buttonClassName` gives the same look to a button another component draws. |
+| `Field` with `Input`, `Select`, `Textarea` | A real `<label>` tied to its control, optional help text and error text. The control reads the help and error as its description and is marked invalid when there is an error. The label can be kept for screen readers only. |
+| `Pill`, `ToneDot` | A status word in a tinted pill, and the small coloured dot: good, info (working), warn (needs you), bad (blocked) or off. The word always carries the state; the dot is decorative. |
+| `Card` | A framed block with an optional heading and actions. |
+| `Checkbox` | A native checkbox in the cockpit accent with a visible focus ring, dimmed when disabled. It has no label of its own; the owner names it. |
+| `Fold` | A closed disclosure on `<details>`/`<summary>`, open or closed by its owner or by itself; content can mount on first open. |
+| `EmptyState` | A heading, what will appear, one action and an optional quiet line. |
+| `LoadState` | Loading, empty, error (with **Try again** when the owner can read again) and ready. It draws the state it is given and never waits on a timer. |
+
+- **Look.** Sans text from the type tokens, nothing under 12 px, square
+  hairline frames, and a visible 2 px focus ring. Colours come only from the
+  cockpit's own tokens, which the dark and light themes both define;
+  `frontend/src/components/ui/ui.css` names no colour of its own. The
+  Settings and Goals size overrides no longer reach kit controls.
+- **Settings.** The shared pieces in
+  `frontend/src/components/settings/settingsLayout.tsx` (`SettingsRow`,
+  `AccountCard`, `SettingsDetails`, `SettingsFold`, `SettingsGroup`,
+  `cardButton`, `settingsActionClass`, `settingsLinkClass`) are drawn by the
+  kit with the same names, props, labels and test ids. Each card's one button
+  is a compact secondary button; lesser actions are compact quiet buttons;
+  the status dot uses the theme's colours instead of fixed green, yellow and
+  red.
+- **Home.** Refresh, the paging and onward buttons, and the shortcuts shown
+  when Home could not load are kit buttons; each section is a kit card; the
+  calm first-run state is a kit empty state whose one action is **Get your
+  first result**; a failed or partial read is a kit error line; row details
+  and **About this snapshot** are kit folds. Continuation rows stay list rows.
+- **Conversation dock.** **New thread**, collapse, the **Chat** tab, starter
+  messages, **Review approval** and **Open Settings** in messages, the
+  onboarding **Skip onboarding** and dismiss buttons and **Send** are kit
+  buttons; the thread picker and the composer are kit fields (the composer
+  keeps its "Enter to send · Shift+Enter for a new line" help as its
+  description); the activity dots are kit tone dots.
+- **Goals (slice 9).** Each priority's status is a real checkbox named
+  "Done:" and the priority's title, checked when the priority is completed.
+  Ticking or clearing it sends the same status change as the old "[ ]" / "[x]"
+  toggle (active to completed and back, with the stored revision), and it is
+  disabled for recovered read-only priorities, as before. Paused and abandoned
+  priorities show that word beside an unticked box, and the word is the
+  checkbox's description for screen readers; ticking one completes it, as
+  before. The row actions are compact kit buttons with words: **Inspect**,
+  **Edit** and **Delete**, each named with the priority's title for screen
+  readers; **Delete** still asks for confirmation first. On phones (below the
+  `sm` width) they are always shown on their own line under the title, since a
+  touch screen cannot hover. From `sm` up they appear on hover or keyboard
+  focus, and a narrow row (deep in the tree) still drops them under the title
+  instead of squeezing it. In the priorities modal the list's **+** is now
+  **New goal**; the inline Goals section shows only its header's **New goal**.
+  Search, level and domain filters are kit fields with screen-reader labels.
+  Priority domains list only the domains that hold at least one priority; when
+  none does, one line says "No domain has a priority yet." instead of five
+  bars at 0%, and the completed count is hidden while there are no
+  priorities. The numbers are the dashboard's, unchanged. Goals and Settings
+  scope styles, including the Goals section's own field rule in
+  `CockpitShell.css`, no longer reach kit controls.
+- **Removed.** The unused `PixelBorder` component and its `.pixel-border`
+  style.
 
 ### Cockpit navigation and canonical inspector
 

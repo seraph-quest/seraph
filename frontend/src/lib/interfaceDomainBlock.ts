@@ -103,13 +103,13 @@ export const WEBSOCKET_BLOCKED_REASON = "interface_blocked";
 /**
  * The block a WebSocket close stands for, or `null`. The handshake is not
  * authenticated when the gate closes it, so the backend names no reason; the
- * operator finds it in Settings (Diagnostics, Cordis runtime host).
+ * operator finds it in Settings → Diagnostics → Runtime host.
  */
 export function websocketCloseBlock(code: number, reason: string): InterfaceDomainBlock | null {
   if (code !== WEBSOCKET_BLOCKED_CODE || reason !== WEBSOCKET_BLOCKED_REASON) return null;
   return {
     domain: "seraph.websocket.v1", state: "blocked", reason: WEBSOCKET_BLOCKED_REASON, recoveryAction: null,
-    recovery: "Open Settings, Diagnostics, Cordis runtime host to see why, and roll the interfaces back to legacy there.",
+    recovery: "Open Settings → Diagnostics → Runtime host to see why, and roll the interfaces back to legacy there.",
   };
 }
 

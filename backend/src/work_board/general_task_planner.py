@@ -201,7 +201,7 @@ class GeneralTaskPlanner:
             setup = configured.openrouter_setup
             route = (setup.routes or {}).get("text") if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION else setup
             if route is None or not getattr(route, "enabled", True):
-                raise BoardError("general_task_planning_route_unavailable", "Reviewed text route is unavailable", status_code=409)
+                raise BoardError("general_task_planning_route_unavailable", "The text model for planning isn't available, so nothing was sent. Check Settings → Model.", status_code=409)
         operator = await authenticate_session(owner.session_id, touch=False)
         if operator.session_id != owner.session_id or operator.principal.principal_id != owner.principal_id:
             raise BoardError("general_task_planning_owner_changed", "Original operator session changed", status_code=403)
@@ -220,7 +220,7 @@ class GeneralTaskPlanner:
             profile_id = "openrouter.text" if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION else setup.profile_id
             profile = _provider_profile(profile_id)
             if profile is None or profile.provider_kind != "openrouter" or profile.transport_adapter != "openai_compatible_chat":
-                raise BoardError("general_task_planning_route_unavailable", "Planning requires the governed OpenRouter text adapter", status_code=409)
+                raise BoardError("general_task_planning_route_unavailable", "Planning needs a text model that Seraph can use, so nothing was sent. Check Settings → Model.", status_code=409)
             options = _profile_options(profile_id)
             if set(options) - {"provider", "_seraph_openrouter"}:
                 raise BoardError("general_task_planning_options_invalid", "Unsupported provider request options", status_code=409)

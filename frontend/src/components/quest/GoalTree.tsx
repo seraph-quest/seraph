@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { GoalUpdateError, useQuestStore } from "../../stores/questStore";
 import type { GoalInfo } from "../../types";
+import { Button, Checkbox } from "../ui";
 
-const STATUS_ICONS: Record<string, string> = {
-  active: "[ ]",
-  completed: "[x]",
-  paused: "[-]",
-  abandoned: "[~]",
+/** Statuses the checkbox alone cannot say (it only knows done or not done). */
+const STATUS_WORDS: Record<string, string> = {
+  paused: "Paused",
+  abandoned: "Abandoned",
 };
 
 const LEVEL_COLORS: Record<string, string> = {
@@ -49,34 +49,39 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
   return (
     <div className={depth > 0 ? "ml-3 border-l border-retro-border/15 pl-2" : ""}>
       {goals.map((goal) => {
-        const icon = STATUS_ICONS[goal.status] ?? "[ ]";
         const color = LEVEL_COLORS[goal.level] ?? "text-retro-text/60";
         const isCompleted = goal.status === "completed";
         const recoveredReadOnly = goal.ownership_access === "recovered_read_only";
+        const statusWord = goal.status === "active" || isCompleted ? null : STATUS_WORDS[goal.status] ?? goal.status;
+        const statusWordId = `goal-status-word-${goal.id}`;
 
         return (
           <div key={goal.id} className="mb-1">
-            <div className="flex items-start gap-1 group">
-              <button
+            <div className="flex flex-wrap items-start gap-x-2 gap-y-1 group" data-testid={`goal-row-${goal.id}`}>
+              <Checkbox
+                className="mt-1"
+                checked={isCompleted}
                 disabled={recoveredReadOnly}
-                className={`text-[11px] font-mono shrink-0 ${
-                  isCompleted ? "text-green-400/70" : "text-retro-text/50"
-                } hover:text-retro-highlight`}
-                onClick={() => toggleGoal(goal, isCompleted)}
-              >
-                {icon}
-              </button>
-              <div className="flex-1 min-w-0">
+                aria-label={`Done: ${goal.title}`}
+                aria-describedby={statusWord ? statusWordId : undefined}
+                onChange={() => toggleGoal(goal, isCompleted)}
+              />
+              <div className="flex-1 min-w-[10rem]">
                 <span
-                  className={`text-[11px] ${color} ${
+                  className={`text-sm ${color} ${
                     isCompleted ? "line-through opacity-50" : ""
                   }`}
                 >
                   {goal.title}
                 </span>
-                {recoveredReadOnly && <span className="block text-[9px] text-amber-300">Recovered original · read only. Create fresh intent from ownership recovery.</span>}
+                {statusWord && (
+                  <span id={statusWordId} className="text-xs text-retro-text/50 ml-1" data-testid={`goal-status-${goal.id}`}>
+                    {statusWord}
+                  </span>
+                )}
+                {recoveredReadOnly && <span className="block text-xs text-amber-300">Recovered original · read only. Create fresh intent from ownership recovery.</span>}
                 {goal.due_date && (
-                  <span className="text-[9px] text-retro-text/30 ml-1">
+                  <span className="text-xs text-retro-text/30 ml-1">
                     {new Date(goal.due_date).toLocaleDateString("en-US", {
                       month: "short",
                       day: "numeric",
@@ -85,7 +90,7 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
                 )}
                 {goal.success_criterion && (
                   <span
-                    className="block text-[9px] text-retro-text/40 truncate"
+                    className="block text-xs text-retro-text/40 truncate"
                     title={`Success criterion: ${goal.success_criterion.description}`}
                     data-testid={`goal-criterion-${goal.id}`}
                   >
@@ -96,47 +101,50 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
                   </span>
                 )}
                 {error && (
-                  <div className="text-[9px] text-rose-400" role="status" aria-live="polite">
+                  <div className="text-xs text-rose-400" role="status" aria-live="polite">
                     {error}
                   </div>
                 )}
-                <span className="text-[9px] text-retro-text/20 ml-1 hidden group-hover:inline">
+                <span className="text-xs text-retro-text/20 ml-1 hidden group-hover:inline group-focus-within:inline" data-testid={`goal-level-${goal.id}`}>
                   {goal.level}
                 </span>
               </div>
-              <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+              {/* Narrow rows (390px, nested levels) drop the actions under the title instead of crushing it.
+                  Below sm (phones, touch) they are always shown; from sm up they appear on hover or focus. */}
+              <div data-testid={`goal-actions-${goal.id}`} className="flex flex-wrap items-center gap-1 basis-full pl-6 sm:basis-auto sm:pl-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
                 {onInspect && !recoveredReadOnly && (
-                  <button
-                    type="button"
+                  <Button
+                    variant="quiet"
+                    size="compact"
                     onClick={() => onInspect(goal)}
-                    className="text-[9px] text-retro-text/30 hover:text-retro-highlight px-0.5"
-                    title="Inspect goal loop"
                     aria-label={`Inspect ${goal.title}`}
                   >
-                    ?
-                  </button>
+                    Inspect
+                  </Button>
                 )}
                 {onEdit && !recoveredReadOnly && (
-                  <button
+                  <Button
+                    variant="quiet"
+                    size="compact"
                     onClick={() => onEdit(goal)}
-                    className="text-[9px] text-retro-text/30 hover:text-retro-highlight px-0.5"
-                    title="Edit priority"
+                    aria-label={`Edit ${goal.title}`}
                   >
-                    /
-                  </button>
+                    Edit
+                  </Button>
                 )}
-                <button
+                <Button
+                  variant="danger"
+                  size="compact"
                   disabled={recoveredReadOnly}
                   onClick={() => {
                     if (window.confirm(`Delete "${goal.title}"?`)) {
                       deleteGoal(goal.id);
                     }
                   }}
-                  className="text-[9px] text-retro-text/30 hover:text-red-400 px-0.5"
-                  title="Delete priority"
+                  aria-label={`Delete ${goal.title}`}
                 >
-                  x
-                </button>
+                  Delete
+                </Button>
               </div>
             </div>
             {goal.children && goal.children.length > 0 && (

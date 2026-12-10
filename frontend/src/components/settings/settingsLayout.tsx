@@ -1,52 +1,49 @@
 import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode, Ref, RefObject } from "react";
 import { settingsAnchorId } from "../../lib/settingsNavigation";
+import { Button, buttonClassName, Card, Fold, ToneDot } from "../ui";
 
 /**
  * Shared Settings layout pieces (#1280 PR 3): a one-line status row and a
  * closed fold. Every panel that adopts the new pattern draws from these.
+ * Since #1368 slice 5 they are drawn by the component kit (components/ui);
+ * their names, props and DOM hooks are unchanged.
  */
 
 export type SettingsTone = "good" | "warn" | "bad" | "off";
 
-const DOT: Record<SettingsTone, string> = {
-  good: "bg-green-400",
-  warn: "bg-yellow-400",
-  bad: "bg-red-400",
-  // A hollow ring in the text colour, so "off" stays visible in the light theme too.
-  off: "border border-current opacity-60",
-};
-
-export const settingsActionClass =
-  "border border-retro-highlight px-3 py-1 text-[10px] uppercase tracking-wider text-retro-highlight disabled:border-retro-text/20 disabled:text-retro-text/30";
-export const settingsLinkClass = "text-[10px] underline text-retro-text/70 hover:text-retro-text disabled:opacity-40";
+/** A card's one action, for panels that draw their own <button>: the kit's compact secondary button. */
+export const settingsActionClass = buttonClassName({ variant: "secondary", size: "compact" });
+/** A lesser action beside it: the kit's compact quiet button. */
+export const settingsLinkClass = buttonClassName({ variant: "quiet", size: "compact" });
 
 /** One row: a name, a plain status, at most one action, and optional content below. */
 export function SettingsRow({
-  label, status, detail, tone, action, children,
+  label, status, detail, tone, action, statusTestId, children,
 }: {
   label: string;
   status: string;
   detail?: ReactNode;
   tone: SettingsTone;
   action?: ReactNode;
+  statusTestId?: string;
   children?: ReactNode;
 }) {
   return (
-    <section aria-label={label} className="flex flex-col gap-2 border border-retro-text/15 px-3 py-2">
+    <Card as="section" compact aria-label={label}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2">
-          <span aria-hidden="true" data-tone={tone} className={`mt-1 h-2 w-2 flex-shrink-0 rounded-full ${DOT[tone]}`} />
+          <ToneDot tone={tone} className="mt-1.5" />
           <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="text-[10px] uppercase tracking-wider text-retro-text/60">{label}</div>
-            <div role="status" className="text-[11px] text-retro-text">{status}</div>
-            {detail && (typeof detail === "string" ? <p className="text-[10px] text-retro-text/70">{detail}</p> : detail)}
+            <div className="ui-label">{label}</div>
+            <div role="status" data-testid={statusTestId}>{status}</div>
+            {detail && (typeof detail === "string" ? <p className="ui-muted m-0">{detail}</p> : detail)}
           </div>
         </div>
         {action && <div className="flex-shrink-0">{action}</div>}
       </div>
       {children}
-    </section>
+    </Card>
   );
 }
 
@@ -66,24 +63,13 @@ export function SettingsFold({
 }) {
   const elementId = settingsAnchorId(anchor);
   const [open, setOpen] = useState(() => openAnchor === elementId);
-  const [opened, setOpened] = useState(open);
   useEffect(() => {
-    if (openAnchor === elementId) { setOpen(true); setOpened(true); }
+    if (openAnchor === elementId) setOpen(true);
   }, [openAnchor, elementId]);
   return (
-    <details id={elementId} data-settings-anchor={anchor} open={open} className="border border-retro-text/10 px-2 py-1">
-      <summary
-        className="cursor-pointer text-[10px] uppercase tracking-wider text-retro-text/70"
-        onClick={(event) => {
-          event.preventDefault();
-          setOpen((current) => !current);
-          setOpened(true);
-        }}
-      >
-        {title}
-      </summary>
-      {opened && <div className="mt-2 flex flex-col gap-2">{children}</div>}
-    </details>
+    <Fold id={elementId} data-settings-anchor={anchor} open={open} onOpenChange={setOpen} lazy framed summary={title}>
+      {children}
+    </Fold>
   );
 }
 
@@ -93,34 +79,21 @@ export function SettingsFold({
  * reads; it is only folded away until the operator (or the card's primary
  * button) opens it.
  */
-export function SettingsDetails({ open, onToggle, label, summaryRef, children }: {
+export function SettingsDetails({ open, onToggle, label, summary = "Details", summaryRef, testId, children }: {
   open: boolean;
   summaryRef?: Ref<HTMLElement>;
   onToggle: (open: boolean) => void;
   /** Accessible name, so seven "Details" in one tab stay distinguishable. */
   label?: string;
+  /** Visible words on the toggle; "Details" unless the fold stands outside a card. */
+  summary?: string;
+  testId?: string;
   children: ReactNode;
 }) {
   return (
-    <details
-      open={open}
-      className="text-[10px]"
-      // The browser can open it on its own (find in page); keep the state in step.
-      onToggle={(event) => { if (event.currentTarget.open !== open) onToggle(event.currentTarget.open); }}
-    >
-      <summary
-        ref={summaryRef}
-        className="cursor-pointer text-retro-text/70"
-        aria-label={label}
-        onClick={(event) => {
-          event.preventDefault();
-          onToggle(!open);
-        }}
-      >
-        Details
-      </summary>
-      <div className="mt-2 flex flex-col gap-3">{children}</div>
-    </details>
+    <Fold open={open} onOpenChange={onToggle} summary={summary} summaryLabel={label} summaryRef={summaryRef} data-testid={testId} bodyClassName="gap-3">
+      {children}
+    </Fold>
   );
 }
 
@@ -202,7 +175,7 @@ function namedAction(action: ReactNode, label: string): ReactNode {
  * status line, at most one button, and everything else under a closed Details.
  */
 export function AccountCard({
-  label, status, tone, detail, action, details, children,
+  label, status, tone, detail, action, details, body, statusTestId, detailsTestId, children,
 }: {
   label: string;
   status: string;
@@ -210,11 +183,86 @@ export function AccountCard({
   detail?: ReactNode;
   action?: ReactNode;
   details: CardDetails;
+  /** What the design keeps on top besides the status: a short list such as one row per workflow. */
+  body?: ReactNode;
+  statusTestId?: string;
+  detailsTestId?: string;
   children: ReactNode;
 }) {
   return (
-    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={namedAction(action, label)}>
-      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef}>{children}</SettingsDetails>
+    <SettingsRow label={label} status={status} tone={tone} detail={detail} action={namedAction(action, label)} statusTestId={statusTestId}>
+      {body}
+      <SettingsDetails open={details.open} onToggle={details.setOpen} label={`${label} details`} summaryRef={details.summaryRef} testId={detailsTestId}>{children}</SettingsDetails>
     </SettingsRow>
+  );
+}
+
+/**
+ * A card read failed after an earlier one succeeded: keep the last line seen,
+ * say so, and offer Try again (#1280, Automation cards).
+ */
+export const CARD_LAST_SEEN = "Seraph can't refresh this right now. This is the last state it saw.";
+
+/**
+ * One card's state, computed by a pure function from the panel's own reads.
+ * `action` is the one button's words: it either re-reads (`retry`) or opens
+ * Details on the control with the DOM id `reveal`. It never saves.
+ */
+export interface CardState<Kind extends string = string> {
+  kind: Kind;
+  status: string;
+  tone: SettingsTone;
+  detail?: string;
+  action?: string;
+  reveal?: string;
+  retry?: boolean;
+}
+
+export function markLastSeen<T extends CardState>(card: T): T {
+  return { ...card, tone: card.tone === "bad" ? "bad" : "warn", detail: CARD_LAST_SEEN, action: "Try again", reveal: undefined, retry: true };
+}
+
+/**
+ * The card's one button: Try again re-reads; any other only opens Details and
+ * steps aside. `disabled` holds it while the panel is already reading or
+ * saving, so a late read can't land after a save. `beforeReveal` lets the panel
+ * change what Details shows (a view change, never a save) before it opens.
+ */
+export function cardButton(
+  card: CardState,
+  details: CardDetails,
+  onRetry: () => void,
+  options: { disabled?: boolean; beforeReveal?: () => void } = {},
+): ReactNode {
+  if (!card.action) return null;
+  if (card.retry) {
+    return <Button size="compact" disabled={options.disabled} onClick={onRetry}>{card.action}</Button>;
+  }
+  if (details.open) return null;
+  const reveal = () => {
+    options.beforeReveal?.();
+    details.reveal(card.reveal);
+  };
+  return <Button size="compact" disabled={options.disabled} onClick={reveal}>{card.action}</Button>;
+}
+
+/**
+ * One old tab's content inside a merged tab (#1280 PR 2). The anchor keeps the
+ * old deep link working; the heading is added only where the moved panel does
+ * not already carry the old tab's name. A deep link to the anchor opens the
+ * Details of the cards inside.
+ */
+export function SettingsGroup({ anchor, title, children }: { anchor: string; title?: string; children: ReactNode }) {
+  const target = useContext(SettingsAnchorTargetContext);
+  const deepLink = target?.elementId === settingsAnchorId(anchor) ? target.count : null;
+  return (
+    <SettingsDeepLinkContext.Provider value={deepLink}>
+    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4 empty:hidden">
+      {title && (
+        <div className="ui-label px-1">{title}</div>
+      )}
+      {children}
+    </section>
+    </SettingsDeepLinkContext.Provider>
   );
 }

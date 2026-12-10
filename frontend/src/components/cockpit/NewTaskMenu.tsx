@@ -58,8 +58,11 @@ export interface NewTaskMenuProps {
 /**
  * One "New task" button whose menu lists the kinds of task the server reports
  * (#1368). A kind that can't be started now is shown with its reason and
- * cannot be chosen. Arrow keys, Home and End move; Enter or Space chooses;
- * Escape closes and returns focus to the button.
+ * cannot be chosen. The list is read on mount and again each time the menu
+ * opens, so availability is current; a list already shown stays on screen
+ * while it is read again. Arrow keys, Home and End move; Enter (on key down)
+ * or Space (on key up, so its click never lands on New task) chooses; Escape
+ * and Tab close and return focus to the button.
  */
 export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps) {
   const [open, setOpen] = useState(false);
@@ -67,28 +70,34 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
   const [items, setItems] = useState<TaskTypeItem[]>([]);
   const ownButtonRef = useRef<HTMLButtonElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // True once a list (possibly empty) has been shown, so a reload keeps it.
+  const shownRef = useRef(false);
   const focusOnOpen = useRef<"first" | "last" | null>(null);
   const requestRef = useRef(0);
   const baseId = useId();
   const menuId = `${baseId}-menu`;
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (keepShown = false) => {
     const request = ++requestRef.current;
-    setStatus("loading");
+    if (!(keepShown && shownRef.current)) setStatus("loading");
     try {
       const response = await apiFetch(`${API_URL}${TASK_TYPES_PATH}`);
       const payload: unknown = await response.json().catch(() => null);
       if (request !== requestRef.current) return;
       const parsed = response.ok ? parseTaskTypes(payload) : null;
       if (parsed === null) {
+        shownRef.current = false;
         setStatus("error");
         return;
       }
+      shownRef.current = true;
       setItems(parsed);
       setStatus(parsed.length ? "ready" : "empty");
     } catch {
-      if (request === requestRef.current) setStatus("error");
+      if (request === requestRef.current) {
+        shownRef.current = false;
+        setStatus("error");
+      }
     }
   }, []);
 
@@ -120,10 +129,12 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
     return () => document.removeEventListener("mousedown", onPointerDown);
   }, [open]);
 
+  const menuItems = () => Array.from(popupRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+
   // Move focus into the menu once it is drawn and ready.
   useEffect(() => {
     if (!open || status !== "ready" || !focusOnOpen.current) return;
-    const nodes = itemRefs.current.filter((node): node is HTMLButtonElement => Boolean(node));
+    const nodes = menuItems();
     const target = focusOnOpen.current === "last" ? nodes[nodes.length - 1] : nodes[0];
     focusOnOpen.current = null;
     target?.focus();
@@ -132,6 +143,7 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
   const openMenu = (focus: "first" | "last") => {
     focusOnOpen.current = focus;
     setOpen(true);
+    void load(true);
   };
 
   const onButtonKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
@@ -154,8 +166,11 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
     onChoose(item.id);
   };
 
+  const focusedItem = (nodes: HTMLButtonElement[], index: number) =>
+    index >= 0 ? items.find((item) => item.id === nodes[index]?.dataset.taskType) : undefined;
+
   const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    const nodes = itemRefs.current.filter((node): node is HTMLButtonElement => Boolean(node));
+    const nodes = menuItems();
     const index = nodes.findIndex((node) => node === document.activeElement);
     let next: number | null = null;
     if (event.key === "ArrowDown") next = index < 0 ? 0 : (index + 1) % nodes.length;
@@ -168,15 +183,21 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
       close(true);
       return;
     } else if (event.key === "Tab") {
-      close(false);
+      close(true);
       return;
-    } else if (event.key === "Enter" || event.key === " ") {
-      // Handled here so a key press never also fires the button's own click.
-      const item = index >= 0 ? items[index] : undefined;
+    } else if (event.key === "Enter") {
+      // Handled here, and its default prevented, so Enter never also clicks.
+      const item = focusedItem(nodes, index);
       if (item) {
         event.preventDefault();
         choose(item);
       }
+      return;
+    } else if (event.key === " ") {
+      // Space chooses on key up (below). Preventing its key-down default stops
+      // the item's own click; choosing on key up means the click a browser
+      // sends on Space release never lands on New task after focus moves there.
+      if (index >= 0) event.preventDefault();
       return;
     }
     if (next !== null && nodes.length) {
@@ -185,7 +206,14 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
     }
   };
 
-  itemRefs.current = [];
+  const onMenuKeyUp = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== " ") return;
+    const nodes = menuItems();
+    const item = focusedItem(nodes, nodes.findIndex((node) => node === document.activeElement));
+    if (!item) return;
+    event.preventDefault();
+    choose(item);
+  };
 
   return (
     <div className="new-task-menu">
@@ -201,7 +229,7 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
         New task
       </Button>
       {open && (
-        <div ref={popupRef} className="new-task-menu-popup" onKeyDown={onMenuKeyDown}>
+        <div ref={popupRef} id={menuId} className="new-task-menu-popup" onKeyDown={onMenuKeyDown} onKeyUp={onMenuKeyUp}>
           <LoadState
             state={status}
             loading="Loading the kinds of task you can start…"
@@ -209,7 +237,7 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
             onRetry={() => void load()}
             empty={<EmptyState title="No kinds of task are offered right now" titleLevel={3}>Seraph reported none. Check Settings, then open this menu again.</EmptyState>}
           >
-            <ul id={menuId} role="menu" aria-label="New task" className="new-task-menu-list">
+            <ul role="menu" aria-label="New task" className="new-task-menu-list">
               {items.map((item, index) => {
                 const reason = reasonFor(item);
                 const labelId = `${baseId}-label-${index}`;
@@ -217,7 +245,6 @@ export function NewTaskMenu({ supported, onChoose, buttonRef }: NewTaskMenuProps
                 return (
                   <li key={item.id} role="none">
                     <button
-                      ref={(node) => { itemRefs.current[index] = node; }}
                       type="button"
                       role="menuitem"
                       tabIndex={-1}

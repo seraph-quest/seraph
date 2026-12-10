@@ -58,7 +58,36 @@ describe("NewTaskMenu", () => {
     expect(items.map((item) => item.getAttribute("data-task-type"))).toEqual(SERVER_TYPES.map((item) => item.id));
     SERVER_TYPES.forEach((type, index) => expect(items[index]).toHaveAccessibleName(type.label));
     expect(screen.getByRole("menuitem", { name: "Water the plants" })).toHaveAccessibleDescription("Plants get water.");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Read once on mount and again when the menu opened.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads the list again each time it opens, keeping the shown list on screen meanwhile", async () => {
+    let answer: TaskTypeItem[] = SERVER_TYPES;
+    let release: () => void = () => {};
+    fetchMock.mockImplementation(() => {
+      const payload = { task_types: answer };
+      return answer === SERVER_TYPES
+        ? Promise.resolve(response(payload))
+        : new Promise((done) => { release = () => done(response(payload)); });
+    });
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    await openMenu();
+    expect(screen.getByRole("menuitem", { name: "Water the plants" })).not.toHaveAttribute("aria-disabled");
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Water the plants" }), { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    const callsBefore = fetchMock.mock.calls.length;
+
+    answer = SERVER_TYPES.map((item) => item.id === "alpha" ? { ...item, available: false, unavailable_reason: "Connect a garden first." } : item);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore + 1);
+    // The earlier list stays while the new one is read: no Loading flash.
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Water the plants" })).not.toHaveAttribute("aria-disabled");
+    await act(async () => { release(); });
+    const alpha = screen.getByRole("menuitem", { name: "Water the plants" });
+    await waitFor(() => expect(alpha).toHaveAttribute("aria-disabled", "true"));
+    expect(alpha).toHaveAccessibleDescription("Plants get water. Connect a garden first.");
   });
 
   it("chooses an available type, closes the menu and leaves focus on the button", async () => {
@@ -162,6 +191,8 @@ describe("NewTaskMenu", () => {
     ["a lost connection", () => Promise.reject(new TypeError("connection lost"))],
     ["an answer that is not a task-type list", () => Promise.resolve(response({ unexpected: true }))],
   ])("shows an error with Try again after %s, and Try again reads the list again", async (_name, failure) => {
+    // Both the read on mount and the read on open fail.
+    fetchMock.mockImplementationOnce(failure);
     fetchMock.mockImplementationOnce(failure);
     fetchMock.mockImplementation(() => Promise.resolve(response({ task_types: SERVER_TYPES })));
     render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
@@ -169,7 +200,48 @@ describe("NewTaskMenu", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("The list of tasks you can start didn't load.");
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("menuitem", { name: "Water the plants" })).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("chooses with Space on key up, so the release never clicks New task", async () => {
+    serve({ task_types: SERVER_TYPES });
+    const onChoose = vi.fn();
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={onChoose} />);
+    const { button } = await openMenu();
+    const item = await screen.findByRole("menuitem", { name: "Water the plants" });
+    await waitFor(() => expect(document.activeElement).toBe(item));
+    // Key down only prevents the item's own activation; nothing is chosen yet.
+    expect(fireEvent.keyDown(item, { key: " " })).toBe(false);
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.keyUp(item, { key: " " });
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenCalledWith("alpha");
+    expect(document.activeElement).toBe(button);
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    // A key up arriving on New task afterwards does not reopen it or choose again.
+    fireEvent.keyUp(button, { key: " " });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    // Enter's default is prevented too, so it never also clicks.
+    fireEvent.click(button);
+    const again = await screen.findByRole("menuitem", { name: "Sweep the floor" });
+    again.focus();
+    expect(fireEvent.keyDown(again, { key: "Enter" })).toBe(false);
+    expect(onChoose).toHaveBeenLastCalledWith("gamma");
+  });
+
+  it("closes on Tab and returns focus to New task", async () => {
+    serve({ task_types: SERVER_TYPES });
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    const { button, menu } = await openMenu();
+    expect(button).toHaveAttribute("aria-controls");
+    expect(document.getElementById(button.getAttribute("aria-controls") ?? "")).toContainElement(menu);
+    const item = screen.getByRole("menuitem", { name: "Water the plants" });
+    fireEvent.keyDown(item, { key: "Tab" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+    expect(button).not.toHaveAttribute("aria-controls");
   });
 
   it("says when the server offers no task types", async () => {

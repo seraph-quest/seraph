@@ -190,8 +190,8 @@ rest of its changes.
   about what it does, and opens the same form as before; for example
   **Isolated JSON formatter** is now **Tidy up JSON** and **Repository
   repair** is **Fix code in a repository**. A kind that can't start right now
-  is shown with the reason. The list comes from Seraph itself, not from a
-  list in the app, and the menu works from the keyboard.
+  is shown with the reason. Which kinds are offered, and whether each can
+  start, comes from Seraph. The menu works from the keyboard.
 
 ### Fixes
 

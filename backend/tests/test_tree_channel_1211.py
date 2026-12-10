@@ -80,6 +80,26 @@ def _node() -> Path:
     return node
 
 
+# Starts a program with given descriptors moved to fixed numbers: `src:dst ... -- program args`. Not a shell: dash,
+# Debian's /bin/sh, refuses two-digit descriptors in a redirection ("Bad fd number").
+_ON_FDS = ("import fcntl, os, sys\n"
+           "end = sys.argv.index('--')\n"
+           "moves = [tuple(int(part) for part in pair.split(':')) for pair in sys.argv[1:end]]\n"
+           "# Copies first, above every target, so no move overwrites another's source; each target is then a fresh\n"
+           "# duplicate that the program inherits.\n"
+           "above = max(target for _source, target in moves) + 1\n"
+           "copies = [(fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, above), target) for source, target in moves]\n"
+           "for copy, target in copies:\n"
+           "    os.dup2(copy, target)\n"
+           "    os.set_inheritable(target, True)\n"
+           "os.execv(sys.argv[end + 1], sys.argv[end + 1:])\n")
+
+
+def _on_fds(moves: dict[int, int], argv: list[str]) -> list[str]:
+    return [sys.executable, "-I", "-c", _ON_FDS, *(f"{source}:{target}" for source, target in moves.items()), "--",
+            *argv]
+
+
 # Every tree a test started, so its stderr (where Node and the tree say why they failed) is shown with a failure.
 _TREES: list["Tree"] = []
 
@@ -126,8 +146,7 @@ class Tree:
         _TREES.append(self)
         try:
             self.process = spawned.popen(
-                ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{to_tree_read} 4>&{from_tree_write}', str(node), *flags,
-                 *imports, program],
+                _on_fds({to_tree_read: 3, from_tree_write: 4}, [str(node), *flags, *imports, program]),
                 cwd="/", env=dict(CHILD_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=self.errors, pass_fds=(to_tree_read, from_tree_write))
         finally:
@@ -468,7 +487,7 @@ def test_the_supervisor_starts_the_tree_and_the_worker_starts_none():
     root = PACKAGE_ROOT / "src"
     managed = (root / "managed.ts").read_text()
     host = (root / "worker_host.ts").read_text()
-    assert "TREE_PROGRAM" in managed and "spawn(process.execPath, [program]" in host
+    assert "TREE_PROGRAM" in managed and "spawn(process.execPath, treeArgv(program)" in host
     tree = (root / "tree_process.ts").read_text()
     assert "serveTree(input, output, undefined, false, fenced)" in tree and "process.exit(TREE_FENCED)" in tree
     assert "fromWorker: 3, toWorker: 4" in tree
@@ -556,8 +575,8 @@ def _supervise(spawned, tmp_path, plugin: str, *, session: bool = True) -> tuple
     launch_read, launch_write = os.pipe()
     try:
         supervisor = spawned.popen(
-            ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{launch_read}', str(_node()), "--input-type=module", "-e",
-             _SUPERVISE % str(PACKAGE_ROOT / "dist/src/worker_host.js")],
+            _on_fds({launch_read: 3}, [str(_node()), "--input-type=module", "-e",
+                                       _SUPERVISE % str(PACKAGE_ROOT / "dist/src/worker_host.js")]),
             pass_fds=(launch_read,), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**CHILD_ENV, "T_PY": sys.executable, "T_ROOT": str(root), "T_TREE": str(tree)})
     finally:

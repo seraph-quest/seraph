@@ -831,7 +831,8 @@ class CordisHost:
         previous_reason = self.reason
         process = self.process
         # Whether the tree's end had gone before this stop closes the worker's own.
-        channel_ended = getattr(process, "channel_ended", False)
+        # Only a session on the supervisor's channel can say so; anything else (a separately run tree) never did.
+        channel_ended = getattr(process, "channel_ended", False) is True
         if process is None:
             if self._cleanup_state == "pending":
                 self._cleanup_state = "clean"
@@ -893,7 +894,7 @@ class CordisHost:
             except (HostBlocked, ProtocolError, asyncio.TimeoutError, OSError):
                 self._cordis_disposal = "unconfirmed"
         if not self._reaped:
-            if getattr(process, "orderly_only", False) and not self._tree_served and channel_ended:
+            if getattr(process, "orderly_only", False) is True and not self._tree_served and channel_ended:
                 # The tree ended without ever answering a hello: it did not start. Cordis stays blocked and the
                 # worker keeps serving management, settings and repair; restarting would only fail the same way.
                 # (A tree that is alive but did not answer in time is not this: the worker stops, below.)

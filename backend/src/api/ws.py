@@ -38,6 +38,8 @@ from src.audit.repository import audit_repository
 from src.api.profile import get_or_create_profile, mark_onboarding_complete, reset_onboarding
 from src.api.chat import (
     ChatAuthorityError,
+    chat_stream_uncertain_message,
+    chat_timeout_message,
     ChatIngressValidationError,
     _bind_chat_principal,
     build_chat_ingress_envelope,
@@ -1155,7 +1157,7 @@ async def websocket_chat(websocket: WebSocket):
                     await websocket.send_text(
                         WSResponse(
                             type="error",
-                            content="The model took too long to answer. Try again.",
+                            content=chat_timeout_message(await current_chat_route()),
                             session_id=session.id,
                             seq=_next_seq(),
                         ).model_dump_json()
@@ -1201,11 +1203,7 @@ async def websocket_chat(websocket: WebSocket):
                         exc_info=True,
                     )
                     safe_error = await redact_secrets_in_text(str(exc) or "provider stream failed")
-                    uncertain_message = (
-                        "The model's answer stopped before Seraph knew it was complete. "
-                        "Seraph didn't retry on its own, because it can't tell how far the model got. "
-                        "Send the message again if you want to retry."
-                    )
+                    uncertain_message = chat_stream_uncertain_message(await current_chat_route())
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",

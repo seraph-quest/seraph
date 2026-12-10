@@ -442,7 +442,7 @@ def test_ws_broken_direct_stream_keeps_honest_uncertainty_like_legacy(tmp_path, 
         return shape(frames), env.messages(frames[0]["session_id"]), env.turns()
     legacy, cordis = both(tmp_path, monkeypatch, lambda: [], drive)
     assert legacy[0] == cordis[0] and legacy[1] == cordis[1]
-    assert cordis[0][-1][0] == "error" and "can't tell how far the model got" in cordis[0][-1][1]
+    assert cordis[0][-1][0] == "error" and "Seraph didn't retry on its own, because it can't tell how far" in cordis[0][-1][1]
     # The committed user row stays; no assistant row is invented; the turn is honestly blocked.
     assert [role for role, _ in cordis[1]] == ["user"]
     assert cordis[2] == [("blocked", "provider_outcome_uncertain")]

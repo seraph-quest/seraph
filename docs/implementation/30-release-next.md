@@ -114,9 +114,13 @@ rest of its changes.
   - The tab names are larger, and the Settings window keeps the same height
     on every tab, so it no longer jumps when you switch tabs.
 - **Fewer mentions of OpenRouter**
-  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Chat
-  timeouts now say "The model took too long to answer. Try again.", and a
-  reply that stops early explains that Seraph didn't retry on its own. Chat
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). A chat
+  timeout, or a reply that stops early, now names where the model runs, such
+  as "NEAR took too long to answer. Try again; if it keeps happening, check
+  Settings → Model." or "Your own server took too long to answer. Check that
+  it is running, then see Settings → Model." If Seraph can't tell which, it
+  says "The model" and still points to Settings → Model. A reply that stops
+  early also says Seraph didn't retry on its own. Chat
   without a sign-in says "Sign in to Seraph before you chat." The Background
   jobs card, calendar meeting prep, the research dossier, the Work Board's
   retired-route reason and the proposal and planning errors now point to

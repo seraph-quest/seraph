@@ -321,6 +321,25 @@ describe("Settings tabs (#1280 PR 2)", () => {
     expect(within(group).queryByText("Workflows")).not.toBeInTheDocument();
   });
 
+  it("scrolls a narrow tab bar sideways to the active tab, never the body", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    const bar = tabBar();
+    // A 300px bar holding 600px of tabs; each tab is 100px wide.
+    Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 600 });
+    Object.defineProperty(bar, "clientWidth", { configurable: true, value: 300 });
+    Object.defineProperty(bar, "scrollLeft", { configurable: true, writable: true, value: 0 });
+    bar.getBoundingClientRect = () => ({ left: 0, width: 300 } as DOMRect);
+    within(bar).getAllByRole("button").forEach((button, index) => {
+      button.getBoundingClientRect = () => ({ left: index * 100 - bar.scrollLeft, width: 100 } as DOMRect);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
+    expect(bar.scrollLeft).toBe(300);
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    expect(bar.scrollLeft).toBe(0);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
   it("shows the release version in the footer, not a fixed v0.1", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);

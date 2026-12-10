@@ -2104,8 +2104,8 @@ complete once it merges. Its slices, in order:
 
 Evidence is component and intercepted-transport tests for every slice. The
 Accounts, Automation and Extensions card slices also had mocked-API browser
-checks at 1440, 1024 and 390 px in dark and light; the last slice's window
-changes have not been checked in a browser yet. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
+checks at 1440, 1024 and 390 px in dark and light. For the last slice:
+Browser-checked with fixtures at 1440, 1280×600 and 390×667 in dark and light: the window keeps one height, the body scrolls under a one-row tab bar, the version stays at the bottom, and deep links land below the tab bar. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 

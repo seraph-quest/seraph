@@ -4168,7 +4168,8 @@ option with one plain line:
 The Settings window keeps one height on every tab (at most 820px, or the
 screen height less the margin on a short screen), so switching tabs doesn't
 resize it; the content scrolls inside under the sticky tab bar, whose labels
-are 12px. The footer shows the release version from
+are 12px. Under 640px wide the tabs stay one row that scrolls sideways, and
+the active tab is scrolled into view in that row. The footer shows the release version from
 `frontend/src/config/release.ts` (for example "Seraph v2026.12.2"), not a fixed
 number.
 

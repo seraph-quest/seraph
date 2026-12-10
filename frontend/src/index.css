@@ -1619,6 +1619,21 @@ body {
   background-color: var(--cockpit-bg);
 }
 
+/* #1280: on a narrow screen the six tabs stay one row that scrolls sideways,
+   instead of wrapping to three rows of the sticky bar. flex-shrink: 0 keeps
+   the scrolling bar from being squashed by the body's flex column. */
+@media (max-width: 639px) {
+  .cockpit-settings-tabbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
+  .cockpit-settings-tabbar > button {
+    flex-shrink: 0;
+  }
+}
+
 .cockpit-settings-scope [data-settings-anchor],
 .cockpit-settings-scope #settings-model-card {
   scroll-margin-top: var(--settings-tabbar-offset, 48px);

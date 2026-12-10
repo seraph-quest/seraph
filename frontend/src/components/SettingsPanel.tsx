@@ -155,6 +155,20 @@ export function SettingsPanel() {
     requestedSectionRef.current = null;
     wasOpenRef.current = settingsPanelOpen;
   }, [settingsPanelOpen]);
+  // On a narrow screen the tab bar scrolls sideways (#1280): keep the active
+  // tab in view. Only the bar's scrollLeft moves; scrollIntoView would also
+  // scroll the body.
+  useEffect(() => {
+    const bar = tabBarRef.current;
+    if (!settingsPanelOpen || !bar || bar.scrollWidth <= bar.clientWidth) return;
+    const active = bar.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    if (!active) return;
+    // Position inside the bar's scrolled content, from the rendered boxes.
+    const left = active.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
+    const right = left + active.getBoundingClientRect().width;
+    if (left < bar.scrollLeft) bar.scrollLeft = left;
+    else if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth;
+  }, [activeSection, settingsPanelOpen]);
   // Panels above the target load their data after the tab mounts and push it
   // down. Re-place the target whenever the tab content (or the sticky tab bar)
   // changes size, until the operator scrolls, types, touches or clicks inside

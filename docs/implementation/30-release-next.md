@@ -237,8 +237,10 @@ rest of its changes.
 
 - **CI runs only the suites a pull request can affect**
   ([#1493](https://github.com/seraph-quest/seraph/issues/1493)). A pull
-  request into `develop` that changes only the interface or the docs no longer
-  runs the 16 backend test shards (about 5 runner-hours). It runs
+  request into `develop` (or any branch other than `main`) that changes only
+  the interface or the docs no longer runs the backend suites: the 16 backend
+  test shards (about 4.5 runner-hours), changed-test stress, the quarantine
+  lane, the container sandbox and the determinism check. It runs
   `docs-contract`, `frontend-tests` when the interface changed, and one job
   with the backend tests that read `frontend/` or `docs/` files, listed in
   `backend/tests/cross_area_reads.txt`. A backend-only pull request no longer

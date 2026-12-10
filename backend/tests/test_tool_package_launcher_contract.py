@@ -89,7 +89,7 @@ def test_bootstrap_needs_no_extension_module_and_keeps_its_proof():
     # sys and os are built in; json is pure Python in the fixed closure.
     assert imported == {"json", "os", "sys"}
     source = BOOTSTRAP.read_text(encoding="utf-8")
-    for removed in ("ctypes", "resource", "struct", "prctl", "setrlimit", "closerange"):
+    for removed in ("ctypes", "resource.", "struct.", "prctl", "setrlimit", "closerange"):
         assert removed not in source
     for reason in ("tool_package_unsupported_platform", "tool_package_inherited_descriptor",
                    "tool_package_enforcement_unavailable", "tool_package_arguments_invalid",

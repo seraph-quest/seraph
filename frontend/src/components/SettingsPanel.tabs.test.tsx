@@ -83,9 +83,9 @@ const OLD_SECTIONS: ReadonlyArray<[SettingsSectionId, SettingsTabId, string | nu
   ["guardian", "automation", "guardian", "panel-guardian"],
   ["repo-sandbox", "automation", "repo-sandbox", "panel-repo-sandbox"],
   ["background-jobs", "automation", "background-jobs", "panel-background-jobs"],
-  ["skills", "extensions", "skills", "text:No skills loaded"],
-  ["discover", "extensions", "discover", "text:No catalog items available"],
-  ["mcp", "extensions", "mcp", "text:No servers configured"],
+  ["skills", "extensions", "skills", "text:No skills yet."],
+  ["discover", "extensions", "discover", "text:Nothing to add right now."],
+  ["mcp", "extensions", "mcp", "text:No MCP servers yet."],
   ["audit", "diagnostics", "audit", "panel-audit"],
 ];
 
@@ -297,7 +297,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
     fireEvent.click(screen.getByRole("button", { name: "Extensions" }));
-    expect(await screen.findByText("No servers configured")).toBeInTheDocument();
+    expect(await screen.findByText("No MCP servers yet.")).toBeInTheDocument();
     const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     for (const path of ["/api/skills", "/api/catalog", "/api/mcp/servers"]) {
       expect(urls.some((url) => url.includes(path))).toBe(true);

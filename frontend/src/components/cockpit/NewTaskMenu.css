@@ -78,10 +78,11 @@
   color: var(--cockpit-warning);
 }
 
-/* Under 640px the conversation dock is stacked above Work at z-index 1000,
-   and a menu opened upward would slide under it. While it is open, the menu
-   sits above the dock; it closes before any dialog or drawer opens. */
-@media (max-width: 639.98px) {
+/* At 768px and narrower the conversation dock is stacked above Work at
+   z-index 1000 (CockpitShell.css), and a menu opened upward would slide
+   under it. While it is open, the menu sits above the dock; choosing an item
+   or pressing outside closes it. */
+@media (max-width: 768px) {
   .new-task-menu-popup {
     z-index: 1001;
   }

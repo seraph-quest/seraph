@@ -205,7 +205,6 @@ export interface OperatorSurfacePaneProps {
   primaryApprovalTriageEntry: OperatorTriageEntry | null;
   primaryEvidenceEntry: OperatorEvidenceEntry | null;
   primaryWorkflowTriageEntry: OperatorTriageEntry | null;
-  runbooks: RunbookInfo[];
   runtimeReceipt: RuntimeReceipt | null;
   savedRunbooks: RunbookInfo[];
   setOperatorStatus: Dispatch<SetStateAction<string | null>>;
@@ -268,7 +267,6 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
   primaryApprovalTriageEntry,
   primaryEvidenceEntry,
   primaryWorkflowTriageEntry,
-  runbooks,
   runtimeReceipt,
   savedRunbooks,
   setOperatorStatus,
@@ -364,7 +362,6 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
     updateToolPolicy,
   } = actions;
   const sessionId = useChatStore((s) => s.sessionId);
-  const sessions = useChatStore((s) => s.sessions);
   const setSettingsPanelOpen = useChatStore((s) => s.setSettingsPanelOpen);
   const switchSession = useChatStore((s) => s.switchSession);
 

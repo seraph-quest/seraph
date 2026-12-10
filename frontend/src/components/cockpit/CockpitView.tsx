@@ -7794,11 +7794,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       .sort((left, right) => right.sortKey - left.sortKey || left.label.localeCompare(right.label))
       .slice(0, 3);
   }, [
+    // resolveArtifactLineage reads the lineage runs and both run indexes (#1368).
+    artifactLineageRunsWithArtifacts,
     auditEvents,
     artifacts,
     pendingApprovals,
     recentTrace,
     sessionTitleById,
+    workflowRunById,
+    workflowRunByIdentity,
   ]);
   const operatorWorkflowEntries = useMemo<OperatorWorkflowEntry[]>(() => {
     const seen = new Set<string>();
@@ -15023,7 +15027,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   primaryApprovalTriageEntry={primaryApprovalTriageEntry}
                   primaryEvidenceEntry={primaryEvidenceEntry}
                   primaryWorkflowTriageEntry={primaryWorkflowTriageEntry}
-                  runbooks={runbooks}
                   runtimeReceipt={runtimeReceipt}
                   savedRunbooks={savedRunbooks}
                   setOperatorStatus={setOperatorStatus}

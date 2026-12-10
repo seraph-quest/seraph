@@ -73,7 +73,8 @@ from src.vault.redaction import redact_secrets_in_text
 from src.vlm_runtime import direct_local_chat_route_error
 from src.runtime_plugins.cutover import legacy_turns
 from src.runtime_plugins.agent_turns import (AGENT_LOOP_DOMAIN, CordisTurn, TurnBlocked, enter_chat_route,
-                                             chat_runtime_unavailable_message, replayed_ingress_is_duplicate,
+                                             chat_runtime_unavailable_message, current_chat_route,
+                                             replayed_ingress_is_duplicate,
                                              turn_blocked_message,
                                              turn_failure_reason)
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
@@ -90,6 +91,48 @@ from src.model_fabric import NoCompliantModelRouteError
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+# Chat failures name where the model runs (#1280): NEAR, your own server, or,
+# when the route can't be read, a neutral "the model". Each points to Settings → Model.
+_CHAT_TIMEOUT_TEXT = {
+    "near_tee": "NEAR took too long to answer. Try again; if it keeps happening, check Settings → Model.",
+    "own_server": "Your own server took too long to answer. Check that it is running, then see Settings → Model.",
+    None: "The model took too long to answer. Try again; if it keeps happening, check Settings → Model.",
+}
+_CHAT_STREAM_UNCERTAIN_TEXT = {
+    "near_tee": (
+        "NEAR's answer stopped before Seraph knew it was complete. "
+        "Seraph didn't retry on its own, because it can't tell how far NEAR got. "
+        "Send the message again if you want to retry; if it keeps happening, check Settings → Model."
+    ),
+    "own_server": (
+        "Your own server's answer stopped before Seraph knew it was complete. "
+        "Seraph didn't retry on its own, because it can't tell how far your server got. "
+        "Check that it is running, then send the message again; see Settings → Model."
+    ),
+    None: (
+        "The model's answer stopped before Seraph knew it was complete. "
+        "Seraph didn't retry on its own, because it can't tell how far the model got. "
+        "Send the message again if you want to retry; if it keeps happening, check Settings → Model."
+    ),
+}
+
+
+def _chat_provider(route: object) -> str | None:
+    """``near_tee`` or ``own_server`` from the effective chat route; None when unknown."""
+    provider = str(route.get("provider") or "").strip() if isinstance(route, dict) else ""
+    return provider if provider in {"near_tee", "own_server"} else None
+
+
+def chat_timeout_message(route: object) -> str:
+    """Text for a chat timeout on ``route`` (callers pass the route read after the failure)."""
+    return _CHAT_TIMEOUT_TEXT[_chat_provider(route)]
+
+
+def chat_stream_uncertain_message(route: object) -> str:
+    """Text for a chat stream that ended early on ``route`` (callers pass the route read after the failure)."""
+    return _CHAT_STREAM_UNCERTAIN_TEXT[_chat_provider(route)]
 
 
 async def _route_block_detail(error: BaseException, *, provider_contacted: bool = False) -> dict[str, object]:
@@ -274,7 +317,7 @@ def _bind_chat_principal(
         principal = get_current_trust_principal()
     if principal is None:
         raise ChatAuthorityError(
-            "Chat requires an authenticated operator before OpenRouter inference.",
+            "Sign in to Seraph before you chat.",
             status_code=401,
             code="chat_authentication_required",
         )
@@ -850,7 +893,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                         "runtime": "direct-openrouter-chat",
                     },
                 )
-                raise HTTPException(status_code=504, detail="OpenRouter chat timed out — try again")
+                raise HTTPException(status_code=504, detail=chat_timeout_message(await current_chat_route()))
             except NoCompliantModelRouteError as exc:
                 await cordis_blocked(NoCompliantModelRouteError.code)
                 safe_reason = await redact_secrets_in_text(str(exc) or NoCompliantModelRouteError.code)
@@ -1159,7 +1202,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     "request_id": llm_request_id,
                 },
             )
-            raise HTTPException(status_code=504, detail="Agent timed out — try a simpler request")
+            raise HTTPException(status_code=504, detail=chat_timeout_message(await current_chat_route()))
         except asyncio.CancelledError:
             if cordis_turn is not None:
                 cordis_turn.cancel()

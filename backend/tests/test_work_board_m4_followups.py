@@ -67,6 +67,57 @@ def test_proposal_route_binding_uses_canonical_seraph_route(model_fabric_workspa
     assert contract_hash == near_tee_vertical_route("strategist_agent").profile_contract_hash
 
 
+def _legacy_proposal_route(monkeypatch, *, policy, profile):
+    """Reach the retained legacy checks in ``_route_binding`` with no provider contact."""
+    from src.model_fabric import near_tee_vertical, retirement
+    monkeypatch.setattr(triage_service, "effective_workload_policy", lambda _route: policy)
+    monkeypatch.setattr(retirement, "inactive_route_reason", lambda _route: None)
+    monkeypatch.setattr(retirement, "openrouter_retired", lambda: False)
+    monkeypatch.setattr(near_tee_vertical, "near_tee_vertical_route", lambda _route: None)
+    monkeypatch.setattr(triage_service, "resolve_runtime_profile", lambda **_kwargs: "legacy.text")
+    monkeypatch.setattr(triage_service, "provider_profiles", lambda: {"legacy.text": profile})
+    monkeypatch.setattr(triage_service, "fallback_model_ids", lambda **_kwargs: ())
+
+
+@pytest.mark.parametrize(("policy", "profile", "code", "message"), [
+    (SimpleNamespace(fallback_allowed=True), None, "openrouter_fallback_forbidden",
+     "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model."),
+    (SimpleNamespace(fallback_allowed=False, allowed_provider_kinds=("near_tee",)), None,
+     "openrouter_policy_unavailable",
+     "Proposals aren't set to a model Seraph can use here, so nothing was sent. Check Settings → Model."),
+    (SimpleNamespace(fallback_allowed=False, allowed_provider_kinds=()),
+     SimpleNamespace(provider_kind="openrouter", api_base="https://openrouter.ai/api/v1",
+                     fallback_models=("backup/model",), contract_hash="h"),
+     "openrouter_fallback_forbidden",
+     "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model."),
+])
+def test_proposal_route_refusals_say_what_to_fix(monkeypatch, policy, profile, code, message):
+    # #1280: plain words that point to Settings → Model; the codes stay.
+    _legacy_proposal_route(monkeypatch, policy=policy, profile=profile)
+    with pytest.raises(BoardError) as refused:
+        triage_service._route_binding()
+    assert refused.value.code == code
+    assert refused.value.message == message
+
+
+async def test_planning_without_a_text_model_says_what_to_fix(monkeypatch):
+    # #1280: the retained legacy planning check refuses before any group, job or contact.
+    from src.model_fabric import effective_policy, near_tee_vertical, retirement
+    from src.work_board.general_task_planner import GeneralTaskPlanner
+    monkeypatch.setattr(retirement, "inactive_route_reason", lambda _route: None)
+    monkeypatch.setattr(retirement, "openrouter_retired", lambda: False)
+    monkeypatch.setattr(near_tee_vertical, "near_tee_vertical_route", lambda _route: None)
+    disabled_setup = SimpleNamespace(schema_version="legacy", enabled=False)
+    monkeypatch.setattr(effective_policy, "current_inference_policy",
+                        lambda: (SimpleNamespace(openrouter_setup=disabled_setup), "digest"))
+    task_input = SimpleNamespace(inference_egress_acknowledged=True, limits=SimpleNamespace(max_inference_calls=1))
+    with pytest.raises(BoardError) as refused:
+        await GeneralTaskPlanner().propose(None, OWNER, task_input, [SimpleNamespace(tool_id="notes")], 1, "plan-key")
+    assert refused.value.code == "general_task_planning_route_unavailable"
+    assert refused.value.message == (
+        "The text model for planning isn't available, so nothing was sent. Check Settings → Model.")
+
+
 def test_exhausted_pre_contact_proposal_is_reconciliation_only():
     proposal = WorkBoardProposal(
         proposal_id="proposal-attempt-budget-exhausted",
@@ -2357,3 +2408,12 @@ async def test_stale_verified_handoff_is_rejected_after_newer_failed_attempt(asy
         assert await review_service.backfill_verified_handoffs(db) == 0
         assert child_backfill.status is WorkBoardStatus.blocked
         assert child_backfill.block_reason == review_service._HANDOFF_RECONCILIATION_REASON
+
+
+def test_near_tee_unsupported_route_label_says_where_to_look():
+    from src.model_fabric import retirement
+
+    assert retirement.inactive_route_label(retirement.NEAR_TEE_ROUTE_UNSUPPORTED_REASON) == (
+        "This capability is not yet available on NEAR TEE; nothing was contacted. "
+        "See Settings → Model (near_tee_route_unsupported)"
+    )

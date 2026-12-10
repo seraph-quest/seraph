@@ -2169,7 +2169,7 @@ def _eval_websocket_chat_timeout_contract() -> dict[str, Any]:
         )
         return {
             "final_type": final_msg["type"],
-            "final_contains_timeout_copy": "taking too long" in final_msg["content"],
+            "final_contains_timeout_copy": "took too long to answer" in final_msg["content"],
             "timeout_seconds": timeout_event["details"]["timeout_seconds"],
             "succeeded_event_present": any(
                 event["event_type"] == "agent_run_succeeded"

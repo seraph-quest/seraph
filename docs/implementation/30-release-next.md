@@ -100,6 +100,37 @@ rest of its changes.
   **Save server** adds it; tool lists, requirements, and the test, token and
   remove buttons are under **Details** too. When a later read fails, a card
   keeps its last line, turns amber and offers **Try again**.
+- **Settings → General is shorter, and the Settings redesign is complete**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
+  - Your operator session (who is signed in, when it ends, **Refresh** and
+    **Sign out**) is under a closed **Session details** on General.
+  - "Policies" is now called **Permissions**. Links to the old Policies
+    section still land there.
+  - Each permission option says in one plain line what it allows. Full tool
+    access now reads "All tools, including shell commands and the vault", and
+    Full MCP access reads "Allow MCP tools; High-Risk Approval decides when
+    to ask".
+  - The Settings footer shows the real Seraph version instead of "v0.1".
+  - The tab names are larger, and the Settings window keeps the same height
+    on every tab, so it no longer jumps when you switch tabs.
+  - On a screen narrower than 640px, the tabs stay in one row that scrolls
+    sideways, and the tab you're on is scrolled into view.
+- **Fewer mentions of OpenRouter**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). A chat
+  timeout (with or without tools), or a reply that stops early, now names where the model runs, such
+  as "NEAR took too long to answer. Try again; if it keeps happening, check
+  Settings → Model." or "Your own server took too long to answer. Check that
+  it is running, then see Settings → Model." If Seraph can't tell which, it
+  says "The model" and still points to Settings → Model. When the agent
+  times out in the chat window, the reply also says you can rephrase or
+  narrow your request. A reply that stops early also says Seraph didn't
+  retry on its own. Chat
+  without a sign-in says "Sign in to Seraph before you chat." The Background
+  jobs card, the capability checks, calendar meeting prep, the research
+  dossier, the Work Board's route-block reasons and the proposal and planning
+  errors now point to
+  Settings → Model instead of naming OpenRouter or the old "Model Fabric"
+  section. Error codes are unchanged.
 
 - **`run_command` now works on macOS** ([#1129](https://github.com/seraph-quest/seraph/issues/1129)).
   It was blocked on macOS (`platform_unsupported`). It now runs under a

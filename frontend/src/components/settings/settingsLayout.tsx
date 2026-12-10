@@ -79,17 +79,19 @@ export function SettingsFold({
  * reads; it is only folded away until the operator (or the card's primary
  * button) opens it.
  */
-export function SettingsDetails({ open, onToggle, label, summaryRef, testId, children }: {
+export function SettingsDetails({ open, onToggle, label, summary = "Details", summaryRef, testId, children }: {
   open: boolean;
   summaryRef?: Ref<HTMLElement>;
   onToggle: (open: boolean) => void;
   /** Accessible name, so seven "Details" in one tab stay distinguishable. */
   label?: string;
+  /** Visible words on the toggle; "Details" unless the fold stands outside a card. */
+  summary?: string;
   testId?: string;
   children: ReactNode;
 }) {
   return (
-    <Fold open={open} onOpenChange={onToggle} summary="Details" summaryLabel={label} summaryRef={summaryRef} data-testid={testId} bodyClassName="gap-3">
+    <Fold open={open} onOpenChange={onToggle} summary={summary} summaryLabel={label} summaryRef={summaryRef} data-testid={testId} bodyClassName="gap-3">
       {children}
     </Fold>
   );

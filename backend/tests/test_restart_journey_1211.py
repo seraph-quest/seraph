@@ -216,8 +216,9 @@ def test_the_bounded_local_journey_survives_a_whole_tree_restart_and_rejects_rev
         output = client.get(f"/api/work-board/tasks/{task_id}/tool-package-output")
         assert output.status_code == 200 and json.loads(output.text) == vector["output"], output.text
 
-        # Revoked access: a second task is queued, then the exact reviewed revoke lands. Its dispatch, the
-        # first task's readback and any new input are all refused.
+        # Revoked access: an input is prepared, then the exact reviewed revoke lands. A task made from it
+        # afterwards is refused at creation or, if admitted, blocked by the dispatcher (never run); the first
+        # task's readback is refused too. (Creating it before the revoke would race the dispatcher.)
         queued_input = _ok(client.post("/api/work-board/input-artifacts", json={
             "schema_version": 1, "capability_id": capability, "goal_id": goal["id"], "goal_revision": 1,
             "input": {"schema_version": 1, "json_text": json.dumps(vector["input"]), "no_learning": True},

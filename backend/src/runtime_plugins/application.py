@@ -581,7 +581,8 @@ async def _full_services(app: FastAPI):
                                                                 cordis_host.reason, cordis_host.state)
                     except Exception:
                         logging.getLogger(__name__).exception("Optional Cordis lifecycle host unavailable")
-                    retirement_prepared = {"state": "waiting", "reason": "legacy_retirement_not_prepared"}
+                    # Unprepared stays ``pending``, so status still reads a retired workspace from its database.
+                    retirement_prepared = {"state": "pending", "reason": "legacy_retirement_not_prepared"}
                     try:
                         # #1211 R2/R3: before any owner moves in this start, decide whether the legacy owner can
                         # retire and take its verified backup, so the backup holds the owners as this start found them.

@@ -542,12 +542,13 @@ async def prepare_legacy_retirement(backup, host) -> dict:
     if pending and not getattr(host, "admitting", False):
         # No running tree can prove them in this start: nothing to retire, so no backup either.
         return {"state": "waiting", "reason": "legacy_retirement_domains_not_cut_over", "domains": pending}
+    from src.db.engine import state_gate
+    gate_failed_before = state_gate()[0] == "failed"
     try:
         receipt = await backup()
     except Exception as exc:  # noqa: BLE001 - any failed backup refuses the one-way step
-        from src.db.engine import state_gate
         reason = getattr(exc, "reason_code", None) or "legacy_retirement_backup_failed"
-        if state_gate()[0] == "failed":
+        if state_gate()[0] == "failed" and not gate_failed_before:
             # The archive step ran but the state provider did not reopen: every session fails until a restart.
             reason = "state_maintenance_resume_failed"
         return {"state": "backup_failed", "reason": reason}

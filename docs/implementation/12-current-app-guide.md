@@ -2160,7 +2160,9 @@ Cordis row counts). Then it raises the SQLite `user_version` from 900 to 901
 (`LEGACY_RETIRED_SCHEMA`) and records one `runtime_composition_legacy_retired` audit
 event with the backup path, its manifest digest and every owner row. If it does not
 retire, it removes the unused archive of this start, so a waiting install does not
-collect one per start, and reports `waiting` or `refused`.
+collect one per start, and reports `waiting` or `refused`. The backup's own
+`runtime_state_maintenance` audit event still records that archive's digest; the
+backend log names its removal.
 
 v2026.12.2 and older refuse a workspace above 900 at start: their `manage.sh` guard
 stops first ("Operator schema startup blocked: workspace requires the

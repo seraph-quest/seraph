@@ -8484,7 +8484,7 @@ sha256sum build/916-embedding-r5/isolated-python
 ```
 
 The approved launcher digest is
-`f3ad06de4cf4d2cf310aaf0397181ae0cf5cb3fb5a46e9b07341f6e20f1a0487`.
+`7712249fa2c8210edf803b94fe882cd2b7dbd2237af6172d8e5de3da94617b4c`.
 Both approved digests come from a build on Ubuntu 26.04.1 x86_64 with
 GCC 15.2.0, libcap 2.75, Ninja 1.13.2, Meson's default build type and a
 CPython 3.12.8 built from the python.org release tarball; another compiler

@@ -2145,7 +2145,9 @@ the boot cutover. Before the cutover, `cutover.prepare_legacy_retirement`:
    `legacy_retirement_domains_not_cut_over`).
 4. Otherwise takes a workspace backup through the state provider's in-process
    maintenance backup (the same `backup_workspace` archive the host CLI restores,
-   published only once a restore accepts it), before this start moves any owner. If
+   published only once a restore accepts it), before this start moves any owner. A
+   workspace with no stored secret gets its vault key first, as a production start
+   creates it, because the backup refuses a root without one. If
    the backup fails or leaves no archive it reports `backup_failed` and changes
    nothing. If the archive was written but the state provider did not reopen after
    it, the reason is `state_maintenance_resume_failed`: every session fails until a

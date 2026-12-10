@@ -133,6 +133,11 @@ async def _create_workspace_defaults() -> None:
         os.makedirs(os.path.join(settings.workspace_dir, name), exist_ok=True)
     if settings.deployment_environment.strip().lower() not in {"prod", "production"}:
         return
+    await _ensure_unused_vault_key()
+
+
+async def _ensure_unused_vault_key() -> None:
+    """Create the vault key while no secret is stored yet; a backup of a production root requires it."""
     try:
         from sqlalchemy import select
         from src.db.engine import get_session
@@ -581,8 +586,13 @@ async def _full_services(app: FastAPI):
                         # #1211 R2/R3: before any owner moves in this start, decide whether the legacy owner can
                         # retire and take its verified backup, so the backup holds the owners as this start found them.
                         from src.runtime_plugins.cutover import prepare_legacy_retirement
-                        retirement_prepared = await prepare_legacy_retirement(
-                            app.state.provider_worker.maintenance_backup, cordis_host)
+
+                        async def pre_retirement_backup() -> dict:
+                            # A fresh managed workspace outside production has no vault key until first use,
+                            # and a backup refuses one without it; create it as a production start does.
+                            await _ensure_unused_vault_key()
+                            return await app.state.provider_worker.maintenance_backup()
+                        retirement_prepared = await prepare_legacy_retirement(pre_retirement_backup, cordis_host)
                     except Exception:
                         logging.getLogger(__name__).exception("Legacy owner retirement not prepared")
                     cutover_ran = False

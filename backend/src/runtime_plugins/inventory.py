@@ -722,6 +722,8 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
             "lifespan_step", _BOOTSTRAP + "asks the facades again after the boot cutover moved a facade domain (#1211)"),
         f"{_LS}prepare_legacy_retirement]": (
             "lifespan_step", _BOOTSTRAP + "the pre-retirement backup, before any owner moves in this start (#1211 R3)"),
+        f"{_LS}_ensure_unused_vault_key]": (
+            "lifespan_step", _BOOTSTRAP + "the vault key a pre-retirement backup requires, before that backup (#1211 R3)"),
         f"{_LS}run_legacy_retirement]": (
             "lifespan_step", _BOOTSTRAP + "the once-only legacy owner retirement after a verified backup (#1211 R2/R3)"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),

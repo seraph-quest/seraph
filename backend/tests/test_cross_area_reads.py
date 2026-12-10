@@ -367,6 +367,36 @@ def test_a_nested_run_hands_recording_back():
     assert plugin._recorder is outer
 
 
+def test_a_backend_copy_without_frontend_or_docs_records_nothing(area_pytester, monkeypatch):
+    # The container image: the backend is /app, so the parent is / and every
+    # child process started there would otherwise look like a checkout-root read.
+    bare = area_pytester.path / "bare-root"
+    bare.mkdir()
+    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(bare))
+    monkeypatch.setenv(plugin.REPORT_DIR_ENV, str(area_pytester.path / "reports"))
+    result = _run(area_pytester, {"test_child": f"""
+import subprocess, sys
+def test_child_at_root():
+    subprocess.run([sys.executable, "-c", "pass"], cwd={str(bare)!r}, check=True)
+"""}, [])
+    result.assert_outcomes(passed=1)
+    assert "cross-area-reads" not in result.stdout.str()
+    assert not (area_pytester.path / "reports").exists()
+
+
+def test_a_backend_copy_without_area_trees_keeps_nested_runs_balanced(monkeypatch, tmp_path):
+    outer = plugin._recorder
+    monkeypatch.setenv(plugin.REPO_ROOT_ENV, str(tmp_path))
+    config = SimpleNamespace(rootpath=BACKEND_ROOT, args=[], option=SimpleNamespace(collectonly=False),
+                             pluginmanager=SimpleNamespace(register=lambda *_: None))
+    plugin.pytest_configure(config)
+    try:
+        assert plugin._recorder is None
+    finally:
+        plugin.pytest_unconfigure(config)
+    assert plugin._recorder is outer
+
+
 def test_no_report_unless_asked(area_pytester):
     _run(area_pytester, {"test_quiet": QUIET}, [])
     assert not list(area_pytester.path.rglob("cross-area-*.json"))

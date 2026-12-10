@@ -58,6 +58,10 @@ a child process started from ``backend/`` that reads ``docs/`` by itself
 test's source does not name, and anything done while ``backend/conftest.py``
 and the module-level imports of ``tests/conftest.py`` load, before this
 plugin installs its hook (a ``src`` module that read ``docs/`` on import).
+
+A copy of the backend with neither ``frontend/`` nor ``docs/`` beside it (the
+container image, where the backend is ``/app`` and the "checkout root" would be
+``/``) has nothing to read, so the plugin records nothing there.
 """
 from __future__ import annotations
 
@@ -502,19 +506,27 @@ class CrossAreaReads:
                 reporter.write_line(message, red=True)
             else:
                 sys.stderr.write(message + "\n")
-        if problems:
-            if session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
-                session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        if problems and session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 _previous: list[Recorder | None] = []
 
 
+def _has_area_trees(repo_root: Path) -> bool:
+    return any((repo_root / area).is_dir() for area in ("frontend", "docs"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     global _recorder, _hook_installed
+    _previous.append(_recorder)
+    if not _has_area_trees(Path(os.environ.get(REPO_ROOT_ENV) or DEFAULT_REPO_ROOT)):
+        # Without those trees beside the backend nothing can read them, and the
+        # parent directory is not a checkout (in the image it is ``/``).
+        _recorder = None
+        return
     plugin = CrossAreaReads(config)
     config.pluginmanager.register(plugin, "seraph-cross-area-reads-session")
-    _previous.append(_recorder)
     _recorder = plugin.recorder
     if not _hook_installed:
         # Audit hooks cannot be removed; one per process reads the current recorder.

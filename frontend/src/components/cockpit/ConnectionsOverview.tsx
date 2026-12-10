@@ -93,6 +93,8 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   // Refresh is never disabled: a new read supersedes whatever is still in flight.
   const refresh = () => {
     onRefresh?.();
+    // While waiting (sign-in still being checked) the accounts are not read here: they are read
+    // once when waiting ends, and a read now could hit the signed-out (401) path.
     if (!waiting) load();
   };
 
@@ -112,10 +114,16 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   // Try again lives in the all-failed alert. When answers land and the alert goes,
   // focus that fell to the page moves to Refresh rather than being lost.
   useEffect(() => {
-    if (allFailed || !retriedRef.current) return;
+    if (!retriedRef.current) return;
+    if (allFailed) {
+      // The retry's answers landed and every source still failed: the alert stays, so a
+      // later recovery must not move focus unprompted.
+      if (!reading) retriedRef.current = false;
+      return;
+    }
     retriedRef.current = false;
     if (!document.activeElement || document.activeElement === document.body) refreshButtonRef.current?.focus();
-  }, [allFailed]);
+  }, [allFailed, reading]);
   // Decided only from rows that have answered: never "nothing" while one is still checking.
   const empty = !allFailed && !checking && !rows.some(shows);
 

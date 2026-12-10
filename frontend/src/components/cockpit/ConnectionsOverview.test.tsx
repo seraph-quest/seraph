@@ -105,6 +105,27 @@ describe("ConnectionsOverview", () => {
     expect(within(list).getAllByRole("listitem")[0]).toHaveTextContent("Seraph couldn't check Gmail.");
   });
 
+  it("reads nothing while waiting, then reads each source exactly once when waiting ends", async () => {
+    serve({
+      "/api/test/telegram": () => response({ paired: true }),
+      "/api/test/mail": () => response({ labels: ["x@example.com"] }),
+    });
+    const onRefresh = vi.fn();
+    const { rerender } = render(<ConnectionsOverview sources={SOURCES} onRefresh={onRefresh} waiting />);
+    expect(screen.getByRole("heading", { name: "What's connected" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh connections" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    rerender(<ConnectionsOverview sources={SOURCES} onRefresh={onRefresh} waiting={false} />);
+    expect(await screen.findByText("x@example.com")).toBeInTheDocument();
+    expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
+    const reads = (path: string) => fetchMock.mock.calls.filter(([input]) => String(input).endsWith(path)).length;
+    expect(reads("/api/test/telegram")).toBe(1);
+    expect(reads("/api/test/mail")).toBe(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
   it("offers Try again when no source answers, and reads every source again", async () => {
     let healthy = false;
     serve({

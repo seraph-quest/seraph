@@ -3689,6 +3689,54 @@ describe("CockpitView", () => {
     expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
   });
 
+  it("keeps a newer workflow-run load when an older one lands after it", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "guardian_state_pane"]);
+
+    // Both loaders disable themselves once a load commits, so the two real callers
+    // (the Workflow timeline loader and Guardian state's "Load current work") are
+    // clicked before React commits the first load's loading state.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "load workflow runs" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "Load current work" })[0]);
+    });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+    ]);
+    const [olderPrimary, olderLineage, newerPrimary, newerLineage] = pendingRunLoads;
+
+    await act(async () => {
+      newerPrimary.resolve(runsResponse("run-b", "newer-load-workflow"));
+      newerLineage.resolve(runsResponse("run-b", "newer-load-workflow"));
+    });
+    expect(screen.getAllByText("newer-load-workflow").length).toBeGreaterThan(0);
+
+    await act(async () => {
+      olderPrimary.resolve(runsResponse("run-a", "older-load-workflow"));
+      olderLineage.resolve(runsResponse("run-a", "older-load-workflow"));
+    });
+
+    expect(screen.queryAllByText("older-load-workflow")).toHaveLength(0);
+    expect(screen.getAllByText("newer-load-workflow").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+  });
+
   it("surfaces workflow runs in the cockpit inspector", async () => {
     fetchMock.mockImplementation((input: RequestInfo | URL) => {
       const url = String(input);

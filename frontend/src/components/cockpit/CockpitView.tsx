@@ -5838,9 +5838,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   }, [fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
 
   // The chat session a workflow-run load was started for must still be current when
-  // it lands; a load that finishes after a session switch is dropped (#1368). A
-  // dropped load releases its loading state, unless a newer load owns it, so the
-  // operator can load the current session's runs.
+  // it lands; a load that finishes after a session switch, or after a newer load
+  // started, is dropped (#1368). A dropped load releases its loading state, unless
+  // a newer load owns it, so the operator can load the current session's runs.
   const latestSessionIdRef = useRef(sessionId);
   useLayoutEffect(() => {
     latestSessionIdRef.current = sessionId;
@@ -5848,11 +5848,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const workflowRunsLoadGenerationRef = useRef(0);
   const loadWorkflowRuns = useCallback(async (isCurrent?: () => boolean) => {
     const startedSessionId = sessionId;
-    const current = () => (isCurrent ? isCurrent() : true) && latestSessionIdRef.current === startedSessionId;
-    if (!current()) return [];
+    if ((isCurrent && !isCurrent()) || latestSessionIdRef.current !== startedSessionId) return [];
     const generation = ++workflowRunsLoadGenerationRef.current;
+    const latest = () => workflowRunsLoadGenerationRef.current === generation;
+    const current = () => (isCurrent ? isCurrent() : true) && latestSessionIdRef.current === startedSessionId && latest();
+    // A superseded load writes nothing; the newer load owns the results and the
+    // loader state. Only the latest load releases the loader when it is dropped.
     const drop = (): WorkflowRunRecord[] => {
-      if (workflowRunsLoadGenerationRef.current === generation) updateDeepPaneState("workflows", "idle");
+      if (latest()) updateDeepPaneState("workflows", "idle");
       return [];
     };
     updateDeepPaneState("workflows", "loading");

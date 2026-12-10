@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { normalizeWorkflowRun } from "./cockpitViewShared";
 import { WorkflowTimelinePane, type WorkflowTimelineActions, type WorkflowTimelinePaneProps } from "./WorkflowTimelinePane";
+import type { ExtensionStudioEntry, PendingApproval } from "./CockpitView";
 
 const failedRun = normalizeWorkflowRun({
   id: "run-1",
@@ -86,6 +87,114 @@ describe("WorkflowTimelinePane", () => {
     expect(props.actions.queueWorkflowStepContext).toHaveBeenCalledWith(failedRun, failedRun.stepRecords?.[0]);
     expect(props.actions.queueWorkflowOutputContext).toHaveBeenCalledWith(failedRun);
     expect(props.actions.openThread).toHaveBeenCalledWith("session-1");
+  });
+
+  it("routes the approval, continue, replay, repair, studio and branch controls", () => {
+    const run = normalizeWorkflowRun({
+      id: "run-2",
+      workflow_name: "Weekly digest",
+      status: "failed",
+      summary: "Digest failed at compile",
+      updated_at: "2026-12-01T09:00:00Z",
+      session_id: "session-2",
+      run_identity: "identity-2",
+      thread_continue_message: "Continue the digest",
+      replay_draft: "Replay the digest",
+      retry_from_step_draft: "Retry the compile step",
+      resume_from_step: "compile",
+      step_records: [
+        {
+          id: "compile",
+          index: 0,
+          tool: "build",
+          status: "failed",
+          recovery_actions: [{ type: "toggle_workflow", label: "Re-enable digest" }],
+        },
+      ],
+    });
+    const branchRun = normalizeWorkflowRun({ id: "run-3", workflow_name: "Weekly digest branch", status: "running" });
+    const approval: PendingApproval = {
+      id: "approval-1",
+      tool_name: "build",
+      risk_level: "medium",
+      status: "pending",
+      summary: "Approve the digest build",
+      created_at: "2026-12-01T09:00:00Z",
+    };
+    const studioEntry = { id: "studio-1", entityType: "workflow_definition", name: "Weekly digest" } as ExtensionStudioEntry;
+    const props = paneProps({
+      approvalForWorkflow: () => approval,
+      studioEntryForWorkflowRun: () => studioEntry,
+      workflowLatestBranchRun: () => branchRun,
+      workflowRecoveryAuthority: (workflow) => ({ allowed: true, reason: "", workflow: workflow ?? null, approval }),
+      workflowRunsWithArtifacts: [run],
+    });
+    render(<WorkflowTimelinePane {...props} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    fireEvent.click(screen.getByRole("button", { name: "Plan rerun" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry step" }));
+    fireEvent.click(screen.getByRole("button", { name: "Repair step" }));
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Latest Branch" }));
+
+    expect(props.actions.continueWorkflowRun).toHaveBeenCalledWith(run);
+    expect(props.actions.handleApprovalDecision).toHaveBeenNthCalledWith(1, approval, "approve");
+    expect(props.actions.handleApprovalDecision).toHaveBeenNthCalledWith(2, approval, "deny");
+    expect(props.actions.queueLiveWorkflowResumePlan).toHaveBeenNthCalledWith(1, run, {
+      action: "replay",
+      fallbackDraft: "Replay the digest",
+      label: "Weekly digest",
+    });
+    expect(props.actions.queueLiveWorkflowResumePlan).toHaveBeenNthCalledWith(2, run, {
+      action: "retry",
+      stepId: "compile",
+      fallbackDraft: "Retry the compile step",
+      label: "Weekly digest",
+    });
+    expect(props.actions.runCapabilityActions).toHaveBeenCalledWith(
+      [{ type: "toggle_workflow", label: "Re-enable digest" }],
+      "Weekly digest compile",
+      run,
+    );
+    expect(props.actions.openExtensionStudio).toHaveBeenCalledWith(studioEntry);
+    expect(props.actions.inspectWorkflowRun).toHaveBeenCalledWith(branchRun);
+  });
+
+  it("shows the replay-blocked copy and routes Repair replay", () => {
+    const blockedRun = normalizeWorkflowRun({
+      id: "run-4",
+      workflow_name: "Secret sync",
+      status: "failed",
+      summary: "Replay needs review",
+      updated_at: "2026-12-01T09:00:00Z",
+      replay_allowed: false,
+      replay_block_reason: "pending_approval",
+      replay_recommended_actions: [{ type: "toggle_workflow", label: "Re-enable sync" }],
+    });
+    const props = paneProps({
+      workflowRecoveryAuthority: (workflow) => ({ allowed: true, reason: "", workflow: workflow ?? null, approval: null }),
+      workflowRunsWithArtifacts: [blockedRun],
+    });
+    render(<WorkflowTimelinePane {...props} />);
+
+    expect(screen.getByText("Replay blocked: pending approval")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Plan rerun" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Repair replay" }));
+
+    expect(props.actions.repairWorkflowReplay).toHaveBeenCalledWith(blockedRun);
+  });
+
+  it("marks the row of the inspected workflow active", () => {
+    const { rerender } = render(<WorkflowTimelinePane {...paneProps()} />);
+    expect(screen.getByRole("button", { name: /Daily brief/ })).not.toHaveClass("active");
+
+    rerender(<WorkflowTimelinePane {...paneProps({ selectedInspector: { kind: "workflow", workflow: failedRun } })} />);
+
+    expect(screen.getByRole("button", { name: /Daily brief/ })).toHaveClass("active");
   });
 
   it("re-renders with the new output when a render-time helper changes", () => {

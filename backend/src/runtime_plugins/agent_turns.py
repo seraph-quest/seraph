@@ -87,7 +87,8 @@ TURN_BLOCKED_MESSAGES = {
                                    "turn off use_delegation (USE_DELEGATION or the seraph.delegation.v1#enabled "
                                    "patch row) to "
                                    "chat without specialists, or, for legacy "
-                                   "specialists, roll chat (seraph.agent-loop.v1) back to the legacy loop."),
+                                   "specialists, roll chat (seraph.agent-loop.v1) back to the legacy loop "
+                                   "(only until the legacy owner retirement, #1211)."),
     "delegation_composition_drift": ("The running Cordis build is not the one the seraph.delegation.v1 owner row "
                                      f"names. Restart Seraph so boot records it ({RESTART_COMMANDS})."),
     "agent_turn_child_blocked": ("A delegated specialist stopped on the Cordis agent loop, so this turn stopped too. "
@@ -190,9 +191,14 @@ async def chat_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch,
                 "owner_kind": row.owner_kind, "reason": f"agent_loop_owner_{row.state}",
                 "recovery": (f"Restart Seraph to finish the Cordis cutover ({RESTART_COMMANDS}), or roll chat "
-                             "back to the legacy loop from Settings.") if row.owner_kind == "cordis"
+                             "back to the legacy loop from Settings (only until the legacy owner retirement, "
+                             "#1211).") if row.owner_kind == "cordis"
                 else "Finish the agent-loop owner transition (cutover or rollback) from Settings."}
     if row.owner_kind == "legacy":
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1211: no legacy in-process loop after the retirement; a typed block with the fix.
+            return legacy_loop_retired_status(row.epoch, route="chat_agent", owner_kind="legacy")
         return {"loop": LOOP_NAMES["legacy"], "route": "chat_agent", "owner_epoch": row.epoch, "reason": None,
                 "recovery": None, "owner_kind": "legacy"}
     presets = rows.get(PRESETS_DOMAIN)

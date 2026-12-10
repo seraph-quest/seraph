@@ -59,9 +59,10 @@ def test_frozen_domain_and_manifest_tables():
     assert DISPATCH_DOMAIN not in PRE_DISPATCH_DOMAINS and DISPATCH_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert VAULT_DOMAIN not in PRE_VAULT_DOMAINS and VAULT_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert set(DOMAIN_INTRODUCTIONS) < set(PRE_STATE_DOMAINS)
-    # #1198 pins the tasks ledger and #1199 the credential vault with them (ADR-036 §3).
+    # #1198 pins the tasks ledger and #1199 the credential vault with them (ADR-036 §3); #1211 decision R1
+    # pins inference policy too (``trust.TRUST_SERVICES``).
     assert PYTHON_HOSTED_DOMAINS == {STATE_DOMAIN, "seraph.authority.v1", "seraph.audit.v1", "seraph.tasks.v1",
-                                     VAULT_DOMAIN, PYTHON_HOST_DOMAIN}
+                                     VAULT_DOMAIN, PYTHON_HOST_DOMAIN, "seraph.inference.v1"}
     assert MANIFEST_VERSION == "runtime-service-methods.v2" and MANIFEST_VERSION_V1 == "runtime-service-methods.v1"
     assert BINDING_SCHEMA == 3
 

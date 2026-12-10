@@ -16,8 +16,8 @@ from tests.test_inference_accounting import accounting_db  # noqa: F401
 from tests.test_research_native_vertical import real_auth  # noqa: F401
 from src.runtime_plugins.agent_turns import AGENT_LOOP_DOMAIN, chat_runtime_status
 from src.runtime_plugins.bridge import CordisHost
-from src.runtime_plugins.cutover import (BOOT_EVENT, CUTOVER_EVENT, OPERATOR_EVENT, LegacyTurnGate, legacy_turns,
-                                         run_boot_cutover, transition_domain)
+from src.runtime_plugins.cutover import (BOOT_EVENT, CUTOVER_EVENT, OPERATOR_EVENT, R1_DOMAINS, LegacyTurnGate,
+                                         legacy_turns, run_boot_cutover, transition_domain)
 from src.runtime_plugins.guardian_turns import GUARDIAN_DOMAIN
 from src.runtime_plugins.ownership import PRESETS_DOMAIN, CompositionBindingError
 from src.workflows.job_runtime import DurableJobRepository
@@ -43,7 +43,8 @@ OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.
                      "seraph.mail.v1",  # #1333 capability seam
                      "seraph.calendar.v1",  # #1334 capability seam
                      "seraph.github.v1",  # #1335 capability seam
-                     "seraph.connectors.v1"]  # #1309 capability seam
+                     "seraph.connectors.v1",  # #1309 capability seam
+                     *R1_DOMAINS]  # #1211 decision R1: the remaining transferable domains, proof-gated
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 # #1211: proof-gated like the lifecycle domains. Without proof the ones with no prerequisite are deferred;
@@ -194,8 +195,9 @@ async def test_operator_api_requires_auth_confirmation_and_a_manifest_domain(acc
             no_origin = await client.post(path, json=body, headers={"origin": ""})
             assert no_origin.status_code == 403
             assert (await client.post(path, json={**body, "confirm_domain": "yes"})).status_code == 422
-            unknown = await client.post("/api/runtime/composition/domains/seraph.memory.v1/owner",
-                                        json={**body, "confirm_domain": "seraph.memory.v1"})
+            # #1211: every real domain is in the manifest or pinned; a name that is neither is unknown.
+            unknown = await client.post("/api/runtime/composition/domains/seraph.not-a-domain.v1/owner",
+                                        json={**body, "confirm_domain": "seraph.not-a-domain.v1"})
             assert unknown.status_code == 404
             stale = await client.post(path, json={**body, "expected_epoch": 7})
             assert stale.status_code == 409 and stale.json()["detail"]["code"] == "composition_owner_changed"
@@ -277,8 +279,9 @@ async def test_production_transitions_require_the_runtime_owner_lease(accounting
 
 async def test_transitions_enforce_prerequisites_and_dependents(accounting_db, real_auth, monkeypatch):  # noqa: F811
     from src.runtime_plugins import cutover
-    monkeypatch.setattr(cutover, "_MANIFEST", list(cutover._MANIFEST))
     dependent = "seraph.conversation.v1"
+    # #1211 registers it with no prerequisite; this test registers it again with one.
+    monkeypatch.setattr(cutover, "_MANIFEST", [entry for entry in cutover._MANIFEST if entry.domain != dependent])
     cutover.register_cutover_domain(dependent, prerequisites=(AGENT_LOOP_DOMAIN,))
     jobs = DurableJobRepository()
     async with research_host(jobs) as host:

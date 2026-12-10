@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
-import { blockedRuntimeDomains, boardWorkerRuntimeLabel, chatRuntimeLabel, guardianRuntimeLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
+import { blockedRuntimeDomains, boardWorkerRuntimeLabel, chatRuntimeLabel, guardianRuntimeLabel, legacyRetirementLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
   lifecycleRuntimeOrUnavailable, normalizeBoardWorkerRuntime, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime,
-  normalizeRuntimeDomains } from "../../lib/cordisRuntime";
+  normalizeLegacyRetirement, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { adapterLabel, normalizeAdapterRuntime } from "../../lib/adapterRuntime";
 import type { AdapterRuntime } from "../../lib/adapterRuntime";
-import type { BoardWorkerRuntimeStatus, ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, LifecycleRuntimeStatus,
-  RuntimeDomainStatus } from "../../lib/cordisRuntime";
+import type { BoardWorkerRuntimeStatus, ChatRuntimeStatus, CordisRuntimeSnapshot, GuardianRuntimeStatus, LegacyRetirementStatus,
+  LifecycleRuntimeStatus, RuntimeDomainStatus } from "../../lib/cordisRuntime";
 
 const CHAT_DOMAIN = "seraph.agent-loop.v1";
 const DELEGATION_DOMAIN = "seraph.delegation.v1";
@@ -21,6 +21,7 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
   const [domains, setDomains] = useState<RuntimeDomainStatus[]>([]);
   const [lifecycle, setLifecycle] = useState<LifecycleRuntimeStatus[]>([]);
   const [adapters, setAdapters] = useState<AdapterRuntime | null>(null);
+  const [retirement, setRetirement] = useState<LegacyRetirementStatus | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const generation = useRef(0), controller = useRef<AbortController | null>(null);
   async function refresh() {
@@ -41,7 +42,8 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
         lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")];
       const adapterStatus = normalizeAdapterRuntime(raw.adapter_runtime);
       const boardWorkerStatus = normalizeBoardWorkerRuntime(raw.board_worker_runtime);
-      if (version === generation.current) { setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setBoardWorkers(boardWorkerStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setAdapters(adapterStatus); setError(null); }
+      const retirementStatus = normalizeLegacyRetirement(raw.legacy_retirement);
+      if (version === generation.current) { setRetirement(retirementStatus); setSnapshot(result); setChat(chatStatus); setGuardian(guardianStatus); setBoardWorkers(boardWorkerStatus); setDomains(domainRows); setLifecycle(lifecycleRows); setAdapters(adapterStatus); setError(null); }
     } catch { if (version === generation.current) setError("Cordis runtime metadata is unavailable. Last confirmed state remains visible; refresh after restoring the host. Artifact settings remain usable."); }
     finally { clearTimeout(timeout); if (version === generation.current) setBusy(false); }
   }
@@ -62,7 +64,9 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
         const adapterStatus = normalizeAdapterRuntime(value && typeof value === "object" && "adapter_runtime" in value ? value.adapter_runtime : null);
         // #1144: and where task drafts run, so Settings shows it without a manual refresh.
         const boardWorkerStatus = normalizeBoardWorkerRuntime(value && typeof value === "object" && "board_worker_runtime" in value ? value.board_worker_runtime : null);
-        if (!abort.signal.aborted) { setBoardWorkers(current => current ?? boardWorkerStatus); setDomains(current => current.length > 0 ? current : rows); setAdapters(current => current ?? adapterStatus); }
+        // #1211: and the legacy owner retirement, which decides whether rollback buttons show.
+        const retirementStatus = normalizeLegacyRetirement(value && typeof value === "object" && "legacy_retirement" in value ? value.legacy_retirement : null);
+        if (!abort.signal.aborted) { setRetirement(current => current ?? retirementStatus); setBoardWorkers(current => current ?? boardWorkerStatus); setDomains(current => current.length > 0 ? current : rows); setAdapters(current => current ?? adapterStatus); }
       } catch { /* the rows stay empty; "Refresh Cordis host" reads them again */ }
     })();
     return () => abort.abort();
@@ -132,6 +136,9 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     } catch { setMoveError("Interface rollback failed; refresh and try again."); }
     finally { setMoving(false); void refresh(); }
   }
+  // #1211: after the retirement legacy is no longer a target; the server refuses it too.
+  const legacyTarget = retirement?.state !== "retired";
+  const retirementText = legacyRetirementLabel(retirement);
   const pendingDelegation = chat?.owner_kind === "cordis"
     ? domains.find(item => item.domain === DELEGATION_DOMAIN && item.owner_kind === "legacy" && item.epoch !== null)
     : undefined;
@@ -156,10 +163,11 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     <p>This lifecycle host reports composition and cleanup. Chat runs on the agent loop its owner row names.</p>
     {chat && <p role="status" aria-label="Chat agent loop">{chatRuntimeLabel(chat)}</p>}
     {chat?.loop === "blocked" && chat.recovery && <p role="status">Chat fix: {chat.recovery}</p>}
+    {retirementText && <p role="status" aria-label="Legacy owner retirement">{retirementText}</p>}
     {chat && chat.owner_epoch !== null && (chat.owner_kind === "cordis"
-      ? <button type="button" disabled={moving} onClick={() => void moveChat("legacy")}>Roll chat back to legacy</button>
+      ? legacyTarget && <button type="button" disabled={moving} onClick={() => void moveChat("legacy")}>Roll chat back to legacy</button>
       : chat.owner_kind === "legacy" && <button type="button" disabled={moving} onClick={() => void moveChat("cordis")}>Cut chat over to Cordis</button>)}
-    {cordisInterfaces.length > 0 && <button type="button" disabled={moving} onClick={() => void rollInterfacesBack()}>Roll interfaces back to legacy</button>}
+    {legacyTarget && cordisInterfaces.length > 0 && <button type="button" disabled={moving} onClick={() => void rollInterfacesBack()}>Roll interfaces back to legacy</button>}
     {pendingDelegation && <button type="button" disabled={moving} onClick={() => void cutDelegationOver()}>Cut delegation over to Cordis</button>}
     {moveError && <p role="status" className="text-yellow-400">{moveError}</p>}
     {guardian && <p role="status" aria-label="Guardian loop">{guardianRuntimeLabel(guardian)}</p>}

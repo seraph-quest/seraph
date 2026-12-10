@@ -264,7 +264,7 @@ async def test_actual_authenticated_review_approval_native_formatter_reopen(acco
                 if mode=='lifecycle_pin':
                     await asyncio.wait_for(writer_entered.wait(),timeout=7)
                     busy=await asyncio.wait_for(client.post('/api/capability-packs/seraph.tool.json-format/revoke',json=revoke_body),timeout=2)
-                    assert busy.status_code==409 and busy.json()['detail']['code']=='capability_pack_lifecycle_busy',busy.text
+                    assert busy.status_code==503 and busy.json()['detail']['code']=='capability_pack_lifecycle_busy',busy.text
                     writer_release.set()
                 await asyncio.wait_for(started.wait(),timeout=7)
                 if mode=='lifecycle_pin':

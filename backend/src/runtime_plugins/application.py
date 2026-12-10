@@ -133,6 +133,11 @@ async def _create_workspace_defaults() -> None:
         os.makedirs(os.path.join(settings.workspace_dir, name), exist_ok=True)
     if settings.deployment_environment.strip().lower() not in {"prod", "production"}:
         return
+    await _ensure_unused_vault_key()
+
+
+async def _ensure_unused_vault_key() -> None:
+    """Create the vault key while no secret is stored yet; a backup of a production root requires it."""
     try:
         from sqlalchemy import select
         from src.db.engine import get_session
@@ -576,14 +581,47 @@ async def _full_services(app: FastAPI):
                                                                 cordis_host.reason, cordis_host.state)
                     except Exception:
                         logging.getLogger(__name__).exception("Optional Cordis lifecycle host unavailable")
+                    # Unprepared stays ``pending``, so status still reads a retired workspace from its database.
+                    retirement_prepared = {"state": "pending", "reason": "legacy_retirement_not_prepared"}
+                    try:
+                        # #1211 R2/R3: before any owner moves in this start, decide whether the legacy owner can
+                        # retire and take its verified backup, so the backup holds the owners as this start found them.
+                        from src.runtime_plugins.cutover import prepare_legacy_retirement
+
+                        async def pre_retirement_backup() -> dict:
+                            # A fresh managed workspace outside production has no vault key until first use,
+                            # and a backup refuses one without it; create it as a production start does.
+                            await _ensure_unused_vault_key()
+                            return await app.state.provider_worker.maintenance_backup()
+                        retirement_prepared = await prepare_legacy_retirement(pre_retirement_backup, cordis_host)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Legacy owner retirement not prepared")
+                    cutover_ran = False
                     try:
                         # Default Cordis owner cutover (#1019): once per workspace and domain,
                         # forward-only; a missing runtime leaves the domain blocked with its fix.
-                        from src.runtime_plugins.cutover import run_boot_cutover
-                        for receipt in await run_boot_cutover(cordis_host):
+                        from src.runtime_plugins.cutover import FACADE_CUTOVER_DOMAINS, run_boot_cutover
+                        receipts = await run_boot_cutover(cordis_host)
+                        cutover_ran = True
+                        for receipt in receipts:
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
+                        if any(receipt["runtime_domain"] in FACADE_CUTOVER_DOMAINS and "epoch" in receipt
+                               for receipt in receipts):
+                            # #1211: a facade domain moved in this boot, after the host asked its facades;
+                            # ask again so the provider serves under the new owner now, not next start.
+                            await app.state.provider_worker.activate_facades(cordis_host)
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
+                    try:
+                        # Then retire, only if the cutover ran and left every composed domain on Cordis.
+                        from src.runtime_plugins.cutover import run_legacy_retirement
+                        retirement = await run_legacy_retirement(retirement_prepared, cutover_ran=cutover_ran)
+                        if retirement["state"] != "retired":
+                            logging.getLogger(__name__).warning("Legacy owner retirement %s: %s %s",
+                                                                retirement["state"], retirement["reason"],
+                                                                retirement["domains"])
+                    except Exception:
+                        logging.getLogger(__name__).exception("Legacy owner retirement deferred")
                     # #1209: the optional observer and channel adapters are decided right after
                     # the boot cutover and before any scheduler tick can run (the screenshot
                     # jobs consult this gate), only where consented; a failure degrades them

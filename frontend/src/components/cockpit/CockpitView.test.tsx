@@ -3763,6 +3763,13 @@ describe("CockpitView", () => {
         return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
       }
       if (url.includes("/api/sessions/session-2/messages")) return Promise.resolve(mockResponse([]));
+      // Open thread is offered only for a thread the cockpit knows about.
+      if (/\/api\/sessions(\?|$)/.test(url)) {
+        return Promise.resolve(mockResponse([
+          { id: "session-1", title: "Session 1", created_at: "", updated_at: "", last_message: null, last_message_role: null },
+          { id: "session-2", title: "Atlas thread", created_at: "", updated_at: "", last_message: null, last_message_role: null },
+        ]));
+      }
       if (url.includes("/api/observer/continuity")) {
         return Promise.resolve(mockResponse({
           daemon: { connected: false, pending_notification_count: 0, capture_mode: "balanced" },
@@ -3802,7 +3809,6 @@ describe("CockpitView", () => {
       runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
     });
 
-    // Open thread is offered only for a thread the cockpit knows about.
     useChatStore.setState({
       sessions: [
         ...useChatStore.getState().sessions,

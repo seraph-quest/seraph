@@ -191,6 +191,16 @@ rest of its changes.
   0%. Ticking, editing and deleting work as before, and **Delete** still asks
   first.
 
+- **Work opens on the board, with one New task menu**
+  ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). The eleven
+  task buttons above the board are now one **New task** button. Its menu
+  lists the kinds of task you can start, each with a plain name and a line
+  about what it does, and opens the same form as before; for example
+  **Isolated JSON formatter** is now **Tidy up JSON** and **Repository
+  repair** is **Fix code in a repository**. A kind that can't start right now
+  is shown with the reason. Which kinds are offered, and whether each can
+  start, comes from Seraph. The menu works from the keyboard.
+
 ### Fixes
 
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
@@ -214,6 +224,12 @@ rest of its changes.
   `Textarea`), `Checkbox`, `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with
   unit tests for each. The Settings layout helpers keep their names and props.
   The unused `PixelBorder` component is deleted.
+
+- **Task types endpoint** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
+  `GET /api/work-board/task-types` is a read-only, authenticated projection
+  of the Work Board capability registry (`backend/src/work_board/task_types.py`)
+  for the cockpit's **New task** menu. It writes nothing and contacts no
+  provider.
 
 ### Decisions
 

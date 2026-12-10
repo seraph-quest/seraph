@@ -1109,7 +1109,7 @@ describe("CockpitView", () => {
     expect(await screen.findByLabelText("Tasks")).toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Triage column" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Ready column" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create task" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New task" })).toHaveAttribute("aria-haspopup", "menu");
   });
 
   it("opens the exact nested child artifact and parent readback for a board result", async () => {

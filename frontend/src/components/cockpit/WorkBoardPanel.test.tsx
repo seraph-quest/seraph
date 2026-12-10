@@ -10,6 +10,7 @@ import type {
   WorkBoardTaskPage,
 } from "../../types";
 import { WorkBoardPanel } from "./WorkBoardPanel";
+import { TASK_TYPES_RESPONSE, isTaskTypesUrl } from "./__fixtures__/taskTypes";
 
 function response(payload: unknown, ok = true, status = ok ? 200 : 500) {
   return {
@@ -17,6 +18,12 @@ function response(payload: unknown, ok = true, status = ok ? 200 : 500) {
     status,
     json: async () => payload,
   };
+}
+
+// #1368: the board's task forms open from the one New task menu.
+async function chooseNewTask(label: string) {
+  fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: label }));
 }
 
 const EMPTY_ATTEMPTS: WorkBoardAttempt[] = [];
@@ -165,6 +172,7 @@ function taskResponse(
 ) {
   fetchMock.mockImplementation((input: RequestInfo | URL) => {
     const url = String(input);
+    if (isTaskTypesUrl(url)) return Promise.resolve(response(TASK_TYPES_RESPONSE));
     if (url.includes("/api/work-board/tasks?") && !url.match(/\/tasks\/[^?]+/)) {
       return Promise.resolve(response(page([currentTask], eventCursor)));
     }
@@ -1271,6 +1279,7 @@ describe("WorkBoardPanel", () => {
     const firstRequest = { payload: null as Record<string, unknown> | null };
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (isTaskTypesUrl(url)) return Promise.resolve(response(TASK_TYPES_RESPONSE));
       if (url.includes("/api/work-board/tasks?") && !url.match(/\/tasks\/[^?]+/)) return Promise.resolve(response(page(accepted ? [createdTask] : [])));
       if (url.includes("/api/work-board/events")) return Promise.resolve(response(events()));
       if (url.endsWith("/api/goals/tree")) return Promise.resolve(response([goal]));
@@ -1293,7 +1302,7 @@ describe("WorkBoardPanel", () => {
 
     const props = { ownerPrincipalId: "operator:pending-create", ownerSessionId: "session:pending-create" };
     const firstMount = render(<WorkBoardPanel {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Create task" }));
+    await chooseNewTask("Add a task by hand");
     fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "Create once" } });
     fireEvent.change(screen.getByLabelText("Goal"), { target: { value: goal.id } });
     fireEvent.click(screen.getByRole("button", { name: "Create in Triage" }));
@@ -1401,29 +1410,62 @@ describe("WorkBoardPanel", () => {
   });
 
   it.each([
-    ["Create task", "Create a goal-linked task"],
-    ["Public browser task", "Public browser task"],
-    ["Calendar meeting prep", "Prepare for a calendar meeting"],
-    ["Repository repair", "Repository repair"],
+    ["Add a task by hand", "Create a goal-linked task"],
+    ["Check public web pages", "Public browser task"],
+    ["Prepare for a meeting", "Prepare for a calendar meeting"],
+    ["Fix code in a repository", "Repository repair"],
   ])("keeps the selected task drawer behind the %s form", async (action, dialogName) => {
     taskResponse(fetchMock, task({ title: "Preserved selection" }));
     render(<WorkBoardPanel />);
     fireEvent.click(await screen.findByRole("button", { name: "Open task Preserved selection" }));
     const drawer = await screen.findByRole("region", { name: "Task details for Preserved selection" });
-    const opener = screen.getByRole("button", { name: action });
+    const opener = screen.getByRole("button", { name: "New task" });
     opener.focus();
-    fireEvent.click(opener);
+    await chooseNewTask(action);
 
     const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(dialog).toBeVisible();
     expect(dialog.closest("section[aria-label='Tasks']")).toBeNull();
     expect(drawer).not.toBeVisible();
     expect(screen.queryByRole("region", { name: "Task details for Preserved selection" })).not.toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: action === "Create task" ? "Cancel" : "Close" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: action === "Add a task by hand" ? "Cancel" : "Close" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument());
     expect(screen.getByRole("region", { name: "Task details for Preserved selection" })).toBe(drawer);
     expect(drawer).toBeVisible();
+  });
+
+  it("starts with one New task menu and the board, not a row of task buttons (#1368)", async () => {
+    taskResponse(fetchMock, task());
+    render(<WorkBoardPanel />);
+    expect(await screen.findByRole("region", { name: "Triage column" })).toBeInTheDocument();
+    const newTask = screen.getByRole("button", { name: "New task" });
+    expect(newTask).toHaveAttribute("aria-haspopup", "menu");
+    expect(screen.getByRole("button", { name: "Refresh board" })).toBeInTheDocument();
+    for (const old of ["Describe a task", "Prepare communications", "Create task", "Public browser task", "Research dossier",
+      "Isolated JSON formatter", "Reviewed authored package", "Private invoice comparison", "NEAR text question",
+      "Calendar meeting prep", "Repository repair"]) {
+      expect(screen.queryByRole("button", { name: old })).not.toBeInTheDocument();
+    }
+    fireEvent.click(newTask);
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.getAttribute("data-task-type"))).toEqual(TASK_TYPES_RESPONSE.task_types.map((item) => item.id));
+  });
+
+  it.each([
+    ["Describe a task", "Describe a task"],
+    ["Prepare replies and meeting notes", "Prepare communications"],
+    ["Research a question", "Create finite research dossier"],
+    ["Tidy up JSON", "Create isolated JSON formatter"],
+    ["Run a tool you added", "Create reviewed authored package task"],
+    ["Compare two invoices", "Create private invoice comparison"],
+    ["Ask a private model", "Create NEAR text question"],
+  ])("opens the same form from the New task menu: %s", async (label, dialogName) => {
+    taskResponse(fetchMock, task());
+    render(<WorkBoardPanel />);
+    await chooseNewTask(label);
+    expect(await screen.findByRole("dialog", { name: dialogName })).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
   it("traps focus in the create dialog above a selected task, closes on Escape, and restores focus", async () => {
@@ -1431,8 +1473,8 @@ describe("WorkBoardPanel", () => {
     render(<WorkBoardPanel />);
     fireEvent.click(await screen.findByRole("button", { name: "Open task Bounded task" }));
     const drawer = await screen.findByRole("region", { name: "Task details for Bounded task" });
-    const opener = await screen.findByRole("button", { name: "Create task" });
-    fireEvent.click(opener);
+    const opener = await screen.findByRole("button", { name: "New task" });
+    await chooseNewTask("Add a task by hand");
     const dialog = await screen.findByRole("dialog", { name: "Create a goal-linked task" });
     expect(drawer).not.toBeVisible();
     const focusables = Array.from(dialog.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled])"));
@@ -1788,6 +1830,7 @@ describe("WorkBoardPanel", () => {
     let retryArtifactBody: unknown = null;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (isTaskTypesUrl(url)) return Promise.resolve(response(TASK_TYPES_RESPONSE));
       if (url.includes("/api/work-board/tasks?") && !url.match(/\/tasks\/[^?]+/)) return Promise.resolve(response(page([], 0)));
       if (url.includes("/api/work-board/events")) return Promise.resolve(response(events(0)));
       if (url.endsWith("/api/goals/tree")) return Promise.resolve(response([browserGoal]));
@@ -1812,7 +1855,7 @@ describe("WorkBoardPanel", () => {
 
     const props = { ownerPrincipalId: "operator:browser-owner", ownerSessionId: "session:browser-owner" };
     const firstMount = render(<WorkBoardPanel {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Public browser task" }));
+    await chooseNewTask("Check public web pages");
     await waitFor(() => expect(screen.getByLabelText("Browser goal")).toHaveValue(browserGoal.id));
     fireEvent.change(await screen.findByLabelText("Browser start URL"), { target: { value: "https://public.example/docs" } });
     fireEvent.change(screen.getByLabelText("Approved URL prefixes"), { target: { value: "https://public.example/docs" } });

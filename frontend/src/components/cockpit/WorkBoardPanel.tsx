@@ -2,7 +2,7 @@ import type { HomeTarget } from "../../lib/homeContinuation";
 import { CommunicationPlanPanel } from "./CommunicationPlanPanel";
 import type { CommunicationSelection, CommunicationReplyInput, CommunicationRescheduleInput } from "../../lib/communications";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, MouseEvent } from "react";
+import type { FormEvent } from "react";
 import { createPortal } from "react-dom";
 
 import { API_URL, WS_URL } from "../../config/constants";
@@ -33,6 +33,8 @@ import { TaskEffectRecovery } from "./TaskEffectRecovery";
 import { TaskEvidencePanel } from "./TaskEvidencePanel";
 import type { InspectPartialArtifact } from "./partialArtifactInspection";
 import { GeneralTaskPanel } from "./GeneralTaskPanel";
+import { NewTaskMenu } from "./NewTaskMenu";
+import { Button } from "../ui";
 import { GENERAL_TASK_CAPABILITY } from "../../lib/generalTask";
 import { TelegramTaskNotice } from "./TelegramTaskNotice";
 import { SpecificationEvidenceReview, specificationScope, retainSpecificationAcceptance } from "./SpecificationEvidenceReview";
@@ -89,6 +91,15 @@ const BOARD_COLUMNS: WorkBoardStatus[] = [
   "review",
   "done",
 ];
+
+// The task-type ids this board has a form for (#1368). The list itself, its
+// words and whether each can start now come from GET /api/work-board/task-types.
+const NEW_TASK_TYPES = [
+  "describe", "communications", "board-task", "browser", "research", "json-format",
+  "authored-package", "document-compare", "near-text", "calendar-prep", "repo-repair",
+] as const;
+type NewTaskTypeId = typeof NEW_TASK_TYPES[number];
+const NEW_TASK_TYPE_IDS: ReadonlySet<string> = new Set<string>(NEW_TASK_TYPES);
 
 const STATUS_LABELS: Record<WorkBoardStatus, string> = {
   triage: "Triage",
@@ -1076,6 +1087,7 @@ function WorkBoardPanel({
   const requestControllersRef = useRef(new Set<AbortController>());
   const createDialogRef = useRef<HTMLFormElement | null>(null);
   const createOpenerRef = useRef<HTMLElement | null>(null);
+  const newTaskButtonRef = useRef<HTMLButtonElement | null>(null);
   const proposalKeysRef = useRef(new Map<string, string>());
   const routineRequestKeyRef = useRef(makeIdempotencyKey());
   const proposalSelectionVersionRef = useRef(0);
@@ -1984,9 +1996,28 @@ function WorkBoardPanel({
     if (discardFocusedTaskId && selectedTaskIdRef.current === discardFocusedTaskId) closeTask();
   }, [discardFocusedTaskId, closeTask]);
 
-  const openCreateDialog = (event: MouseEvent<HTMLButtonElement>) => {
-    createOpenerRef.current = event.currentTarget;
+  const openCreateDialog = (opener: HTMLElement | null) => {
+    createOpenerRef.current = opener;
     setCreateOpen(true);
+  };
+
+  // #1368: each id GET /api/work-board/task-types reports maps to the form its
+  // own button used to open, with the same state changes.
+  const openTaskType = (id: string) => {
+    switch (id as NewTaskTypeId) {
+      case "describe": setGeneralTaskOpen(true); break;
+      case "communications": setCommunicationOpen(true); break;
+      case "board-task": openCreateDialog(newTaskButtonRef.current); break;
+      case "browser": setBrowserTaskReceipt(null); setBrowserTaskOpen(true); break;
+      case "research": setResearchOpen(true); break;
+      case "json-format": setFormatterOpen(true); break;
+      case "authored-package": setAuthoredPackageOpen(true); break;
+      case "document-compare": setDocumentOpen(true); break;
+      case "near-text": setNearTextOpen(true); break;
+      case "calendar-prep": setCalendarPrepReceipt(null); setCalendarPrepOpen(true); break;
+      case "repo-repair": setRepoRepairReceipt(null); setRepoRepairOpen(true); break;
+      default: break;
+    }
   };
 
   const closeCreateDialog = () => {
@@ -3390,30 +3421,10 @@ function WorkBoardPanel({
           </div>
         </div>
         <div className="cockpit-operator-actions flex-wrap">
-          <button type="button" className="cockpit-feedback-button" onClick={() => setGeneralTaskOpen(true)}>Describe a task</button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => setCommunicationOpen(true)}>Prepare communications</button>
-          <button type="button" className="cockpit-feedback-button" onClick={openCreateDialog}>
-            Create task
-          </button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => { setBrowserTaskReceipt(null); setBrowserTaskOpen(true); }}>
-            Public browser task
-          </button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => setResearchOpen(true)}>
-            Research dossier
-          </button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => setFormatterOpen(true)}>Isolated JSON formatter</button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => setAuthoredPackageOpen(true)}>Reviewed authored package</button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => setDocumentOpen(true)}>Private invoice comparison</button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => setNearTextOpen(true)}>NEAR text question</button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => { setCalendarPrepReceipt(null); setCalendarPrepOpen(true); }}>
-            Calendar meeting prep
-          </button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => { setRepoRepairReceipt(null); setRepoRepairOpen(true); }}>
-            Repository repair
-          </button>
-          <button type="button" className="cockpit-feedback-button" onClick={() => void refreshSnapshot()} disabled={loading}>
+          <NewTaskMenu supported={NEW_TASK_TYPE_IDS} onChoose={openTaskType} buttonRef={newTaskButtonRef} />
+          <Button onClick={() => void refreshSnapshot()} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh board"}
-          </button>
+          </Button>
         </div>
       </div>
 

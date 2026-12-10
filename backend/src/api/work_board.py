@@ -2397,6 +2397,18 @@ async def general_task_tools(request: Request):
         _raise_board_error(exc)
 
 
+@router.get("/task-types")
+async def list_task_types(request: Request):
+    """The kinds of task Work can start, projected read-only from the registry (#1368).
+
+    Reads ``REGISTERED_CAPABILITIES`` and whether the typed task service is
+    running; writes nothing, contacts no provider and starts no work.
+    """
+    _operator(request)
+    from src.work_board.task_types import task_types_payload
+    return task_types_payload(task_service_active=dispatcher.general_tasks is not None)
+
+
 @router.post("/general-tasks")
 async def create_general_task(request: Request, body: GeneralTaskCreate):
     operator = _operator(request)

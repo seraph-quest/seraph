@@ -1,0 +1,90 @@
+/* Work's one "New task" menu (#1368). Theme tokens only; nothing under 12 px. */
+.new-task-menu {
+  display: inline-block;
+}
+
+.new-task-menu-popup {
+  /* Drawn in a portal with fixed coordinates from the button (set inline when
+   * it opens and on scroll or resize), so the Work panel's scroll box never
+   * clips it. Above the board, under the task drawer (z 190)
+   * and dialogs (200 and up). Its height cap is set inline from the measured
+   * band between the shell header and, on narrow windows, the section bar at
+   * the bottom; it scrolls inside itself. */
+  position: fixed;
+  z-index: 180;
+  width: max-content;
+  max-width: min(26rem, calc(100vw - 2 * var(--space-4)));
+  overflow-y: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--cockpit-border-strong);
+  background: var(--cockpit-bg);
+  color: var(--cockpit-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  box-shadow: var(--cockpit-popover-shadow);
+}
+
+.new-task-menu-list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.new-task-menu-item {
+  display: grid;
+  gap: var(--space-1);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--cockpit-text);
+  font: inherit;
+  text-align: left;
+  text-transform: none;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+
+.new-task-menu-item:hover:not([aria-disabled="true"]),
+.new-task-menu-item:focus-visible {
+  border-color: var(--cockpit-state-selected-border);
+  background: var(--cockpit-state-selected-fill);
+  outline: none;
+}
+
+.new-task-menu-item[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.new-task-menu-item[aria-disabled="true"] .new-task-menu-label {
+  color: var(--cockpit-muted);
+}
+
+.new-task-menu-label {
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+.new-task-menu-description {
+  color: var(--cockpit-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading);
+}
+
+.new-task-menu-reason {
+  color: var(--cockpit-warning);
+}
+
+/* At 768px and narrower the conversation dock is stacked above Work at
+   z-index 1000 (CockpitShell.css), and a menu opened upward would slide
+   under it. While it is open, the menu sits above the dock; choosing an item
+   or pressing outside closes it. */
+@media (max-width: 768px) {
+  .new-task-menu-popup {
+    z-index: 1001;
+  }
+}

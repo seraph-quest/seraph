@@ -3689,6 +3689,47 @@ describe("CockpitView", () => {
     expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
   });
 
+  it("clears the previous session's loaded workflow runs on a session switch", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+    const emptyRunsResponse = () => mockResponse({ runs: [] });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+    ]);
+    // The session-scoped load returns the session's run; the unfiltered lineage load is empty.
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(runsResponse("session-1-run", "session-one-workflow"));
+      lineageLoad.resolve(emptyRunsResponse());
+    });
+    expect(screen.getByText("session-one-workflow")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+
+    // No new load has started: the old session's runs are gone and the loader is idle again.
+    expect(pendingRunLoads).toHaveLength(0);
+    expect(screen.queryByText("session-one-workflow")).not.toBeInTheDocument();
+    expect(screen.getByText("No recent workflow executions in the current audit window.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "load workflow runs" })).toBeEnabled();
+  });
+
   it("keeps a newer workflow-run load when an older one lands after it", async () => {
     mockCockpitBaselineFetch(fetchMock, {});
     const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;

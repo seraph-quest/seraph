@@ -5841,9 +5841,21 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // it lands; a load that finishes after a session switch, or after a newer load
   // started, is dropped (#1368). A dropped load releases its loading state, unless
   // a newer load owns it, so the operator can load the current session's runs.
+  //
+  // The session-scoped runs (`workflowRuns`, fetched with `session_id`) belong to the
+  // session they were loaded for, so a session switch clears them and returns the
+  // loader to idle: the operator loads the new session's runs rather than seeing the
+  // old session's runs under a "not loaded" loader. The lineage runs are fetched
+  // without a session filter, so they stay. This runs in the layout phase, before
+  // paint, so the old session's runs are never shown for the new session.
   const latestSessionIdRef = useRef(sessionId);
   useLayoutEffect(() => {
+    if (latestSessionIdRef.current === sessionId) return;
     latestSessionIdRef.current = sessionId;
+    setWorkflowRuns((current) => (current.length === 0 ? current : []));
+    setDeepPaneLoadState((current) => (
+      current.workflows === "idle" ? current : { ...current, workflows: "idle" }
+    ));
   }, [sessionId]);
   const workflowRunsLoadGenerationRef = useRef(0);
   const loadWorkflowRuns = useCallback(async (isCurrent?: () => boolean) => {

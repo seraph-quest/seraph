@@ -206,6 +206,11 @@ rest of its changes.
   Permissions, Seraph's presence, the desktop shell with Telegram capture and
   the selected item are now closed folds below the list. Nothing they do has
   changed.
+- **Workflow runs stay with their conversation** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  Switching to another conversation clears the workflow runs loaded for the
+  previous one, and **load workflow runs** loads the new conversation's runs.
+  A load still running when you switch, or one overtaken by a newer load, no
+  longer replaces what's shown.
 
 - **Work opens on the board, with one New task menu**
   ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). The eleven

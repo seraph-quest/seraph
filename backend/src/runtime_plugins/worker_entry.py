@@ -823,7 +823,12 @@ def main() -> int:
                 from .tree_channel import detach_tree_descriptors
                 # The supervisor always passes its plugin tree's channel; a serving worker without it was not
                 # started by the supervisor (#1211).
-                if not detach_tree_descriptors():
+                try:
+                    detached = detach_tree_descriptors()
+                except OSError:
+                    # No private copy of the pair could be made (the first is already closed again).
+                    detached = False
+                if not detached:
                     raise WorkerExit("invocation_refused", "worker_tree_channel_missing")
             env_names = sorted(os.environ)  # what the parent passed; never the launch record's names
             launch, loop_factory = None, None

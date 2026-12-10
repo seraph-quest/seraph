@@ -1,13 +1,15 @@
 /** The plugin tree: a trusted finite two-way channel; native state and execution remain Python-owned.
  *
- * The managed supervisor (`managed.ts`, #1211) runs the tree in its own process and serves it to its one worker over
- * a pair of inherited pipes. Run as a program, this file serves one session on stdin and stdout and then exits, as
+ * The managed supervisor (`managed.ts`, #1211) runs the tree in a thread of its own process (`tree_thread.ts`) and
+ * serves it to its one worker over a pair of inherited pipes. Run as a program, this file serves one session on stdin and stdout and then exits, as
  * the old Cordis child did; only the `cli.py probe` diagnostic and the tests start it that way.
  *
  * One channel carries successive sessions. A session starts with `bootstrap.hello` at sequence 1 and a fresh boot
  * nonce, composes a fresh tree, and ends with `runtime.shutdown`; the next hello may then start the next session
- * (the #1344 maintenance restart). Anything else that breaks the protocol fences the tree: both directions close at
- * once and `serveTree` rejects; the supervisor closes its worker's stdin (parent loss) and ends after the worker. */
+ * (the #1344 maintenance restart). A plugin that does not start answers the hello with `blocked`; that session admits
+ * nothing and ends at the worker's shutdown like any other. Anything else that breaks the protocol fences the tree:
+ * both directions close at once and `serveTree` rejects; the supervisor closes its worker's stdin (parent loss) and
+ * ends after the worker. */
 import type { Readable, Writable } from 'node:stream';
 import { Composition, DROPPABLE_BUNDLES, packageIdentity, PACKAGE_ROOT, parseDropped } from './composition.js';
 import { InputEnded, MAX_PENDING, ProtocolError, readFrames, writeFrame, validateFacadeRequest, validateIncomingDeadline, validateProviderReport, type FacadeActivate, type Frame, type Json, type Method } from './protocol.js';
@@ -150,8 +152,11 @@ async function serveSession(frames: AsyncIterator<Frame>, output: Writable, iden
       if (frame.request_id !== `r-${frame.seq}`) throw new ProtocolError("request identity mismatch");
       if (isServiceMethod(frame.method)) { await invoke(frame as Frame & {method: ServiceMethod}); continue; }
       if (frame.method === "bootstrap.hello") {
-        await composition.start();
-        await response(frame, "runtime.ready", { state: "ready", plugins: composition.states() as unknown as Json });
+        // A plugin that does not start is a blocked boot, not a broken channel: the answer says so, the session
+        // admits nothing and ends in order at the worker's shutdown, and the worker keeps serving (#1211).
+        let started = true;
+        try { await composition.start(); } catch { started = false; quiescing = true; }
+        await response(frame, "runtime.ready", { state: started ? "ready" : "blocked", plugins: composition.states() as unknown as Json });
       } else if (frame.method === "runtime.status") {
         composition.assertReady();
         await response(frame, frame.method, { state: quiescing ? "quiescing" : "ready", plugins: composition.states() as unknown as Json, resources_remaining: composition.resources.remaining });
@@ -160,6 +165,7 @@ async function serveSession(frames: AsyncIterator<Frame>, output: Writable, iden
         for (const scope of scopes.values()) scope.active = false;
         await response(frame, frame.method, { state: "quiescing" });
       } else if (frame.method === "runtime.shutdown") {
+        // Also the end of a boot whose plugins did not start.
         quiescing = true;
         if (pending.size || scopes.size) throw new ProtocolError("service cleanup not quiescent");
         const cleanup = await composition.dispose();

@@ -3,15 +3,15 @@
  *   launcher (backend/managed_entry.py) -> this process (and its plugin tree) -> one Python worker (the backend)
  *
  * It validates its own invocation and the reviewed package, starts the worker, reports readiness, passes a stop on
- * and waits for it. It also runs the plugin tree (#1211) and serves it to the worker over two inherited descriptors
- * (`bootstrap.ts`): the worker composes nothing in Node itself. It reads no setting and no secret and opens no
- * socket, but it holds the tree's in-memory call data while a call runs. If the tree fails, the worker is told by
- * parent loss and this process ends with `treeLost`; if this process dies, the worker sees the same parent loss. */
+ * and waits for it. It also runs the plugin tree (#1211), in a thread of its own (`tree_thread.ts`), and serves it to
+ * the worker over two inherited descriptors: the worker composes nothing in Node itself. It reads no setting and no
+ * secret and opens no socket, but it holds the tree's in-memory call data while a call runs. If the tree fails, the
+ * worker is told by parent loss and this process ends with `treeLost`; if this process dies, the worker sees the
+ * same parent loss. When the worker exits this process exits with it at once, whatever the tree thread is doing. */
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { serveTree } from './bootstrap.js';
 import { packageIdentity } from './composition.js';
-import { EXIT, WorkerHost, type WorkerSpec } from './worker_host.js';
+import { EXIT, TREE_THREAD, WorkerHost, type WorkerSpec } from './worker_host.js';
 
 /** The complete environment. CoreFoundation adds the last name itself on macOS. */
 export const ALLOWED_ENV: readonly string[] = Object.freeze(['LANG', 'TZ', ...(process.platform === 'darwin' ? ['__CF_USER_TEXT_ENCODING'] : [])]);
@@ -55,20 +55,20 @@ async function main(): Promise<number> {
   if (process.pid === 1) return refuse('managed_init_required');
   try { packageIdentity(); } catch { return refuse('managed_package_not_reviewed'); }
 
-  const host = new WorkerHost(options, worker => { writeReady(options.readyFile, worker); report('ready', { pid: process.pid, worker }); }, serveTree);
+  const host = new WorkerHost(options, worker => { writeReady(options.readyFile, worker); report('ready', { pid: process.pid, worker }); }, TREE_THREAD);
   // Handlers first, then the worker, in one synchronous turn: no signal can fall between them.
   let interrupts = 0;
   process.on('SIGTERM', () => host.stop());
   process.on('SIGINT', () => { if (++interrupts > 1) host.force(); else host.stop(); });
   process.on('SIGHUP', () => { if (options.hangup === 'stop') host.stop(); });
-  // A plugin that throws outside any call ends this process. The tree's channel and the worker's stdin close at
-  // once, the worker stops in order, and this process ends after it with plugin_tree_crashed (76). With no live
-  // worker it ends now, leaving no ready file behind.
+  // A plugin's own failures stay in the tree thread. Anything thrown here is this process failing: a live worker
+  // is told by parent loss and stops in order, and `run` reports how it went; a worker that already exited reports
+  // itself. With no worker started this process ends now, leaving no ready file behind.
   const crashed = (): void => {
-    if (host.treeCrashed()) return;
+    if (host.failed('managed_internal_error', EXIT.spawnFailed)) return;
     removeReady(options.readyFile);
-    report('exit', { code: EXIT.treeLost, reason: 'plugin_tree_crashed' });
-    process.exit(EXIT.treeLost);
+    report('exit', { code: EXIT.spawnFailed, reason: 'managed_internal_error' });
+    process.exit(EXIT.spawnFailed);
   };
   process.on('uncaughtException', crashed);
   process.on('unhandledRejection', crashed);

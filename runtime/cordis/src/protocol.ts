@@ -213,7 +213,8 @@ export function validateFrame(value: Json): Frame {
     facadeResponse(payload, frame.method);
   } else if (frame.method === 'runtime.ready') {
     const result = closed(payload, ['state', 'plugins']);
-    if (result.state !== 'ready') throw new ProtocolError('invalid readiness');
+    // `blocked`: a plugin did not start; the session admits nothing and ends in order.
+    if (result.state !== 'ready' && result.state !== 'blocked') throw new ProtocolError('invalid readiness');
     plugins(result.plugins);
   } else if (frame.method === 'runtime.status') {
     const result = closed(payload, ['state', 'plugins', 'resources_remaining']);

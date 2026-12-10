@@ -51,8 +51,11 @@ rest of its changes.
   `LANG` and `TZ`, but it now holds the plugins' in-memory call data while a call
   runs, as the old child did. If the plugin tree fails, or the backend loses its
   Cordis session, the backend stops in order (exit 76 or 77) and systemd or you start
-  it again. Plugin code that blocks also delays
-  the supervisor's own stop handling until then.
+  it again. The tree runs in its own thread, so a plugin that hangs never keeps the
+  supervisor from exiting with its worker. A required plugin that does not start blocks
+  Cordis (`required_plugin_start_failed`) and leaves the backend serving management,
+  settings and repair, without a restart loop. A closed WebSocket or a cancelled turn
+  during a plugin call no longer affects the session.
 - **The interfaces, adapters and capability seams move to Cordis at boot**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Settings, HTTP,
   WebSocket, the observer and channel adapters and the capability seams were moved

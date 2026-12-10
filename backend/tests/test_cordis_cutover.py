@@ -64,8 +64,18 @@ async def _events(event_type):
             AuditEvent.event_type == event_type))).scalars()]
 
 
+async def _epochs(domains):
+    from src.db.engine import get_session
+    from src.db.models import RuntimeCompositionState
+    async with get_session() as db:
+        rows = (await db.execute(select(RuntimeCompositionState).where(
+            RuntimeCompositionState.runtime_domain.in_(domains)))).scalars().all()
+    return {row.runtime_domain: (row.owner_kind, row.epoch) for row in rows}
+
+
 async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_with_its_fix(accounting_db, real_auth):  # noqa: F811
     await seed_composition_inventory()
+    legacy = await _epochs(GATED_MANIFEST)
     # Cordis not built or not running: the domain is cut over but blocked with the host's fix.
     stopped = CordisHost()
     receipts = _by_domain(await run_boot_cutover(stopped))
@@ -97,6 +107,12 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
                    for domain in TURN_MANIFEST)
         assert all(completed[domain]["action"] == "cut_over" and completed[domain]["state"] == "ready"
                    for domain in LIFECYCLE_MANIFEST + GATED_MANIFEST)
+        # #1211: each proof-gated domain gets a higher owner epoch, so a durable job still bound to its old
+        # legacy epoch (an Unknown one included) never matches the new owner and is never replayed by it.
+        moved = await _epochs(GATED_MANIFEST)
+        assert set(legacy) == set(moved) == set(GATED_MANIFEST)
+        assert all(legacy[domain][0] == "legacy" and moved[domain][0] == "cordis"
+                   and moved[domain][1] > legacy[domain][1] for domain in GATED_MANIFEST)
         # Each completion is audited, but none is a second cutover marker.
         boots = await _events(BOOT_EVENT)
         assert sorted(item["runtime_domain"] for item in boots) == sorted(TURN_MANIFEST)

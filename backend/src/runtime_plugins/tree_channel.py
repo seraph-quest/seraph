@@ -132,7 +132,12 @@ class InheritedChannel:
         self._session: _InheritedSession | None = None
 
     async def _attach(self) -> None:
-        if self.closed or not tree_descriptors_valid(self.read_fd, self.write_fd):
+        if self.closed:
+            raise TreeChannelUnavailable("cordis_channel_unavailable")
+        if not tree_descriptors_valid(self.read_fd, self.write_fd):
+            # Never used again, like any channel that failed to attach: the host sees it closed and the worker stops.
+            # The numbers are not closed: they no longer name this channel's descriptors.
+            self.closed = True
             raise TreeChannelUnavailable("cordis_channel_unavailable")
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=READ_LIMIT)
@@ -202,11 +207,18 @@ def detach_tree_descriptors() -> bool:
     global _inherited
     if not tree_descriptors_valid():
         return False
-    read_fd = os.dup(TREE_READ_FD)
+    read_fd = None
     try:
+        read_fd = os.dup(TREE_READ_FD)
         write_fd = os.dup(TREE_WRITE_FD)
     except OSError:
-        os.close(read_fd)
+        # No channel then, and nothing of it stays open for a later child to inherit.
+        for fd in (read_fd, TREE_READ_FD, TREE_WRITE_FD):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass  # already gone
         raise
     for fd in (TREE_READ_FD, TREE_WRITE_FD):
         os.close(fd)

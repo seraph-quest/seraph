@@ -7,9 +7,12 @@
  * (the backend's environment) is a pipe on descriptor 3 that only the worker reads.
  *
  * The plugin tree's channel (#1211) is two more inherited descriptors, one per direction: the worker reads
- * frames on 4 and writes them on 5. Losing the tree is parent loss to the worker. */
+ * frames on 4 and writes them on 5. The tree runs in a thread of this process (`tree_thread.ts`), so a plugin that
+ * blocks never blocks this thread: the worker's exit always ends this process. Losing the tree is parent loss to
+ * the worker. */
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
+import { Worker } from 'node:worker_threads';
 import { randomBytes } from 'node:crypto';
 import { closeSync } from 'node:fs';
 import { constants } from 'node:os';
@@ -42,8 +45,9 @@ export function workerLaunch(spec: WorkerSpec, parentPid: number): WorkerLaunch 
 type WorkerMethod = 'worker.hello' | 'worker.shutdown';
 const FRAME_FIELDS = ['protocol', 'boot_nonce', 'request_id', 'seq', 'kind', 'method', 'payload'];
 export interface WorkerExit { code: number; reason: string; }
-/** Serves the plugin tree on the worker's channel until the worker closes it (resolves) or the tree fails (rejects). */
-export type TreeServer = (input: Readable, output: Writable) => Promise<void>;
+/** The tree thread's module (`tree_thread.ts`): it serves the plugin tree on the worker's channel. */
+export const TREE_THREAD = new URL('./tree_thread.js', import.meta.url);
+type FromTree = { kind: 'data'; chunk: Uint8Array } | { kind: 'close' } | { kind: 'done' } | { kind: 'failed' };
 
 export class WorkerHost {
   private child: ChildProcess | undefined;
@@ -55,10 +59,11 @@ export class WorkerHost {
   private stopping = false;
   private forced = false;
   private abandoned: WorkerExit | undefined;
+  private treeThread: Worker | undefined;
 
   /** `onReady` gets the worker's pid once it holds the workspace and listens. A provider that failed meanwhile does
    * not change that: the application serves its status and repair routes with typed blocks. */
-  constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void, private readonly tree?: TreeServer) {}
+  constructor(private readonly spec: WorkerSpec, private readonly onReady: (pid: number) => void, private readonly tree?: URL) {}
 
   /** Start the worker and resolve when it is gone and its process group is empty of survivors. Call once. */
   run(): Promise<WorkerExit> {
@@ -80,6 +85,9 @@ export class WorkerHost {
         // Anything the worker left in its group dies with it. This runs in the same turn that learned of the exit.
         this.killGroup();
         for (const stream of child.stdio) stream?.destroy();
+        // Never waited for: a plugin blocked in a native call may never yield. The caller exits the process at
+        // once, which ends the thread whatever it is doing.
+        void this.treeThread?.terminate().catch(() => {});
         resolve(this.outcome(code, signal));
       });
       if (child.pid !== undefined) {
@@ -89,20 +97,34 @@ export class WorkerHost {
     });
   }
 
-  /** The tree's end of the channel. A tree that fails while the worker lives is lost: the worker is told the
-   * orderly way, by parent loss, and this process ends with `treeLost` once the worker has gone. */
-  private serveTree(child: ChildProcess, tree: TreeServer): void {
+  /** The tree's end of the channel, relayed to the tree thread. A tree that fails while the worker lives is lost:
+   * the worker is told the orderly way, by parent loss, and this process ends with `treeLost` once it has gone. */
+  private serveTree(child: ChildProcess, entry: URL): void {
     const streams = child.stdio as unknown as readonly (Readable | Writable | null | undefined)[];
     const toWorker = streams[TREE_FDS.toWorker] as Writable, fromWorker = streams[TREE_FDS.fromWorker] as Readable;
     // A worker that is already gone reports itself through `exit`.
     toWorker.on('error', () => {});
     fromWorker.on('error', () => {});
-    let served: Promise<void>;
-    try { served = tree(fromWorker, toWorker); } catch (error) { served = Promise.reject(error); }
-    served.then(() => {}, () => {
-      // A stop that is already under way is not a lost tree: the worker's own exit says how it went.
-      if (!this.stopping && child.exitCode === null && child.signalCode === null) this.abandon('plugin_tree_lost', EXIT.treeLost);
+    const tree = this.treeThread = new Worker(entry, { stdout: false, stderr: false });
+    let ended = false;
+    fromWorker.on('data', (chunk: Buffer) => { tree.postMessage({ kind: 'data', chunk }); });
+    fromWorker.on('end', () => { tree.postMessage({ kind: 'end' }); });
+    tree.on('message', (message: FromTree) => {
+      if (message.kind === 'data') toWorker.write(Buffer.from(message.chunk));
+      else if (message.kind === 'close') { toWorker.destroy(); fromWorker.destroy(); }
+      else {
+        ended = true;
+        // A stop that is already under way is not a lost tree: the worker's own exit says how it went.
+        if (message.kind === 'failed' && !this.stopping && this.workerAlive()) this.abandon('plugin_tree_lost', EXIT.treeLost);
+      }
     });
+    // A plugin that threw outside any call ends the thread: the tree crashed.
+    tree.on('error', () => { ended = true; this.treeCrashed(); });
+    tree.on('exit', () => { if (!ended) this.treeCrashed(); });
+  }
+
+  private workerAlive(): boolean {
+    return this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null;
   }
 
   /** Ask for the orderly stop, once. Safe at any time after `run`: the frame waits behind `hello` until the worker
@@ -113,16 +135,24 @@ export class WorkerHost {
     if (this.child?.pid !== undefined) this.send('worker.shutdown');
   }
 
-  /** A plugin threw outside any call (#1211). The worker is told by parent loss and stops in order; this process
-   * ends with `treeLost` once it has gone. Returns false when there is no live worker to wait for. */
-  treeCrashed(): boolean {
+  /** The tree thread crashed (#1211). The worker is told by parent loss and stops in order; this process ends with
+   * `treeLost` once it has gone. */
+  private treeCrashed(): void {
     const child = this.child;
-    if (child === undefined || child.exitCode !== null || child.signalCode !== null) return false;
+    if (child === undefined || !this.workerAlive()) return;
     const streams = child.stdio as unknown as readonly ({ destroy(): void } | null | undefined)[];
     streams[TREE_FDS.toWorker]?.destroy();
     streams[TREE_FDS.fromWorker]?.destroy();
     this.abandoned = { code: EXIT.treeLost, reason: 'plugin_tree_crashed' };
     child.stdin?.destroy();
+  }
+
+  /** This process failed outside the tree. The worker is told by parent loss and stops in order, and this process
+   * ends with `reason` once it has gone. Returns false when no worker was started: the caller ends now. A worker
+   * that already exited reports itself through `run`. */
+  failed(reason: string, code: number): boolean {
+    if (this.child === undefined) return false;
+    if (this.workerAlive()) this.abandon(reason, code);
     return true;
   }
 
@@ -139,9 +169,10 @@ export class WorkerHost {
   }
 
   private outcome(code: number | null, signal: NodeJS.Signals | null): WorkerExit {
-    // The abandonment explains the exit only when the worker stopped because of it (orderly, or on parent loss).
-    // A worker that crashed or stopped for its own reason meanwhile reports that instead.
-    if (this.abandoned && signal === null && (code === 0 || code === PARENT_LOST)) return this.abandoned;
+    // A lost or crashed tree explains the exit only when the worker stopped because of it (orderly, or on parent
+    // loss): a worker that crashed or stopped for its own reason meanwhile reports that instead. Any other
+    // abandonment (a bad worker frame, an unrecorded ready, this process failing) always explains it.
+    if (this.abandoned && (this.abandoned.code !== EXIT.treeLost || (signal === null && (code === 0 || code === PARENT_LOST)))) return this.abandoned;
     // The tree closes the channel before this process learns it failed, so the worker usually reports the loss
     // first. Either order is the same event.
     if (signal === null && code === WORKER_TREE_LOST) {

@@ -141,6 +141,8 @@ class ProviderHandshakeDeferred(HostBlocked):
 
 
 # A boot whose provider reports cannot be produced or acknowledged never admits (#1024).
+# A required plugin did not start in the tree (#1211): Cordis is blocked and the worker keeps serving.
+PLUGIN_START_FAILED = "required_plugin_start_failed"
 _PROVIDER_REPORT_BLOCKS = frozenset({"provider_reports_unavailable", "provider_report_invalid",
                                      "provider_report_not_acknowledged", "provider_activation_unavailable",
                                      PROVIDER_HANDSHAKE_DEFERRED})
@@ -152,6 +154,9 @@ class Pending:
     future: asyncio.Future[dict[str, Any]]
     native_binding: Any = None
     native_callbacks: int = 0
+    # The caller was cancelled after the request went out (#1211): the session goes on, the call's native
+    # callbacks are still served (their effects are recorded as they happen), and its reply is read and dropped.
+    abandoned: bool = False
 
 
 class CordisHost:
@@ -275,9 +280,13 @@ class CordisHost:
             # Nothing on this channel can be restarted provably while the worker runs: the worker stops.
             self.on_session_lost(reason)
         self.state, self.reason = "blocked", reason
-        for pending in self._pending.values():
+        for request_id, pending in list(self._pending.items()):
             if not pending.future.done():
                 pending.future.set_exception(HostBlocked(reason))
+            if pending.abandoned:
+                # Nobody awaits it: lost before its reply, its outcome is the session's (cleanup_unknown).
+                pending.future.exception()
+                self._pending.pop(request_id, None)
         if self.process is not None and (self._cleanup_task is None or self._cleanup_task.done()):
             self._tasks.pop("cleanup", None)
             self._cleanup_task = self._task("cleanup", self.stop(preserve_blocked=True))
@@ -378,6 +387,11 @@ class CordisHost:
                 self._task("stderr", self._stderr_loop())
             response = await self._rpc("bootstrap.hello", internal=True)
             self._hello_answered = True
+            if response["payload"]["state"] == "blocked":
+                # A plugin did not start (#1211): a blocked boot whose session still ends in order, so the worker
+                # keeps serving management, settings and repair instead of restarting in a loop.
+                self._plugins = []
+                raise HostBlocked(PLUGIN_START_FAILED)
             self._plugins = response["payload"]["plugins"]
             self._verify_plugins(self._plugins)
             if reports_source is not None:
@@ -417,7 +431,8 @@ class CordisHost:
             raise
         except HostBlocked as exc:
             self.state, self.reason = "blocked", self.reason or (
-                exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
+                exc.args[0] if exc.args and (exc.args[0] in _PROVIDER_REPORT_BLOCKS or exc.args[0] == PLUGIN_START_FAILED)
+                else "child_failed")
             await self._stop_owned(preserve_blocked=True)
             return False
         except TreeChannelUnavailable as exc:
@@ -481,10 +496,13 @@ class CordisHost:
                 expected = "runtime.ready" if request["method"] == "bootstrap.hello" else request["method"]
                 if frame["method"] != expected or any(frame[key] != request[key] for key in ("invocation_ref", "composition_epoch", "composition_digest", "package_digest", "deadline_at")) or frame["deadline_at"] <= int(get_clock().time() * 1000):
                     raise ProtocolError("response identity or deadline mismatch")
-                if frame["method"] in {"runtime.ready", "runtime.status"}:
+                if frame["method"] == "runtime.status" or (frame["method"] == "runtime.ready"
+                                                           and frame["payload"]["state"] == "ready"):
                     self._verify_plugins(frame["payload"]["plugins"])
                 self._in_seq = frame["seq"]
                 pending.future.set_result(frame)
+                if pending.abandoned:
+                    self._pending.pop(frame["request_id"], None)
         except asyncio.CancelledError:
             raise
         except (ProtocolError, HostBlocked, OSError, ValueError, TypeError, KeyError):
@@ -709,9 +727,16 @@ class CordisHost:
             await get_clock().wait_for(self.process.stdin.drain(), max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
             self._write_lock.release()
             locked = False
-            return await get_clock().wait_for(future, max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
+            # Shielded: a cancelled caller leaves the request to the session instead of cancelling it.
+            return await get_clock().wait_for(asyncio.shield(future),
+                                              max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
         except asyncio.CancelledError:
-            if request_id in self._pending:
+            pending = self._pending.get(request_id) if request_id is not None else None
+            if pending is not None and not internal and not future.done():
+                # A caller that went away (a closed WebSocket, a cancelled turn) is not a broken session: the
+                # request is already on the channel, so its reply is read and dropped (#1211).
+                pending.abandoned = True
+            elif pending is not None:
                 self._fence("rpc_cancelled")
             raise
         except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
@@ -722,11 +747,12 @@ class CordisHost:
             if locked:
                 self._write_lock.release()
             self._unresolved -= 1
-            if request_id is not None:
+            abandoned = request_id is not None and getattr(self._pending.get(request_id), "abandoned", False)
+            if request_id is not None and not abandoned:
                 self._pending.pop(request_id, None)
             if future.done() and not future.cancelled():
                 future.exception()  # Retrieve fenced write failures even before awaiting.
-            elif not future.done():
+            elif not future.done() and not abandoned:
                 future.cancel()
 
     async def stop(self, *, preserve_blocked: bool = False) -> None:

@@ -274,7 +274,7 @@ def _bind_chat_principal(
         principal = get_current_trust_principal()
     if principal is None:
         raise ChatAuthorityError(
-            "Chat requires an authenticated operator before OpenRouter inference.",
+            "Sign in to Seraph before you chat.",
             status_code=401,
             code="chat_authentication_required",
         )
@@ -850,7 +850,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                         "runtime": "direct-openrouter-chat",
                     },
                 )
-                raise HTTPException(status_code=504, detail="OpenRouter chat timed out — try again")
+                raise HTTPException(status_code=504, detail="The model took too long to answer. Try again.")
             except NoCompliantModelRouteError as exc:
                 await cordis_blocked(NoCompliantModelRouteError.code)
                 safe_reason = await redact_secrets_in_text(str(exc) or NoCompliantModelRouteError.code)

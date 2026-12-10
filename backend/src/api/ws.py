@@ -1155,7 +1155,7 @@ async def websocket_chat(websocket: WebSocket):
                     await websocket.send_text(
                         WSResponse(
                             type="error",
-                            content="OpenRouter chat timed out — try again",
+                            content="The model took too long to answer. Try again.",
                             session_id=session.id,
                             seq=_next_seq(),
                         ).model_dump_json()
@@ -1202,9 +1202,9 @@ async def websocket_chat(websocket: WebSocket):
                     )
                     safe_error = await redact_secrets_in_text(str(exc) or "provider stream failed")
                     uncertain_message = (
-                        "OpenRouter streaming ended before Seraph received a confirmed complete response. "
-                        "The remote outcome is uncertain, so Seraph did not retry automatically. "
-                        "Retry this message explicitly if you want to try again."
+                        "The model's answer stopped before Seraph knew it was complete. "
+                        "Seraph didn't retry on its own, because it can't tell how far the model got. "
+                        "Send the message again if you want to retry."
                     )
                     await log_agent_run_event(
                         session_id=session.id,

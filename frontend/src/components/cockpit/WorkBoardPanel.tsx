@@ -106,7 +106,7 @@ const BLOCK_REASON_TEXT: Record<string, string> = {
   board_worker_runtime_unavailable: "board_worker_runtime_unavailable · The draft runtime is unavailable; nothing was contacted, so a retry is safe once it is ready.",
   board_worker_settlement_refused: "board_worker_settlement_refused · Inference was spent, no external effect was made; safe to retry.",
   // ADR-035 route blocks (#1156): nothing was contacted; configure the route, then unblock.
-  openrouter_retired: "openrouter_retired · OpenRouter is retired (ADR-035); nothing was contacted. Configure the NEAR TEE slot in Settings.",
+  openrouter_retired: "openrouter_retired · Seraph no longer uses OpenRouter, so nothing was contacted. Choose where models run in Settings → Model, then unblock.",
   no_active_provider: "no_active_provider · No active inference provider; nothing was contacted. Configure the NEAR TEE slot in Settings.",
   near_tee_route_unsupported: "near_tee_route_unsupported · This capability is not yet available on NEAR TEE (tracked in #1159); nothing was contacted.",
   provider_policy_revoked: "provider_policy_revoked · Inference egress is revoked in Settings; nothing was contacted. Restore it in Settings, then unblock.",

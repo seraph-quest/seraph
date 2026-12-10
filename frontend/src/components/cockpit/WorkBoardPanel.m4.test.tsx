@@ -302,7 +302,7 @@ describe("WorkBoardPanel M4 review and triage controls", () => {
   });
 
   it.each([
-    ["openrouter_retired", /OpenRouter is retired \(ADR-035\); nothing was contacted/],
+    ["openrouter_retired", /Seraph no longer uses OpenRouter, so nothing was contacted\. Choose where models run in Settings → Model/],
     ["no_active_provider", /No active inference provider; nothing was contacted/],
     ["near_tee_route_unsupported", /not yet available on NEAR TEE \(tracked in #1159\)/],
     ["provider_policy_revoked", /Inference egress is revoked in Settings; nothing was contacted/],

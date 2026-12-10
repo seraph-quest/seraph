@@ -234,7 +234,7 @@ def _route_binding() -> tuple[str, str]:
     except Exception as exc:
         raise BoardError(
             "openrouter_policy_unavailable",
-            "The governed OpenRouter workload policy is unavailable",
+            "Seraph can't read the model settings for proposals, so nothing was sent. Check Settings → Model.",
             status_code=409,
         ) from exc
     from src.model_fabric.retirement import (NO_ACTIVE_PROVIDER_REASON, inactive_route_label,
@@ -266,7 +266,7 @@ def _route_binding() -> tuple[str, str]:
     if allowed_provider_kinds and set(allowed_provider_kinds) != {"openrouter"}:
         raise BoardError(
             "openrouter_policy_unavailable",
-            "The proposal route is not governed by the OpenRouter provider policy",
+            "Proposals are set to a provider Seraph doesn't use, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     profile_id = resolve_runtime_profile(runtime_path=_PROPOSAL_ROUTE, profile="openrouter")
@@ -274,13 +274,13 @@ def _route_binding() -> tuple[str, str]:
     if profile is None or profile.provider_kind != "openrouter":
         raise BoardError(
             "openrouter_route_unavailable",
-            "The governed OpenRouter proposal route is unavailable",
+            "The model for proposals isn't available, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     if str(profile.api_base or "") != "https://openrouter.ai/api/v1":
         raise BoardError(
             "openrouter_route_unavailable",
-            "The proposal route is not bound to the governed OpenRouter endpoint",
+            "Proposals point at an unexpected model address, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     # The proposal route has no provider fallback.  Reject configuration that
@@ -2286,7 +2286,7 @@ async def create_proposal(
             # while the board records a safe no-contact prerequisite block.
             raise BoardError(
                 "openrouter_route_unavailable",
-                "The governed OpenRouter proposal route is unavailable before provider contact",
+                "The model for proposals isn't available right now, so nothing was sent. Check Settings → Model.",
                 status_code=409,
             )
         job_binding = await _admit_proposal_job(owner=owner, task=task_snapshot, proposal=proposal)

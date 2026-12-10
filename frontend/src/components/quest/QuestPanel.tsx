@@ -115,9 +115,12 @@ export function QuestPanel() {
           <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold">
             Active Priorities
           </div>
-          <Button variant="quiet" size="compact" onClick={() => setEditingGoal("new")}>
-            New goal
-          </Button>
+          {/* Inline, the section header already offers New goal; the modal has no header button. */}
+          {!inline && (
+            <Button variant="quiet" size="compact" onClick={() => setEditingGoal("new")}>
+              New goal
+            </Button>
+          )}
         </div>
 
         <div className="flex flex-col gap-1 mb-2">

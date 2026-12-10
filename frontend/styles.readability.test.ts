@@ -272,12 +272,24 @@ describe("component kit stylesheet (#1368 slice 5)", () => {
     }
   });
 
-  it("keeps the Goals tone-scope field colours off kit checkboxes", () => {
-    const toned = rules(sheet("index.css")).flatMap(({ selector }) =>
-      topLevelSelectors(selector).filter((part) => part.startsWith(".cockpit-tone-scope") && /\binput\b/.test(part) && !part.includes("::placeholder")));
-    expect(toned.length).toBeGreaterThan(0);
-    for (const part of toned) {
-      expect({ part, skipsCheckbox: /:where\(:not\(\.ui-check\)\)/.test(part) }).toEqual({ part, skipsCheckbox: true });
+  it("keeps every scope rule in every stylesheet off kit controls", () => {
+    // Goals and Settings scope rules are written for controls the kit does not
+    // draw. Each selector part that reaches a field or a button must skip the
+    // matching kit control, in every stylesheet (CockpitShell.css too).
+    const scoped = sheets.flatMap(({ path, css }) =>
+      rules(css).flatMap(({ selector }) =>
+        topLevelSelectors(selector)
+          .filter((part) => /\.cockpit-(goals-surface|goals-scope|settings-scope|tone-scope)\b/.test(part) && /\b(input|select|textarea|button)\b/.test(part))
+          .map((part) => ({ path, part }))));
+    expect(scoped.length).toBeGreaterThan(0);
+    expect(scoped.some(({ path }) => path === "components/cockpit/CockpitShell.css")).toBe(true);
+    for (const { path, part } of scoped) {
+      const skips = {
+        control: !/\b(input|select|textarea)\b/.test(part) || /:where\(:not\(\.ui-control\)\)/.test(part),
+        check: !/\binput\b/.test(part) || part.includes("::placeholder") || /:where\(:not\(\.ui-check\)\)/.test(part),
+        button: !/\bbutton\b/.test(part) || /:where\(:not\(\.ui-button\)\)/.test(part),
+      };
+      expect({ path, part, ...skips }).toEqual({ path, part, control: true, check: true, button: true });
     }
   });
 });

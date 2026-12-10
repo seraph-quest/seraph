@@ -1851,7 +1851,7 @@ body {
   color: var(--cockpit-tone-muted-30);
 }
 
-.cockpit-tone-scope button {
+.cockpit-tone-scope button:where(:not(.ui-button)) {
   transition:
     color 120ms ease,
     border-color 120ms ease,

@@ -57,7 +57,7 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
 
         return (
           <div key={goal.id} className="mb-1">
-            <div className="flex flex-wrap items-start gap-x-2 gap-y-1 group">
+            <div className="flex flex-wrap items-start gap-x-2 gap-y-1 group" data-testid={`goal-row-${goal.id}`}>
               <Checkbox
                 className="mt-1"
                 checked={isCompleted}
@@ -105,12 +105,13 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
                     {error}
                   </div>
                 )}
-                <span className="text-xs text-retro-text/20 ml-1 hidden group-hover:inline group-focus-within:inline">
+                <span className="text-xs text-retro-text/20 ml-1 hidden group-hover:inline group-focus-within:inline" data-testid={`goal-level-${goal.id}`}>
                   {goal.level}
                 </span>
               </div>
-              {/* Narrow rows (390px, nested levels) drop the actions under the title instead of crushing it. */}
-              <div className="flex flex-wrap items-center gap-1 basis-full pl-6 sm:basis-auto sm:pl-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+              {/* Narrow rows (390px, nested levels) drop the actions under the title instead of crushing it.
+                  Below sm (phones, touch) they are always shown; from sm up they appear on hover or focus. */}
+              <div data-testid={`goal-actions-${goal.id}`} className="flex flex-wrap items-center gap-1 basis-full pl-6 sm:basis-auto sm:pl-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
                 {onInspect && !recoveredReadOnly && (
                   <Button
                     variant="quiet"

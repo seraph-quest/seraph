@@ -153,6 +153,18 @@ describe("GoalTree", () => {
     expect(updateGoal).toHaveBeenCalledWith("g1", { status: "completed", expected_revision: 4 });
   });
 
+  it("wraps narrow rows, shows actions on phones and reveals them on hover or focus from sm up", () => {
+    render(<GoalTree depth={0} goals={[makeGoal()]} onInspect={vi.fn()} onEdit={vi.fn()} />);
+    expect(screen.getByTestId("goal-row-g1")).toHaveClass("flex", "flex-wrap");
+    // Below sm the actions take their own line under the title and stay visible (touch has no hover).
+    expect(screen.getByTestId("goal-actions-g1")).toHaveClass(
+      "basis-full", "sm:basis-auto", "opacity-100", "sm:opacity-0", "sm:group-hover:opacity-100", "sm:group-focus-within:opacity-100",
+    );
+    expect(screen.getByTestId("goal-actions-g1")).not.toHaveClass("opacity-0");
+    expect(screen.getByTestId("goal-level-g1")).toHaveClass("hidden", "group-hover:inline", "group-focus-within:inline");
+    expect(screen.getByTestId("goal-level-g1")).toHaveTextContent("weekly");
+  });
+
   it("labels the row actions with words and the goal title, and keeps their handlers", () => {
     const onInspect = vi.fn();
     const onEdit = vi.fn();

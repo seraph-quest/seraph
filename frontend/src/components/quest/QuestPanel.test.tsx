@@ -1,8 +1,9 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { QuestPanel } from "./QuestPanel";
+import { QuestPanel, useGoalsInlineHost } from "./QuestPanel";
 import { useChatStore } from "../../stores/chatStore";
+import { useCockpitLayoutStore } from "../../stores/cockpitLayoutStore";
 import { useQuestStore } from "../../stores/questStore";
 import type { GoalInfo } from "../../types";
 
@@ -31,8 +32,17 @@ const tree = [
 
 const titles = () => ["Ship the release", "Run three times", "Ship a talk"].filter((title) => screen.queryByText(title));
 
-describe("QuestPanel filters", () => {
+describe("QuestPanel", () => {
+  let questSnapshot: ReturnType<typeof useQuestStore.getState>;
+  let chatSnapshot: ReturnType<typeof useChatStore.getState>;
+  let layoutSnapshot: ReturnType<typeof useCockpitLayoutStore.getState>;
+  let hostSnapshot: ReturnType<typeof useGoalsInlineHost.getState>;
+
   beforeEach(() => {
+    questSnapshot = useQuestStore.getState();
+    chatSnapshot = useChatStore.getState();
+    layoutSnapshot = useCockpitLayoutStore.getState();
+    hostSnapshot = useGoalsInlineHost.getState();
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({}))));
     useChatStore.setState({ questPanelOpen: true });
     useQuestStore.setState({ goalTree: tree, dashboard: null, loading: false, refresh: vi.fn().mockResolvedValue(undefined) });
@@ -40,7 +50,10 @@ describe("QuestPanel filters", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    useChatStore.setState({ questPanelOpen: false });
+    useQuestStore.setState(questSnapshot, true);
+    useChatStore.setState(chatSnapshot, true);
+    useCockpitLayoutStore.setState(layoutSnapshot, true);
+    useGoalsInlineHost.setState(hostSnapshot, true);
   });
 
   it("filters the tree from the labelled search, level and domain fields", () => {
@@ -63,9 +76,26 @@ describe("QuestPanel filters", () => {
     expect(screen.getByText("No priorities match the current filters.")).toBeInTheDocument();
   });
 
-  it("opens the priority editor from the list's New goal button", () => {
+  it("opens the priority editor from the list's New goal button in the modal", () => {
     render(<QuestPanel />);
+    // Modal mode: the list's button is the only New goal (inline, the section header has its own).
+    expect(screen.getAllByRole("button", { name: "New goal" })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "New goal" }));
     expect(screen.getByText("New Priority")).toBeInTheDocument();
+  });
+
+  it("shows one New goal inline, the section header's, and it opens the editor", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    useChatStore.setState({ questPanelOpen: false });
+    useCockpitLayoutStore.setState({ activeSection: "goals" });
+    useGoalsInlineHost.setState({ host });
+    render(<QuestPanel />);
+
+    expect(screen.getByTestId("cockpit-goals-section")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "New goal" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "New goal" }));
+    expect(screen.getByText("New Priority")).toBeInTheDocument();
+    host.remove();
   });
 });

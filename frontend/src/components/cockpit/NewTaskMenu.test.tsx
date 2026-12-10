@@ -1,0 +1,191 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import "@testing-library/jest-dom/vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { NewTaskMenu, parseTaskTypes, UNSUPPORTED_TASK_TYPE_REASON } from "./NewTaskMenu";
+import type { TaskTypeItem } from "./NewTaskMenu";
+
+function response(payload: unknown, ok = true, status = ok ? 200 : 500) {
+  return { ok, status, json: async () => payload };
+}
+
+// What the server answers in these tests. The menu must draw exactly this,
+// whatever it holds, so it is deliberately not the real list.
+const SERVER_TYPES: TaskTypeItem[] = [
+  { id: "alpha", label: "Water the plants", description: "Plants get water.", capability_id: "garden.water.v1", available: true, unavailable_reason: null },
+  { id: "beta", label: "Feed the cat", description: "The cat gets fed.", capability_id: null, available: false, unavailable_reason: "Needs a model in Settings → Model." },
+  { id: "gamma", label: "Sweep the floor", description: "The floor gets swept.", capability_id: "home.sweep.v1", available: true, unavailable_reason: null },
+  { id: "delta", label: "Paint the fence", description: "A kind this cockpit has no form for.", capability_id: "home.paint.v1", available: true, unavailable_reason: null },
+];
+const SUPPORTED = new Set(["alpha", "beta", "gamma"]);
+
+describe("NewTaskMenu", () => {
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    fetchMock.mockReset();
+    vi.unstubAllGlobals();
+  });
+
+  function serve(payload: unknown, ok = true) {
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      expect(String(input)).toMatch(/\/api\/work-board\/task-types$/);
+      return Promise.resolve(response(payload, ok));
+    });
+  }
+
+  async function openMenu() {
+    const button = screen.getByRole("button", { name: "New task" });
+    fireEvent.click(button);
+    return { button, menu: await screen.findByRole("menu", { name: "New task" }) };
+  }
+
+  it("lists exactly the task types the server reports, with their descriptions", async () => {
+    serve({ task_types: SERVER_TYPES });
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    const button = screen.getByRole("button", { name: "New task" });
+    expect(button).toHaveAttribute("aria-haspopup", "menu");
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    await openMenu();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    const items = screen.getAllByRole("menuitem");
+    expect(items.map((item) => item.getAttribute("data-task-type"))).toEqual(SERVER_TYPES.map((item) => item.id));
+    SERVER_TYPES.forEach((type, index) => expect(items[index]).toHaveAccessibleName(type.label));
+    expect(screen.getByRole("menuitem", { name: "Water the plants" })).toHaveAccessibleDescription("Plants get water.");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("chooses an available type, closes the menu and leaves focus on the button", async () => {
+    serve({ task_types: SERVER_TYPES });
+    const onChoose = vi.fn(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "New task" }));
+    });
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={onChoose} />);
+    const { button } = await openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Sweep the floor" }));
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenCalledWith("gamma");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("shows a type that can't start with its reason and does not choose it", async () => {
+    serve({ task_types: SERVER_TYPES });
+    const onChoose = vi.fn();
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={onChoose} />);
+    await openMenu();
+    const blocked = await screen.findByRole("menuitem", { name: "Feed the cat" });
+    expect(blocked).toHaveAttribute("aria-disabled", "true");
+    expect(blocked).toHaveAccessibleDescription("The cat gets fed. Needs a model in Settings → Model.");
+    fireEvent.click(blocked);
+    const unknown = screen.getByRole("menuitem", { name: "Paint the fence" });
+    expect(unknown).toHaveAttribute("aria-disabled", "true");
+    expect(unknown).toHaveAccessibleDescription(`A kind this cockpit has no form for. ${UNSUPPORTED_TASK_TYPE_REASON}`);
+    fireEvent.click(unknown);
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Water the plants" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("moves with the arrow keys, Home and End, chooses with Enter, and Escape returns focus", async () => {
+    serve({ task_types: SERVER_TYPES });
+    const onChoose = vi.fn();
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={onChoose} />);
+    await screen.findByRole("button", { name: "New task" });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const button = screen.getByRole("button", { name: "New task" });
+    button.focus();
+
+    fireEvent.keyDown(button, { key: "ArrowDown" });
+    const first = await screen.findByRole("menuitem", { name: "Water the plants" });
+    await waitFor(() => expect(document.activeElement).toBe(first));
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Feed the cat" }));
+    fireEvent.keyDown(document.activeElement as Element, { key: "End" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Paint the fence" }));
+    fireEvent.keyDown(document.activeElement as Element, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Paint the fence" }));
+    fireEvent.keyDown(document.activeElement as Element, { key: "Home" });
+    expect(document.activeElement).toBe(first);
+
+    // Enter on a type that can't start does nothing.
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    expect(onChoose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+    expect(button).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.keyDown(button, { key: "ArrowUp" });
+    const last = await screen.findByRole("menuitem", { name: "Paint the fence" });
+    await waitFor(() => expect(document.activeElement).toBe(last));
+    fireEvent.keyDown(last, { key: "ArrowUp" });
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    expect(onChoose).toHaveBeenCalledWith("gamma");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("closes when you press outside it", async () => {
+    serve({ task_types: SERVER_TYPES });
+    render(<div><NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} /><p>Outside</p></div>);
+    await openMenu();
+    fireEvent.mouseDown(screen.getByText("Outside"));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("says it is loading until the list arrives", async () => {
+    let resolve: (value: ReturnType<typeof response>) => void = () => {};
+    fetchMock.mockImplementation(() => new Promise((done) => { resolve = done; }));
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Loading the kinds of task you can start…");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    await act(async () => { resolve(response({ task_types: SERVER_TYPES })); });
+    expect(await screen.findByRole("menu", { name: "New task" })).toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Water the plants" })));
+  });
+
+  it.each([
+    ["a failed request", () => Promise.resolve(response({ detail: "nope" }, false, 500))],
+    ["a lost connection", () => Promise.reject(new TypeError("connection lost"))],
+    ["an answer that is not a task-type list", () => Promise.resolve(response({ unexpected: true }))],
+  ])("shows an error with Try again after %s, and Try again reads the list again", async (_name, failure) => {
+    fetchMock.mockImplementationOnce(failure);
+    fetchMock.mockImplementation(() => Promise.resolve(response({ task_types: SERVER_TYPES })));
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The list of tasks you can start didn't load.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("menuitem", { name: "Water the plants" })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("says when the server offers no task types", async () => {
+    serve({ task_types: [] });
+    render(<NewTaskMenu supported={SUPPORTED} onChoose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(await screen.findByRole("heading", { name: "No kinds of task are offered right now" })).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("keeps only well-formed, distinct entries from the answer", () => {
+    expect(parseTaskTypes(null)).toBeNull();
+    expect(parseTaskTypes({ task_types: "x" })).toBeNull();
+    expect(parseTaskTypes({ task_types: [
+      SERVER_TYPES[0], { ...SERVER_TYPES[0], label: "Duplicate" }, { id: "", label: "No id", description: "", available: true },
+      { id: "no-flag", label: "No flag", description: "" },
+    ] })).toEqual([SERVER_TYPES[0]]);
+  });
+});

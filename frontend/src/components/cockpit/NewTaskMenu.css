@@ -1,0 +1,77 @@
+/* Work's one "New task" menu (#1368). Theme tokens only; nothing under 12 px. */
+.new-task-menu {
+  position: relative;
+  display: inline-block;
+}
+
+.new-task-menu-popup {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  left: 0;
+  z-index: 60;
+  width: min(26rem, calc(100vw - 2 * var(--space-4)));
+  max-height: min(32rem, 70dvh);
+  overflow-y: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--cockpit-border-strong);
+  background: var(--cockpit-bg);
+  color: var(--cockpit-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.new-task-menu-list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.new-task-menu-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--cockpit-text);
+  font: inherit;
+  text-align: left;
+  text-transform: none;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+
+.new-task-menu-item:hover:not([aria-disabled="true"]),
+.new-task-menu-item:focus-visible {
+  border-color: var(--cockpit-state-selected-border);
+  background: var(--cockpit-state-selected-fill);
+  outline: none;
+}
+
+.new-task-menu-item[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.new-task-menu-item[aria-disabled="true"] .new-task-menu-label {
+  color: var(--cockpit-muted);
+}
+
+.new-task-menu-label {
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+.new-task-menu-description {
+  color: var(--cockpit-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading);
+}
+
+.new-task-menu-reason {
+  color: var(--cockpit-warning);
+}

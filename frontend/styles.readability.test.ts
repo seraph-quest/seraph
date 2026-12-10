@@ -264,8 +264,20 @@ describe("component kit stylesheet (#1368 slice 5)", () => {
       for (const { selector } of sized) {
         for (const part of topLevelSelectors(selector).filter((entry) => entry.startsWith(scope))) {
           expect({ part, skipsKit: /:where\(:not\(\.ui-(button|control)\)\)/.test(part) }).toEqual({ part, skipsKit: true });
+          if (/\binput\b/.test(part)) {
+            expect({ part, skipsCheckbox: /:where\(:not\(\.ui-check\)\)/.test(part) }).toEqual({ part, skipsCheckbox: true });
+          }
         }
       }
+    }
+  });
+
+  it("keeps the Goals tone-scope field colours off kit checkboxes", () => {
+    const toned = rules(sheet("index.css")).flatMap(({ selector }) =>
+      topLevelSelectors(selector).filter((part) => part.startsWith(".cockpit-tone-scope") && /\binput\b/.test(part) && !part.includes("::placeholder")));
+    expect(toned.length).toBeGreaterThan(0);
+    for (const part of toned) {
+      expect({ part, skipsCheckbox: /:where\(:not\(\.ui-check\)\)/.test(part) }).toEqual({ part, skipsCheckbox: true });
     }
   });
 });

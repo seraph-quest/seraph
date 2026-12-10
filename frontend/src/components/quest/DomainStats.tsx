@@ -24,14 +24,13 @@ interface Props {
   };
 }
 
-/** A domain carries data only when at least one priority is filed under it. */
-function hasPriorities(stat: DomainStat | undefined): stat is DomainStat {
-  return stat !== undefined && stat.total > 0;
-}
-
 export function DomainStats({ dashboard }: Props) {
   // Display only: the dashboard numbers are used exactly as the API reports them.
-  const shown = DOMAIN_ORDER.filter((domain) => hasPriorities(dashboard.domains[domain]));
+  // A domain carries data only when at least one priority is filed under it.
+  const shown = DOMAIN_ORDER.flatMap((domain) => {
+    const stat = dashboard.domains[domain];
+    return stat && stat.total > 0 ? [{ domain, progress: stat.progress }] : [];
+  });
 
   return (
     <div className="px-1" data-testid="priority-domains">
@@ -44,8 +43,7 @@ export function DomainStats({ dashboard }: Props) {
         </p>
       ) : (
         <div className="cockpit-domain-stack">
-          {shown.map((domain) => {
-            const progress = dashboard.domains[domain]?.progress ?? 0;
+          {shown.map(({ domain, progress }) => {
             const label = DOMAIN_LABELS[domain] ?? domain;
 
             return (

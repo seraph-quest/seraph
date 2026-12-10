@@ -1841,7 +1841,7 @@ body {
     0 0 0 1px var(--cockpit-tone-shadow-outline);
 }
 
-.cockpit-tone-scope :is(input, select, textarea):where(:not(.ui-control)) {
+.cockpit-tone-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)) {
   color: var(--cockpit-text);
   background-color: var(--cockpit-tone-bg);
   border-radius: 0;

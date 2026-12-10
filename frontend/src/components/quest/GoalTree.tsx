@@ -53,18 +53,20 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
         const isCompleted = goal.status === "completed";
         const recoveredReadOnly = goal.ownership_access === "recovered_read_only";
         const statusWord = goal.status === "active" || isCompleted ? null : STATUS_WORDS[goal.status] ?? goal.status;
+        const statusWordId = `goal-status-word-${goal.id}`;
 
         return (
           <div key={goal.id} className="mb-1">
-            <div className="flex items-start gap-2 group">
+            <div className="flex flex-wrap items-start gap-x-2 gap-y-1 group">
               <Checkbox
                 className="mt-1"
                 checked={isCompleted}
                 disabled={recoveredReadOnly}
                 aria-label={`Done: ${goal.title}`}
+                aria-describedby={statusWord ? statusWordId : undefined}
                 onChange={() => toggleGoal(goal, isCompleted)}
               />
-              <div className="flex-1 min-w-0">
+              <div className="flex-1 min-w-[10rem]">
                 <span
                   className={`text-sm ${color} ${
                     isCompleted ? "line-through opacity-50" : ""
@@ -73,7 +75,7 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
                   {goal.title}
                 </span>
                 {statusWord && (
-                  <span className="text-xs text-retro-text/50 ml-1" data-testid={`goal-status-${goal.id}`}>
+                  <span id={statusWordId} className="text-xs text-retro-text/50 ml-1" data-testid={`goal-status-${goal.id}`}>
                     {statusWord}
                   </span>
                 )}
@@ -103,11 +105,12 @@ export function GoalTree({ goals, depth, onEdit, onInspect }: Props) {
                     {error}
                   </div>
                 )}
-                <span className="text-xs text-retro-text/20 ml-1 hidden group-hover:inline">
+                <span className="text-xs text-retro-text/20 ml-1 hidden group-hover:inline group-focus-within:inline">
                   {goal.level}
                 </span>
               </div>
-              <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+              {/* Narrow rows (390px, nested levels) drop the actions under the title instead of crushing it. */}
+              <div className="flex flex-wrap items-center gap-1 basis-full pl-6 sm:basis-auto sm:pl-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
                 {onInspect && !recoveredReadOnly && (
                   <Button
                     variant="quiet"

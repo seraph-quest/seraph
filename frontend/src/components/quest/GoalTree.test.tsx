@@ -31,6 +31,10 @@ describe("GoalTree", () => {
     });
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("shows recovered original goals while disabling historical mutation controls", () => {
     const edit = vi.fn();
     render(<GoalTree depth={0} onEdit={edit} goals={[{
@@ -108,10 +112,6 @@ describe("GoalTree", () => {
     expect(updateGoal).toHaveBeenCalledWith("g1", { status: "completed", expected_revision: 1 });
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it("draws status as a real checkbox named by the goal and checked only when done", () => {
     render(<GoalTree depth={0} goals={[makeGoal(), makeGoal({ id: "g2", title: "Write the notes", status: "completed" })]} />);
     const open = screen.getByRole("checkbox", { name: "Done: Ship guardian slice" });
@@ -120,6 +120,7 @@ describe("GoalTree", () => {
     expect(open).not.toBeChecked();
     expect(done).toBeChecked();
     expect(open).toBeEnabled();
+    expect(open).not.toHaveAttribute("aria-describedby");
     expect(screen.queryByText("[ ]")).not.toBeInTheDocument();
     expect(screen.queryByText("[x]")).not.toBeInTheDocument();
   });
@@ -144,6 +145,9 @@ describe("GoalTree", () => {
     expect(screen.getByTestId("goal-status-g1")).toHaveTextContent("Paused");
     expect(screen.getByTestId("goal-status-g2")).toHaveTextContent("Abandoned");
     expect(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" })).not.toBeChecked();
+    // The word is the checkbox's description, so a screen reader hears "Paused" with the box.
+    expect(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" })).toHaveAccessibleDescription("Paused");
+    expect(screen.getByRole("checkbox", { name: "Done: Old idea" })).toHaveAccessibleDescription("Abandoned");
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Done: Ship guardian slice" }));
     expect(updateGoal).toHaveBeenCalledWith("g1", { status: "completed", expected_revision: 4 });

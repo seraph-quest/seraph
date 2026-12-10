@@ -116,7 +116,7 @@ export function QuestPanel() {
             Active Priorities
           </div>
           <Button variant="quiet" size="compact" onClick={() => setEditingGoal("new")}>
-            Add priority
+            New goal
           </Button>
         </div>
 

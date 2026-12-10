@@ -179,7 +179,7 @@ SECURITY_SETTINGS = frozenset({
     "openrouter_zero_data_retention", "near_tee_catalog_refresh_enabled", "screen_derived_llm_allow_remote",
     "screen_derived_llm_require_profile_proof", "end_of_day_report_llm_enabled", "email_reports_enabled",
     "email_reports_preview_required", "smtp_use_tls", "llm_log_enabled", "llm_log_content",
-    "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider", "seraph_vlm_mode",
+    "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider",
     "daemon_enabled", "proxy_enabled", "seraph_screen_analysis_provider", "seraph_screen_analysis_enabled",
     "seraph_preserve_screen_captures", "seraph_host_mode", "seraph_management_only",
 })

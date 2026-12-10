@@ -8,7 +8,6 @@ from tests.test_browser_interactions_v2 import local_form
 from src.app import (
     _active_chat_runtime_status,
     _augment_inference_readiness,
-    _effective_runtime_route_status,
     _safe_runtime_endpoint,
 )
 
@@ -34,7 +33,6 @@ def test_runtime_endpoint_sanitizer_preserves_safe_absolute_value():
 def test_active_runtime_ignores_legacy_local_preference_and_uses_openrouter():
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
-        patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
         patch.object(settings, "openrouter_provider_only", False),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
         patch.object(settings, "runtime_model_overrides", ""),
@@ -43,48 +41,6 @@ def test_active_runtime_ignores_legacy_local_preference_and_uses_openrouter():
 
     assert runtime["model"] == "x-ai/grok-4.1-fast"
     assert runtime["active_profile"] == "openrouter"
-
-
-def test_effective_runtime_distinguishes_direct_gpu_text_from_wrapper_chat():
-    base_runtime = {
-        "provider": "local-gemma",
-        "model": "gemma",
-        "model_label": "gemma",
-        "active_profile": "local-gemma-chat-thinking",
-    }
-    vlm = {
-        "mode": "gpu-server",
-        "configured": True,
-        "chat_api_base": "http://192.168.1.26:8001/v1",
-        "base_url": "http://192.168.1.26:8001",
-        "backend_url": "http://192.168.1.26:8000/v1",
-    }
-
-    direct = _effective_runtime_route_status(
-        {**base_runtime, "api_base": "http://192.168.1.26:8000/v1"},
-        vlm,
-    )
-    wrapper = _effective_runtime_route_status(
-        {**base_runtime, "api_base": "http://192.168.1.26:8001/v1"},
-        vlm,
-    )
-    mac_local = _effective_runtime_route_status(
-        {**base_runtime, "api_base": "http://127.0.0.1:8000/v1"},
-        vlm,
-    )
-    unrelated_remote = _effective_runtime_route_status(
-        {**base_runtime, "api_base": "https://api.example.com/v1"},
-        vlm,
-    )
-
-    assert direct["route_label"] == "GPU text"
-    assert direct["provider_label"] == "local-gemma/gpu-text"
-    assert wrapper["route_label"] == "GPU wrapper chat"
-    assert wrapper["provider_label"] == "local-gemma/gpu-wrapper-chat"
-    assert mac_local["route_label"] == "local Gemma"
-    assert mac_local["provider_label"] == "local-gemma"
-    assert unrelated_remote["route_label"] == "local Gemma"
-    assert unrelated_remote["provider_label"] == "local-gemma"
 
 
 def test_openrouter_runtime_receipt_stays_blocked_until_profile_and_proofs_are_routable():
@@ -197,7 +153,6 @@ async def test_runtime_status_rejects_removed_local_codex_when_selected(client):
 async def test_runtime_status_reports_openrouter_when_local_preference_is_stale(client):
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
-        patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
         patch.object(settings, "openrouter_provider_only", False),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
     ):
@@ -219,7 +174,6 @@ async def test_runtime_status_reports_openrouter_when_local_preference_is_stale(
 async def test_runtime_status_reports_openrouter_and_historical_vlm_metadata(client):
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
-        patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
         patch.object(settings, "openrouter_provider_only", False),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
     ):
@@ -252,7 +206,6 @@ async def test_runtime_status_reports_openrouter_and_historical_vlm_metadata(cli
 async def test_runtime_status_does_not_activate_direct_gpu_text(client):
     with (
         patch.object(settings, "default_model", "openrouter/x-ai/grok-4.1-fast"),
-        patch.object(settings, "local_model", "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF"),
         patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
         patch.object(settings, "openrouter_provider_only", False),
     ):

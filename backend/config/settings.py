@@ -86,9 +86,6 @@ class Settings(BaseSettings):
     fallback_models: str = ""  # comma-separated ordered fallback chain
     fallback_llm_api_key: str = ""
     fallback_llm_api_base: str = ""
-    # Retired by ADR-040 and ignored: it creates no route. Kept only until the
-    # runtime status label stops reading it (ADR-040 PR 5 follow-up).
-    local_model: str = ""
     runtime_profile_preferences: str = ""  # semicolon-separated runtime_path=profile_a|profile_b entries
     runtime_model_overrides: str = ""  # comma-separated runtime_path=model or runtime_path=profile:model entries
     runtime_fallback_overrides: str = ""  # semicolon-separated runtime_path=model_a|model_b entries

@@ -423,10 +423,11 @@ enforcement coverage record) are updated in the same change.
   the launcher, Compose and the production env example no longer pin them.
 - Settings → Diagnostics drops the local runtime card and the screenshot
   folder's VLM runtime and reach rows.
-- Follow-up in the same PR, after the app-startup move (#1461): the call to
-  `log_retired_local_model_env` at startup, the local-gemma runtime labels in
-  `app.py` (and `settings.local_model`, kept until then), and the inventory
-  entries for `SERAPH_VLM_MODE` and the deleted proof summary.
+- After the app-startup move (#1461): the provider worker calls
+  `log_retired_local_model_env` at startup (it never raises, so it cannot
+  block startup); the local-gemma runtime labels leave `app.py`;
+  `settings.local_model` is removed; and the `SERAPH_VLM_MODE` selector and
+  the deleted proof summary's owner leave the runtime inventory.
 
 ## Verification
 

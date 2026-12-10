@@ -1509,7 +1509,8 @@ three scans:
 Non-flag environment reads (credentials, paths, platform and server-process
 variables, a test canary) are listed in `inventory.ENV_READS`. Reads whose name
 is computed at runtime are listed in `DYNAMIC_ENV_READS`. The string selectors
-`SCREEN_ANALYSIS_PROVIDER` and `SERAPH_VLM_MODE` are hand-kept and review-only.
+(`SCREEN_ANALYSIS_PROVIDER`, `SERAPH_HOST_MODE`, `SERAPH_MANAGEMENT_ONLY`) are
+hand-kept and review-only; the retired `SERAPH_VLM_MODE` is no longer one (ADR-040).
 Each flag is a `row`, a `security_switch`, `removed` or `not_composition`, and
 `tests/test_composition_env_flags_1206.py` fails on an unclassified or stale
 name. The security switches stay startup-validated environment settings:
@@ -1517,7 +1518,7 @@ name. The security switches stay startup-validated environment settings:
   `OPERATOR_AUTH_ALLOW_UNAUTHENTICATED_TESTS`, `OPERATOR_AUTH_COOKIE_SECURE`;
 - pinned inference (ADR-036 §3): the `OPENROUTER_*` routing booleans,
   `NEAR_TEE_CATALOG_REFRESH_ENABLED`, `LLM_LOG_ENABLED`,
-  `SCREEN_ANALYSIS_PROVIDER`, `SERAPH_VLM_MODE`;
+  `SCREEN_ANALYSIS_PROVIDER`;
 - consent and privacy: `SCREEN_DERIVED_LLM_ALLOW_REMOTE`,
   `SCREEN_DERIVED_LLM_REQUIRE_PROFILE_PROOF`, `END_OF_DAY_REPORT_LLM_ENABLED`,
   `LLM_LOG_CONTENT`, the observer's direct reads `SERAPH_SCREEN_ANALYSIS_PROVIDER`

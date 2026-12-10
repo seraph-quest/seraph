@@ -314,9 +314,14 @@ def log_retired_local_model_env(environ: Mapping[str, str] | None = None,
     """Log, by name only, each retired local-model variable that is still set.
 
     The variables are ignored: they never create a route. The own server,
-    chosen per slot in Settings → Model, replaces them.
+    chosen per slot in Settings → Model, replaces them. It runs at startup
+    and never raises: a failure to read the names only skips the notice.
     """
-    names = retired_local_model_env_names(environ, env_file)
+    try:
+        names = retired_local_model_env_names(environ, env_file)
+    except Exception:
+        logging.getLogger(__name__).debug("retired local-model env check skipped", exc_info=True)
+        return ()
     for name in names:
         logging.getLogger(__name__).warning(
             "%s is set but ignored: the env-driven local model path is retired (ADR-040). "

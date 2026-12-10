@@ -23,9 +23,6 @@ from src.model_fabric.retirement import (
 )
 
 SENTINEL = "retired-sentinel-value-0042"
-# Still read for the runtime status label until the ADR-040 PR 5 follow-up
-# edits app.py; it creates no route either way.
-_LABEL_ONLY_FIELDS = {"local_model"}
 
 
 def _no_dotenv() -> dict[str, str]:
@@ -37,7 +34,7 @@ def test_retired_env_name_in_environment_creates_no_setting(monkeypatch, name):
     monkeypatch.setenv(name, SENTINEL)
     loaded = Settings(_env_file=None)
     carriers = {field for field, value in loaded.model_dump().items() if SENTINEL in json.dumps(value, default=str)}
-    assert carriers <= _LABEL_ONLY_FIELDS
+    assert carriers == set()
 
 
 @pytest.mark.parametrize("name", RETIRED_LOCAL_MODEL_ENV_NAMES)
@@ -46,7 +43,7 @@ def test_retired_env_name_in_dotenv_creates_no_setting(tmp_path, name):
     env_file.write_text(f"{name}={SENTINEL}\n", encoding="utf-8")
     loaded = Settings(_env_file=env_file)
     carriers = {field for field, value in loaded.model_dump().items() if SENTINEL in json.dumps(value, default=str)}
-    assert carriers <= _LABEL_ONLY_FIELDS
+    assert carriers == set()
 
 
 def test_retired_env_creates_no_runtime_profile(monkeypatch):
@@ -246,3 +243,26 @@ def test_vlm_runtime_reports_retired_without_reading_settings():
     assert status["mode"] == "retired"
     assert status["active"] is False
     assert status["disabled_reason"] == vlm_runtime.LOCAL_VLM_RETIRED_REASON
+
+
+def test_startup_notice_never_raises():
+    with patch("src.model_fabric.retirement.retired_local_model_env_names", side_effect=RuntimeError("boom")):
+        assert log_retired_local_model_env() == ()
+
+
+def test_provider_worker_calls_the_notice_at_startup():
+    """The startup path calls the notice once, right after the host log, with
+    no arguments and nothing awaited, so it cannot hold up startup."""
+    import ast
+    import inspect
+
+    from src.runtime_plugins import application
+
+    tree = ast.parse(inspect.getsource(application._provider_worker).lstrip())
+    calls = [node.func.id for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+    assert calls.count("log_retired_local_model_env") == 1
+    assert calls.index("log_retired_local_model_env") == calls.index("_log_agent_command_host") + 1
+    awaited = {node.value.func.id for node in ast.walk(tree) if isinstance(node, ast.Await)
+               and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)}
+    assert "log_retired_local_model_env" not in awaited

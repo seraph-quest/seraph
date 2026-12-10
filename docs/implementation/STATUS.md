@@ -2038,7 +2038,7 @@ Evidence is intercepted-transport tests only: no live NEAR call, provider
 availability, price or model quality is established.
 
 The Model card ([#1280](https://github.com/seraph-quest/seraph/issues/1280)
-slice 1) is **Partial** on this branch: Settings opens on the **Model** tab,
+slice 1): Settings opens on the **Model** tab,
 whose first element names chat's state in plain words with one button, and
 **Allow and turn on chat** saves the operator's own tick (never pre-ticked) on
 the unchanged stored slot without re-entering the key, runs the free catalog
@@ -2061,25 +2061,47 @@ consent or check semantics changed. Evidence is component and
 intercepted-transport tests only. See the
 [app guide](./12-current-app-guide.md#the-model-card-1280).
 
-The Settings tab migration (#1280 slice 2) is **Partial** while slices 3-6
-of #1280 remain: 17 tabs became six (Model, General, Accounts, Automation, Extensions,
-Diagnostics), Settings always opens on Model, panels moved unchanged, and
-every old section id (including `artifacts` and `model`) still opens the tab
-that now holds the panel and keeps it in view while panels above it load,
-under a sticky tab bar. Background inference moved
-from the Model tab's fold to Automation; the screenshot folder and raw runtime
-output stay in that fold until a later #1280 slice. Evidence is component
-tests covering every old id and a mocked-API browser check of the Native and
-MCP deep links; the only backend changes are user-facing path strings. See the
-[app guide](./12-current-app-guide.md#settings-tabs-1280).
-#1280 PR 4 gives every Accounts panel (Telegram, Calendar, Mail, GitHub,
-Forgejo, Moltbook, Desktop) one card: a plain status line, at most one button,
-and the earlier controls unchanged under a closed Details. No request, payload
-or consent changed, and no card button gives consent. Cards read the backend's
-own mode (a disabled or unclaimed Moltbook account, a revoked Forgejo session)
-rather than only whether a row exists, and a deep link to a card opens its
-Details. Evidence is component tests per card state and a
-mocked-API browser check at 1440, 1024 and 390 px, in dark and light.
+The Settings redesign ([#1280](https://github.com/seraph-quest/seraph/issues/1280))
+is **Shipped**: all of its slices are on `develop`, and #1280 is complete.
+Its slices, in order:
+
+- **Tabs (slice 2).** 17 tabs became six: Model, General, Accounts,
+  Automation, Extensions and Diagnostics. Settings always opens on Model.
+  Every old section id (including `artifacts`, `model` and `policies`) still
+  opens the tab that now holds the panel and keeps it in view under a sticky
+  tab bar while panels above it load.
+- **Diagnostics folds (PR 3).** The screenshot folder and reports moved to
+  Automation. The raw runtime host, model routes, NEAR slots, Retired
+  OpenRouter, cost ledger and capability checks moved to closed Diagnostics
+  folds whose content mounts only when you open them.
+- **Accounts cards (PR 4).** Telegram, Calendar, Mail, GitHub, Forgejo,
+  Moltbook and Desktop are each one card: a plain status line, at most one
+  button, and the earlier controls unchanged under a closed Details. No
+  request, payload or consent changed, and no card button gives consent.
+- **Automation and Extensions cards
+  ([#1482](https://github.com/seraph-quest/seraph/pull/1482)).** Workflows,
+  Goal watches, Repo sandbox, Agent network, Screenshot folder, Background
+  jobs, Reports, Skills, Find more and MCP servers follow the same card
+  pattern. Card buttons only open Details on the right control or read
+  again; none saves, switches, installs or gives consent. A failed read keeps
+  the last state seen and says so. Extensions reads start only when you open
+  the tab.
+- **Final wording and chrome (the last slice).** On General, the operator
+  session (who is signed in, when the session ends, Refresh and Sign out)
+  sits under a closed **Session details**. "Policies" is now
+  **Permissions**, with one plain line per option. The footer shows the real
+  release version from `frontend/src/config/release.ts`, the tab bar text is
+  12px, and the Settings window keeps one height on every tab, scrolling
+  inside and fitting short screens. Chat timeout, interrupted-stream and
+  sign-in errors, background-job text, calendar prep, the research dossier,
+  the Work Board's `openrouter_retired` text and the proposal and planning
+  errors no longer name OpenRouter; they point to Settings → Model. Codes and
+  identifiers are unchanged. Since #1284
+  ([ADR-037](./decisions/037-no-local-cost-limits.md)) there is no budget row.
+
+The validation receipt is component and intercepted-transport tests for every
+slice, run in CI, and mocked-API browser checks at 1440, 1024 and 390 px in dark and light for the
+card slices. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 

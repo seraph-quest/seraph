@@ -100,6 +100,28 @@ rest of its changes.
   **Save server** adds it; tool lists, requirements, and the test, token and
   remove buttons are under **Details** too. When a later read fails, a card
   keeps its last line, turns amber and offers **Try again**.
+- **Settings → General is shorter, and the Settings redesign is complete**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
+  - Your operator session (who is signed in, when it ends, **Refresh** and
+    **Sign out**) is under a closed **Session details** on General.
+  - "Policies" is now called **Permissions**. Links to the old Policies
+    section still land there.
+  - Each permission option says in one plain line what it allows. Full tool
+    access now reads "All tools, including shell commands and the vault", and
+    Full MCP access reads "Allow MCP tools; High-Risk Approval decides when
+    to ask".
+  - The Settings footer shows the real Seraph version instead of "v0.1".
+  - The tab names are larger, and the Settings window keeps the same height
+    on every tab, so it no longer jumps when you switch tabs.
+- **Fewer mentions of OpenRouter**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Chat
+  timeouts now say "The model took too long to answer. Try again.", and a
+  reply that stops early explains that Seraph didn't retry on its own. Chat
+  without a sign-in says "Sign in to Seraph before you chat." The Background
+  jobs card, calendar meeting prep, the research dossier, the Work Board's
+  retired-route reason and the proposal and planning errors now point to
+  Settings → Model instead of naming OpenRouter or the old "Model Fabric"
+  section. Error codes are unchanged.
 
 - **`run_command` now works on macOS** ([#1129](https://github.com/seraph-quest/seraph/issues/1129)).
   It was blocked on macOS (`platform_unsupported`). It now runs under a

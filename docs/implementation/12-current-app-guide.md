@@ -1894,9 +1894,9 @@ new connection again and shows the banner again. Any other close keeps its
 bounded backoff reconnect. Even a *successful* WebSocket-domain owner
 transition disconnects the open sockets (they were admitted under the old
 owner): the cockpit shows the block and the operator reconnects with Reconnect
-or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
+or Dismiss. Settings → Diagnostics → Runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
-settings order; in Settings, Diagnostics it reads the owner rows from
+settings order; in Settings → Diagnostics → Runtime host it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
 Since #1211 the Home read model starts only when the booted profile selects
@@ -2234,7 +2234,7 @@ and delivery; for those two the gate decides the domain and reports consent.
 **Status.** `/api/runtime/status` reports `adapter_runtime`: `managed`,
 `degraded`, each domain (`required: false`, state, owner, epoch, provider,
 reason, fix) and each adapter. Boot writes one `runtime_adapters_activated`
-audit event. Settings, Diagnostics, Cordis runtime host lists the adapters that
+audit event. Settings → Diagnostics → Runtime host lists the adapters that
 are not running with their fix; an optional adapter never raises the
 cockpit-wide interface banner.
 
@@ -3709,7 +3709,7 @@ latter is set before the closing reactivation runs.
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,
 `owner_epoch` and `owner_state`, in-flight and live-worker counts, and the
-scheduler's `blocked_jobs`). Settings → Cordis runtime host lists both domains
+scheduler's `blocked_jobs`). Settings → Diagnostics → Runtime host lists both domains
 (state, owner and epoch, the fix, the last transition and the blocked jobs),
 and the cockpit's runtime-owner banner shows a domain that is not active (a
 disabled scheduler is not shown). Entering `blocked` raises one notification
@@ -3736,7 +3736,7 @@ blocks, missed fires (`EVENT_JOB_MISSED`) and the `disabled` scheduler all use
 it. The #1020 JSON status file (`background-inference-status.json`) is folded
 into the table once per workspace on first use and removed; an unreadable or
 invalid file is left in place and not imported. Settings →
-Automation → Background inference reads it; a lifecycle block is cleared only
+Automation → Background jobs reads it; a lifecycle block is cleared only
 by that job's next tick under an active domain.
 
 Proof limits: verified with temporary SQLite state and, for the Cordis owner,
@@ -4137,19 +4137,40 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 
 ### Settings tabs (#1280)
 
-Settings has six tabs and always opens on **Model**. The panels moved from the
-earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
-above each panel it absorbed, except where the panel already shows that name
-(General, and every Accounts, Automation and Extensions card).
+Settings has six tabs and always opens on **Model**. #1280 is complete: every
+tab now follows the card rule (a plain status, at most one button, the rest
+under a closed **Details**), or, on Diagnostics, closed folds. A merged tab adds
+a heading naming the old tab only where the panel doesn't already show that
+name; the old **Policies** group is now called **Permissions**.
 
 | Tab | Holds (old tab) |
 | --- | --- |
-| **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
-| **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
+| **Model** | Model card, **Where models run** (NEAR AI or your own server for text, screenshots and memory search), then one-line **Screenshot analysis** and **Memory search** rows (Model) |
+| **General** | Theme, workspace hints, interruption mode, and the operator session under a closed **Session details** (General); **Permissions**: tool policy, MCP access and approval mode (old Policies) |
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
 | **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
 | **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+On **General**, theme, workspace hints and interruption mode stay on top. The
+operator session (who is signed in, when the session ends, **Refresh** and
+**Sign out**) sits under a closed **Session details** that only you open; a
+deep link to General doesn't unfold it. In a local no-login session it shows
+the no-login badge and no buttons. **Permissions** holds three switches, each
+option with one plain line:
+
+| Switch | Options |
+| --- | --- |
+| Tool Policy | Safe: read-focused tools only · Balanced: allow edits, block high-risk tools · Full: all tools, including shell commands and the vault |
+| MCP Access | Disabled: hide external MCP tools completely · Ask First: allow MCP tools, but approve every call · Full: allow MCP tools; High-Risk Approval decides when to ask |
+| High-Risk Approval | High Risk: approve shell, secret and MCP actions · Off: run risky tools without confirmation |
+
+The Settings window keeps one height on every tab (at most 820px, or the
+screen height less the margin on a short screen), so switching tabs doesn't
+resize it; the content scrolls inside under the sticky tab bar, whose labels
+are 12px. The footer shows the release version from
+`frontend/src/config/release.ts` (for example "Seraph v2026.12.2"), not a fixed
+number.
 
 Each Accounts card (#1280 PR 4, `AccountCard` in
 `frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
@@ -4251,9 +4272,9 @@ has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
 and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
-its Details open, `policies` opens General at Policies, `audit` opens Diagnostics, and
+its Details open, `policies` opens General at Permissions, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
-background inference. The panel stays in view while panels above it load their
+Background jobs. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
 types, touches or clicks inside Settings, or focus moves into it by any route
 (`focusin`), switches tab or closes Settings. The

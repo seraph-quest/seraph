@@ -360,8 +360,8 @@ async def test_boot_audits_a_deprecated_flag_the_environment_still_sets(db, monk
                                                    "removal_issue": "#1337"}
     assert "retired and was ignored" in ignored[0].summary
     # The lifespan runs this step once the provider worker opened the state gate.
-    from src import app as app_module
-    source = inspect.getsource(app_module._lifespan_services)
+    from src.runtime_plugins import application as app_module
+    source = inspect.getsource(app_module._full_services)
     assert source.index("await record_env_base_layer()") < source.index("TaskContinuityService(")
 
 

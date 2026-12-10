@@ -19,6 +19,7 @@ from src.db.models import OperatorSession
 from src.model_fabric.repository import ModelFabricRepository
 from tests.support.sqlite_floor import shadow_functions_newer_than_floor
 from tests.test_audio_documentation import documentary, Bundle, Source, doc
+from tests.support.http_clients import async_client_with_transport, no_caller_transport, wrapped_client_class
 
 # ADR-035: pins documentary audio cleanup over the historical OpenRouter documentation route; retired metadata reads are covered in test_openrouter_retirement.py
 pytestmark = pytest.mark.openrouter_legacy
@@ -58,12 +59,13 @@ async def test_post_actual_commit_cancellation_preserves_success(documentary,asy
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
 async def test_cancelled_unsettled_acquisition_remains_charged(documentary,async_db,monkeypatch):
     repository,operator,request,_=documentary
-    client=httpx.AsyncClient();constructor=type(client);await client.aclose()
+    client=httpx.AsyncClient();constructor=wrapped_client_class(type(client));await client.aclose()
     def respond(request):
         if request.url.path.endswith('/endpoints'): raise asyncio.CancelledError('scripted final HTTP cancellation')
         return httpx.Response(200,headers={'content-type':'application/json'},
             stream=httpx.ByteStream(b'{"data":{"is_management_key":true}}'))
-    monkeypatch.setattr(httpx,'AsyncClient',lambda **kwargs:constructor(**kwargs,transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(httpx,'AsyncClient',async_client_with_transport(lambda:httpx.MockTransport(respond),
+        base=constructor,replace=True,check=no_caller_transport))
     with pytest.raises(asyncio.CancelledError): await doc.stage(repository,operator,request)
     async with async_db() as db:
         row=(await db.execute(select(Bundle))).scalars().one()

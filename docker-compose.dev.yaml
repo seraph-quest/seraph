@@ -24,7 +24,6 @@ services:
       - ./backend/src:/app/src
       - ./backend/config:/app/config
       - ./backend/tests:/app/tests
-      - ./backend/main.py:/app/main.py
       - ./backend/pyproject.toml:/app/pyproject.toml
       - ./backend/uv.lock:/app/uv.lock
       - ${BACKEND_DATA_PATH_DEV}:/app/data

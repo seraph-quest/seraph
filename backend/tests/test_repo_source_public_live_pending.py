@@ -15,7 +15,7 @@ import pytest
 from config.settings import settings
 from src.api import work_board as work_board_api, workflows as workflows_api
 from src.api.router import api_router as _registered_api_router
-from src.app import create_app
+from tests.support.application import serving_app
 from src.auth import service as auth_service
 from src.execution import repo_original_producer as producer
 from src.work_board.general_task import GeneralTaskService
@@ -98,7 +98,7 @@ async def test_authenticated_live_original_producer_pending_preserves_root_and_p
     monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "localhost,test,127.0.0.1")
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
     monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
-    app = create_app()  # Original routed models were registered at collection.
+    app = serving_app()  # Original routed models were registered at collection.
     journey = asyncio.create_task(_actual_source_callback_journey(
         accounting_db, monkeypatch, False, "test_python"))
     waiting = asyncio.create_task(reached.wait())

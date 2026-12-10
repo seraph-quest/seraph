@@ -16,6 +16,7 @@ from tests.test_general_task_planner import accounting_db, forbid_external_infer
 from tests.test_work_board_m6_provider_free_journey import _goal
 from tests.test_document_build_native_capacity import build_admission_lifecycle
 from tests.support.brokers import use_inference_broker
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -79,12 +80,7 @@ async def test_http_governed_intent_plan_accept_native_readback_and_restart(acco
             public = json.loads(body["messages"][1]["content"])
             assert "read_file" in [item["tool_id"] for item in public["registered_tools"]]
             return httpx.Response(200, request=request, stream=Bytes())
-    original_client = httpx.AsyncClient
-    def intercepted_client(*args, **kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = InferenceBoundary()
-        return original_client(*args, **kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", intercepted_client)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(InferenceBoundary))
     body = {"goal_revision": 1, "idempotency_key": "ordinary-governed-journey",
         "input": {"goal_ref": goal.id, "intent": "Read notes.txt and return its content and SHA-256",
             "requested_output": read_descriptor.output_schema, "inference_egress_acknowledged": True}}

@@ -32,7 +32,8 @@ Each finding is a ``(module:symbol, shape)`` pair:
   loop's ``subprocess_exec``/``subprocess_shell``.
 * ``process_hook``: ``atexit.register``, ``signal.signal`` and any
   ``.add_signal_handler(...)``.
-* ``lifespan_step``: a step call inside the ``src.app`` lifespan functions,
+* ``lifespan_step``: a step call inside the application's composition
+  (``runtime_plugins.application``, once the ``src.app`` lifespan, #1211),
   keyed ``function[step=<callee>]``, plus ``@app.on_event`` handlers and
   ``add_event_handler`` calls.
 
@@ -142,10 +143,10 @@ def _excluded(kind: str, rows: dict[str, tuple[str, str]]) -> tuple[Exclusion, .
     return tuple(Exclusion(key, _shapes(shapes), kind, reason) for key, (shapes, reason) in rows.items())
 
 
-_LS = "src.app:_lifespan_services[step="
-_PW = "src.app:_provider_worker_lifespan[step="
+_LS = "src.runtime_plugins.application:_full_services[step="
+_PW = "src.runtime_plugins.application:_provider_worker[step="
 # The management-only boot (#1210): the same owners' steps, for the few that run without the Cordis runtime.
-_MO = "src.app:_management_only_services[step="
+_MO = "src.runtime_plugins.application:_management_only_services[step="
 _JOB = "src.scheduler.engine:init_scheduler[job="
 _T = "seraph-trust"
 
@@ -174,6 +175,13 @@ OWNERS: tuple[Owner, ...] = (
         "src.runtime_plugins.worker_entry:_Session._dispatch": "background_task",
         # #1210: the managed worker's server and readiness tasks end before the application's shutdown.
         "src.runtime_plugins.managed_serving:serve_application": "background_task",
+        # #1211: the management-only server's stop handlers end its server before the composition's shutdown.
+        "src.runtime_plugins.management_serving:_stop_on_signals": "lifecycle_method process_hook",
+        "src.runtime_plugins.management_serving:serve": "background_task",  # the one-line serving announcement
+        # #1211: the operator's saved observer, tool and approval modes are canonical state read back at
+        # every boot, whatever bundles the profile selects: they bound what every profile may do, and
+        # an unreadable row applies the strictest modes. No cockpit or settings route is involved.
+        f"{_LS}get_or_create_profile]": "lifespan_step", f"{_MO}get_or_create_profile]": "lifespan_step",
     }, required=True),
     *_owned("seraph.authority.v1", _T, {
         f"{_LS}_reconcile_operator_auth_mode]": "lifespan_step",
@@ -352,6 +360,14 @@ OWNERS = (*OWNERS,
         "src.api.settings:get_agent_network_allowlist": "thread",
         "src.api.settings:set_agent_network_allowlist": "thread"}),
     *_owned("seraph.http.v1", _COCKPIT, {
+        # #1211: a pure factory; only the composition (managed worker or management-only server)
+        # serves what it builds, and an application served without it answers application_not_composed.
+        "src.app:create_app": "app_factory",
+        # #1211: the Home read model behind /api/operator/continuation starts only when the booted
+        # profile selects the cockpit bundle.
+        "src.operator.home_projection:HomeProjection": "lifecycle_method",
+        f"{_LS}_booted_profile]": "lifespan_step",
+        f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step",
         "src.app:create_app.health": "router", "src.api.router:api_router": "router",
         **{f"src.api.{name}:router": "router" for name in _HTTP_ROUTERS},
         "src.extensions.github_followthrough:github_followthrough_router": "router",
@@ -480,12 +496,14 @@ OWNERS = (*OWNERS,
         f"{_LS}browser_seam.detach]": "lifespan_step"}),
     # #1330 (ADR-036 §5): the documents capability seam. Every new read, compare
     # and render child launches only while it is active (``runtime_plugins.documents``).
-    # The read provider keeps its own router lifespan, so recovery, reap and
+    # The read provider keeps its own lifecycle (``api.documents.document_service_lifecycle``,
+    # entered by the composition in both boots, #1211), so recovery, reap and
     # cleanup never depend on the seam; its startup upload-profile probe is part
     # of that provider lifecycle (it reads no document and launches no document
     # child), so the seam owns the row but does not gate it.
     *_owned("seraph.documents.v1", _CAP, {
         "src.work_board.documents:DocumentService": "lifecycle_method",
+        f"{_PW}document_service_lifecycle]": "lifespan_step",
         "src.work_board.documents:DocumentService.parse": "subprocess",
         "src.work_board.documents:shield_positive_cleanup": "background_task",
         "src.work_board.document_build_native:invoke": "subprocess",
@@ -557,7 +575,7 @@ OWNERS = (*OWNERS,
         "src.tools.process_tools:_fork_seatbelt": "subprocess",
         "src.execution.seatbelt_supervisor:main": "subprocess",
         "src.execution.process_seatbelt:_probe_launch": "subprocess",
-        "src.app:_stop_agent_processes": "thread",
+        "src.runtime_plugins.application:_stop_agent_processes": "thread",
         f"{_PW}_stop_agent_processes]": "lifespan_step",
         f"{_PW}_log_agent_command_host]": "lifespan_step",
         f"{_LS}sandbox_seam.begin]": "lifespan_step",
@@ -670,20 +688,8 @@ OWNERS = (*OWNERS,
 )
 
 GAPS: tuple[Gap, ...] = (
-    # #1208: create_app is still constructed by the managed worker (#1210) or uvicorn, with its
-    # lifespan; the pure-factory retirement is #1211. Its routes are owned below.
     *_gap(None, None, "#1211",
-          "the worker still constructs create_app and runs its lifespan; #1211 makes it a pure factory",
-          {"src.app:create_app": "app_factory"}),
-    # Lifespan steps that run before interface activation and regardless of the
-    # profile's bundles; the lifespan retirement moves them under their plugins.
-    *_gap(None, None, "#1211",
-          "the lifespan starts these before interface activation, whatever bundles the profile selects",
-          {f"{_LS}get_or_create_profile]": "lifespan_step", f"{_MO}get_or_create_profile]": "lifespan_step",
-           "src.operator.home_projection:HomeProjection": "lifecycle_method",
-           f"{_LS}home_projection.start]": "lifespan_step", f"{_LS}home_projection.stop]": "lifespan_step"}),
-    *_gap(None, None, "#1211",
-          "Python spawns the Cordis child from the lifespan; the #1210 supervisor starts the worker and #1211 removes this host",
+          "Python spawns the Cordis child from the composition; the #1210 supervisor starts the worker and #1211 (PR B) removes this host",
           {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",
            # The spawn runs in the shared start body (start and the #1344 deferred restart).
            "src.runtime_plugins.bridge:CordisHost._start_locked": "subprocess",
@@ -701,10 +707,10 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
                                                    "by browser and research fetches; no seam owns or gates it"),
     }),
     *_excluded("bootstrap", {
-        "src.app:lifespan[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
-        "src.app:lifespan[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
-        "src.app:lifespan[step=_provider_worker_lifespan]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
-        f"{_PW}_lifespan_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
+        "src.runtime_plugins.application:compose_application[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
+        "src.runtime_plugins.application:compose_application[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
+        "src.runtime_plugins.application:compose_application[step=_provider_worker]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
+        f"{_PW}_full_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
         f"{_PW}management_only_cause]": ("lifespan_step", _BOOTSTRAP + "reads the launcher's management-only reason (#1210)"),
         f"{_PW}_management_only_services]": ("lifespan_step", _BOOTSTRAP + "the same wiring for a management-only boot (#1210)"),
         f"{_MO}management_only_reason]": ("lifespan_step", _BOOTSTRAP + "names the typed management-only reason"),
@@ -714,7 +720,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_MO}seam.detach]": ("lifespan_step", _BOOTSTRAP + "ends that closed state at shutdown"),
         f"{_PW}drain_tracked_tasks]": ("lifespan_step", _BOOTSTRAP + "shutdown drain of tracked tasks"),
         f"{_PW}asyncio.to_thread]": ("lifespan_step", _BOOTSTRAP + "shutdown join of tracked threads"),
-        "src.app:_provider_worker_lifespan": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
+        "src.runtime_plugins.application:_provider_worker": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
         f"{_LS}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
@@ -1168,8 +1174,8 @@ def accounted() -> set[tuple[str, str]]:
 # ``__import__``, ``exec``/``eval``, or a callable first stored in a variable
 # or attribute (``spawn = subprocess.Popen; spawn(...)``). Review catches those.
 
-LIFESPAN_MODULE = "src.app"
-LIFESPAN_FUNCTIONS = frozenset({"lifespan", "_provider_worker_lifespan", "_lifespan_services",
+LIFESPAN_MODULE = "src.runtime_plugins.application"
+LIFESPAN_FUNCTIONS = frozenset({"compose_application", "_provider_worker", "_full_services",
                                 "_management_only_services"})
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "api_route"})
 # Canonical subprocess forms. ``os.fork``/``forkpty``/``spawn*``/``exec*``/``posix_spawn*`` match by prefix.

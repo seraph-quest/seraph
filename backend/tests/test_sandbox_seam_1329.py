@@ -121,8 +121,8 @@ def test_every_sandbox_inventory_row_is_owned_by_the_seam_with_no_gap_left():
     assert {row.bundle for row in owned.values()} == {"seraph-capabilities"}
     assert not [row for row in GAPS if row.owner == "#1329" or row.target == SANDBOX_DOMAIN]
     assert "#1329" not in GAP_OWNERS and SANDBOX_DOMAIN not in PLANNED_SEAMS
-    lifespan = {key for key in owned if key.startswith("src.app:_lifespan_services[")}
-    assert lifespan == {f"src.app:_lifespan_services[step=sandbox_seam.{step}]" for step in ("begin", "attach", "detach")}
+    lifespan = {key for key in owned if key.startswith("src.runtime_plugins.application:_full_services[")}
+    assert lifespan == {f"src.runtime_plugins.application:_full_services[step=sandbox_seam.{step}]" for step in ("begin", "attach", "detach")}
 
 
 # ------------------------------------------------------------------ introduction

@@ -2148,14 +2148,15 @@ def test_startup_log_names_each_hosts_agent_command_posture(monkeypatch, caplog,
                                                             expected):
     """The merged startup log keeps both sandboxes apart: Seatbelt on macOS (#1129), the container
     AppArmor block only under a foreign profile (#1135), and silence where the probe decides."""
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module  # the startup helpers moved here from src.app (#1211)
 
     monkeypatch.setattr(process_isolation, "in_container", lambda: container)
     monkeypatch.setattr(process_isolation, "apparmor_label", lambda: label)
     monkeypatch.setattr(app_module.sys, "platform", platform)
-    with caplog.at_level(logging.INFO, logger="src.app"):
+    with caplog.at_level(logging.INFO, logger=app_module.__name__):
         app_module._log_agent_command_host()
-    records = [(record.levelname, record.getMessage()) for record in caplog.records if record.name == "src.app"]
+    records = [(record.levelname, record.getMessage()) for record in caplog.records
+               if record.name == app_module.__name__]
     if expected is None:
         assert records == []
     else:

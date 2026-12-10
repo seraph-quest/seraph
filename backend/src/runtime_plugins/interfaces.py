@@ -89,11 +89,13 @@ are blocked with ``management_only_<cause>`` whatever their owner rows say
 settings routes that run work (``management_only.SETTINGS_WORK_ROUTES``). The
 management, consent-withdrawal and settings routes above answer as always.
 
-The gate is process-local and attached by the lifespan after the boot cutover
+The gate is process-local and attached by the application's composition
+(``runtime_plugins.application``, #1211) after the boot cutover
 (``attach``), refreshed after an operator transition of an interface domain
 (``refresh``) and detached at shutdown. A process that never attaches it
-(host CLIs, a bare ``create_app()`` without its lifespan) serves every route,
-as before, exactly like the unattached #1024 state gate.
+(host CLIs, tests that call ``create_app()`` in process) serves every route,
+as before, exactly like the unattached #1024 state gate. A server that runs
+``create_app()`` without composing it answers only ``application_not_composed``.
 
 Importing this module creates nothing: no task, timer, session or file.
 """

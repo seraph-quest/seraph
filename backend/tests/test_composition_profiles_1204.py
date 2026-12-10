@@ -250,7 +250,7 @@ async def test_a_patch_row_changes_the_actual_scheduler_activation(tmp_path, mon
 @pytest.mark.asyncio
 async def test_the_lifespan_refuses_an_invalid_composition_before_any_provider_starts(tmp_path, monkeypatch):
     from config.settings import settings
-    from src.app import lifespan
+    from src.runtime_plugins.application import compose_application as lifespan
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(settings, "deployment_environment", "development")
     monkeypatch.setattr(settings, "composition_profile", "")
@@ -407,7 +407,7 @@ async def test_the_lifecycle_and_programme_digest_gates_see_the_booted_patch(db,
     assert SCHEDULER_ROW in status["recovery"]
     # The lifespan hands runtime_lifecycle.start this same effective value.
     import inspect
-    from src import app as app_module
+    from src.runtime_plugins import application as app_module
     assert "scheduler_enabled=profile_scheduler_enabled())" in inspect.getsource(app_module)
 
 

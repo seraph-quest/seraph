@@ -24,6 +24,7 @@ from src.workflows.job_runtime import durable_job_repository
 from tests.test_guardian_opportunity_vertical import OpportunityHttpBoundary
 from tests.test_inference_accounting import accounting_db, setup_configuration
 from tests.test_research_native_vertical import real_auth, ResponseBytes
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins the guardian opportunity plan vertical whose setup saves the historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -108,11 +109,8 @@ async def _actual_plan_journey(accounting_db, real_auth, monkeypatch, blueprint,
     await durable_job_repository.ensure_inference_ledger()
     calls, source_calls, browser_calls = [], [], []
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if kwargs.get('transport') is None:
-            kwargs['transport'] = PlanHttpBoundary(calls, {'blueprint': blueprint})
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, 'AsyncClient', clients)
+    monkeypatch.setattr(httpx, 'AsyncClient', async_client_with_transport(
+        lambda: PlanHttpBoundary(calls, {'blueprint': blueprint}), base=original_client))
     versions = iter(('Stable public line\nPrevious public release\n',
         'Stable public line\nA relevant new public release\n'))
     async def source_http(request):
@@ -350,11 +348,8 @@ async def test_actual_same_goal_three_watches_two_contacted_plan_cap(accounting_
     monkeypatch.setattr(opportunity_runtime, '_contact_limits', original_limits_with_focused_clock)
     calls, source_calls = [], []
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if kwargs.get('transport') is None:
-            kwargs['transport'] = PlanHttpBoundary(calls, {'blueprint': 'public-browser-check'})
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, 'AsyncClient', clients)
+    monkeypatch.setattr(httpx, 'AsyncClient', async_client_with_transport(
+        lambda: PlanHttpBoundary(calls, {'blueprint': 'public-browser-check'}), base=original_client))
     source_counts = {}
     async def source_http(request):
         target = str(request.url)

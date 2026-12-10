@@ -41,6 +41,7 @@ from src.model_fabric.own_server_endpoint import (
 from src.vault.repository import vault_repository
 from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
 from tests.support.brokers import use_inference_broker
+from tests.support.http_clients import client_with_transport
 
 
 HOST = "gpu.tail1234.ts.net"
@@ -120,11 +121,9 @@ class OwnServer:
         return list(self.addresses)
 
     def install(self, monkeypatch):
-        def clients(**kwargs):
-            if "transport" not in kwargs:
-                kwargs["transport"] = httpx.MockTransport(self.handler)
-            return _REAL_ASYNC_CLIENT(**kwargs)
-        monkeypatch.setattr(httpx, "AsyncClient", clients)
+        # A real subclass, so a module that subclasses httpx.AsyncClient still imports under the patch (#1461).
+        monkeypatch.setattr(httpx, "AsyncClient",
+                            client_with_transport(lambda: httpx.MockTransport(self.handler), base=_REAL_ASYNC_CLIENT))
         monkeypatch.setattr(own_server_endpoint, "system_resolver", self.resolve)
         return self
 

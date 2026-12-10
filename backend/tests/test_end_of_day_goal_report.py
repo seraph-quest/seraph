@@ -15,6 +15,7 @@ pytestmark = [pytest.mark.usefixtures("mocked_canonical_inference_context"), pyt
 
 from config.settings import settings
 from src.audit.repository import audit_repository
+from tests.support.http_clients import async_client_with_transport, no_caller_transport
 
 
 def _llm_response(content: str) -> MagicMock:
@@ -940,7 +941,8 @@ async def test_email_delivery_uses_resend_template_when_configured():
         settings, "resend_api_url", "https://api.resend.test/emails"
     ), patch(
         "src.scheduler.jobs.end_of_day_goal_report.httpx.AsyncClient",
-        lambda **kwargs: async_client_cls(transport=transport, **kwargs),
+        async_client_with_transport(lambda: transport, base=async_client_cls, replace=True,
+                                    check=no_caller_transport),
     ):
         result = await deliver_report_email(
             {

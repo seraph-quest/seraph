@@ -193,7 +193,7 @@ async def test_authenticated_revoked_policy_copy_rejected_and_current_revision_r
     import httpx
     from types import SimpleNamespace
     from config.settings import settings
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.api.auth import _reset_login_throttle_for_tests
     from src.model_fabric.effective_policy import revoke_effective_policy
     root, engine, _factory = accounting_db
@@ -220,7 +220,7 @@ async def test_authenticated_revoked_policy_copy_rejected_and_current_revision_r
         "cloud_egress_acknowledged": True, "spend_ceiling_microusd": 1000, "request_cost_bound_microusd": 100,
         "credential_ref": "env:OPENROUTER_API_KEY"}
     canary = {"profile_id": "openrouter", "capability": "text", "timeout_seconds": 120}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()), base_url="http://test") as client:
         login = await client.post("/api/auth/login", headers=headers, json={"password": "continuity-api-password"})
         assert login.status_code == 200, login.text
         saved = await client.put("/api/settings/model-fabric", headers=headers, json={"openrouter_setup": setup})

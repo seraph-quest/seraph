@@ -14,6 +14,9 @@ from httpx import ASGITransport, AsyncClient
 
 os.environ.setdefault("OPENROUTER_API_KEY", "test-key")
 os.environ.setdefault("CAPABILITY_JOURNAL_SECRET", "test-capability-journal-secret")
+# litellm downloads its model cost map from GitHub when it is first imported unless told to use the copy it
+# ships. No test may reach the network, so every test process uses the bundled map.
+os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
 
 
 def pytest_configure(config):
@@ -62,7 +65,15 @@ CAPABILITY_SEAM_MODULES = (
 )
 for _module in CAPABILITY_SEAM_MODULES:
     importlib.import_module(_module)
-from src.app import create_app
+# Bind the provider clients to the real httpx classes before any fixture replaces them. openai (loaded by
+# litellm) subclasses httpx.AsyncClient and httpx.Client at import; first imported under a test's stand-in,
+# its default clients would keep that test's transport (or its refusal) for the rest of the process. The
+# stand-ins are classes (tests/support/http_clients.py), so this is about which class they bind to, not
+# about whether the import works.
+HTTP_CLIENT_SUBCLASSING_MODULES = ("litellm", "openai")
+for _module in HTTP_CLIENT_SUBCLASSING_MODULES:
+    importlib.import_module(_module)
+from tests.support.application import serving_app
 from src.audit.repository import AuditRepository, audit_repository
 from src.llm_runtime import _reset_target_health
 from src.memory.flush import _reset_memory_flush_state
@@ -228,7 +239,7 @@ def async_db(db):
 
 @pytest.fixture
 def app():
-    return create_app()
+    return serving_app()
 
 
 @pytest.fixture(autouse=True)

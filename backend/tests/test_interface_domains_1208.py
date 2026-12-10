@@ -318,12 +318,12 @@ async def test_an_unreadable_inventory_blocks_the_interfaces_and_never_opens_the
 def test_a_blocked_websocket_is_accepted_then_closed_1013_with_a_generic_reason(db, monkeypatch):
     from starlette.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
-    from src.app import create_app
+    from tests.support.application import serving_app
     gate = InterfaceGate()
     gate.attached = True
     gate.blocks = {WEBSOCKET_DOMAIN: interfaces.InterfaceBlock(WEBSOCKET_DOMAIN, "blocked", "cordis_boot_proof_missing")}
     monkeypatch.setattr(interfaces, "interface_gate", gate)
-    client = TestClient(create_app())  # no lifespan: only the gate in front of the routes runs
+    client = TestClient(serving_app())  # not composed: only the gate in front of the routes runs
     for path in ("/ws/chat", "/ws/work-board/events"):
         # Accepted (a close before accept reaches a browser as a bare HTTP 403), then closed at once.
         with client.websocket_connect(path) as socket:
@@ -457,7 +457,7 @@ async def test_an_authenticated_operator_rolls_a_lost_interface_back_through_the
     import httpx
     from config.settings import settings
     from src.api.auth import _reset_login_throttle_for_tests
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.runtime_plugins import bridge
     from src.runtime_plugins.bridge import CordisHost
     from tests.test_cordis_services_core import _boot_host
@@ -478,7 +478,7 @@ async def test_an_authenticated_operator_rolls_a_lost_interface_back_through_the
     monkeypatch.setattr(bridge, "cordis_host", stopped)
     await interface_gate.attach(stopped, bundles=None, audit=False)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test",
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()), base_url="http://test",
                                      headers={"origin": "http://localhost:3001"}) as client:
             assert (await client.post("/api/auth/login", json={"password": "interface-rollback-private-secret"})
                     ).status_code == 200

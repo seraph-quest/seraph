@@ -25,6 +25,7 @@ from src.goals.repository import serialize_admission_budget
 from src.work_board.dispatcher import WorkBoardDispatcher
 from src.workflows.job_runtime import DurableJobRepository
 from tests.support.brokers import use_inference_broker
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins the native research vertical whose setup saves the historical OpenRouter route
 pytestmark = pytest.mark.openrouter_legacy
@@ -158,11 +159,8 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
     controls = {"overrun": scenario == "large_first_charge", "unpriced": scenario in {"restart_written_outputs_unpriced", "cancel_after_unpriced_child"}}
     written_outputs = {"restart_written_outputs", "restart_written_outputs_unpriced", "written_outputs_lapsed_leases"}
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = ProviderBoundary(calls, controls)
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(
+        lambda: ProviderBoundary(calls, controls), base=original_client))
     app = FastAPI()
     app.add_middleware(OperatorAuthMiddleware)
     app.include_router(auth.router, prefix="/api/auth")

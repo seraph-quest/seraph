@@ -9,10 +9,10 @@ with the ``seraph-trust`` services and the capability's own owners, unchanged.
 
 **State model.** A seam is in one of four phases:
 
-* ``unmanaged``: never attached in this process (host CLIs, a bare
-  ``create_app()`` without its lifespan, most tests). Open: the capability
+* ``unmanaged``: never attached in this process (host CLIs, an application
+  that was never composed, most tests). Open: the capability
   serves exactly as before, like the unattached interface gate.
-* ``attaching``: the lifespan or an operator transition is deciding. Closed
+* ``attaching``: the composition or an operator transition is deciding. Closed
   (``capability_not_activated``).
 * ``attached``: decided from the owner row. Active only while the booted
   profile selects the seam's bundle (``trust.DOMAIN_BUNDLES``), the owner row
@@ -44,7 +44,7 @@ To add a seam: append its domain to ``ownership.OPTIONAL_DOMAIN_INTRODUCTIONS``
 (the additive introduction rule adds its row) and ``CAPABILITY_SEAM_DOMAINS``,
 its bundle to ``trust.DOMAIN_BUNDLES``, add a readiness-only optional Cordis
 plugin, then ``register_seam(CapabilitySeam(...))`` with its route prefixes,
-exempt routes and provider hooks, attach and detach it in the lifespan, and
+exempt routes and provider hooks, attach and detach it in the composition, and
 call ``evaluate``/``require`` at its executors and admission.
 
 Importing this module creates nothing: no task, timer, session or file.
@@ -186,9 +186,9 @@ class CapabilitySeam:
     # ------------------------------------------------------------ lifecycle
 
     def begin(self, reason: str = "capability_not_activated") -> None:
-        """Close the seam at the start of a managed lifespan, before anything can use it.
+        """Close the seam at the start of a composition (#1211), before anything can use it.
 
-        A process that runs the lifespan is managed from its first step: the
+        A process that composes the application is managed from its first step: the
         capability stays closed (``capability_not_activated``) until ``attach``
         decides, instead of serving as unmanaged in between. A management-only
         boot (#1210) never attaches and passes its own ``reason``.

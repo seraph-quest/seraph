@@ -481,7 +481,7 @@ async def test_the_composition_api_drains_in_flight_http_requests_before_the_own
     import httpx
     from config.settings import settings
     from src.api.auth import _reset_login_throttle_for_tests
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.db.engine import get_session
     from src.runtime_plugins import bridge
     from src.runtime_plugins.cutover import transition_domain
@@ -508,7 +508,7 @@ async def test_the_composition_api_drains_in_flight_http_requests_before_the_own
         return await original(*args, **kwargs)
     monkeypatch.setattr(interface_gate, "_wait_drained", observed)
     entered, release = asyncio.Event(), asyncio.Event()
-    app = create_app()
+    app = serving_app()
 
     async def held_request():
         entered.set()

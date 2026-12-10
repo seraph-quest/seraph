@@ -8,9 +8,10 @@ mode, and only then reads the record here: the backend's environment and the
 address to listen on. Node never reads it, so no setting or secret is in
 Node's environment, arguments or memory.
 
-The worker then runs the ordinary application (``src.app``) and its lifespan,
-which takes the workspace owner lease and activates the providers in the
-#1024 order. It answers ``worker.hello`` once the server listens, so "ready"
+The worker then builds the application (``src.app.create_app``, a pure
+factory) and composes it (``application.compose_application``, #1211), which
+takes the workspace owner lease and activates the providers in the #1024
+order. It answers ``worker.hello`` once the server listens, so "ready"
 means the same thing to the supervisor as to a client.
 
 Importing this module creates nothing.
@@ -100,8 +101,23 @@ def read_record(descriptor: int = LAUNCH_FD) -> LaunchRecord:
 
 
 def managed_listener() -> tuple[str, int] | None:
-    """The (host, port) this process is bound to as the managed worker, else ``None``."""
+    """The (host, port) this process serves the application on, else ``None``.
+
+    Set for the managed worker (``serve_application``) and for the management-only
+    server (``management_serving``, #1211): both bind before the application loads.
+    """
     return _listener
+
+
+@contextmanager
+def serving_listener(host: str, port: int):
+    """Name the address this process serves on while the application runs."""
+    global _listener
+    _listener = (host, port)
+    try:
+        yield
+    finally:
+        _listener = None
 
 
 def bind_listener(host: str, port: int) -> socket.socket:
@@ -142,7 +158,7 @@ def _server(app):
             await super().startup(sockets=sockets)
             self.listening.set()
 
-    # The lifespan is run by ``serve_application``; FORWARDED_ALLOW_IPS names the trusted proxies.
+    # ``serve_application`` composes the application itself; FORWARDED_ALLOW_IPS names the trusted proxies.
     return ManagedServer(uvicorn.Config(app, lifespan="off", server_header=False, proxy_headers=True))
 
 
@@ -190,10 +206,11 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
     try:
         try:
             from src.app import create_app
+            from .application import compose_application
             app = create_app()
             server = _server(app)
-            lifespan = app.router.lifespan_context(app)
-            await lifespan.__aenter__()
+            composition = compose_application(app)
+            await composition.__aenter__()
         except Exception as exc:
             raise _startup_failure(exc) from exc
         report["workspace_lock"] = "held"
@@ -221,7 +238,7 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
             await session.drain()
         finally:
             try:
-                await lifespan.__aexit__(None, None, None)
+                await composition.__aexit__(None, None, None)
             except Exception as exc:
                 # The application releases the lease even when a later step of its shutdown failed.
                 logging.getLogger(__name__).error("Seraph did not shut down cleanly", exc_info=exc)
@@ -242,4 +259,4 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
 
 __all__ = ["LAUNCH_FD", "LaunchRecord", "LaunchRecordInvalid", "backend_environment", "bind_listener", "decode_record",
            "encode_record", "is_injection_name", "loop_factory", "managed_listener", "read_record",
-           "serve_application"]
+           "serve_application", "serving_listener"]

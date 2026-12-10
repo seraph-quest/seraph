@@ -141,10 +141,10 @@ The Rust layer sends screen/window context to the Python sidecar via localhost H
 
 ### Python Sidecar
 
-Exactly the current backend, running as a subprocess instead of in Docker:
+Exactly the current backend, running as a subprocess instead of in Docker. Since #1211 the backend starts only through its managed entry (a hand-run `uvicorn` serves nothing):
 
 ```
-Tauri starts → launches `python -m uvicorn main:app --port 8003`
+Tauri starts → launches the managed entry (`python -I -B managed_entry.py --host 127.0.0.1 --port 8003`)
 Tauri stops  → sends SIGTERM to Python process
 ```
 

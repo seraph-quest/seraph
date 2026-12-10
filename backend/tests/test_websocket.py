@@ -33,12 +33,12 @@ READY_STATUS_LINE = "Chat is using DeepSeek V4.1 Flash via NEAR."
 def _make_sync_client_with_db():
     """Create a sync TestClient with an isolated DB patched in.
 
-    Patches init_db (so the lifespan creates tables on the test engine),
-    close_db (so the lifespan drains tasks and disposes the test engine),
+    Patches init_db (so the composition creates tables on the test engine),
+    close_db (so the composition drains tasks and disposes the test engine),
     and get_session everywhere (so queries use the test DB).
 
     Returns (client, cleanup_list). The TestClient is already entered as a
-    context manager so the lifespan has run. Call p.stop() on each item in
+    context manager so the composition has run. Call p.stop() on each item in
     cleanup_list when done.
     """
     tmpdir = tempfile.mkdtemp(prefix="seraph-ws-test-")
@@ -62,8 +62,8 @@ def _make_sync_client_with_db():
                patch.object(db_engine, "async_session_factory", factory)]
     patches.append(patch("src.runtime_plugins.worker.init_db", _test_init_db))
     patches.append(patch("src.runtime_plugins.worker.close_db", _test_close_db))
-    patches.append(patch("src.app.init_scheduler", return_value=None))
-    patches.append(patch("src.app.shutdown_scheduler"))
+    patches.append(patch("src.runtime_plugins.application.init_scheduler", return_value=None))
+    patches.append(patch("src.runtime_plugins.application.shutdown_scheduler"))
     patches.append(patch("src.memory.flush.flush_session_memory", AsyncMock(return_value=None)))
     patches.append(
         patch(
@@ -81,10 +81,10 @@ def _make_sync_client_with_db():
     for p in patches:
         p.start()
 
-    from src.app import create_app
-    app = create_app()
+    from tests.support.application import composed_app
+    app = composed_app()
 
-    # Enter TestClient as context manager so the lifespan runs (init_db, etc.)
+    # Enter TestClient as context manager so the composition runs (init_db, etc.)
     stack = ExitStack()
     stack.callback(lambda: shutil.rmtree(tmpdir, ignore_errors=True))
     client = stack.enter_context(TestClient(app))

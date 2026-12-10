@@ -3,6 +3,7 @@ import json
 import httpx
 
 from tests.test_general_task_planner import prepare
+from tests.support.http_clients import async_client_with_transport
 
 
 async def prepare_literal_planner(sessions, workspace, monkeypatch, owner, plan):
@@ -25,10 +26,6 @@ async def prepare_literal_planner(sessions, workspace, monkeypatch, owner, plan)
             state["contacts"].append(json.loads(request.content))
             return httpx.Response(200, request=request, stream=Bytes())
     original_client = httpx.AsyncClient
-    def intercepted_client(*args, **kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = Boundary()
-        return original_client(*args, **kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", intercepted_client)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(Boundary, base=original_client))
     from src.work_board.general_task_planner import GeneralTaskPlanner
     return GeneralTaskPlanner(), state

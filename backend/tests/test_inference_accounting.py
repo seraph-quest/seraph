@@ -434,7 +434,7 @@ async def test_duplicate_concurrent_reservations_execute_at_most_once(accounting
 @pytest.mark.asyncio
 async def test_authenticated_settings_canary_unknown_manual_readback(accounting_db, monkeypatch):
     root, _engine, _factory = accounting_db
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.api.auth import _reset_login_throttle_for_tests
     monkeypatch.setattr(settings, "operator_auth_secret", "accounting-api-password")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
@@ -460,7 +460,7 @@ async def test_authenticated_settings_canary_unknown_manual_readback(accounting_
         return await original_post(client, url, **kwargs)
     monkeypatch.setattr(httpx.AsyncClient, "post", route_post)
     headers = {"origin": "http://localhost:3001"}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()), base_url="http://test") as client:
         login = await client.post("/api/auth/login", headers=headers, json={"password": "accounting-api-password"})
         assert login.status_code == 200, login.text
         setup = {"model_ids": ["openai/gpt-4o-mini"], "capabilities": ["text"], "allowed_upstreams": ["openai"],

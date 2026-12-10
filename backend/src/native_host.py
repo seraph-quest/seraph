@@ -2,8 +2,8 @@
 
 ``manage.sh -e prod host`` runs the backend on ``127.0.0.1`` behind an
 operator-run HTTPS ingress on the same host (Caddy, nginx, Tailscale Serve).
-uvicorn runs with ``--proxy-headers`` and trusts forwarded headers only from
-loopback, so ``scope["client"]`` is the real browser and ``scope["scheme"]``
+The server (the managed worker, or the management-only server) trusts forwarded
+headers only from loopback (``FORWARDED_ALLOW_IPS``), so ``scope["client"]`` is the real browser and ``scope["scheme"]``
 is ``https``/``wss`` only for a request the ingress forwarded with
 ``X-Forwarded-Proto: https``.
 
@@ -180,7 +180,11 @@ class CockpitStaticMiddleware:
 
 
 def install_native_host(app: Any, *, host_mode: str, frontend_dist: str) -> dict[str, bool]:
-    """Add the native host middlewares outermost (call after every other ``add_middleware``)."""
+    """Add the native host middlewares outermost (call after every other ``add_middleware``).
+
+    Only the composition guard (``runtime_plugins.application``, #1211) sits outside them: an
+    application that is not composed serves nothing, the built cockpit included.
+    """
     installed = {"https_ingress_required": False, "cockpit_static": False}
     if frontend_dist.strip():
         app.add_middleware(CockpitStaticMiddleware, dist=frontend_dist.strip())

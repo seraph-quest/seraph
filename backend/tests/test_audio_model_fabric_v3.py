@@ -22,6 +22,7 @@ from src.model_fabric.audio_contracts import (
     witness_digest, input_audio_payload,
 )
 from src.security.trust_contract import EgressClass
+from tests.support.http_clients import async_client_with_transport
 
 # ADR-035: pins the historical OpenRouter v3 audio route, admission and settings mechanics; audio is not selectable under ADR-035
 pytestmark = pytest.mark.openrouter_legacy
@@ -152,17 +153,18 @@ async def test_shared_transfer_retains_research_envelope_and_rejects_retired_aud
     monkeypatch.setattr("src.model_fabric.accounting.capture_response_usage", lambda _: None)
     calls = []
     original = httpx.AsyncClient
-    def client(**kwargs):
+    def check(kwargs):
         assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
-        def respond(request):
-            calls.append(request)
-            raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": "x"*17000}}]}).encode()
-            class Stream(httpx.AsyncByteStream):
-                async def __aiter__(self):
-                    yield raw
-            return httpx.Response(200, stream=Stream())
-        return original(**kwargs, transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(httpx, "AsyncClient", client)
+        assert "transport" not in kwargs
+    def respond(request):
+        calls.append(request)
+        raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": "x"*17000}}]}).encode()
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield raw
+        return httpx.Response(200, stream=Stream())
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(
+        lambda: httpx.MockTransport(respond), base=original, check=check))
     decision = SimpleNamespace(allowed=True, selected=SimpleNamespace(adapter="openai_compatible_chat", endpoint="https://openrouter.ai/api/v1/chat/completions",
         profile=SimpleNamespace(provider_kind="openrouter")))
     context = SimpleNamespace(deadline_at=time.time()+10, fallback_allowed=False)

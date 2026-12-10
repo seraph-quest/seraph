@@ -10,7 +10,8 @@ in three roles (``PROVIDER_ROLES``): ``read`` (``DocumentService.parse`` and
 its confined read child), ``compare`` (``document_compare_native.execute``, its
 supervisor and compare child) and ``render`` (``document_build_native.invoke``,
 the build child under the same supervisor). The read provider's lifecycle
-owner stays the documents router lifespan, not this seam: stopping it would
+owner stays ``api.documents.document_service_lifecycle`` (entered by the
+application's composition, #1211), not this seam: stopping it would
 reap children that already run, and recovery, reap, cleanup, readback and stop
 must never depend on the seam. So the seam has no activate/deactivate hook;
 ``DocumentService`` registers itself while started (``provide``/``withdraw``),

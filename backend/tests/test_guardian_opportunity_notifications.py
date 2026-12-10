@@ -96,6 +96,7 @@ from tests.test_guardian_opportunity_vertical import OpportunityHttpBoundary
 
 async def _actual_notification_intent(accounting_db, monkeypatch, *, auth_cookies=None):
     import httpx
+    from tests.support.http_clients import async_client_with_transport
     from dataclasses import replace
     from datetime import datetime, timezone
     from uuid import uuid4
@@ -118,11 +119,8 @@ async def _actual_notification_intent(accounting_db, monkeypatch, *, auth_cookie
     await durable_job_repository.ensure_inference_ledger()
     calls, sources = [], []
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if kwargs.get("transport") is None:
-            kwargs["transport"] = OpportunityHttpBoundary(calls, {})
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(lambda: OpportunityHttpBoundary(calls, {}),
+                                                                          base=original_client))
     versions = iter(("Previous public release\n", "A relevant new public release\n"))
     async def public_http(request):
         sources.append(str(request.url))

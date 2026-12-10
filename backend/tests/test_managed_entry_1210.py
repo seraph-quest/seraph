@@ -440,7 +440,7 @@ async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(monkeyp
     from src.runtime_plugins.worker_entry import WorkerExit
 
     @asynccontextmanager
-    async def lifespan(app):
+    async def composition(app):
         app.state.provider_worker = None
         yield
         raise RuntimeError("the last step failed")
@@ -448,7 +448,8 @@ async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(monkeyp
     async def nothing(*_args):
         return SimpleNamespace(ack=None)
 
-    monkeypatch.setattr("src.app.create_app", lambda: FastAPI(lifespan=lifespan))
+    monkeypatch.setattr("src.app.create_app", FastAPI)
+    monkeypatch.setattr("src.runtime_plugins.application.compose_application", composition)
     monkeypatch.setattr("src.workspace.production.runtime_workspace_owner_held", lambda: held)
     session = SimpleNamespace(serve=nothing, drain=nothing)
     report: dict = {}
@@ -524,7 +525,7 @@ def test_both_launchers_start_the_managed_entry_unless_the_runtime_is_missing(tm
     direct = _manage(tmp_path, f"MANAGEMENT_ONLY_REASON=node_missing\n{show}").stdout.splitlines()
     assert managed[1:4] == ["-I", "-B", str(BACKEND / "managed_entry.py")]
     assert managed[4:8][:2] == ["--host", "127.0.0.1"]
-    assert direct[1:4] == ["-B", "-m", "uvicorn"] and managed[managed.index("--otherwise") + 1:] == direct
+    assert direct[1:4] == ["-B", "-m", "src.runtime_plugins.management_serving"] and managed[managed.index("--otherwise") + 1:] == direct
 
 
 @pytest.mark.parametrize(("supervisor", "ready"), [("$$", "ready"), ("1", "pid_only"), ("", "pid_only")])

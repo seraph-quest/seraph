@@ -3,7 +3,7 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from src.app import create_app
+from tests.support.application import serving_app
 from src.tools.source_capabilities_tool import source_capabilities
 
 
@@ -31,7 +31,7 @@ async def test_source_surfaces_endpoint_exposes_native_and_managed_sources(tmp_p
         patch("src.extensions.source_operations.mcp_manager.get_config", return_value=mcp_entries),
         patch("src.extensions.source_operations.mcp_manager.get_server_tools", return_value=[]),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as local_client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as local_client:
             response = await local_client.get("/api/capabilities/source-surfaces")
 
     assert response.status_code == 200

@@ -135,8 +135,8 @@ async def test_verified_reentry_original_ids_current_authority_and_rollback(clie
         assert approval.operator_session_id == first["session_id"]
     # A new application object represents API restart; canonical read mapping
     # lives in DB rather than process cache.
-    from src.app import create_app
-    async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test", cookies=client.cookies) as restarted:
+    from tests.support.application import serving_app
+    async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test", cookies=client.cookies) as restarted:
         assert (await restarted.get("/api/goals")).json()[0]["id"] == g["id"]
     rollback = await client.post(f"/api/auth/ownership/recovery/{journal['journal_id']}/rollback", headers=HEADERS)
     assert rollback.status_code == 200

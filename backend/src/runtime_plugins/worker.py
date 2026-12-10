@@ -954,8 +954,8 @@ class ProviderWorker:
     def begin_shutdown(self) -> None:
         """First teardown step: no new step starts and a draining one is aborted.
 
-        Called before the lifespan services stop, so a step whose drain only
-        lifespan-owned holders blocked never turns into a backup during
+        Called before the composition's services stop, so a step whose drain only
+        composition-owned holders blocked never turns into a backup during
         shutdown; a step already copying is waited for by ``wait_maintenance``.
         """
         self._shutting_down = True

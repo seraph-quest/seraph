@@ -3,9 +3,8 @@ import logging
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -14,6 +13,9 @@ from src.audit.runtime import log_integration_event_sync, read_path_audit_wait_m
 from src.memory.embedder import EmbeddingMetadata, EmbeddingUnavailableError, embed, embedding_metadata
 from src.model_fabric.configuration import OPENROUTER_SETUP_V2_SCHEMA_VERSION, read_model_fabric_configuration
 from src.workspace import WorkspaceStateClass, canonical_workspace_registry, canonical_workspace_root
+
+if TYPE_CHECKING:
+    import lancedb
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ def _active_embedding_metadata() -> EmbeddingMetadata | None:
         )
     return metadata
 
-_db: Optional[lancedb.DBConnection] = None
+_db: Optional["lancedb.DBConnection"] = None
 _db_lock = threading.Lock()
 # Serialises every lance mutation in this process (#1119): adds, upserts,
 # deletes, table creation and the purge's version cleanup.  The cleanup runs
@@ -112,12 +114,16 @@ def _safe_query_length(query: object) -> int | None:
         return None
 
 
-def _get_db() -> lancedb.DBConnection:
+def _get_db() -> "lancedb.DBConnection":
     """Lazy-open the LanceDB connection (thread-safe)."""
     global _db
     if _db is None:
         with _db_lock:
             if _db is None:
+                # Imported on first use: importing lancedb starts its process-lifetime event-loop thread,
+                # and importing the application starts nothing (#1211).
+                import lancedb
+
                 lance_dir = _lance_dir()
                 os.makedirs(lance_dir, exist_ok=True)
                 _db = lancedb.connect(lance_dir)

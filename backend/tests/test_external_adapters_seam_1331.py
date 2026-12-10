@@ -32,6 +32,11 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# MCP connects pass the endpoint site policy, which resolves each host;
+# fixture_dns answers with a public address (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 BUNDLE = "seraph-capabilities"
 DOMAIN = EXTERNAL_ADAPTERS_DOMAIN

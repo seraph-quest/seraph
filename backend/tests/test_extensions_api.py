@@ -21,9 +21,13 @@ from src.starter_packs.manager import starter_pack_manager
 from src.tools.mcp_manager import mcp_manager
 from src.workflows.manager import workflow_manager
 from src.security.trust_contract import PrincipalType
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 
-# Every test here reaches the database (#1222).
-pytestmark = pytest.mark.usefixtures("db")
+# Every test here reaches the database (#1222). Packaged MCP connectors are
+# checked by the endpoint site policy, which resolves their hosts; fixture_dns
+# answers with a public address and is set up before db, so its socket guard
+# also covers db teardown (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns", "db")
 
 
 def _extension_mutator_request(operator, path: str):

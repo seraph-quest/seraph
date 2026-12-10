@@ -7,6 +7,12 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# The server's internal-URL preflight resolves the request host. fixture_dns
+# answers with a public address, so no result depends on the runner (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
+
 # Stub out fastmcp before importing server module — make @mcp.tool() a pass-through
 class _FakeMCP:
     def __init__(self, *a, **kw):

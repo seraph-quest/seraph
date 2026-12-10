@@ -123,4 +123,21 @@ def fixture_dns(deny_sockets: SocketGuard, monkeypatch: pytest.MonkeyPatch) -> l
     return lookups
 
 
-__all__ = ["FIXTURE_PUBLIC_ADDRESS", "SocketDenied", "SocketGuard", "deny_sockets", "fixture_dns"]
+def answer_dns(monkeypatch: pytest.MonkeyPatch, answers: dict[str, str]) -> None:
+    """Answer ``socket.getaddrinfo`` for the named hosts with fixed addresses.
+
+    Any other lookup goes to whatever ``getaddrinfo`` was in place before,
+    normally the DNS guard in ``tests.support.dns_guard``, so an unlisted
+    name still fails the test (#1496).
+    """
+    previous = socket.getaddrinfo
+
+    def resolve(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host in answers:
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (answers[host], port or 0))]
+        return previous(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+
+__all__ = ["FIXTURE_PUBLIC_ADDRESS", "SocketDenied", "SocketGuard", "answer_dns", "deny_sockets", "fixture_dns"]

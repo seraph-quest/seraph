@@ -76,7 +76,7 @@ Never gated: listing, status, updating, disabling and removing servers, and shut
 
 Authority still comes only from ``seraph-trust``: consent, grants, approvals,
 the at-most-once job ledger and the audit trail are unchanged. The boot cutover
-never moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+moves this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Importing this module creates nothing: no task, timer, session or file.
 """

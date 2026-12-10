@@ -34,8 +34,8 @@ send runs to its end whatever the seam says; its readback is new admitted read
 work and asks the seam again.
 
 Consumers: the composition dump's ``connectors`` block and capability runtime
-status. Authority still comes only from ``seraph-trust``. The boot cutover never
-moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+status. Authority still comes only from ``seraph-trust``. The boot cutover
+moves this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Importing this module creates nothing: no task, timer, session or file.
 """

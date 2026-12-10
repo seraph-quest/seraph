@@ -1,6 +1,6 @@
 """#1328 (ADR-036 §5): the repository-work capability seam ``seraph.repository.v1``.
 
-The domain row and its additive introduction, its bundle and operator-only
+The domain row and its additive introduction, its bundle and proof-gated (#1211)
 cutover, the seam's activation, and every consumer gate: the routes, repository
 Task admission, WorkBoard dispatch, iteration consent and execution, repair
 proposals, publication, the native fixture and the sandbox launch chokepoint.
@@ -25,7 +25,7 @@ from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import capability_seams
 from src.runtime_plugins.capability_seams import (ACTIVATED_EVENT, BLOCKED_EVENT, DEACTIVATED_EVENT,
                                                   CapabilitySeam, SeamBlock, register_seam, seam_for_path)
-from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+from src.runtime_plugins.cutover import (PROOF_GATED_DOMAINS, cutover_manifest,
                                          run_boot_cutover)
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
@@ -44,7 +44,7 @@ def _block(reason="capability_owner_blocked"):
 
 # ------------------------------------------------------------------ tables
 
-def test_the_repository_seam_is_an_optional_capability_domain_moved_only_by_an_operator():
+def test_the_repository_seam_is_an_optional_capability_domain_cut_over_on_proof():
     assert REPOSITORY_DOMAIN == "seraph.repository.v1"
     assert REPOSITORY_DOMAIN in CAPABILITY_SEAM_DOMAINS and set(CAPABILITY_SEAM_DOMAINS) <= set(OPTIONAL_DOMAINS)
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
@@ -53,7 +53,7 @@ def test_the_repository_seam_is_an_optional_capability_domain_moved_only_by_an_o
     assert not is_pinned_domain(REPOSITORY_DOMAIN)
     entry = next(item for item in cutover_manifest() if item.domain == REPOSITORY_DOMAIN)
     assert entry.prerequisites == ()
-    assert REPOSITORY_DOMAIN in OPERATOR_ONLY_DOMAINS and REPOSITORY_DOMAIN not in PROOF_GATED_DOMAINS
+    assert REPOSITORY_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     from src.runtime_plugins.composition import KNOWN_PLUGINS
     assert REPOSITORY_DOMAIN in KNOWN_PLUGINS
     reviewed = json.loads((Path(__file__).resolve().parents[2] / "runtime/cordis/profile.json").read_text())
@@ -228,15 +228,16 @@ async def _events(db, event_type):
 
 
 @pytest.mark.asyncio
-async def test_boot_never_cuts_the_repository_seam_over(db):
+async def test_boot_cuts_the_repository_seam_over_only_on_its_proof(db):
+    """#1211: proof-gated. A boot whose running tree proves the plugin cuts the seam over once."""
     from src.db.engine import init_db
     from tests.test_cordis_services_core import _boot_host
     await init_db()
-    receipts = await run_boot_cutover(_boot_host({REPOSITORY_DOMAIN: "d" * 64}))
-    assert REPOSITORY_DOMAIN not in {item["runtime_domain"] for item in receipts}
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(_boot_host({REPOSITORY_DOMAIN: "d" * 64}))}
+    assert (receipts[REPOSITORY_DOMAIN]["action"], receipts[REPOSITORY_DOMAIN]["state"]) == ("cut_over", "ready")
     async with db() as session:
         row = await session.get(RuntimeCompositionState, REPOSITORY_DOMAIN)
-    assert (row.owner_kind, row.epoch, row.state) == ("legacy", 1, "ready")
+    assert (row.owner_kind, row.epoch, row.state) == ("cordis", 2, "ready")
 
 
 @pytest.mark.asyncio

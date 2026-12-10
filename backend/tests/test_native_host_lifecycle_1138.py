@@ -29,7 +29,7 @@ import pytest
 
 from src.auth.service import encode_secret
 from tests.repo_isolation_support import isolation_unavailable
-from tests.support.managed_entry_1210 import group_members, processes
+from tests.support.managed_entry_1210 import check_tree_closed, group_members, managed_children, processes
 from tests.support.processes import spawned  # noqa: F401 - fixture
 from tests.support.sync import wait_until_blocking
 
@@ -212,19 +212,21 @@ def _check_served_only_through_the_ingress(install: Install) -> None:
         assert browser.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
 
 
-def _check_managed_processes(install: Install) -> int:
-    """The PID file names the Node supervisor, whose environment is closed; returns its one worker (#1210)."""
+def _check_managed_processes(install: Install) -> tuple[int, int]:
+    """The PID file names the Node supervisor, whose environment is closed; returns its worker (#1210) and its
+    plugin tree (#1211), launched closed."""
     supervisor = install.pid()
     table = processes()
     assert "dist/src/managed.js" in table[supervisor][2]
-    (worker,) = [pid for pid, row in table.items() if row[0] == supervisor]
+    worker, tree = managed_children(supervisor)
     assert table[worker][1] == worker and "src.runtime_plugins.worker" in table[worker][2]
+    check_tree_closed(supervisor, tree)
     if sys.platform == "linux":
         names = {item.split(b"=", 1)[0] for item in Path(f"/proc/{supervisor}/environ").read_bytes().split(b"\0") if item}
         assert names == {b"LANG", b"TZ"}
         with pytest.raises(PermissionError):
             Path(f"/proc/{worker}/environ").read_bytes()
-    return worker
+    return worker, tree
 
 
 def _check_chat_socket(install: Install, cookie: str) -> None:
@@ -302,7 +304,7 @@ def test_native_install_builds_serves_stops_and_restores(install):
         _set_mode(operator, "focus")
         if FULL_RUNTIME:
             _check_chat_socket(install, operator.headers["Cookie"])
-            worker = _check_managed_processes(install)
+            worker, tree = _check_managed_processes(install)
         # No schema or docs pages in production, with or without a sign-in.
         assert [operator.get(path).status_code for path in ("/docs", "/redoc", "/openapi.json")] == [404, 404, 404]
 
@@ -317,7 +319,7 @@ def test_native_install_builds_serves_stops_and_restores(install):
     assert "Workspace owner lease: free" in install.ok("host", "down")
     assert not install.pid_file.exists() and not install.pid_file.with_suffix(".ready").exists()
     if FULL_RUNTIME:
-        assert group_members(worker) == []
+        assert group_members(worker) == [] and tree not in processes()
     assert "Backend: stopped" in install.ok("host", "status")
     archive = install.receipt("backup", "--archive", "before.zip")
     assert archive["status"] == "created", archive
@@ -328,13 +330,13 @@ def test_native_install_builds_serves_stops_and_restores(install):
         assert _mode(operator) == "focus"
         _set_mode(operator, "active")
         if FULL_RUNTIME:
-            worker = _check_managed_processes(install)
+            worker, tree = _check_managed_processes(install)
     # Killed, not stopped: the last writes are still only in the database's log.
     assert "force-killed" in (killed := install.ok("host", "down", "--force"))
     # The worker owns the workspace, so `down` waited for it too.
     assert "Workspace owner lease: free" in killed
     if FULL_RUNTIME:
-        assert group_members(worker) == []
+        assert group_members(worker) == [] and tree not in processes()
     assert (install.workspace / "seraph.db-wal").stat().st_size > 0
     for name in ("after-kill.zip", "again.zip"):
         assert install.receipt("backup", "--archive", name)["status"] == "created"

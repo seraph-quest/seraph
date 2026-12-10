@@ -106,13 +106,13 @@ def test_tasks_is_the_data_domain_and_dispatch_the_lifecycle_domain():
     assert all(DISPATCH_DOMAIN not in method_dependencies(method) for method in METHOD_DOMAINS)
     assert all("seraph.tasks.v1" in method_dependencies(method) for method in METHOD_DOMAINS)
     order = [entry.domain for entry in cutover_manifest()]
-    # Scheduler then dispatch; only operator-only domains (the #1208 interfaces, the #1327+
-    # capability seams, the #1209 adapter interfaces) follow them. Looked up by id, never by position.
-    from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS
+    # Scheduler then dispatch; only the #1208 interfaces, the #1327+ capability seams and the #1209
+    # adapter interfaces follow them, all proof-gated (#1211). Looked up by id, never by position.
+    from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS
     assert order[order.index(SCHEDULER_DOMAIN) + 1] == DISPATCH_DOMAIN
     later = order[order.index(DISPATCH_DOMAIN) + 1:]
     assert {"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"} <= set(later)
-    assert set(later) <= OPERATOR_ONLY_DOMAINS
+    assert set(later) <= PROOF_GATED_DOMAINS
     assert dict((entry.domain, entry.prerequisites) for entry in cutover_manifest())[DISPATCH_DOMAIN] == (
         SCHEDULER_DOMAIN,)
     assert "seraph.tasks.v1" not in order

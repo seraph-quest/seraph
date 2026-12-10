@@ -356,6 +356,16 @@ def mock_agent():
 
 
 @pytest.fixture(autouse=True)
+def separately_run_plugin_tree(request, monkeypatch):
+    """Tests have no managed supervisor, so a host without its own channel runs ``bootstrap.js`` as a separate
+    program for each session instead (#1211). A test of the supervisor's channel itself marks itself
+    ``supervisor_channel`` and gets the real default (none outside the supervisor)."""
+    if request.node.get_closest_marker("supervisor_channel") is None:
+        from src.runtime_plugins.tree_channel import SpawnedTree
+        monkeypatch.setattr("src.runtime_plugins.bridge.inherited_channel", lambda: SpawnedTree())
+
+
+@pytest.fixture(autouse=True)
 def isolate_inference_broker(fresh_inference_broker):
     """A new remote-inference lane per test (#1223): a lease one test leaves
     held, Unknown or quarantined can never block a later test."""

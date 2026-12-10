@@ -25,6 +25,7 @@ export const BUILD_FILES = [
   'src/bootstrap.ts',
   'src/managed.ts',
   'src/worker_host.ts',
+  'src/tree_process.ts',
   'src/composition.ts',
   'src/protocol.ts',
   'src/resources.ts',
@@ -111,6 +112,7 @@ export const BUILD_FILES = [
   'dist/src/bootstrap.js',
   'dist/src/managed.js',
   'dist/src/worker_host.js',
+  'dist/src/tree_process.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
   'dist/src/resources.js',
@@ -367,14 +369,22 @@ export class Composition {
     removeLogger = this.context.logger.exporter({ export: message => { if (message.type === 'error') this.cordisErrors++; } });
   }
   async start(): Promise<void> {
-    for (const spec of this.profile.plugins) {
-      let fiber: Fiber | undefined;
-      this.resources.track(spec.id, async () => { await fiber?.dispose(); });
-      fiber = await this.context.plugin(registry[spec.id]!, spec.config);
-      this.fibers.push({ spec, fiber });
+    try {
+      for (const spec of this.profile.plugins) {
+        let fiber: Fiber | undefined;
+        this.resources.track(spec.id, async () => { await fiber?.dispose(); });
+        fiber = await this.context.plugin(registry[spec.id]!, spec.config);
+        this.fibers.push({ spec, fiber });
+      }
+      this.assertReady();
+    } catch (error) {
+      // The errors of a start that failed are that failure, already answered as a blocked boot (#1211): the
+      // disposal that follows is judged on its own errors only.
+      this.startErrors = this.cordisErrors;
+      throw error;
     }
-    this.assertReady();
   }
+  private startErrors = 0;
   assertReady(): void {
     if (this.disposed || this.cordisErrors || this.fibers.some(({ spec, fiber }) => spec.required && (fiber.state !== FiberState.ACTIVE || (SERVICE_KEY_BY_PLUGIN[spec.id] !== undefined && !this.context.get(SERVICE_KEY_BY_PLUGIN[spec.id]!)))) || this.context.get('hostLifecycle')?.ready !== true) throw new ProtocolError('required plugin unavailable');
   }
@@ -422,6 +432,6 @@ export class Composition {
     // Fiber disposers are tracked separately and run before removing the logger.
     await this.resources.dispose();
     const absent = this.context.get('hostLifecycle') === undefined && this.context.registry.size === 0;
-    return { resources_remaining: this.resources.remaining, cordis_disposal: this.resources.clean && absent && this.cordisErrors === 0 ? 'confirmed' : 'unconfirmed' };
+    return { resources_remaining: this.resources.remaining, cordis_disposal: this.resources.clean && absent && this.cordisErrors === this.startErrors ? 'confirmed' : 'unconfirmed' };
   }
 }

@@ -1,6 +1,6 @@
 """#1327 (ADR-036 §5): the browser capability seam ``seraph.browser.v1``.
 
-The domain row and its exact-prefix introduction, its bundle and operator-only
+The domain row and its exact-prefix introduction, its bundle and proof-gated (#1211)
 cutover, the seam's activation of the browser provider, and the route and tool
 gates (the admitting commits are in ``test_browser_seam_admission_1327``). Losing the
 seam blocks only browser capability; chat, settings and management keep
@@ -22,7 +22,7 @@ from src.runtime_plugins.browser_seam import ROUTE_PREFIXES, UNAVAILABLE_CODE, b
 from src.runtime_plugins.capability_seams import (ACTIVATED_EVENT, BLOCKED_EVENT, DEACTIVATED_EVENT,
                                                   CapabilitySeam, CapabilityUnavailable, SeamBlock, register_seam,
                                                   seam_for_path)
-from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+from src.runtime_plugins.cutover import (PROOF_GATED_DOMAINS, cutover_manifest,
                                          run_boot_cutover)
 from src.runtime_plugins.ownership import (BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
@@ -33,14 +33,14 @@ from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 
 # ------------------------------------------------------------------ tables
 
-def test_the_browser_seam_is_an_optional_capability_domain_moved_only_by_an_operator():
+def test_the_browser_seam_is_an_optional_capability_domain_cut_over_on_proof():
     assert BROWSER_DOMAIN in CAPABILITY_SEAM_DOMAINS and set(CAPABILITY_SEAM_DOMAINS) <= set(OPTIONAL_DOMAINS)
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS) and OPTIONAL_DOMAIN_INTRODUCTIONS[BROWSER_DOMAIN] == "1327"
     assert DOMAIN_BUNDLES[BROWSER_DOMAIN] == "seraph-capabilities" and DOMAIN_PROVIDERS[BROWSER_DOMAIN] == "python"
     assert not is_pinned_domain(BROWSER_DOMAIN)
     entry = next(item for item in cutover_manifest() if item.domain == BROWSER_DOMAIN)
     assert entry.prerequisites == ()
-    assert BROWSER_DOMAIN in OPERATOR_ONLY_DOMAINS and BROWSER_DOMAIN not in PROOF_GATED_DOMAINS
+    assert BROWSER_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     from src.runtime_plugins.composition import KNOWN_PLUGINS
     assert BROWSER_DOMAIN in KNOWN_PLUGINS
     reviewed = json.loads((Path(__file__).resolve().parents[2] / "runtime/cordis/profile.json").read_text())
@@ -220,14 +220,22 @@ def sessions():
 # ------------------------------------------------------------------ activation
 
 @pytest.mark.asyncio
-async def test_boot_never_cuts_the_browser_seam_over(db):
+async def test_boot_cuts_the_browser_seam_over_only_on_its_proof(db):
+    """#1211: proof-gated. Without this boot's proof the seam stays legacy; with it, it is cut over once."""
+    from src.runtime_plugins.bridge import CordisHost
     from tests.test_cordis_services_core import _boot_host
     await _seed(db)
-    receipts = await run_boot_cutover(_boot_host({BROWSER_DOMAIN: "d" * 64}))
-    assert BROWSER_DOMAIN not in {item["runtime_domain"] for item in receipts}
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(CordisHost())}
+    assert receipts[BROWSER_DOMAIN] == {"runtime_domain": BROWSER_DOMAIN, "action": "deferred",
+                                        "reason": "cordis_boot_proof_missing"}
     async with db() as session:
         row = await session.get(RuntimeCompositionState, BROWSER_DOMAIN)
     assert (row.owner_kind, row.epoch, row.state) == ("legacy", 1, "ready")
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(_boot_host({BROWSER_DOMAIN: "d" * 64}))}
+    assert (receipts[BROWSER_DOMAIN]["action"], receipts[BROWSER_DOMAIN]["state"]) == ("cut_over", "ready")
+    async with db() as session:
+        row = await session.get(RuntimeCompositionState, BROWSER_DOMAIN)
+    assert (row.owner_kind, row.epoch, row.state) == ("cordis", 2, "ready")
 
 
 def test_an_unattached_seam_serves_as_before():

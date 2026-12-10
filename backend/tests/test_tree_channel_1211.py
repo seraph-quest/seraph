@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -79,6 +80,23 @@ def _node() -> Path:
     return node
 
 
+# Every tree a test started, so its stderr (where Node and the tree say why they failed) is shown with a failure.
+_TREES: list["Tree"] = []
+
+
+@pytest.fixture(autouse=True)
+def _show_tree_stderr():
+    _TREES.clear()
+    yield
+    for tree in _TREES:
+        tree.errors.seek(0)
+        text = tree.errors.read().decode(errors="replace")
+        if text:
+            print(f"--- stderr of tree {tree.process.args[-1]} (exit {tree.process.poll()}):\n{text[-6000:]}")
+        tree.errors.close()
+    _TREES.clear()
+
+
 class Tree:
     """The supervisor's tree program (`tree_process.js`) outside the supervisor, as the supervisor starts it: the
     channel on its descriptors 3 and 4, stdin on /dev/null and stdout apart from the channel. A ``preamble`` module
@@ -104,12 +122,14 @@ class Tree:
                  else ["--experimental-permission", "--disable-warning=ExperimentalWarning"])
         flags += [f"--allow-fs-read={path}" for path in readable]
         program = os.path.realpath(PACKAGE_ROOT / "dist/src/tree_process.js")
+        self.errors = tempfile.TemporaryFile()
+        _TREES.append(self)
         try:
             self.process = spawned.popen(
                 ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{to_tree_read} 4>&{from_tree_write}', str(node), *flags,
                  *imports, program],
                 cwd="/", env=dict(CHILD_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, pass_fds=(to_tree_read, from_tree_write))
+                stderr=self.errors, pass_fds=(to_tree_read, from_tree_write))
         finally:
             os.close(to_tree_read)
             os.close(from_tree_write)
@@ -505,12 +525,18 @@ _BLOCKING_PLUGINS = {
 }
 
 
-def _line(stream, what: str) -> dict:
+def _line(stream, what: str, supervisor: subprocess.Popen) -> dict:
     import json
     import select
     readable, _, _ = select.select([stream], [], [], 60)  # a hang guard, never the synchronisation
     assert readable, what
-    return json.loads(stream.readline())
+    line = stream.readline()
+    if not line.strip():
+        # The supervisor ended first: its stderr (and the tree's, which is the same) says why.
+        supervisor.kill()
+        _out, errors = supervisor.communicate(timeout=60)  # a hang guard, never the synchronisation
+        pytest.fail(f"{what} (exit {supervisor.returncode}): {errors.decode(errors='replace')[-6000:]}")
+    return json.loads(line)
 
 
 def _supervise(spawned, tmp_path, plugin: str, *, session: bool = True) -> tuple[subprocess.Popen, int, int]:  # noqa: F811
@@ -537,8 +563,8 @@ def _supervise(spawned, tmp_path, plugin: str, *, session: bool = True) -> tuple
     finally:
         os.close(launch_read)
         os.close(launch_write)
-    worker = _line(supervisor.stdout, "the worker never became ready")["worker"]
-    tree_pid = _line(supervisor.stderr, "the tree never started")["tree"]
+    worker = _line(supervisor.stdout, "the worker never became ready", supervisor)["worker"]
+    tree_pid = _line(supervisor.stderr, "the tree never started", supervisor)["tree"]
     return supervisor, worker, tree_pid
 
 

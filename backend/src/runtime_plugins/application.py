@@ -567,7 +567,8 @@ async def _full_services(app: FastAPI):
                         cordis_host.provider_reports_source = app.state.provider_worker.current_reports
                         # ... then asks each Cordis-owned facade domain's facade to activate.
                         cordis_host.facade_activation_source = app.state.provider_worker.activate_facades
-                        if not await cordis_host.start():
+                        await cordis_host.start()
+                        if not cordis_host.admitting:
                             # Said in the log too: a tree that did not start (#1211) names why on stderr just above.
                             logging.getLogger(__name__).warning("Cordis blocked at boot: %s (%s)",
                                                                 cordis_host.reason, cordis_host.state)

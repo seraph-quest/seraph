@@ -35,14 +35,14 @@ def _captured_runtime():
 
 
 def _base_inputs():
+    # The clone below lays out bin/, lib/<libpython> and lib/python3.12/ beneath a private base.
+    assert sys.version_info[:2] == (3, 12), 'requires the CPython 3.12 runtime layout this oracle clones'
     captured, bounds = _captured_runtime()
     proof = captured['proof']
     base = Path(sys.base_prefix).resolve()
     sources = {record['file']['path']: Path(record['source']) for record in captured['records']}
     digests = {record['file']['path']: record['file']['sha256'] for record in captured['records']}
     version = f'python{sys.version_info.major}.{sys.version_info.minor}'
-    # The clone below lays out bin/, lib/<libpython> and lib/python3.12/ beneath a private base.
-    assert sys.version_info[:2] == (3, 12), 'requires the CPython 3.12 runtime layout this oracle clones'
     executable = sources['bin/python']
     library = sources['lib/' + proof['libpython_name']]
     assert Path(sys.executable).resolve() == executable
@@ -50,7 +50,10 @@ def _base_inputs():
     assert _sha(executable) == proof['interpreter_sha256']
     assert _sha(library) == proof['libpython_sha256']
     paths = [executable, library]
-    paths.extend(sorted(sources[target] for target in sources if target.startswith('lib/' + version + '/')))
+    stdlib = sorted(sources[target] for target in sources if target.startswith('lib/' + version + '/'))
+    # A layout mismatch must not leave an empty stdlib that makes the digest check vacuous.
+    assert base / 'lib' / version / 'os.py' in stdlib
+    paths.extend(stdlib)
     assert len(paths) <= bounds['max_files']
     assert sum(path.stat().st_size for path in paths) <= bounds['max_bytes']
     for path in paths:
@@ -59,8 +62,7 @@ def _base_inputs():
     targets = ['bin/python', 'lib/' + proof['libpython_name']]
     targets.extend(sorted(target for target in sources if target.startswith('lib/' + version + '/')))
     attested = {sources[target].relative_to(base).as_posix(): digests[target] for target in targets}
-    assert hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest() \
-        == hashlib.sha256(json.dumps(attested, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    assert inputs == attested
     return base, executable.relative_to(base).as_posix(), library.relative_to(base).as_posix(), inputs
 
 

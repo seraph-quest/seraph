@@ -7,7 +7,7 @@ import { githubCapacityClosure, githubCapacityClosePending, githubCapacityCloseS
 import { publicationKey } from "../../lib/repoPublication";
 import { EffectiveGrantsPanel } from "../settings/EffectiveGrantsPanel";
 import { DocumentReader } from "./DocumentReader";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { appEventBus } from "../../lib/appEventBus";
 import type { ModelFabricRuntimeStatus } from "../../lib/modelFabric";
@@ -118,9 +118,10 @@ import { ChannelOutputReview } from "./ChannelOutputReview";
 import { ChannelTaskReview } from "./ChannelTaskReview";
 import { partialInspectionKey, partialJobHasExactReceipt, type PartialArtifactInspectionBinding, type PartialArtifactInspectionRequest, type PartialArtifactInspectionReceipt } from "./partialArtifactInspection";
 import { WorkBoardPanel, type WorkBoardArtifactInspectRequest } from "./WorkBoardPanel";
-import { RUNTIME_RECEIPT_STORAGE_KEY, activitySpendBucketLabel, approvalActionLabel, buildExtensionManifestEntity, buildMcpEntity, buildSkillEntity, buildWorkflowDefinitionEntity, canOpenLedgerThread, formatAge, formatContinuityLabel, formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, readActionList, shortIdentifier, storeRuntimeReceipt, workflowStepSummary } from "./cockpitViewShared";
+import { RUNTIME_RECEIPT_STORAGE_KEY, activitySpendBucketLabel, approvalActionLabel, buildExtensionManifestEntity, buildMcpEntity, buildSkillEntity, buildWorkflowDefinitionEntity, canOpenLedgerThread, formatAge, formatContinuityLabel, formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails, workflowStepSummary } from "./cockpitViewShared";
 import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from "./OperatorSurfacePane";
 import { GuardianStatePane } from "./GuardianStatePane";
+import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
 
 interface CockpitViewProps {
   onSend: (message: string) => boolean | void | Promise<boolean | void>;
@@ -914,7 +915,7 @@ interface DaemonPresenceState {
   recovery_hint?: string | null;
 }
 
-interface GuardianContinuityIntervention {
+export interface GuardianContinuityIntervention {
   id: string;
   session_id?: string | null;
   thread_id?: string | null;
@@ -3635,30 +3636,6 @@ function buildExtensionStudioDraft(entity: OperatorEntity): string {
   ].join("\n");
 }
 
-function workflowResumeDetails(workflow: WorkflowRunRecord): string[] {
-  const details: string[] = [];
-  if (workflow.runIdentity) details.push(`run ${shortIdentifier(workflow.runIdentity)}`);
-  if (workflow.branchKind) details.push(workflow.branchKind.replace(/_/g, " "));
-  if (typeof workflow.branchDepth === "number" && workflow.branchDepth > 0) details.push(`depth ${workflow.branchDepth}`);
-  if (workflow.parentRunIdentity) details.push(`parent ${shortIdentifier(workflow.parentRunIdentity)}`);
-  if (
-    workflow.rootRunIdentity
-    && workflow.rootRunIdentity !== workflow.runIdentity
-  ) {
-    details.push(`root ${shortIdentifier(workflow.rootRunIdentity)}`);
-  }
-  if (workflow.runFingerprint) details.push(`fingerprint ${shortIdentifier(workflow.runFingerprint)}`);
-  if (workflow.resumeCheckpointLabel) details.push(`checkpoint ${workflow.resumeCheckpointLabel}`);
-  if (workflow.resumeFromStep) details.push(`resume ${workflow.resumeFromStep}`);
-  if (workflow.checkpointContextAvailable === true) details.push("checkpoint state ready");
-  if (workflow.checkpointContextAvailable === false && workflow.continuedErrorSteps.length > 0) {
-    details.push("checkpoint state missing");
-  }
-  if (workflow.threadContinueMessage) details.push("thread continue ready");
-  if (workflow.approvalRecoveryMessage) details.push("approval recovery ready");
-  return details;
-}
-
 function workflowUpdatedAtMs(workflow: WorkflowRunRecord): number {
   const timestamp = Date.parse(workflow.updatedAt);
   return Number.isNaN(timestamp) ? 0 : timestamp;
@@ -4303,57 +4280,6 @@ function outcomeStateForReceipt(
     return verification === "passed" && criterionReady ? "recovered" : "partial_metadata";
   }
   return execution === "running" || execution === "pending" ? "active" : "partial_metadata";
-}
-
-function buildWorkflowReplayDraft(workflow: WorkflowRunRecord): string {
-  if (workflow.retryFromStepDraft) {
-    return workflow.retryFromStepDraft;
-  }
-  if (workflow.replayDraft) {
-    return workflow.replayDraft;
-  }
-  const inputs = workflow.arguments
-    ? Object.entries(workflow.arguments).map(([name, value]) => `${name}=${JSON.stringify(value)}`)
-    : [];
-  const base = inputs.length
-    ? `Run workflow "${workflow.workflowName}" with ${inputs.join(", ")}.`
-    : `Run workflow "${workflow.workflowName}".`;
-  const warnings: string[] = [];
-  if (workflow.executionBoundaries?.length) {
-    warnings.push(`Execution boundaries: ${workflow.executionBoundaries.join(", ")}.`);
-  }
-  if (workflow.riskLevel) {
-    warnings.push(`Risk level: ${workflow.riskLevel}.`);
-  }
-  if (workflow.pendingApprovalCount) {
-    warnings.push(`This workflow currently has ${workflow.pendingApprovalCount} pending approval(s).`);
-  }
-  if (workflow.acceptsSecretRefs) {
-    warnings.push("This workflow can cross secret-reference injection boundaries.");
-  }
-  if (workflow.checkpointContextAvailable === false && workflow.continuedErrorSteps.length > 0) {
-    warnings.push("Checkpoint state was not persisted for the failed step, so only a full rerun is available.");
-  }
-  return [base, ...warnings].join("\n");
-}
-
-function replayBlockCopy(reason: string | null | undefined): string {
-  switch (reason) {
-    case "pending_approval":
-      return "pending approval";
-    case "workflow_unavailable":
-      return "workflow unavailable";
-    case "workflow_disabled":
-      return "workflow disabled";
-    case "secret_ref_surface":
-      return "secret-ref surface";
-    case "secret_bearing_boundary":
-      return "secret-bearing boundary";
-    case "high_risk_requires_manual_reentry":
-      return "high-risk replay";
-    default:
-      return "manual review required";
-  }
 }
 
 function activityStatusLabel(value: ActivityLedgerEntry): string {
@@ -5911,14 +5837,33 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     markDeepPaneLoaded("activity", false);
   }, [fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
 
+  // The chat session a workflow-run load was started for must still be current when
+  // it lands; a load that finishes after a session switch, or after a newer load
+  // started, is dropped (#1368). A dropped load releases its loading state, unless
+  // a newer load owns it, so the operator can load the current session's runs.
+  const latestSessionIdRef = useRef(sessionId);
+  useLayoutEffect(() => {
+    latestSessionIdRef.current = sessionId;
+  }, [sessionId]);
+  const workflowRunsLoadGenerationRef = useRef(0);
   const loadWorkflowRuns = useCallback(async (isCurrent?: () => boolean) => {
-    if (isCurrent && !isCurrent()) return [];
+    const startedSessionId = sessionId;
+    if ((isCurrent && !isCurrent()) || latestSessionIdRef.current !== startedSessionId) return [];
+    const generation = ++workflowRunsLoadGenerationRef.current;
+    const latest = () => workflowRunsLoadGenerationRef.current === generation;
+    const current = () => (isCurrent ? isCurrent() : true) && latestSessionIdRef.current === startedSessionId && latest();
+    // A superseded load writes nothing; the newer load owns the results and the
+    // loader state. Only the latest load releases the loader when it is dropped.
+    const drop = (): WorkflowRunRecord[] => {
+      if (latest()) updateDeepPaneState("workflows", "idle");
+      return [];
+    };
     updateDeepPaneState("workflows", "loading");
     const [workflowRunsResult, artifactLineageRunsResult] = await fetchCockpitBatch([
       () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=8${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000),
       () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=40`, 5000),
     ]);
-    if (isCurrent && !isCurrent()) return [];
+    if (!current()) return drop();
     let ok = false;
     let primaryRuns: WorkflowRunRecord[] = [];
     let lineageRuns: WorkflowRunRecord[] = [];
@@ -5930,7 +5875,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       setWorkflowRuns(primaryRuns);
       ok = true;
     }
-    if (isCurrent && !isCurrent()) return [];
+    if (!current()) return drop();
     if (artifactLineageRunsResult.ok && artifactLineageRunsResult.payload && typeof artifactLineageRunsResult.payload === "object") {
       const runs = (artifactLineageRunsResult.payload as { runs?: unknown }).runs;
       lineageRuns = Array.isArray(runs)
@@ -5941,7 +5886,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     } else if (!ok) {
       setArtifactLineageRuns([]);
     }
-    if (isCurrent && !isCurrent()) return [];
+    if (!current()) return drop();
     markDeepPaneLoaded("workflows", ok);
     return [...lineageRuns, ...primaryRuns];
   }, [fetchCockpitBatch, fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
@@ -12866,6 +12811,34 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     reconcileGitHubFollowthrough,
     selectCockpitSection,
   });
+  // WorkflowTimelinePane is memoized (#1368), with the same split: event callbacks
+  // through stable wrappers, render-time helpers keyed to the data they read. The
+  // deep-load, approval, failed-step and latest-branch helpers are shared with the
+  // operator terminal above.
+  const workflowTimelineActions = useLatestCallbacks({
+    continueWorkflowRun,
+    handleApprovalDecision,
+    inspectWorkflowRun,
+    loadWorkflowRuns,
+    openExtensionStudio,
+    openThread,
+    queueLiveWorkflowResumePlan,
+    queueWorkflowOutputContext,
+    queueWorkflowStepContext,
+    repairWorkflowReplay,
+    runCapabilityActions,
+  });
+  const workflowTimelineApprovalForWorkflow = useCallback(approvalForWorkflow, [operatorAuth, pendingApprovals]);
+  const workflowTimelineRecoveryAuthority = useCallback(workflowRecoveryAuthority, [activeGoalsForCockpit, approvalLoadState, currentGoal, currentGoalLoop, latestGoalReceipt, operatorAuth, pendingApprovals, workflowRunById, workflowRunByIdentity]);
+  const workflowTimelineInterventionsForWorkflow = useCallback(interventionsForWorkflow, [recentInterventions, sessionId]);
+  const workflowTimelineStudioEntryForWorkflowRun = useCallback(studioEntryForWorkflowRun, [studioEntries]);
+  const workflowTimelineChildRuns = useCallback(workflowChildRuns, [workflowChildrenByParentIdentity]);
+  const workflowTimelineSupervisionLabel = useCallback(workflowSupervisionLabel, [workflowChildrenByParentIdentity]);
+  const workflowTimelineSupervisionSummary = useCallback(workflowSupervisionSummary, [workflowChildrenByParentIdentity, workflowFamilyByRootIdentity]);
+  const workflowTimelineStepFocusRecords = useCallback(workflowStepFocusRecords, []);
+  const workflowTimelineBranchDebugSummary = useCallback(workflowBranchDebugSummary, [operatorAuth, pendingApprovals, workflowChildrenByParentIdentity, workflowFamilyByRootIdentity, workflowRunById, workflowRunByIdentity]);
+  const workflowTimelineHistorySummary = useCallback(workflowHistorySummary, [operatorAuth, pendingApprovals, workflowChildrenByParentIdentity, workflowFamilyByRootIdentity, workflowRunById, workflowRunByIdentity]);
+
   // attentionOwner is rebuilt each render (its expiry check reads the clock); the pane
   // reads only these two fields, so key a stable copy on them.
   const attentionOwnerPrincipalId = attentionOwner?.principalId ?? null;
@@ -13969,224 +13942,27 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={220}
             onClose={() => closeWindowPane("workflows_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <div className="cockpit-operator-row">
-                <span className="cockpit-key">workflow run data</span>
-                <span className="cockpit-operator-link">{renderDeepLoadState("workflows")}</span>
-                <div className="cockpit-operator-actions">
-                  {renderDeepLoadButton("workflows", "workflow runs", () => void loadWorkflowRuns())}
-                </div>
-              </div>
-              <div className="cockpit-list">
-                {workflowRunsWithArtifacts.map((workflow) => {
-                  const approval = approvalForWorkflow(workflow);
-                  const recoveryAuthority = workflowRecoveryAuthority(workflow);
-                  const linkedInterventions = interventionsForWorkflow(workflow);
-                  const failedStep = failedWorkflowStep(workflow);
-                  return (
-                    <div key={workflow.id} className="cockpit-row">
-                      <button
-                        className={`cockpit-row-button ${
-                          selectedInspector?.kind === "workflow" && selectedInspector.workflow.id === workflow.id
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() => inspectWorkflowRun(workflow)}
-                      >
-                        <div className="cockpit-row-header">
-                          <span className="cockpit-role">{workflow.workflowName}</span>
-                          <span className="cockpit-row-age">{formatAge(workflow.updatedAt)}</span>
-                        </div>
-                        <div className="cockpit-row-body">{workflow.summary}</div>
-                        <div className="cockpit-row-meta">
-                          {workflow.status} · {workflow.artifactPaths.length} artifacts ·{" "}
-                          {workflow.riskLevel ?? "unknown"} risk ·{" "}
-                          {approval ? "approval waiting" : "no approval"} · {linkedInterventions.length} interventions
-                          {(workflow.threadLabel ?? (workflow.threadId ? sessionTitleById[workflow.threadId] : null))
-                            ? ` · ${workflow.threadLabel ?? sessionTitleById[workflow.threadId ?? ""]}`
-                            : ""}
-                          {workflow.availability ? ` · ${workflow.availability}` : ""}
-                          {workflow.replayAllowed === false ? ` · replay blocked` : ""}
-                          {` · supervision ${workflowSupervisionLabel(workflow)}`}
-                          {workflowChildRuns(workflow).length > 0 ? ` · ${workflowChildRuns(workflow).length} branches` : ""}
-                        </div>
-                        {workflow.stepRecords?.length ? (
-                          <div className="cockpit-row-meta">
-                            {workflow.stepRecords
-                              .slice(0, 3)
-                              .map((step) => `${step.id} ${step.status}${step.durationMs ? ` · ${step.durationMs}ms` : ""}${step.resultSummary ? ` · ${step.resultSummary}` : ""}${step.errorSummary ? ` · ${step.errorSummary}` : ""}`)
-                              .join(" · ")}
-                          </div>
-                        ) : null}
-                        {workflow.timeline?.length ? (
-                          <div className="cockpit-row-meta">
-                            {workflow.timeline.map((entry) => `${entry.kind.replace(/_/g, " ")}: ${entry.summary}`).join(" · ")}
-                          </div>
-                        ) : null}
-                        {workflowResumeDetails(workflow).length > 0 ? (
-                          <div className="cockpit-row-meta">
-                            {workflowResumeDetails(workflow).join(" · ")}
-                          </div>
-                        ) : null}
-                        {workflowStepFocusRecords(workflow).length > 0 ? (
-                          <div className="cockpit-row-meta">
-                            {workflowStepFocusRecords(workflow)
-                              .map((step) => `focus ${workflowStepSummary(step)}`)
-                              .join(" · ")}
-                          </div>
-                        ) : null}
-                        {workflowSupervisionSummary(workflow).length > 0 ? (
-                          <div className="cockpit-row-meta">
-                            {workflowSupervisionSummary(workflow).join(" · ")}
-                          </div>
-                        ) : null}
-                        {approval && isLocalHostExecutionApproval(approval) && (
-                          <div className="cockpit-row-meta text-amber-200">Host permission · no isolation guarantee · review the exact host scope</div>
-                        )}
-                        {workflowBranchDebugSummary(workflow).length > 0 ? (
-                          <div className="cockpit-row-meta">
-                            {workflowBranchDebugSummary(workflow).join(" · ")}
-                          </div>
-                        ) : null}
-                        {workflowHistorySummary(workflow).length > 0 ? (
-                          <div className="cockpit-row-meta">
-                            {workflowHistorySummary(workflow).join(" · ")}
-                          </div>
-                        ) : null}
-                      </button>
-                      <div className="cockpit-feedback-row">
-	                        {(approval?.resume_message || workflow.threadContinueMessage) && (
-	                          <button
-	                            className="cockpit-feedback-button"
-	                            onClick={() => continueWorkflowRun(workflow)}
-	                          >
-	                            Continue
-	                          </button>
-                        )}
-                        {approval && (
-                          <>
-                            <button
-                              className="cockpit-feedback-button"
-                              disabled={approvalActionDisabled(approval)}
-                              onClick={() => void handleApprovalDecision(approval, "approve")}
-                            >
-                              {approvalActionLabel(approval)}
-                            </button>
-                            <button
-                              className="cockpit-feedback-button"
-                              disabled={approvalActionDisabled(approval)}
-                              onClick={() => void handleApprovalDecision(approval, "deny")}
-                            >
-                              Deny
-                            </button>
-                          </>
-                        )}
-                        {(workflow.threadId || workflow.sessionId) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(workflow.threadId ?? workflow.sessionId)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                        {workflow.replayAllowed !== false ? (
-                          <>
-                            <button
-                              className="cockpit-feedback-button"
-                              disabled={!recoveryAuthority.allowed}
-                              onClick={() => void queueLiveWorkflowResumePlan(workflow, {
-                                action: "replay",
-                                fallbackDraft: workflow.replayDraft ?? buildWorkflowReplayDraft(workflow),
-                                label: workflow.workflowName,
-                              })}
-                            >
-                              Plan rerun
-                            </button>
-                            {workflow.retryFromStepDraft && (
-                              <button
-                                className="cockpit-feedback-button"
-                                disabled={!recoveryAuthority.allowed}
-                                onClick={() => void queueLiveWorkflowResumePlan(workflow, {
-                                  action: "retry",
-                                  stepId: workflow.resumeFromStep,
-                                  fallbackDraft: workflow.retryFromStepDraft ?? buildWorkflowReplayDraft(workflow),
-                                  label: workflow.workflowName,
-                                })}
-                              >
-                                Retry step
-                              </button>
-                            )}
-                          </>
-                        ) : (
-                          <>
-                            <span className="cockpit-feedback-status">
-                              Replay blocked: {replayBlockCopy(workflow.replayBlockReason)}
-                            </span>
-                            {workflow.replayRecommendedActions?.length ? (
-                              <button
-                                className="cockpit-feedback-button"
-                                disabled={!recoveryAuthority.allowed}
-                                onClick={() => void repairWorkflowReplay(workflow)}
-                              >
-                                Repair replay
-                              </button>
-                            ) : null}
-                          </>
-                        )}
-                        {failedStep?.recoveryActions?.length ? (
-                          <button
-                            className="cockpit-feedback-button"
-                            disabled={!recoveryAuthority.allowed}
-                            onClick={() => void runCapabilityActions(
-                              readActionList(failedStep.recoveryActions),
-                              `${workflow.workflowName} ${failedStep.id}`,
-                              workflow,
-                            )}
-                          >
-                            Repair step
-                          </button>
-                        ) : null}
-                        {failedStep ? (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => queueWorkflowStepContext(workflow, failedStep)}
-                          >
-                            Use failure context
-                          </button>
-                        ) : null}
-                        {(workflow.artifacts[0]?.filePath ?? workflow.artifactPaths[0]) ? (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => queueWorkflowOutputContext(workflow)}
-                          >
-                            Use latest output
-                          </button>
-                        ) : null}
-                        {studioEntryForWorkflowRun(workflow) ? (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => openExtensionStudio(studioEntryForWorkflowRun(workflow))}
-                          >
-                            Studio
-                          </button>
-                        ) : null}
-                        {workflowLatestBranchRun(workflow) ? (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => inspectWorkflowRun(workflowLatestBranchRun(workflow))}
-                          >
-                            Open Latest Branch
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  );
-                })}
-                {workflowRunsWithArtifacts.length === 0 && (
-                  <div className="cockpit-empty">No recent workflow executions in the current audit window.</div>
-                )}
-              </div>
-            </section>
+            <WorkflowTimelinePane
+              actions={workflowTimelineActions}
+              approvalActionDisabled={operatorSurfaceApprovalActionDisabled}
+              approvalForWorkflow={workflowTimelineApprovalForWorkflow}
+              failedWorkflowStep={operatorSurfaceFailedWorkflowStep}
+              interventionsForWorkflow={workflowTimelineInterventionsForWorkflow}
+              renderDeepLoadButton={operatorSurfaceRenderDeepLoadButton}
+              renderDeepLoadState={operatorSurfaceRenderDeepLoadState}
+              studioEntryForWorkflowRun={workflowTimelineStudioEntryForWorkflowRun}
+              workflowBranchDebugSummary={workflowTimelineBranchDebugSummary}
+              workflowChildRuns={workflowTimelineChildRuns}
+              workflowHistorySummary={workflowTimelineHistorySummary}
+              workflowLatestBranchRun={operatorSurfaceWorkflowLatestBranchRun}
+              workflowRecoveryAuthority={workflowTimelineRecoveryAuthority}
+              workflowStepFocusRecords={workflowTimelineStepFocusRecords}
+              workflowSupervisionLabel={workflowTimelineSupervisionLabel}
+              workflowSupervisionSummary={workflowTimelineSupervisionSummary}
+              selectedInspector={selectedInspector}
+              sessionTitleById={sessionTitleById}
+              workflowRunsWithArtifacts={workflowRunsWithArtifacts}
+            />
           </CockpitWorkspaceWindow>
         )}
 

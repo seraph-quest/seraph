@@ -723,3 +723,78 @@ export function storeRuntimeReceipt(status: RuntimeStatus) {
     // Best-effort retention only; cockpit runtime truth still comes from live APIs.
   }
 }
+
+export function workflowResumeDetails(workflow: WorkflowRunRecord): string[] {
+  const details: string[] = [];
+  if (workflow.runIdentity) details.push(`run ${shortIdentifier(workflow.runIdentity)}`);
+  if (workflow.branchKind) details.push(workflow.branchKind.replace(/_/g, " "));
+  if (typeof workflow.branchDepth === "number" && workflow.branchDepth > 0) details.push(`depth ${workflow.branchDepth}`);
+  if (workflow.parentRunIdentity) details.push(`parent ${shortIdentifier(workflow.parentRunIdentity)}`);
+  if (
+    workflow.rootRunIdentity
+    && workflow.rootRunIdentity !== workflow.runIdentity
+  ) {
+    details.push(`root ${shortIdentifier(workflow.rootRunIdentity)}`);
+  }
+  if (workflow.runFingerprint) details.push(`fingerprint ${shortIdentifier(workflow.runFingerprint)}`);
+  if (workflow.resumeCheckpointLabel) details.push(`checkpoint ${workflow.resumeCheckpointLabel}`);
+  if (workflow.resumeFromStep) details.push(`resume ${workflow.resumeFromStep}`);
+  if (workflow.checkpointContextAvailable === true) details.push("checkpoint state ready");
+  if (workflow.checkpointContextAvailable === false && workflow.continuedErrorSteps.length > 0) {
+    details.push("checkpoint state missing");
+  }
+  if (workflow.threadContinueMessage) details.push("thread continue ready");
+  if (workflow.approvalRecoveryMessage) details.push("approval recovery ready");
+  return details;
+}
+
+export function buildWorkflowReplayDraft(workflow: WorkflowRunRecord): string {
+  if (workflow.retryFromStepDraft) {
+    return workflow.retryFromStepDraft;
+  }
+  if (workflow.replayDraft) {
+    return workflow.replayDraft;
+  }
+  const inputs = workflow.arguments
+    ? Object.entries(workflow.arguments).map(([name, value]) => `${name}=${JSON.stringify(value)}`)
+    : [];
+  const base = inputs.length
+    ? `Run workflow "${workflow.workflowName}" with ${inputs.join(", ")}.`
+    : `Run workflow "${workflow.workflowName}".`;
+  const warnings: string[] = [];
+  if (workflow.executionBoundaries?.length) {
+    warnings.push(`Execution boundaries: ${workflow.executionBoundaries.join(", ")}.`);
+  }
+  if (workflow.riskLevel) {
+    warnings.push(`Risk level: ${workflow.riskLevel}.`);
+  }
+  if (workflow.pendingApprovalCount) {
+    warnings.push(`This workflow currently has ${workflow.pendingApprovalCount} pending approval(s).`);
+  }
+  if (workflow.acceptsSecretRefs) {
+    warnings.push("This workflow can cross secret-reference injection boundaries.");
+  }
+  if (workflow.checkpointContextAvailable === false && workflow.continuedErrorSteps.length > 0) {
+    warnings.push("Checkpoint state was not persisted for the failed step, so only a full rerun is available.");
+  }
+  return [base, ...warnings].join("\n");
+}
+
+export function replayBlockCopy(reason: string | null | undefined): string {
+  switch (reason) {
+    case "pending_approval":
+      return "pending approval";
+    case "workflow_unavailable":
+      return "workflow unavailable";
+    case "workflow_disabled":
+      return "workflow disabled";
+    case "secret_ref_surface":
+      return "secret-ref surface";
+    case "secret_bearing_boundary":
+      return "secret-bearing boundary";
+    case "high_risk_requires_manual_reentry":
+      return "high-risk replay";
+    default:
+      return "manual review required";
+  }
+}

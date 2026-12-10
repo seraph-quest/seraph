@@ -108,7 +108,8 @@ async def test_management_and_settings_answer_and_agent_work_is_the_typed_503(cl
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))  # turning screen analysis off writes a file here
     await _seed(db)
     await interface_gate.attach(cordis_host, bundles=None, management_only=CAUSE)
-    for path in ("/api/tools", "/api/goals"):
+    # The Work menu's read-only task-type list (#1368) is cockpit work too, not management.
+    for path in ("/api/tools", "/api/goals", "/api/work-board/task-types"):
         assert _detail(await client.get(path)) == {
             "code": REASON, "automatic_retry": False, "recovery_action": RECOVERY_ACTION, "domain": HTTP_DOMAIN,
             "state": "blocked", "recovery": management_only_recovery(REASON)}

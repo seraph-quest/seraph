@@ -192,6 +192,13 @@ def _production_mount_check(env: Mapping[str, str]) -> Check:
     )
 
 
+def _retired_names_set(env: Mapping[str, str]) -> list[str]:
+    """Retired local-model names that carry a value, matched case-insensitively
+    like settings loading and the runtime notice. Names only, never values."""
+    present = {str(name).upper() for name in env if _value(env, str(name))}
+    return [name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if name in present]
+
+
 def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     """NEAR TEE inference receipt (ADR-035, #1398).
 
@@ -243,7 +250,7 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
         "status": "configuration_required",
         "configuration_status": "configuration_required" if deduped_reasons else "settings_owned",
         "reasons": deduped_reasons,
-        "ignored_retired_env": [name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if _value(env, name)],
+        "ignored_retired_env": _retired_names_set(env),
         "live_proof": "unknown",
         "probe_performed": False,
         "local_fallback": "disabled",

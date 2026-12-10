@@ -4740,10 +4740,10 @@ def test_runtime_eval_scenarios_expose_expected_details(monkeypatch):
 
     assert details_by_name["provider_fallback_chain"]["attempted_models"] == []
     assert details_by_name["provider_fallback_chain"]["final_model"] is None
-    assert "registered canonical runtime path" in details_by_name["provider_fallback_chain"]["blocked_reason"]
+    assert details_by_name["provider_fallback_chain"]["blocked_reason"] == "no_governed_route"
     assert details_by_name["provider_health_reroute"]["attempted_models"] == []
     assert details_by_name["provider_health_reroute"]["rerouted_model"] is None
-    assert "registered canonical runtime path" in details_by_name["provider_health_reroute"]["blocked_reason"]
+    assert details_by_name["provider_health_reroute"]["blocked_reason"] == "no_governed_route"
     assert details_by_name["context_window_summary_audit"]["routing_verification"] == (
         "not_in_scope_transport_mocked_above_model_route"
     )

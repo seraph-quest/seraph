@@ -296,10 +296,16 @@ def retired_local_model_env_names(environ: Mapping[str, str] | None = None,
     source = os.environ if environ is None else environ
     present = {str(name).upper() for name, value in source.items() if str(value or "").strip()}
     path = resolve_settings_env_file(source) if env_file is None else env_file
-    if path is not None and path.is_file():
-        from dotenv import dotenv_values
+    try:
+        if path is not None and path.is_file():
+            import dotenv
 
-        present |= {str(name).upper() for name, value in dotenv_values(path).items() if str(value or "").strip()}
+            present |= {str(name).upper() for name, value in dotenv.dotenv_values(path).items()
+                        if str(value or "").strip()}
+    except (OSError, ValueError):
+        # An unreadable dotenv file is reported by settings loading, not here;
+        # the notice must never stop startup (UnicodeDecodeError is a ValueError).
+        pass
     return tuple(name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if name in present)
 
 

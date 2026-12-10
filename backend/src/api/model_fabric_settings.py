@@ -2328,29 +2328,6 @@ def _canary_fixture(profile: ProviderProfile, capability: str, *, vision_structu
         payload = structured_check_body(model=profile.model, structured=structured,
             max_tokens=64 if output_tokens is None else output_tokens)
         return {"json": payload, "digest_payload": payload, "output_tokens": payload["max_tokens"]}
-    if profile.transport_adapter == "vlm_analyze_file":
-        prompt = "Describe whether this fixed canary image is readable."
-        if capability == ModelCapability.STRUCTURED_OUTPUT.value:
-            prompt = (
-                "Return the structured Seraph screenshot-analysis object for this image, "
-                "including schema_version and summary fields."
-            )
-        form = {
-            "model": profile.model,
-            "prompt": prompt,
-        }
-        file_metadata = {
-            "filename": "canary.png",
-            "content_type": "image/png",
-            "sha256": hashlib.sha256(_ONE_PIXEL_PNG).hexdigest(),
-        }
-        return {
-            "form": form,
-            "digest_payload": {
-                "fields": form,
-                "file": file_metadata,
-            },
-        }
     if profile.transport_adapter == "openai_compatible_embeddings":
         payload = finalized_openai_compatible_embeddings_body(model_id=profile.model,
             inputs="Seraph fixed non-sensitive embedding canary.", options=profile.options)
@@ -2392,13 +2369,6 @@ def _static_profile_route_reasons(
         reasons.append("profile_disabled")
     if capability in {item.value for item in ModelCapability} and capability not in profile.capabilities:
         reasons.append(f"capability_not_declared:{capability}")
-    if profile.transport_adapter == "vlm_analyze_file" and capability not in {
-        ModelCapability.VISION.value,
-        ModelCapability.STRUCTURED_OUTPUT.value,
-        "health",
-        "latency_ms",
-    }:
-        reasons.append("adapter_capability_mismatch")
     if profile.transport_adapter == "openai_compatible_chat" and capability == ModelCapability.VISION.value:
         if ModelCapability.VISION.value not in profile.capabilities:
             reasons.append("adapter_capability_mismatch")
@@ -2817,46 +2787,35 @@ async def _execute_canary_transport(
     started = time.monotonic()
     embedding_dimension = None
     async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
-        if profile.transport_adapter == "vlm_analyze_file":
-            response = await client.post(
-                endpoint,
-                data=fixture["form"],
-                files={"file": ("canary.png", _ONE_PIXEL_PNG, "image/png")},
-                headers={key: value for key, value in headers.items() if key != "Content-Type"},
-            )
-            response.raise_for_status()
-            if not _validate_vlm_canary_response(response.json(), capability):
-                return CapabilityProbeObservation(False, error_code="canary_shape_invalid")
-        else:
-            payload = fixture["json"]
-            if capability == ModelCapability.STREAMING.value:
-                assert_current_inference_policy()
-                async with client.stream("POST", endpoint, headers=headers, json=payload) as response:
-                    response.raise_for_status()
-                    observed = False
-                    async with closing_body(response.aiter_lines()) as lines:
-                        async for line in lines:
-                            if line.strip().startswith("data:"):
-                                try:
-                                    capture_inference_usage(json.loads(line.strip()[5:].strip(), parse_float=Decimal))
-                                except (ValueError, TypeError):
-                                    pass
-                            if _streaming_canary_delta(line):
-                                observed = True
-                if not observed:
-                    return CapabilityProbeObservation(False, error_code="stream_empty")
-            else:
-                assert_current_inference_policy()
-                response = await client.post(endpoint, headers=headers, json=payload)
-                capture_response_usage(response)
+        payload = fixture["json"]
+        if capability == ModelCapability.STREAMING.value:
+            assert_current_inference_policy()
+            async with client.stream("POST", endpoint, headers=headers, json=payload) as response:
                 response.raise_for_status()
-                if profile.transport_adapter == "openai_compatible_embeddings":
-                    embedding_dimension = _embedding_canary_dimension(response.json())
-                    valid = embedding_dimension is not None
-                else:
-                    valid = _validate_chat_canary_response(response.json(), capability)
-                if not valid:
-                    return CapabilityProbeObservation(False, error_code="canary_shape_invalid")
+                observed = False
+                async with closing_body(response.aiter_lines()) as lines:
+                    async for line in lines:
+                        if line.strip().startswith("data:"):
+                            try:
+                                capture_inference_usage(json.loads(line.strip()[5:].strip(), parse_float=Decimal))
+                            except (ValueError, TypeError):
+                                pass
+                        if _streaming_canary_delta(line):
+                            observed = True
+            if not observed:
+                return CapabilityProbeObservation(False, error_code="stream_empty")
+        else:
+            assert_current_inference_policy()
+            response = await client.post(endpoint, headers=headers, json=payload)
+            capture_response_usage(response)
+            response.raise_for_status()
+            if profile.transport_adapter == "openai_compatible_embeddings":
+                embedding_dimension = _embedding_canary_dimension(response.json())
+                valid = embedding_dimension is not None
+            else:
+                valid = _validate_chat_canary_response(response.json(), capability)
+            if not valid:
+                return CapabilityProbeObservation(False, error_code="canary_shape_invalid")
     elapsed_ms = max(int((time.monotonic() - started) * 1000), 0)
     value = embedding_dimension if capability == ModelCapability.EMBEDDING.value else _proven_value(capability, elapsed_ms)
     if value is None:
@@ -2940,28 +2899,6 @@ def _streaming_canary_delta(line: str) -> bool:
     except (json.JSONDecodeError, KeyError, IndexError, TypeError):
         return False
     return isinstance(delta, dict) and isinstance(delta.get("content"), str) and bool(delta["content"])
-
-
-def _validate_vlm_canary_response(payload: object, capability: str = ModelCapability.VISION.value) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    if capability == ModelCapability.STRUCTURED_OUTPUT.value:
-        analysis = payload.get("analysis")
-        return bool(
-            isinstance(analysis, dict)
-            and isinstance(analysis.get("schema_version"), str)
-            and analysis["schema_version"].strip()
-            and isinstance(analysis.get("summary"), str)
-            and analysis["summary"].strip()
-        )
-    for key in ("analysis", "output", "content", "text"):
-        value = payload.get(key)
-        if isinstance(value, str) and bool(value.strip()):
-            return True
-    result = payload.get("result")
-    if isinstance(result, str):
-        return bool(result.strip())
-    return _validate_vlm_canary_response(result, capability) if isinstance(result, dict) else False
 
 
 def _proven_value(capability: str, elapsed_ms: int) -> int | str | None:

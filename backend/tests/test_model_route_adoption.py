@@ -466,7 +466,7 @@ async def test_screenshot_vlm_rejects_legacy_file_adapter_before_proof_or_transp
         api_base="https://openrouter.ai/api/v1",
         capabilities=("vision", "structured_output"),
         task_classes=("vision_analysis",),
-        transport_adapter="vlm_analyze_file",
+        transport_adapter="openai_compatible_embeddings",
         secret_env="OPENROUTER_API_KEY",
         context_window_tokens=8192,
         max_output_tokens=1024,

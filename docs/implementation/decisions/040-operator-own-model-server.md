@@ -41,8 +41,8 @@ still carries inert code from the earlier local-model phase (listed under
 and none of it meets the endpoint, consent and accounting rules below.
 
 The endpoint classifier (`classify_endpoint` in
-`backend/src/model_fabric/selector.py`) and the strict-local check in
-`llm_runtime.py` treat only loopback, `localhost`, link-local, RFC 1918 and
+`backend/src/model_fabric/selector.py`) and, before this decision, the
+strict-local check in `llm_runtime.py` treat only loopback, `localhost`, link-local, RFC 1918 and
 ULA addresses as local or trusted LAN. They class every hostname, and the Tailscale range `100.64.0.0/10`,
 as remote. A Tailscale MagicDNS name such as the operator's GPU host is
 therefore remote to both.
@@ -125,8 +125,9 @@ The operator enters one base URL, for example `http://gpu-host:18081/v1`.
   new address silently. A base URL with an IP literal is not resolved, so it
   has no address-change check: the address is the pin.
 - **Scope of the trust.** The global endpoint classification is not widened:
-  `classify_endpoint` and the strict-local check keep classing
-  `100.64.0.0/10` and host names as remote. Only this one operator-entered,
+  `classify_endpoint` keeps classing `100.64.0.0/10` and host names as
+  remote. (The strict-local check in `llm_runtime.py` went away with the
+  legacy local path; see "Retiring the old local path".) Only this one operator-entered,
   checked and pinned endpoint is trusted, and only for the `own_server`
   provider kind.
 
@@ -392,7 +393,17 @@ enforcement coverage record) are updated in the same change.
   `litellm.completion` primary and fallback, and the wrapper's primary and
   fallback `generate`) are deleted; the governed HTTP adapter is the only
   transport. The dispatch inventory test asserts that no `litellm.*` or
-  model-wrapper `generate` site remains.
+  model-wrapper `generate` site remains. The refusal does not depend on the
+  retired `openrouter_provider_only` flag, and the wrapper's inherited
+  `generate_stream` (a direct LiteLLM stream) refuses the same way.
+- The multipart `vlm_analyze_file` adapter and its capability canary are
+  removed; a profile naming it has no transport endpoint and is rejected as
+  an unsupported adapter. The `local_first` policy intent is removed.
+- The multi-target ordering in the wrapper (policy guardrails, health
+  reroute, live feedback, routing log) is kept: NEAR TEE and own-server
+  contexts return before it runs, and with OpenRouter retired every target it
+  orders is denied by the selector. It stays only for the retired OpenRouter
+  path's pinned regression tests and goes with that path.
 - The `local`/`ollama` provider kinds leave the selector's supported kinds and
   the credential map, so a leftover profile of that kind is excluded with
   `provider_family_excluded`, and a configured payload of that kind is not

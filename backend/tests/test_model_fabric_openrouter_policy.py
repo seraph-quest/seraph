@@ -36,6 +36,7 @@ from src.model_fabric.configuration import (
 )
 from src.model_fabric.proofs import build_model_route_proof
 from src.llm_runtime import effective_runtime_model_id
+from src.model_fabric.contracts import NoCompliantModelRouteError
 from src.security.trust_contract import (
     AuthorityGrant,
     ContentOrigin,
@@ -454,7 +455,7 @@ def test_openrouter_phase_rejects_unregistered_sync_route_before_litellm(monkeyp
 
     monkeypatch.setattr(settings, "openrouter_provider_only", True)
     with patch("litellm.completion") as transport:
-        with pytest.raises(PermissionError, match="registered canonical runtime path"):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
             completion_with_fallback_sync(
                 messages=[{"role": "user", "content": "should not dispatch"}],
                 temperature=0.0,
@@ -462,6 +463,7 @@ def test_openrouter_phase_rejects_unregistered_sync_route_before_litellm(monkeyp
                 runtime_path="unregistered_route",
             )
     transport.assert_not_called()
+    assert refused.value.reason_codes == ("no_governed_route",)
 
 
 def test_historical_provider_agnostic_configuration_can_be_read_but_cannot_be_activated():

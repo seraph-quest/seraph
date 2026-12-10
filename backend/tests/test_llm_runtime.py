@@ -2,6 +2,7 @@
 
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -1315,7 +1316,6 @@ def test_build_routing_decision_details_disambiguates_same_model_routes():
                         "policy_compliant": True,
                     },
                     "priority_components": {
-                        "local_preference_score": 0.0,
                         "policy_score": 0.0,
                         "capability_priority": (),
                         "capability_gap_count": 0,
@@ -1357,7 +1357,6 @@ def test_build_routing_decision_details_disambiguates_same_model_routes():
                         "policy_compliant": True,
                     },
                     "priority_components": {
-                        "local_preference_score": 1.0,
                         "policy_score": 0.0,
                         "capability_priority": (),
                         "capability_gap_count": 0,
@@ -1435,7 +1434,6 @@ def test_build_routing_decision_details_marks_legacy_order_when_planning_winner_
                         "policy_compliant": True,
                     },
                     "priority_components": {
-                        "local_preference_score": 0.0,
                         "policy_score": 1.0,
                         "capability_priority": (),
                         "capability_gap_count": 0,
@@ -1477,7 +1475,6 @@ def test_build_routing_decision_details_marks_legacy_order_when_planning_winner_
                         "policy_compliant": True,
                     },
                     "priority_components": {
-                        "local_preference_score": 0.0,
                         "policy_score": 3.0,
                         "capability_priority": (),
                         "capability_gap_count": 0,
@@ -1544,3 +1541,217 @@ def test_fallback_litellm_model_deduplicates_chain_targets():
         "openai/gpt-4o-mini",
         "openai/gpt-4.1-mini",
     ]
+
+
+# --- ADR-040: timeout and late-success coverage on the governed own-server seam ---
+#
+# The legacy LiteLLM transport is gone, so these drive the caller-side timeout
+# bookkeeping (request deadline, ``_mark_request_timed_out``, ``llm_timed_out``)
+# through a stand-in for ``_own_server_completion_sync``. The stand-in keeps the
+# real adapter's success gate: it logs ``llm_primary_success`` only when
+# ``_can_log_request`` still allows it, exactly as the adapter does.
+
+_OWN_SERVER_CONTEXT = SimpleNamespace(allowed_provider_kinds=("own_server",))
+
+
+def _own_server_success_after(release, returned, response):
+    import src.llm_runtime as runtime
+    from tests.support.sync import LIVENESS_SECONDS
+
+    def _adapter(**kwargs):
+        release.wait(LIVENESS_SECONDS)
+        returned.set()
+        if runtime._can_log_request(kwargs["request_id"]):
+            runtime._log_llm_runtime_event_sync(
+                event_type="llm_primary_success",
+                summary="Own-server completion succeeded",
+                details={"runtime_path": kwargs["runtime_path"], "provider": "own_server"},
+                request_id=kwargs["request_id"],
+            )
+        return response
+
+    return _adapter
+
+
+def _watch_completion_worker():
+    """A patch of the worker's entry point and the event set when the worker has finished."""
+    import threading
+
+    import src.llm_runtime as runtime
+
+    finished = threading.Event()
+    original = runtime.completion_with_fallback_sync
+
+    def watched(**kwargs):
+        try:
+            return original(**kwargs)
+        finally:
+            finished.set()
+    return patch.object(runtime, "completion_with_fallback_sync", side_effect=watched), finished
+
+
+@pytest.mark.asyncio
+# The worker thread writes its own audit rows while the caller's loop records
+# the timeout; a file database gives each writer its own pooled connection.
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_completion_timeout_does_not_log_late_own_server_success(async_db):
+    import asyncio
+    import threading
+
+    from src.audit.repository import audit_repository
+    from src.llm_runtime import completion_with_fallback
+    from tests.support.sync import LIVENESS_SECONDS
+
+    release, returned = threading.Event(), threading.Event()
+    watched_worker, worker_finished = _watch_completion_worker()
+    with (
+        patch("src.llm_runtime._own_server_completion_sync",
+              side_effect=_own_server_success_after(release, returned, MagicMock())),
+        watched_worker,
+    ):
+        with pytest.raises(asyncio.TimeoutError):
+            await completion_with_fallback(
+                messages=[{"role": "user", "content": "hello"}],
+                temperature=0.3,
+                max_tokens=256,
+                timeout=0.5,  # the server answers only after it; the worker must start within it
+                request_context=_OWN_SERVER_CONTEXT,
+            )
+        release.set()
+        assert await asyncio.to_thread(worker_finished.wait, LIVENESS_SECONDS)
+        assert returned.is_set()  # the server's success did arrive, late
+
+    events = await audit_repository.list_events(limit=10)
+    assert [e for e in events if e["event_type"] == "llm_primary_success"] == []
+    timeout_events = [e for e in events if e["event_type"] == "llm_timed_out"]
+    assert timeout_events
+    assert timeout_events[0]["details"]["runtime_path"] == "completion"
+    assert timeout_events[0]["details"]["timeout_seconds"] == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_completion_timeout_ignores_late_own_server_success_when_the_loop_stalls(async_db):
+    """A server returning after the caller's deadline is late even if the
+    caller's loop has not yet marked the timeout (a stalled loop)."""
+    import asyncio
+    import threading
+
+    import src.llm_runtime as runtime
+    from src.audit.repository import audit_repository
+    from tests.support.sync import LIVENESS_SECONDS
+
+    release, returned = threading.Event(), threading.Event()
+    watched_worker, worker_finished = _watch_completion_worker()
+    original_mark = runtime._mark_request_timed_out
+
+    def _stalled_mark(request_id):
+        release.set()  # the loop is blocked here past the server's late return
+        assert worker_finished.wait(LIVENESS_SECONDS)
+        original_mark(request_id)
+
+    with (
+        patch("src.llm_runtime._own_server_completion_sync",
+              side_effect=_own_server_success_after(release, returned, MagicMock())),
+        watched_worker,
+        patch.object(runtime, "_mark_request_timed_out", side_effect=_stalled_mark),
+    ):
+        with pytest.raises(asyncio.TimeoutError):
+            await runtime.completion_with_fallback(
+                messages=[{"role": "user", "content": "hello"}],
+                temperature=0.3,
+                max_tokens=256,
+                timeout=0.5,
+                request_context=_OWN_SERVER_CONTEXT,
+            )
+        assert await asyncio.to_thread(worker_finished.wait, LIVENESS_SECONDS)
+        assert returned.is_set()
+
+    events = await audit_repository.list_events(limit=10)
+    assert [e for e in events if e["event_type"] == "llm_primary_success"] == []
+    assert [e for e in events if e["event_type"] == "llm_timed_out"]
+
+
+def test_agent_generate_skips_late_own_server_success_after_timeout(async_db):
+    import asyncio
+    import threading
+
+    from src.audit.repository import audit_repository
+    from src.llm_runtime import (
+        _finish_request,
+        _mark_request_timed_out,
+        _register_request,
+        reset_current_llm_request_id,
+        set_current_llm_request_id,
+    )
+
+    release, returned = threading.Event(), threading.Event()
+    release.set()
+    response = MagicMock()
+    request_id = "agent-timeout-1"
+    _register_request(request_id)
+    token = set_current_llm_request_id(request_id)
+    try:
+        _mark_request_timed_out(request_id)
+        with (
+            patch("src.llm_runtime._own_server_runtime_controls", return_value=None),
+            patch("src.llm_runtime._own_server_completion_sync",
+                  side_effect=_own_server_success_after(release, returned, response)) as adapter,
+        ):
+            model = FallbackLiteLLMModel(
+                model_id="openai/model-v1",
+                api_key="",
+                api_base="http://127.0.0.1:8000/v1",
+                temperature=0.3,
+                max_tokens=256,
+                runtime_path="chat_agent",
+            )
+            result = model.generate([{"role": "user", "content": "hello"}],
+                request_context=_OWN_SERVER_CONTEXT)
+    finally:
+        reset_current_llm_request_id(token)
+        _finish_request(request_id)
+
+    assert result is response
+    assert returned.is_set()
+    assert adapter.call_args.kwargs["agent"] is True
+
+    async def _fetch():
+        events = await audit_repository.list_events(limit=10)
+        return [e for e in events if e["event_type"] == "llm_primary_success"]
+
+    assert asyncio.run(_fetch()) == []
+
+
+def test_safe_error_redacts_fallback_key():
+    from src.llm_runtime import _safe_error
+
+    with patch.object(settings, "fallback_llm_api_key", "fallback-secret-key"):
+        error = _safe_error("failed with fallback-secret-key then fallback-secret-key")
+
+    assert "fallback-secret-key" not in error
+    assert error.count("[redacted]") == 2
+
+
+@pytest.mark.parametrize("kind", ["own_server", "near_tee"])
+def test_governed_slot_contexts_never_consult_legacy_target_ordering(kind):
+    """ADR-040 decision record: the multi-target ordering (guardrails, reroute,
+    health, live feedback, routing log) never runs for a NEAR TEE or own-server
+    context; those adapters return before any target is built or ordered."""
+    adapter = "_own_server_completion_sync" if kind == "own_server" else "_near_tee_completion_sync"
+    response = MagicMock()
+    with (
+        patch(f"src.llm_runtime.{adapter}", return_value=response) as governed,
+        patch("src.llm_runtime._ordered_candidate_targets", side_effect=AssertionError("ordered")),
+        patch("src.llm_runtime._fallback_targets", side_effect=AssertionError("fallback")),
+        patch("src.llm_runtime._governed_preflight_target", side_effect=AssertionError("preflight")),
+    ):
+        result = completion_with_fallback_sync(
+            messages=[{"role": "user", "content": "hello"}],
+            temperature=0.2,
+            max_tokens=64,
+            request_context=SimpleNamespace(allowed_provider_kinds=(kind,)),
+        )
+
+    assert result is response
+    governed.assert_called_once()

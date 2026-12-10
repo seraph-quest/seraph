@@ -172,15 +172,19 @@ def test_endpoint_classification_is_literal_and_rejects_credential_or_query_leak
 
 def test_candidate_binds_exact_adapter_transport_endpoint():
     litellm = candidate_from_profile(_profile())
-    vlm = candidate_from_profile(
+    embeddings = candidate_from_profile(
         _profile(
             api_base="http://192.168.1.26:8001/v1",
-            transport_adapter="vlm_analyze_file",
+            capabilities=("embedding",),
+            transport_adapter="openai_compatible_embeddings",
         )
     )
 
     assert litellm.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
-    assert vlm.endpoint == "http://192.168.1.26:8001/v1/analyze-file"
+    assert embeddings.endpoint == "http://192.168.1.26:8001/v1/embeddings"
+    # ADR-040: the multipart VLM file adapter is retired; it has no endpoint.
+    with pytest.raises(ValueError, match="unsupported model-fabric transport adapter"):
+        candidate_from_profile(_profile(transport_adapter="vlm_analyze_file"))
 
 
 def test_selector_requires_fresh_exact_proof_and_profile_metadata():
@@ -534,10 +538,10 @@ async def test_streaming_preflight_binds_exact_candidate_transport_body(monkeypa
         }
     )
 @pytest.mark.asyncio
-async def test_streaming_executor_rejects_vlm_adapter_with_zero_transport():
+async def test_streaming_executor_rejects_non_chat_adapter_with_zero_transport():
     profile = _profile(
         capabilities=("text", "streaming"),
-        transport_adapter="vlm_analyze_file",
+        transport_adapter="openai_compatible_embeddings",
     )
     context = _context(fallback_allowed=False)
 

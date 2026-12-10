@@ -2462,8 +2462,8 @@ def _eval_provider_fallback_chain() -> dict[str, Any]:
                 temperature=0.2,
                 max_tokens=128,
             )
-        except PermissionError as exc:
-            blocked_reason = str(exc)
+        except NoCompliantModelRouteError as exc:
+            blocked_reason = ",".join(exc.reason_codes) or str(exc)
         else:
             raise AssertionError("unregistered fallback chain was not blocked")
 
@@ -2493,8 +2493,8 @@ def _eval_provider_health_reroute() -> dict[str, Any]:
                 temperature=0.2,
                 max_tokens=128,
             )
-        except PermissionError as exc:
-            blocked_reason = str(exc)
+        except NoCompliantModelRouteError as exc:
+            blocked_reason = ",".join(exc.reason_codes) or str(exc)
         else:
             raise AssertionError("unregistered health reroute was not blocked")
 
@@ -5117,7 +5117,7 @@ async def _eval_provider_policy_capabilities() -> dict[str, Any]:
             "openai/gpt-4o-mini=fast|cheap"
         ),
         "runtime_policy_intents": (
-            "chat_agent=local_first|reasoning|tool_use;"
+            "chat_agent=reasoning|tool_use;"
             "session_title_generation=fast|cheap"
         ),
     }

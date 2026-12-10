@@ -887,37 +887,6 @@ def test_streaming_canary_rejects_keepalives_and_requires_content_delta():
     assert _streaming_canary_delta('data: {"choices":[{"delta":{"content":"OK"}}]}') is True
 
 
-def test_vlm_canary_rejects_health_only_shape_and_requires_analysis_content():
-    from src.api.model_fabric_settings import _validate_vlm_canary_response
-
-    assert _validate_vlm_canary_response({"status": "healthy"}) is False
-    assert _validate_vlm_canary_response({"error": "backend unavailable"}) is False
-    assert _validate_vlm_canary_response(
-        {"result": {"text": "visible pixel"}}, "structured_output"
-    ) is False
-    assert _validate_vlm_canary_response(
-        {"analysis": "generic nonempty text"}, "structured_output"
-    ) is False
-    assert _validate_vlm_canary_response(
-        {
-            "analysis": {
-                "schema_version": "seraph.screenshot_analysis.v1",
-                "summary": "Visible pixel",
-            }
-        },
-        "structured_output",
-    ) is True
-    assert _validate_vlm_canary_response(
-        {
-            "analysis": {
-                "schema_version": "seraph.screenshot_analysis.v1",
-                "summary": "   ",
-            }
-        },
-        "structured_output",
-    ) is False
-
-
 def test_legacy_advisory_profile_tags_remain_excluded_without_fake_proof_requirements():
     from src.api.model_fabric_settings import _operator_profile_statuses
 

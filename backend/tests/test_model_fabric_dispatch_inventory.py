@@ -359,7 +359,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5211,
+        5195,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
@@ -444,16 +444,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2821,
-        "_execute_canary_transport",
-        "client.post",
-        "capability_probe",
-        "Manual capability canary sends a bounded fixed fixture through run_capability_probe, which owns remote-inference admission.",
-        "Retain as a leaf transport; all generating probe callers must use run_capability_probe or another shared admission adapter.",
-    ),
-    _review(
-        "api/model_fabric_settings.py",
-        2834,
+        2793,
         "_execute_canary_transport",
         "client.stream",
         "capability_probe",
@@ -462,7 +453,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2850,
+        2809,
         "_execute_canary_transport",
         "client.post",
         "capability_probe",

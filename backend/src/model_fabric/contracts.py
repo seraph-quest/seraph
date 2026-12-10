@@ -26,7 +26,6 @@ SUPPORTED_TRANSPORT_ADAPTERS = frozenset(
     {
         "openai_compatible_chat",
         "openai_compatible_embeddings",
-        "vlm_analyze_file",
     }
 )
 SUPPORTED_SECRET_REFS = frozenset(
@@ -414,9 +413,7 @@ def transport_endpoint(profile: ProviderProfile) -> str:
         raise ValueError("model api_base must be an absolute HTTP(S) URL")
     base_path = parsed.path.rstrip("/")
     expected = (
-        "/analyze-file"
-        if profile.transport_adapter == "vlm_analyze_file"
-        else "/embeddings"
+        "/embeddings"
         if profile.transport_adapter == "openai_compatible_embeddings"
         else "/chat/completions"
     )

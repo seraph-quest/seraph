@@ -134,6 +134,8 @@ def test_retired_local_model_env_is_listed_by_name_and_never_fails(tmp_path):
     assert report["inference"]["ignored_retired_env"] == list(RETIRED_LOCAL_MODEL_ENV_NAMES)
     assert report["core"]["status"] == clean["core"]["status"]
     assert "secret-value-never-shown" not in json.dumps(report)
+    lower = build_preflight_report({**_production_env(tmp_path), "seraph_vlm_mode": "gpu-server"})
+    assert lower["inference"]["ignored_retired_env"] == ["SERAPH_VLM_MODE"]
 
 
 @pytest.mark.parametrize(("change", "reason"), [

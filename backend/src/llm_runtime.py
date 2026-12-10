@@ -2111,8 +2111,7 @@ def _order_targets_by_policy(
     ):
         return [target for _, target in annotated_targets]
 
-    desired_capabilities = [intent for intent in intents if intent != "local_first"]
-    prefer_local = "local_first" in intents
+    desired_capabilities = list(intents)
 
     def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, float, tuple[int, ...], float, float, int]:
         index, target = item
@@ -2126,7 +2125,6 @@ def _order_targets_by_policy(
             target=target,
             policy_intents=intents,
             score_weights=score_weights,
-            prefer_local=prefer_local,
             desired_capabilities=desired_capabilities,
             any_compliant=any_compliant,
             healthy=healthy,
@@ -2136,7 +2134,7 @@ def _order_targets_by_policy(
         return (
             int(priority["compliance_penalty"] > 0.0),
             int(priority["guardrail_penalty"]),
-            -float(priority["local_preference_score"] + priority["policy_score"]),
+            -float(priority["policy_score"]),
             tuple(int(value) for value in priority["capability_priority"]),
             float(priority["live_feedback_penalty"]),
             -float(priority["budget_preference_score"]),
@@ -2160,7 +2158,7 @@ def _matched_policy_intents(
     matched.extend(
         intent
         for intent in policy_intents
-        if intent != "local_first" and intent in capabilities
+        if intent in capabilities
     )
     return matched
 
@@ -2209,15 +2207,12 @@ def _candidate_priority_components(
     target: dict[str, Any],
     policy_intents: list[str],
     score_weights: dict[str, float],
-    prefer_local: bool,
     desired_capabilities: list[str],
     any_compliant: bool,
     healthy: bool,
     live_feedback: dict[str, Any],
 ) -> dict[str, Any]:
     assessment = target["policy_assessment"]
-    # ADR-040: no profile is local any more, so "local_first" never scores.
-    local_preference_score = 0.0
     capability_priority = _capability_priority(
         model_id=str(target["model_id"]),
         profile=target.get("profile"),
@@ -2247,7 +2242,7 @@ def _candidate_priority_components(
         if not assessment["within_budget_guardrail"]:
             guardrail_penalty += 1.0
         compliance_penalty = 100.0
-    preference_score = local_preference_score + policy_score + budget_preference_score
+    preference_score = policy_score + budget_preference_score
     planning_score = (
         preference_score
         - capability_gap_penalty
@@ -2257,7 +2252,6 @@ def _candidate_priority_components(
         - compliance_penalty
     )
     return {
-        "local_preference_score": local_preference_score,
         "policy_score": policy_score,
         "capability_priority": capability_priority,
         "capability_gap_count": capability_gap_count,
@@ -2423,8 +2417,7 @@ def _build_routing_decision_details(
         policy_intents=policy_intents,
         max_budget_class=max_budget_class,
     )
-    prefer_local = "local_first" in policy_intents
-    desired_capabilities = [intent for intent in policy_intents if intent != "local_first"]
+    desired_capabilities = list(policy_intents)
     primary_unhealthy = not _is_target_healthy(
         model_id=primary_model,
         api_base=primary_api_base,
@@ -2478,8 +2471,7 @@ def _build_routing_decision_details(
                 target=target,
                 policy_intents=policy_intents,
                 score_weights=policy_scores,
-                prefer_local=prefer_local,
-                desired_capabilities=desired_capabilities,
+                    desired_capabilities=desired_capabilities,
                 any_compliant=compliant_targets_present,
                 healthy=healthy,
                 live_feedback=live_feedback,
@@ -2520,7 +2512,6 @@ def _build_routing_decision_details(
                 "budget_steering_mode": budget_steering_mode,
                 "budget_headroom": budget_headroom,
                 "budget_preference_score": priority["budget_preference_score"],
-                "local_preference_score": priority["local_preference_score"],
                 "preference_score": priority["preference_score"],
                 "capability_gap_count": priority["capability_gap_count"],
                 "capability_gap_penalty": priority["capability_gap_penalty"],
@@ -3941,6 +3932,17 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         return (float(settings.model_temperature if temperature is None else temperature),
             min(reserved, int(near_controls["output_limit"])))
 
+    def generate_stream(self, *args, **kwargs):
+        """Refuse before contact: there is no governed streaming agent turn.
+
+        The inherited smolagents ``generate_stream`` calls LiteLLM directly,
+        which is an ungoverned transport (ADR-040). Streaming chat runs
+        through ``stream_completion_with_fallback`` instead.
+        """
+        from src.model_fabric.retirement import NO_GOVERNED_ROUTE_REASON
+
+        raise NoCompliantModelRouteError((NO_GOVERNED_ROUTE_REASON,))
+
     def generate(
         self,
         messages,
@@ -4024,13 +4026,9 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                     extra_capabilities=tuple(extra_capabilities),
                 )
             else:
-                # An unregistered route has no caller-owned authority
-                # envelope and must not fall through to raw LiteLLM transport
-                # during the OpenRouter-only phase.
-                if bool(getattr(settings, "openrouter_provider_only", True)):
-                    raise PermissionError(
-                        "active OpenRouter-only inference requires a registered canonical runtime path"
-                    )
+                # ADR-040: an unregistered route has no governed context, so
+                # it has no route; it is refused before any contact.
+                _refuse_ungoverned_request(None)
         request_id = _current_llm_request_id()
         if _own_server_context(request_context):
             # ADR-040: the chat agent's tool turns on the operator's own
@@ -4073,9 +4071,6 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         # #1184: consented code egress goes only to its exact NEAR TEE
         # request; no other provider target may carry it.
         _refuse_bound_near_tee_egress()
-        # ADR-040: without a governed context there is no route; nothing is
-        # handed to an ungoverned transport.
-        _refuse_ungoverned_request(request_context)
         primary_target = {
             "model_id": primary_model,
             "api_base": self.api_base,
@@ -4211,15 +4206,11 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 from src.workflows.repo_repair_source import verify_repository_iteration_transport_body
                 verify_repository_iteration_transport_body(transport_body, target=target,
                     runtime_path=runtime_path)
-                governed_context = request_context
-                if request_context is not None:
-                    from src.model_fabric import bind_final_inference_payload
+                from src.model_fabric import bind_final_inference_payload
 
-                    governed_context = bind_final_inference_payload(request_context, transport_body)
+                governed_context = bind_final_inference_payload(request_context, transport_body)
                 route_decision, proof_hashes = _governed_preflight_target(target, governed_context)
-                if request_context is not None and (
-                    route_decision is None or not route_decision.allowed
-                ):
+                if route_decision is None or not route_decision.allowed:
                     if is_primary:
                         primary_preflight_rejected = True
                     denied_decision = route_decision
@@ -4461,7 +4452,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                         exc_info=True,
                     )
 
-        if request_context is not None and not governed_attempted:
+        if not governed_attempted:
             _persist_denied_route_sync(
                 request_context,
                 denied_decision,
@@ -4597,10 +4588,9 @@ def completion_with_fallback_sync(
                 job_id=principal.job_id,
             )
         else:
-            if bool(getattr(settings, "openrouter_provider_only", True)):
-                raise PermissionError(
-                    "active OpenRouter-only inference requires a registered canonical runtime path"
-                )
+            # ADR-040: an unregistered route has no governed context, so it
+            # has no route; it is refused before any contact.
+            _refuse_ungoverned_request(None)
 
     if _own_server_context(request_context):
         try:
@@ -4634,8 +4624,6 @@ def completion_with_fallback_sync(
         # #1184/#1195: consented code egress goes only to its exact NEAR TEE
         # request; no legacy or fallback target may carry it.
         _refuse_bound_near_tee_egress()
-        # ADR-040: no governed context, no route (no ungoverned transport).
-        _refuse_ungoverned_request(request_context)
         primary_kwargs = build_completion_kwargs(
             messages=messages,
             temperature=effective_temperature,
@@ -4760,15 +4748,11 @@ def completion_with_fallback_sync(
                     temperature=effective_temperature,
                     max_tokens=effective_max_tokens,
                 )
-                governed_context = request_context
-                if request_context is not None:
-                    from src.model_fabric import bind_final_inference_payload
+                from src.model_fabric import bind_final_inference_payload
 
-                    governed_context = bind_final_inference_payload(request_context, transport_body)
+                governed_context = bind_final_inference_payload(request_context, transport_body)
                 route_decision, proof_hashes = _governed_preflight_target(target, governed_context)
-                if request_context is not None and (
-                    route_decision is None or not route_decision.allowed
-                ):
+                if route_decision is None or not route_decision.allowed:
                     if is_primary:
                         primary_preflight_rejected = True
                     denied_decision = route_decision
@@ -4996,7 +4980,7 @@ def completion_with_fallback_sync(
                         exc_info=True,
                     )
 
-        if request_context is not None and not governed_attempted:
+        if not governed_attempted:
             _persist_denied_route_sync(
                 request_context,
                 denied_decision,

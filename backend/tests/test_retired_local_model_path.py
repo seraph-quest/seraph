@@ -145,6 +145,57 @@ def test_agent_generate_without_governed_context_is_refused_before_contact(non_c
     legacy_transport.assert_not_called()
 
 
+@pytest.mark.parametrize("provider_only", [True, False])
+def test_refusal_does_not_depend_on_the_retired_openrouter_only_flag(monkeypatch, non_canonical_route,
+                                                                     provider_only):
+    from config.settings import settings
+    from src.llm_runtime import NoCompliantModelRouteError, completion_with_fallback_sync
+
+    monkeypatch.setattr(settings, "openrouter_provider_only", provider_only)
+    with patch("litellm.completion") as legacy_transport:
+        with pytest.raises(NoCompliantModelRouteError) as refused:
+            completion_with_fallback_sync(
+                messages=[{"role": "user", "content": "hello"}],
+                temperature=0.2,
+                max_tokens=64,
+                runtime_path="unregistered_route",
+            )
+    assert refused.value.reason_codes == (NO_GOVERNED_ROUTE_REASON,)
+    legacy_transport.assert_not_called()
+
+
+def test_agent_generate_stream_is_refused_before_contact():
+    from src.llm_runtime import FallbackLiteLLMModel, NoCompliantModelRouteError
+
+    model = FallbackLiteLLMModel(
+        model_id="openai/model-v1",
+        api_key="",
+        api_base="http://127.0.0.1:8000/v1",
+        runtime_profile="default",
+        runtime_path="chat_agent",
+    )
+    with (
+        patch("httpx.Client") as client,
+        patch("litellm.completion") as legacy_transport,
+    ):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
+            model.generate_stream([{"role": "user", "content": "hello"}])
+
+    assert refused.value.reason_codes == (NO_GOVERNED_ROUTE_REASON,)
+    client.assert_not_called()
+    legacy_transport.assert_not_called()
+
+
+def test_unreadable_dotenv_never_breaks_the_notice(tmp_path):
+    env_file = tmp_path / "settings.env"
+    env_file.write_text("LOCAL_MODEL=x\n", encoding="utf-8")
+    environ = {**_no_dotenv(), "SERAPH_VLM_MODE": SENTINEL}
+    with patch("dotenv.dotenv_values", side_effect=OSError("unreadable")):
+        assert retired_local_model_env_names(environ, env_file) == ("SERAPH_VLM_MODE",)
+    with patch("dotenv.dotenv_values", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+        assert log_retired_local_model_env(environ, env_file) == ("SERAPH_VLM_MODE",)
+
+
 @pytest.mark.parametrize(
     ("provider_kind", "api_base", "reason"),
     [

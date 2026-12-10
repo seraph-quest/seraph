@@ -755,8 +755,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.getByText("Stored captures")).toBeInTheDocument();
     expect(screen.getByText("242 MiB of 10240 MiB cap · kept 90 days")).toBeInTheDocument();
     expect(screen.getByText("openrouter · openrouter/google/gemini-2.5-flash")).toBeInTheDocument();
-    // ADR-040: the env-driven local runtime card is gone.
-    expect(screen.queryByText("Local Gemma runtime")).not.toBeInTheDocument();
     expect(screen.getByText("12 / 15 · remaining 3")).toBeInTheDocument();
     expect(screen.getByText("9 analyzed · 3 queued")).toBeInTheDocument();
     expect(screen.getByText("12 observations · 2 backlog · 1 failed · 0 blocked")).toBeInTheDocument();
@@ -773,6 +771,8 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.getAllByText("/api/observer/screen-artifacts (localhost only)")).toHaveLength(1);
     expect(screen.queryByText("SERAPH_PRESERVE_SCREEN_CAPTURES")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getAllByText("ready")).toHaveLength(2));
+    // ADR-040: the env-driven local runtime card is gone (checked once the panel has loaded).
+    expect(screen.queryByText("Local Gemma runtime")).not.toBeInTheDocument();
     expect(screen.getByText("End-of-day reports")).toBeInTheDocument();
     expect(screen.getByText("llm")).toBeInTheDocument();
     expect(screen.getByText("Email delivery")).toBeInTheDocument();

@@ -105,9 +105,11 @@ def test_the_guard_fails_a_test_that_swallows_a_refusal_and_restores_the_resolve
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:randomly", "-q", "-rA",
                                            "-p", "tests.support.dns_guard")
     result.assert_outcomes(passed=3, errors=1)
+    # In output order: the teardown error's message, then the summary line.
+    # ``[[]`` is a literal ``[`` in fnmatch.
     result.stdout.fnmatch_lines([
+        "E   *real resolver: [[]('getaddrinfo', 'example.com')]*",
         "ERROR*test_swallows_a_refused_lookup*",
-        "*real resolver: [[]('getaddrinfo', 'example.com')]*",  # [[] is a literal [ in fnmatch
     ])
     assert result.ret == pytest.ExitCode.TESTS_FAILED
     assert "left a resolver patched" not in result.stdout.str() + result.stderr.str()

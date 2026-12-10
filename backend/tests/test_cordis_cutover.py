@@ -195,8 +195,9 @@ async def test_operator_api_requires_auth_confirmation_and_a_manifest_domain(acc
             no_origin = await client.post(path, json=body, headers={"origin": ""})
             assert no_origin.status_code == 403
             assert (await client.post(path, json={**body, "confirm_domain": "yes"})).status_code == 422
-            unknown = await client.post("/api/runtime/composition/domains/seraph.memory.v1/owner",
-                                        json={**body, "confirm_domain": "seraph.memory.v1"})
+            # #1211: every real domain is in the manifest or pinned; a name that is neither is unknown.
+            unknown = await client.post("/api/runtime/composition/domains/seraph.not-a-domain.v1/owner",
+                                        json={**body, "confirm_domain": "seraph.not-a-domain.v1"})
             assert unknown.status_code == 404
             stale = await client.post(path, json={**body, "expected_epoch": 7})
             assert stale.status_code == 409 and stale.json()["detail"]["code"] == "composition_owner_changed"
@@ -278,8 +279,9 @@ async def test_production_transitions_require_the_runtime_owner_lease(accounting
 
 async def test_transitions_enforce_prerequisites_and_dependents(accounting_db, real_auth, monkeypatch):  # noqa: F811
     from src.runtime_plugins import cutover
-    monkeypatch.setattr(cutover, "_MANIFEST", list(cutover._MANIFEST))
     dependent = "seraph.conversation.v1"
+    # #1211 registers it with no prerequisite; this test registers it again with one.
+    monkeypatch.setattr(cutover, "_MANIFEST", [entry for entry in cutover._MANIFEST if entry.domain != dependent])
     cutover.register_cutover_domain(dependent, prerequisites=(AGENT_LOOP_DOMAIN,))
     jobs = DurableJobRepository()
     async with research_host(jobs) as host:

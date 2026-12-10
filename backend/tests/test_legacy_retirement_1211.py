@@ -302,11 +302,14 @@ async def test_after_the_retirement_legacy_is_no_target_and_each_legacy_loop_is_
     # The writer checks the marker again itself, whatever the early read said.
     async def stale() -> bool:
         return False
-    monkeypatch.setattr(cutover, "legacy_retired", stale)
-    with pytest.raises(CompositionBindingError) as refused:
-        await transition_domain("seraph.browser.v1", "legacy", host=CordisHost(), actor="operator:test")
+    real = cutover.legacy_retired
+    cutover.legacy_retired = stale
+    try:
+        with pytest.raises(CompositionBindingError) as refused:
+            await transition_domain("seraph.browser.v1", "legacy", host=CordisHost(), actor="operator:test")
+    finally:
+        cutover.legacy_retired = real
     assert refused.value.reason_code == LEGACY_RETIRED_REASON
-    monkeypatch.undo()
     # A loop owner row that is somehow legacy after the retirement (e.g. edited by hand) runs no in-process loop.
     async with get_session() as db:
         for domain in LOOP_DOMAINS:

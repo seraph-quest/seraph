@@ -1046,6 +1046,9 @@ class ProviderWorker:
                 handle["outcome"] = "failed"
                 handle["reason_code"] = ("state_maintenance_backup_failed" if isinstance(error, WorkspaceLifecycleError)
                                          else "state_maintenance_backup_unavailable")
+                # The typed reason is all callers see; the cause stays in the log (#1211).
+                logger.warning("State maintenance backup %s: %s", handle["reason_code"], type(error).__name__,
+                               exc_info=error)
         if cancelled:
             raise asyncio.CancelledError
         if handle["reason_code"] is not None:

@@ -9,7 +9,7 @@ from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import should_use_direct_local_chat
 from src.agent.session import session_manager
 from src.approval.exceptions import ApprovalRequired
-from src.api.chat import _bind_chat_principal
+from src.api.chat import ChatAuthorityError, _bind_chat_principal
 from src.audit.repository import audit_repository
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.vault.repository import vault_repository
@@ -609,8 +609,11 @@ class TestChatAPI:
 
     async def test_chat_principal_missing_or_forged_fails_closed(self):
         with patch("src.api.chat.get_current_trust_principal", return_value=None):
-            with pytest.raises(Exception, match="authenticated operator"):
+            with pytest.raises(ChatAuthorityError, match="Sign in to Seraph before you chat.") as missing:
                 _bind_chat_principal("session-from-server")
+        assert missing.value.message == "Sign in to Seraph before you chat."
+        assert missing.value.status_code == 401
+        assert missing.value.code == "chat_authentication_required"
 
         forged = TrustPrincipal(
             principal_id="operator:forged",

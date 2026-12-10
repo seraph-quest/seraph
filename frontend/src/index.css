@@ -1543,8 +1543,16 @@ body {
   width: min(560px, calc(100vw - 48px));
 }
 
+/* #1280: Settings keeps one height on every tab, so switching tabs doesn't
+   resize the window. The body scrolls inside. On a short screen it fits the
+   viewport instead (the shell pads 24px on each side). */
 .cockpit-modal-card--settings {
   width: min(1240px, calc(100vw - 40px));
+  height: min(820px, calc(100dvh - 48px));
+}
+
+.cockpit-modal-card--settings > .cockpit-modal-body {
+  flex: 1 1 auto;
 }
 
 .cockpit-modal-card--goals {
@@ -1609,6 +1617,21 @@ body {
   background: var(--cockpit-modal-card-bg);
   /* The card gradient is slightly translucent; a solid base hides content scrolling beneath. */
   background-color: var(--cockpit-bg);
+}
+
+/* #1280: on a narrow screen the six tabs stay one row that scrolls sideways,
+   instead of wrapping to three rows of the sticky bar. flex-shrink: 0 keeps
+   the scrolling bar from being squashed by the body's flex column. */
+@media (max-width: 639.98px) {
+  .cockpit-settings-tabbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
+  .cockpit-settings-tabbar > button {
+    flex-shrink: 0;
+  }
 }
 
 .cockpit-settings-scope [data-settings-anchor],

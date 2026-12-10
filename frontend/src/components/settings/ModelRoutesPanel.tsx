@@ -143,8 +143,6 @@ export function ModelRoutesPanel({ settings, modelFabric, modelFabricRuntime, mo
                 }
               />
             </div>
-              </div>
-            )}
     </div>
   );
 }

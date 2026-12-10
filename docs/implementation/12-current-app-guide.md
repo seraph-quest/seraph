@@ -7676,7 +7676,8 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
 
 ### Permissions in Connections
 
-**Partial.** The Connections section's **Permissions** panel lists the current login's grants from
+**Partial.** The Connections section's **Permissions** panel (folded under
+[What's connected](#connections-whats-connected-1368) since #1368) lists the current login's grants from
 `GET /api/extensions/effective-grants`, each with its revoke control. Every
 grant's `limits` is a flat map: a value is null, text, a boolean or a finite
 number. The cockpit checks the whole inventory against that rule and shows
@@ -8031,7 +8032,8 @@ states, and a stylesheet test checks its colours; it was not checked in a live
 managed cockpit. Goals' priority list has moved onto it. In Goals, the
 priority editor (`GoalForm`), the goal loop panel, the programme panel
 (`GoalProgrammePanel`) and the section header's **New goal** button have not
-moved yet, nor have Inbox, Work, Library, Connections and Reports.
+moved yet, nor have Inbox, Work, Library and Reports. Connections' **What's
+connected** list is drawn by the kit; the panels folded under it have not moved.
 
 | Piece | What it draws |
 | --- | --- |
@@ -8093,6 +8095,57 @@ moved yet, nor have Inbox, Work, Library, Connections and Reports.
 - **Removed.** The unused `PixelBorder` component and its `.pixel-border`
   style.
 
+### Connections: what's connected (#1368)
+
+The cockpit's **Connections** section opens on **What's connected**: one row
+per account or connection that Seraph's existing status endpoints report. Each
+row has the account's name (a calendar or Gmail label, a login, a repository)
+and its service, a status pill (**Connected**, **Needs attention**, **Not
+connected** or **Couldn't check**), one plain line, and one action, **Open in
+Settings**, which opens that account's card in Settings → Accounts. Nothing on
+this page changes an account. This is **Partial**: component tests cover the
+list and its readers; it was not checked in a live managed cockpit.
+
+| Source | Endpoint | Rows |
+| --- | --- | --- |
+| Telegram | `GET /api/telegram/status` | One; "Not paired." when there is no pairing |
+| Calendar | `GET /api/calendar/connections` | One per saved calendar that isn't disconnected, else one "Not connected." |
+| Gmail | `GET /api/capabilities/mail/connections` | One per saved Gmail account that isn't disconnected, else one "Not connected." |
+| GitHub | `GET /api/capabilities/github/connection` | One, named by its repository; "Not set up." when nothing is chosen or allowed |
+| Forgejo | `GET /api/capabilities/forgejo/connection` | One, named by its login; "Not set up." when off or disconnected |
+| Moltbook | `GET /api/capabilities/moltbook/connection` | One, named by its account; "Not set up." when off |
+| Connectors | `GET /api/connectors` | One per SDK connector listed; none when none is listed |
+| Desktop app | the `daemon` block of `GET /api/observer/continuity`, which Connections already reads | One |
+
+- **Same words as Settings.** The status lines come from
+  `frontend/src/lib/accountStatus.ts`, which the Accounts cards use too, and
+  from the connector card's own `cardView`; the list keeps no account list of
+  its own. The readers are in `frontend/src/lib/connectionsOverview.ts`; each
+  checks its payload as the card does (Calendar and Gmail with the cards'
+  own validators), and a payload it can't read counts as a failed check.
+- **Order.** What needs attention first, then anything that couldn't be
+  checked, then what is connected, then what isn't; Accounts order within
+  each.
+- **States.** "Checking your connections…" until every source has answered.
+  A source that fails shows a **Couldn't check** row and the others still
+  show; when none answers, one line says so with **Try again**. When nothing
+  is connected, an empty state whose one action is **Open Settings →
+  Accounts**.
+- **Reading.** Each source is read once when Connections opens and again on
+  **Refresh** (which also re-reads the desktop app's continuity); there is no
+  polling or timer. Leaving the section, or a newer read, aborts the reads in
+  flight, and their response bodies are left unread.
+- **Accessibility.** The rows are a list named **Connections**; the pill's
+  word is text; each action's name keeps "Open in Settings" and adds the
+  service and account, such as "Open in Settings: Gmail, x@example.com".
+- **Below the list.** **Permissions: what Seraph is allowed to do** (the
+  grants panel), **Seraph's presence** (the presence animation),
+  **Desktop app and Telegram capture** (the desktop shell, its continuity
+  details and the Telegram capture form) and **Selected item** (the
+  inspector) are closed folds that mount their content when first opened.
+  Their contents and loaders are unchanged. The floating Windows workspace
+  (More → Workspace windows) shows these panes as windows, as before.
+
 ### Cockpit navigation and canonical inspector
 
 The bounded cockpit capability provides six persistent cockpit sections: **Home**,
@@ -8148,7 +8201,7 @@ The earlier attention/recovery journey is mechanically verified through real ASG
 This remains **Partial**; live provider and external-account usefulness remain
 explicitly **external-unverified**.
 
-Connections labels Seraph presence as unknown until a complete continuity
+Connections labels Seraph presence (in its **Seraph's presence** fold) as unknown until a complete continuity
 payload has been confirmed. A failed refresh retains previously confirmed
 values with explicit stale and last-confirmed labels. Missing metadata does
 not establish a clear queue, ready reach, or active proactive guidance; the

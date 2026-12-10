@@ -2055,9 +2055,10 @@ too, so it notices at once and judges for itself. A tree that had served
 and crashes or is killed is `plugin_tree_crashed` (exit 76), one that fenced its channel or
 ended it cleanly is `plugin_tree_lost` (76); either way the worker sees its session end and
 stops in order (77). A tree that ended without ever answering a hello did not start: the
-worker keeps serving with Cordis blocked (`plugin_tree_not_started`). A tree that is alive
-but did not answer its first hello in time is a lost session (77). The log then says
-`Cordis blocked at boot`, and the tree's own error is on the supervisor's stderr. Only a
+worker keeps serving with Cordis blocked (`plugin_tree_not_started`), and the tree's own
+error is on the supervisor's stderr. A tree that is alive but did not answer its first hello
+in time is a lost session (77). Any boot that ends blocked logs
+`Cordis blocked at boot: <reason>`. Only a
 supervisor killed outright (SIGKILL) cannot clean up; the worker then sees parent loss,
 and the tree sees the end of its channel and exits, unless a plugin is blocking it.
 Compose and systemd kill the whole container or cgroup in that case.

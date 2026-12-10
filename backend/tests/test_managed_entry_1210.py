@@ -155,6 +155,8 @@ def test_an_idle_worker_notices_at_once_that_its_tree_died(tmp_path, spawned):  
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
+    # The tree served: the boot (which ends before the backend is ready) did not end blocked.
+    assert "Cordis blocked at boot" not in backend.text(), backend.text()[-4000:]
     tree = support.managed_children(backend.process.pid)[1]
     os.kill(tree, signal.SIGKILL)
     assert backend.wait_exit() == 76

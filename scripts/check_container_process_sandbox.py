@@ -268,7 +268,8 @@ def _without_apparmor_profile(check: Check) -> None:
         check.receipt["start_without_profile"]["logs_start"] = {"stdout": logs.stdout[:2000],
                                                                 "stderr": logs.stderr[:4000]}
         tree_failed = any(marker in logs.stdout + logs.stderr
-                          for marker in ("plugin_tree_not_started", "ERR_ACCESS_DENIED", "plugin_tree_crashed"))
+                          for marker in ("Cordis blocked at boot", "plugin_tree_not_started", "ERR_ACCESS_DENIED",
+                                         "required_plugin_start_failed"))
         check.receipt["start_without_profile"]["plugin_tree_started"] = not tree_failed
         check.require("plugin_tree_starts", not tree_failed)
         if healthy.stdout.strip() != "200" or tree_failed:

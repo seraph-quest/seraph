@@ -122,8 +122,7 @@ def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str
         return f"Reconcile the unknown Cordis cleanup, then restart with {restart}."
     if reason in {PLUGIN_TREE_NOT_STARTED, PLUGIN_START_FAILED}:
         log = "journalctl for your systemd unit" if native else "the backend's log"
-        return (f"A Cordis plugin did not start; why is in {log}, at the start. Fix that, then restart with "
-                f"{restart}; {manage} cordis probe checks it first.")
+        return f"A Cordis plugin did not start; why is in {log}, at the start. Fix that, then restart with {restart}."
     return f"Restart with {restart}; if it stays blocked run {manage} cordis probe."
 
 

@@ -73,6 +73,13 @@ class _ReadProtocol(asyncio.StreamReaderProtocol):
         super().__init__(reader)
         self._tree_channel = channel
 
+    def eof_received(self) -> bool:
+        # uvloop keeps a transport whose protocol asks to stay open and never reports it lost: the end of the
+        # tree's output is reported here.
+        keep_open = bool(super().eof_received())
+        self._tree_channel._peer_lost()
+        return keep_open
+
     def connection_lost(self, exc: Exception | None) -> None:
         super().connection_lost(exc)
         self._tree_channel._peer_lost()

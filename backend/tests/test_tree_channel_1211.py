@@ -180,9 +180,9 @@ async def test_losing_the_tree_fences_effects_and_readback(tree):
         # worker is told once, so it stops in order and the tree restarts with it.
         assert not await host.start()
         assert host.state == "cleanup_unknown"
-        # The fence comes first; closing the channel afterwards repeats it (the worker keeps the first reason).
-        assert lost[0] == "protocol_rejected_or_pipe_lost"
-        assert set(lost[1:]) <= {"plugin_tree_channel_closed"}
+        # The frame reader's fence and the channel's own report of the tree's end both tell the worker, in
+        # either order; it keeps the first reason and stops as plugin_tree_lost either way.
+        assert lost and set(lost) <= {"plugin_tree_channel_closed", "protocol_rejected_or_pipe_lost"}
     finally:
         await _stop(host)
 

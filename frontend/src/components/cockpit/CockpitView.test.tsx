@@ -1032,6 +1032,8 @@ describe("CockpitView", () => {
     expect(shellStatusItem("desktop")).toHaveTextContent(/Unavailable|Not checked yet/);
     expect(shellStatusItem("desktop")).toHaveTextContent(/continuity/i);
     expect(shellStatusItem("interruptions")).not.toHaveTextContent("deferred nudge");
+    // #1368 slice 7: these two lines are the desktop shell's, now folded under the Connections list.
+    fireEvent.click(screen.getByText("Desktop app and Telegram capture"));
     fireEvent.click(screen.getByTestId("cockpit-status-trigger"));
     expect(screen.getByText("presence unknown · bundle unknown · recent unknown")).toBeInTheDocument();
     expect(screen.getByText("Desktop continuity items unknown. Load presence continuity to confirm.")).toBeInTheDocument();

@@ -13,10 +13,17 @@ import {
   type SettingsTabId,
 } from "../lib/settingsNavigation";
 import { useChatStore } from "../stores/chatStore";
+import { SERAPH_RELEASE_VERSION } from "../config/release";
 
 // #1280 PR 2: the 17 old tabs become 6. Every panel is a stub here; the test
 // checks where each one lands, not what it renders.
-vi.mock("./auth/OperatorAuthGate", () => ({ useOptionalOperatorAuth: () => null }));
+// No operator by default; the General tab test signs one in.
+const operator = vi.hoisted(() => ({ value: null as null | {
+  session: { principal_id: string; session_id: string; idle_expires_at: string; absolute_expires_at: string };
+  refreshSession: () => Promise<boolean>;
+  logout: () => Promise<void>;
+} }));
+vi.mock("./auth/OperatorAuthGate", () => ({ useOptionalOperatorAuth: () => operator.value }));
 // A stub keeps the children a card holds under its Details (#1280 PR 4).
 const { stub } = vi.hoisted(() => ({
   stub: (name: string) => ({ children }: { children?: unknown }) => <div data-testid={`panel-${name}`}>{children as never}</div>,
@@ -117,6 +124,7 @@ beforeEach(() => {
 afterEach(() => {
   Element.prototype.scrollIntoView = original;
   vi.unstubAllGlobals();
+  operator.value = null;
 });
 
 function tabLabel(tab: SettingsTabId): string {
@@ -311,6 +319,46 @@ describe("Settings tabs (#1280 PR 2)", () => {
     const group = document.getElementById(settingsAnchorId("workflows"))!;
     expect(group.getAttribute("aria-label")).toBeNull();
     expect(within(group).queryByText("Workflows")).not.toBeInTheDocument();
+  });
+
+  it("shows the release version in the footer, not a fixed v0.1", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    expect(screen.getByTestId("settings-version")).toHaveTextContent(`Seraph ${SERAPH_RELEASE_VERSION}`);
+    expect(screen.queryByText("Seraph v0.1")).not.toBeInTheDocument();
+  });
+
+  it("calls the old Policies group Permissions, and the policies link still lands on it", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    const group = document.getElementById(settingsAnchorId("policies"))!;
+    expect(group).toHaveAttribute("aria-label", "Permissions");
+    expect(within(group).getByText("Permissions")).toBeInTheDocument();
+    expect(screen.queryByText("Policies")).not.toBeInTheDocument();
+    expect(resolveSettingsSection("policies")).toEqual({ tab: "general", anchor: "policies" });
+  });
+
+  it("keeps the operator session under a closed Session details, where Refresh and Sign out still work", () => {
+    const refreshSession = vi.fn().mockResolvedValue(true);
+    const logout = vi.fn().mockResolvedValue(undefined);
+    operator.value = {
+      session: { principal_id: "owner", session_id: "root", idle_expires_at: "2099-01-01T00:00:00Z", absolute_expires_at: "2099-01-02T00:00:00Z" },
+      refreshSession,
+      logout,
+    };
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    const fold = screen.getByTestId("operator-session-details");
+    expect(fold).not.toHaveAttribute("open");
+    fireEvent.click(within(fold).getByText("Session details"));
+    expect(fold).toHaveAttribute("open");
+    expect(within(fold).getByText(/^owner · expires/)).toBeInTheDocument();
+    fireEvent.click(within(fold).getByRole("button", { name: "Refresh" }));
+    fireEvent.click(within(fold).getByRole("button", { name: "Sign out" }));
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(logout).toHaveBeenCalledTimes(1);
   });
 
   describe("anchored deep link", () => {

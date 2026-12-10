@@ -16,7 +16,7 @@ import { AgentNetworkAllowListPanel } from "./settings/AgentNetworkAllowListPane
 import { BackgroundInferencePanel } from "./settings/BackgroundInferencePanel";
 import { TelegramPairingPanel } from "./settings/TelegramPairingPanel";
 import { CalendarConnectionPanel } from "./settings/CalendarConnectionPanel";
-import { SettingsAnchorTargetContext, SettingsGroup } from "./settings/settingsLayout";
+import { SettingsAnchorTargetContext, SettingsDetails, SettingsGroup } from "./settings/settingsLayout";
 import { ExtensionsTab } from "./settings/ExtensionsCards";
 import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfiles";
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
@@ -41,6 +41,52 @@ import {
   type SettingsTabId,
 } from "../lib/settingsNavigation";
 import { appEventBus } from "../lib/appEventBus";
+import { SERAPH_RELEASE_VERSION } from "../config/release";
+
+type OperatorAuth = NonNullable<ReturnType<typeof useOptionalOperatorAuth>>;
+
+/**
+ * The operator session sits under a closed Details on the General tab
+ * (#1280, design section 3): who is signed in, when the session ends, and
+ * Refresh and Sign out. It opens only when you open it: a deep link to the
+ * General group does not unfold it.
+ */
+function OperatorSessionDetails({ operatorAuth }: { operatorAuth: OperatorAuth }) {
+  const [open, setOpen] = useState(false);
+  const localNoLogin = isLocalNoLoginSession(operatorAuth.session);
+  return (
+    <div className="px-1">
+      <SettingsDetails open={open} onToggle={setOpen} summary="Session details" testId="operator-session-details">
+        <div className="cockpit-settings-inline-row">
+          <div className="cockpit-settings-copy">
+            <div className="cockpit-settings-label">Operator session</div>
+            <div className="cockpit-settings-note">
+              {localNoLogin
+                ? <>{operatorAuth.session.principal_id} · <LocalNoLoginBadge /></>
+                : <>{operatorAuth.session.principal_id} · expires {new Date(operatorAuth.session.idle_expires_at).toLocaleString()}</>}
+            </div>
+          </div>
+          {!localNoLogin && <div className="flex gap-1">
+            <button
+              type="button"
+              className="cockpit-settings-choice"
+              onClick={() => void operatorAuth.refreshSession()}
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="cockpit-settings-choice"
+              onClick={() => void operatorAuth.logout()}
+            >
+              Sign out
+            </button>
+          </div>}
+        </div>
+      </SettingsDetails>
+    </div>
+  );
+}
 
 export function SettingsPanel() {
   const settingsPanelOpen = useChatStore((s) => s.settingsPanelOpen);
@@ -167,7 +213,7 @@ export function SettingsPanel() {
               <button
                 key={section.id}
                 type="button"
-                className={`border px-2 py-1 text-[9px] uppercase tracking-wider ${
+                className={`border px-2 py-1 text-[12px] uppercase tracking-wider ${
                   activeSection === section.id
                     ? "border-retro-highlight text-retro-highlight"
                     : "border-retro-text/15 text-retro-text/45 hover:text-retro-text"
@@ -239,38 +285,12 @@ export function SettingsPanel() {
                 </button>
               </div>
 
-              {operatorAuth && (
-                <div className="cockpit-settings-inline-row">
-                  <div className="cockpit-settings-copy">
-                    <div className="cockpit-settings-label">Operator session</div>
-                    <div className="cockpit-settings-note">
-                      {isLocalNoLoginSession(operatorAuth.session)
-                        ? <>{operatorAuth.session.principal_id} · <LocalNoLoginBadge /></>
-                        : <>{operatorAuth.session.principal_id} · expires {new Date(operatorAuth.session.idle_expires_at).toLocaleString()}</>}
-                    </div>
-                  </div>
-                  {!isLocalNoLoginSession(operatorAuth.session) && <div className="flex gap-1">
-                    <button
-                      type="button"
-                      className="cockpit-settings-choice"
-                      onClick={() => void operatorAuth.refreshSession()}
-                    >
-                      Refresh
-                    </button>
-                    <button
-                      type="button"
-                      className="cockpit-settings-choice"
-                      onClick={() => void operatorAuth.logout()}
-                    >
-                      Sign out
-                    </button>
-                  </div>}
-                </div>
-              )}
             </div>
             <InterruptionModeToggle />
+            {operatorAuth && <OperatorSessionDetails operatorAuth={operatorAuth} />}
           </SettingsGroup>
-          <SettingsGroup anchor="policies" title="Policies">
+          {/* "Permissions" was "Policies" (#1280); the "policies" deep link still lands here. */}
+          <SettingsGroup anchor="policies" title="Permissions">
             <ToolPolicyModeToggle />
             <McpPolicyModeToggle />
             <ApprovalModeToggle />
@@ -378,8 +398,8 @@ export function SettingsPanel() {
           </SettingsAnchorTargetContext.Provider>
 
           <div className="flex-1" />
-          <div className="text-[9px] text-retro-text/20 px-1 pb-1">
-            Seraph v0.1
+          <div className="text-[9px] text-retro-text/50 px-1 pb-1" data-testid="settings-version">
+            Seraph {SERAPH_RELEASE_VERSION}
           </div>
         </div>
       </section>

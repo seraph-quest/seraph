@@ -1543,8 +1543,16 @@ body {
   width: min(560px, calc(100vw - 48px));
 }
 
+/* #1280: Settings keeps one height on every tab, so switching tabs doesn't
+   resize the window. The body scrolls inside. On a short screen it fits the
+   viewport instead (the shell pads 24px on each side). */
 .cockpit-modal-card--settings {
   width: min(1240px, calc(100vw - 40px));
+  height: min(820px, calc(100dvh - 48px));
+}
+
+.cockpit-modal-card--settings > .cockpit-modal-body {
+  flex: 1 1 auto;
 }
 
 .cockpit-modal-card--goals {

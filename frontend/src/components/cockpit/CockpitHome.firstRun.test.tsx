@@ -167,7 +167,7 @@ describe("Home first run and everyday copy", () => {
     await screen.findByText("The Needs you list shows approvals this snapshot doesn't");
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("button", { name: "Restart Home snapshot" })).toBeNull();
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("re-reads the first page when an approval arrives there", async () => {

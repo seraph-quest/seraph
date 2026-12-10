@@ -73,10 +73,6 @@ services:
       LLM_API_BASE: https://openrouter.ai/api/v1
       OPENROUTER_PROVIDER_ONLY: "true"
       OPENROUTER_ALLOW_FALLBACKS: "false"
-      LOCAL_LLM_API_BASE: ""
-      SERAPH_VLM_BASE_URL: ""
-      SERAPH_VLM_BACKEND_URL: ""
-      SERAPH_VLM_MODE: ""
     networks:
       - seraph-network-prod
     # ``expose`` documents the service-to-service port without publishing it

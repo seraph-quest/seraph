@@ -28,24 +28,9 @@ def test_direct_chat_handles_onboarding_when_openrouter_configured():
         )
 
 
-def test_direct_chat_ignores_legacy_local_profile():
-    with (
-        patch.object(settings, "openrouter_provider_only", False),
-        patch.object(settings, "local_model", "openai/local-gemma"),
-        patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch.object(settings, "runtime_profile_preferences", "onboarding_agent=local-gemma-chat-thinking"),
-    ):
-        assert should_use_direct_local_chat(
-            "Hello",
-            runtime_path="onboarding_agent",
-            is_onboarding=True,
-        )
-
-
 def test_direct_chat_ignores_stale_local_preference_in_openrouter_only_mode():
     with (
         patch.object(settings, "openrouter_provider_only", True),
-        patch.object(settings, "runtime_profile_preferences", "onboarding_agent=local-gemma-chat-thinking"),
     ):
         assert should_use_direct_local_chat(
             "Hello",
@@ -55,16 +40,11 @@ def test_direct_chat_ignores_stale_local_preference_in_openrouter_only_mode():
 
 
 def test_direct_local_chat_leaves_non_lightweight_work_to_agent():
-    with (
-        patch.object(settings, "local_model", "openai/local-gemma"),
-        patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch.object(settings, "runtime_profile_preferences", "chat_agent=local-gemma-chat-thinking"),
-    ):
-        assert not should_use_direct_local_chat(
-            "Create a goal, inspect the current window, and summarize my open tasks.",
-            runtime_path="chat_agent",
-            is_onboarding=False,
-        )
+    assert not should_use_direct_local_chat(
+        "Create a goal, inspect the current window, and summarize my open tasks.",
+        runtime_path="chat_agent",
+        is_onboarding=False,
+    )
 
 
 def test_direct_chat_accepts_lightweight_greeting_punctuation_on_openrouter():
@@ -142,7 +122,6 @@ async def test_run_direct_chat_uses_bounded_governed_completion():
     call_kwargs = mock_completion.call_args.kwargs
     assert call_kwargs["runtime_path"] == "onboarding_agent"
     assert call_kwargs["max_tokens"] == 512
-    assert call_kwargs["local_runtime_only"] is False
 
 
 def test_stream_chunk_delta_reads_openai_compatible_content():

@@ -482,6 +482,7 @@ body {
   --cockpit-tone-muted-60: rgba(152, 180, 201, 0.84);
   --cockpit-tone-shadow-inset: rgba(7, 16, 25, 0.92);
   --cockpit-tone-shadow-outline: rgba(141, 226, 255, 0.1);
+  --cockpit-popover-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   font-family: var(--font-ui);
   display: flex;
   flex-direction: column;
@@ -665,6 +666,7 @@ body {
   --cockpit-tone-muted-60: #3f5769;
   --cockpit-tone-shadow-inset: rgba(255, 255, 255, 0.92);
   --cockpit-tone-shadow-outline: rgba(31, 116, 162, 0.08);
+  --cockpit-popover-shadow: 0 8px 24px rgba(25, 61, 82, 0.14);
 }
 
 .cockpit-shell::before {
@@ -1543,8 +1545,16 @@ body {
   width: min(560px, calc(100vw - 48px));
 }
 
+/* #1280: Settings keeps one height on every tab, so switching tabs doesn't
+   resize the window. The body scrolls inside. On a short screen it fits the
+   viewport instead (the shell pads 24px on each side). */
 .cockpit-modal-card--settings {
   width: min(1240px, calc(100vw - 40px));
+  height: min(820px, calc(100dvh - 48px));
+}
+
+.cockpit-modal-card--settings > .cockpit-modal-body {
+  flex: 1 1 auto;
 }
 
 .cockpit-modal-card--goals {
@@ -1611,6 +1621,21 @@ body {
   background-color: var(--cockpit-bg);
 }
 
+/* #1280: on a narrow screen the six tabs stay one row that scrolls sideways,
+   instead of wrapping to three rows of the sticky bar. flex-shrink: 0 keeps
+   the scrolling bar from being squashed by the body's flex column. */
+@media (max-width: 639.98px) {
+  .cockpit-settings-tabbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
+  .cockpit-settings-tabbar > button {
+    flex-shrink: 0;
+  }
+}
+
 .cockpit-settings-scope [data-settings-anchor],
 .cockpit-settings-scope #settings-model-card {
   scroll-margin-top: var(--settings-tabbar-offset, 48px);
@@ -1637,22 +1662,22 @@ body {
   font-size: 14px;
 }
 
-.cockpit-settings-scope input,
-.cockpit-settings-scope select,
-.cockpit-settings-scope textarea,
-.cockpit-goals-scope input,
-.cockpit-goals-scope select,
-.cockpit-goals-scope textarea {
+/* These scope sizes are for controls the kit does not draw yet. A kit control
+   (components/ui, #1368 slice 5) keeps the kit's own size in every scope;
+   :where() adds no specificity, so the rules below match only non-kit controls.
+   A kit checkbox (.ui-check) is skipped too, so it is never stretched to 38px. */
+.cockpit-settings-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)),
+.cockpit-goals-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)) {
   min-height: 38px;
 }
 
-.cockpit-goals-scope textarea,
-.cockpit-settings-scope textarea {
+.cockpit-goals-scope textarea:where(:not(.ui-control)),
+.cockpit-settings-scope textarea:where(:not(.ui-control)) {
   min-height: 96px;
 }
 
-.cockpit-settings-scope button,
-.cockpit-goals-scope button {
+.cockpit-settings-scope button:where(:not(.ui-button)),
+.cockpit-goals-scope button:where(:not(.ui-button)) {
   min-height: 32px;
   border-radius: 0;
 }
@@ -1818,20 +1843,17 @@ body {
     0 0 0 1px var(--cockpit-tone-shadow-outline);
 }
 
-.cockpit-tone-scope input,
-.cockpit-tone-scope select,
-.cockpit-tone-scope textarea {
+.cockpit-tone-scope :is(input, select, textarea):where(:not(.ui-control)):where(:not(.ui-check)) {
   color: var(--cockpit-text);
   background-color: var(--cockpit-tone-bg);
   border-radius: 0;
 }
 
-.cockpit-tone-scope input::placeholder,
-.cockpit-tone-scope textarea::placeholder {
+.cockpit-tone-scope :is(input, textarea):where(:not(.ui-control))::placeholder {
   color: var(--cockpit-tone-muted-30);
 }
 
-.cockpit-tone-scope button {
+.cockpit-tone-scope button:where(:not(.ui-button)) {
   transition:
     color 120ms ease,
     border-color 120ms ease,
@@ -3222,34 +3244,11 @@ body {
   color: var(--cockpit-muted);
 }
 
-.cockpit-send {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  border: none;
-  border-radius: 0;
-  padding: 0 20px;
-  background: linear-gradient(135deg, var(--cockpit-accent), var(--cockpit-accent-strong));
-  color: var(--cockpit-send-text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  cursor: pointer;
-}
-
 .cockpit-send-spinner {
   display: inline-flex;
   gap: 1px;
   font-size: 12px;
   line-height: 1;
-}
-
-.cockpit-send:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
 }
 
 @media (max-width: 1280px) {
@@ -3323,10 +3322,6 @@ body {
   .cockpit-composer-row {
     flex-direction: column;
   }
-
-  .cockpit-send {
-    min-height: 48px;
-  }
 }
 
 /* ── CRT Overlay ──────────────────────────────────────── */
@@ -3361,16 +3356,7 @@ body {
   );
 }
 
-/* ── Pixel Border (9-slice) ───────────────────────────── */
-.pixel-border {
-  border: 3px solid #e2b714;
-  box-shadow:
-    inset 0 0 0 1px #1a1a2e,
-    inset 0 0 0 2px #e2b714,
-    0 0 0 1px #1a1a2e,
-    0 0 0 2px #e2b714;
-}
-
+/* ── Thin pixel frame (ChatInput) ─────────────────────── */
 .pixel-border-thin {
   border: 2px solid #e2b714;
   box-shadow:
@@ -3561,7 +3547,7 @@ body {
 }
 
 .cockpit-home-metrics button,
-.cockpit-home-card,
+.cockpit-home-card:not(.ui-card),
 .cockpit-home-work {
   border: 1px solid var(--cockpit-border);
   background: var(--cockpit-soft-button-bg);

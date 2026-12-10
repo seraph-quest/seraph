@@ -160,6 +160,8 @@ async def _provider_worker(app: FastAPI):
     from src.runtime_plugins.worker import ProviderWorker, attach
 
     _log_agent_command_host()
+    from src.model_fabric.retirement import log_retired_local_model_env  # ADR-040: names only, never blocks
+    log_retired_local_model_env()
     # #1210: without the reviewed Cordis runtime the launcher asks for the management-only boot.
     cause = management_only_cause()
     # #1210: a backend a managed launcher started owns its workspace in every deployment environment.

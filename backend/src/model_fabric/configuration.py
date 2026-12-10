@@ -136,7 +136,6 @@ SUPPORTED_TRANSPORT_ADAPTERS = frozenset(
     {
         "openai_compatible_chat",
         "openai_compatible_embeddings",
-        "vlm_analyze_file",
     }
 )
 _policy_publication_lock = RLock()
@@ -1905,8 +1904,6 @@ def _profile_from_payload(payload: object) -> ProviderProfile:
         raise ValueError("model-fabric endpoint class is invalid")
     if endpoint_class is EndpointClass.REMOTE and parsed_endpoint.scheme != "https":
         raise ValueError("remote model-fabric endpoints require HTTPS")
-    if profile.transport_adapter == "vlm_analyze_file" and "vision" not in profile.capabilities:
-        raise ValueError("VLM transport requires the vision capability")
     if profile.transport_adapter == "openai_compatible_embeddings" and "embedding" not in profile.capabilities:
         raise ValueError("embedding transport requires the embedding capability")
     if "embedding" in profile.capabilities and profile.transport_adapter != "openai_compatible_embeddings":

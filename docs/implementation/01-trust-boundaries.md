@@ -182,11 +182,11 @@ port. An explicit non-default HTTP(S) port is therefore denied before transport
 until the capability contract declares and enforces a port-specific grant.
 
 Provider credentials configure a route but do not approve data disclosure. The
-strict-local synchronous path now accepts only an explicit local runtime profile
-using HTTP(S) `localhost` or a literal RFC1918, IPv6 ULA, loopback, or link-local
-address. It rejects suffix-based and single-label hostnames, public or unspecified
-addresses, and local-profile spoofing before transport. Resolver pinning, redirect
-revalidation, universal classification, and remote-route adoption remain #740.
+env-driven local model path and its strict-local candidate gate are retired
+(ADR-040): inference reaches a model only through a governed request context on
+the NEAR TEE or the operator's own server, and a request without one is refused
+before any contact (`no_governed_route`). The own-server endpoint check owns the
+local/LAN destination rules. Universal classification remains #740.
 
 ## External-Content Invariants
 
@@ -267,7 +267,7 @@ on a covered path makes a decision. It does not mean universal adoption.
 | Surface | Current evidence | Status and gap |
 | --- | --- | --- |
 | Shared v1 decision evaluator | `backend/src/security/trust_contract.py`, `backend/tests/test_trust_contract.py` | Real branch-local enforcement of grants, principal/operation matrix, exact session/job and target scope, canonical digests, bounded attempt/replay/expiry checks, verified-audit input, typed recovery, and approval drift; replay sets and verified audit receipts are caller-authoritative, with atomic/repository adoption downstream |
-| Strict-local inference candidate gate | `backend/src/llm_runtime.py`, `backend/tests/test_llm_runtime.py` | Real on `completion_with_fallback_sync(local_runtime_only=True)` before primary/fallback transport for trusted local provider kind plus `localhost`/literal private address; free-form `local` capability spoofing denies, while DNS pinning, redirects, and general model-fabric adoption are #740 |
+| Ungoverned inference refusal | `backend/src/llm_runtime.py`, `backend/tests/test_retired_local_model_path.py`, `backend/tests/test_model_fabric_dispatch_inventory.py` | Real: a completion or agent call without a governed request context is refused before contact with `no_governed_route`, and the dispatch inventory proves no direct LiteLLM or model-wrapper `generate` site remains (ADR-040) |
 | Scheduled workflow service identity | `backend/src/approval/runtime.py`, `backend/src/scheduler/scheduled_jobs.py`, `backend/tests/test_scheduled_jobs.py` | Real on the scheduled-workflow path with explicit `SERVICE`, exact session/job, and `CAPABILITY_EXECUTE`; universal service/capability adoption is #747 |
 | Protected tool authority gate | `backend/src/tools/approval.py`, `backend/tests/test_approval_tools.py` | Real v1 enforcement for wrapped high-risk/forced tools; missing session or principal denies before approval lookup or execution, while direct non-factory callers remain #747 migration work |
 | Agent-factory executable authority gate | `backend/src/tools/approval.py`, `backend/src/agent/factory.py`, `backend/tests/test_agent.py` | Partial real enforcement for factory-returned data-bound tools and workflows: the shared trust decision runs before wrapped dispatch, while pure conversation helpers and direct non-factory callers remain outside this slice |
@@ -289,7 +289,7 @@ on a covered path makes a decision. It does not mean universal adoption.
 | Tool audit wrapper | `backend/src/tools/audit.py` | Real best-effort logging on covered session paths; privileged audit durability is not universal |
 | Secure-host reports and hostile corpora | `backend/src/security/`, `backend/src/extensions/`, `backend/src/evals/` | Mostly metadata or deterministic fixtures unless linked to a named executable choke point |
 | HTTP, WebSocket, observer, edge/channel ingress | `backend/src/api/router.py`, `backend/src/api/ws.py`, `backend/src/api/observer.py` | Contract only; authenticated adoption is #741 |
-| Local/remote model data egress | `backend/src/llm_runtime.py`, `backend/src/vlm_runtime.py` | The named strict-local synchronous candidate path is enforced above; universal classification, remote-route adoption, and zero-byte denial proof remain #740 |
+| Local/remote model data egress | `backend/src/llm_runtime.py`, `backend/src/model_fabric/selector.py` | Only NEAR TEE and own-server slot profiles are active; the env-driven local path is retired (ADR-040). Universal classification and zero-byte denial proof remain #740 |
 | Artifact classification, migration, backup, restore | workflow/artifact metadata and workspace storage | Partial metadata; durable enforcement is #742 and #747 |
 | Cumulative cross-surface gate | operator/eval surfaces | Planned under #754; existing bounded fixtures are not the epic release gate |
 
@@ -382,8 +382,6 @@ Every entry also classifies existing evidence as `real`, `partial`, `metadata`,
   contract remains #747 work.
 - LAN authentication and paired identity are not shipped until #741.
 - Model egress classification is not universal until #740.
-- Strict-local hostname rejection is enforced, but resolver pinning and redirect
-  revalidation remain #740 work.
 - Verified audit receipt membership and replay rejection are evaluator inputs, not
   repository-backed atomic reservations. Durable audit lookup and replay
   reservation remain #747, with cumulative recovery proof in #754.

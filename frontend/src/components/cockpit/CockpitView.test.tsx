@@ -724,11 +724,99 @@ describe("CockpitView", () => {
 
     const homeContinuityCalls = fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/observer/continuity")).length;
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    // #1368 slice 7: the desktop shell and presence are folded below the (signed-in only) list.
+    fireEvent.click(await screen.findByText("Desktop app and Telegram capture"));
+    fireEvent.click(screen.getByText("Seraph's presence"));
     expect(await screen.findByText("Desktop shell", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     expect(await screen.findByText("Seraph presence", { selector: ".cockpit-window-title" })).toBeInTheDocument();
     await waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/observer/continuity"))).toHaveLength(homeContinuityCalls + 1));
     expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
     expect(screen.queryByText("Operator terminal", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+  });
+
+  it("opens Connections on what's connected, with presence, the desktop shell and the inspector folded below", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/calendar/connections")) {
+        return Promise.resolve(mockResponse({ connections: [{
+          connection_id: "preview-calendar-1", service: "calendar_readonly", label: "Work calendar", credential_fingerprint: "preview",
+          state: "active", revision: 2, created_at: "2026-12-01T09:00:00Z", updated_at: "2026-12-01T09:30:00Z",
+        }] }));
+      }
+      if (url.endsWith("/api/capabilities/mail/connections")) return Promise.resolve(mockResponse({ connections: [] }));
+      if (url.endsWith("/api/auth/session")) {
+        return Promise.resolve(mockResponse({ authenticated: true, principal_id: "operator:one", session_id: "session-1" }));
+      }
+      return baselineFetch?.(input, init) ?? Promise.resolve(mockResponse({}));
+    });
+    useCockpitLayoutStore.setState({ activeSection: "home" });
+    render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+
+    const heading = await screen.findByRole("heading", { name: "What's connected" });
+    const list = await screen.findByRole("list", { name: "Connections" });
+    const calendarRow = within(list).getByText("Work calendar").closest("li") as HTMLElement;
+    expect(calendarRow).toHaveTextContent("Connected. Read-only.");
+    expect(within(calendarRow).getByRole("button")).toHaveAccessibleName("Open in Settings: Calendar, Work calendar");
+    // A source that didn't answer in the expected shape is shown, not hidden.
+    expect(within(list).getByText(/Seraph couldn't check Telegram/)).toBeInTheDocument();
+
+    const folds = ["Permissions: what Seraph is allowed to do", "Seraph's presence", "Desktop app and Telegram capture", "Last item you selected elsewhere"].map((summary) => {
+      const fold = screen.getByText(summary).closest("details") as HTMLDetailsElement;
+      expect(fold.open).toBe(false);
+      // The list comes before every fold.
+      expect(heading.compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      return fold;
+    });
+    // Closed folds mount nothing yet: no presence animation, desktop shell or inspector window.
+    expect(screen.queryByText("Seraph presence", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Desktop shell", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Selected item", { selector: ".cockpit-window-title" })).not.toBeInTheDocument();
+
+    // Closed, the Permissions fold reads no grants.
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/extensions/effective-grants"))).toBe(false);
+
+    fireEvent.click(screen.getByText("Last item you selected elsewhere"));
+    expect(folds[3].open).toBe(true);
+    expect(await screen.findByText("Selected item", { selector: ".cockpit-window-title" })).toBeInTheDocument();
+    // Each account endpoint is read once when the section opens.
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/api/calendar/connections"))).toHaveLength(1);
+  });
+
+  const ACCOUNT_PATHS = [
+    "/api/telegram/status", "/api/calendar/connections", "/api/capabilities/mail/connections",
+    "/api/capabilities/github/connection", "/api/capabilities/forgejo/connection",
+    "/api/capabilities/moltbook/connection", "/api/connectors",
+  ];
+  const accountReads = () => fetchMock.mock.calls.filter(([input]) => ACCOUNT_PATHS.some((path) => String(input).endsWith(path)));
+
+  it.each([
+    ["signed out", () => mockResponse({ authenticated: false }, false, 401), false],
+    ["the sign-in check is degraded", () => mockResponse({}, false, 500), true],
+  ] as const)("Connections' list when %s", async (_label, authAnswer, shown) => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/auth/session")) return Promise.resolve(authAnswer());
+      return baselineFetch?.(input, init) ?? Promise.resolve(mockResponse({}));
+    });
+    useCockpitLayoutStore.setState({ activeSection: "home" });
+    render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    expect(await screen.findByText("Desktop app and Telegram capture")).toBeInTheDocument();
+
+    if (shown) {
+      // Degraded (a 5xx, network error or timeout) is not signed out: the list shows and reads.
+      expect(await screen.findByRole("heading", { name: "What's connected" })).toBeInTheDocument();
+      await waitFor(() => expect(accountReads()).toHaveLength(ACCOUNT_PATHS.length));
+    } else {
+      // While the sign-in check runs the list's place is held under its heading, so the heading
+      // going away shows the signed-out state was applied.
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "What's connected" })).not.toBeInTheDocument());
+      expect(accountReads()).toHaveLength(0);
+    }
   });
 
   it("refreshes the selected Guardian inspector when current authority changes without captured revision changes", async () => {
@@ -969,6 +1057,8 @@ describe("CockpitView", () => {
 
     render(<CockpitView onSend={() => {}} />);
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    // #1368 slice 7: the presence pane is folded under the Connections list.
+    fireEvent.click(await screen.findByText("Seraph's presence"));
     const pane = await screen.findByRole("region", { name: "Seraph presence" });
 
     await waitFor(() => expect(within(pane).getAllByText("UNKNOWN")).toHaveLength(3));
@@ -981,6 +1071,8 @@ describe("CockpitView", () => {
     expect(shellStatusItem("desktop")).toHaveTextContent(/Unavailable|Not checked yet/);
     expect(shellStatusItem("desktop")).toHaveTextContent(/continuity/i);
     expect(shellStatusItem("interruptions")).not.toHaveTextContent("deferred nudge");
+    // #1368 slice 7: these two lines are the desktop shell's, now folded under the Connections list.
+    fireEvent.click(screen.getByText("Desktop app and Telegram capture"));
     fireEvent.click(screen.getByTestId("cockpit-status-trigger"));
     expect(screen.getByText("presence unknown · bundle unknown · recent unknown")).toBeInTheDocument();
     expect(screen.getByText("Desktop continuity items unknown. Load presence continuity to confirm.")).toBeInTheDocument();
@@ -1022,6 +1114,8 @@ describe("CockpitView", () => {
 
     render(<CockpitView onSend={() => {}} />);
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
+    // #1368 slice 7: the presence pane is folded under the Connections list.
+    fireEvent.click(await screen.findByText("Seraph's presence"));
     const pane = await screen.findByRole("region", { name: "Seraph presence" });
 
     await waitFor(() => expect(within(pane).getAllByText("UNKNOWN")).toHaveLength(3));
@@ -1064,6 +1158,9 @@ describe("CockpitView", () => {
     useCockpitLayoutStore.setState({ activeSection: "connections" });
 
     render(<CockpitView onSend={() => {}} />);
+    // #1368 slice 7: presence and the desktop shell (with its refresh) are folded under the Connections list.
+    fireEvent.click(await screen.findByText("Seraph's presence"));
+    fireEvent.click(screen.getByText("Desktop app and Telegram capture"));
     const pane = await screen.findByRole("region", { name: "Seraph presence" });
     await waitFor(() => expect(within(pane).getByText("GOOD")).toBeInTheDocument());
 
@@ -1109,7 +1206,7 @@ describe("CockpitView", () => {
     expect(await screen.findByLabelText("Tasks")).toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Triage column" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Ready column" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create task" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New task" })).toHaveAttribute("aria-haspopup", "menu");
   });
 
   it("opens the exact nested child artifact and parent readback for a board result", async () => {
@@ -3543,6 +3640,101 @@ describe("CockpitView", () => {
       ),
     );
     expect(await screen.findByText(/Live Pack quarantine complete/i)).toBeInTheDocument();
+  });
+
+  it("drops a workflow-run load that finishes after a session switch", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+    ]);
+    expect(screen.getByRole("button", { name: "loading workflow runs" })).toBeDisabled();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+    await act(async () => {
+      pendingRunLoads.splice(0).forEach((load) => load.resolve(runsResponse("old-run", "old-session-workflow")));
+    });
+
+    expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
+    expect(screen.getByText("No recent workflow executions in the current audit window.")).toBeInTheDocument();
+
+    // The dropped load released the loader, and a load for the new session lands.
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-2"),
+      expect.stringContaining("limit=40"),
+    ]);
+    await act(async () => {
+      pendingRunLoads.splice(0).forEach((load) => load.resolve(runsResponse("new-run", "new-session-workflow")));
+    });
+
+    expect(screen.getByText("new-session-workflow")).toBeInTheDocument();
+    expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+  });
+
+  it("keeps a newer workflow-run load when an older one lands after it", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "guardian_state_pane"]);
+
+    // Both loaders disable themselves once a load commits, so the two real callers
+    // (the Workflow timeline loader and Guardian state's "Load current work") are
+    // clicked before React commits the first load's loading state.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "load workflow runs" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "Load current work" })[0]);
+    });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+    ]);
+    const [olderPrimary, olderLineage, newerPrimary, newerLineage] = pendingRunLoads;
+
+    await act(async () => {
+      newerPrimary.resolve(runsResponse("run-b", "newer-load-workflow"));
+      newerLineage.resolve(runsResponse("run-b", "newer-load-workflow"));
+    });
+    expect(screen.getAllByText("newer-load-workflow").length).toBeGreaterThan(0);
+
+    await act(async () => {
+      olderPrimary.resolve(runsResponse("run-a", "older-load-workflow"));
+      olderLineage.resolve(runsResponse("run-a", "older-load-workflow"));
+    });
+
+    expect(screen.queryAllByText("older-load-workflow")).toHaveLength(0);
+    expect(screen.getAllByText("newer-load-workflow").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
   });
 
   it("surfaces workflow runs in the cockpit inspector", async () => {

@@ -157,12 +157,9 @@ async def test_local_provider_is_hard_disabled_even_when_legacy_flag_is_false(tm
     image.write_bytes(b"png bytes")
     monkeypatch.setattr(settings, "openrouter_provider_only", False)
     monkeypatch.setattr(settings, "screen_analysis_provider", "local-vlm")
-    monkeypatch.setattr(settings, "local_vlm_base_url", "http://gpu:8088")
 
     assert module.screenshot_semantic_analysis_enabled() is False
     assert await module.analyze_screenshot_image(image, {}) is None
-    with pytest.raises(module.ScreenshotSemanticAnalysisError, match="local_vlm_disabled"):
-        await module._analyze_with_local_vlm(image, {})
 
 
 @pytest.mark.openrouter_legacy  # ADR-035: screenshot analysis mechanics over the historical OpenRouter vision route

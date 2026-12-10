@@ -88,9 +88,7 @@ Receive (streamed):
 | `AGENT_MAX_STEPS` | `10` | Max agent reasoning steps |
 | `DEBUG` | `false` | Enable debug mode |
 | `WORKSPACE_DIR` | `/app/data` | Agent file workspace |
-| `LOCAL_MODEL` | - | Historical local-runtime model id; creates no route. Being retired under ADR-040: use "Your own server" in Settings → Model |
-| `LOCAL_LLM_API_KEY` | - | Historical local-runtime credential; creates no route (retired under ADR-040) |
-| `LOCAL_LLM_API_BASE` | - | Historical local-runtime endpoint; creates no route (retired under ADR-040) |
+| `LOCAL_MODEL`, `LOCAL_LLM_API_KEY`, `LOCAL_LLM_API_BASE`, `LOCAL_RUNTIME_*`, `SERAPH_VLM_*`, `LOCAL_VLM_*` | - | Retired by ADR-040 and ignored: they create no route, and startup logs a notice naming any that is still set. Use "Your own server" in Settings → Model |
 | `SCREEN_CAPTURE_ARCHIVE_DIR` | `~/Library/Application Support/Seraph/artifacts/screen-captures` | Durable local archive root for preserved screen capture images, redacted provider output, and normalized JSON served by localhost-only observer artifact endpoints |
 | `SCREEN_ANALYSIS_MIN_SECONDS_BETWEEN_CAPTURES` | `0` | Minimum seconds between screen-analysis captures; `0` disables this throttle |
 | `SCREEN_ANALYSIS_MAX_DAILY_CAPTURES` | `0` | Daily screen-analysis capture cap; `0` means unlimited |
@@ -113,7 +111,6 @@ Receive (streamed):
 | `RESEND_API_KEY` | - | Resend API key for hosted-template delivery; if empty, Seraph can reuse `SMTP_PASSWORD` when `SMTP_HOST=smtp.resend.com` and `SMTP_USERNAME=resend` |
 | `RESEND_API_URL` | `https://api.resend.com/emails` | Resend Email API endpoint |
 | `RESEND_TEMPLATE_ID` | - | Published Resend template id or alias. When set, Seraph sends report variables through the Resend API instead of SMTP inline HTML |
-| `LOCAL_RUNTIME_PATHS` | - | Comma-separated runtime paths or glob patterns that should prefer the local profile |
 | `RUNTIME_PROFILE_PREFERENCES` | - | Semicolon-separated `runtime_path=profile_a|profile_b` chains; `runtime_path` may be an exact path or glob |
 | `RUNTIME_POLICY_INTENTS` | - | Semicolon-separated `runtime_path=intent_a|intent_b` entries for capability-aware routing; `runtime_path` may be an exact path or glob |
 | `RUNTIME_POLICY_REQUIREMENTS` | - | Semicolon-separated `runtime_path=intent_a|intent_b` hard requirements, applied when compliant targets exist |
@@ -143,11 +140,11 @@ Receive (streamed):
 ## Historical profile recipes
 
 The following recipes document the pre-#775 configurable provider surface for
-rollback and migration review. They create no route under ADR-035. The local
-profiles below (`LOCAL_MODEL`, `LOCAL_LLM_API_BASE`, `local-ollama`) are being
-retired: under [ADR-040](../docs/implementation/decisions/040-operator-own-model-server.md)
+rollback and migration review. They create no route under ADR-035. The
+env-driven local profiles (`LOCAL_MODEL`, `LOCAL_LLM_API_BASE`, `local-ollama`)
+are retired: under [ADR-040](../docs/implementation/decisions/040-operator-own-model-server.md)
 the only way to run a slot on a model server you operate is the "Your own
-server" choice in Settings → Model, never these environment values.
+server" choice in Settings → Model.
 
 ```bash
 # Built-in named profiles:
@@ -156,19 +153,11 @@ server" choice in Settings → Model, never these environment values.
 #   codex-openai
 #   claude-anthropic
 #   gpt-5.5-low
-#   local-ollama, when LOCAL_MODEL is configured
 
 # Custom typed profile. Provider profiles decide who thinks; tool presets and
 # runtime policies still decide what the selected route may do.
 LLM_PROVIDER_PROFILES={"profiles":{"team-router":{"provider_kind":"openai_compatible","model":"team/model","api_base":"https://llm.example.com/v1","env_secret":"TEAM_LLM_API_KEY","options":{"reasoning_effort":"low"},"capabilities":["reasoning","tool_use"],"cost":"medium","latency":"low","task":"coding","budget":"medium","fallback":["team/small"],"enabled":true,"safety_notes":"Team-scoped profile; tool permissions remain separate."}}}
 RUNTIME_PROFILE_PREFERENCES=chat_agent=team-router|openrouter
-
-# Local Ollama for selected helper/operator paths.
-LOCAL_MODEL=ollama/qwen2.5-coder:7b
-LOCAL_LLM_API_BASE=http://localhost:11434/v1
-RUNTIME_PROFILE_PREFERENCES=session_title_generation=local-ollama|openrouter;mcp_*=local-ollama|openrouter
-RUNTIME_POLICY_INTENTS=session_title_generation=local_first|fast|cheap;mcp_*=local_first|tool_use
-PROVIDER_CAPABILITY_OVERRIDES=ollama/*=local|fast|cheap;openrouter/anthropic/claude-sonnet-4=reasoning|tool_use
 
 # OpenRouter default profile.
 OPENROUTER_API_KEY=your-openrouter-key
@@ -203,9 +192,7 @@ model behavior.
 Runtime routing examples:
 
 ```bash
-LOCAL_RUNTIME_PATHS=chat_agent,session_consolidation,daily_briefing
-RUNTIME_PROFILE_PREFERENCES=chat_agent=local|default;session_consolidation=local|default
-RUNTIME_POLICY_INTENTS=chat_agent=local_first|reasoning|tool_use;session_title_generation=fast|cheap
+RUNTIME_POLICY_INTENTS=chat_agent=reasoning|tool_use;session_title_generation=fast|cheap
 RUNTIME_POLICY_REQUIREMENTS=chat_agent=tool_use
 RUNTIME_POLICY_SCORES=chat_agent=reasoning:5|tool_use:4;session_title_generation=fast:5|cheap:3
 RUNTIME_MODEL_OVERRIDES=chat_agent=default:openai/gpt-4.1-mini
@@ -219,11 +206,9 @@ PROVIDER_BUDGET_CLASSES=openrouter/anthropic/claude-sonnet-4=high;openai/gpt-4.1
 Pattern-based examples for dynamic runtime paths:
 
 ```bash
-LOCAL_RUNTIME_PATHS=mcp_*
-RUNTIME_PROFILE_PREFERENCES=mcp_*=local|default
-RUNTIME_POLICY_INTENTS=mcp_*=local_first|tool_use
+RUNTIME_POLICY_INTENTS=mcp_*=tool_use
 RUNTIME_POLICY_SCORES=mcp_*=tool_use:5
-RUNTIME_MODEL_OVERRIDES=mcp_*=openai/gpt-4.1-mini,mcp_github_actions=local:ollama/coder
+RUNTIME_MODEL_OVERRIDES=mcp_*=openai/gpt-4.1-mini
 RUNTIME_FALLBACK_OVERRIDES=mcp_*=openai/gpt-4.1-mini|openai/gpt-4.1-nano;mcp_github_actions=openai/gpt-4o-mini|openai/gpt-4.1-mini
 PROVIDER_CAPABILITY_OVERRIDES=openai/gpt-4.1-mini=reasoning|tool_use;openai/gpt-4o-mini=fast|cheap
 ```

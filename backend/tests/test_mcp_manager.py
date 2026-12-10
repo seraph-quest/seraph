@@ -8,9 +8,14 @@ import pytest
 from src.audit.repository import audit_repository
 from src.tools.mcp_manager import MCPManager
 from src.utils.background import drain_tracked_tasks
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 
-# Every test here reaches the database (#1222).
-pytestmark = pytest.mark.usefixtures("db")
+# Every test here reaches the database (#1222). Endpoint policy checks in
+# connect, add_server and update_server resolve DNS; fixture_dns answers them
+# with a public address (#1496) and is set up before db, so its socket guard
+# also covers db teardown. Private endpoints in these tests are literal
+# addresses or blocked names such as localhost, refused before any lookup.
+pytestmark = pytest.mark.usefixtures("fixture_dns", "db")
 
 
 @pytest.mark.parametrize("case", ["valid", "missing", "malformed", "duplicate", "sanitized_collision", "sanitized_name", "cross_session", "unguarded", "unsafe_schema", "oversized_schema", "missing_output_schema", "open_input", "unbounded_input", "reference_input"])
@@ -92,7 +97,7 @@ class TestMCPManager:
         assert approval_context["execution_boundaries"] == ["external_mcp"]
 
     @patch("src.tools.mcp_manager.MCPClient")
-    def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient):
+    def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient, fixture_dns):
         mock_client = MagicMock()
         tool = MagicMock()
         tool.name = "mcp_list_issues"
@@ -113,6 +118,7 @@ class TestMCPManager:
             headers={"Authorization": "Bearer token"},
         )
 
+        assert fixture_dns == ["api.github.com"]
         connected_tool = mgr.get_tools()[0]
         assert connected_tool.seraph_source_context["server_name"] == "github"
         assert connected_tool.seraph_source_context["authenticated_source"] is True

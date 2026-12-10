@@ -1,6 +1,7 @@
 import { useState, useEffect, type ReactNode } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { desktopAppStatusLine } from "../../lib/accountStatus";
 import { AccountCard, settingsActionClass, useCardDetails, type SettingsTone } from "./settingsLayout";
 
 interface DaemonStatusData {
@@ -256,21 +257,8 @@ export function DaemonStatus({ children }: {
   if (!status) {
     cardStatus = readFailed ? "Seraph can't read the desktop app's status." : "Checking the desktop app…";
     tone = readFailed ? "bad" : "off";
-  } else if (connected) {
-    cardStatus = "Desktop link is live.";
-    tone = "good";
-  } else if (isConfiguredOff) {
-    cardStatus = "The desktop app is turned off.";
-    tone = "off";
-  } else if (isPermissionBlocked) {
-    cardStatus = "The desktop app needs a permission.";
-    tone = "warn";
-  } else if (status.daemon_alive) {
-    cardStatus = "The desktop app is running and waiting for a window.";
-    tone = "warn";
   } else {
-    cardStatus = "The desktop app isn't running.";
-    tone = "off";
+    ({ status: cardStatus, tone } = desktopAppStatusLine(status));
   }
   const waitingLine = notifications.length === 0 ? undefined : notifications.length === 1
     ? "1 desktop notification is waiting. It's under Details."

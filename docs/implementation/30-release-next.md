@@ -24,7 +24,7 @@ rest of its changes.
   start of this release takes a workspace backup, then retires the legacy
   owner. After that, v2026.12.2 and older refuse the workspace ("workspace
   requires a newer compatible runtime; restore backup for downgrade"). To go
-  back, restore the backup Settings names (Cordis runtime host) with the older
+  back, restore the backup that Settings → Diagnostics → Runtime host names with the older
   release's host CLI.
 
 ### What you will notice
@@ -88,6 +88,13 @@ rest of its changes.
   If you rolled a domain back to legacy, the retirement waits. That domain keeps
   its legacy path, Settings names it, and the next start tries again once you
   cut it over to Cordis.
+- **The old local model settings are ignored** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
+  `LOCAL_MODEL`, `LOCAL_LLM_API_KEY`, `LOCAL_LLM_API_BASE`, `LOCAL_RUNTIME_*`,
+  `SERAPH_VLM_*` and `LOCAL_VLM_*` no longer do anything. Seraph logs a notice
+  naming each one that is still set, and the production preflight lists them
+  without failing. To run models on a machine you control, choose **Your own
+  server** in Settings → Model. The local runtime card in Settings →
+  Diagnostics and the screenshot folder's VLM runtime rows are gone.
 
 ### Details
 
@@ -141,6 +148,37 @@ rest of its changes.
   **Save server** adds it; tool lists, requirements, and the test, token and
   remove buttons are under **Details** too. When a later read fails, a card
   keeps its last line, turns amber and offers **Try again**.
+- **Settings → General is shorter, and the Settings redesign is complete**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
+  - Your operator session (who is signed in, when it ends, **Refresh** and
+    **Sign out**) is under a closed **Session details** on General.
+  - "Policies" is now called **Permissions**. Links to the old Policies
+    section still land there.
+  - Each permission option says in one plain line what it allows. Full tool
+    access now reads "All tools, including shell commands and the vault", and
+    Full MCP access reads "Allow MCP tools; High-Risk Approval decides when
+    to ask".
+  - The Settings footer shows the real Seraph version instead of "v0.1".
+  - The tab names are larger, and the Settings window keeps the same height
+    on every tab, so it no longer jumps when you switch tabs.
+  - On a screen narrower than 640px, the tabs stay in one row that scrolls
+    sideways, and the tab you're on is scrolled into view.
+- **Fewer mentions of OpenRouter**
+  ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). A chat
+  timeout (with or without tools), or a reply that stops early, now names where the model runs, such
+  as "NEAR took too long to answer. Try again; if it keeps happening, check
+  Settings → Model." or "Your own server took too long to answer. Check that
+  it is running, then see Settings → Model." If Seraph can't tell which, it
+  says "The model" and still points to Settings → Model. When the agent
+  times out in the chat window, the reply also says you can rephrase or
+  narrow your request. A reply that stops early also says Seraph didn't
+  retry on its own. Chat
+  without a sign-in says "Sign in to Seraph before you chat." The Background
+  jobs card, the capability checks, calendar meeting prep, the research
+  dossier, the Work Board's route-block reasons and the proposal and planning
+  errors now point to
+  Settings → Model instead of naming OpenRouter or the old "Model Fabric"
+  section. Error codes are unchanged.
 
 - **`run_command` now works on macOS** ([#1129](https://github.com/seraph-quest/seraph/issues/1129)).
   It was blocked on macOS (`platform_unsupported`). It now runs under a
@@ -184,6 +222,42 @@ rest of its changes.
   If your server is down, the request fails; nothing goes to NEAR, and there
   is no charge.
 
+- **Buttons, fields and folds look the same in Settings, Home and the
+  conversation** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  They are drawn from one small component kit: one main button per place,
+  plain secondary and quiet buttons for the rest, labelled fields with their
+  help text read aloud, and the same **Details** folds. Settings buttons are no
+  longer small uppercase outlines, status dots follow the light and dark
+  themes, and the composer's help line is now its description for screen
+  readers. Nothing a button does has changed.
+- **Goals no longer reads like a terminal** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  A priority's status is a real checkbox instead of "[ ]" / "[x]", and its
+  actions say **Inspect**, **Edit** and **Delete** instead of "?", "/" and
+  "x"; the priorities modal's **+** is **New goal**. On phones the actions are
+  always shown under the title. Priority domains show only the domains that
+  hold a priority, or one plain line when none does, instead of five bars at
+  0%. Ticking, editing and deleting work as before, and **Delete** still asks
+  first.
+- **Connections says what's connected** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)).
+  The Connections page now opens on a list with one row per connected
+  account (Telegram, each calendar and Gmail account, GitHub, Forgejo,
+  Moltbook, connectors and the desktop app), each with a status, one plain
+  line and **Open in Settings**, which opens that account in Settings →
+  Accounts. An account Seraph couldn't check says so; the others still show.
+  Permissions, Seraph's presence, the desktop shell with Telegram capture and
+  the selected item are now closed folds below the list. Nothing they do has
+  changed.
+
+- **Work opens on the board, with one New task menu**
+  ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). The eleven
+  task buttons above the board are now one **New task** button. Its menu
+  lists the kinds of task you can start, each with a plain name and a line
+  about what it does, and opens the same form as before; for example
+  **Isolated JSON formatter** is now **Tidy up JSON** and **Repository
+  repair** is **Fix code in a repository**. A kind that can't start right now
+  is shown with the reason. Which kinds are offered, and whether each can
+  start, comes from Seraph. The menu works from the keyboard.
+
 ### Fixes
 
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
@@ -194,9 +268,25 @@ rest of its changes.
   replaced your result, and after **Refresh labels** its older label list
   replaced the fresh one. That background read now leaves your result alone.
 
+- **Closing a priority right after accepting its programme no longer asks about
+  unsaved changes** ([#1378](https://github.com/seraph-quest/seraph/pull/1378)).
+  The programme panel told the priority editor its draft was saved one step
+  late, so a quick **Cancel** after **Accept** could still ask "Discard unsaved
+  changes?". The editor now hears it in the same update that accepts it.
+
 ### Internal
 
-None yet.
+- **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
+  `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,
+  `Textarea`), `Checkbox`, `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with
+  unit tests for each. The Settings layout helpers keep their names and props.
+  The unused `PixelBorder` component is deleted.
+
+- **Task types endpoint** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
+  `GET /api/work-board/task-types` is a read-only, authenticated projection
+  of the Work Board capability registry (`backend/src/work_board/task_types.py`)
+  for the cockpit's **New task** menu. It writes nothing and contacts no
+  provider.
 
 ### Decisions
 

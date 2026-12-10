@@ -4,12 +4,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from config.settings import settings
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import should_use_direct_local_chat
 from src.agent.session import session_manager
 from src.approval.exceptions import ApprovalRequired
-from src.api.chat import _bind_chat_principal
+from src.api.chat import ChatAuthorityError, _bind_chat_principal
 from src.audit.repository import audit_repository
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.vault.repository import vault_repository
@@ -94,12 +93,7 @@ class TestChatAPI:
         mock_agent.run.return_value = "I reviewed your site and saved the relevant priorities."
         mock_onboarding.return_value = mock_agent
 
-        with (
-            patch.object(settings, "local_model", "openai/local-gemma"),
-            patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-            patch.object(settings, "runtime_profile_preferences", "onboarding_agent=local-gemma-chat-thinking"),
-        ):
-            response = await client.post("/api/chat", json={"message": "natgurlain.com"})
+        response = await client.post("/api/chat", json={"message": "natgurlain.com"})
 
         assert response.status_code == 200
         mock_onboarding.assert_called_once_with("natgurlain.com")
@@ -122,15 +116,10 @@ class TestChatAPI:
         mock_agent.run.return_value = "Which exact page should I inspect?"
         mock_onboarding.return_value = mock_agent
 
-        with (
-            patch.object(settings, "local_model", "openai/local-gemma"),
-            patch.object(settings, "local_llm_api_base", "http://127.0.0.1:8000/v1"),
-            patch.object(settings, "runtime_profile_preferences", "onboarding_agent=local-gemma-chat-thinking"),
-        ):
-            response = await client.post(
-                "/api/chat",
-                json={"message": "Check the website and get the goals from it"},
-            )
+        response = await client.post(
+            "/api/chat",
+            json={"message": "Check the website and get the goals from it"},
+        )
 
         assert response.status_code == 200
         mock_onboarding.assert_called_once_with("Check the website and get the goals from it")
@@ -609,8 +598,11 @@ class TestChatAPI:
 
     async def test_chat_principal_missing_or_forged_fails_closed(self):
         with patch("src.api.chat.get_current_trust_principal", return_value=None):
-            with pytest.raises(Exception, match="authenticated operator"):
+            with pytest.raises(ChatAuthorityError, match="Sign in to Seraph before you chat.") as missing:
                 _bind_chat_principal("session-from-server")
+        assert missing.value.message == "Sign in to Seraph before you chat."
+        assert missing.value.status_code == 401
+        assert missing.value.code == "chat_authentication_required"
 
         forged = TrustPrincipal(
             principal_id="operator:forged",

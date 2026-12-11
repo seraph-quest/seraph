@@ -15,7 +15,6 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import { useOptionalOperatorAuth } from "../auth/OperatorAuthGate";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
-import { RelatedSourcesReview } from "./ConnectionSyncPanel";
 import { SERAPH_BUILD_ID } from "../../config/release";
 import { useChatStore } from "../../stores/chatStore";
 import { useQuestStore } from "../../stores/questStore";
@@ -117,6 +116,7 @@ import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
 import { CommandPalette } from "./CommandPalette";
 import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
+import { VerifiedResultPreview } from "./VerifiedResultPreview";
 import { activeGoalCandidates, collectGoalTitles, findCurrentGoal, outcomeStateForReceipt } from "./goalHelpers";
 import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity, buildActivityLedgerGroups, deriveActivitySummary, normalizeActivityLedgerEntry } from "./activityLedgerModel";
 import { boardBoundJobMatchesReference, boardBoundRecord, isBoardBoundWorkflowRun, isBrowserResultReference, isCalendarResultReference, normalizeBoardBoundWorkflowJob, normalizeBoardBrowserResult, normalizeBoardCalendarResult, type BoardArtifactRecord, type BoardBoundWorkflowRun, type BoardBrowserResultPreview, type BoardCalendarResultPreview } from "./boardBoundResults";
@@ -9894,81 +9894,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             </>
           );
         })()}
-        {selectedInspector.kind === "artifact" && browserResultRequested && (
-          <section className="cockpit-inspector-stack" aria-label="Verified browser result preview">
-            {selectedBrowserResult ? (
-              <>
-                <div className="cockpit-inspector-stack-row">
-                  <div className="cockpit-key">browser result</div>
-                  <div className="cockpit-value">verified extraction readback</div>
-                  <div className="cockpit-value">
-                    requests {selectedBrowserResult.request_count ?? "unavailable"}
-                  </div>
-                </div>
-                <section className="cockpit-inspector-stack-row" aria-label="Verified browser result extracts">
-                  <div className="cockpit-key">extracts</div>
-                  {selectedBrowserResult.extracts.length > 0 ? selectedBrowserResult.extracts.map((extract, index) => (
-                    <div key={`browser-extract:${index}:${extract.action_index}`} className="cockpit-inspector-detail">
-                      <div className="cockpit-value">
-                        extract {index + 1} · action {extract.action_index + 1}
-                        {extract.attribute ? ` · attribute ${extract.attribute}` : " · page text"}
-                      </div>
-                      <pre className="cockpit-inspector-value">{extract.value}</pre>
-                    </div>
-                  )) : (
-                    <div className="cockpit-value">No extracted values.</div>
-                  )}
-                </section>
-                <section className="cockpit-inspector-stack-row" aria-label="Verified browser result checks">
-                  <div className="cockpit-key">checks</div>
-                  {selectedBrowserResult.checks.length > 0 ? selectedBrowserResult.checks.map((check, index) => (
-                    <div key={`browser-check:${index}:${check.kind}`} className="cockpit-value">
-                      check {index + 1} · {check.kind} · {check.passed ? "passed" : "failed"}
-                      {check.actual_digest ? ` · actual ${check.actual_digest}` : ""}
-                    </div>
-                  )) : (
-                    <div className="cockpit-value">No checks recorded.</div>
-                  )}
-                </section>
-              </>
-            ) : (
-              <div
-                className="cockpit-feedback-status"
-                role="status"
-                aria-label="Browser result preview unavailable; verified artifact metadata remains available."
-              >
-                Browser result preview unavailable; verified artifact metadata remains available. Refresh task evidence and retry.
-              </div>
-            )}
-          </section>
-        )}
-        {selectedInspector.kind === "artifact" && calendarResultRequested && (
-          <section className="cockpit-inspector-stack" aria-label="Verified calendar preparation result">
-            {selectedCalendarResult ? (
-              <>
-                <div className="cockpit-inspector-stack-row">
-                  <div className="cockpit-key">calendar result</div>
-                  <div className="cockpit-value">verified preparation readback</div>
-                  <div className="cockpit-value">event binding {selectedCalendarResult.event_key} · revision {selectedCalendarResult.event_revision}</div>
-                </div>
-                <section className="cockpit-inspector-stack-row" aria-label="Verified calendar preparation text">
-                  <div className="cockpit-key">summary</div>
-                  <pre className="cockpit-inspector-value whitespace-pre-wrap">{selectedCalendarResult.summary}</pre>
-                  {selectedCalendarResult.related_sources && <RelatedSourcesReview related={selectedCalendarResult.related_sources} ownerPrincipalId={operatorAuth.principalId} ownerSessionId={operatorAuth.sessionId} />}
-                  {(["agenda", "questions", "risks", "preparation_steps"] as const).map((field) => (
-                    <div key={field} className="cockpit-inspector-detail">
-                      <div className="cockpit-key">{field.replace(/_/g, " ")}</div>
-                      {selectedCalendarResult[field].length > 0 ? selectedCalendarResult[field].map((item, index) => <pre key={`${field}:${index}`} className="cockpit-inspector-value whitespace-pre-wrap">{item}</pre>) : <div className="cockpit-value">None recorded.</div>}
-                    </div>
-                  ))}
-                </section>
-              </>
-            ) : (
-              <div className="cockpit-feedback-status" role="status" aria-label="Calendar result preview unavailable; verified artifact metadata remains available.">
-                Calendar preparation preview unavailable; verified artifact metadata remains available. Refresh task evidence and retry.
-              </div>
-            )}
-          </section>
+        {selectedInspector.kind === "artifact" && (
+          <VerifiedResultPreview
+            browserResult={selectedBrowserResult}
+            browserResultRequested={browserResultRequested}
+            calendarResult={selectedCalendarResult}
+            calendarResultRequested={calendarResultRequested}
+            ownerPrincipalId={operatorAuth.principalId}
+            ownerSessionId={operatorAuth.sessionId}
+          />
         )}
         <div className="cockpit-inspector-details">
           {Object.entries(details).map(([key, value]) => (

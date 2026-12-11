@@ -1399,6 +1399,46 @@ owner epoch in place. The readiness seam refuses access while off, during
 management-only startup, or if the reviewed plugin or canonical state provider
 is unavailable. See [ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md).
 
+### Coach journal and Keel import (#1473)
+
+The selected Cordis Coach service attaches a retained Python journal provider.
+The HTTP routes project that service. The provider rechecks the exact owner
+epoch and current operator credential inside the canonical transaction at every
+read or effect. When Coach is off, the journal has no serving path. The
+canonical database and its ordinary backup and restore retain the journal.
+
+Import takes one standalone SQLite export. A raw WAL-mode database can omit
+rows that still live in its write-ahead log. Make an export with SQLite
+`VACUUM INTO` from a read-only source connection. Keep the export private.
+Send its bytes to the authenticated
+`POST /api/coach/journal/import-keel` endpoint as
+`application/octet-stream`. The response counts imported rows by kind. The
+same logical export replays as a no-op, leaving any later journal edits intact.
+A different export for the same owner needs separate review. The import opens
+the input in memory and never writes to the Keel file.
+
+| Keel table | Canonical destination and field mapping |
+| --- | --- |
+| `threads` | Private thread retains `id`, `title`, the original messages JSON text, `created_at`, `updated_at`, `mode`, `about_record` and `deleted_at`. |
+| `records` | Private record retains `id`, `type`, `title`, `status`, the original data JSON text, `confirmed`, `thread_id`, `due_at`, `created_at`, `updated_at` and `deleted_at`. A `goal` is created through Goals with the same title, dates and projected status, with proactive execution off. Its original fields remain private import metadata on a link to that Goal. A deleted source Goal imports as abandoned. |
+| `principle_outcomes` | Private outcome retains `id`, `principle_id`, `worked`, `note`, `thread_id` and `created_at`. |
+| `practice` | Private practice retains `id`, `record_id`, `kind`, `note`, `thread_id` and `created_at`. |
+| `activity` | Private activity retains `id`, `exercise`, `day`, `at`, `record_id` and `thread_id`. |
+| `kv` | Private settings retain each `key` and original `value`, including rhythms, rest days, snoozes, check-in marks, weekly completion and the stored speech vocabulary. The vocabulary has no runtime use. |
+| `records_fts` | Derived search rows are rebuilt in the private Coach index from live journal records. |
+
+A private full-text search takes its query in a POST body and returns only
+active records owned by the current operator. Drafts remain drafts until
+kept. Calibration counts kept and reviewed decisions with a recorded
+confidence and outcome, and shows the score after ten such reviews.
+
+Trashing or discarding a record keeps it available for undo. Restore and
+permanent deletion apply only to the exact Trash revision. Permanent delete
+and Empty Trash require an explicit confirmation. With the managed scheduler
+enabled, the selected Coach provider checks Trash hourly. The default retention
+is 30 days, and the operator can change it or select never. Turning Coach off
+stops access and its retention job.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition

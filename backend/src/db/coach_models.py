@@ -15,6 +15,7 @@ class CoachJournalItem(SQLModel, table=True):
     item_key: str = Field(primary_key=True)
     document_json: str = Field(sa_column=Column(Text, nullable=False))
     deleted_at: int | None = None
+    revision: int = Field(default=1)
     goal_id: str | None = Field(default=None, foreign_key="goals.id", ondelete="SET NULL")
 
 

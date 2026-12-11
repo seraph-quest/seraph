@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from src.coach.keel_import import decode_keel_snapshot
+from tests.support.clock import fake_clock  # noqa: F401 - fixture
 
 
 @pytest.fixture
@@ -147,7 +148,6 @@ async def coach_owners(db, monkeypatch):
     from datetime import UTC, datetime
 
     from src.auth.service import authenticate_token
-    from src.coach.journal import CoachJournalProvider
     from src.db.coach_models import ensure_coach_search
     from src.db.engine import get_session
     from src.db.models import OperatorIdentity, OperatorSession, RuntimeCompositionState
@@ -159,7 +159,7 @@ async def coach_owners(db, monkeypatch):
     activation = SeamActivation(COACH_DOMAIN, "cordis", 2, "c" * 64, DOMAIN_PROVIDERS[COACH_DOMAIN], "boot")
     monkeypatch.setattr(coach_seam, "evaluate", lambda: None)
     monkeypatch.setattr(coach_seam, "activation", activation)
-    monkeypatch.setattr(coach_seam, "_journal", CoachJournalProvider())
+    monkeypatch.setattr(coach_seam, "_journal_attached", True)
     tokens = []
     async with get_session() as session:
         await ensure_coach_search(await session.connection())
@@ -245,12 +245,12 @@ async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach
         assert await session.scalar(select(CoachKeelImport)) is None
 
 
-async def test_import_does_not_read_the_store_when_coach_is_off(keel_tables):
-    from src.coach.journal import CoachJournalProvider
+async def test_import_does_not_read_the_store_when_coach_is_off():
     from src.runtime_plugins.capability_seams import CapabilityUnavailable
+    from src.runtime_plugins.coach_seam import coach_seam
 
     with pytest.raises(CapabilityUnavailable, match="coach_bundle_not_selected"):
-        await CoachJournalProvider().import_keel_snapshot(None, decode_keel_snapshot(keel_tables))
+        coach_seam.journal()
 
 
 def test_standalone_backup_reads_losslessly_without_writing_source(keel_file, keel_tables):
@@ -296,16 +296,19 @@ async def test_private_full_text_search(keel_tables, coach_owners):
     assert await journal.search_records(operator, "goal") == []
 
 
-async def test_disposed_retained_provider_cannot_reuse_later_activation(keel_tables, coach_owners, monkeypatch):
-    from src.coach.journal import CoachImportConflict, CoachJournalProvider
+async def test_stale_retained_provider_cannot_reuse_later_epoch(keel_tables, coach_owners, monkeypatch):
+    from dataclasses import replace
+
+    from src.coach.journal import CoachImportConflict
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, _ = coach_owners
     stale = coach_seam.journal()
-    monkeypatch.setattr(coach_seam, "_journal", CoachJournalProvider())
+    monkeypatch.setattr(coach_seam, "activation", replace(stale.activation, epoch=stale.activation.epoch + 1))
 
     with pytest.raises(CoachImportConflict, match="coach_owner_changed"):
         await stale.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    assert coach_seam.journal() is not stale
 
 
 async def test_http_import_search_and_revocation(keel_file, coach_owners, monkeypatch):
@@ -356,3 +359,120 @@ async def test_invalid_goal_timestamp_keeps_import_atomic(keel_tables, coach_own
     async with get_session() as session:
         assert await session.scalar(select(Goal)) is None
         assert await session.scalar(select(CoachJournalItem)) is None
+
+
+async def test_read_already_admitted_to_http_refuses_after_concurrent_logout_commit(keel_tables, coach_owners, db):
+    import asyncio
+    from datetime import UTC, datetime
+
+    from sqlalchemy import event, text
+
+    from src.auth.service import AuthFailure
+    from src.db.engine import get_session
+    from src.db.models import OperatorSession
+    from src.runtime_plugins.coach_seam import coach_seam
+    from tests.support.sync import Signal
+
+    operator, _ = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    read_writer_attempt = Signal("Coach read reached the canonical writer")
+
+    def notice_writer_attempt(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement == "BEGIN IMMEDIATE":
+            read_writer_attempt.set()
+
+    async def read_after_logout():
+        with pytest.raises(AuthFailure, match="session_revoked"):
+            await journal.read_record(operator, "dc_1")
+
+    async with asyncio.TaskGroup() as tasks:
+        async with get_session() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            root = await session.get(OperatorSession, operator.session_id)
+            root.revoked_at = datetime(2026, 12, 11, tzinfo=UTC)
+            await session.flush()
+            target = db.engine.sync_engine
+            event.listen(target, "before_cursor_execute", notice_writer_attempt)
+            try:
+                tasks.create_task(read_after_logout())
+                await read_writer_attempt.wait()
+            finally:
+                event.remove(target, "before_cursor_execute", notice_writer_attempt)
+
+
+async def test_trash_undo_reindexes_and_cleanup_cascades(keel_tables, coach_owners, fake_clock):
+    from src.coach.journal import CoachImportConflict
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    put_in_trash = await journal.move_to_trash(operator, "records", "pr_1")
+    assert put_in_trash.deleted_at == int(fake_clock.time() * 1000)
+    assert await journal.search_records(operator, "principle") == []
+    assert await journal.list_trash(other) == []
+    assert await journal.restore_trash(operator, "records", "pr_1", revision=put_in_trash.revision + 1) is None
+    restored = await journal.restore_trash(operator, "records", "pr_1", revision=put_in_trash.revision)
+    assert restored.id == "pr_1" and restored.deleted_at is None
+    assert [row.id for row in await journal.search_records(operator, "principle")] == ["pr_1"]
+    with pytest.raises(CoachImportConflict, match="coach_record_is_not_draft"):
+        await journal.move_to_trash(operator, "records", "pr_1", discard_draft=True)
+
+    again = await journal.move_to_trash(operator, "records", "pr_1")
+    assert again.deleted_at == put_in_trash.deleted_at
+    assert not await journal.delete_trashed(operator, "records", "pr_1", revision=put_in_trash.revision)
+    assert await journal.delete_trashed(operator, "records", "pr_1", revision=again.revision)
+    async with get_session() as session:
+        assert await session.get(CoachJournalItem, (operator.operator_identity_id, "principle_outcomes", "oc_1")) is None
+        assert await session.get(CoachJournalItem, (operator.operator_identity_id, "practice", "pc_1")) is not None
+
+
+async def test_calibration_requires_ten_kept_reviews_and_ignores_trash(keel_tables, coach_owners):
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, _ = coach_owners
+    source = next(row for row in keel_tables["records"] if row["type"] == "decision")
+    source["data"] = '{"prediction_came_true": true, "confidence_pct": 75}'
+    keel_tables["records"].extend(
+        dict(source, id=f"dc_fixture_{index}", confirmed=1)
+        for index in range(9)
+    )
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    calibration = await journal.calibration(operator)
+    assert (calibration.total, calibration.reviewed, calibration.brier) == (9, 9, None)
+
+    assert (await journal.keep_draft(operator, "dc_1")).confirmed == 1
+    calibration = await journal.calibration(operator)
+    assert (calibration.total, calibration.reviewed, calibration.brier) == (10, 10, 0.0625)
+
+    await journal.move_to_trash(operator, "records", "dc_1")
+    calibration = await journal.calibration(operator)
+    assert (calibration.total, calibration.reviewed, calibration.brier) == (9, 9, None)
+
+
+async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_owners, fake_clock):
+    from src.coach.journal import DAY_MS
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    # The source contains an old deleted thread. Clear its deleted-at in this
+    # fixture so this assertion covers exactly the two deliberate trash events.
+    keel_tables["threads"][0]["deleted_at"] = None
+    journal = coach_seam.journal()
+    snapshot = decode_keel_snapshot(keel_tables)
+    await journal.import_keel_snapshot(operator, snapshot)
+    await journal.import_keel_snapshot(other, snapshot)
+    assert await journal.trash_retention(operator) == 30
+    assert await journal.set_trash_retention(other, None) is None
+    await journal.move_to_trash(operator, "records", "si_1")
+    await journal.move_to_trash(other, "records", "si_1")
+    fake_clock.advance(29 * DAY_MS / 1000)
+    assert await journal.purge_expired_trash() == 0
+    fake_clock.advance(DAY_MS / 1000)
+    assert await journal.purge_expired_trash() == 1
+    assert await journal.list_trash(operator) == []
+    assert [item.document.id for item in await journal.list_trash(other)] == ["si_1"]

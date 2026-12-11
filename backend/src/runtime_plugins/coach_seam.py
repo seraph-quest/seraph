@@ -24,20 +24,45 @@ class CoachSeam(CapabilitySeam):
             activate=self._activate_journal, deactivate=self._deactivate_journal,
         )
         self._journal: CoachJournalProvider | None = None
+        self._journal_attached = False
 
     async def _activate_journal(self) -> None:
-        from src.coach.journal import CoachJournalProvider
+        from src.scheduler.engine import get_scheduler
 
-        self._journal = CoachJournalProvider()
+        scheduler = get_scheduler()
+        if scheduler is not None:
+            scheduler.add_job(
+                self._purge_trash, "interval", id="coach_trash_retention", hours=1,
+                name="Coach Trash retention", coalesce=True, max_instances=1,
+            )
+        self._journal_attached = True
 
     async def _deactivate_journal(self) -> None:
+        from src.scheduler.engine import get_scheduler
+
+        self._journal_attached = False
         self._journal = None
+        scheduler = get_scheduler()
+        if scheduler is not None and scheduler.get_job("coach_trash_retention") is not None:
+            scheduler.remove_job("coach_trash_retention")
+
+    async def _purge_trash(self) -> None:
+        if self.evaluate() is None:
+            await self.journal().purge_expired_trash()
 
     def journal(self) -> CoachJournalProvider:
         self.require()
-        if self._journal is None:
+        activation = self.activation
+        if not self._journal_attached or activation is None:
             raise CapabilityUnavailable(self._blocked("capability_provider_failed"))
+        if self._journal is None or self._journal.activation != activation:
+            from src.coach.journal import CoachJournalProvider
+
+            self._journal = CoachJournalProvider(activation)
         return self._journal
+
+    def owns_journal(self, provider: CoachJournalProvider) -> bool:
+        return self._journal_attached and self._journal is provider and self.activation == provider.activation
 
     def _blocked(self, reason: str, state: str = "blocked") -> SeamBlock:
         if reason in {"cordis_boot_proof_missing", "cordis_boot_nonce_changed"}:

@@ -200,8 +200,9 @@ def _selected_by_profile(domain: str) -> bool:
     from .profiles import OPT_IN_BUNDLES, booted_profile
     from .trust import DOMAIN_BUNDLES
     booted = booted_profile()
-    if booted is None and DOMAIN_BUNDLES.get(domain) in OPT_IN_BUNDLES:
-        return False
+    bundle = DOMAIN_BUNDLES.get(domain)
+    if bundle in OPT_IN_BUNDLES:
+        return booted is not None and bundle in booted.profile.bundles
     return booted is None or not any(domain in plugins and bundle not in booted.profile.bundles
                                      for bundle, plugins in DROPPABLE_BUNDLES.items())
 

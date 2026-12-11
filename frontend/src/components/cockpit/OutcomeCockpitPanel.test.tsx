@@ -434,7 +434,7 @@ describe("OutcomeCockpitPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load current work" }));
     expect(onLoadWork).toHaveBeenCalledOnce();
 
-    // Once loaded (or stale/degraded with work shown), the load action stays hidden as before.
+    // A failed scoped load can be retried even when fallback work is shown.
     rerender(<OutcomeCockpitPanel {...fixtureModel({})} onLoadWork={onLoadWork} workLoadState="stale" />);
     expect(screen.getByRole("button", { name: "Load current work" })).toBeEnabled();
 

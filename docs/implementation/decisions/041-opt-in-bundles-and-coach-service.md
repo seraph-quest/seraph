@@ -5,7 +5,7 @@ title: "ADR-041: Opt-in bundles and the coach service"
 
 # ADR-041: Opt-in bundles and the coach service
 
-**Status:** Accepted target under [#1471](https://github.com/seraph-quest/seraph/issues/1471) (parent epic [#1470](https://github.com/seraph-quest/seraph/issues/1470)), effective on the independently reviewed merge to `develop`. The same pull request ships the opt-in mechanism and an empty coach plugin; the coach's behaviour is **Planned** for the later children of #1470. [Development Status](../STATUS.md) owns what is shipped.
+**Status:** Accepted target under [#1471](https://github.com/seraph-quest/seraph/issues/1471) (parent epic [#1470](https://github.com/seraph-quest/seraph/issues/1470)), effective on the independently reviewed merge to `develop`. The same pull request adds the opt-in mechanism and an empty coach plugin; the coach's behaviour is **Planned** for the later children of #1470. [Development Status](../STATUS.md) owns what is shipped.
 
 **Decision class:** Amends [ADR-036](./036-dsh-style-plugin-structure.md) §4 (bundle table) and §6 (profiles and patch rules). Every other ADR-036 rule stays in force, and so do [ADR-026](./026-all-plugin-cordis-architecture.md)'s trust boundaries, [ADR-035](./035-near-tee-hosted-inference-only.md), [ADR-037](./037-no-local-cost-limits.md), [ADR-040](./040-operator-own-model-server.md) and the [no-evals boundary](../00-project-constitution.md#no-evals-and-provider-free-implementation).
 
@@ -36,7 +36,7 @@ An **opt-in bundle** is a reviewed bundle that is off until the operator turns i
 
 - **No hot reload.** The patch file is read once per start. Editing it changes nothing in a running Seraph.
 - **The normal profile path.** On the next start, drain, dispose and start run as for any other profile change: the composition validates the patch, the managed supervisor starts the tree with the new scope, the boot cutover runs, the seams attach. A start with the bundle off never composes its plugins, so no coach route, job, timer or model call exists.
-- **Nothing else moves.** Each plugin's digest covers only its own spec and files, so turning the coach on or off changes no other domain's owner, epoch or digest, and no work bound to another domain is invalidated.
+- **Nothing else moves.** Selecting or omitting the coach does not change any other plugin's spec or reviewed file hashes, so turning the coach on or off changes no other domain's owner, epoch or digest, and no work bound to another domain is invalidated.
 - **The coach's owner row.** Its domain row `seraph.coach.v1` is added once to every inventory by the additive optional-domain rule, using the existing legacy initial state. The initial row grants no serving path. It is cut over to Cordis only at a start that selects the bundle and proves its plugin, as the other proof-gated domains are. Turning the bundle off leaves the row as it is, and turning it on again does not cut it over a second time. A Cordis-owned coach row whose plugin is not composed simply stays inactive. An already-retired workspace keeps its retirement marker throughout.
 
 ### 3. Data while the bundle is off
@@ -78,7 +78,7 @@ The implementation in the same pull request must prove, deterministically and wi
 - with no enable row, in every reviewed profile, the coach plugin is not composed (the child's scope drops it) and the dump shows `seraph-coach` as `not_selected`;
 - a profile patch that sets the enable row, a non-boolean value and a duplicate row are refused;
 - with the operator patch on, the composition selects `seraph-coach`, the child composes and proves the coach plugin, and the coach seam is active;
-- on a retired workspace with the bundle off, the seeded initial row cannot serve. Its first enable proves the Cordis plugin before cutover. Subsequent off/on restarts preserve the coach owner row's epoch and digest, the retirement marker, and the data written while on. Unrelated domain owners, digests and epochs remain unchanged on every toggle;
+- on a retired workspace with the bundle off, the seeded initial row cannot serve. Its first enable proves the Cordis plugin before cutover. Subsequent off/on restarts preserve the coach owner row's epoch and digest and the retirement marker. A fixture in the canonical database stands in for coach data until #1473 defines the journal schema. Unrelated domain owners, digests and epochs remain unchanged on every toggle;
 - while off the coach seam refuses with `coach_bundle_not_selected`, also in an uncomposed process, and the unscoped launcher path cannot activate the coach;
 - a mismatched scope, absent coach proof, and unavailable mandatory persistence cannot admit coach reads or writes. The operator-facing state identifies which condition blocked the service. When the failure is specific to the coach provider, the otherwise healthy base app continues serving. Later consumers must prove stale work cannot bypass the read and effect fences.
 

@@ -14,6 +14,8 @@ import "./CoachPane.css";
 
 type View = "home" | "journal" | "conversations" | "progress" | "trash";
 
+const cellMarks: Record<string, string> = { Done: "✓", Due: "!", Missed: "×", Rest: "–", "–": "·" };
+
 const views: { id: View; title: string }[] = [
   { id: "home", title: "Home" },
   { id: "journal", title: "Journal" },
@@ -458,10 +460,14 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation }
                     .format(new Date(`${day}T00:00:00Z`))}
                 </th>)}</tr></thead>
                 <tbody>{grid.rows.map(({ id, label, cells }) => <tr key={id}><th scope="row">{label}</th>
-                  {cells.map((cell, index) => <td data-state={cell} key={grid.days[index]}>{cell}</td>)}
+                  {cells.map((cell, index) => <td data-state={cell} key={grid.days[index]}>
+                    <span className="coach-grid-state">{cell}</span>
+                    <span className="coach-grid-mark" aria-hidden="true">{cellMarks[cell]}</span>
+                  </td>)}
                 </tr>)}</tbody>
               </table>
             </div>
+            <p className="coach-muted coach-grid-legend" aria-hidden="true">✓ Done · ! Due · × Missed · – Rest · · Nothing due</p>
           </>}
         </LoadState>
         <h3>Exercises</h3>

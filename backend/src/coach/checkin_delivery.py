@@ -142,9 +142,25 @@ async def finish_cockpit_claim(
         ))
 
 
+def paired_correlation(day: date, pairing_id: str) -> str:
+    return f"{day.isoformat()}:{hashlib.sha256(pairing_id.encode()).hexdigest()}"
+
+
+def matches_native_pairing(notice: NativeNotificationOutbox, device_id: str | None, pairing_id: str | None) -> bool:
+    if notice.device_id != device_id or device_id is None or pairing_id is None or not notice.correlation_id:
+        return False
+    try:
+        day = date.fromisoformat(notice.correlation_id.partition(":")[0])
+    except ValueError:
+        return False
+    return notice.correlation_id == paired_correlation(day, pairing_id)
+
+
 async def native_candidate(
     db: AsyncSession,
     notice: NativeNotificationOutbox,
+    device_id: str | None,
+    pairing_id: str | None,
 ) -> tuple[str, CheckinKind, date] | None:
     """Revalidate the pending activity day and current native recipient before a display."""
     from src.auth.service import local_root_marker_valid
@@ -154,13 +170,18 @@ async def native_candidate(
     from src.runtime_plugins.coach_seam import require_current
     from src.utils.clock import get_clock
 
-    if not context_manager.held_presence_available() or not context_manager.is_daemon_connected():
+    if (
+        not matches_native_pairing(notice, device_id, pairing_id)
+        or not context_manager.held_presence_available()
+    ):
+        return None
+    if not notice.operator_session_id or not notice.owner_principal_id or not device_id or not pairing_id:
+        return None
+    if not context_manager.coach_paired_input_is_current(notice.owner_principal_id, device_id, pairing_id):
         return None
     try:
         await require_current(db)
     except CapabilityUnavailable:
-        return None
-    if not notice.operator_session_id or not notice.owner_principal_id:
         return None
     root = await db.get(OperatorSession, notice.operator_session_id)
     if (
@@ -182,6 +203,6 @@ async def native_candidate(
     plan = await prepare_held(
         db, owner.id, kind, get_clock().now(_journal_zone()), preferences, present=True, stage=False,
     )
-    if plan.eligible and plan.day is not None and plan.day.isoformat() == notice.correlation_id:
+    if plan.eligible and plan.day is not None and paired_correlation(plan.day, pairing_id) == notice.correlation_id:
         return owner.id, kind, plan.day
     return None

@@ -23,7 +23,7 @@ from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
 from src.coach.checkin_delivery import (
-    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, held_id, prepare_held, settle_held,
+    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, held_id, paired_correlation, prepare_held, settle_held,
 )
 from src.coach.checkins import CheckinKind, RehearsalCandidate, checkin_answer_day, morning_principle
 from src.coach.rhythm import activity_day
@@ -573,14 +573,24 @@ class CoachJournalProvider:
         async with self._operator_transaction(operator) as (db, owner):
             await finish_cockpit_claim(db, owner, claim, outcome, get_clock().now(_journal_zone()))
 
-    async def offer_native_checkin(self, operator: AuthenticatedOperator, *, device_id: str) -> None:
+    async def offer_native_checkin(
+        self, operator: AuthenticatedOperator, *, device_id: str, pairing_id: str,
+    ) -> None:
         """Transfer one staged item to the existing native outbox without consuming it."""
         from src.approval.runtime import reset_runtime_context, set_runtime_context
         from src.db.models import NativeNotificationOutbox
         from src.observer.manager import context_manager
         from src.observer.native_notification_queue import ACTIVE_STATUSES, NativeNotificationQueue
 
-        if not context_manager.held_presence_available() or not context_manager.is_daemon_connected():
+        principal = operator.principal.principal_id
+
+        def can_offer() -> bool:
+            return (
+                context_manager.held_presence_available()
+                and context_manager.coach_paired_input_is_current(principal, device_id, pairing_id)
+            )
+
+        if not can_offer():
             return
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
@@ -593,17 +603,17 @@ class CoachJournalProvider:
                 if not plan.eligible or plan.day is None:
                     continue
                 work_id = held_id(owner, kind)
-                day = plan.day.isoformat()
+                correlation = paired_correlation(plan.day, pairing_id)
                 versions, active = (await db.execute(
                     select(func.count(NativeNotificationOutbox.id),
                            func.count(NativeNotificationOutbox.id).filter(NativeNotificationOutbox.status.in_(ACTIVE_STATUSES)))
                     .where(NativeNotificationOutbox.intervention_type == HELD_TYPE,
                            NativeNotificationOutbox.causation_id == work_id,
-                           NativeNotificationOutbox.correlation_id == day)
+                           NativeNotificationOutbox.correlation_id == correlation)
                 )).one()
                 if active:
                     continue
-                if not context_manager.held_presence_available() or not context_manager.is_daemon_connected():
+                if not can_offer():
                     return
                 # The canonical writer already proved the exact operator binding.
                 # This carries no new tool, model or execution grant across the boundary.
@@ -615,8 +625,8 @@ class CoachJournalProvider:
                         body="Your Coach check-in is ready in Seraph.",
                         owner_principal_id=operator.principal.principal_id,
                         operator_session_id=operator.session_id, device_id=device_id,
-                        correlation_id=day, causation_id=work_id,
-                        idempotency_key=f"{work_id}:{day}:{versions}", _db=db,
+                        correlation_id=correlation, causation_id=work_id,
+                        idempotency_key=f"{work_id}:{correlation}:{versions}", _db=db,
                     )
                 finally:
                     reset_runtime_context(tokens)

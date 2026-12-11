@@ -978,7 +978,7 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
 
     from sqlalchemy import select
     from config.settings import settings
-    from src.coach.checkin_delivery import HELD_TYPE, CockpitHandoff
+    from src.coach.checkin_delivery import HELD_TYPE, CockpitHandoff, paired_correlation
     from src.coach.checkins import CheckinKind
     from src.coach.journal_contracts import CheckinPreferences
     from src.db.engine import get_session
@@ -992,7 +992,6 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
     from tests.support.clock import use_fake_clock
 
     monkeypatch.setattr(settings, "user_timezone", "UTC")
-    monkeypatch.setattr(context_manager, "is_daemon_connected", lambda: True)
     ready = False
     monkeypatch.setattr(context_manager, "held_presence_available", lambda: ready)
     operator, other = coach_owners
@@ -1031,21 +1030,32 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         await stage()
         ready = True
         assert await journal.reserve_held_checkin(other) is None
-        await journal.offer_native_checkin(operator, device_id="desktop-1")
-        scope = {"owner_principal_id": operator.principal.principal_id, "operator_session_id": operator.session_id}
+        principal = operator.principal.principal_id
+        scope = {"owner_principal_id": principal, "operator_session_id": operator.session_id}
+        pair = {"coach_device_id": "desktop-1", "coach_pairing_id": "pair-1"}
+        # Another authenticated device or a prior pairing leaves this exact device held.
+        context_manager.record_coach_paired_input(principal, "other", "pair-1", active_window="Mail", present=True)
+        context_manager.record_coach_paired_input(principal, "desktop-1", "retired", active_window="Mail", present=True)
+        await journal.offer_native_checkin(operator, device_id="desktop-1", pairing_id="pair-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope) is None
+        context_manager.record_coach_paired_input(principal, "desktop-1", "pair-1", active_window="Mail", present=True)
+        await journal.offer_native_checkin(operator, device_id="desktop-1", pairing_id="pair-1")
         assert await native_notification_queue.claim_next(worker_id="desktop", **scope) is None
-        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="other", **scope) is None
-        claim = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="other", coach_pairing_id="pair-1", **scope) is None
+        claim = await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope)
         assert claim is not None and claim.body == "Your Coach check-in is ready in Seraph."
-        assert claim.correlation_id == "2026-12-11"
+        assert claim.correlation_id == paired_correlation(datetime(2026, 12, 11).date(), "pair-1")
         receipt = {"worker_id": "desktop", "fencing_token": claim.fencing_token, **scope}
-        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="other", **receipt)
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="other", coach_pairing_id="pair-1", **receipt)
+        assert not await native_notification_queue.mark_display_attempted(
+            claim.id, coach_device_id="desktop-1", coach_pairing_id="retired", **receipt,
+        )
         ready = False
-        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        assert not await native_notification_queue.mark_display_attempted(claim.id, **pair, **receipt)
         ready = True
         marker = await coach_seam.journal().reserve_held_checkin(operator)
         assert marker is not None and marker.kind == CheckinKind.morning
-        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        assert not await native_notification_queue.mark_display_attempted(claim.id, **pair, **receipt)
         await journal.finish_cockpit_checkin(operator, marker, CockpitHandoff.not_started)
         recovered = await journal.reserve_held_checkin(operator)
         assert recovered is not None and recovered.day == marker.day and recovered.receipt != marker.receipt
@@ -1059,29 +1069,30 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         await stage()
         await journal.checkin_answer(operator, CheckinKind.evening, record=True)
         assert await journal.reserve_held_checkin(operator) is None
-        await journal.offer_native_checkin(operator, device_id="desktop-1")
-        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1", pairing_id="pair-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope) is None
 
         # On the next day, a valid native OS handoff consumes the same slot.
         clock.advance(14 * 3600)
         await stage()
-        await journal.offer_native_checkin(operator, device_id="desktop-1")
-        actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
-        assert actual is not None and actual.correlation_id == "2026-12-12"
+        context_manager.record_coach_paired_input(principal, "desktop-1", "pair-1", active_window="Mail", present=True)
+        await journal.offer_native_checkin(operator, device_id="desktop-1", pairing_id="pair-1")
+        actual = await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope)
+        assert actual is not None and actual.correlation_id == paired_correlation(datetime(2026, 12, 12).date(), "pair-1")
         # Losing a transport claim before OS handoff must not expire the held day.
         expired = actual
         clock.advance(native_notification_queue.lease_seconds + 1)
-        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
-        await journal.offer_native_checkin(operator, device_id="desktop-1")
-        actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1", pairing_id="pair-1")
+        actual = await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope)
         assert actual is not None and actual.id != expired.id and actual.correlation_id == expired.correlation_id
         receipt = {"worker_id": "desktop", "fencing_token": actual.fencing_token, **scope}
-        assert await native_notification_queue.mark_display_attempted(actual.id, coach_device_id="desktop-1", **receipt)
-        assert not await native_notification_queue.ack(actual.id, coach_device_id="other", **receipt)
-        assert await native_notification_queue.ack(actual.id, coach_device_id="desktop-1", **receipt)
+        assert await native_notification_queue.mark_display_attempted(actual.id, **pair, **receipt)
+        assert not await native_notification_queue.ack(actual.id, coach_device_id="other", coach_pairing_id="pair-1", **receipt)
+        assert await native_notification_queue.ack(actual.id, **pair, **receipt)
         assert await coach_seam.journal().reserve_held_checkin(operator) is None
-        await journal.offer_native_checkin(operator, device_id="desktop-1")
-        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1", pairing_id="pair-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", **pair, **scope) is None
 
 
 async def test_morning_focus_stays_in_private_journal_and_prefers_unrehearsed_principles(coach_owners):
@@ -1100,3 +1111,30 @@ async def test_morning_focus_stays_in_private_journal_and_prefers_unrehearsed_pr
     assert selected is not None and selected.record_id == first.record.id and selected.title == "First"
     assert selected.record_id != draft.record.id
     assert await journal.morning_focus(other) is None
+
+
+async def test_coach_paired_handoff_blocks_pairing_publication_until_the_effect_finishes(tmp_path, monkeypatch):
+    from fastapi import HTTPException, Request
+
+    from src.api import observer
+    from src.extensions import state
+
+    monkeypatch.setattr(state, "state_path", lambda: str(tmp_path / "extension-state.json"))
+    pairing = {"owner_principal_id": "operator", "device_id": "desktop-1", "pairing_id": "pair-1"}
+
+    async def verify(_request):
+        return pairing, None
+
+    monkeypatch.setattr(observer, "_authenticate_paired_daemon", verify)
+    request = Request({"type": "http"})
+    async with observer._coach_paired_handoff(request, "operator") as proof:
+        assert proof == pairing
+        with pytest.raises(state.ExtensionStateBusy):
+            with state.held_extension_state_lock(shared=False):
+                pytest.fail("pairing publication interleaved with a native handoff")
+    with state.held_extension_state_lock(shared=False):
+        with pytest.raises(HTTPException) as unavailable:
+            async with observer._coach_paired_handoff(request, "operator"):
+                pytest.fail("effect started without current pairing proof")
+    assert unavailable.value.status_code == 503
+    assert unavailable.value.detail["code"] == "coach_pairing_state_unavailable"

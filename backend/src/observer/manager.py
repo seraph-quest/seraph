@@ -175,6 +175,7 @@ class ContextManager:
         self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
         self.broadcast_insight_ids: set[str] = set()  # sent, but not yet deleted from the queue
         self._last_desktop_input: datetime | None = None  # when the daemon last saw the user at the desktop
+        self._coach_paired_inputs: dict[tuple[str, str, str], datetime] = {}
         self._release_due = False  # held messages still have to go out
         self._release_tried: tuple[int, bool] | None = None  # the connections at the last try
         self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
@@ -688,6 +689,20 @@ class ContextManager:
         self._context.last_daemon_post = get_clock().time()
         if active_window is not None:
             self._release_held_messages()  # the daemon counts as connected only shortly after a post
+
+    def record_coach_paired_input(
+        self, owner: str, device: str, pairing: str, *, active_window: str, present: bool,
+    ) -> None:
+        """Record authenticated reports separately from ambient observer state."""
+        key = (owner, device, pairing)
+        self._coach_paired_inputs.pop(key, None)
+        if present and not is_deep_work_window(active_window):
+            self._coach_paired_inputs[key] = get_clock().now(timezone.utc)
+            if len(self._coach_paired_inputs) > 32:
+                self._coach_paired_inputs.pop(next(iter(self._coach_paired_inputs)))
+
+    def coach_paired_input_is_current(self, owner: str, device: str, pairing: str) -> bool:
+        return is_recent_activity(self._coach_paired_inputs.get((owner, device, pairing)))
 
     def record_native_notification(
         self,

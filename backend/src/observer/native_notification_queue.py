@@ -1252,6 +1252,7 @@ class NativeNotificationQueue:
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
         coach_device_id: str | None = None,
+        coach_pairing_id: str | None = None,
     ) -> NativeNotification | None:
         """Atomically claim the oldest pending notification for one worker."""
         worker = _valid_worker(worker_id)
@@ -1328,7 +1329,7 @@ class NativeNotificationQueue:
                     if candidate.intervention_type == "coach_checkin":
                         from src.coach.checkin_delivery import native_candidate
 
-                        if await native_candidate(db, candidate) is None:
+                        if await native_candidate(db, candidate, coach_device_id, coach_pairing_id) is None:
                             continue
                     if candidate.intervention_type in {"programme_digest", "programme_deadline"}:
                         from src.guardian.programme_digest import notice_claim_reason
@@ -1511,6 +1512,7 @@ class NativeNotificationQueue:
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
         coach_device_id: str | None = None,
+        coach_pairing_id: str | None = None,
     ) -> bool:
         """Record a successful daemon acknowledgement under the current fence."""
         notification_id = _validate_identifier(notification_id, field="notification_id")
@@ -1544,10 +1546,11 @@ class NativeNotificationQueue:
                 row = result.scalar_one_or_none()
                 if row is None or row.status in TERMINAL_STATUSES:
                     return False
-                if row.intervention_type == "coach_checkin" and (
-                    coach_device_id is None or row.device_id != coach_device_id
-                ):
-                    return False
+                if row.intervention_type == "coach_checkin":
+                    from src.coach.checkin_delivery import matches_native_pairing
+
+                    if not matches_native_pairing(row, coach_device_id, coach_pairing_id):
+                        return False
                 if await self._suppress_opportunity_handoff(db, row, now, worker=worker, fencing_token=fencing_token):
                     return False
                 if row.status in CLAIMED_STATUSES:
@@ -1601,6 +1604,7 @@ class NativeNotificationQueue:
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
         coach_device_id: str | None = None,
+        coach_pairing_id: str | None = None,
     ) -> bool:
         """Record an ambiguous daemon failure for explicit reconciliation.
 
@@ -1636,10 +1640,11 @@ class NativeNotificationQueue:
                 row = result.scalar_one_or_none()
                 if row is None or row.status in {"delivered", "cancelled", "unknown"}:
                     return False
-                if row.intervention_type == "coach_checkin" and (
-                    coach_device_id is None or row.device_id != coach_device_id
-                ):
-                    return False
+                if row.intervention_type == "coach_checkin":
+                    from src.coach.checkin_delivery import matches_native_pairing
+
+                    if not matches_native_pairing(row, coach_device_id, coach_pairing_id):
+                        return False
                 if row.status not in CLAIMED_STATUSES:
                     return False
                 if row.lease_expires_at is None or (_aware(row.lease_expires_at) or now) <= now:
@@ -1693,6 +1698,7 @@ class NativeNotificationQueue:
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
         coach_device_id: str | None = None,
+        coach_pairing_id: str | None = None,
     ) -> bool:
         """Fence the handoff immediately before invoking the OS display call."""
         notification_id = _validate_identifier(notification_id, field="notification_id")
@@ -1734,11 +1740,9 @@ class NativeNotificationQueue:
                     return False
                 coach_candidate = None
                 if row.intervention_type == "coach_checkin":
-                    if coach_device_id is None or row.device_id != coach_device_id:
-                        return False
                     from src.coach.checkin_delivery import native_candidate, settle_held
 
-                    coach_candidate = await native_candidate(db, row)
+                    coach_candidate = await native_candidate(db, row, coach_device_id, coach_pairing_id)
                     if coach_candidate is None:
                         return False
                 result = await db.execute(

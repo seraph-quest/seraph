@@ -491,7 +491,7 @@ async def get_observer_state(request: Request):
 _MAX_CONTEXT_REQUEST_BYTES = 1024 * 1024
 
 
-async def _require_context_ingress_auth(request: Request) -> None:
+async def _require_context_ingress_auth(request: Request) -> dict[str, str] | None:
     """Authenticate a context post before any body byte is read (#1248).
 
     The daemon posts with no Origin and no cookie; the middleware then marks
@@ -500,9 +500,11 @@ async def _require_context_ingress_auth(request: Request) -> None:
     the operator session the middleware established.
     """
     if getattr(request.state, "native_edge_ingress", False):
-        await _authenticate_paired_daemon(request)
-    elif getattr(request.state, "operator", None) is None:
+        uploader, _policy = await _authenticate_paired_daemon(request)
+        return uploader
+    if getattr(request.state, "operator", None) is None:
         raise HTTPException(status_code=401, detail={"code": "authenticated_operator_required"})
+    return None
 
 
 @router.post(
@@ -516,7 +518,7 @@ async def _require_context_ingress_auth(request: Request) -> None:
 )
 async def post_screen_context(request: Request):
     """Receive screen context from the native daemon or the operator path."""
-    await _require_context_ingress_auth(request)
+    uploader = await _require_context_ingress_auth(request)
     raw = await _read_bounded_body(
         request, limit=_MAX_CONTEXT_REQUEST_BYTES, too_large_code="context_request_too_large"
     )
@@ -525,6 +527,14 @@ async def post_screen_context(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "invalid_context_request"}) from exc
     context_manager.update_screen_context(body.active_window, body.screen_context, user_present=body.user_present)
+    if uploader is not None and body.active_window is not None:
+        from src.runtime_plugins.coach_seam import coach_seam
+
+        if coach_seam.evaluate() is None:
+            context_manager.record_coach_paired_input(
+                uploader["owner_principal_id"], uploader["device_id"], uploader["pairing_id"],
+                active_window=body.active_window, present=body.user_present,
+            )
     await log_integration_event(
         integration_type="observer_daemon",
         name="screen_context",
@@ -709,6 +719,20 @@ async def _authenticate_paired_daemon(request: Request):
         allowed_media_types=tuple(policy.allowed_media_types),
         max_content_bytes=int(policy.max_content_bytes),
     )
+
+
+@contextlib.asynccontextmanager
+async def _coach_paired_handoff(request: Request, owner: str):
+    from src.extensions.state import ExtensionStateBusy, held_extension_state_lock
+
+    try:
+        with held_extension_state_lock(shared=True):
+            uploader, _policy = await _authenticate_paired_daemon(request)
+            if uploader["owner_principal_id"] != owner:
+                raise HTTPException(status_code=403, detail={"code": "pairing_owner_mismatch"})
+            yield uploader
+    except (ExtensionStateBusy, OSError) as exc:
+        raise HTTPException(status_code=503, detail={"code": "coach_pairing_state_unavailable"}) from exc
 
 
 async def _read_bounded_body(request: Request, *, limit: int, too_large_code: str = "capture_too_large") -> bytes:
@@ -3077,9 +3101,12 @@ async def get_next_native_notification(
     if worker_id is None:
         raise HTTPException(status_code=401, detail="worker_id is required for daemon polling")
     owner_principal_id, operator_session_id = _require_authenticated_daemon(request, worker_id)
-    coach_device_id = None
     from src.runtime_plugins.coach_seam import coach_seam
 
+    claim_scope = {"worker_id": worker_id, "owner_principal_id": owner_principal_id,
+                   "operator_session_id": operator_session_id}
+    notification = None
+    paired_checked = False
     if (
         request.headers.get("x-seraph-node-pairing")
         and "origin" not in request.headers and "cookie" not in request.headers
@@ -3090,19 +3117,19 @@ async def get_next_native_notification(
         from src.runtime_plugins.capability_seams import CapabilityUnavailable
 
         try:
-            uploader, _policy = await _authenticate_paired_daemon(request)
-            if uploader["owner_principal_id"] == owner_principal_id:
-                coach_device_id = uploader["device_id"]
-                await coach_seam.journal().offer_native_checkin(request.state.operator, device_id=coach_device_id)
+            async with _coach_paired_handoff(request, owner_principal_id) as uploader:
+                await coach_seam.journal().offer_native_checkin(
+                    request.state.operator, device_id=uploader["device_id"], pairing_id=uploader["pairing_id"],
+                )
+                notification = await native_notification_queue.claim_next(
+                    **claim_scope, coach_device_id=uploader["device_id"], coach_pairing_id=uploader["pairing_id"],
+                )
+                paired_checked = True
         except (AuthFailure, HTTPException, CapabilityUnavailable, CoachImportConflict, CoachJournalAccessDenied):
             # Coach does not stop existing native notifications.
-            coach_device_id = None
-    notification = await native_notification_queue.claim_next(
-        worker_id=worker_id,
-        owner_principal_id=owner_principal_id,
-        operator_session_id=operator_session_id,
-        coach_device_id=coach_device_id,
-    )
+            pass
+    if not paired_checked:
+        notification = await native_notification_queue.claim_next(**claim_scope)
     if notification is None:
         if _empty_poll_audit_due(worker_id):
             await log_integration_event(
@@ -3163,6 +3190,7 @@ async def _authenticated_notification_receipt(request: Request, model: type[_Rec
         if uploader["owner_principal_id"] != owner_principal_id:
             raise HTTPException(status_code=403, detail={"code": "pairing_owner_mismatch"})
         request.state.coach_receipt_device_id = uploader["device_id"]
+        request.state.coach_receipt_pairing_id = uploader["pairing_id"]
     elif getattr(request.state, "operator", None) is None:
         raise HTTPException(status_code=401, detail="authenticated daemon request is required")
     raw = await _read_bounded_body(
@@ -3205,6 +3233,7 @@ async def ack_native_notification(
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
         coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
+        coach_pairing_id=getattr(request.state, "coach_receipt_pairing_id", None),
     )
     intervention_id = notification.intervention_id if notification is not None else None
     if acked and intervention_id:
@@ -3255,6 +3284,7 @@ async def fail_native_notification(
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
         coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
+        coach_pairing_id=getattr(request.state, "coach_receipt_pairing_id", None),
     )
     await log_integration_event(
         integration_type="observer_daemon",
@@ -3278,14 +3308,25 @@ async def mark_native_notification_display_attempted(
     body, owner_principal_id, operator_session_id = await _authenticated_notification_receipt(
         request, NotificationDisplayAttemptRequest
     )
-    marked = await native_notification_queue.mark_display_attempted(
-        notification_id,
-        worker_id=body.worker_id,
-        fencing_token=body.fencing_token,
-        owner_principal_id=owner_principal_id,
-        operator_session_id=operator_session_id,
-        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
-    )
+    scope = {
+        "worker_id": body.worker_id, "fencing_token": body.fencing_token,
+        "owner_principal_id": owner_principal_id, "operator_session_id": operator_session_id,
+    }
+    # The ordinary mark path never marks a Coach notice. Identify a Coach
+    # row through the same owner scope before taking its extra pairing lock.
+    current = None
+    if getattr(request.state, "coach_receipt_device_id", None) is not None:
+        current = await native_notification_queue.get(
+            notification_id, owner_principal_id=owner_principal_id, operator_session_id=operator_session_id,
+        )
+    if current is not None and current.intervention_type == "coach_checkin":
+        async with _coach_paired_handoff(request, owner_principal_id) as uploader:
+            marked = await native_notification_queue.mark_display_attempted(
+                notification_id, **scope, coach_device_id=uploader["device_id"],
+                coach_pairing_id=uploader["pairing_id"],
+            )
+    else:
+        marked = await native_notification_queue.mark_display_attempted(notification_id, **scope)
     await log_integration_event(
         integration_type="observer_daemon",
         name="notifications",

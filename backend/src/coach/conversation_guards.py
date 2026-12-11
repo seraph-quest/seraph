@@ -161,29 +161,30 @@ def grounding(text: str, sources: Iterable[str]) -> float:
     return sum(word in ordinary for word in wanted) / len(wanted) if wanted else 0.0
 
 
-_PERCENTAGE: Final = r"(?<![\d.,+-])([0-9]{1,3})\s*(?:%|percent\b|per cent\b)(?!\d)"
-_MARKED_CONFIDENCE: Final = re.compile(
-    rf"{_PERCENTAGE}\s+(?:confident|sure|certain)\b|"
-    rf"\b(?:confidence|confident|sure|certain)(?:\s+(?:is|of|at))?\s*[:(]?\s*{_PERCENTAGE}",
+_FIRST_PERSON_CONFIDENCE: Final = re.compile(
+    r"i(?:'m| am)\s+([0-9]{1,3})\s*(?:%|percent|per cent)\s+(?:confident|sure|certain)[.!]?",
     re.IGNORECASE,
 )
-_CONFIDENCE_CONTEXT: Final = re.compile(r"\b(?:confidence|confident|sure|certain)\b", re.IGNORECASE)
-_CONFIDENCE_QUESTION: Final = re.compile(r"\bhow (?:confident|sure|certain)\b|\bconfidence (?:as|in)\b", re.IGNORECASE)
-_CONFIDENCE_ANSWER: Final = re.compile(r"\s*([0-9]{1,3})\s*(?:%|percent|per cent)?[.!]?\s*", re.IGNORECASE)
+_CONFIDENCE_QUESTION: Final = re.compile(
+    r"how (?:confident|sure|certain) are you(?:,? (?:as a percentage|in percent))?\?",
+    re.IGNORECASE,
+)
+_CONFIDENCE_ANSWER: Final = re.compile(
+    r"([0-9]{1,3})\s*(?:%|percent|per cent)?[.!]?",
+    re.IGNORECASE,
+)
 
 
 def _stated_confidence(context: TurnContext) -> int | None:
-    if _CONFIDENCE_QUESTION.search(context.previous_coach):
-        answer = _CONFIDENCE_ANSWER.fullmatch(context.latest)
+    latest = " ".join(context.latest.translate(_APOSTROPHE).split())
+    statement = _FIRST_PERSON_CONFIDENCE.fullmatch(latest)
+    if statement:
+        return int(statement[1])
+    question = " ".join(context.previous_coach.split())
+    if _CONFIDENCE_QUESTION.fullmatch(question):
+        answer = _CONFIDENCE_ANSWER.fullmatch(latest)
         if answer:
             return int(answer[1])
-    for turn in reversed(context.user):
-        if not _CONFIDENCE_CONTEXT.search(turn):
-            continue
-        values = [first or second for first, second in _MARKED_CONFIDENCE.findall(turn)]
-        if len(values) != 1 or _NEGATION.search(turn.lower().translate(_APOSTROPHE)):
-            return None
-        return int(values[0])
     return None
 
 

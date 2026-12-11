@@ -1064,7 +1064,8 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         assert actual is not None and actual.correlation_id == "2026-12-12"
         receipt = {"worker_id": "desktop", "fencing_token": actual.fencing_token, **scope}
         assert await native_notification_queue.mark_display_attempted(actual.id, coach_device_id="desktop-1", **receipt)
-        assert await native_notification_queue.ack(actual.id, **receipt)
+        assert not await native_notification_queue.ack(actual.id, coach_device_id="other", **receipt)
+        assert await native_notification_queue.ack(actual.id, coach_device_id="desktop-1", **receipt)
         assert await coach_seam.journal().reserve_held_checkin(operator) is None
         await journal.offer_native_checkin(operator, device_id="desktop-1")
         assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None

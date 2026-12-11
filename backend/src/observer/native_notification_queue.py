@@ -1510,6 +1510,7 @@ class NativeNotificationQueue:
         fencing_token: int | None = None,
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
+        coach_device_id: str | None = None,
     ) -> bool:
         """Record a successful daemon acknowledgement under the current fence."""
         notification_id = _validate_identifier(notification_id, field="notification_id")
@@ -1542,6 +1543,10 @@ class NativeNotificationQueue:
                 )
                 row = result.scalar_one_or_none()
                 if row is None or row.status in TERMINAL_STATUSES:
+                    return False
+                if row.intervention_type == "coach_checkin" and (
+                    coach_device_id is None or row.device_id != coach_device_id
+                ):
                     return False
                 if await self._suppress_opportunity_handoff(db, row, now, worker=worker, fencing_token=fencing_token):
                     return False
@@ -1595,6 +1600,7 @@ class NativeNotificationQueue:
         fencing_token: int | None = None,
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
+        coach_device_id: str | None = None,
     ) -> bool:
         """Record an ambiguous daemon failure for explicit reconciliation.
 
@@ -1629,6 +1635,10 @@ class NativeNotificationQueue:
                 )
                 row = result.scalar_one_or_none()
                 if row is None or row.status in {"delivered", "cancelled", "unknown"}:
+                    return False
+                if row.intervention_type == "coach_checkin" and (
+                    coach_device_id is None or row.device_id != coach_device_id
+                ):
                     return False
                 if row.status not in CLAIMED_STATUSES:
                     return False

@@ -1459,8 +1459,8 @@ reminder in the held insight store, where it stays until a local surface can
 receive it, the day is answered, or the next due day replaces it.
 
 The cockpit uses its authenticated WebSocket connection. A paired desktop
-daemon can receive the same reminder through its existing native notification
-outbox. Both wait for the shared held-presence gate. Away, meeting, deep work,
+daemon using the local operator root can receive the same reminder through
+its existing native notification outbox. Both wait for the shared held-presence gate. Away, meeting, deep work,
 winding down, focus mode and unknown activity keep the reminder held. The
 handoff is reserved once per kind and day in the canonical database. If the
 process stops after the handoff is reserved, Seraph treats delivery as uncertain

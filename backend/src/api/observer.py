@@ -3204,6 +3204,7 @@ async def ack_native_notification(
         fencing_token=body.fencing_token,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
     )
     intervention_id = notification.intervention_id if notification is not None else None
     if acked and intervention_id:
@@ -3253,6 +3254,7 @@ async def fail_native_notification(
         fencing_token=body.fencing_token,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
     )
     await log_integration_event(
         integration_type="observer_daemon",

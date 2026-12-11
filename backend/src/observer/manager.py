@@ -547,6 +547,17 @@ class ContextManager:
         self._release_due, self._release_tried = True, None
         self._release_held_messages()
 
+    def held_presence_available(self) -> bool:
+        """Shared interruptibility gate; callers still bind their own local surface."""
+        context = self.get_context()
+        return (
+            context.interruption_mode != InterruptionMode.focus.value
+            and context.user_state in _UNBLOCKED_STATES
+            and is_recent_activity(self._last_activity())
+            and not is_deep_work_window(context.active_window)
+            and not (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
+        )
+
     def _release_held_messages(self) -> bool:
         """Start the delivery still owed, if the user is present and free and a transport is connected.
 
@@ -554,21 +565,10 @@ class ContextManager:
         """
         if not self._release_due:
             return False
-        context = self.get_context()
         transports = self._transports()
         if transports is None:
             self._release_tried = None
-        if (
-            context.interruption_mode == InterruptionMode.focus.value
-            or context.user_state not in _UNBLOCKED_STATES
-            # The state is from the last refresh; these are from now.
-            or not is_recent_activity(self._last_activity())
-            or is_deep_work_window(context.active_window)
-            # A blocked observer does not know whether the user is free.
-            or (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
-            or transports is None
-            or transports == self._release_tried
-        ):
+        if not self.held_presence_available() or transports is None or transports == self._release_tried:
             return False
         self._release_tried = transports
         self._start_bundle_delivery("messages were held")

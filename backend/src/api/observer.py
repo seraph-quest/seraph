@@ -3077,10 +3077,31 @@ async def get_next_native_notification(
     if worker_id is None:
         raise HTTPException(status_code=401, detail="worker_id is required for daemon polling")
     owner_principal_id, operator_session_id = _require_authenticated_daemon(request, worker_id)
+    coach_device_id = None
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    if (
+        request.headers.get("x-seraph-node-pairing")
+        and "origin" not in request.headers and "cookie" not in request.headers
+        and coach_seam.evaluate() is None
+    ):
+        from src.auth.service import AuthFailure
+        from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+        from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+        try:
+            uploader, _policy = await _authenticate_paired_daemon(request)
+            if uploader["owner_principal_id"] == owner_principal_id:
+                coach_device_id = uploader["device_id"]
+                await coach_seam.journal().offer_native_checkin(request.state.operator, device_id=coach_device_id)
+        except (AuthFailure, HTTPException, CapabilityUnavailable, CoachImportConflict, CoachJournalAccessDenied):
+            # Coach does not stop existing native notifications.
+            coach_device_id = None
     notification = await native_notification_queue.claim_next(
         worker_id=worker_id,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=coach_device_id,
     )
     if notification is None:
         if _empty_poll_audit_due(worker_id):
@@ -3141,6 +3162,7 @@ async def _authenticated_notification_receipt(request: Request, model: type[_Rec
         owner_principal_id, _session_id = _require_authenticated_operator_binding(request)
         if uploader["owner_principal_id"] != owner_principal_id:
             raise HTTPException(status_code=403, detail={"code": "pairing_owner_mismatch"})
+        request.state.coach_receipt_device_id = uploader["device_id"]
     elif getattr(request.state, "operator", None) is None:
         raise HTTPException(status_code=401, detail="authenticated daemon request is required")
     raw = await _read_bounded_body(
@@ -3182,6 +3204,7 @@ async def ack_native_notification(
         fencing_token=body.fencing_token,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
     )
     intervention_id = notification.intervention_id if notification is not None else None
     if acked and intervention_id:
@@ -3231,6 +3254,7 @@ async def fail_native_notification(
         fencing_token=body.fencing_token,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
     )
     await log_integration_event(
         integration_type="observer_daemon",
@@ -3260,6 +3284,7 @@ async def mark_native_notification_display_attempted(
         fencing_token=body.fencing_token,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
     )
     await log_integration_event(
         integration_type="observer_daemon",

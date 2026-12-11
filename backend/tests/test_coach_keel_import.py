@@ -553,6 +553,8 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
         patch.chmod(0o600)
 
     expected = None
+    checkin_path = "/api/coach/journal/checkins/preferences"
+    checkin_times = {"morning": "07:45:00", "evening": "20:15:00"}
     for boot, enabled in enumerate((True, False, True)):
         write_patch(enabled)
         server = managed_support.start(spawned, base, name=f"journal-{boot}")
@@ -567,6 +569,8 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                 )
                 assert receipt.status_code == 200, receipt.text
                 assert receipt.json()["disposition"] == "imported"
+                saved = client.put(checkin_path, json=checkin_times)
+                assert saved.status_code == 200 and saved.json() == checkin_times
                 # A Coach thread/message and its document JSON never become
                 # normal chat history/search or canonical recall records.
                 for path in (
@@ -577,12 +581,16 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                     assert general.status_code == 200, general.text
                     assert "My thread" not in general.text and "future_field" not in general.text
             record = client.get("/api/coach/journal/records/dc_1")
+            preferences = client.get(checkin_path)
             if enabled:
+                assert preferences.status_code == 200 and preferences.json() == checkin_times
                 assert record.status_code == 200, record.text
                 if boot == 0:
                     expected = record.json()
                 assert record.json() == expected
             else:
+                assert preferences.status_code == 503
+                assert preferences.json()["detail"]["code"] == "coach_bundle_not_selected"
                 assert record.status_code == 503
                 assert record.json()["detail"]["code"] == "coach_bundle_not_selected"
                 assert "future_field" not in record.text
@@ -657,9 +665,10 @@ async def test_coach_retention_job_exists_only_during_attachment_and_uses_schedu
     monkeypatch.setattr(runtime_lifecycle, "run_gated", blocked)
     await seam._activate_journal()
     try:
-        job = scheduler.jobs["coach_trash_retention"]
-        await job()
-        assert seen == ["coach_trash_retention"]
+        assert set(scheduler.jobs) == {"coach_trash_retention", "coach_checkins"}
+        await scheduler.jobs["coach_trash_retention"]()
+        await scheduler.jobs["coach_checkins"]()
+        assert seen == ["coach_trash_retention", "coach_checkins"]
     finally:
         await seam._deactivate_journal()
     assert scheduler.jobs == {}
@@ -889,3 +898,205 @@ async def test_import_never_supplies_sessions_to_consolidation_or_strategist_con
     state = await build_guardian_state(service_id=STRATEGIST_SERVICE_ID)
     projected = repr(state)
     assert "My thread" not in projected and "future_field" not in projected
+
+
+async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(keel_tables, coach_owners, monkeypatch):
+    import asyncio
+    from datetime import UTC, date, datetime, time
+
+    from config.settings import settings
+    from src.coach.checkins import CheckinKind
+    from src.coach.journal_contracts import CheckinPreferences
+    from src.runtime_plugins.coach_seam import coach_seam
+    from tests.support.clock import use_fake_clock
+
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    preferences = CheckinPreferences(morning=time(8, 15), evening=time(19))
+    assert await journal.set_checkin_preferences(operator, preferences) == preferences
+    assert await coach_seam.journal().checkin_preferences(operator) == preferences
+    assert await journal.checkin_preferences(other) == CheckinPreferences()
+
+    start = datetime(2026, 12, 10, 23, 55, tzinfo=UTC).timestamp()
+    with use_fake_clock(start=start) as clock:
+        morning = await journal.checkin_answer(operator, CheckinKind.morning, record=True)
+        assert morning.answered and morning.day == date(2026, 12, 10)
+        assert [item.exercise for item in await journal.activity_between(operator, morning.day, morning.day)] == ["acted_as"]
+
+        clock.advance(10 * 60)
+        first, second = await asyncio.gather(
+            journal.checkin_answer(operator, CheckinKind.evening, record=True),
+            journal.checkin_answer(operator, CheckinKind.evening, record=True),
+        )
+        assert first == second and first.answered and first.day == date(2026, 12, 10)
+        activities = await coach_seam.journal().activity_between(operator, first.day, first.day)
+        assert [activity.exercise for activity in activities] == ["evening", "acted_as"]
+        assert not (await journal.checkin_answer(other, CheckinKind.evening)).answered
+
+        clock.advance(4 * 3600)
+        evening = await coach_seam.journal().checkin_answer(operator, CheckinKind.evening)
+        assert not evening.answered and evening.day == date(2026, 12, 11)
+
+
+async def test_checkin_http_preferences_and_answer_are_private(coach_owners, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from config.settings import settings
+    from src.auth.service import revoke_session
+    from tests.support.application import serving_app
+
+    operator, _ = coach_owners
+    assert operator is not None
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    async with AsyncClient(
+        transport=ASGITransport(app=serving_app()), base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as client:
+        prefs = "/api/coach/journal/checkins/preferences"
+        default = await client.get(prefs)
+        assert default.status_code == 200 and default.json() == {"morning": None, "evening": None}
+        assert default.headers["cache-control"] == "no-store"
+        assert (await client.put(prefs, json={"morning": "08:15+01:00"})).status_code == 422
+        updated = await client.put(prefs, json={"morning": "08:15"})
+        assert updated.status_code == 200 and updated.json() == {"morning": "08:15:00", "evening": None}
+
+        kind = "/api/coach/journal/checkins/morning/answer"
+        before = await client.get(kind)
+        assert before.status_code == 200 and not before.json()["answered"]
+        after = await client.post(kind)
+        assert after.status_code == 200 and after.json()["answered"]
+        assert after.headers["cache-control"] == "no-store"
+        await revoke_session(operator.session_id)
+        assert (await client.get(kind)).status_code == 401
+
+
+async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(coach_owners, monkeypatch):
+    from datetime import UTC, datetime, time
+
+    from sqlalchemy import select
+    from config.settings import settings
+    from src.coach.checkin_delivery import HELD_TYPE, CockpitHandoff
+    from src.coach.checkins import CheckinKind
+    from src.coach.journal_contracts import CheckinPreferences
+    from src.db.engine import get_session
+    from src.db.models import QueuedInsight, RuntimeCompositionState
+    from src.observer.insight_queue import insight_queue
+    from src.observer.manager import context_manager
+    from src.observer.native_notification_queue import native_notification_queue
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.lifecycle import Activation, LifecycleBlocked, _TICK
+    from src.runtime_plugins.ownership import DOMAIN_PROVIDERS, SCHEDULER_DOMAIN, legacy_composition_digest
+    from tests.support.clock import use_fake_clock
+
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    monkeypatch.setattr(context_manager, "is_daemon_connected", lambda: True)
+    ready = False
+    monkeypatch.setattr(context_manager, "held_presence_available", lambda: ready)
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.set_checkin_preferences(operator, CheckinPreferences(morning=time(8), evening=time(18)))
+    activation = Activation(
+        SCHEDULER_DOMAIN, "legacy", 1, legacy_composition_digest(SCHEDULER_DOMAIN), None, "test",
+    )
+    async with get_session() as db:
+        db.add(RuntimeCompositionState(
+            runtime_domain=SCHEDULER_DOMAIN, owner_kind=activation.owner_kind, epoch=activation.epoch,
+            composition_digest=activation.composition_digest, state="ready", provider=DOMAIN_PROVIDERS[SCHEDULER_DOMAIN],
+        ))
+
+    async def stage():
+        token = _TICK.set(activation)
+        try:
+            await coach_seam.journal().stage_held_checkins()
+        finally:
+            _TICK.reset(token)
+
+    start = datetime(2026, 12, 10, 8, tzinfo=UTC).timestamp()
+    with use_fake_clock(start=start) as clock:
+        with pytest.raises(LifecycleBlocked, match="coach_checkins_scheduler_tick_required"):
+            await journal.stage_held_checkins()
+        await stage()
+        assert await journal.reserve_held_checkin(operator) is None
+        clock.advance(24 * 3600 + 1)
+        assert await insight_queue.peek_all() == []
+        assert await insight_queue.drain() == []
+        async with get_session() as db:
+            held = await db.scalar(select(QueuedInsight).where(QueuedInsight.intervention_type == HELD_TYPE))
+            assert held is not None and held.content == "2026-12-10"
+
+        # Tomorrow replaces yesterday and another identity cannot take it.
+        await stage()
+        ready = True
+        assert await journal.reserve_held_checkin(other) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        scope = {"owner_principal_id": operator.principal.principal_id, "operator_session_id": operator.session_id}
+        assert await native_notification_queue.claim_next(worker_id="desktop", **scope) is None
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="other", **scope) is None
+        claim = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert claim is not None and claim.body == "Your Coach check-in is ready in Seraph."
+        assert claim.correlation_id == "2026-12-11"
+        receipt = {"worker_id": "desktop", "fencing_token": claim.fencing_token, **scope}
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="other", **receipt)
+        ready = False
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        ready = True
+        marker = await coach_seam.journal().reserve_held_checkin(operator)
+        assert marker is not None and marker.kind == CheckinKind.morning
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        await journal.finish_cockpit_checkin(operator, marker, CockpitHandoff.not_started)
+        recovered = await journal.reserve_held_checkin(operator)
+        assert recovered is not None and recovered.day == marker.day and recovered.receipt != marker.receipt
+        # A stale compensation cannot restore a newer ambiguous handoff.
+        await journal.finish_cockpit_checkin(operator, marker, CockpitHandoff.not_started)
+        await journal.finish_cockpit_checkin(operator, recovered, CockpitHandoff.ambiguous)
+        assert await journal.reserve_held_checkin(operator) is None
+
+        # A separate evening answer before display suppresses all release paths.
+        clock.advance(10 * 3600)
+        await stage()
+        await journal.checkin_answer(operator, CheckinKind.evening, record=True)
+        assert await journal.reserve_held_checkin(operator) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+
+        # On the next day, a valid native OS handoff consumes the same slot.
+        clock.advance(14 * 3600)
+        await stage()
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert actual is not None and actual.correlation_id == "2026-12-12"
+        # Losing a transport claim before OS handoff must not expire the held day.
+        expired = actual
+        clock.advance(native_notification_queue.lease_seconds + 1)
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert actual is not None and actual.id != expired.id and actual.correlation_id == expired.correlation_id
+        receipt = {"worker_id": "desktop", "fencing_token": actual.fencing_token, **scope}
+        assert await native_notification_queue.mark_display_attempted(actual.id, coach_device_id="desktop-1", **receipt)
+        assert not await native_notification_queue.ack(actual.id, coach_device_id="other", **receipt)
+        assert await native_notification_queue.ack(actual.id, coach_device_id="desktop-1", **receipt)
+        assert await coach_seam.journal().reserve_held_checkin(operator) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+
+
+async def test_morning_focus_stays_in_private_journal_and_prefers_unrehearsed_principles(coach_owners):
+    from src.coach.journal_contracts import PracticeInput, RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    draft = await journal.create_record(operator, RecordInput(type="principle", status="active", title="Draft"))
+    first = await journal.create_record(operator, RecordInput(type="principle", status="active", title="First"))
+    second = await journal.create_record(operator, RecordInput(type="principle", status="active", title="Second"))
+    await journal.keep_draft(operator, first.record.id, expected_revision=first.revision)
+    await journal.keep_draft(operator, second.record.id, expected_revision=second.revision)
+    await journal.add_practice(operator, second.record.id, PracticeInput(kind="rehearsal"))
+    selected = await journal.morning_focus(operator)
+    assert selected is not None and selected.record_id == first.record.id and selected.title == "First"
+    assert selected.record_id != draft.record.id
+    assert await journal.morning_focus(other) is None

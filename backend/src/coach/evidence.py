@@ -7,9 +7,12 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.coach_models import CoachJournalItem
+from src.db.models import OperatorIdentity
+
 if TYPE_CHECKING:
     from src.auth.service import AuthenticatedOperator
     from src.runtime_plugins.capability_seams import SeamActivation
@@ -100,7 +103,17 @@ async def require_evidence_read(
     if row is None or row.revision != grant.settings_revision or not getattr(preferences, source):
         return False
     owner = (await inventory(db)).get(owner_domain)
-    return owner is not None and owner.state == "ready"
+    if owner is None or owner.state != "ready":
+        return False
+    if source in {"daily_briefing", "end_of_day_report"}:
+        # Legacy report and briefing delivery receipts have no operator
+        # attribution. A workspace with multiple identities cannot grant them.
+        other = await db.scalar(select(OperatorIdentity.id).where(
+            OperatorIdentity.id != grant.owner_identity_id,
+        ).limit(1))
+        if other is not None:
+            return False
+    return True
 
 
 async def collect_evidence(

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from config.settings import settings
 from src.audit.repository import audit_repository
@@ -13,7 +13,8 @@ from src.coach.evidence import EvidenceReadGrant, SOURCES, SourceEvidence
 from src.db.coach_models import CoachJournalItem
 from src.db.engine import get_session
 from src.db.models import (
-    AuditEvent, Goal, MemoryEpisode, MemoryEpisodeType, RuntimeCompositionState, WorkBoardAttempt,
+    AuditEvent, Goal, MemoryEpisode, MemoryEpisodeType, OperatorIdentity, OperatorSession,
+    RuntimeCompositionState, WorkBoardAttempt,
     WorkBoardTask, WorkflowRunState,
 )
 from src.goals.repository import goal_repository
@@ -124,15 +125,13 @@ async def test_owning_services_disclose_only_closed_summary_fields(coach_owners,
     for source in SOURCES:
         await journal.set_work_evidence_source(operator, source, True)
     evidence = await journal.work_evidence(operator)
-    assert [item.source for item in evidence] == list(SOURCES)
+    assert [item.source for item in evidence] == ["goals", "work", "calendar"]
     facts = {item.source: {fact.label: fact.count for fact in item.facts} for item in evidence}
     assert facts["goals"] == {
         "Active goals": 1, "Completed goals": 0, "Goals past due": 1,
         "Programme follow-through done": 0, "Programme follow-through blocked": 0,
     }
     assert facts["work"] == {"Work runs done": 1, "Work runs stuck": 1, "Work runs stopped": 1}
-    assert evidence[2].observed_at is not None
-    assert facts["end_of_day_report"] == {"Active goals": 2, "Completed goals": 3}
     assert facts["calendar"] == {"Recorded calendar busy minutes": 45}
     assert "Private" not in repr(evidence)
     assert await journal.work_evidence(foreign) == ()
@@ -141,6 +140,19 @@ async def test_owning_services_disclose_only_closed_summary_fields(coach_owners,
     await journal.set_work_evidence_source(operator, "goals", False)
     async with get_session() as db:
         assert await goal_repository.coach_evidence(db, grant) is None
+
+    # A sole-operator workspace can read the legacy workspace receipts'
+    # approved projections. The receipt body is excluded in either case.
+    async with get_session() as db:
+        await db.execute(delete(OperatorSession).where(OperatorSession.id == foreign.session_id))
+        await db.execute(delete(OperatorIdentity).where(OperatorIdentity.id == foreign.operator_identity_id))
+    receipts = {item.source: item for item in await journal.work_evidence(operator)}
+    assert receipts["daily_briefing"].observed_at is not None
+    assert {fact.label: fact.count for fact in receipts["end_of_day_report"].facts} == {
+        "Active goals": 2, "Completed goals": 3,
+    }
+    assert "Private" not in repr(receipts) and "999" not in repr(receipts)
+
 
 
 async def test_http_consent_is_no_store_strict_and_revocable(coach_owners, monkeypatch):

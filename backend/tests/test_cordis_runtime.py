@@ -418,8 +418,11 @@ class ActualHostTests(unittest.IsolatedAsyncioTestCase):
         async def inspect_spawn(*args, **kwargs):
             self.assertEqual(kwargs["env"], CHILD_ENV)
             self.assertTrue(kwargs["close_fds"])
-            self.assertEqual(len(args), 3)
-            self.assertEqual(args[2], "--drop=seraph-coach")
+            if args[1] == "--version":
+                self.assertEqual(len(args), 2)
+            else:
+                self.assertEqual(len(args), 3)
+                self.assertEqual(args[2], "--drop=seraph-coach")
             return await original(*args, **kwargs)
         with patch.dict(os.environ, {"NODE_OPTIONS": "--not-a-real-node-option", "NODE_PATH": "/unreviewed", "OPENROUTER_API_KEY": "forbidden-test-sentinel"}), patch("asyncio.create_subprocess_exec", side_effect=inspect_spawn):
             self.assertTrue(await self.host.start())

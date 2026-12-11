@@ -1,6 +1,8 @@
 """The opt-in Coach readiness gate (#1471). Only the reviewed Cordis owner can serve."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.engine import state_gate
@@ -11,7 +13,50 @@ from .profiles import booted_profile
 from .trust import COACH_BUNDLE, COACH_DOMAIN
 
 
+if TYPE_CHECKING:
+    from src.coach.journal import CoachJournalProvider
+
+
 class CoachSeam(CapabilitySeam):
+    def __init__(self, domain: str, *, capability: str) -> None:
+        super().__init__(
+            domain, capability=capability, route_prefixes=("/api/coach",),
+            activate=self._activate_journal, deactivate=self._deactivate_journal,
+        )
+        self._journal: CoachJournalProvider | None = None
+        self._journal_attached = False
+
+    async def _activate_journal(self) -> None:
+        from src.scheduler.engine import install_coach_trash_retention
+
+        install_coach_trash_retention(self._purge_trash)
+        self._journal_attached = True
+
+    async def _deactivate_journal(self) -> None:
+        from src.scheduler.engine import remove_coach_trash_retention
+
+        self._journal_attached = False
+        self._journal = None
+        remove_coach_trash_retention()
+
+    async def _purge_trash(self) -> None:
+        if self.evaluate() is None:
+            await self.journal().purge_expired_trash()
+
+    def journal(self) -> CoachJournalProvider:
+        self.require()
+        activation = self.activation
+        if not self._journal_attached or activation is None:
+            raise CapabilityUnavailable(self._blocked("capability_provider_failed"))
+        if self._journal is None or self._journal.activation != activation:
+            from src.coach.journal import CoachJournalProvider
+
+            self._journal = CoachJournalProvider(activation)
+        return self._journal
+
+    def owns_journal(self, provider: CoachJournalProvider) -> bool:
+        return self._journal_attached and self._journal is provider and self.activation == provider.activation
+
     def _blocked(self, reason: str, state: str = "blocked") -> SeamBlock:
         if reason in {"cordis_boot_proof_missing", "cordis_boot_nonce_changed"}:
             reason = reason.replace("cordis_", "coach_", 1)

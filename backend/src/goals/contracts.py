@@ -456,3 +456,45 @@ class GoalProgrammeAuthorityBinding(BaseModel):
             issuer_principal_id=programme.issuer_principal_id, brief_digest=programme.brief_digest,
             capability_id=capability_id, route_epoch=programme.route_epoch, route_digest=programme.route_digest,
             expires_at=programme.expires_at, cost_ceiling_microusd=programme.budget.max_inference_microusd)
+
+
+class CoachImportedGoal(BaseModel):
+    """Goal fields projected by the reviewed operator-initiated Keel import."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    source_id: str = Field(min_length=1)
+    title: str
+    status: Literal["active", "completed", "abandoned"]
+    due_at: int | None
+    created_at: int
+    updated_at: int
+
+
+class CoachGoalWriteGrant(BaseModel):
+    """Exact, one-operation grant passed by the authenticated Coach import."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    purpose: Literal["coach_keel_import"] = "coach_keel_import"
+    owner_identity_id: str = Field(min_length=1)
+    principal_id: str = Field(min_length=1)
+    operator_session_id: str = Field(min_length=1)
+    goals: tuple[CoachImportedGoal, ...]
+
+
+class CoachGoalRestoreGrant(BaseModel):
+    """The exact canonical Goal to restore from its original Coach import link."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    purpose: Literal["coach_keel_restore"] = "coach_keel_restore"
+    owner_identity_id: str = Field(min_length=1)
+    principal_id: str = Field(min_length=1)
+    operator_session_id: str = Field(min_length=1)
+    goal_id: str = Field(min_length=1)
+    source_id: str = Field(min_length=1)
+    expected_link_revision: int = Field(ge=1)
+    expected_revision: int = Field(ge=1)
+    recovery_id: str | None = Field(default=None, min_length=1, max_length=128)
+    status: Literal["active", "completed"]

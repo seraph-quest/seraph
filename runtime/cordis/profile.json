@@ -261,7 +261,7 @@
     {
       "id": "seraph.coach.v1",
       "required": false,
-      "dependencies": ["seraph.state.v1"],
+      "dependencies": ["seraph.state.v1", "seraph.authority.v1", "seraph.audit.v1", "seraph.goals.v1"],
       "config": {}
     }
   ]

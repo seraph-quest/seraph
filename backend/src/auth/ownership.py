@@ -135,6 +135,21 @@ async def _identity(db, operator):
     return identity
 
 
+async def require_current_operator_identity(db, operator):
+    """Prove the exact admitted bearer or local root and its live data owner."""
+    root = await _current_root(db, operator)
+    continuity, _ = await _ownership_metadata(db, root)
+    identity = await db.get(OperatorIdentity, root.operator_identity_id) if root.operator_identity_id else None
+    if (
+        continuity != "stable"
+        or identity is None
+        or identity.revoked_at is not None
+        or operator.operator_identity_id != identity.id
+    ):
+        raise AuthFailure("ownership_proof_required")
+    return identity
+
+
 def _credential(identity_id, kind):
     raw = secrets.token_urlsafe(32)
     row = OperatorContinuityCredential(
@@ -569,6 +584,34 @@ async def fresh_work(operator, journal_id):
             created["tasks"].append({"task_id": mutation.task.task_id, "source_task_id": task.task_id})
         journal.fresh_work_json = json.dumps(created)
         return journal_payload(journal)
+
+
+async def fresh_work_goal_for_restore(db, operator, journal_id: str, historical_goal_id: str) -> str | None:
+    """Resolve the current Goal from an explicitly confirmed fresh-work journal."""
+    journal = await _journal(db, operator, journal_id)
+    if journal.state != "confirmed" or not journal.fresh_work_json:
+        return None
+    selections = json.loads(journal.selections_json)
+    selected = [
+        item for item in selections
+        if item["kind"] == "goal" and item["record_id"] == historical_goal_id
+    ]
+    if len(selected) != 1:
+        return None
+    fresh = json.loads(journal.fresh_work_json)
+    if fresh.get("current_session_id") != operator.session_id:
+        return None
+    historical = await _resolve(db, journal.identity_id, RecoverySelection(kind="goal", record_id=historical_goal_id))
+    if (
+        selected[0].get("source_session_id") != historical.owner_session_id
+        or selected[0].get("source_principal_id") != historical.owner_principal_id
+    ):
+        return None
+    matches = [
+        row["id"] for row in fresh.get("goals", [])
+        if row.get("source_goal_id") == historical_goal_id
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 async def fresh_work_source_scope(operator, current_task_id, kind, record_id, *, db=None):

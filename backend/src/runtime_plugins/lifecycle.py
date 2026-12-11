@@ -76,6 +76,7 @@ SCHEDULER_GATED_JOBS = frozenset({
     "end_of_day_goal_report", "weekly_activity_review", "screenshot_folder_ingest", "screenshot_folder_analysis",
     "screenshot_observation_digest", "inference_ledger_verification",
 })
+OPTIONAL_SCHEDULER_GATED_JOBS = frozenset({"coach_trash_retention"})
 USER_CRON_PREFIX = "user_cron:"
 # Original bounds (never new ones): an in-flight scheduler wrapper (at most one
 # per job, ``max_instances=1``) and a WorkBoard attempt (its runtime bound plus
@@ -147,7 +148,7 @@ def job_domain(job_id: str) -> str | None:
         return None
     if job_id in DISPATCH_JOBS:
         return DISPATCH_DOMAIN
-    if job_id in SCHEDULER_GATED_JOBS or job_id.startswith(USER_CRON_PREFIX):
+    if job_id in SCHEDULER_GATED_JOBS or job_id in OPTIONAL_SCHEDULER_GATED_JOBS or job_id.startswith(USER_CRON_PREFIX):
         return SCHEDULER_DOMAIN
     raise LifecycleBlocked("lifecycle_job_unclassified", "Classify the scheduler job in runtime_plugins.lifecycle.")
 

@@ -553,6 +553,8 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
         patch.chmod(0o600)
 
     expected = None
+    checkin_path = "/api/coach/journal/checkins/preferences"
+    checkin_times = {"morning": "07:45:00", "evening": "20:15:00"}
     for boot, enabled in enumerate((True, False, True)):
         write_patch(enabled)
         server = managed_support.start(spawned, base, name=f"journal-{boot}")
@@ -567,6 +569,8 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                 )
                 assert receipt.status_code == 200, receipt.text
                 assert receipt.json()["disposition"] == "imported"
+                saved = client.put(checkin_path, json=checkin_times)
+                assert saved.status_code == 200 and saved.json() == checkin_times
                 # A Coach thread/message and its document JSON never become
                 # normal chat history/search or canonical recall records.
                 for path in (
@@ -577,12 +581,16 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                     assert general.status_code == 200, general.text
                     assert "My thread" not in general.text and "future_field" not in general.text
             record = client.get("/api/coach/journal/records/dc_1")
+            preferences = client.get(checkin_path)
             if enabled:
+                assert preferences.status_code == 200 and preferences.json() == checkin_times
                 assert record.status_code == 200, record.text
                 if boot == 0:
                     expected = record.json()
                 assert record.json() == expected
             else:
+                assert preferences.status_code == 503
+                assert preferences.json()["detail"]["code"] == "coach_bundle_not_selected"
                 assert record.status_code == 503
                 assert record.json()["detail"]["code"] == "coach_bundle_not_selected"
                 assert "future_field" not in record.text

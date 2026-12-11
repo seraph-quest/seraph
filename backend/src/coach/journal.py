@@ -24,7 +24,7 @@ from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
 from src.coach.conversation_contracts import (
-    CoachMessage, CoachProposal, CoachProposalBinding, CoachTurnContext, CoachTurnInput, CoachTurnResult,
+    CoachMessage, CoachProposal, CoachProposalBinding, CoachTurnAdoption, CoachTurnContext, CoachTurnInput, CoachTurnResult,
     StoredCoachProposal, StoredCoachTurn, canonical_digest,
 )
 from src.coach.conversation_modes import CoachMode, resolve_mode
@@ -454,70 +454,88 @@ class CoachJournalProvider:
     ) -> CoachTurnResult:
         """Adopt only the final validated reply and private pending proposal."""
         async with self._operator_transaction(operator) as (db, owner):
-            replay = await _turn_replay(db, owner, request)
-            if replay is not None:
-                return replay
-            row = await _current_turn_thread(db, owner, request)
-            thread = KeelThread.model_validate_json(row.document_json) if row is not None else None
-            mode = resolve_mode(request.text, _thread_mode(thread))
-            limiter = ReplyLimiter()
-            limiter.feed(generated_reply)
-            reply = limiter.finish()
-            messages = _thread_messages(thread)
-            if any(message.get("id") in (request.message_id, f"reply-{request.message_id}") for message in messages):
-                raise CoachImportConflict("coach_turn_message_id_conflict")
-            for identity, role, content in (
-                (request.message_id, "user", request.text),
-                (f"reply-{request.message_id}", "assistant", reply),
-            ):
-                messages.append({"id": identity, "role": role, "parts": [{"type": "text", "text": content}]})
-            transcript = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
-            if len(transcript.encode()) > 1_048_576:
-                raise CoachImportConflict("coach_conversation_full")
-            now = int(get_clock().time() * 1000)
-            revision = request.expected_revision + 1
-            if row is None:
-                new = KeelThread(
-                    id=request.thread_id, title=request.text.strip()[:64] or "Coach conversation",
-                    messages=transcript, mode=mode.sticky, created_at=now, updated_at=now,
-                )
-                db.add(CoachJournalItem(
-                    owner_identity_id=owner, collection="threads", item_key=request.thread_id,
-                    document_json=new.model_dump_json(),
-                ))
-            else:
-                row.document_json = thread.model_copy(update={
-                    "messages": transcript, "mode": mode.sticky, "updated_at": now,
-                }).model_dump_json()
-                row.revision = revision
-            confirmation = None
-            request_digest = canonical_digest(request.model_dump(mode="json"))
-            if proposed_record is not None:
-                if len(proposed_record.title.encode()) + len(_record_data(proposed_record).encode()) > 65_536:
-                    raise CoachImportConflict("coach_proposal_too_large")
-                binding = CoachProposalBinding(
-                    proposal_id=f"coach_{uuid4().hex}", thread_id=request.thread_id, thread_revision=revision,
-                    message_id=request.message_id, message_digest=request_digest,
-                    session_id=operator.session_id, principal_id=operator.principal.principal_id,
-                    owner_epoch=self.activation.epoch, composition_digest=self.activation.composition_digest,
-                    record=proposed_record,
-                )
-                db.add(CoachJournalItem(
-                    owner_identity_id=owner, collection="conversation_proposals", item_key=binding.proposal_id,
-                    document_json=StoredCoachProposal(binding=binding).model_dump_json(),
-                ))
-                confirmation = CoachProposal(
-                    proposal_id=binding.proposal_id, confirmation_digest=binding.digest(), record=proposed_record,
-                )
-            result = CoachTurnResult(
-                thread_id=request.thread_id, revision=revision, mode=mode.sticky,
-                message_id=request.message_id, reply=reply, proposal=confirmation,
+            return await self._settle_turn_in_db(db, owner, operator, request, generated_reply, proposed_record)
+
+    async def adopt_fenced_turn(
+        self, db: AsyncSession, operator: AuthenticatedOperator, adoption: CoachTurnAdoption,
+    ) -> CoachTurnResult:
+        """Use the existing Cordis turn writer and commit with its job fence."""
+        self._require_active()
+        if await require_current(db) != self.activation:
+            raise CoachImportConflict("coach_owner_changed")
+        owner = await _current_owner(db, operator)
+        return await self._settle_turn_in_db(
+            db, owner, operator, adoption.request, adoption.generated_reply, adoption.proposed_record,
+        )
+
+    async def _settle_turn_in_db(
+        self, db: AsyncSession, owner: str, operator: AuthenticatedOperator, request: CoachTurnInput,
+        generated_reply: str, proposed_record: RecordInput | None,
+    ) -> CoachTurnResult:
+        replay = await _turn_replay(db, owner, request)
+        if replay is not None:
+            return replay
+        row = await _current_turn_thread(db, owner, request)
+        thread = KeelThread.model_validate_json(row.document_json) if row is not None else None
+        mode = resolve_mode(request.text, _thread_mode(thread))
+        limiter = ReplyLimiter()
+        limiter.feed(generated_reply)
+        reply = limiter.finish()
+        messages = _thread_messages(thread)
+        if any(message.get("id") in (request.message_id, f"reply-{request.message_id}") for message in messages):
+            raise CoachImportConflict("coach_turn_message_id_conflict")
+        for identity, role, content in (
+            (request.message_id, "user", request.text),
+            (f"reply-{request.message_id}", "assistant", reply),
+        ):
+            messages.append({"id": identity, "role": role, "parts": [{"type": "text", "text": content}]})
+        transcript = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        if len(transcript.encode()) > 1_048_576:
+            raise CoachImportConflict("coach_conversation_full")
+        now = int(get_clock().time() * 1000)
+        revision = request.expected_revision + 1
+        if row is None:
+            new = KeelThread(
+                id=request.thread_id, title=request.text.strip()[:64] or "Coach conversation",
+                messages=transcript, mode=mode.sticky, created_at=now, updated_at=now,
             )
             db.add(CoachJournalItem(
-                owner_identity_id=owner, collection="conversation_turns", item_key=_message_key(request.thread_id, request.message_id),
-                document_json=StoredCoachTurn(request_digest=request_digest, result=result).model_dump_json(),
+                owner_identity_id=owner, collection="threads", item_key=request.thread_id,
+                document_json=new.model_dump_json(),
             ))
-            return result
+        else:
+            row.document_json = thread.model_copy(update={
+                "messages": transcript, "mode": mode.sticky, "updated_at": now,
+            }).model_dump_json()
+            row.revision = revision
+        confirmation = None
+        request_digest = canonical_digest(request.model_dump(mode="json"))
+        if proposed_record is not None:
+            if len(proposed_record.title.encode()) + len(_record_data(proposed_record).encode()) > 65_536:
+                raise CoachImportConflict("coach_proposal_too_large")
+            binding = CoachProposalBinding(
+                proposal_id=f"coach_{uuid4().hex}", thread_id=request.thread_id, thread_revision=revision,
+                message_id=request.message_id, message_digest=request_digest,
+                session_id=operator.session_id, principal_id=operator.principal.principal_id,
+                owner_epoch=self.activation.epoch, composition_digest=self.activation.composition_digest,
+                record=proposed_record,
+            )
+            db.add(CoachJournalItem(
+                owner_identity_id=owner, collection="conversation_proposals", item_key=binding.proposal_id,
+                document_json=StoredCoachProposal(binding=binding).model_dump_json(),
+            ))
+            confirmation = CoachProposal(
+                proposal_id=binding.proposal_id, confirmation_digest=binding.digest(), record=proposed_record,
+            )
+        result = CoachTurnResult(
+            thread_id=request.thread_id, revision=revision, mode=mode.sticky,
+            message_id=request.message_id, reply=reply, proposal=confirmation,
+        )
+        db.add(CoachJournalItem(
+            owner_identity_id=owner, collection="conversation_turns", item_key=_message_key(request.thread_id, request.message_id),
+            document_json=StoredCoachTurn(request_digest=request_digest, result=result).model_dump_json(),
+        ))
+        return result
 
     async def confirm_proposal(
         self, operator: AuthenticatedOperator, proposal_id: str, confirmation_digest: str,

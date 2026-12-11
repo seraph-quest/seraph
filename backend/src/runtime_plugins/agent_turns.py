@@ -30,6 +30,8 @@ from types import MappingProxyType
 import threading
 from types import MethodType
 
+from src.coach.conversation_contracts import CoachTurnAdoption, CoachTurnInput, canonical_digest as coach_request_digest
+
 from sqlalchemy import func, select
 
 from .contracts import succeeded
@@ -548,7 +550,8 @@ class CordisTurn:
 
     @classmethod
     async def admit(cls, *, operator, conversation_session_id: str, message_id: str, profile: str,
-                    timeout_seconds: float, host=None, jobs=None) -> tuple["CordisTurn | None", bool]:
+                    timeout_seconds: float, host=None, jobs=None, coach_request: CoachTurnInput | None = None,
+                    ) -> tuple["CordisTurn | None", bool]:
         """Admit and claim the one turn job for this ingress; returns (turn, replayed).
 
         A replayed ingress returns ``(None, True)``: the original turn is never re-run.
@@ -564,6 +567,12 @@ class CordisTurn:
         host, jobs = host or cordis_host, _jobs(jobs)
         if profile not in PROFILES:
             raise TurnBlocked("agent_turn_profile_invalid")
+        if (profile == "coach") != (coach_request is not None) or (
+            coach_request is not None and (
+                coach_request.thread_id != conversation_session_id or coach_request.message_id != message_id
+            )
+        ):
+            raise TurnBlocked("coach_turn_request_not_bound")
         if not host.admitting or host.reviewed is None:
             raise TurnBlocked("agent_turn_host_unavailable")
         operator = await _token_bound(operator)
@@ -581,6 +590,8 @@ class CordisTurn:
         candidate = {"schema_version": 1, "conversation_session_id": conversation_session_id, "message_id": message_id,
                      "profile": profile, "max_steps": max_steps, "preset_id": preset_id,
                      "preset_digest": _turn_preset_digest(profile, preset_id), "timeout_seconds": float(timeout_seconds)}
+        if coach_request is not None:
+            candidate["coach_request_digest"] = coach_request_digest(coach_request.model_dump(mode="json"))
         job_id = _turn_job_id(operator.session_id, conversation_session_id, message_id)
         deadline = datetime.now(timezone.utc) + timedelta(seconds=float(timeout_seconds)) + SETTLEMENT_GRACE
         from src.auth.service import AuthFailure
@@ -899,7 +910,7 @@ class CordisTurn:
     # -------------------------------------------------------- settlement
 
     async def settle(self, outcome: str, *, reason: str | None = None, message: dict | None = None,
-                     report_digest: str | None = None) -> bool:
+                     report_digest: str | None = None, coach_adoption: CoachTurnAdoption | None = None) -> bool:
         """Fenced settlement: the transcript row (insert-if-absent) and the turn CAS commit
         in one writer transaction, then the terminal transition. Returns whether it settled."""
         from src.agent.session import session_manager
@@ -918,6 +929,11 @@ class CordisTurn:
                             and await memory_revocation_revision(db) != self.memory_revision):
                         # Output assembled from a since-revoked memory is never adopted.
                         raise TurnBlocked("agent_turn_memory_revoked")
+                    coach = self.profile == "coach"
+                    if (coach and message is not None) or (
+                        coach_adoption is not None and (not coach or outcome != "succeeded")
+                    ) or (coach and outcome == "succeeded" and coach_adoption is None):
+                        raise TurnBlocked("coach_turn_adoption_not_bound")
                     effects = json.loads(run.effect_receipts_json or "[]")
                     if message is not None:
                         from src.agent.session import MessageIngressConflictError
@@ -932,6 +948,29 @@ class CordisTurn:
                                         "target_path": "message:" + row.id, "content_sha256": digest,
                                         "target_digest": digest, "verified_at": now, "recorded_at": now,
                                         "readback_id": "cordis-turn-reply-readback:" + row.id, "reconciled": True,
+                                        "reconciliation_status": "resolved", "fencing_token": self.fence,
+                                        "details": {"verified": True, "no_learning": True}})
+                    if coach_adoption is not None:
+                        from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+                        from .coach_seam import coach_seam
+
+                        candidate = _run_candidate(run)
+                        if candidate.get("coach_request_digest") != coach_request_digest(
+                            coach_adoption.request.model_dump(mode="json"),
+                        ):
+                            raise TurnBlocked("coach_turn_adoption_not_bound")
+                        try:
+                            result = await coach_seam.journal().adopt_fenced_turn(db, self.operator, coach_adoption)
+                        except (CoachImportConflict, CoachJournalAccessDenied) as exc:
+                            raise TurnBlocked(str(exc)) from exc
+                        digest = _sha(result.reply)
+                        now = datetime.now(timezone.utc).isoformat()
+                        receipt_ref = f"coach-turn-reply:{self.job_id}"
+                        effects.append({"effect_id": receipt_ref, "receipt_kind": "readback",
+                                        "effect_type": "cordis_turn_reply", "status": "succeeded",
+                                        "target_path": receipt_ref, "content_sha256": digest,
+                                        "target_digest": digest, "verified_at": now, "recorded_at": now,
+                                        "readback_id": f"{receipt_ref}:verified", "reconciled": True,
                                         "reconciliation_status": "resolved", "fencing_token": self.fence,
                                         "details": {"verified": True, "no_learning": True}})
                     if report_digest is not None and outcome == "succeeded":
@@ -951,7 +990,10 @@ class CordisTurn:
                         # unresolved liability: recorded unknown, never re-run.
                         effects = _unknown_open_intents(effects)
                     context["settlement"] = {"outcome": outcome, "reason": reason,
-                                             "message_id": message["message_id"] if message else None}
+                                             "message_id": (
+                                                 message["message_id"] if message else
+                                                 coach_adoption.request.message_id if coach_adoption else None
+                                             )}
                     try:
                         await cas_run(db, run, checkpoint_context_json=_canonical(context),
                                       effect_receipts_json=_canonical(effects))

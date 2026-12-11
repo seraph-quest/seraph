@@ -41,6 +41,13 @@ class CoachTurnContext:
     replay: CoachTurnResult | None = None
 
 
+@dataclass(frozen=True)
+class CoachTurnAdoption:
+    request: CoachTurnInput
+    generated_reply: str
+    proposed_record: RecordInput | None
+
+
 class CoachProposal(_PrivateModel):
     proposal_id: _Reference
     confirmation_digest: _Digest

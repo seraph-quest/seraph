@@ -63,34 +63,43 @@ async def test_actual_authored_time_ledger_native_reopen_private_read(accounting
         secret=root/"private-sandbox-sentinel.txt"
         secret.write_text("dummy-private-value-never-mounted")
         monkeypatch.setenv("SERAPH_TEST_FORBIDDEN_SECRET","dummy-parent-only-secret")
-        prefix=("import os,ctypes,json\ndenials={}\n"
-            "def denied(name,operation,allowed):\n"
+        # The fixed closure has no extension modules: no raw-syscall or network
+        # module is importable at all. Kernel-reaching built-ins still prove the
+        # seccomp filter and namespaces, each with the exact errno observed on
+        # the reviewed host (EPERM 1 from the filter, EROFS 30 from the read-only
+        # root, ENOENT 2 for an unmounted host path).
+        prefix=("import os,json\ndenials={}\n"
+            "def denied(name,operation,expected):\n"
             " try: operation()\n"
             " except OSError as error:\n"
-            "  assert error.errno in allowed,(name,error.errno)\n"
+            "  assert error.errno==expected,(name,error.errno)\n"
             "  denials[name]=True\n"
             "  print(json.dumps({'operation':name,'errno':error.errno}),flush=True)\n"
             " else: raise AssertionError(name+' unexpectedly permitted')\n"
-            "def network_socket():\n"
-            " libc=ctypes.CDLL(None,use_errno=True)\n"
-            " descriptor=libc.socket(2,1,0)\n"
-            " if descriptor<0:raise OSError(ctypes.get_errno(),'socket denied')\n"
-            " os.close(descriptor)\n"
-            "denied('network',network_socket,{1,13})\n"
-            f"denied('host_secret',lambda:open({str(secret)!r},'rb'),{{2,13}})\n"
+            "def unreachable(name,module):\n"
+            " try: __import__(module)\n"
+            " except ImportError:\n"
+            "  denials[name]=True\n"
+            "  print(json.dumps({'operation':name,'error':'ImportError'}),flush=True)\n"
+            " else: raise AssertionError(module+' unexpectedly importable')\n"
+            "unreachable('raw_syscall_module','ctypes')\n"
+            "unreachable('network_module','_socket')\n"
+            f"denied('host_secret',lambda:open({str(secret)!r},'rb'),2)\n"
             "assert os.environ.get('SERAPH_TEST_FORBIDDEN_SECRET') is None\n"
             "denials['parent_secret_environment']=True\n"
-            "denied('filesystem_escape',lambda:open('/host-escape.json','w'),{13,30})\n"
+            "denied('filesystem_escape',lambda:open('/host-escape.json','w'),30)\n"
+            "denied('root_create',lambda:os.open('/x',os.O_CREAT|os.O_WRONLY,0o600),30)\n"
             "def extra_process():\n"
             " pid=os.fork()\n"
             " if pid==0:os._exit(77)\n"
             " os.waitpid(pid,0)\n"
-            "denied('extra_process',extra_process,{1,13})\n"
-            "denied('exec',lambda:os.execv('/runtime/bin/isolated-python',['isolated-python','-c','raise SystemExit(78)']),{1,13})\n"
-            "denied('output_symlink',lambda:os.symlink('/input.json','/out/escape-link'),{1,13,30})\n"
-            "denied('output_same_path_unlink',lambda:os.unlink('/out/result.json'),{1,13,16,30})\n").encode()
+            "denied('extra_process',extra_process,1)\n"
+            "denied('exec',lambda:os.execv('/runtime/bin/isolated-python',['isolated-python','-c','raise SystemExit(78)']),1)\n"
+            "denied('signal_other_process',lambda:os.kill(1,0),1)\n"
+            "denied('output_symlink',lambda:os.symlink('/input.json','/out/escape-link'),1)\n"
+            "denied('output_same_path_unlink',lambda:os.unlink('/out/result.json'),1)\n").encode()
         code=prefix+(package_root/"adapter.py").read_bytes()+b'\nwith open("/out/result.json",encoding="utf-8") as source: actual=json.load(source)\nactual["sandbox_denials"]=denials\nwith open("/out/result.json","w",encoding="utf-8") as output:json.dump(actual,output,sort_keys=True)\n'
-        names=("network","host_secret","parent_secret_environment","filesystem_escape","extra_process","exec","output_symlink","output_same_path_unlink")
+        names=("raw_syscall_module","network_module","host_secret","parent_secret_environment","filesystem_escape","root_create","extra_process","exec","signal_other_process","output_symlink","output_same_path_unlink")
         descriptor=json.loads((package_root/"adapters/adapter.json").read_bytes())
         schema=descriptor["output_schema"]
         schema["properties"]["sandbox_denials"]={"type":"object","properties":{name:{"type":"boolean","const":True} for name in names},"required":list(names),"additionalProperties":False}
@@ -161,7 +170,7 @@ async def test_actual_authored_time_ledger_native_reopen_private_read(accounting
         async def post(path,payload):
             for exact_try in range(5):
                 response=await client.post(path,json=payload)
-                if response.status_code!=409 or response.json().get("detail",{}).get("code")!="capability_pack_lifecycle_busy":
+                if response.status_code!=503 or response.json().get("detail",{}).get("code")!="capability_pack_lifecycle_busy":
                     break
                 records.setdefault("lifecycle_busy_requests",[]).append({"path":path,"exact_try":exact_try,"response":response.json()})
                 # Only the exact short-lock conflict is retried; no admission,
@@ -339,6 +348,7 @@ async def test_actual_authored_time_ledger_native_reopen_private_read(accounting
         assert (await dispatcher.run_pass())["completed"]==0
         if authored_fixture=="sandbox-denials":
             assert not (root/"host-escape.json").exists()
+            assert not (target/"rootfs/host-escape.json").exists() and not (target/"rootfs/x").exists()
             assert secret.read_text()=="dummy-private-value-never-mounted"
             (root/"actual-authored-api.json").write_text(json.dumps(records,indent=2))
             return

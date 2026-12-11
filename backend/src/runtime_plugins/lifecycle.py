@@ -108,7 +108,8 @@ def lifecycle_recovery(reason: str) -> str:
                 "./manage.sh local up); scheduled work resumes on the next tick once it reports ready. "
                 "Or roll the domain back to the legacy owner in Settings or with POST "
                 "/api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} (dispatch before "
-                "scheduler); the legacy owner runs the same Python scheduler and dispatcher.")
+                "scheduler); the legacy owner runs the same Python scheduler and dispatcher. That rollback exists "
+                "only until the legacy owner retirement (#1211); after it, start the runtime.")
     if reason.endswith("_drain_cleanup_unknown"):
         return ("Work cancelled past its drain bound has unproven cleanup; reconcile the unknown attempts on the "
                 "Work Board (their durable jobs keep their recovery text), then retry the transition.")

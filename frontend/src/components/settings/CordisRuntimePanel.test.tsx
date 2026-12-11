@@ -343,3 +343,56 @@ it("shows no adapter list when every optional adapter is active or the status is
   render(<CordisRuntimePanel />); await screen.findByText("blocked · node_unsupported");
   expect(screen.queryByRole("list", { name: "Optional adapters not running" })).toBeNull();
 });
+it("offers no rollback to legacy once the legacy owner is retired, and names the backup (#1211)", async () => {
+  const chat_runtime = { loop: "cordis.agent-loop.v1", route: "chat_agent", owner_epoch: 2, reason: null, recovery: null, owner_kind: "cordis" };
+  const runtime_domains = [{ domain: "seraph.http.v1", owner_kind: "cordis", epoch: 4, state: "ready", reason: null, recovery: null }];
+  const legacy_retirement = { state: "retired", reason: null, domains: [], backup_path: "/workspace-backups/seraph-backup.zip" };
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, chat_runtime, runtime_domains, legacy_retirement }));
+  render(<CordisRuntimePanel />);
+  expect(await screen.findByRole("status", { name: "Legacy owner retirement" })).toHaveTextContent(
+    "Legacy owner retired. Pre-retirement backup: /workspace-backups/seraph-backup.zip.");
+  expect(screen.queryByRole("button", { name: "Roll chat back to legacy" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Roll interfaces back to legacy" })).toBeNull();
+});
+it("names the rolled-back domains and a failed backup while the retirement waits (#1211)", async () => {
+  const chat_runtime = { loop: "cordis.agent-loop.v1", route: "chat_agent", owner_epoch: 2, reason: null, recovery: null, owner_kind: "cordis" };
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, chat_runtime, legacy_retirement: {
+    state: "refused", reason: "legacy_retirement_domains_rolled_back", domains: ["seraph.guardian.v1"], backup_path: null } }));
+  const { unmount } = render(<CordisRuntimePanel />);
+  expect(await screen.findByRole("status", { name: "Legacy owner retirement" })).toHaveTextContent("cut seraph.guardian.v1 over to Cordis again");
+  // Not retired yet: the rollback is still offered on this install.
+  expect(screen.getByRole("button", { name: "Roll chat back to legacy" })).toBeInTheDocument();
+  unmount();
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, legacy_retirement: {
+    state: "backup_failed", reason: "state_maintenance_backup_failed", domains: [], backup_path: null } }));
+  render(<CordisRuntimePanel />);
+  expect(await screen.findByRole("status", { name: "Legacy owner retirement" })).toHaveTextContent(
+    "the pre-retirement backup failed (state_maintenance_backup_failed)");
+});
+it("names the domains a waiting retirement needs on Cordis, and a failed resume's restart (#1211)", async () => {
+  const { legacyRetirementLabel } = await import("../../lib/cordisRuntime");
+  expect(legacyRetirementLabel({ state: "waiting", reason: "legacy_retirement_domains_not_cut_over", domains: ["seraph.goals.v1"], backup_path: null }))
+    .toBe("Legacy owner retirement waits: seraph.goals.v1 not on Cordis yet; it runs at a start whose plugin tree proves them.");
+  expect(legacyRetirementLabel({ state: "backup_failed", reason: "state_maintenance_resume_failed", domains: [], backup_path: null }))
+    .toContain("restart Seraph");
+  expect(legacyRetirementLabel({ state: "deferred", reason: "composition_owner_lease_missing", domains: [], backup_path: null })).toBeNull();
+});
+it("names the undeclared workspace entry that refused the pre-retirement backup (#1211)", async () => {
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, legacy_retirement: {
+    state: "backup_failed", reason: "state_maintenance_backup_unknown_workspace_path", domains: [], backup_path: null,
+    unknown_path: "agent-notes" } }));
+  render(<CordisRuntimePanel />);
+  const line = await screen.findByRole("status", { name: "Legacy owner retirement" });
+  expect(line).toHaveTextContent('refused an undeclared entry in the workspace, "agent-notes". Move it out of the workspace or remove it');
+  const { normalizeLegacyRetirement } = await import("../../lib/cordisRuntime");
+  expect(normalizeLegacyRetirement({ state: "backup_failed", reason: null, domains: [], backup_path: null, unknown_path: "" })).toBeNull();
+  expect(normalizeLegacyRetirement({ state: "backup_failed", reason: null, domains: [], backup_path: null, unknown_path: 7 })).toBeNull();
+  expect(normalizeLegacyRetirement({ state: "retired", reason: null, domains: [], backup_path: "/b.zip" })?.unknown_path).toBeNull();
+});
+it("drops a malformed legacy retirement status instead of guessing (#1211)", async () => {
+  const { normalizeLegacyRetirement } = await import("../../lib/cordisRuntime");
+  expect(normalizeLegacyRetirement({ state: "retired", reason: null, domains: [], backup_path: "/b.zip" })).not.toBeNull();
+  expect(normalizeLegacyRetirement({ state: "gone", reason: null, domains: [], backup_path: null })).toBeNull();
+  expect(normalizeLegacyRetirement({ state: "refused", reason: null, domains: "seraph.guardian.v1", backup_path: null })).toBeNull();
+  expect(normalizeLegacyRetirement(null)).toBeNull();
+});

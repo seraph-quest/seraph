@@ -1,7 +1,7 @@
 """#1333: the mail capability seam ``seraph.mail.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the shared capability-seam
+proof-gated boot cutover (#1211), the inventory mapping, the shared capability-seam
 activation rules and every admission point: a closed seam refuses new mail
 work at (or inside) its admitting commit, before any job, lease, approval use,
 send-once intent or Gmail contact, answers its routes with the shared typed
@@ -20,7 +20,7 @@ from src.db.models import RuntimeCompositionState, WorkflowRunState
 from src.integrations.gmail_read import GmailReadError
 from src.runtime_plugins import inventory, mail_seam as seam_module
 from src.runtime_plugins.capability_seams import CapabilitySeam, seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.mail_seam import (ADAPTER_OPERATIONS, EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES,
                                            UNAVAILABLE_CODE, mail_seam)
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS, MAIL_DOMAIN,
@@ -67,10 +67,10 @@ def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle(
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == MAIL_DOMAIN)
     assert entry.prerequisites == ()
-    assert MAIL_DOMAIN in OPERATOR_ONLY_DOMAINS and MAIL_DOMAIN not in PROOF_GATED_DOMAINS
+    assert MAIL_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(MAIL_DOMAIN in item.prerequisites for item in cutover_manifest())
 
 

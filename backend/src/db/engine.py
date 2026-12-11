@@ -1398,6 +1398,10 @@ async def _ensure_vault_owner(conn) -> None:
 
 
 OPERATOR_PRINCIPAL_SCHEMA = 900
+# #1211 R3: written once by the legacy owner retirement (``cutover.run_legacy_retirement``), never by
+# ``init_db``. Releases up to v2026.12.2 refuse any workspace above 900, so going back needs the
+# pre-retirement backup.
+LEGACY_RETIRED_SCHEMA = 901
 
 
 async def _ensure_operator_principals(conn) -> None:
@@ -1410,7 +1414,7 @@ async def _ensure_operator_principals(conn) -> None:
     if conn.dialect.name != "sqlite":
         raise RuntimeError("operator principal migration requires canonical SQLite")
     version = (await conn.exec_driver_sql("PRAGMA user_version")).scalar_one()
-    if version > OPERATOR_PRINCIPAL_SCHEMA:
+    if version > LEGACY_RETIRED_SCHEMA:
         raise RuntimeError("workspace requires a newer compatible runtime; restore backup for downgrade")
     columns = {row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(operator_sessions)")).fetchall()}
     if not columns:
@@ -1455,7 +1459,8 @@ async def _ensure_operator_principals(conn) -> None:
             "OR substr(NEW.principal_id, 15) GLOB '*[^A-Za-z0-9_-]*' "
             "BEGIN SELECT RAISE(ABORT, 'operator_principal_migration_required'); END"
         )
-    await conn.exec_driver_sql(f"PRAGMA user_version = {OPERATOR_PRINCIPAL_SCHEMA}")
+    # Never lowered: a retired workspace (901) keeps its forward-only marker.
+    await conn.exec_driver_sql(f"PRAGMA user_version = {max(int(version), OPERATOR_PRINCIPAL_SCHEMA)}")
 
 
 async def _ensure_telegram_transport_columns(conn) -> None:

@@ -1,7 +1,7 @@
 """#1331: the MCP external-adapter seam ``seraph.external-adapters.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, activation, and every admission
+proof-gated boot cutover (#1211), the inventory mapping, activation, and every admission
 point: a closed seam refuses a new MCP connection or call before any contact,
 never spends an approval or claims a WorkBoard step, withholds MCP tools from
 the agent, answers its routes with the shared typed 503, and degrades nothing
@@ -22,7 +22,7 @@ from sqlmodel import SQLModel
 from src.db.models import RuntimeCompositionState
 from src.runtime_plugins import external_adapters, inventory
 from src.runtime_plugins.capability_seams import seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.external_adapters import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, UNAVAILABLE_CODE,
                                                    ExternalAdaptersSeam, MCPCapabilityUnavailable, MCPPreclaimHeld,
                                                    external_adapters_seam)
@@ -79,10 +79,10 @@ def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_nothing_depends_on_it():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_nothing_depends_on_it():
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
     assert entry.prerequisites == ()
-    assert DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
+    assert DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(DOMAIN in item.prerequisites for item in cutover_manifest())
 
 

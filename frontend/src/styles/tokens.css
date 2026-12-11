@@ -1,6 +1,5 @@
 /* Design tokens (#1368). One source of truth for type, space and control
- * sizes. Older names (--cockpit-ui-font, --cockpit-mono-font) alias these, so
- * call sites keep working while surfaces move onto the tokens.
+ * sizes.
  *
  * Fonts are the operating system's own UI and monospace faces. Nothing is
  * fetched at runtime: a local-first cockpit makes no third-party request to
@@ -29,7 +28,4 @@
 
   --control-h: 34px;
   --control-h-sm: 28px;
-
-  --cockpit-ui-font: var(--font-ui);
-  --cockpit-mono-font: var(--font-mono);
 }

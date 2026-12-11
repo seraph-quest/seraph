@@ -50,7 +50,7 @@ Consumers, each gated on the seam (a never-attached seam serves as before):
 The task descriptors (``document_prepare``, ``document_build``) stay stable
 whatever the seam says, so the general tasks' tool-set digest never changes;
 ``document_prepare`` is a private readback that launches nothing. The boot
-cutover never moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+cutover moves this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Authority still comes only from ``seraph-trust``: consent, grants, fencing and
 the audit trail stay with it and the existing document owners.

@@ -1,0 +1,48 @@
+# Backend test files that read files under frontend/ or docs/ (#1493), or
+# whose source names such a path (a few only name one in test data; running
+# them costs seconds and keeps the rule simple).
+#
+# A pull request that changes only frontend/ and docs/ skips the 16 backend
+# shards in CI and runs exactly these files instead (the backend-cross-read
+# job). tests/support/cross_area_reads.py keeps this list exact: in any run, a
+# backend test that reads frontend/ or docs/ but is not listed fails; a listed
+# file that no longer does makes the cross-area-manifest job fail after all 16
+# shards pass. One path per line, relative to backend/, sorted.
+tests/test_authored_adapter_contract.py
+tests/test_check_cross_area_manifest.py
+tests/test_check_test_determinism.py
+tests/test_ci_changed_areas.py
+tests/test_cordis_board_worker_turns.py
+tests/test_cross_area_reads.py
+tests/test_docs_contract.py
+tests/test_effective_grants.py
+tests/test_epic_736_health_receipt.py
+tests/test_eval_harness.py
+tests/test_final_parity_audit.py
+tests/test_forgejo_forms_ui_actual.py
+tests/test_manage_local_accounting_rebind.py
+tests/test_managed_entry_1210.py
+tests/test_management_only_1210.py
+tests/test_native_host_1138.py
+tests/test_native_host_lifecycle_1138.py
+tests/test_near_tee_no_time_expiry.py
+tests/test_near_tee_vertical_journeys.py
+tests/test_no_cost_limits.py
+tests/test_node_version_manager_shim.py
+tests/test_operator_api.py
+tests/test_operator_device_credential_revocation.py
+tests/test_operator_identity_restore.py
+tests/test_operator_principal_migration.py
+tests/test_own_server_verticals.py
+tests/test_post_dp_browser_computer_use_reliability.py
+tests/test_post_dp_guardian_memory_gap_closure.py
+tests/test_post_dp_marketplace_lifecycle_gap_closure.py
+tests/test_post_dp_operator_debugging_recovery.py
+tests/test_procedure_recommendation_native.py
+tests/test_procedure_v2_native_vertical.py
+tests/test_production_operator_control.py
+tests/test_production_topology.py
+tests/test_runtime_composition_v2.py
+tests/test_strategy_claims.py
+tests/test_vertical_no_provider_journeys.py
+tests/test_workspace_production.py

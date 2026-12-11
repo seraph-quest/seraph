@@ -109,7 +109,7 @@ export function websocketCloseBlock(code: number, reason: string): InterfaceDoma
   if (code !== WEBSOCKET_BLOCKED_CODE || reason !== WEBSOCKET_BLOCKED_REASON) return null;
   return {
     domain: "seraph.websocket.v1", state: "blocked", reason: WEBSOCKET_BLOCKED_REASON, recoveryAction: null,
-    recovery: "Open Settings → Diagnostics → Runtime host to see why, and roll the interfaces back to legacy there.",
+    recovery: "Open Settings → Diagnostics → Runtime host to see why. Before the legacy owner retirement you can roll the interfaces back to legacy there; after it, restart Seraph.",
   };
 }
 

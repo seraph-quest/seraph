@@ -115,6 +115,10 @@ async def guardian_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch, "reason": reason,
                 "recovery": guardian_recovery(reason)}
     if row.owner_kind == "legacy":
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1211: no legacy in-process loop after the retirement; a typed block with the fix.
+            return legacy_loop_retired_status(row.epoch)
         return {"loop": LOOP_NAMES["legacy"], "owner_epoch": row.epoch, "reason": None, "recovery": None}
     presets = rows.get(PRESETS_DOMAIN)
     if presets is None or presets.state != "ready":

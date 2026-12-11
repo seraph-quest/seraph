@@ -4,7 +4,7 @@ import test from 'node:test';
 import { decodeJson, type Json } from '../src/protocol.js';
 import { canonical, DROPPABLE_BUNDLES, parseDropped, scopeProfile, validateProfile } from '../src/composition.js';
 import { parseArguments, unexpectedEnvironment } from '../src/managed.js';
-import { WORKER_BOOTSTRAP, workerLaunch } from '../src/worker_host.js';
+import { treeKillTargets, WORKER_BOOTSTRAP, workerLaunch } from '../src/worker_host.js';
 
 test('the supervisor accepts only its fixed argument list', () => {
   assert.deepEqual(parseArguments(['/py', '/backend', '-', 'stop']), { interpreter: '/py', backendRoot: '/backend', readyFile: null, hangup: 'stop' });
@@ -30,4 +30,18 @@ test('a profile scope is closed and removes exactly the dropped bundles', () => 
   const removed = dropped.flatMap(bundle => DROPPABLE_BUNDLES[bundle]!);
   assert.deepEqual(scopeProfile(profile, dropped).plugins, profile.plugins.filter(spec => !removed.includes(spec.id)));
   for (const args of [['--drop='], ['--drop=seraph-trust'], ['--drop=constructor'], ['--drop=seraph-edge,seraph-cockpit'], ['--drop=seraph-edge,seraph-edge'], ['seraph-edge'], ['--drop=seraph-edge', '--drop=seraph-edge']]) assert.throws(() => parseDropped(args), /scope/);
+});
+
+test('the tree is signalled only while it is unreaped, never by a number that may have been reused (#1211)', () => {
+  assert.deepEqual(treeKillTargets({ pid: 4242, exitCode: null, signalCode: null }), [-4242, 4242]);
+  // Reaped: Node recorded how it ended, so its pid and group id are free for others.
+  assert.deepEqual(treeKillTargets({ pid: 4242, exitCode: 0, signalCode: null }), []);
+  assert.deepEqual(treeKillTargets({ pid: 4242, exitCode: 1, signalCode: null }), []);
+  assert.deepEqual(treeKillTargets({ pid: 4242, exitCode: null, signalCode: 'SIGKILL' }), []);
+  // Never started.
+  assert.deepEqual(treeKillTargets({ pid: undefined, exitCode: null, signalCode: null }), []);
+  assert.deepEqual(treeKillTargets(undefined), []);
+  // The supervisor signals the tree through this rule only.
+  const host = readFileSync(new URL('../../src/worker_host.ts', import.meta.url), 'utf8');
+  assert.match(host, /for \(const target of treeKillTargets\(this\.treeProcess\)\)/);
 });

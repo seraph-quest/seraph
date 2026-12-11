@@ -40,7 +40,14 @@ class AmbiguousWorkspaceRootsError(WorkspaceStateError):
 
 
 class UnknownWorkspacePathError(WorkspaceStateError):
-    """Raised when an entry is not covered by the explicit registry."""
+    """Raised when an entry is not covered by the explicit registry.
+
+    ``logical_path`` names the workspace-relative entry when the refusal is about one entry.
+    """
+
+    def __init__(self, message: str, *, logical_path: str | None = None):
+        super().__init__(message)
+        self.logical_path = logical_path
 
 
 class UnsupportedWorkspaceEntryError(WorkspaceStateError):
@@ -1179,10 +1186,11 @@ class WorkspaceStateRegistry:
         try:
             mode = stat.S_IMODE((root / logical_path).lstat().st_mode)
         except OSError as exc:
-            raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}") from exc
+            raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}",
+                                            logical_path=logical_path) from exc
         writable = bool(mode & 0o222)
         qualifier = "unknown writable" if writable else "unknown"
-        raise UnknownWorkspacePathError(f"{qualifier} workspace path: {logical_path}")
+        raise UnknownWorkspacePathError(f"{qualifier} workspace path: {logical_path}", logical_path=logical_path)
 
     def _declared_state_class(self, logical_path: str) -> WorkspaceStateClass:
         return self._declared_spec(logical_path).state_class
@@ -1211,7 +1219,7 @@ class WorkspaceStateRegistry:
             return descendants[0]
         if _atomic_staging_target(logical_path) in self.config.atomic_staging_targets:
             return WorkspacePathSpec(logical_path, WorkspaceStateClass.CACHE, required=False)
-        raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}")
+        raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}", logical_path=logical_path)
 
     def _make_entry(
         self,

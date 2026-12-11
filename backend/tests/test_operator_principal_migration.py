@@ -131,3 +131,26 @@ def test_schema_guard_reads_a_cleanly_closed_wal_workspace(tmp_path):
     assert subprocess.run(['python3', str(guard), str(path)], capture_output=True).returncode == 0
     refusal = subprocess.run(['python3', str(guard), str(path), '--runtime-schema', '0'], capture_output=True, text=True)
     assert refusal.returncode == 1 and 'restore' in refusal.stderr
+
+
+def test_schema_guard_starts_a_workspace_past_the_legacy_retirement(tmp_path):
+    """#1211: the retirement writes user_version 901; manage.sh must still start it, and refuse anything newer."""
+    import sqlite3
+    from src.db.engine import LEGACY_RETIRED_SCHEMA
+    path = tmp_path / 'seraph.db'
+    db = sqlite3.connect(path)
+    db.execute('create table operator_sessions(principal_id text)')
+    db.execute(f'PRAGMA user_version={LEGACY_RETIRED_SCHEMA}')
+    db.commit()
+    db.close()
+    guard = Path(__file__).resolve().parents[2]/'scripts/operator_schema_guard.py'
+    started = subprocess.run(['python3', str(guard), str(path)], capture_output=True, text=True)
+    assert started.returncode == 0, started.stderr
+    # A release that reads only 900 (v2026.12.2 and older) refuses it.
+    older = subprocess.run(['python3', str(guard), str(path), '--runtime-schema', '900'], capture_output=True, text=True)
+    assert older.returncode == 1 and 'restore' in older.stderr
+    db = sqlite3.connect(path)
+    db.execute(f'PRAGMA user_version={LEGACY_RETIRED_SCHEMA + 1}')
+    db.commit()
+    db.close()
+    assert subprocess.run(['python3', str(guard), str(path)], capture_output=True).returncode == 1

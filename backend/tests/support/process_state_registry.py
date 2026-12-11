@@ -84,6 +84,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.bound_adapters:_handoff": Entry("container", RESTORE),
     "src.runtime_plugins.composition:PLUGIN_CONFIG_FIELDS": Entry("container", RESTORE),
     "src.runtime_plugins.cutover:_MANIFEST": Entry("container", RESTORE),
+    "src.runtime_plugins.cutover:_retirement": Entry("container", RESTORE),
     "src.runtime_plugins.capability_seams:_SEAMS": Entry("container", RESTORE),
     "src.runtime_plugins.governed_services:_cordis_inflight": Entry("container", RESTORE),
     "src.runtime_plugins.worker:_CURRENT": Entry("container", RESTORE),
@@ -118,6 +119,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.specialist_lifecycle:_WAIT_SOURCES": Entry("container", RESTORE),
     # ── rebound ───────────────────────────────────────────
     "src.agent.context_window:_encoding_failure_logged": Entry("rebound", RESTORE),
+    # #1211: the supervisor's plugin-tree channel, detached once per worker; tests that detach it restore it.
+    "src.runtime_plugins.tree_channel:_inherited": Entry("rebound", RESTORE),
     "src.execution.process_isolation:EMPTY_ALLOWLIST": Entry("singleton", Shared(
         "#1130 slice 3 the empty operator allow-list: a frozen dataclass of empty tuples, never mutated")),
     "src.execution.process_isolation:_libc": Entry("rebound", Shared(

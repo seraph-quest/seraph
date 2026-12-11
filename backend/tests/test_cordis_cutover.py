@@ -32,7 +32,7 @@ pytestmark = [needs_cordis, pytest.mark.asyncio]
 MANIFEST = [PRESETS_DOMAIN, AGENT_LOOP_DOMAIN, GUARDIAN_DOMAIN, "seraph.delegation.v1", "seraph.board-workers.v1",
             "seraph.scheduler.v1", "seraph.dispatch.v1"]
 # What the operator API lists and can move: the boot manifest plus the interfaces.
-OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
+DEFAULT_BOOT_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1",
                      "seraph.browser.v1",  # #1327 capability seam
                      # #1209: the optional observer and channel interfaces.
                      "seraph.observer.v1", "seraph.channels.v1",
@@ -45,11 +45,12 @@ OPERATOR_MANIFEST = [*MANIFEST, "seraph.settings.v1", "seraph.http.v1", "seraph.
                      "seraph.github.v1",  # #1335 capability seam
                      "seraph.connectors.v1",  # #1309 capability seam
                      *R1_DOMAINS]  # #1211 decision R1: the remaining transferable domains, proof-gated
+OPERATOR_MANIFEST = [*DEFAULT_BOOT_MANIFEST[:-len(R1_DOMAINS)], "seraph.coach.v1", *R1_DOMAINS]
 TURN_MANIFEST = MANIFEST[:5]
 LIFECYCLE_MANIFEST = MANIFEST[5:]
 # #1211: proof-gated like the lifecycle domains. Without proof the ones with no prerequisite are deferred;
 # HTTP and WebSocket wait for settings and HTTP and say nothing.
-GATED_MANIFEST = OPERATOR_MANIFEST[len(MANIFEST):]
+GATED_MANIFEST = DEFAULT_BOOT_MANIFEST[len(MANIFEST):]
 UNBLOCKED_GATED = [domain for domain in GATED_MANIFEST if domain not in ("seraph.http.v1", "seraph.websocket.v1")]
 
 
@@ -103,7 +104,7 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
         # A later boot with a ready runtime completes the same cutover, never a second one,
         # and cuts the lifecycle domains over for the first time on its proof.
         completed = _by_domain(await run_boot_cutover(host))
-        assert list(completed) == OPERATOR_MANIFEST
+        assert list(completed) == DEFAULT_BOOT_MANIFEST
         assert all(completed[domain]["action"] == "completed" and completed[domain]["state"] == "ready"
                    for domain in TURN_MANIFEST)
         assert all(completed[domain]["action"] == "cut_over" and completed[domain]["state"] == "ready"
@@ -122,7 +123,7 @@ async def test_fresh_workspace_cuts_chat_over_once_and_a_missing_runtime_blocks_
         status = await chat_runtime_status(host)
         assert (status["loop"], status["owner_kind"]) == ("cordis.agent-loop.v1", "cordis")
         assert await run_boot_cutover(host) == []
-        assert len(await _events(CUTOVER_EVENT)) == len(OPERATOR_MANIFEST)
+        assert len(await _events(CUTOVER_EVENT)) == len(DEFAULT_BOOT_MANIFEST)
 
 
 async def test_rollback_is_sticky_and_re_cutover_takes_a_higher_epoch(accounting_db, real_auth):  # noqa: F811
@@ -343,7 +344,7 @@ async def test_boot_refreshes_a_stale_cordis_digest_and_status_names_the_drift(a
         assert (await chat_runtime_status(rebuilt))["loop"] == "cordis.agent-loop.v1"
         assert await run_boot_cutover(rebuilt) == []
         # Still one default cutover marker per domain: a refresh is not a re-cut, but it is audited.
-        assert len(await _events(CUTOVER_EVENT)) == len(OPERATOR_MANIFEST)
+        assert len(await _events(CUTOVER_EVENT)) == len(DEFAULT_BOOT_MANIFEST)
         [boot] = [item for item in await _events(BOOT_EVENT) if item["runtime_domain"] == AGENT_LOOP_DOMAIN]
         assert (boot["reason"], boot["epoch"], boot["prior"]["epoch"]) == ("digest_refreshed", cut["epoch"] + 1, cut["epoch"])
 

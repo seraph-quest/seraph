@@ -31,6 +31,7 @@ const sidebars: SidebarsConfig = {
             'decisions/agent-process-sandbox',
             'decisions/agent-session-network',
             'decisions/operator-own-model-server',
+            'decisions/opt-in-bundles-and-coach-service',
           ],
         },
         'docs-contract',

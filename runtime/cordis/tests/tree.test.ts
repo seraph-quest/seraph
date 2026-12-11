@@ -19,7 +19,7 @@ test('one channel serves successive sessions, each from hello to shutdown, in an
   const served = serveTree(input, output);
   const answers = readFrames(output)[Symbol.asyncIterator]();
   // The full profile, then a headless one: the hello names its scope by digest.
-  for (const dropped of [[], ['seraph-cockpit', 'seraph-edge']]) {
+  for (const dropped of [[], ['seraph-cockpit', 'seraph-edge', 'seraph-coach']]) {
     const identity = packageIdentity(PACKAGE_ROOT, dropped);
     const nonce = randomBytes(32).toString('hex');
     input.write(encodeFrame(request(identity, nonce, 1, 'bootstrap.hello')));
@@ -27,6 +27,9 @@ test('one channel serves successive sessions, each from hello to shutdown, in an
     assert.equal(ready.method, 'runtime.ready');
     assert.equal(ready.seq, 1);
     assert.equal(ready.boot_nonce, nonce);
+    const plugins = ready.payload.plugins as { id: string; state: string }[];
+    const coach = plugins.find(({ id }) => id === 'seraph.coach.v1');
+    assert.equal(coach?.state, dropped.includes('seraph-coach') ? undefined : 'ready');
     input.write(encodeFrame(request(identity, nonce, 2, 'runtime.shutdown')));
     const stopped = (await answers.next()).value as Frame;
     assert.equal(stopped.method, 'runtime.shutdown');
@@ -67,7 +70,8 @@ test('a session repeats no hello and a fenced tree closes its output at once', a
 
 test('every droppable-bundle scope is a candidate, the full profile first', () => {
   const scopes = scopeCandidates();
-  assert.equal(scopes.length, 8);
+  assert.equal(scopes.length, 16);
   assert.deepEqual(scopes[0], []);
-  assert.equal(new Set(scopes.map(scope => scope.join())).size, 8);
+  assert.equal(new Set(scopes.map(scope => scope.join())).size, 16);
+  assert.ok(scopes.some(scope => scope.join() === "seraph-coach"));
 });

@@ -31,7 +31,7 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
                                            legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 
 # MCP connects pass the endpoint site policy, which resolves each host;
@@ -69,7 +69,8 @@ def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
     assert DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAIN in OPTIONAL_DOMAINS
     # Appended after repository; only the later #1333 mail, #1334 calendar, #1335 GitHub and #1309 connectors seams follow (the order is additive).
     from src.runtime_plugins.ownership import CALENDAR_DOMAIN, CONNECTORS_DOMAIN, GITHUB_DOMAIN, MAIL_DOMAIN
-    assert OPTIONAL_DOMAINS[-5:] == (DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN) and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
+    assert OPTIONAL_DOMAINS[-6:] == (DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
+    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[DOMAIN] == BUNDLE == external_adapters_seam.bundle
     assert seam(DOMAIN) is external_adapters_seam
     assert seam_for_path("/api/mcp/servers") is external_adapters_seam and seam_for_path("/api/mcpx") is None

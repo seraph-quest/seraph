@@ -21,6 +21,7 @@ from sqlalchemy import select, text, update
 from src.db.models import AuditEvent, RuntimeCompositionState, WorkflowRunState
 
 from .contracts import METHOD_DOMAINS
+from .trust import COACH_DOMAIN
 from .trust import PIN_REFUSED_REASON, PINNED_DOMAINS, is_pinned_domain
 
 # Every domain an inventory held before #1024, frozen as a literal: the
@@ -95,6 +96,7 @@ OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     CALENDAR_DOMAIN: "1334",
     GITHUB_DOMAIN: "1335",
     CONNECTORS_DOMAIN: "1309",
+    COACH_DOMAIN: "1471",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
@@ -107,7 +109,8 @@ CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                            MAIL_DOMAIN,  # #1333
                            CALENDAR_DOMAIN,  # #1334
                            GITHUB_DOMAIN,  # #1335
-                           CONNECTORS_DOMAIN)  # #1309
+                           CONNECTORS_DOMAIN,  # #1309
+                           COACH_DOMAIN)  # #1471
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts

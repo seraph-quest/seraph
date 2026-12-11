@@ -30,7 +30,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any
 
-from .profiles import BUNDLES, PATCH_ROWS, ComposedProfile, CompositionProfileInvalid, booted_profile, compose_profile, load_operator_patch
+from .profiles import OPT_IN_BUNDLES, OPT_IN_ROWS, BUNDLES, PATCH_ROWS, ComposedProfile, CompositionProfileInvalid, booted_profile, compose_profile, load_operator_patch
 from .trust import PINNED_DOMAINS, TRUST_BUNDLE, TRUST_SERVICES, is_pinned_domain
 
 DUMP_SCHEMA = "seraph-composition-dump.v1"
@@ -124,7 +124,7 @@ def _profile_payload(profile: ComposedProfile | CompositionProfileInvalid | None
         return None
     if isinstance(profile, CompositionProfileInvalid):
         # Only a catalogued row id is echoed; free text from the operator's patch file never is.
-        row_id = profile.row_id if profile.row_id in PATCH_ROWS else (None if profile.row_id is None else "redacted")
+        row_id = profile.row_id if profile.row_id in PATCH_ROWS or profile.row_id in OPT_IN_ROWS else (None if profile.row_id is None else "redacted")
         return {"state": "invalid", "reason": _code(profile.reason), "row_id": row_id}
     return profile.payload()
 
@@ -158,8 +158,15 @@ def build_composition_dump(rows: dict[str, Any] | None, *, inventory_state: str,
                     "digest": _digest(plugin.get("digest"))},
             })
         status = "declared" if selected is None else ("selected" if bundle in selected else "not_selected")
-        bundles.append({"bundle": bundle, "kind": item.kind, "pinned": bundle == TRUST_BUNDLE, "status": status,
-                        "domains": domains})
+        row_id = OPT_IN_BUNDLES.get(bundle)
+        entry = {"bundle": bundle, "kind": item.kind, "pinned": bundle == TRUST_BUNDLE,
+                 "status": status, "domains": domains}
+        if row_id is not None:
+            explicitly_set, enabled = profile.value(row_id) if isinstance(profile, ComposedProfile) else (False, None)
+            entry["status"] = "selected" if enabled is True else "not_selected"
+            entry["opt_in"] = {"row_id": row_id, "enabled": enabled is True,
+                               "source": "operator" if explicitly_set else "default"}
+        bundles.append(entry)
     return {
         "schema": DUMP_SCHEMA,
         "source": source,

@@ -21,7 +21,7 @@ from src.coach.journal import (
 )
 from src.coach.journal_contracts import (
     JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
-    RecordUpdate, RecordView, RhythmSettings,
+    RecordUpdate, RecordView, RhythmSettings, RhythmState,
 )
 from src.coach.keel_import import (
     MAX_KEEL_FILE_BYTES, KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread,
@@ -192,11 +192,12 @@ async def keep_draft(
     request: Request,
     response: Response,
     item_key: Annotated[str, Path(min_length=1, max_length=128)],
+    body: RestoreTrashBody,
 ) -> KeelRecord:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        record = await coach_seam.journal().keep_draft(operator, item_key)
+        record = await coach_seam.journal().keep_draft(operator, item_key, expected_revision=body.revision)
     if record is None:
         raise HTTPException(status_code=404, detail={"code": "coach_item_not_found"})
     return record
@@ -364,7 +365,7 @@ async def mark_exercise_done(request: Request, response: Response) -> KeelActivi
 
 
 @router.get("/journal/rhythm")
-async def get_rhythm(request: Request, response: Response) -> RhythmSettings:
+async def get_rhythm(request: Request, response: Response) -> RhythmState:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
@@ -372,7 +373,7 @@ async def get_rhythm(request: Request, response: Response) -> RhythmSettings:
 
 
 @router.put("/journal/rhythm")
-async def set_rhythm(request: Request, response: Response) -> RhythmSettings:
+async def set_rhythm(request: Request, response: Response) -> RhythmState:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():

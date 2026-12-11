@@ -18,6 +18,7 @@ from src.db.models import (
     GoalLevel,
     GoalDomain,
     GoalStatus,
+    OperatorSession,
     AuditEvent,
     NativeNotificationOutbox,
     QueuedInsight,
@@ -301,21 +302,68 @@ class GoalRepository:
         self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalRestoreGrant,
     ) -> None:
         """Restore an imported abandoned Goal only at its original revision."""
+        from src.db.coach_models import CoachJournalItem
+        from src.runtime_plugins.coach_seam import require_current
         from src.utils.clock import get_clock
 
         await self._require_coach_goals(db, operator, grant)
+        await require_current(db)
+        # Check only the persisted linkage metadata, never the Keel document.
+        link = await db.scalar(select(CoachJournalItem.item_key).where(
+            CoachJournalItem.owner_identity_id == grant.owner_identity_id,
+            CoachJournalItem.collection == "goal_import_links",
+            CoachJournalItem.item_key == grant.source_id,
+            CoachJournalItem.goal_id == grant.goal_id,
+            CoachJournalItem.revision == grant.expected_link_revision,
+            CoachJournalItem.goal_revision == grant.expected_revision,
+            CoachJournalItem.deleted_at.is_not(None),
+        ))
+        if link is None:
+            raise GoalOwnershipConflict("coach_goal_link_not_current")
         goal = await db.get(Goal, grant.goal_id)
-        if (
-            goal is None
-            or goal.owner_principal_id != grant.principal_id
-            or goal.owner_session_id != grant.operator_session_id
-        ):
+        if goal is None:
             raise GoalOwnershipConflict("coach_goal_link_not_current")
         if goal.revision != grant.expected_revision or goal.status != GoalStatus.abandoned:
             raise GoalOwnershipConflict("coach_goal_link_changed")
+        if _owner_pair(goal) != (grant.principal_id, grant.operator_session_id):
+            await self._recover_imported_goal_root(db, goal, grant)
         goal.status = grant.status
         goal.revision += 1
         goal.updated_at = get_clock().now(timezone.utc)
+
+    async def _recover_imported_goal_root(
+        self, db: AsyncSession, goal: Goal, grant: CoachGoalRestoreGrant,
+    ) -> None:
+        """Recover only the explicitly selected, unchanged import for the same stable identity."""
+        old_root = await db.get(OperatorSession, goal.owner_session_id) if goal.owner_session_id else None
+        if (
+            old_root is None
+            or old_root.is_bearer_tombstone is not False
+            or old_root.principal_id != goal.owner_principal_id
+            or old_root.operator_identity_id != grant.owner_identity_id
+        ):
+            raise GoalOwnershipConflict("coach_goal_link_not_current")
+        if (
+            old_root.revoked_at is None
+            or goal.revision != 1
+            or goal.parent_id is not None
+            or goal.proactive_enabled
+            or goal.admission_budget_json is not None
+            or goal.guardian_policy_json is not None
+            or goal.goal_programmes_json is not None
+            or await db.scalar(select(Goal.id).where(Goal.parent_id == goal.id).limit(1)) is not None
+        ):
+            raise GoalOwnershipConflict("coach_goal_recovery_requires_review")
+        # No other Goal changes its owner, and all old-root execution is
+        # fenced by the canonical revision increment and existing root checks.
+        goal.owner_principal_id = grant.principal_id
+        goal.owner_session_id = grant.operator_session_id
+        db.add(AuditEvent(
+            actor=grant.principal_id,
+            event_type="coach_import_goal_owner_recovered",
+            summary="Recovered the owner of an unchanged imported Goal",
+            details_json=json.dumps({"goal_id": goal.id, "previous_revision": goal.revision}),
+        ))
 
     async def get(self, goal_id: str) -> Optional[Goal]:
         async with get_session() as db:

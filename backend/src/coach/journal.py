@@ -12,9 +12,9 @@ from datetime import date, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from threading import Event
-from typing import Literal
+from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only
@@ -23,8 +23,8 @@ from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
 from src.coach.journal_contracts import (
-    JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
-    RecordUpdate, RecordView, RhythmRule, RhythmSettings,
+    CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState,
 )
 from src.coach.keel_import import (
     KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord,
@@ -37,7 +37,8 @@ from src.goals.contracts import CoachGoalRestoreGrant, CoachGoalWriteGrant, Coac
 from src.goals.repository import goal_repository
 from src.runtime_plugins.capability_seams import SeamActivation
 from src.runtime_plugins.coach_seam import coach_seam, require_current
-from src.runtime_plugins.lifecycle import assert_tick_fence
+from src.runtime_plugins.lifecycle import LifecycleBlocked, assert_tick_fence, current_tick
+from src.runtime_plugins.ownership import SCHEDULER_DOMAIN
 from src.security.trust_contract import AuthorityGrant, PrincipalType
 from src.utils.background import track_task
 from src.utils.clock import get_clock
@@ -450,25 +451,39 @@ class CoachJournalProvider:
         async with self._operator_transaction(operator) as (db, owner):
             return _add_activity(db, owner, request.exercise)
 
-    async def rhythm(self, operator: AuthenticatedOperator) -> RhythmSettings:
+    async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):
-            current = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
-            if current is not None:
-                return RhythmSettings.model_validate_json(current.document_json)
-            return await _imported_rhythm(db, owner)
+            row = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
+            return await _current_rhythm(db, owner, row)
 
-    async def set_rhythm(self, operator: AuthenticatedOperator, rhythm: RhythmSettings) -> RhythmSettings:
+    async def set_rhythm(self, operator: AuthenticatedOperator, rhythm: RhythmSettings) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):
             # Preserve the original Keel keys behind the new operator setting.
             row = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
-            doc = rhythm.model_dump_json()
+            previous = await _current_rhythm(db, owner, row)
+            rules = _normalized_rhythm_rules(rhythm.rules)
+            changed = {
+                name for name in previous.rules.keys() | rules.keys()
+                if previous.rules.get(name) != rules.get(name)
+            }
+            rest_days = tuple(sorted(rhythm.rest_days))
+            if tuple(sorted(previous.rest_days)) != rest_days:
+                changed.update(get_args(CoachExercise))
+            today = _journal_local_date()
+            state = RhythmState(
+                rules=rules,
+                rest_days=rest_days,
+                started=previous.started or today,
+                since={**previous.since, **{name: today for name in changed}},
+            )
             if row is None:
                 db.add(CoachJournalItem(
-                    owner_identity_id=owner, collection="settings", item_key="rhythm", document_json=doc,
+                    owner_identity_id=owner, collection="settings", item_key="rhythm",
+                    document_json=state.model_dump_json(),
                 ))
             else:
-                row.document_json = doc
-            return rhythm
+                row.document_json = state.model_dump_json()
+            return state
 
     async def move_to_trash(
         self,
@@ -525,6 +540,8 @@ class CoachJournalProvider:
                     principal_id=operator.principal.principal_id,
                     operator_session_id=operator.session_id,
                     goal_id=row.goal_id,
+                    source_id=row.item_key,
+                    expected_link_revision=row.revision,
                     expected_revision=row.goal_revision,
                     status="completed" if document.status == "done" else "active",
                 ))
@@ -534,15 +551,22 @@ class CoachJournalProvider:
             row.document_json = document.model_dump_json()
             return document
 
-    async def keep_draft(self, operator: AuthenticatedOperator, item_key: str) -> KeelRecord | None:
+    async def keep_draft(
+        self, operator: AuthenticatedOperator, item_key: str, *, expected_revision: int,
+    ) -> KeelRecord | None:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "records", item_key))
             if row is None or row.deleted_at is not None:
                 return None
             document = KeelRecord.model_validate_json(row.document_json)
             if document.confirmed:
-                return document
+                if row.kept_from_revision == expected_revision and row.revision == expected_revision + 1:
+                    return document
+                raise CoachImportConflict("coach_record_revision_changed")
+            if row.revision != expected_revision:
+                raise CoachImportConflict("coach_record_revision_changed")
             updated = document.model_copy(update={"confirmed": 1, "updated_at": int(get_clock().time() * 1000)})
+            row.kept_from_revision = expected_revision
             row.revision += 1
             row.document_json = updated.model_dump_json()
             if updated.type == "decision" and updated.status == "reviewed":
@@ -594,6 +618,9 @@ class CoachJournalProvider:
     async def purge_expired_trash(self) -> int:
         """Execute the existing optional scheduler's Coach-owned retention effect."""
         self._require_active()
+        tick = current_tick()
+        if tick is None or tick.domain != SCHEDULER_DOMAIN:
+            raise LifecycleBlocked("coach_retention_scheduler_tick_required")
         async with get_session() as db:
             await db.execute(text("BEGIN IMMEDIATE"))
             activation = await require_current(db)
@@ -753,11 +780,7 @@ async def _require_kept_record(db: AsyncSession, owner: str, record_id: str, kin
 
 
 def _add_activity(db: AsyncSession, owner: str, exercise: str, record_id: str | None = None) -> KeelActivity:
-    try:
-        zone = ZoneInfo(settings.user_timezone)
-    except (ValueError, ZoneInfoNotFoundError):
-        zone = ZoneInfo("UTC")
-    now = get_clock().now(zone)
+    now = get_clock().now(_journal_zone())
     assignment = now.date()
     if exercise in {"evening", "acted_as"} and now.hour < 4:
         assignment -= timedelta(days=1)
@@ -772,28 +795,52 @@ def _add_activity(db: AsyncSession, owner: str, exercise: str, record_id: str | 
     return activity
 
 
-async def _imported_rhythm(db: AsyncSession, owner: str) -> RhythmSettings:
+def _normalized_rhythm_rules(rules: dict[CoachExercise, RhythmRule]) -> dict[CoachExercise, RhythmRule]:
+    return {
+        name: RhythmRule(per="day") if rule.per == "week" and rule.times == 7 else rule
+        for name, rule in rules.items()
+    }
+
+
+def _journal_local_date() -> date:
+    return get_clock().now(_journal_zone()).date()
+
+
+def _journal_zone() -> ZoneInfo:
+    try:
+        return ZoneInfo(settings.user_timezone)
+    except (ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("UTC")
+
+
+async def _current_rhythm(db: AsyncSession, owner: str, current: CoachJournalItem | None) -> RhythmState:
     from src.coach.keel_import import KeelSetting
 
+    if current is not None:
+        return RhythmState.model_validate_json(current.document_json)
     defaults = {
         "morning": RhythmRule(per="day"), "evening": RhythmRule(per="day"), "quiet_room": RhythmRule(per="day"),
         "rehearse": RhythmRule(per="week", times=3), "weekly": RhythmRule(per="week", times=1),
         "acted_as": RhythmRule(per="day"),
     }
     projected = {"rules": {name: rule.model_dump() for name, rule in defaults.items()}, "rest_days": ()}
-    for source, field in (("rhythm", "rules"), ("rest_days", "rest_days")):
+    for source, field in (
+        ("rhythm", "rules"), ("rest_days", "rest_days"), ("rhythm_since", "since"), ("rhythm_started", "started"),
+    ):
         row = await db.get(CoachJournalItem, (owner, "kv", source))
         if row is None:
             continue
         try:
-            stored = json.loads(KeelSetting.model_validate_json(row.document_json).value)
+            raw = KeelSetting.model_validate_json(row.document_json).value
+            stored = raw if field == "started" else json.loads(raw)
             if field == "rules" and isinstance(stored, dict):
                 stored = {**projected["rules"], **stored}
             candidate = {**projected, field: stored}
-            RhythmSettings.model_validate(candidate)
-        except (ValueError, ValidationError, RecursionError):
+            RhythmState.model_validate(candidate)
+        except (ValueError, RecursionError):
             # Retain exact old source data under its original key. An odd
             # setting cannot corrupt the rest of the configured rhythm.
             continue
         projected = candidate
-    return RhythmSettings.model_validate(projected)
+    state = RhythmState.model_validate(projected)
+    return state.model_copy(update={"rules": _normalized_rhythm_rules(state.rules)})

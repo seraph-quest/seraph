@@ -447,7 +447,7 @@ async def test_calibration_requires_ten_kept_reviews_and_ignores_trash(keel_tabl
     calibration = await journal.calibration(operator)
     assert (calibration.total, calibration.reviewed, calibration.brier) == (9, 9, None)
 
-    assert (await journal.keep_draft(operator, "dc_1")).confirmed == 1
+    assert (await journal.keep_draft(operator, "dc_1", expected_revision=1)).confirmed == 1
     calibration = await journal.calibration(operator)
     assert (calibration.total, calibration.reviewed, calibration.brier) == (10, 10, 0.0625)
 
@@ -457,8 +457,14 @@ async def test_calibration_requires_ten_kept_reviews_and_ignores_trash(keel_tabl
 
 
 async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_owners, fake_clock):
+    from dataclasses import replace
+
     from src.coach.journal import DAY_MS
+    from src.db.engine import get_session
+    from src.db.models import RuntimeCompositionState
     from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.lifecycle import Activation, LifecycleBlocked, LifecycleFenced, _TICK
+    from src.runtime_plugins.ownership import DOMAIN_PROVIDERS, SCHEDULER_DOMAIN, legacy_composition_digest
 
     operator, other = coach_owners
     # The source contains an old deleted thread. Clear its deleted-at in this
@@ -474,10 +480,37 @@ async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_o
     assert await journal.set_trash_retention(other, None) is None
     await journal.move_to_trash(operator, "records", "si_1")
     await journal.move_to_trash(other, "records", "si_1")
-    fake_clock.advance(29 * DAY_MS / 1000)
-    assert await journal.purge_expired_trash() == 0
-    fake_clock.advance(DAY_MS / 1000)
-    assert await journal.purge_expired_trash() == 1
+    activation = Activation(
+        SCHEDULER_DOMAIN, "legacy", 1, legacy_composition_digest(SCHEDULER_DOMAIN), None, "test",
+    )
+    async with get_session() as session:
+        session.add(RuntimeCompositionState(
+            runtime_domain=SCHEDULER_DOMAIN, owner_kind=activation.owner_kind, epoch=activation.epoch,
+            composition_digest=activation.composition_digest, state="ready", provider=DOMAIN_PROVIDERS[SCHEDULER_DOMAIN],
+        ))
+
+    with pytest.raises(LifecycleBlocked, match="coach_retention_scheduler_tick_required"):
+        await journal.purge_expired_trash()
+    wrong = _TICK.set(replace(activation, domain="seraph.dispatch.v1"))
+    try:
+        with pytest.raises(LifecycleBlocked, match="coach_retention_scheduler_tick_required"):
+            await journal.purge_expired_trash()
+    finally:
+        _TICK.reset(wrong)
+    stale = _TICK.set(replace(activation, epoch=2))
+    try:
+        with pytest.raises(LifecycleFenced, match="composition_dependency_changed"):
+            await journal.purge_expired_trash()
+    finally:
+        _TICK.reset(stale)
+    current = _TICK.set(activation)
+    try:
+        fake_clock.advance(29 * DAY_MS / 1000)
+        assert await journal.purge_expired_trash() == 0
+        fake_clock.advance(DAY_MS / 1000)
+        assert await journal.purge_expired_trash() == 1
+    finally:
+        _TICK.reset(current)
     assert (await journal.list_trash(operator)).items == []
     assert [item.document.id for item in (await journal.list_trash(other)).items] == ["si_1"]
 
@@ -671,7 +704,11 @@ async def test_manual_kept_records_practice_and_private_activity(coach_owners, f
     assert await journal.record_view(other, record_id) is None
     with pytest.raises(CoachImportConflict, match="coach_record_not_eligible"):
         await journal.add_principle_outcome(operator, record_id, PrincipleOutcomeInput(worked=True))
-    assert (await journal.keep_draft(operator, record_id)).confirmed == 1
+    with pytest.raises(CoachImportConflict, match="coach_record_revision_changed"):
+        await journal.keep_draft(operator, record_id, expected_revision=created.revision + 1)
+    kept = await journal.keep_draft(operator, record_id, expected_revision=created.revision)
+    assert kept.confirmed == 1
+    assert await journal.keep_draft(operator, record_id, expected_revision=created.revision) == kept
     with pytest.raises(CoachImportConflict, match="coach_record_revision_changed"):
         await journal.update_record(operator, record_id, RecordUpdate(
             type="principle", title="Change", status="active", expected_revision=created.revision,
@@ -691,7 +728,7 @@ async def test_manual_kept_records_practice_and_private_activity(coach_owners, f
     assert await journal.activity_between(operator, today - timedelta(days=1), today + timedelta(days=1)) == []
 
 
-async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coach_owners):
+async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coach_owners, fake_clock):
     from src.coach.journal_contracts import RhythmRule, RhythmSettings
     from src.db.coach_models import CoachJournalItem
     from src.db.engine import get_session
@@ -703,8 +740,63 @@ async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coa
     imported = await journal.rhythm(operator)
     assert (imported.rest_days, imported.rules["morning"].per) == ((0, 6), "day")
     assert (await journal.rhythm(other)).rest_days == ()
-    override = RhythmSettings(rules={"morning": RhythmRule(per="off")}, rest_days=(5, 6))
-    assert await journal.set_rhythm(operator, override) == await journal.rhythm(operator) == override
+    override = RhythmSettings(rules={"morning": RhythmRule(per="week", times=7)}, rest_days=(5, 6))
+    saved = await journal.set_rhythm(operator, override)
+    assert saved == await journal.rhythm(operator)
+    assert saved.rest_days == (5, 6) and saved.rules["morning"] == RhythmRule(per="day")
+    assert saved.started is not None and saved.since["morning"] == saved.started
+    fake_clock.advance(86_400)
+    updated = await journal.set_rhythm(operator, RhythmSettings(rules={
+        "morning": RhythmRule(per="day"), "weekly": RhythmRule(per="off"),
+    }, rest_days=(5, 6)))
+    assert updated.started == saved.started and updated.since["morning"] == saved.since["morning"]
+    assert updated.since["weekly"] > saved.since["weekly"]
     async with get_session() as session:
         raw = await session.get(CoachJournalItem, (operator.operator_identity_id, "kv", "rest_days"))
         assert raw.document_json == '{"key":"rest_days","value":"[0,6]"}'
+
+
+async def test_imported_goal_restore_recovers_only_a_revoked_root_of_the_same_identity(keel_tables, coach_owners):
+    import hashlib
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select
+
+    from src.auth.service import authenticate_token, revoke_session
+    from src.db.engine import get_session
+    from src.db.models import AuditEvent, Goal, OperatorSession
+    from src.goals.repository import GoalOwnershipConflict
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    original, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(original, decode_keel_snapshot(keel_tables))
+    token = "new-root-with-same-operator-proof"
+    async with get_session() as session:
+        new = OperatorSession(
+            operator_identity_id=original.operator_identity_id,
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+            idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+            absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+        )
+        session.add(new)
+    current = await authenticate_token(token, touch=False)
+    trashed = next(item for item in (await journal.list_trash(current)).items if item.collection == "goal_import_links")
+    assert await journal.restore_trash(other, trashed.collection, trashed.document.id, revision=trashed.revision) is None
+
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
+        await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
+    await revoke_session(original.session_id)
+
+    restored = await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
+    assert restored.status == "done"
+    async with get_session() as session:
+        goals = list((await session.execute(select(Goal))).scalars())
+        assert len(goals) == 1
+        goal = goals[0]
+        assert goal.owner_session_id == current.session_id
+        assert goal.owner_principal_id == current.principal.principal_id
+        assert goal.revision == 2 and not goal.proactive_enabled
+        audit = await session.scalar(select(AuditEvent).where(AuditEvent.event_type == "coach_import_goal_owner_recovered"))
+        assert audit.actor == current.principal.principal_id
+        assert "previous_revision" in audit.details_json and "future_field" not in audit.details_json

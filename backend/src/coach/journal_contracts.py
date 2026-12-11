@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -99,6 +100,12 @@ class RhythmSettings(BaseModel):
         if set(self.rules) & {"reflect", "review", "capture"} or len(set(self.rest_days)) != len(self.rest_days):
             raise ValueError("invalid rhythm settings")
         return self
+
+
+
+class RhythmState(RhythmSettings):
+    started: date | None = None
+    since: dict[CoachExercise, date] = Field(default_factory=dict)
 
 
 class ManualExerciseInput(BaseModel):

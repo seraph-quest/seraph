@@ -5,6 +5,8 @@ from typing import Final
 
 _QUOTE_END: Final = {
     '"': '"',
+    "'": "'",
+    "‘": "’",
     "“": "”",
     "«": "»",
     "‹": "›",
@@ -51,6 +53,10 @@ def _validated_question(text: str) -> str:
     in_delimiter = False
     sentence_has_content = False
     for index, character in enumerate(text):
+        if character in {"'", "’"} and index > 0 and text[index - 1].isalnum():
+            between_letters = index + 1 < len(text) and text[index + 1].isalnum()
+            if between_letters or not quote_ends or character != quote_ends[-1]:
+                continue
         if quote_ends and character == quote_ends[-1]:
             quote_ends.pop()
         elif character in _QUOTE_END:

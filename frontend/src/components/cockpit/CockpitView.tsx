@@ -117,6 +117,7 @@ import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
 import { CommandPalette } from "./CommandPalette";
 import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
 import { VerifiedResultPreview } from "./VerifiedResultPreview";
+import { PartialArtifactReceiptPanel } from "./PartialArtifactReceiptPanel";
 import { activeGoalCandidates, collectGoalTitles, findCurrentGoal, outcomeStateForReceipt } from "./goalHelpers";
 import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity, buildActivityLedgerGroups, deriveActivitySummary, normalizeActivityLedgerEntry } from "./activityLedgerModel";
 import { boardBoundJobMatchesReference, boardBoundRecord, isBoardBoundWorkflowRun, isBrowserResultReference, isCalendarResultReference, normalizeBoardBoundWorkflowJob, normalizeBoardBrowserResult, normalizeBoardCalendarResult, type BoardArtifactRecord, type BoardBoundWorkflowRun, type BoardBrowserResultPreview, type BoardCalendarResultPreview } from "./boardBoundResults";
@@ -9632,13 +9633,16 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           const compatibleWorkflows = artifactCompatibleFollowOnWorkflows(artifact).slice(0, 3);
           return (
             <>
-              {(artifact as BoardArtifactRecord).partialReceiptBinding && <div ref={partialReceiptElement}
-                data-partial-receipt={partialInspectionKey((artifact as BoardArtifactRecord).partialReceiptBinding!)}
-                aria-label="Authenticated partial artifact receipt">
-                <p>Artifact receipt {artifact.id} · {artifact.sizeBytes} bytes · SHA-256 {artifact.contentSha256}</p>
-                <p>Owner {(artifact as BoardArtifactRecord).partialReceiptBinding!.ownerSessionId} · child {artifact.runId} · delegation {(artifact as BoardArtifactRecord).partialReceiptBinding!.output.delegation_invocation_id}</p>
-                <p>Metadata only. File content is not previewed; the server physically verifies it when accepting the partial decision.</p>
-              </div>}
+              {(artifact as BoardArtifactRecord).partialReceiptBinding && (
+                <PartialArtifactReceiptPanel
+                  binding={(artifact as BoardArtifactRecord).partialReceiptBinding!}
+                  artifactId={artifact.id}
+                  sizeBytes={artifact.sizeBytes}
+                  contentSha256={artifact.contentSha256}
+                  runId={artifact.runId}
+                  receiptRef={partialReceiptElement}
+                />
+              )}
               <div className="cockpit-feedback-row">
                 <button
                   className="cockpit-feedback-button"

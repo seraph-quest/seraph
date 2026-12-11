@@ -8,7 +8,7 @@ import json
 import re
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from threading import Event
@@ -22,8 +22,10 @@ from sqlalchemy.orm import aliased, load_only
 from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
+from src.coach.checkins import CheckinKind, checkin_answer_day
+from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
-    CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    CheckinAnswer, CheckinPreferences, CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
@@ -478,6 +480,46 @@ class CoachJournalProvider:
         async with self._operator_transaction(operator) as (db, owner):
             return _add_activity(db, owner, request.exercise)
 
+    async def checkin_preferences(self, operator: AuthenticatedOperator) -> CheckinPreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            return CheckinPreferences.model_validate_json(row.document_json) if row is not None else CheckinPreferences()
+
+    async def set_checkin_preferences(
+        self, operator: AuthenticatedOperator, preferences: CheckinPreferences,
+    ) -> CheckinPreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="settings", item_key="checkin_preferences",
+                    document_json=preferences.model_dump_json(),
+                ))
+            else:
+                row.document_json = preferences.model_dump_json()
+                row.revision += 1
+            return preferences
+
+    async def checkin_answer(
+        self, operator: AuthenticatedOperator, kind: CheckinKind, *, record: bool = False,
+    ) -> CheckinAnswer:
+        """Read or idempotently answer the current activity day without crossing owner scope."""
+        async with self._operator_transaction(operator) as (db, owner):
+            local_at = get_clock().now(_journal_zone())
+            day = checkin_answer_day(kind, local_at)
+            key = f"checkin:{kind.value}:{day.isoformat()}"
+            answered = (
+                await db.get(CoachJournalItem, (owner, "checkin_answers", key)) is not None
+                or await db.get(CoachJournalItem, (owner, "kv", key)) is not None
+            )
+            if record and not answered:
+                activity = _add_activity(db, owner, kind.value, local_at=local_at)
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="checkin_answers", item_key=key,
+                    document_json=activity.model_dump_json(),
+                ))
+            return CheckinAnswer(kind, day, answered or record)
+
     async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
@@ -807,11 +849,11 @@ async def _require_kept_record(db: AsyncSession, owner: str, record_id: str, kin
         raise CoachImportConflict("coach_record_not_eligible")
 
 
-def _add_activity(db: AsyncSession, owner: str, exercise: str, record_id: str | None = None) -> KeelActivity:
-    now = get_clock().now(_journal_zone())
-    assignment = now.date()
-    if exercise in {"evening", "acted_as"} and now.hour < 4:
-        assignment -= timedelta(days=1)
+def _add_activity(
+    db: AsyncSession, owner: str, exercise: str, record_id: str | None = None, *, local_at: datetime | None = None,
+) -> KeelActivity:
+    now = local_at if local_at is not None else get_clock().now(_journal_zone())
+    assignment = activity_day(exercise, now)
     activity = KeelActivity(
         id=f"coach_{uuid4().hex}", exercise=exercise, day=assignment.isoformat(),
         at=int(now.timestamp() * 1000), record_id=record_id, thread_id=None,

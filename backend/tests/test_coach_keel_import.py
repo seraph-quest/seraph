@@ -889,3 +889,43 @@ async def test_import_never_supplies_sessions_to_consolidation_or_strategist_con
     state = await build_guardian_state(service_id=STRATEGIST_SERVICE_ID)
     projected = repr(state)
     assert "My thread" not in projected and "future_field" not in projected
+
+
+async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(keel_tables, coach_owners, monkeypatch):
+    import asyncio
+    from datetime import UTC, date, datetime, time
+
+    from config.settings import settings
+    from src.coach.checkins import CheckinKind
+    from src.coach.journal_contracts import CheckinPreferences
+    from src.runtime_plugins.coach_seam import coach_seam
+    from tests.support.clock import use_fake_clock
+
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    preferences = CheckinPreferences(morning=time(8, 15), evening=time(19))
+    assert await journal.set_checkin_preferences(operator, preferences) == preferences
+    assert await coach_seam.journal().checkin_preferences(operator) == preferences
+    assert await journal.checkin_preferences(other) == CheckinPreferences()
+
+    start = datetime(2026, 12, 10, 23, 55, tzinfo=UTC).timestamp()
+    with use_fake_clock(start=start) as clock:
+        morning = await journal.checkin_answer(operator, CheckinKind.morning, record=True)
+        assert morning.answered and morning.day == date(2026, 12, 10)
+        assert not await journal.activity_between(operator, morning.day, morning.day)
+
+        clock.advance(10 * 60)
+        first, second = await asyncio.gather(
+            journal.checkin_answer(operator, CheckinKind.evening, record=True),
+            journal.checkin_answer(operator, CheckinKind.evening, record=True),
+        )
+        assert first == second and first.answered and first.day == date(2026, 12, 10)
+        activities = await coach_seam.journal().activity_between(operator, first.day, first.day)
+        assert [activity.exercise for activity in activities] == ["evening"]
+        assert not (await journal.checkin_answer(other, CheckinKind.evening)).answered
+
+        clock.advance(4 * 3600)
+        evening = await coach_seam.journal().checkin_answer(operator, CheckinKind.evening)
+        assert not evening.answered and evening.day == date(2026, 12, 11)

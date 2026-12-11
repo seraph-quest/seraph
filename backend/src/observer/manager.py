@@ -175,6 +175,7 @@ class ContextManager:
         self._bundle_lock = asyncio.Lock()  # one delivery at a time, so none sends what another is sending
         self.broadcast_insight_ids: set[str] = set()  # sent, but not yet deleted from the queue
         self._last_desktop_input: datetime | None = None  # when the daemon last saw the user at the desktop
+        self._coach_paired_inputs: dict[tuple[str, str, str], datetime] = {}
         self._release_due = False  # held messages still have to go out
         self._release_tried: tuple[int, bool] | None = None  # the connections at the last try
         self._unread_modes: set[str] = set()  # modes at their strictest value until the profile is read
@@ -547,6 +548,17 @@ class ContextManager:
         self._release_due, self._release_tried = True, None
         self._release_held_messages()
 
+    def held_presence_available(self) -> bool:
+        """Shared interruptibility gate; callers still bind their own local surface."""
+        context = self.get_context()
+        return (
+            context.interruption_mode != InterruptionMode.focus.value
+            and context.user_state in _UNBLOCKED_STATES
+            and is_recent_activity(self._last_activity())
+            and not is_deep_work_window(context.active_window)
+            and not (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
+        )
+
     def _release_held_messages(self) -> bool:
         """Start the delivery still owed, if the user is present and free and a transport is connected.
 
@@ -554,21 +566,10 @@ class ContextManager:
         """
         if not self._release_due:
             return False
-        context = self.get_context()
         transports = self._transports()
         if transports is None:
             self._release_tried = None
-        if (
-            context.interruption_mode == InterruptionMode.focus.value
-            or context.user_state not in _UNBLOCKED_STATES
-            # The state is from the last refresh; these are from now.
-            or not is_recent_activity(self._last_activity())
-            or is_deep_work_window(context.active_window)
-            # A blocked observer does not know whether the user is free.
-            or (context.data_quality_reason or "").startswith(_INACTIVE_PREFIX)
-            or transports is None
-            or transports == self._release_tried
-        ):
+        if not self.held_presence_available() or transports is None or transports == self._release_tried:
             return False
         self._release_tried = transports
         self._start_bundle_delivery("messages were held")
@@ -688,6 +689,20 @@ class ContextManager:
         self._context.last_daemon_post = get_clock().time()
         if active_window is not None:
             self._release_held_messages()  # the daemon counts as connected only shortly after a post
+
+    def record_coach_paired_input(
+        self, owner: str, device: str, pairing: str, *, active_window: str, present: bool,
+    ) -> None:
+        """Record authenticated reports separately from ambient observer state."""
+        key = (owner, device, pairing)
+        self._coach_paired_inputs.pop(key, None)
+        if present and not is_deep_work_window(active_window):
+            self._coach_paired_inputs[key] = get_clock().now(timezone.utc)
+            if len(self._coach_paired_inputs) > 32:
+                self._coach_paired_inputs.pop(next(iter(self._coach_paired_inputs)))
+
+    def coach_paired_input_is_current(self, owner: str, device: str, pairing: str) -> bool:
+        return is_recent_activity(self._coach_paired_inputs.get((owner, device, pairing)))
 
     def record_native_notification(
         self,

@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.auth.service import AuthFailure, AuthenticatedOperator
+from src.coach.checkins import CheckinKind
 from src.coach.conversation_contracts import CoachConfirmation, CoachTurnInput, CoachTurnResult
 from src.coach.journal import (
     DecisionCalibration,
@@ -21,7 +22,7 @@ from src.coach.journal import (
     TrashSnapshot,
 )
 from src.coach.journal_contracts import (
-    JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    CheckinAnswer, CheckinPreferences, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
@@ -369,6 +370,49 @@ async def mark_exercise_done(request: Request, response: Response) -> KeelActivi
     with _journal_errors():
         journal = coach_seam.journal()
         return await journal.mark_exercise_done(operator, await _private_json(request, ManualExerciseInput, limit=1024))
+
+
+@router.get("/journal/checkins/preferences")
+async def get_checkin_preferences(request: Request, response: Response) -> CheckinPreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().checkin_preferences(operator)
+
+
+@router.put("/journal/checkins/preferences")
+async def set_checkin_preferences(request: Request, response: Response) -> CheckinPreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        return await journal.set_checkin_preferences(
+            operator, await _private_json(request, CheckinPreferences, limit=1024),
+        )
+
+
+@router.get("/journal/checkins/{kind}/answer")
+async def get_checkin_answer(kind: CheckinKind, request: Request, response: Response) -> CheckinAnswer:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().checkin_answer(operator, kind)
+
+
+@router.post("/journal/checkins/{kind}/answer")
+async def record_checkin_answer(kind: CheckinKind, request: Request, response: Response) -> CheckinAnswer:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().checkin_answer(operator, kind, record=True)
+
+
+@router.get("/journal/checkins/morning/focus")
+async def morning_focus(request: Request, response: Response) -> CoachMorningFocus | None:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().morning_focus(operator)
 
 
 @router.get("/journal/rhythm")

@@ -692,7 +692,11 @@ projection. The journal includes private record search, drafts, practice,
 rhythm, activity, calibration and Trash. The import uses canonical Goals and
 ordinary workspace backup and restore. Conversation and cockpit controls remain
 planned under [#1470](https://github.com/seraph-quest/seraph/issues/1470).
-See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473).
+See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473). Coach check-in
+preferences and answers are stored in that same private journal. The managed
+scheduler stages reminders through the held-message path. The cockpit and
+paired daemon use one canonical handoff slot per kind and day. See the
+[Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

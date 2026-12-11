@@ -690,7 +690,10 @@ OWNERS = (*OWNERS,
         "src.api.coach:router": "router",
         "src.coach.journal:CoachJournalProvider.import_keel_file": "background_task thread",
         "src.coach.native_tools:complete_own_server_step": "background_task thread",
-        "src.scheduler.engine:install_coach_trash_retention": "scheduler_job"}),
+        # Both Coach installers (Trash retention and the #1476 check-ins)
+        # delegate to this helper, which performs the add_job call; the
+        # delegating wrappers are not scanned separately.
+        "src.scheduler.engine:_install_coach_job": "scheduler_job"}),
 )
 
 GAPS: tuple[Gap, ...] = ()

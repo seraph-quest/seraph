@@ -9,7 +9,7 @@ import json
 import re
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from threading import Event
@@ -30,8 +30,13 @@ from src.coach.conversation_contracts import (
 from src.coach.conversation_modes import CoachMode, record_opening_mode, resolve_mode
 from src.coach.reply_limits import ReplyLimiter
 from src.coach.opening_actions import operator_opening
+from src.coach.checkin_delivery import (
+    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, held_id, paired_correlation, prepare_held, settle_held,
+)
+from src.coach.checkins import CheckinKind, RehearsalCandidate, checkin_answer_day, morning_principle
+from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
-    CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    CheckinAnswer, CheckinPreferences, CoachExercise, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary, ThreadView,
 )
 from src.coach.keel_import import (
@@ -632,6 +637,200 @@ class CoachJournalProvider:
         async with self._operator_transaction(operator) as (db, owner):
             return _add_activity(db, owner, request.exercise)
 
+    async def checkin_preferences(self, operator: AuthenticatedOperator) -> CheckinPreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            return CheckinPreferences.model_validate_json(row.document_json) if row is not None else CheckinPreferences()
+
+    async def set_checkin_preferences(
+        self, operator: AuthenticatedOperator, preferences: CheckinPreferences,
+    ) -> CheckinPreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="settings", item_key="checkin_preferences",
+                    document_json=preferences.model_dump_json(),
+                ))
+            else:
+                row.document_json = preferences.model_dump_json()
+                row.revision += 1
+            return preferences
+
+    async def checkin_answer(
+        self, operator: AuthenticatedOperator, kind: CheckinKind, *, record: bool = False,
+    ) -> CheckinAnswer:
+        """Read or idempotently answer the current activity day without crossing owner scope."""
+        async with self._operator_transaction(operator) as (db, owner):
+            local_at = get_clock().now(_journal_zone())
+            day = checkin_answer_day(kind, local_at)
+            key = f"checkin:{kind.value}:{day.isoformat()}"
+            answered = await answer_exists(db, owner, kind, day)
+            if record and not answered:
+                activity = _add_activity(db, owner, kind.value, local_at=local_at)
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="checkin_answers", item_key=key,
+                    document_json=activity.model_dump_json(),
+                ))
+            return CheckinAnswer(kind, day, answered or record)
+
+    async def stage_held_checkins(self) -> None:
+        self._require_active()
+        tick = current_tick()
+        if tick is None or tick.domain != SCHEDULER_DOMAIN:
+            raise LifecycleBlocked("coach_checkins_scheduler_tick_required")
+        async with get_session() as db:
+            await db.execute(text("BEGIN IMMEDIATE"))
+            activation = await require_current(db)
+            await assert_tick_fence(db)
+            rows = (await db.execute(
+                select(CoachJournalItem)
+                .join(OperatorIdentity, OperatorIdentity.id == CoachJournalItem.owner_identity_id)
+                .where(CoachJournalItem.collection == "settings",
+                       CoachJournalItem.item_key == "checkin_preferences",
+                       OperatorIdentity.revoked_at.is_(None))
+            )).scalars()
+            local_now = get_clock().now(_journal_zone())
+            for row in rows:
+                preferences = CheckinPreferences.model_validate_json(row.document_json)
+                for kind in CheckinKind:
+                    await prepare_held(db, row.owner_identity_id, kind, local_now, preferences)
+            self._require_active()
+            if await require_current(db) != activation:
+                raise CoachImportConflict("coach_owner_changed")
+            await assert_tick_fence(db)
+
+    async def reserve_held_checkin(
+        self, operator: AuthenticatedOperator,
+    ) -> CockpitCheckinClaim | None:
+        """Hand off one private cockpit reminder from the existing held store."""
+        from src.observer.manager import context_manager
+
+        # No journal read for missing, stale or busy local presence.
+        if not context_manager.held_presence_available():
+            return None
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                return None
+            preferences = CheckinPreferences.model_validate_json(row.document_json)
+            local_now = get_clock().now(_journal_zone())
+            for kind in CheckinKind:
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
+                if plan.eligible and plan.day is not None and context_manager.held_presence_available():
+                    return await settle_held(db, owner, kind, plan.day, cockpit=True)
+            return None
+
+    async def finish_cockpit_checkin(
+        self, operator: AuthenticatedOperator, claim: CockpitCheckinClaim, outcome: CockpitHandoff,
+    ) -> None:
+        async with self._operator_transaction(operator) as (db, owner):
+            await finish_cockpit_claim(db, owner, claim, outcome, get_clock().now(_journal_zone()))
+
+    async def offer_native_checkin(
+        self, operator: AuthenticatedOperator, *, device_id: str, pairing_id: str,
+    ) -> None:
+        """Transfer one staged item to the existing native outbox without consuming it."""
+        from src.approval.runtime import reset_runtime_context, set_runtime_context
+        from src.db.models import NativeNotificationOutbox
+        from src.observer.manager import context_manager
+        from src.observer.native_notification_queue import ACTIVE_STATUSES, NativeNotificationQueue
+
+        principal = operator.principal.principal_id
+
+        def can_offer() -> bool:
+            return (
+                context_manager.held_presence_available()
+                and context_manager.coach_paired_input_is_current(principal, device_id, pairing_id)
+            )
+
+        if not can_offer():
+            return
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                return
+            preferences = CheckinPreferences.model_validate_json(row.document_json)
+            local_now = get_clock().now(_journal_zone())
+            for kind in CheckinKind:
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
+                if not plan.eligible or plan.day is None:
+                    continue
+                work_id = held_id(owner, kind)
+                correlation = paired_correlation(plan.day, pairing_id)
+                versions, active = (await db.execute(
+                    select(func.count(NativeNotificationOutbox.id),
+                           func.count(NativeNotificationOutbox.id).filter(NativeNotificationOutbox.status.in_(ACTIVE_STATUSES)))
+                    .where(NativeNotificationOutbox.intervention_type == HELD_TYPE,
+                           NativeNotificationOutbox.causation_id == work_id,
+                           NativeNotificationOutbox.correlation_id == correlation)
+                )).one()
+                if active:
+                    continue
+                if not can_offer():
+                    return
+                # The canonical writer already proved the exact operator binding.
+                # This carries no new tool, model or execution grant across the boundary.
+                tokens = set_runtime_context(None, "high_risk", trust_principal=None)
+                try:
+                    await NativeNotificationQueue(max_attempts=1).enqueue(
+                        intervention_id=None, intervention_type=HELD_TYPE, urgency=1,
+                        title=f"{kind.value.title()} Coach check-in",
+                        body="Your Coach check-in is ready in Seraph.",
+                        owner_principal_id=operator.principal.principal_id,
+                        operator_session_id=operator.session_id, device_id=device_id,
+                        correlation_id=correlation, causation_id=work_id,
+                        idempotency_key=f"{work_id}:{correlation}:{versions}", _db=db,
+                    )
+                finally:
+                    reset_runtime_context(tokens)
+                return
+
+    async def morning_focus(self, operator: AuthenticatedOperator) -> CoachMorningFocus | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            record = aliased(CoachJournalItem)
+            evidence = aliased(CoachJournalItem)
+            rehearsed = (select(func.max(func.json_extract(evidence.document_json, "$.created_at")))
+                .where(evidence.owner_identity_id == owner, evidence.collection == "practice",
+                       func.json_extract(evidence.document_json, "$.kind") == "rehearsal",
+                       func.json_extract(evidence.document_json, "$.record_id") == record.item_key)
+                .scalar_subquery())
+            uses = (select(func.count(evidence.item_key))
+                .where(evidence.owner_identity_id == owner, evidence.collection == "principle_outcomes",
+                       func.json_extract(evidence.document_json, "$.principle_id") == record.item_key)
+                .scalar_subquery())
+            rows = (await db.execute(
+                select(record.document_json, rehearsed, uses)
+                .where(record.owner_identity_id == owner, record.collection == "records",
+                       record.deleted_at.is_(None), func.json_extract(record.document_json, "$.confirmed") == 1,
+                       func.json_extract(record.document_json, "$.type") == "principle",
+                       func.json_extract(record.document_json, "$.status") == "active")
+            )).all()
+            records: dict[str, KeelRecord] = {}
+            candidates = []
+            for raw, last, count in rows:
+                value = KeelRecord.model_validate_json(raw)
+                records[value.id] = value
+                candidates.append(RehearsalCandidate(value.id, True, True, last, count, value.updated_at))
+            selected = morning_principle(candidates)
+            if selected is not None:
+                return CoachMorningFocus(selected, "principle", records[selected].title)
+            fallback = await db.scalar(
+                select(record.document_json)
+                .where(record.owner_identity_id == owner, record.collection == "records",
+                       record.deleted_at.is_(None), func.json_extract(record.document_json, "$.confirmed") == 1,
+                       func.json_extract(record.document_json, "$.type") == "self_image",
+                       func.json_extract(record.document_json, "$.status") != "retired")
+                .order_by(func.json_extract(record.document_json, "$.updated_at").desc(), record.item_key)
+                .limit(1)
+            )
+            if fallback is None:
+                return None
+            value = KeelRecord.model_validate_json(fallback)
+            data = json.loads(value.data)
+            statement = data.get("statement") if isinstance(data, dict) else None
+            return CoachMorningFocus(value.id, "self_image", statement if isinstance(statement, str) else value.title)
+
     async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
@@ -1091,11 +1290,11 @@ async def _require_kept_record(db: AsyncSession, owner: str, record_id: str, kin
         raise CoachImportConflict("coach_record_not_eligible")
 
 
-def _add_activity(db: AsyncSession, owner: str, exercise: str, record_id: str | None = None) -> KeelActivity:
-    now = get_clock().now(_journal_zone())
-    assignment = now.date()
-    if exercise in {"evening", "acted_as"} and now.hour < 4:
-        assignment -= timedelta(days=1)
+def _add_activity(
+    db: AsyncSession, owner: str, exercise: str, record_id: str | None = None, *, local_at: datetime | None = None,
+) -> KeelActivity:
+    now = local_at if local_at is not None else get_clock().now(_journal_zone())
+    assignment = activity_day(exercise, now)
     activity = KeelActivity(
         id=f"coach_{uuid4().hex}", exercise=exercise, day=assignment.isoformat(),
         at=int(now.timestamp() * 1000), record_id=record_id, thread_id=None,

@@ -360,6 +360,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Type gate (#1517): `tsc -b` against the same tsconfig as `npm run
+      # build`; vitest transpiles via esbuild and never type-checks. A type
+      # error fails the job before tests run.
+      - name: Type-check (tsc -b)
+        run: npx tsc -b
+
       - name: Run tests
         run: npm test -- --maxWorkers=1
 

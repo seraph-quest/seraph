@@ -703,22 +703,40 @@ async def websocket_chat(websocket: WebSocket):
                 from src.runtime_plugins.coach_seam import coach_seam
 
                 if coach_seam.evaluate() is None:
+                    from starlette.websockets import WebSocketState
+                    from src.coach.checkin_delivery import CockpitHandoff
                     from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+                    from src.observer.manager import context_manager
                     from src.runtime_plugins.capability_seams import CapabilityUnavailable
 
                     try:
-                        reminder = await coach_seam.journal().reserve_held_checkin(operator)
+                        journal = coach_seam.journal()
+                        reminder = await journal.reserve_held_checkin(operator)
+                        if reminder is not None:
+                            # Only this authenticated socket gets the generic notice.
+                            # Before a write is attempted we can safely release it.
+                            if (
+                                websocket.client_state is not WebSocketState.CONNECTED
+                                or websocket.application_state is not WebSocketState.CONNECTED
+                                or not context_manager.held_presence_available()
+                            ):
+                                await journal.finish_cockpit_checkin(operator, reminder, CockpitHandoff.not_started)
+                            else:
+                                try:
+                                    await websocket.send_text(WSResponse(
+                                        type="proactive",
+                                        intervention_type="coach_checkin",
+                                        content=f"Your {reminder.kind.value} Coach check-in is ready.",
+                                        urgency=1,
+                                    ).model_dump_json())
+                                except Exception:
+                                    # ASGI may have accepted bytes before reporting failure.
+                                    await journal.finish_cockpit_checkin(operator, reminder, CockpitHandoff.ambiguous)
+                                    raise
+                                else:
+                                    await journal.finish_cockpit_checkin(operator, reminder, CockpitHandoff.sent)
                     except (AuthFailure, CapabilityUnavailable, CoachImportConflict, CoachJournalAccessDenied):
-                        reminder = None
-                    if reminder is not None:
-                        # The directly authenticated cockpit is the only recipient.
-                        # The private journal is never formatted into this chat frame.
-                        await websocket.send_text(WSResponse(
-                            type="proactive",
-                            intervention_type="coach_checkin",
-                            content=f"Your {reminder.kind.value} Coach check-in is ready.",
-                            urgency=1,
-                        ).model_dump_json())
+                        pass
                 continue
 
             if ws_msg.type == "skip_onboarding":

@@ -22,7 +22,9 @@ from sqlalchemy.orm import aliased, load_only
 from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
-from src.coach.checkin_delivery import HELD_TYPE, answer_exists, held_id, prepare_held, settle_held
+from src.coach.checkin_delivery import (
+    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, held_id, prepare_held, settle_held,
+)
 from src.coach.checkins import CheckinKind, RehearsalCandidate, checkin_answer_day, morning_principle
 from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
@@ -546,7 +548,7 @@ class CoachJournalProvider:
 
     async def reserve_held_checkin(
         self, operator: AuthenticatedOperator,
-    ) -> CheckinAnswer | None:
+    ) -> CockpitCheckinClaim | None:
         """Hand off one private cockpit reminder from the existing held store."""
         from src.observer.manager import context_manager
 
@@ -562,9 +564,14 @@ class CoachJournalProvider:
             for kind in CheckinKind:
                 plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
                 if plan.eligible and plan.day is not None and context_manager.held_presence_available():
-                    await settle_held(db, owner, kind, plan.day)
-                    return CheckinAnswer(kind, plan.day, False)
+                    return await settle_held(db, owner, kind, plan.day, cockpit=True)
             return None
+
+    async def finish_cockpit_checkin(
+        self, operator: AuthenticatedOperator, claim: CockpitCheckinClaim, outcome: CockpitHandoff,
+    ) -> None:
+        async with self._operator_transaction(operator) as (db, owner):
+            await finish_cockpit_claim(db, owner, claim, outcome, get_clock().now(_journal_zone()))
 
     async def offer_native_checkin(self, operator: AuthenticatedOperator, *, device_id: str) -> None:
         """Transfer one staged item to the existing native outbox without consuming it."""

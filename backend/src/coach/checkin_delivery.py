@@ -2,7 +2,10 @@
 
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import date, datetime
+from enum import StrEnum
+from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +16,20 @@ from src.db.models import NativeNotificationOutbox, OperatorIdentity, OperatorSe
 from src.observer.user_state import InterruptionMode, UserState
 
 HELD_TYPE = "coach_checkin"
+
+
+class CockpitHandoff(StrEnum):
+    sent = "sent"
+    ambiguous = "ambiguous"
+    not_started = "not_started"
+
+
+@dataclass(frozen=True)
+class CockpitCheckinClaim:
+    kind: CheckinKind
+    day: date
+    receipt: str
+    previous: str | None
 
 
 def held_id(owner: str, kind: CheckinKind) -> str:
@@ -51,7 +68,7 @@ async def prepare_held(
     held_day = date.fromisoformat(held.content) if held is not None else None
     plan = plan_checkin(
         local_now, preferred, held_day=held_day, last_answered_day=None,
-        last_delivered_day=date.fromisoformat(json.loads(last.document_json)) if last is not None else None,
+        last_delivered_day=date.fromisoformat(json.loads(last.document_json)["day"]) if last is not None else None,
         # The trusted surface has already checked the central held presence gate.
         local_presence=present, state=UserState.available, mode=InterruptionMode.balanced,
     )
@@ -72,20 +89,57 @@ async def prepare_held(
     return plan
 
 
-async def settle_held(db: AsyncSession, owner: str, kind: CheckinKind, day: date) -> None:
+async def settle_held(
+    db: AsyncSession, owner: str, kind: CheckinKind, day: date, *, cockpit: bool = False,
+) -> CockpitCheckinClaim | None:
     """Reserve this day's external handoff once, across processes and restarts."""
     held = await db.get(QueuedInsight, held_id(owner, kind))
     if held is not None:
         await db.delete(held)
     marker = await db.get(CoachJournalItem, (owner, "checkin_delivery", kind.value))
+    previous = marker.document_json if marker is not None else None
+    receipt = uuid4().hex if cockpit else None
+    document = json.dumps({
+        "day": day.isoformat(),
+        "state": "reserved" if cockpit else "native_display_attempted",
+        "receipt": receipt,
+    })
     if marker is None:
         db.add(CoachJournalItem(
             owner_identity_id=owner, collection="checkin_delivery", item_key=kind.value,
-            document_json=json.dumps(day.isoformat()),
+            document_json=document,
         ))
     else:
-        marker.document_json = json.dumps(day.isoformat())
+        marker.document_json = document
         marker.revision += 1
+    return CockpitCheckinClaim(kind, day, receipt, previous) if receipt is not None else None
+
+
+async def finish_cockpit_claim(
+    db: AsyncSession, owner: str, claim: CockpitCheckinClaim, outcome: CockpitHandoff, local_now: datetime,
+) -> None:
+    """An exact unused WS reservation may restore the held day."""
+    marker = await db.get(CoachJournalItem, (owner, "checkin_delivery", claim.kind.value))
+    current = json.loads(marker.document_json) if marker is not None else {}
+    if marker is None or current.get("receipt") != claim.receipt or current.get("state") != "reserved":
+        return
+    if outcome is not CockpitHandoff.not_started:
+        current["state"] = outcome.value
+        marker.document_json = json.dumps(current)
+        marker.revision += 1
+        return
+
+    if claim.previous is None:
+        await db.delete(marker)
+    else:
+        marker.document_json = claim.previous
+        marker.revision += 1
+    identity = held_id(owner, claim.kind)
+    if await db.get(QueuedInsight, identity) is None and not await answer_exists(db, owner, claim.kind, claim.day):
+        db.add(QueuedInsight(
+            id=identity, content=claim.day.isoformat(), intervention_type=HELD_TYPE,
+            urgency=1, created_at=local_now,
+        ))
 
 
 async def native_candidate(

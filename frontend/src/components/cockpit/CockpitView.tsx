@@ -1,3 +1,6 @@
+import { CoachPane } from "../coach/CoachPane";
+import { useCoachRead } from "../coach/useCoachRead";
+import { coachJournal } from "../../lib/coachJournal";
 import { RuntimeOwnerBanner } from "./RuntimeOwnerBanner";
 import { lifecycleRuntimeOrUnavailable, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import type { GuardianRuntimeStatus, LifecycleRuntimeStatus, RuntimeDomainStatus } from "../../lib/cordisRuntime";
@@ -184,6 +187,7 @@ export interface RuntimeStatus {
   };
   timezone?: string;
   llm_logging_enabled?: boolean;
+  coach_active?: boolean;
   model_fabric?: ModelFabricRuntimeStatus;
 }
 
@@ -5244,7 +5248,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const [libraryCapabilitiesOpen, setLibraryCapabilitiesOpen] = useState(false);
   const windowsMenuRef = useRef<HTMLDivElement | null>(null);
   const activeLayoutId = useCockpitLayoutStore((s) => s.activeLayoutId);
-  const activeSection = useCockpitLayoutStore((s) => s.activeSection);
+  const savedSection = useCockpitLayoutStore((s) => s.activeSection);
+  const coachAvailable = runtimeReceipt?.source === "runtime_status" && runtimeReceipt.status.coach_active === true
+    && attentionOwnerKey !== null;
+  const activeSection = savedSection === "coach" && !coachAvailable ? "home" : savedSection;
+  const [coachPaletteRecord, setCoachPaletteRecord] = useState<{ ownerKey: string; id: string; selection: number } | null>(null);
+  useEffect(() => {
+    if (savedSection === "coach" && !coachAvailable) useCockpitLayoutStore.getState().setActiveSection("home");
+  }, [coachAvailable, savedSection]);
   const paneVisibility = useCockpitLayoutStore((s) => s.paneVisibility);
   const savedPaneVisibility = useCockpitLayoutStore((s) => s.savedPaneVisibility);
   const setLayout = useCockpitLayoutStore((s) => s.setLayout);
@@ -9123,6 +9134,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       cancelled = true;
     };
   }, [selectedStudioEntry?.id, studioOpen]);
+  const coachPaletteQuery = paletteQuery.trim().slice(0, 512);
+  const findCoachRecords = useCallback((signal: AbortSignal) => coachJournal.search(coachPaletteQuery, signal), [coachPaletteQuery, attentionOwnerKey]);
+  const coachPalette = useCoachRead(coachAvailable && paletteOpen && coachPaletteQuery ? findCoachRecords : null, 0);
   const paletteItems = useMemo(() => {
     const query = paletteQuery.trim().toLowerCase();
     const items: Array<{
@@ -13085,9 +13099,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
       <RuntimeOwnerBanner guardian={runtimeOwners.guardian} domains={runtimeOwners.domains} lifecycle={runtimeOwners.lifecycle} />
 
-      <div className={`cockpit-main-stage ${chatDockOpen ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
+      <div className={`cockpit-main-stage ${chatDockOpen && activeSection !== "coach" ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
         <CockpitSectionNav
           activeSection={activeSection}
+          coachAvailable={coachAvailable}
           onSelect={selectCockpitSection}
           attention={(
             <section className="cockpit-attention" aria-label="Needs you" data-testid="cockpit-attention">
@@ -13127,6 +13142,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           </button>
         </div>
       ) : null}
+      {activeSection === "coach" && coachAvailable && attentionOwner && <CoachPane
+        active ownerKey={attentionOwner.principalId} sessionKey={attentionOwnerKey!} timeZone={runtimeStatus?.timezone}
+        recordId={coachPaletteRecord?.ownerKey === attentionOwnerKey ? coachPaletteRecord.id : undefined}
+        key={coachPaletteRecord?.ownerKey === attentionOwnerKey ? coachPaletteRecord.selection : 0}
+      />}
       {activeSection === "goals" ? <div className="cockpit-goals-host" ref={setGoalsInlineHost} /> : null}
 
       {currentHomeInspection && activeSection !== "home" ? <button type="button" onClick={() => selectCockpitSection("home")}>Return to Home snapshot</button> : null}
@@ -14693,7 +14713,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       </WorkspaceDockedContext.Provider>
       ) : null}
         </main>
-        <CockpitConversationDock
+        {activeSection !== "coach" && <CockpitConversationDock
           open={chatDockOpen}
           onToggle={() => setChatDockOpen(!chatDockOpen)}
           sessionTitle={activeSession?.title ?? "New chat"}
@@ -14742,7 +14762,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               : "Live link offline: messages use the direct chat fallback."
           }
           submitDisabled={submitDisabled}
-        />
+        />}
       </div>
 
       {studioOpen && (
@@ -15312,6 +15332,17 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 autoFocus
               />
               <div className="cockpit-list cockpit-list--palette">
+                {coachPalette.value?.map((record) => (
+                  <div key={record.id} className="cockpit-row">
+                    <div className="cockpit-row-header"><span className="cockpit-role">{record.title}</span><span className="cockpit-row-age">Coach record</span></div>
+                    <button className="cockpit-feedback-button" onClick={() => {
+                      if (!attentionOwnerKey || !coachAvailable) return;
+                      setCoachPaletteRecord(current => ({ ownerKey: attentionOwnerKey, id: record.id, selection: (current?.selection ?? 0) + 1 }));
+                      selectCockpitSection("coach");
+                      setPaletteOpen(false);
+                    }}>Open record</button>
+                  </div>
+                ))}
                 {paletteItems.map((item) => (
                   <div key={item.id} className="cockpit-row">
                     <div className="cockpit-row-header">
@@ -15348,7 +15379,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     </div>
                   </div>
                 ))}
-                {paletteItems.length === 0 && (
+                {paletteItems.length === 0 && !coachPalette.value?.length && (
                   <div className="cockpit-empty">No matching capabilities or repair actions.</div>
                 )}
               </div>

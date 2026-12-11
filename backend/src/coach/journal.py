@@ -22,6 +22,7 @@ from sqlalchemy.orm import aliased, load_only
 from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
+from src.coach.checkin_delivery import answer_exists, prepare_held, settle_held
 from src.coach.checkins import CheckinKind, checkin_answer_day
 from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
@@ -508,10 +509,7 @@ class CoachJournalProvider:
             local_at = get_clock().now(_journal_zone())
             day = checkin_answer_day(kind, local_at)
             key = f"checkin:{kind.value}:{day.isoformat()}"
-            answered = (
-                await db.get(CoachJournalItem, (owner, "checkin_answers", key)) is not None
-                or await db.get(CoachJournalItem, (owner, "kv", key)) is not None
-            )
+            answered = await answer_exists(db, owner, kind, day)
             if record and not answered:
                 activity = _add_activity(db, owner, kind.value, local_at=local_at)
                 db.add(CoachJournalItem(
@@ -519,6 +517,54 @@ class CoachJournalProvider:
                     document_json=activity.model_dump_json(),
                 ))
             return CheckinAnswer(kind, day, answered or record)
+
+    async def stage_held_checkins(self) -> None:
+        self._require_active()
+        tick = current_tick()
+        if tick is None or tick.domain != SCHEDULER_DOMAIN:
+            raise LifecycleBlocked("coach_checkins_scheduler_tick_required")
+        async with get_session() as db:
+            await db.execute(text("BEGIN IMMEDIATE"))
+            activation = await require_current(db)
+            await assert_tick_fence(db)
+            rows = (await db.execute(
+                select(CoachJournalItem)
+                .join(OperatorIdentity, OperatorIdentity.id == CoachJournalItem.owner_identity_id)
+                .where(CoachJournalItem.collection == "settings",
+                       CoachJournalItem.item_key == "checkin_preferences",
+                       OperatorIdentity.revoked_at.is_(None))
+            )).scalars()
+            local_now = get_clock().now(_journal_zone())
+            for row in rows:
+                preferences = CheckinPreferences.model_validate_json(row.document_json)
+                for kind in CheckinKind:
+                    await prepare_held(db, row.owner_identity_id, kind, local_now, preferences)
+            self._require_active()
+            if await require_current(db) != activation:
+                raise CoachImportConflict("coach_owner_changed")
+            await assert_tick_fence(db)
+
+    async def reserve_held_checkin(
+        self, operator: AuthenticatedOperator,
+    ) -> CheckinAnswer | None:
+        """Hand off one private cockpit reminder from the existing held store."""
+        from src.observer.manager import context_manager
+
+        # No journal read for missing, stale or busy local presence.
+        if not context_manager.held_presence_available():
+            return None
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                return None
+            preferences = CheckinPreferences.model_validate_json(row.document_json)
+            local_now = get_clock().now(_journal_zone())
+            for kind in CheckinKind:
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True)
+                if plan.eligible and plan.day is not None and context_manager.held_presence_available():
+                    await settle_held(db, owner, kind, plan.day)
+                    return CheckinAnswer(kind, plan.day, False)
+            return None
 
     async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):

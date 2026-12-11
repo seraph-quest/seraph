@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import func, update
 from sqlmodel import select
 
+from src.coach.checkin_delivery import HELD_TYPE
 from src.db.engine import commit_or_defer, get_session
 from src.conversation.identity import ConversationIdentityError
 from src.db.models import Goal, QueuedInsight
@@ -180,7 +181,7 @@ class InsightQueue:
         cutoff = _cutoff_time()
         async with get_session() as db:
             # Single fetch of ALL rows, partition in Python, delete in same transaction
-            result = await db.execute(select(QueuedInsight))
+            result = await db.execute(select(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE))
             all_rows = list(result.scalars().all())
             all_rows = await _remove_invalid_goal_rows(db, all_rows)
 
@@ -209,13 +210,13 @@ class InsightQueue:
             # the next query would take the writer lock at the full timeout.
             with db.no_autoflush:
                 result = await db.execute(
-                    select(QueuedInsight)
+                    select(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE)
                     .where(_EXPIRY_FROM > cutoff)
                     .order_by(QueuedInsight.urgency.desc(), QueuedInsight.created_at)
                     .limit(limit)
                 )
                 items = await _remove_invalid_goal_rows(db, list(result.scalars().all()))
-                expired_result = await db.execute(select(QueuedInsight).where(_EXPIRY_FROM <= cutoff))
+                expired_result = await db.execute(select(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE).where(_EXPIRY_FROM <= cutoff))
                 expired_rows = list(expired_result.scalars().all())
                 for row in expired_rows:
                     await db.delete(row)
@@ -231,7 +232,7 @@ class InsightQueue:
         if not ids:
             return 0
         async with get_session() as db:
-            result = await db.execute(select(QueuedInsight).where(QueuedInsight.id.in_(ids)))
+            result = await db.execute(select(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE).where(QueuedInsight.id.in_(ids)))
             rows = list(result.scalars().all())
             for row in rows:
                 await db.delete(row)
@@ -244,7 +245,7 @@ class InsightQueue:
         The end of focus restarts all of them. The end of a blocked state, which can come several times
         a day, restarts only those that expired during it, so the others still expire in time.
         """
-        statement = update(QueuedInsight).values(expiry_from=get_clock().now(timezone.utc))
+        statement = update(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE).values(expiry_from=get_clock().now(timezone.utc))
         if only_expired:
             statement = statement.where(_EXPIRY_FROM <= _expired_before())
         async with get_session() as db:
@@ -255,7 +256,7 @@ class InsightQueue:
         cutoff = _cutoff_time()
         async with get_session() as db:
             result = await db.execute(
-                select(QueuedInsight).where(_EXPIRY_FROM > cutoff)
+                select(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE).where(_EXPIRY_FROM > cutoff)
             )
             rows = await _remove_invalid_goal_rows(db, list(result.scalars().all()))
             return len(rows)
@@ -265,7 +266,7 @@ class InsightQueue:
         cutoff = _cutoff_time()
         async with get_session() as db:
             result = await db.execute(
-                select(QueuedInsight)
+                select(QueuedInsight).where(QueuedInsight.intervention_type != HELD_TYPE)
                 .where(_EXPIRY_FROM > cutoff)
                 .order_by(QueuedInsight.urgency.desc(), QueuedInsight.created_at)
                 .limit(limit)
